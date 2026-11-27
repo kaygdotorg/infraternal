@@ -7,8 +7,11 @@
 //! of the node module and uses its route state directly.
 
 use super::{
-    BTreeSet, Device, Mutex, PeerRouteState, io, is_direct_learned_endpoint, lock_route_state,
+    BTreeSet, Config, Device, Mutex, PeerRouteState, io, is_direct_learned_endpoint,
+    lock_route_state,
 };
+use crate::{dataplane::Peer, policy::model::PublicKey, wireguard::PeerRouteWriter};
+use std::net::SocketAddr;
 
 /// One peer's two host routes as this process last wrote them (see [`PeerRouteState::written`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +41,206 @@ impl WrittenRoute {
             && self.ipv6 == other.ipv6
             && self.mtu == other.mtu
     }
+}
+
+/// Proof that the last snapshot had a budget for every route on this link and underlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SnapshotBasis {
+    /// The owner-marked link index on which the entries were written.
+    ifindex: u32,
+    /// Whether that link carried IPv6.
+    ipv6: bool,
+    /// The settled underlay generation used to derive the direct budgets.
+    generation: u64,
+}
+
+/// Peers whose route definitions changed between two accepted configurations.
+#[derive(Default)]
+pub(super) struct RouteDelta<'a> {
+    /// New definitions for added or updated peers.
+    pub(super) changed: &'a [Peer],
+    /// Primary identities that no longer own a route, even if still present as overlap keys.
+    pub(super) retired: BTreeSet<PublicKey>,
+    /// Identities whose configured endpoint displaced any learned endpoint or relay budget.
+    pub(super) clear: BTreeSet<PublicKey>,
+}
+
+impl<'a> RouteDelta<'a> {
+    /// Find retired route keys by comparing old owners. A key moved to a different owner will
+    /// already appear in `changed` and must retain its entry for the new owner.
+    pub(super) fn between(
+        old: &Config,
+        next: &Config,
+        changed: &'a [Peer],
+        mut clear: BTreeSet<PublicKey>,
+    ) -> Self {
+        let mut retired = BTreeSet::new();
+        for (id, old) in &old.peers {
+            if next
+                .peers
+                .get(id)
+                .is_none_or(|new| old.peer.key != new.peer.key)
+            {
+                retired.insert(old.peer.key);
+            }
+        }
+        for peer in changed {
+            retired.remove(&peer.key);
+        }
+        clear.extend(retired.iter().copied());
+        Self {
+            changed,
+            retired,
+            clear,
+        }
+    }
+}
+
+/// Previous peer state for one key touched by a delta. Kernel route writes are invalidated
+/// separately on rollback because even the first write in a batch can partially succeed.
+pub(super) struct RouteBefore {
+    /// The primary identity that owns the route.
+    key: PublicKey,
+    /// Route definition before this revision, if the key already owned routes.
+    peer: Option<Peer>,
+    /// Relay override before the coordinator's change.
+    relay: Option<u16>,
+    /// Authenticated direct endpoint learned before the coordinator's change.
+    live: Option<SocketAddr>,
+}
+
+/// State to restore if a later part of a configuration transaction fails.
+pub(super) enum RouteRollback {
+    /// A new or invalidated route basis required the full writer.
+    Full(Box<PeerRouteState>),
+    /// The unchanged basis let us save only the entries this transaction can mutate.
+    Delta(Vec<RouteBefore>),
+}
+
+impl RouteRollback {
+    /// Restore installed definitions and invalidate the written cache. Keep the live monitor
+    /// where it is now since it belongs to the link, outside the configuration transaction.
+    pub(super) fn restore(self, state: &mut PeerRouteState) {
+        match self {
+            Self::Full(previous) => {
+                let link = state.link;
+                let underlay = state.underlay.take();
+                *state = *previous;
+                state.link = link;
+                state.underlay = underlay;
+            }
+            Self::Delta(previous) => {
+                for entry in previous {
+                    match entry.peer {
+                        Some(peer) => state.peers.insert(entry.key, peer),
+                        None => state.peers.remove(&entry.key),
+                    };
+                    match entry.relay {
+                        Some(mtu) => state.overrides.insert(entry.key, mtu),
+                        None => state.overrides.remove(&entry.key),
+                    };
+                    match entry.live {
+                        Some(endpoint) => state.live_endpoints.insert(entry.key, endpoint),
+                        None => state.live_endpoints.remove(&entry.key),
+                    };
+                }
+            }
+        }
+        state.forget_written();
+    }
+}
+
+/// Install the changed routes and replay only what a live route writer invalidated. When the
+/// link, IPv6 support or underlay generation has moved, the caller must run the full writer.
+/// The route-state lock stays held from the basis check through the writes or full fallback.
+pub(super) fn try_write_route_delta(
+    state: &mut PeerRouteState,
+    delta: &RouteDelta<'_>,
+) -> io::Result<Option<RouteRollback>> {
+    let Some(basis) = state.snapshot_basis else {
+        return Ok(None);
+    };
+    if settled_generation(state) != Some(basis.generation) {
+        return Ok(None);
+    }
+    let mut writer = Device::peer_route_writer()?;
+    if writer.ifindex() != basis.ifindex || writer.ipv6() != basis.ipv6 {
+        return Ok(None);
+    }
+    let changed_keys: BTreeSet<_> = delta.changed.iter().map(|peer| peer.key).collect();
+    let touched: BTreeSet<_> = changed_keys
+        .iter()
+        .chain(&delta.retired)
+        .chain(&delta.clear)
+        .copied()
+        .collect();
+    let previous = RouteRollback::Delta(
+        touched
+            .iter()
+            .map(|key| RouteBefore {
+                key: *key,
+                peer: state.peers.get(key).cloned(),
+                relay: state.overrides.get(key).copied(),
+                live: state.live_endpoints.get(key).copied(),
+            })
+            .collect(),
+    );
+    for key in &delta.clear {
+        state.overrides.remove(key);
+        state.live_endpoints.remove(key);
+    }
+    let recheck: Vec<_> = state
+        .snapshot_dirty
+        .iter()
+        .chain(&delta.clear)
+        .filter(|key| !changed_keys.contains(key) && !delta.retired.contains(key))
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|key| state.peers.get(&key).cloned())
+        .collect();
+    let write = write_route_entries(
+        state,
+        delta.changed.iter().chain(&recheck),
+        &mut writer,
+        Some(basis.generation),
+    );
+    let all_derived = match write {
+        Ok(all_derived) => all_derived,
+        Err(error) => {
+            previous.restore(state);
+            return Err(error);
+        }
+    };
+    if writer.ipv6() != basis.ipv6 {
+        // The kernel dropped IPv6 routes mid-batch. Return to the old membership and let the
+        // full writer establish a new basis for all peers.
+        previous.restore(state);
+        return Ok(None);
+    }
+    for key in &delta.retired {
+        state.peers.remove(key);
+        state.written.remove(key);
+        state.recheck.remove(key);
+        state.failed_lookups.remove(key);
+    }
+    for peer in delta.changed {
+        state.peers.insert(peer.key, peer.clone());
+    }
+    state.snapshot_dirty.clear();
+    if !all_derived {
+        state.snapshot_basis = None;
+        state.all_current = false;
+    }
+    Ok(Some(previous))
+}
+
+/// Read a generation only after the monitor has counted all pending underlay changes.
+fn settled_generation(state: &PeerRouteState) -> Option<u64> {
+    state
+        .underlay
+        .as_ref()
+        .and_then(|watch| watch.settled_generation())
 }
 
 /// Make the host routes of `peers`, the complete installed set, what this state says they
@@ -70,8 +273,10 @@ pub(super) fn write_snapshot_routes(
     state: &mut PeerRouteState,
     peers: &[crate::dataplane::Peer],
 ) -> io::Result<Option<u64>> {
+    state.snapshot_basis = None;
     if peers.is_empty() {
         state.written.clear();
+        state.snapshot_dirty.clear();
         return Ok(None);
     }
     let mut writer = Device::peer_route_writer()?;
@@ -79,10 +284,37 @@ pub(super) fn write_snapshot_routes(
     // Only a generation that already counts every announced change may vouch for an old
     // budget: a caller that changes the underlay and applies a snapshot right after must see
     // the new path, as when every apply looked every peer up.
-    let generation = state
-        .underlay
-        .as_ref()
-        .and_then(|underlay| underlay.settled_generation());
+    let generation = settled_generation(state);
+    let all_derived = write_route_entries(state, peers, &mut writer, generation)?;
+    if !writer.ipv6() {
+        // IPv6 went off during the batch, and the kernel dropped every IPv6 route of the link.
+        for written in state.written.values_mut() {
+            if written.ifindex == ifindex {
+                written.ipv6 = false;
+            }
+        }
+    }
+    let installed: BTreeSet<_> = peers.iter().map(|peer| peer.key).collect();
+    state.written.retain(|key, _| installed.contains(key));
+    state.snapshot_dirty.clear();
+    let generation = generation.filter(|_| all_derived);
+    state.snapshot_basis = generation.map(|generation| SnapshotBasis {
+        ifindex,
+        ipv6: writer.ipv6(),
+        generation,
+    });
+    Ok(generation)
+}
+
+/// Install changed entries using one route writer and one underlay probe. Missing or uncertain
+/// budgets leave the caller without a basis for a future delta.
+fn write_route_entries<'a>(
+    state: &mut PeerRouteState,
+    peers: impl IntoIterator<Item = &'a Peer>,
+    writer: &mut PeerRouteWriter,
+    generation: Option<u64>,
+) -> io::Result<bool> {
+    let ifindex = writer.ifindex();
     let mut probe = crate::mesh_mtu::EndpointProbe::default();
     let mut all_derived = generation.is_some();
     for peer in peers {
@@ -126,17 +358,7 @@ pub(super) fn write_snapshot_routes(
             },
         );
     }
-    if !writer.ipv6() {
-        // IPv6 went off during the batch, and the kernel dropped every IPv6 route of the link.
-        for written in state.written.values_mut() {
-            if written.ifindex == ifindex {
-                written.ipv6 = false;
-            }
-        }
-    }
-    let installed: BTreeSet<_> = peers.iter().map(|peer| peer.key).collect();
-    state.written.retain(|key, _| installed.contains(key));
-    Ok(generation.filter(|_| all_derived))
+    Ok(all_derived)
 }
 
 /// Remember learned endpoints and refresh the direct routes whose budget may have changed,
@@ -236,6 +458,7 @@ fn claim_live_route_rechecks(
             Some(endpoint) => state.live_endpoints.insert(*key, endpoint),
             None => state.live_endpoints.remove(key),
         };
+        state.snapshot_dirty.insert(*key);
         state.recheck.insert(*key);
     }
     let generation = state
@@ -324,6 +547,7 @@ fn write_live_route_budgets(
     for (peer, mtu) in &route_peers {
         // No derivation note: the claim's generation may have moved during the lookups, so the
         // next snapshot looks this peer up again instead of trusting it.
+        state.snapshot_dirty.insert(peer.key);
         state.written.insert(
             peer.key,
             WrittenRoute {

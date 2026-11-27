@@ -65,6 +65,10 @@ struct PeerRouteState {
     /// and stored again only once that write succeeded. Between snapshots the route-repair
     /// worker, not this record, notices routes that someone else deleted.
     written: BTreeMap<crate::policy::model::PublicKey, WrittenRoute>,
+    /// The link and settled underlay generation that the snapshot writer last checked in full.
+    snapshot_basis: Option<peer_routes::SnapshotBasis>,
+    /// Peers that need another snapshot lookup after a live route writer touched them.
+    snapshot_dirty: BTreeSet<crate::policy::model::PublicKey>,
     /// Whether every installed peer outside `recheck` had its budget derived for its current
     /// route endpoint while the underlay watch read `checked_generation` (#489 J552 P2-2).
     ///
@@ -116,6 +120,8 @@ impl PeerRouteState {
     /// Forget every written budget: some other writer may have changed any peer's routes.
     fn forget_written(&mut self) {
         self.written.clear();
+        self.snapshot_basis = None;
+        self.snapshot_dirty.clear();
         self.recheck.clear();
         self.all_current = false;
     }
@@ -123,6 +129,7 @@ impl PeerRouteState {
     /// Forget one peer's written budget and re-derive it on the next live refresh.
     fn forget_written_for(&mut self, key: crate::policy::model::PublicKey) {
         self.written.remove(&key);
+        self.snapshot_dirty.insert(key);
         self.recheck.insert(key);
     }
 
@@ -176,7 +183,10 @@ fn is_direct_learned_endpoint(endpoint: std::net::SocketAddr) -> bool {
 /// (`node_peer_routes.rs`).
 #[path = "node_peer_routes.rs"]
 mod peer_routes;
-use peer_routes::{WrittenRoute, update_live_peer_endpoints, write_snapshot_routes};
+use peer_routes::{
+    RouteDelta, RouteRollback, WrittenRoute, try_write_route_delta, update_live_peer_endpoints,
+    write_snapshot_routes,
+};
 
 /// The route-repair worker and its inventory check, in their own file (`node_route_repair.rs`).
 #[path = "node_route_repair.rs"]
@@ -197,30 +207,23 @@ fn lock_route_state(state: &Mutex<PeerRouteState>) -> MutexGuard<'_, PeerRouteSt
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Apply a full route snapshot while retaining relay budgets and valid live endpoints.
-///
-/// On success `peers` becomes the installed set that relay callbacks resolve against. The
-/// returned snapshot lets an enclosing transaction roll route state back. Keys in
-/// `clear_overrides_for` also forget their learned endpoint because the coordinator changed or
-/// removed that peer's direct route definition.
-fn refresh_peer_routes_from(
-    state: &Mutex<PeerRouteState>,
+/// Apply the full route set under the route lock, retaining relay budgets and live endpoints
+/// except where the coordinator changed or removed their route definitions.
+fn refresh_full_peer_routes(
+    state: &mut PeerRouteState,
     peers: &[crate::dataplane::Peer],
     clear_overrides_for: &BTreeSet<crate::policy::model::PublicKey>,
-) -> io::Result<PeerRouteState> {
-    let mut state = lock_route_state(state);
-    let previous = state.clone();
+) -> io::Result<RouteRollback> {
+    let previous = RouteRollback::Full(Box::new(state.clone()));
     for key in clear_overrides_for {
         state.overrides.remove(key);
         state.live_endpoints.remove(key);
     }
     state.set_peers(peers);
-    match write_snapshot_routes(&mut state, peers) {
+    match write_snapshot_routes(state, peers) {
         Ok(current) => state.mark_current(current),
         Err(error) => {
-            *state = previous;
-            // A partial batch may have changed any route; the restored budgets are not trusted.
-            state.forget_written();
+            previous.restore(state);
             return Err(error);
         }
     }
@@ -1567,33 +1570,32 @@ impl Node {
         Ok(())
     }
 
-    /// Apply a full route refresh after clearing overrides for peers that returned to direct paths.
-    ///
-    /// The returned snapshot lets the caller restore the previous relay budgets and installed
-    /// peers if a later part of the enclosing configuration transaction rolls back.
-    /// # Errors
-    /// Returns route-netlink errors and restores the route state if route installation fails.
-    fn refresh_peer_routes(
+    /// Reconcile a stable revision without visiting unchanged peers while the route basis is
+    /// current. Full snapshots and uncertain bases still rederive the complete installed set.
+    fn refresh_revision_routes(
         &self,
-        peers: &[crate::dataplane::Peer],
-        clear_overrides_for: &BTreeSet<crate::policy::model::PublicKey>,
-    ) -> io::Result<PeerRouteState> {
-        refresh_peer_routes_from(&self.peer_route_state, peers, clear_overrides_for)
+        config: &Config,
+        delta: &RouteDelta<'_>,
+        allow_delta: bool,
+    ) -> io::Result<RouteRollback> {
+        let mut state = lock_route_state(&self.peer_route_state);
+        if allow_delta && let Some(previous) = try_write_route_delta(&mut state, delta)? {
+            return Ok(previous);
+        }
+        let peers: Vec<_> = config
+            .peers
+            .values()
+            .map(|policy| policy.peer.clone())
+            .collect();
+        refresh_full_peer_routes(&mut state, &peers, &delta.clear)
     }
 
     /// Restore relay budgets and the installed peer set after a failed configuration transaction.
     ///
     /// The proven link belongs to the running route-repair worker, not to the transaction, so it
     /// is kept as it is now.
-    fn restore_peer_route_state(&self, previous: PeerRouteState) {
-        let mut state = lock_route_state(&self.peer_route_state);
-        let link = state.link;
-        let underlay = state.underlay.take();
-        *state = previous;
-        state.link = link;
-        state.underlay = underlay;
-        // The failed transaction may have rewritten routes after `previous` was taken.
-        state.forget_written();
+    fn restore_peer_route_state(&self, previous: RouteRollback) {
+        previous.restore(&mut lock_route_state(&self.peer_route_state));
     }
 
     fn apply_peer_changes(
@@ -2887,7 +2889,7 @@ impl Node {
             .values()
             .map(|policy| policy.peer.clone())
             .collect();
-        self.refresh_peer_routes(&peers, &BTreeSet::new())?;
+        self.install_peer_routes(&peers, false)?;
         self.set_mesh_mtu(link.ifindex, target)
     }
 
@@ -3591,6 +3593,11 @@ impl Node {
             // could still list one, so this apply writes every route (#260 J1240).
             lock_route_state(&self.peer_route_state).forget_written();
         }
+        let route_delta_allowed = self.engine_kind == EngineKind::GotaTun
+            && self.authority_reset == AuthorityResetState::Stable
+            && snapshot_base.is_none()
+            && !force_reconcile
+            && !ipv6_back;
         if let Some(old) = &self.config {
             let endpoints_only = !force_reconcile
                 && !ipv6_back
@@ -3624,8 +3631,12 @@ impl Node {
                     crate::mesh_mtu::for_config(Some(&config)),
                 );
                 let mut updates = Vec::new();
+                let mut changed_routes = Vec::new();
                 for (id, peer) in &config.peers {
                     let previous = &old.peers[id].peer;
+                    if previous != &peer.peer {
+                        changed_routes.push(peer.peer.clone());
+                    }
                     if previous.endpoint != peer.peer.endpoint {
                         updates.push((
                             previous,
@@ -3660,14 +3671,11 @@ impl Node {
                     self.authority_reset = AuthorityResetState::Stable;
                 }
                 self.set_mesh_mtu(mesh_mtu.0, mesh_mtu.1.max(mesh_mtu.2))?;
-                let route_overrides_to_clear: BTreeSet<_> =
-                    updates.iter().map(|(previous, _)| previous.key).collect();
-                let route_state = Arc::clone(&self.peer_route_state);
-                let peers: Vec<_> = config
-                    .peers
-                    .values()
-                    .map(|policy| policy.peer.clone())
-                    .collect();
+                let route_delta = RouteDelta {
+                    changed: &changed_routes,
+                    clear: updates.iter().map(|(previous, _)| previous.key).collect(),
+                    ..RouteDelta::default()
+                };
                 let mut previous_route_overrides = None;
                 let installed: io::Result<()> = (|| {
                     match self.engine_kind {
@@ -3684,10 +3692,10 @@ impl Node {
                                 .apply(config.clone())?;
                         }
                     }
-                    previous_route_overrides = Some(refresh_peer_routes_from(
-                        &route_state,
-                        &peers,
-                        &route_overrides_to_clear,
+                    previous_route_overrides = Some(self.refresh_revision_routes(
+                        &config,
+                        &route_delta,
+                        route_delta_allowed,
                     )?);
                     Ok(())
                 })();
@@ -3847,12 +3855,9 @@ impl Node {
                     .apply(self.config.as_ref().ok_or(io::ErrorKind::NotConnected)?)?;
                 return Err(error);
             }
-            let configured_peers: Vec<_> = config
-                .peers
-                .values()
-                .map(|policy| policy.peer.clone())
-                .collect();
-            if let Err(error) = self.install_peer_routes(&configured_peers, false) {
+            if let Err(error) =
+                self.refresh_revision_routes(&config, &RouteDelta::default(), route_delta_allowed)
+            {
                 restore_engine(self)?;
                 self.firewall
                     .apply(self.config.as_ref().ok_or(io::ErrorKind::NotConnected)?)?;
@@ -3949,15 +3954,19 @@ impl Node {
             self.set_mesh_mtu(ifindex, previous_mtu.max(requested_mtu))?;
             self.apply_peer_changes(&config, &changed, &retired_keys)?;
             self.publish_gotatun_policy(packet_policy.take());
-            // A full accepted snapshot also re-derives routes for unchanged peers: the endpoint
-            // route or its egress link MTU may have changed since their last peer update.
-            let configured_peers: Vec<_> = config
-                .peers
-                .values()
-                .map(|policy| policy.peer.clone())
-                .collect();
-            previous_route_overrides =
-                Some(self.refresh_peer_routes(&configured_peers, &route_overrides_to_clear)?);
+            // A change to the underlay or mesh link still rechecks every retained peer.
+            let route_delta = match &self.config {
+                Some(old) => RouteDelta::between(old, &config, &changed, route_overrides_to_clear),
+                None => RouteDelta {
+                    clear: route_overrides_to_clear,
+                    ..RouteDelta::default()
+                },
+            };
+            previous_route_overrides = Some(self.refresh_revision_routes(
+                &config,
+                &route_delta,
+                route_delta_allowed && self.config.is_some(),
+            )?);
             if self.config.is_none()
                 || self
                     .routes
