@@ -29,7 +29,8 @@ test.beforeAll(async ({ browser }) => {
   const caBundle = process.env.UP_TEST_CA_BUNDLE;
   if (!caBundle) throw new Error("UP_TEST_CA_BUNDLE is required by the namespace proof");
   server = await startRealServer({
-    address: "127.0.0.1",
+    // Serve the browser on loopback and the CLI on the private fixture veth.
+    address: "0.0.0.0",
     hostname: "localhost",
     port: 443,
     remoteListen: "127.0.0.1:7443",
@@ -62,14 +63,14 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   const decoyCalls = process.env.UP_DECOY_CALLS;
   const root = process.env.UP_PRIVATE_ROOT;
   const caBundle = process.env.UP_TEST_CA_BUNDLE;
+  const clientNet = process.env.UP_E2E_CLIENT_NETNS;
   const evidence = process.env.INFRATERAL_UP_EVIDENCE_DIR;
   if (!control || !sudoCalls || !systemctlCalls || !serviceSystemctlCalls || !helperOutput || !decoyCalls || !root
-    || !caBundle) {
+    || !caBundle || !clientNet) {
     throw new Error("The namespace proof did not provide its private fixture paths");
   }
   const requestLines: string[] = [];
   const responseLines: string[] = [];
-  const addressAtRequest: string[] = [];
   const failedRequests: string[] = [];
   let inspectedResponse: import("playwright/test").Response | undefined;
   // `up` runs in the private root (paths below are as it sees them); /infraternal is server.binary.
@@ -87,6 +88,7 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   const stdoutFile = join(control, "up-stdout");
   await writeFile(stdoutFile, "");
   const upCommand = [
+    "/usr/bin/nsenter", `--net=${clientNet}`, "--",
     "/usr/bin/unshare", "--pid", "--fork", `--mount-proc=${join(root, "proc")}`,
     "/usr/sbin/chroot", root, "/infraternal", "up", server.origin, "--json",
   ].map(shellQuote).join(" ");
@@ -124,11 +126,21 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
 
   // Force a new document before following the printed link: a fragment-only navigation does not rerun the page's startup.
   // Keep the same page target so its virtual passkey authenticator remains available for fresh approval.
+  // Check the fragment synchronously at fetch. The browser's request and history events can reach Playwright out of order.
+  await page.addInitScript(() => {
+    const hashes: boolean[] = [];
+    Object.defineProperty(window, "upAuthHashPresent", { value: hashes });
+    const fetch = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input, location.href);
+      if (url.pathname.startsWith("/auth/")) hashes.push(location.hash.length > 0);
+      return fetch(input, init);
+    };
+  });
   page.on("request", (request) => {
     const url = new URL(request.url());
     if (url.pathname.startsWith("/auth/")) {
       requestLines.push(url.pathname);
-      addressAtRequest.push(new URL(page.url()).hash);
     }
   });
   page.on("response", (response) => {
@@ -194,7 +206,9 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   expect(await page.evaluate(() => location.hash)).toBe("");
   expect(requestLines.length).toBeGreaterThan(0);
   expect(requestLines.every((line) => !line.includes(code!))).toBe(true);
-  expect(addressAtRequest.every((hash) => hash === "")).toBe(true);
+  const hashes = await page.evaluate(() => Reflect.get(window, "upAuthHashPresent") as boolean[]);
+  expect(hashes.length).toBeGreaterThan(0);
+  expect(hashes).not.toContain(true);
 
   if (evidence) {
     await mkdir(evidence, { recursive: true });
