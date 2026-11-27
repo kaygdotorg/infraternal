@@ -3337,14 +3337,7 @@ fn run_remote_agent(
                     Some(remote::Failure::Tls) => "TLS",
                     Some(remote::Failure::Upgrade) => "UPGRADE",
                     Some(remote::Failure::AgentLink) => "AGENT-LINK",
-                    #[cfg(target_os = "linux")]
-                    Some(remote::Failure::ManagedPaths) => "REFUSED",
-                    Some(
-                        remote::Failure::Refused
-                        | remote::Failure::IdentityMismatch
-                        | remote::Failure::SharedFile,
-                    )
-                    | None => "REFUSED",
+                    _ => "REFUSED",
                 };
                 println!("PREPARE-REFUSED {class}");
             }

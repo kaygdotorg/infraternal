@@ -484,6 +484,7 @@ async fn join_dns_timeout_reports_resolution_failure() {
     assert_eq!(error.to_string(), DNS_FAILURE);
 }
 
+/// Make a long-lived self-signed certificate for tests of saved identity files.
 fn self_signed(key: &PKey<openssl::pkey::Private>) -> X509 {
     let mut certificate = X509::builder().unwrap();
     certificate.set_version(2).unwrap();
