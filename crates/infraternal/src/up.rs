@@ -381,10 +381,47 @@ pub(crate) fn run(
     let Ok(executable) = env::current_exe() else {
         return fail(json_output, Failure::Permission);
     };
+    #[cfg(target_os = "macos")]
+    if let Err(error) = macos::validate_desktop_source(&executable) {
+        eprintln!("{error}");
+        return fail(json_output, Failure::Permission);
+    }
     let mut sudo = match sudo_command(&executable, &origin, json_output) {
         Ok(command) => command,
         Err(failure) => return fail(json_output, failure),
     };
+    #[cfg(target_os = "macos")]
+    match macos::system_install_exists() {
+        Ok(true) => {
+            return match invoke_sudo(&mut sudo, &[]) {
+                Ok(()) => emit(
+                    CommandResult::new(
+                        "up",
+                        CommandState::Ready,
+                        "This Mac's system-mode install now runs this build; its enrollment is unchanged.",
+                        json!({
+                            "mode": "system",
+                            "refreshed": true,
+                            "service": SERVICE_NAME,
+                            "status": "active",
+                            "path": PATH_BINARY,
+                        }),
+                    )
+                    .with_body(format!(
+                        "System mode updated to this build.\nService: active ({SERVICE_NAME})\nCommand: {PATH_BINARY}"
+                    )),
+                    json_output,
+                    Exit::Ok,
+                ),
+                Err(failure) => fail(json_output, failure),
+            };
+        }
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("{error}");
+            return fail(json_output, Failure::InstallConflict);
+        }
+    }
     #[cfg(target_os = "linux")]
     if let Err(failure) = trusted_tool(&SYSTEMCTL_CANDIDATES, Failure::NoSystemd) {
         return fail(json_output, failure);
@@ -591,6 +628,18 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
     }
     let server = server_url(server_input)?;
     let origin = server.origin().ascii_serialization();
+    #[cfg(target_os = "macos")]
+    {
+        let executable = env::current_exe().map_err(|_| Failure::Permission)?;
+        match macos::refresh_existing_as_root(&executable) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("{error}");
+                return Err(Failure::Partial);
+            }
+        }
+    }
     let handoff = read_handoff(&mut io::stdin().lock())?;
     #[cfg(all(
         target_os = "linux",

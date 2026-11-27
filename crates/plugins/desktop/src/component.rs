@@ -145,6 +145,12 @@ impl ComponentPlugin for DesktopComponent {
         let once = self.once;
         let companion_runtime = self.companion_runtime.clone();
         let console_user = self.console_user.clone();
+        #[cfg(target_os = "macos")]
+        let same_user_companion = executable.parent().map(|folder| {
+            folder
+                .join("InfraternalCaptureHelper.app")
+                .join("Contents/MacOS/InfraternalCaptureHelper")
+        });
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 #[cfg(not(target_os = "macos"))]
@@ -177,8 +183,18 @@ impl ComponentPlugin for DesktopComponent {
                                 .env("SCREENCAPTUREKIT_COMPLETION_TIMEOUT_SECS", "3");
                             command
                         }
-                        None => Command::new(executable),
+                        None => Command::new(&executable),
                     };
+                    #[cfg(target_os = "macos")]
+                    if console_user.is_none()
+                        && let Some(companion) = same_user_companion
+                    {
+                        // The same-user helper cannot infer the signed app path from its own
+                        // executable; keep its TCC identity anchored to the adjacent bundle.
+                        command
+                            .env("INFRATERNAL_DESKTOP_COMPANION", companion)
+                            .env("SCREENCAPTUREKIT_COMPLETION_TIMEOUT_SECS", "3");
+                    }
                     command.arg(runtime);
                     if once {
                         command.arg("--once");
