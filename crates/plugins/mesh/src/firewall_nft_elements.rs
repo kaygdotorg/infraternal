@@ -19,9 +19,9 @@ const BATCH_HEADER: [u8; 4] = [0, 0, 0, 10];
 /// Ordinary set operations name the `inet` family and use no resource ID.
 const INET_HEADER: [u8; 4] = [1, 0, 0, 0];
 /// Address additions create missing elements and accept elements already present.
-const NEW_SET_ELEMENT: u16 = NFTABLES | 12;
+const NEW_SET_ELEMENT: u16 = NFTABLES | 0x0c;
 /// Address removals fail if the expected element is missing.
-const DELETE_SET_ELEMENT: u16 = NFTABLES | 14;
+const DELETE_SET_ELEMENT: u16 = NFTABLES | 0x0e;
 
 /// Addresses to add or delete in each of the guard's existing sets.
 #[derive(Debug, PartialEq, Eq)]
