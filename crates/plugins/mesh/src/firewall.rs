@@ -14,6 +14,10 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+/// Netlink transactions for the guard's existing plain address sets.
+#[path = "firewall_nft_elements.rs"]
+mod nft_elements;
+
 const TABLE: &str = "infraternal_mesh";
 /// Kernel-only protections shown when a `GotaTun` guard cannot be installed.
 const MISSING_KERNEL_PROTECTIONS: [&str; 4] = [
@@ -785,31 +789,35 @@ impl Firewall {
                 (script, changes)
             }
         };
-        let (batch, is_delta) = match changes {
-            GuardUpdate::Unchanged => (None, false),
-            GuardUpdate::Elements(changes) => (Some(changes), true),
-            GuardUpdate::Replace => (Some(script.render(self.installed)), false),
-        };
         #[cfg(feature = "cutoff-measure")]
         drop(build);
-        let done = if let Some(batch) = batch {
+        let replace = match changes {
+            GuardUpdate::Unchanged => false,
+            GuardUpdate::Replace => true,
+            GuardUpdate::Elements(changes) => {
+                #[cfg(feature = "cutoff-measure")]
+                let _batch = crate::cutoff_measure::Stage::new(
+                    config.node,
+                    config.version,
+                    "guard_nft_batch",
+                );
+                if let Err(error) = changes.apply() {
+                    tracing::debug!(%error, "mesh guard element batch requires a full replacement");
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if replace {
+            let batch = script.render(self.installed);
             #[cfg(feature = "cutoff-measure")]
             let _invoke =
                 crate::cutoff_measure::Stage::new(config.node, config.version, "guard_nft_invoke");
-            run(nft, &["-f", "-"], &batch).or_else(|error| {
-                if is_delta {
-                    run(nft, &["-f", "-"], &script.render(true))
-                } else {
-                    Err(error)
-                }
-            })
-        } else {
-            Ok(())
-        };
-        if done.is_ok() {
-            self.guard_script = Some(script);
+            run(nft, &["-f", "-"], &batch)?;
         }
-        done
+        self.guard_script = Some(script);
+        Ok(())
     }
     /// Test seam (#260 J1240): forget the recorded guard content, so the next install replaces
     /// the whole table the way a first install after a restart does. Only the namespace tests
@@ -1241,8 +1249,8 @@ struct GuardScript {
 enum GuardUpdate {
     /// Both scripts produce the same table: nothing to send.
     Unchanged,
-    /// Only set elements differ: this one `nft -f` transaction adds and deletes them.
-    Elements(String),
+    /// Only set elements differ: one netlink transaction adds and deletes them.
+    Elements(nft_elements::Elements),
     /// The chains or other sets differ: the whole table is replaced, as on a first install.
     Replace,
 }
@@ -1322,36 +1330,13 @@ impl GuardScript {
         if self.rest != installed.rest {
             return GuardUpdate::Replace;
         }
-        let mut script = String::new();
-        set_changes(&mut script, "mesh4", &installed.mesh4, &self.mesh4);
-        set_changes(&mut script, "mesh6", &installed.mesh6, &self.mesh6);
-        if script.is_empty() {
-            GuardUpdate::Unchanged
-        } else {
-            GuardUpdate::Elements(script)
-        }
-    }
-}
-
-/// Write the `add element` and `delete element` commands that turn set `name` from `old` into
-/// `new`; nothing when they are equal.
-fn set_changes<T: Ord + std::fmt::Display>(
-    script: &mut String,
-    name: &str,
-    old: &std::collections::BTreeSet<T>,
-    new: &std::collections::BTreeSet<T>,
-) {
-    for (verb, elements) in [
-        ("add", new.difference(old).collect::<Vec<_>>()),
-        ("delete", old.difference(new).collect::<Vec<_>>()),
-    ] {
-        if !elements.is_empty() {
-            let _ = writeln!(
-                script,
-                "{verb} element inet {TABLE} {name} {{ {} }}",
-                join_addresses(elements.into_iter())
-            );
-        }
+        nft_elements::Elements::between(
+            &installed.mesh4,
+            &installed.mesh6,
+            &self.mesh4,
+            &self.mesh6,
+        )
+        .map_or(GuardUpdate::Unchanged, GuardUpdate::Elements)
     }
 }
 
@@ -1842,13 +1827,18 @@ mod tests {
         };
         assert_eq!(
             GuardScript::new(&moved, &[], &ingress).update_from(&installed),
-            GuardUpdate::Elements(
-                "add element inet infraternal_mesh mesh4 { 10.254.200.1 }\n\
-                 delete element inet infraternal_mesh mesh4 { 10.254.0.2, 10.254.0.3 }\n\
-                 add element inet infraternal_mesh mesh6 { fd01::c8:1 }\n\
-                 delete element inet infraternal_mesh mesh6 { fd01::2, fd01::3 }\n"
-                    .to_owned()
-            )
+            GuardUpdate::Elements(nft_elements::Elements {
+                add4: vec!["10.254.200.1".parse().expect("IPv4")],
+                remove4: vec![
+                    "10.254.0.2".parse().expect("IPv4"),
+                    "10.254.0.3".parse().expect("IPv4")
+                ],
+                add6: vec!["fd01::c8:1".parse().expect("IPv6")],
+                remove6: vec![
+                    "fd01::2".parse().expect("IPv6"),
+                    "fd01::3".parse().expect("IPv6")
+                ],
+            })
         );
 
         let mut router = old.clone();
@@ -2289,6 +2279,67 @@ mod tests {
         )
         .expect("replace the whole guard");
         assert_eq!(normalize(incremental), normalize(table_json(&nft, TABLE)));
+    }
+
+    /// A refused deletion aborts earlier additions in the same datagram. If a local edit
+    /// removes an expected element, the guard falls back to the complete wanted ruleset.
+    #[test]
+    #[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN."]
+    fn failed_guard_batch_is_atomic_and_full_replacement_recovers() {
+        let _nft_override = crate::host_firewall::NftTestPathOverride::with_fixed_nft_fixture();
+        let nft = super::nft().expect("fixed root-owned nft path");
+        let mut firewall =
+            Firewall::for_node(Some(Backend::Nft), crate::gotatun_node::EngineKind::GotaTun);
+        let mut config = config();
+        let ingress = infraternal_mesh::proxy_ports::MeshProxyIngress::default();
+        firewall
+            .install_kernel_guard(&config, &[], &ingress)
+            .expect("first guard");
+        let first = *config.peers.keys().next().expect("peer");
+        let removed = config.peers.remove(&first).expect("peer").peer.addresses;
+        let added4 = "10.254.200.1".parse().expect("IPv4");
+        let added6 = "fd01::c8:1".parse().expect("IPv6");
+        let nonexistent = "fd01::c8:2".parse().expect("IPv6");
+        let result = nft_elements::Elements {
+            add4: vec![added4],
+            remove4: vec![removed.ipv4],
+            add6: vec![added6],
+            remove6: vec![nonexistent],
+        }
+        .apply();
+        assert_eq!(
+            result.expect_err("missing element").kind(),
+            io::ErrorKind::NotFound
+        );
+        let after = serde_json::to_string(&table_json(&nft, TABLE)).expect("table JSON");
+        assert!(after.contains(&removed.ipv4.to_string()));
+        assert!(!after.contains(&added4.to_string()));
+        assert!(!after.contains(&added6.to_string()));
+
+        run(
+            &nft,
+            &["-f", "-"],
+            &format!("delete element inet {TABLE} mesh4 {{ {} }}\n", removed.ipv4),
+        )
+        .expect("external element removal");
+        config.version += 1;
+        config
+            .peers
+            .values_mut()
+            .next()
+            .expect("remaining peer")
+            .peer
+            .addresses = Addresses {
+            ipv4: added4,
+            ipv6: added6,
+        };
+        firewall
+            .install_kernel_guard(&config, &[], &ingress)
+            .expect("recover with full guard");
+        let recovered = serde_json::to_string(&table_json(&nft, TABLE)).expect("table JSON");
+        assert!(recovered.contains(&added4.to_string()));
+        assert!(recovered.contains(&added6.to_string()));
+        assert!(!recovered.contains(&removed.ipv6.to_string()));
     }
     /// First adoption replaces an unmarked product-owned mesh table safely.
     #[test]

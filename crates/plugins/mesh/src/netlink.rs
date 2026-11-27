@@ -281,6 +281,35 @@ pub fn attribute(target: &mut Vec<u8>, kind: u16, payload: &[u8]) -> io::Result<
     target.resize(align(target.len()), 0);
     Ok(())
 }
+
+/// Append one aligned request to an atomic netlink datagram.
+///
+/// Returns an error before extending the datagram past the socket's message bound.
+pub(crate) fn append_request(
+    wire: &mut Vec<u8>,
+    kind: u16,
+    flags: u16,
+    sequence: u32,
+    payload: &[u8],
+) -> io::Result<()> {
+    let length = HEADER + payload.len();
+    let aligned = align(length);
+    if aligned > DATAGRAM_BYTES.saturating_sub(wire.len()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    wire.extend(
+        u32::try_from(length)
+            .map_err(io::Error::other)?
+            .to_ne_bytes(),
+    );
+    wire.extend(kind.to_ne_bytes());
+    wire.extend((flags | 1).to_ne_bytes());
+    wire.extend(sequence.to_ne_bytes());
+    wire.extend(0_u32.to_ne_bytes());
+    wire.extend(payload);
+    wire.resize(wire.len() + aligned - length, 0);
+    Ok(())
+}
 /// Rounds `size` up to the next multiple of four.
 fn align(size: usize) -> usize {
     size.saturating_add(3) & !3
@@ -340,6 +369,55 @@ impl Socket {
             wire: zeroize::Zeroizing::new(Vec::with_capacity(DATAGRAM_BYTES)),
             buffer: zeroize::Zeroizing::new(vec![0; 64 * 1024]),
         })
+    }
+
+    /// Send one complete batch on a fresh socket and require each operation's acknowledgement.
+    ///
+    /// Netfilter delivers operation replies after processing the batch, with any commit error
+    /// queued first. Older kernels acknowledge the individual operations but omit a success
+    /// reply for the batch-end marker. Errors on the begin or end marker also fail the batch.
+    /// Reusing this socket after a failed batch could mix its unread replies with a new one, so
+    /// take ownership and close it when the exchange ends.
+    pub(crate) fn acknowledge_batch(
+        mut self,
+        wire: &[u8],
+        operations: std::ops::RangeInclusive<u32>,
+    ) -> io::Result<()> {
+        let mut pending: std::collections::BTreeSet<_> = operations.collect();
+        if pending.is_empty() || wire.len() > DATAGRAM_BYTES {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        sendto(
+            self.fd.as_raw_fd(),
+            wire,
+            &NetlinkAddr::new(0, 0),
+            MsgFlags::empty(),
+        )?;
+        let buffer = &mut self.buffer;
+        while !pending.is_empty() {
+            let (length, sender) = recvfrom::<NetlinkAddr>(self.fd.as_raw_fd(), buffer)?;
+            if sender.is_none_or(|addr| addr.pid() != 0) || length == buffer.len() {
+                return invalid();
+            }
+            for message in messages(&buffer[..length])? {
+                if message.kind != 2 || message.flags & 0x10 != 0 {
+                    return invalid();
+                }
+                let error = i32::from_ne_bytes(u32_at(message.payload, 0)?.to_ne_bytes());
+                if error != 0 {
+                    return Err(io::Error::from_raw_os_error(
+                        error
+                            .checked_neg()
+                            .filter(|code| *code > 0)
+                            .ok_or(io::ErrorKind::InvalidData)?,
+                    ));
+                }
+                if !pending.remove(&message.sequence) {
+                    return invalid();
+                }
+            }
+        }
+        Ok(())
     }
     /// Sends one request and returns the payload of every reply message, in
     /// order, until the kernel acknowledges or finishes the dump. The request
