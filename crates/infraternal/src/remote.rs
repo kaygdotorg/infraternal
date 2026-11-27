@@ -118,6 +118,9 @@ const IDENTITY_MISMATCH: &str =
 /// Public refusal for identity or key files that others can read. No path: it is public text.
 const SHARED_FILE: &str = "A saved identity or key file is readable by other users, so the infraternal agent refuses to use it. Make the files private (`chmod 600`) and their directory `chmod 700`, then try again.";
 
+/// Advice for an invocation that mixed managed and standalone paths.
+const MANAGED_PATHS: &str = "The managed infraternal agent needs its installed identity and session directories together. Start it with its installed service.";
+
 const PENDING_JOIN_KEY: &str = "join-key.pk8";
 
 /// Why a join step failed, in the classes a caller acts on.
@@ -146,6 +149,8 @@ pub(crate) enum Failure {
     /// Named on its own because the fix is one `chmod`, and "operation failed" sent a person
     /// who copied the files to another machine (mode 0644) hunting through network settings (#554).
     SharedFile,
+    /// The command mixed a managed SSH installation path with a different runtime layout.
+    ManagedPaths,
 }
 
 impl std::fmt::Display for Failure {
@@ -158,6 +163,7 @@ impl std::fmt::Display for Failure {
             Self::Upgrade => "The infraternal agent on this host reached the server over HTTPS, but the server or proxy did not accept the HTTP/1.1 WebSocket upgrade at /remote/agent. Check that the TLS proxy forwards WebSocket upgrades on this path, then try again.",
             Self::IdentityMismatch => IDENTITY_MISMATCH,
             Self::SharedFile => SHARED_FILE,
+            Self::ManagedPaths => MANAGED_PATHS,
             Self::AgentLink => "The server opened the WebSocket at /remote/agent, but no infraternal agent link answered inside it. Deploy a server build that matches this infraternal agent and try again.",
         })
     }
@@ -918,6 +924,7 @@ pub(crate) fn public_error(error: &io::Error) -> &'static str {
         }
         Some(Failure::IdentityMismatch) => IDENTITY_MISMATCH,
         Some(Failure::SharedFile) => SHARED_FILE,
+        Some(Failure::ManagedPaths) => MANAGED_PATHS,
         Some(Failure::Refused) | None => "Remote infraternal agent operation failed",
     }
 }
@@ -1196,15 +1203,12 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
         server_leaf: std::sync::Arc::new(ServerLeafFile::floor(data, stored.host_id)),
     };
     #[cfg(target_os = "linux")]
-    let installation =
-        state
-            .as_ref()
-            .map(|sessions| infraternal_plugin_remote::uninstall::Context {
-                host: stored.host_id.simple().to_string(),
-                uid: stored.execution_uid,
-                data: data.to_owned(),
-                sessions: sessions.clone(),
-            });
+    let installation = bootstrap_installation(
+        data,
+        state.as_deref(),
+        &stored,
+        &std::env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from),
+    )?;
     // The Mac node discards saved mesh state that another enrolment issued (#265, #325).
     #[cfg(all(target_os = "macos", feature = "plugin-mesh"))]
     let installation = Some(infraternal_plugin_mesh::node::Enrolment::new(
@@ -1231,6 +1235,32 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
         installation.as_ref(),
     )))
     .await
+}
+
+/// Recognize the SSH installer's reserved identity and session paths together.
+/// An explicit runtime directory also works for a standalone enrollment. The
+/// managed paths still require the installer's owner marker and rollback check
+/// under the runtime lock, including when the marker has gone missing.
+#[cfg(target_os = "linux")]
+fn bootstrap_installation(
+    data: &Path,
+    state: Option<&Path>,
+    identity: &StoredIdentity,
+    home: &Path,
+) -> io::Result<Option<infraternal_plugin_remote::uninstall::Context>> {
+    let managed = infraternal_plugin_remote::uninstall::installation(
+        &identity.host_id.simple().to_string(),
+        home,
+        identity.execution_uid,
+    );
+    match (
+        data == managed.data,
+        state == Some(managed.sessions.as_path()),
+    ) {
+        (true, true) => Ok(Some(managed)),
+        (false, false) => Ok(None),
+        _ => Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput)),
+    }
 }
 
 /// Durable record of the newest server leaf this enrollment accepted (#559).

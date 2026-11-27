@@ -876,6 +876,7 @@ pub(super) async fn run_observed(
     let mut cooling = false;
     // One line per minute at most, so a flapping link cannot flood the agent log.
     let notes = LinkNotes::new();
+    let https_notes = LinkNotes::new();
     loop {
         let attempt_started = tokio::time::Instant::now();
         // Reconnection itself never waits for a failed mesh probe. Once the
@@ -915,8 +916,15 @@ pub(super) async fn run_observed(
                     // wait for the next direct dial after this session ends
                     // (#146).
                     if identity.public_origin.is_some()
-                        && https_once(identity, &state, renewal, &registry, &connected, &notes)
-                            .await?
+                        && https_once(
+                            identity,
+                            &state,
+                            renewal,
+                            &registry,
+                            &connected,
+                            &https_notes,
+                        )
+                        .await?
                     {
                         registry.capabilities(0);
                     }
@@ -1120,7 +1128,7 @@ async fn https_once(
     registry.set_server_link(disconnected);
     if let Some(line) = notes.note(started, || {
         format!(
-            "Infraternal agent HTTPS server link closed (error {:?}); reconnecting",
+            "Infraternal agent HTTPS server link closed (error {:?}). If this keeps happening, ask the server administrator to check this machine's enrollment and the HTTPS link log. Reconnecting.",
             active.err().map(|error| error.kind())
         )
     }) {

@@ -303,9 +303,11 @@ async fn run_inner(
     // credentials temporarily prevent another connection attempt.
     #[cfg(target_os = "linux")]
     let lifetime = Mutex::new(None::<std::sync::Arc<std::fs::File>>);
+    let startup_notes = supervisor::LinkNotes::new();
     // The retry loop owns large QUIC/TLS state; keep that frame off the caller's stack.
     Box::pin(supervisor::run(|connected| {
         let service = &service;
+        let startup_notes = &startup_notes;
         #[cfg(target_os = "linux")]
         let lifetime = &lifetime;
         let state = state.clone();
@@ -352,7 +354,14 @@ async fn run_inner(
                 #[cfg(any(test, feature = "native-streams"))]
                 supplied,
             )
-            .await?;
+            .await
+            .inspect_err(|error| {
+                if let Some(line) = startup_notes.note(tokio::time::Instant::now(), || {
+                    startup_advice(error.kind(), installation.is_some()).to_owned()
+                }) {
+                    eprintln!("{line}");
+                }
+            })?;
             #[cfg(any(test, feature = "native-streams"))]
             let _availability = Availability(plugins.clone());
             #[cfg(any(test, feature = "native-streams"))]
@@ -392,6 +401,21 @@ async fn run_inner(
         }
     }))
     .await
+}
+
+/// Explain local startup failures without printing filesystem paths or adapter errors.
+fn startup_advice(kind: io::ErrorKind, managed: bool) -> &'static str {
+    match (kind, managed) {
+        (io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied, true) => {
+            "The infraternal agent could not verify its managed installation. Check that setup completed and start the installed service again."
+        }
+        (io::ErrorKind::AddrInUse | io::ErrorKind::WouldBlock, _) => {
+            "Another infraternal agent may be using this runtime directory. Check for a running service before starting another."
+        }
+        _ => {
+            "The infraternal agent could not start its local runtime. Check that the runtime directory exists or can be created, belongs to this account, and has mode 0700."
+        }
+    }
 }
 
 /// Keep the race in its own future. Its losing socket is dropped when this

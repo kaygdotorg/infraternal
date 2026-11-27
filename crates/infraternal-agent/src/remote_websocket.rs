@@ -323,20 +323,36 @@ pub async fn connect(
     let socket = upgraded(public_origin, https_root, https_system_roots)
         .await
         .map_err(preflight_io)?;
-    let config = remote_tls::client_config(identity, server.roots)?;
+    let config = remote_tls::client_config(identity, server.roots).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            "Check that this machine's saved enrollment is readable and belongs to this account.",
+        )
+    })?;
     let connection = remote_tls::dial_over(
         WebSocketCarrier::new(socket).into_carrier(),
         server.server_name,
         &config,
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            "The server could not verify the machine link, or the connection was interrupted. Ask the server administrator to check the enrollment and HTTPS link log.",
+        )
+    })?;
     // Dropping a refused connection closes it before any frame is sent.
     let leaf = connection
         .peer_leaf
         .as_ref()
         .and_then(|leaf| leaf.to_der().ok())
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-    server.floor.admit(&leaf)?;
+    server.floor.admit(&leaf).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            "The server offered an older certificate. Ask the server administrator to check the server's certificate and clock.",
+        )
+    })?;
     Ok(connection.channel)
 }
 
@@ -364,14 +380,29 @@ pub async fn preflight(
 
 /// The IO error a link attempt reports for a preflight-stage failure.
 fn preflight_io(error: PreflightFailure) -> io::Error {
-    let kind = match error {
-        PreflightFailure::InvalidOrigin => io::ErrorKind::InvalidInput,
-        PreflightFailure::Dns => io::ErrorKind::AddrNotAvailable,
-        PreflightFailure::Connect => io::ErrorKind::NotConnected,
-        PreflightFailure::Tls => io::ErrorKind::PermissionDenied,
-        PreflightFailure::Upgrade | PreflightFailure::Link => io::ErrorKind::InvalidData,
+    let (kind, advice) = match error {
+        PreflightFailure::InvalidOrigin => (
+            io::ErrorKind::InvalidInput,
+            "Check the server address used to enroll this machine.",
+        ),
+        PreflightFailure::Dns => (
+            io::ErrorKind::AddrNotAvailable,
+            "Check that this machine can resolve the server's name.",
+        ),
+        PreflightFailure::Connect => (
+            io::ErrorKind::NotConnected,
+            "Check that this machine can reach the server over HTTPS.",
+        ),
+        PreflightFailure::Tls => (
+            io::ErrorKind::PermissionDenied,
+            "Ask the server administrator to check the public HTTPS certificate and its chain.",
+        ),
+        PreflightFailure::Upgrade | PreflightFailure::Link => (
+            io::ErrorKind::InvalidData,
+            "Ask the server administrator to check that its HTTPS listener and proxy accept WebSocket upgrades at /remote/agent.",
+        ),
     };
-    io::Error::new(kind, "remote HTTPS agent link refused")
+    io::Error::new(kind, advice)
 }
 
 /// Dial the origin, complete the outer TLS session and the WebSocket upgrade.

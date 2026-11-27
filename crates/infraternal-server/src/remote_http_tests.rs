@@ -1113,6 +1113,96 @@ async fn approve_and_redeem_machine_join(
     .await
 }
 
+/// A browser-approved Linux user service can use its issued certificate on
+/// the HTTPS host link and reach the same online state the browser lists.
+#[tokio::test]
+async fn approved_rootless_machine_comes_online_over_https() {
+    use crate::{
+        remote_agent_http::tests::{HostLink, hello, route},
+        remote_runtime::RemoteHosts,
+    };
+    use infraternal_agent::remote_tls::Identity;
+    use std::time::Duration;
+
+    let material = crate::ca::tests::test_material();
+    let (app, auth, _, store, session) = device_app_with_ca(material.clone()).await;
+    let now = super::now().unwrap();
+    auth.set_test_http_time(now);
+    let host = Uuid::new_v4();
+    let key = PKey::generate_ed25519().unwrap();
+    let approved =
+        approve_and_redeem_machine_join(&app, &auth, &session, host, ("user", 1001), &key, now)
+            .await;
+    assert_eq!(approved.status(), StatusCode::OK);
+    let invitation: JoinInvitation =
+        serde_json::from_slice(&approved.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        (invitation.mode, invitation.execution_uid),
+        (Mode::Rootless, 1001)
+    );
+    let joined = request(
+        &app,
+        "/remote/join",
+        json!({"host_id": host, "mode": "rootless", "token": invitation.token,
+               "csr_der": B64.encode(csr(&key))}),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(joined.status(), StatusCode::OK);
+    let joined: JoinResponse =
+        serde_json::from_slice(&joined.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let identity = Identity {
+        certificate: openssl::x509::X509::from_der(&B64.decode(joined.certificate_der).unwrap())
+            .unwrap(),
+        key,
+    };
+
+    let root = material.issuer().clone();
+    let ca = crate::ca::CertificateAuthority::from_material(material).unwrap();
+    let server_key = PKey::generate_ed25519().unwrap();
+    let server = Identity {
+        certificate: ca
+            .sign_server("localhost", &server_key, now - 5, now + 60)
+            .unwrap(),
+        key: server_key,
+    };
+    let hosts = RemoteHosts::default();
+    let route = route(
+        store,
+        hosts.clone(),
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        Arc::new(crate::remote_admission::SourceSlots::new(1)),
+        &server,
+        &root,
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut link = HostLink::dial(route.endpoint, &identity, &root)
+            .await
+            .unwrap();
+        link.send(&hello("approved Linux user service"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            link.next().await.unwrap().frame,
+            infraternal_protocol::Frame::Hello { .. }
+        ));
+        link.send(&infraternal_protocol::Frame::Event {
+            sub_id: 0,
+            event_json: br#"{"type":"terminal.sessions.snapshot","session_ids":[]}"#,
+        })
+        .await
+        .unwrap();
+        while !hosts.online(host).await {
+            // sleep: wait for the server actor to publish its first inventory snapshot.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the approved rootless host should appear online within three seconds");
+}
+
 /// #559 F1, for a host that a device-code approval itself created: after the
 /// host joins and is promoted to root (which deletes its join-token row), a
 /// later approval naming the same id must not get a receipt. Only the
@@ -1269,6 +1359,13 @@ async fn a_promoted_device_approved_host_refuses_a_later_approval_but_rejoins_by
 
 /// The router and stores a device join runs against, with the CA unlocked.
 async fn device_app() -> (Router, Auth, SqlitePool, EnrollmentStore, String) {
+    device_app_with_ca(crate::ca::tests::test_material()).await
+}
+
+/// Build the device-code enrollment fixture with a caller-owned issuer for link tests.
+async fn device_app_with_ca(
+    material: crate::ca::CaMaterial,
+) -> (Router, Auth, SqlitePool, EnrollmentStore, String) {
     let (store, pool, _) = crate::enrollment::authority::tests::enrolled().await;
     let auth = Auth::new(
         pool.clone(),
@@ -1278,7 +1375,6 @@ async fn device_app() -> (Router, Auth, SqlitePool, EnrollmentStore, String) {
     .await
     .unwrap();
     let token = session(&pool).await;
-    let material = crate::ca::tests::test_material();
     let source = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
         material.issuer().clone(),
     ));

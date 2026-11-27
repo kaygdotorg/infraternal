@@ -1338,7 +1338,8 @@ fn map_remote_failure(error: &io::Error) -> Failure {
         Some(
             crate::remote::Failure::Refused
             | crate::remote::Failure::IdentityMismatch
-            | crate::remote::Failure::SharedFile,
+            | crate::remote::Failure::SharedFile
+            | crate::remote::Failure::ManagedPaths,
         ) => Failure::Permission,
     }
 }

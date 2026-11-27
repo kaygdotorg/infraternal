@@ -169,14 +169,15 @@ struct Api {
     sources: Arc<crate::remote_admission::SourceSlots>,
 }
 
-fn trace_test_phase<T>(phase: &'static str, result: io::Result<T>) -> io::Result<T> {
-    #[cfg(test)]
-    match &result {
-        Ok(_) => eprintln!("remote agent HTTPS phase={phase} complete"),
-        Err(error) => eprintln!("remote agent HTTPS phase={phase} error={error:?}"),
-    }
-    let _ = phase;
-    result
+/// Record the refusing stage using only fixed text and the error kind. These
+/// errors can come from unauthenticated clients and must never print credentials.
+fn admission_phase<T>(phase: &'static str, result: io::Result<T>) -> io::Result<T> {
+    result.inspect_err(|error| {
+        eprintln!(
+            "Infraternal agent HTTPS link refused during {phase} ({:?})",
+            error.kind()
+        );
+    })
 }
 
 /// Add the agent path only when D168 enrollment is configured for this runtime.
@@ -230,9 +231,7 @@ async fn upgrade(State(api): State<Api>, mut request: Request) -> Response {
         let (budgeted, lift) = ProofBudget::new(TokioIo::new(upgraded), PROOF_READ_BUDGET);
         let socket =
             WebSocketStream::from_raw_socket(budgeted, Role::Server, Some(carrier_config())).await;
-        if let Err(error) = admit(socket, lift, api, address, source, permit).await {
-            eprintln!("Infraternal agent HTTPS link ended ({:?})", error.kind());
-        }
+        let _ = admit(socket, lift, api, address, source, permit).await;
     });
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
@@ -281,34 +280,37 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     // The acceptor current now, as on the TCP listener: a rotated leaf
     // applies from the next handshake (#559). Before the listeners start
     // there is no leaf to serve, so nothing can be admitted.
-    let tls = api
-        .hosts
-        .current_acceptor()
-        .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
-    let connection = trace_test_phase(
-        "tls",
+    let tls = admission_phase(
+        "server TLS setup",
+        api.hosts
+            .current_acceptor()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected)),
+    )?;
+    let connection = admission_phase(
+        "mutual TLS",
         remote_tls::accept_over(WebSocketCarrier::new(socket).into_carrier(), &tls).await,
     )?;
-    let authority = trace_test_phase(
-        "host-ledger",
+    let authority = admission_phase(
+        "enrolled certificate lookup",
         tokio::time::timeout(
             HANDSHAKE,
             AuthorityGuard::admit_transport(api.store.clone(), connection.peer_fingerprint),
         )
         .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))
+        .and_then(std::convert::identity),
     )?;
     // The peer holds an enrolled host key: from here it may send full frames.
     lift.lift();
-    let link = trace_test_phase(
-        "protocol-greeting",
+    let link = admission_phase(
+        "host greeting",
         crate::remote_link::RemoteLink::tcp_admitted(connection.channel, None).await,
     )?;
     // Proof and Hello are validated. Cleanup has its own bounded per-host
     // lane, so neither its queue nor its durable receipt may hold handshake slots.
     drop((source, permit));
-    trace_test_phase(
-        "host-admission",
+    admission_phase(
+        "host registration",
         api.hosts
             .admit_observed(authority, link, Some(address))
             .await,

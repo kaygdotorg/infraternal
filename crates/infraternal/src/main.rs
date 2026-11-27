@@ -3340,7 +3340,8 @@ fn run_remote_agent(
                     Some(
                         remote::Failure::Refused
                         | remote::Failure::IdentityMismatch
-                        | remote::Failure::SharedFile,
+                        | remote::Failure::SharedFile
+                        | remote::Failure::ManagedPaths,
                     )
                     | None => "REFUSED",
                 };
@@ -3449,6 +3450,7 @@ fn run_remote_agent(
                         Exit::NotAllowed
                     }
                     Some(remote::Failure::Dns(_) | remote::Failure::Connect) => Exit::Unreachable,
+                    Some(remote::Failure::ManagedPaths) => Exit::Usage,
                     None if remote::mesh_restore_failure(error).is_some() => Exit::NotAllowed,
                     Some(
                         remote::Failure::Refused

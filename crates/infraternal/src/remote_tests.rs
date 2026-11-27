@@ -501,6 +501,60 @@ fn self_signed(key: &PKey<openssl::pkey::Private>) -> X509 {
     certificate.build()
 }
 
+/// Starting a manually enrolled Linux host with an explicit runtime directory
+/// acquires the ordinary lifetime lock without an SSH installer owner file.
+/// The reserved SSH layout keeps its owner and rollback gates.
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_rootless_runtime_does_not_require_ssh_installation() {
+    use infraternal_plugin_remote::runtime_lock;
+
+    let home = Directory::new();
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let base = home.0.join("manual");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&base)
+        .unwrap();
+    let data = base.join("agent");
+    let state = base.join("state");
+    let identity = StoredIdentity {
+        host_id: uuid::Uuid::new_v4(),
+        execution_uid: uid,
+        endpoint: None,
+        server_name: "localhost".into(),
+        public_origin: Some("https://localhost".into()),
+        https_der: None,
+        https_system_roots: false,
+        ca_der: String::new(),
+        certificate_der: String::new(),
+        key_der: Zeroizing::new(String::new()),
+        identity_rotation: None,
+        completed_identity_rotation: None,
+    };
+    assert!(
+        bootstrap_installation(&data, Some(&state), &identity, &home.0)
+            .unwrap()
+            .is_none()
+    );
+    let _runtime = runtime_lock::acquire(&state).unwrap();
+    assert!(state.join(runtime_lock::LOCK).is_file());
+    assert!(!base.join(".bootstrap-owner").exists());
+
+    let plan = infraternal_plugin_remote::uninstall::installation(
+        &identity.host_id.simple().to_string(),
+        &home.0,
+        uid,
+    );
+    assert!(
+        bootstrap_installation(&plan.data, Some(&plan.sessions), &identity, &home.0)
+            .unwrap()
+            .is_some()
+    );
+    assert!(bootstrap_installation(&data, Some(&plan.sessions), &identity, &home.0).is_err());
+    assert!(bootstrap_installation(&plan.data, Some(&state), &identity, &home.0).is_err());
+}
+
 /// Build a disposable CA certificate that OpenSSL can accept when an environment path is trusted.
 fn environment_ca(key: &PKey<openssl::pkey::Private>) -> X509 {
     let mut certificate = X509::builder().unwrap();
