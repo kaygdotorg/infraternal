@@ -2312,9 +2312,11 @@ mod tests {
             io::ErrorKind::NotFound
         );
         let after = serde_json::to_string(&table_json(&nft, TABLE)).expect("table JSON");
-        assert!(after.contains(&removed.ipv4.to_string()));
-        assert!(!after.contains(&added4.to_string()));
-        assert!(!after.contains(&added6.to_string()));
+        // Check the quoted JSON element so an address that shares its prefix cannot match.
+        let element = |address: std::net::IpAddr| format!("\"{address}\"");
+        assert!(after.contains(&element(removed.ipv4.into())));
+        assert!(!after.contains(&element(added4.into())));
+        assert!(!after.contains(&element(added6.into())));
 
         run(
             &nft,
@@ -2337,9 +2339,9 @@ mod tests {
             .install_kernel_guard(&config, &[], &ingress)
             .expect("recover with full guard");
         let recovered = serde_json::to_string(&table_json(&nft, TABLE)).expect("table JSON");
-        assert!(recovered.contains(&added4.to_string()));
-        assert!(recovered.contains(&added6.to_string()));
-        assert!(!recovered.contains(&removed.ipv6.to_string()));
+        assert!(recovered.contains(&element(added4.into())));
+        assert!(recovered.contains(&element(added6.into())));
+        assert!(!recovered.contains(&element(removed.ipv6.into())));
     }
     /// First adoption replaces an unmarked product-owned mesh table safely.
     #[test]
