@@ -1407,15 +1407,22 @@ impl Node {
         }
     }
 
-    /// Read the actual engine membership so reconciliation can retire orphan keys.
-    fn installed_peer_keys(&self) -> io::Result<Vec<crate::policy::model::PublicKey>> {
+    /// Find engine identities that are absent from the validated snapshot. The retained kernel
+    /// device can hold orphaned keys after a crash, so it still needs an authoritative read.
+    fn retired_peer_keys(
+        &self,
+        desired: BTreeSet<crate::policy::model::PublicKey>,
+    ) -> io::Result<Vec<crate::policy::model::PublicKey>> {
         match self.engine_kind {
-            EngineKind::Kernel => Ok(Device::counters()?.into_keys().collect()),
+            EngineKind::Kernel => Ok(Device::counters()?
+                .into_keys()
+                .filter(|key| !desired.contains(key))
+                .collect()),
             EngineKind::GotaTun => self
                 .gotatun
                 .as_ref()
                 .ok_or(io::ErrorKind::NotConnected)?
-                .peer_keys(),
+                .retired_peer_keys(desired),
         }
     }
 
@@ -3498,10 +3505,14 @@ impl Node {
     }
     /// Check complete peer identities and address ownership before any destructive reset.
     ///
-    /// Staging checks each chunk's headers; these cross-peer checks need the assembled snapshot.
+    /// Check the assembled snapshot and return its complete set of current and overlap keys.
+    /// Staging checks each chunk's headers separately.
     /// # Errors
     /// Refuses address changes without overlap or colliding peer keys and addresses.
-    fn validate_snapshot(&self, config: &Config) -> io::Result<()> {
+    fn validate_snapshot(
+        &self,
+        config: &Config,
+    ) -> io::Result<BTreeSet<crate::policy::model::PublicKey>> {
         if self
             .config
             .as_ref()
@@ -3541,7 +3552,7 @@ impl Node {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         }
-        Ok(())
+        Ok(keys)
     }
     /// Keep the apply/fence/rollback transaction and its failure ordering visible together.
     fn apply_transaction(
@@ -3554,7 +3565,7 @@ impl Node {
         let dns_records = crate::dns::Records::from_config(&config)?;
         #[cfg(feature = "cutoff-measure")]
         let validation = crate::cutoff_measure::Stage::new(config.node, config.version, "validate");
-        self.validate_snapshot(&config)?;
+        let desired_keys = self.validate_snapshot(&config)?;
         let mut packet_policy = if self.engine_kind == EngineKind::GotaTun {
             self.gotatun
                 .as_ref()
@@ -3747,19 +3758,7 @@ impl Node {
             })
             .map(|(_, peer)| peer.peer.clone())
             .collect();
-        // Kernel state can be newer than the saved public snapshot after a crash.
-        // Retire orphan keys as well as keys removed from the retained configuration.
-        let desired: std::collections::BTreeSet<_> = config
-            .peers
-            .values()
-            .flat_map(|peer| [Some(peer.peer.key), peer.peer.previous_key])
-            .flatten()
-            .collect();
-        let retired_keys: Vec<_> = self
-            .installed_peer_keys()?
-            .into_iter()
-            .filter(|key| !desired.contains(key))
-            .collect();
+        let retired_keys = self.retired_peer_keys(desired_keys)?;
         let mut route_overrides_to_clear: BTreeSet<_> = retired_keys.iter().copied().collect();
         if let Some(old) = &self.config {
             for (node, peer) in &config.peers {
@@ -3784,7 +3783,7 @@ impl Node {
                     && old.peers.len() == config.peers.len()
             })
         {
-            // Route validation and the actual key inventory above still run.
+            // Route validation and the check for retired identities above still run.
             // Only access changes remain. Keep the small firewall transaction, but
             // still rederive peer route budgets because their underlay can change
             // independently of the accepted peer snapshot.
@@ -3808,11 +3807,21 @@ impl Node {
             // Networks behind a router peer are part of its allowed IPs (D197 M3), so a change
             // there reconfigures the engine as well.
             let engine_peers_changed = self.engine_kind == EngineKind::GotaTun
-                && self.config.as_ref().is_none_or(|old| {
-                    crate::gotatun_node::peer_keys_with_network_access(old)
-                        != crate::gotatun_node::peer_keys_with_network_access(&config)
-                        || crate::gotatun_node::networks_behind_peers(old)
-                            != crate::gotatun_node::networks_behind_peers(&config)
+                && self.config.as_ref().is_some_and(|old| {
+                    // Both maps have the same nodes and identities on this path. Compare
+                    // their access and allowed networks in order, without rebuilding key sets.
+                    old.peers
+                        .values()
+                        .zip(config.peers.values())
+                        .any(|(old, new)| {
+                            old.has_network_access() != new.has_network_access()
+                                || !old
+                                    .networks
+                                    .through
+                                    .iter()
+                                    .map(|route| route.network)
+                                    .eq(new.networks.through.iter().map(|route| route.network))
+                        })
                 });
             // Undo this transaction's packet-path changes: the old grants, and the old engine
             // peers when this change added or removed some.

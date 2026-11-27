@@ -431,15 +431,22 @@ fn random_snapshot_sequences_converge_to_a_full_apply() {
                     .join("; ")
             };
             version += 1;
-            deliver(
-                &mut node,
-                &snapshot(identity.public_key, &keys, &peers, version),
-            );
-            let installed: BTreeSet<_> = node.installed_peer_keys().unwrap().into_iter().collect();
+            let next = snapshot(identity.public_key, &keys, &peers, version);
+            deliver(&mut node, &next);
+            let installed: BTreeSet<_> = node
+                .retired_peer_keys(BTreeSet::new())
+                .unwrap()
+                .into_iter()
+                .collect();
             assert_eq!(
                 installed,
                 node.counters().unwrap().into_keys().collect(),
                 "key inventory at seed {seed} step {step}: {change}"
+            );
+            assert_eq!(
+                installed,
+                crate::gotatun_node::peer_keys_with_network_access(&next),
+                "configured keys at seed {seed} step {step}: {change}"
             );
             assert_matches_full_apply(&mut node, &format!("seed {seed} step {step}: {change}"));
         }

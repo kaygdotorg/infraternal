@@ -305,8 +305,13 @@ enum WorkerCommand {
         reply: sync::SyncSender<io::Result<()>>,
     },
     Counters(sync::SyncSender<io::Result<CounterMap>>),
-    /// Read the installed keys for reconciliation without touching per-peer statistics.
-    PeerKeys(sync::SyncSender<Vec<PublicKey>>),
+    /// Return installed identities outside the next snapshot, including rotation aliases.
+    RetiredPeerKeys {
+        /// All identities the next snapshot still knows, whether admitted or denied.
+        desired: BTreeSet<PublicKey>,
+        /// Identities that still exist in the workers but were removed by the coordinator.
+        reply: sync::SyncSender<Vec<PublicKey>>,
+    },
     #[cfg(feature = "relay")]
     PrepareHandshake {
         key: PublicKey,
@@ -465,6 +470,7 @@ impl Engine {
                 }
                 let state = RuntimeState {
                     tun: Some(tun),
+                    installed_keys: config.as_ref().map(admitted_peer_keys).unwrap_or_default(),
                     device,
                     handshakes: JoinSet::new(),
                     pending,
@@ -635,13 +641,16 @@ impl Engine {
         result.recv().map_err(|_| io::ErrorKind::BrokenPipe)?
     }
 
-    /// Read actual device membership, including either key of a rotating peer.
+    /// Return only installed identities absent from the next snapshot.
     /// # Errors
     /// Reports a stopped worker.
-    pub(crate) fn peer_keys(&self) -> io::Result<Vec<PublicKey>> {
+    pub(crate) fn retired_peer_keys(
+        &self,
+        desired: BTreeSet<PublicKey>,
+    ) -> io::Result<Vec<PublicKey>> {
         let (reply, result) = sync::sync_channel(1);
         self.commands
-            .send(WorkerCommand::PeerKeys(reply))
+            .send(WorkerCommand::RetiredPeerKeys { desired, reply })
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         result.recv().map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
@@ -877,6 +886,9 @@ struct RuntimeState {
     /// Shared only with forced-handshake tasks, which `stop` ends before stopping the device.
     /// Device operations take `GotaTun`'s own lock briefly; no command waits on a session.
     device: Option<Arc<GotaDevice>>,
+    /// The worker owns every membership change. Update this alongside device writes and clear it
+    /// when the device stops, so reconciliation never has to take a packet worker's device lock.
+    installed_keys: BTreeSet<PublicKey>,
     handshakes: JoinSet<()>,
     /// Kept for the worker's life: a device that stopped on a fatal error is rebuilt from it.
     /// The live device holds its own copy of the key; `stop` drops this one (zeroized on drop).
@@ -1004,8 +1016,8 @@ async fn run_worker(
                 Some(WorkerCommand::SetOwner { owner, reply }) => {
                     let _ = reply.send(state.set_owner(owner));
                 }
-                Some(WorkerCommand::PeerKeys(reply)) => {
-                    let _ = reply.send(state.peer_keys().await);
+                Some(WorkerCommand::RetiredPeerKeys { desired, reply }) => {
+                    let _ = reply.send(state.installed_keys.difference(&desired).copied().collect());
                 }
                 Some(WorkerCommand::Counters(reply)) => {
                     let _ = reply.send(state.counters().await);
@@ -1248,6 +1260,10 @@ impl RuntimeState {
     /// configuration says; only the address the next packet goes to changes. Check a candidate
     /// inside an approved subnet against its current kernel route before installing it.
     async fn set_endpoint(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
+        // A late walk or relay callback must not recreate an identity removed by apply.
+        if !self.installed_keys.contains(&key) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         let address = endpoint.ip().to_canonical();
         if self.config.as_ref().is_some_and(|config| {
             config.peers.values().any(|peer| {
@@ -1422,6 +1438,10 @@ impl RuntimeState {
     /// Prepare a peer for relayed traffic while preserving any session it already established.
     #[cfg(feature = "relay")]
     async fn prepare_handshake(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
+        // Resetting a handshake rewrites the peer; only currently admitted identities may move.
+        if !self.installed_keys.contains(&key) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         // From here the relay owns this peer's address: no walk moves it (J699 P3-1).
         self.walks.abandon(key);
         self.relayed.insert(key, endpoint);
@@ -1466,9 +1486,9 @@ impl RuntimeState {
     /// Point `key` at a relay `endpoint` and start a handshake through it at once.
     #[cfg(feature = "relay")]
     async fn force_handshake(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
+        self.set_endpoint(key, endpoint).await?;
         self.walks.abandon(key);
         self.relayed.insert(key, endpoint);
-        self.set_endpoint(key, endpoint).await?;
         self.initiate(key)
     }
 
@@ -1544,6 +1564,7 @@ impl RuntimeState {
         )
         .await?;
         self.device = Some(Arc::new(device));
+        self.installed_keys = admitted_peer_keys(config);
         self.restart_at = None;
         if self.health.stopped.swap(false, Ordering::Relaxed) {
             self.health.restarts.fetch_add(1, Ordering::Relaxed);
@@ -1558,6 +1579,7 @@ impl RuntimeState {
         if let Some(device) = self.device.take().and_then(Arc::into_inner) {
             device.stop().await;
         }
+        self.installed_keys.clear();
         self.health.stopped.store(true, Ordering::Relaxed);
         self.restart_at = Some(Instant::now() + RESTART_DELAY);
     }
@@ -1598,13 +1620,7 @@ impl RuntimeState {
             self.config = Some(config);
             return Ok(self.info.clone());
         }
-        let desired = peer_keys_with_network_access(&config);
         let admitted_peers = admitted_peer_keys(&config);
-        let previous_admitted = self
-            .config
-            .as_ref()
-            .map(admitted_peer_keys)
-            .unwrap_or_default();
         let admission = Arc::clone(
             &self
                 .pending
@@ -1670,15 +1686,14 @@ impl RuntimeState {
             .map(|(_, policy)| active_peer_key(&policy.peer))
             .filter(|key| !kept.contains(key))
             .collect();
-        let previous_keys = self
-            .config
-            .as_ref()
-            .map(peer_keys_with_network_access)
-            .unwrap_or_default();
-        let retired: Vec<_> = previous_keys
-            .difference(&desired)
+        let retired: Vec<_> = self
+            .installed_keys
+            .difference(&admitted_peers)
             .copied()
-            .map(|key| X25519PublicKey::from(key.0))
+            .collect();
+        let added: Vec<_> = admitted_peers
+            .difference(&self.installed_keys)
+            .copied()
             .collect();
         // Keep the larger link limit until the caller has replaced the peer route metrics.
         self.update_mtu(previous_mtu.max(mtu))?;
@@ -1687,9 +1702,9 @@ impl RuntimeState {
         // simultaneous initiation (#605). Existing peers stay admitted until the device write
         // succeeds, and a failed write restores the previous admission set.
         let mut pre_admitted = false;
-        if !admitted_peers.is_subset(&previous_admitted) {
+        if !added.is_empty() {
             let mut guard = admission.write().await;
-            guard.set_peers(previous_admitted.union(&admitted_peers).copied());
+            guard.set_peers(self.installed_keys.iter().chain(&added).copied());
             drop(guard);
             pre_admitted = true;
         }
@@ -1703,7 +1718,7 @@ impl RuntimeState {
                 .write(async |device| {
                     device.add_or_update_peers(changed).await;
                     for key in &retired {
-                        device.remove_peer(key).await;
+                        device.remove_peer(&X25519PublicKey::from(key.0)).await;
                     }
                 })
                 .await
@@ -1711,7 +1726,7 @@ impl RuntimeState {
             {
                 if pre_admitted {
                     let mut guard = admission.write().await;
-                    guard.set_peers(previous_admitted);
+                    guard.set_peers(self.installed_keys.iter().copied());
                 }
                 let _ = self.update_mtu(previous_mtu);
                 return Err(error);
@@ -1728,6 +1743,10 @@ impl RuntimeState {
         guard.set_peers(admitted_peers);
         guard.set_configured_endpoints(configured_endpoints);
         drop(guard);
+        for key in retired {
+            self.installed_keys.remove(&key);
+        }
+        self.installed_keys.extend(added);
         self.config = Some(config);
         let _ = self.rehandshake_all(readdressed);
         Ok(self.info.clone())
@@ -1744,20 +1763,6 @@ impl RuntimeState {
             .as_ref()
             .ok_or(io::ErrorKind::NotConnected)?
             .set_mtu(mtu)
-    }
-
-    /// List the live device's keys. A worker waiting to rebuild has no installed peers.
-    async fn peer_keys(&self) -> Vec<PublicKey> {
-        let Some(device) = self.device.as_ref() else {
-            return Vec::new();
-        };
-        device
-            .read(async |read| {
-                read.peer_keys()
-                    .map(|key| PublicKey(*key.as_bytes()))
-                    .collect()
-            })
-            .await
     }
 
     async fn counters(&self) -> io::Result<CounterMap> {
@@ -1801,6 +1806,7 @@ impl RuntimeState {
         if let Some(device) = self.device.take().and_then(Arc::into_inner) {
             device.stop().await;
         }
+        self.installed_keys.clear();
         self.pending.take();
         self.tun.take();
         self.config = None;
@@ -2128,28 +2134,6 @@ pub(crate) fn peer_keys_with_network_access(config: &Config) -> BTreeSet<PublicK
         .values()
         .filter(|peer| peer.has_network_access())
         .flat_map(policy_keys)
-        .collect()
-}
-
-/// The networks each router peer carries in its allowed IPs (D197 M3), so a change to them
-/// reconfigures the device even when the set of installed peers stays the same.
-pub(crate) fn networks_behind_peers(
-    config: &Config,
-) -> BTreeMap<crate::policy::model::NodeId, Vec<infraternal_mesh::networks::Network>> {
-    config
-        .peers
-        .iter()
-        .filter(|(_, peer)| !peer.networks.through.is_empty())
-        .map(|(id, peer)| {
-            (
-                *id,
-                peer.networks
-                    .through
-                    .iter()
-                    .map(|network| network.network)
-                    .collect(),
-            )
-        })
         .collect()
 }
 
@@ -2685,6 +2669,7 @@ mod tests {
         .expect("device");
         let state = RuntimeState {
             tun: Some(tun),
+            installed_keys: admitted_peer_keys(&config),
             device: Some(Arc::new(device)),
             handshakes: tokio::task::JoinSet::new(),
             pending: Some(PendingDevice {
@@ -2837,6 +2822,7 @@ mod tests {
         .expect("device");
         let state = RuntimeState {
             tun: Some(tun),
+            installed_keys: admitted_peer_keys(&config),
             device: Some(Arc::new(device)),
             handshakes: tokio::task::JoinSet::new(),
             pending: Some(PendingDevice {
@@ -3089,6 +3075,7 @@ mod tests {
             .expect("device");
             let state = RuntimeState {
                 tun: Some(tun),
+                installed_keys: admitted_peer_keys(&config),
                 device: Some(Arc::new(device)),
                 handshakes: tokio::task::JoinSet::new(),
                 pending: Some(PendingDevice {
@@ -3247,6 +3234,7 @@ mod tests {
         .expect("device");
         let state = RuntimeState {
             tun: Some(tun),
+            installed_keys: admitted_peer_keys(&config),
             device: Some(Arc::new(device)),
             handshakes: tokio::task::JoinSet::new(),
             pending: Some(PendingDevice {
