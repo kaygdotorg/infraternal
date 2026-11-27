@@ -14,7 +14,9 @@ The owner decides whether to amend D18. D395 still governs install paths.
 On Linux, `infraternal up` installs the machine service. Per-user installs
 use their existing enrollment paths. A test server running under a regular
 account with private data, such as those on compute01, can run beside the
-machine service. The system installer checks its own destinations, the system
+machine service. A user with their own enrollment can also run the system
+installer. The system enrollment key stays in memory until the privileged
+installer receives it. The system installer checks its own destinations, the system
 service and existing root infraternal agents. When checking a running
 process, it uses the kernel's executable identity and effective UID. For the
 server's data path, relative paths are interpreted against its working

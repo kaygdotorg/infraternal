@@ -346,11 +346,29 @@ pub(crate) async fn prepare_join_key(origin: &str, data: &Path) -> io::Result<[u
     prepared_key_digest(data)
 }
 
-/// Prepare a new machine key without reusing this user's existing agent identity.
+/// Prepare a macOS machine key without reusing this user's existing infraternal agent identity.
+#[cfg(all(machine_up, target_os = "macos"))]
 pub(crate) async fn prepare_machine_join_key(origin: &str, data: &Path) -> io::Result<[u8; 32]> {
     preflight(origin, None, true).await?;
     prepare(data).map_err(|error| local_state(error.kind()))?;
     prepared_key_digest(data).map_err(|error| local_state(error.kind()))
+}
+
+/// Verify the Linux approval route and generate a key that never enters the user's data directory.
+#[cfg(all(machine_up, target_os = "linux"))]
+pub(crate) async fn prepare_system_join_key(
+    origin: &str,
+) -> io::Result<([u8; 32], Zeroizing<Vec<u8>>)> {
+    preflight(origin, None, true).await?;
+    let key = PKey::generate_ed25519().map_err(|_| local_state(io::ErrorKind::Other))?;
+    let public = key
+        .raw_public_key()
+        .map_err(|_| local_state(io::ErrorKind::Other))?;
+    let pkcs8 = key
+        .private_key_to_pkcs8()
+        .map(Zeroizing::new)
+        .map_err(|_| local_state(io::ErrorKind::Other))?;
+    Ok((openssl::sha::sha256(&public), pkcs8))
 }
 
 fn join_csr_der(key: &PKey<openssl::pkey::Private>) -> io::Result<String> {
@@ -374,6 +392,7 @@ fn prepared_key_digest(data: &Path) -> io::Result<[u8; 32]> {
 }
 
 /// Read the prepared private key only for a private, bounded handoff to the root helper.
+#[cfg(any(test, all(machine_up, target_os = "macos")))]
 pub(crate) fn prepared_join_key_pkcs8(data: &Path) -> io::Result<Zeroizing<Vec<u8>>> {
     let key = prepared_key(data)?;
     key.private_key_to_pkcs8()
@@ -382,6 +401,7 @@ pub(crate) fn prepared_join_key_pkcs8(data: &Path) -> io::Result<Zeroizing<Vec<u
 }
 
 /// Remove the user's pending key after the root-owned identity has been published.
+#[cfg(any(test, all(machine_up, target_os = "macos")))]
 pub(crate) fn retire_prepared_join_key(data: &Path) -> io::Result<()> {
     retire_pending_key(data)
 }

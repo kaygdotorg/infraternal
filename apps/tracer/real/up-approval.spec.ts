@@ -74,7 +74,11 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   let inspectedResponse: import("playwright/test").Response | undefined;
   // `up` runs in the private root (paths below are as it sees them); /infraternal is server.binary.
   const dataHome = join(root, "home/up/data");
-  await mkdir(dataHome, { recursive: true, mode: 0o700 });
+  const userData = join(dataHome, "infraternal/agent");
+  const userIdentity = join(userData, "identity.json");
+  const userIdentityFixture = '{"fixture":"existing per-user identity"}\n';
+  await mkdir(userData, { recursive: true, mode: 0o700 });
+  await writeFile(userIdentity, userIdentityFixture, { mode: 0o600 });
   await writeFile(sudoCalls, "");
   await writeFile(helperOutput, "");
 
@@ -267,7 +271,8 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   const unit = await readFile("/etc/systemd/system/infraternal-agent.service", "utf8");
   expect(unit).toContain(`ExecStart=${SERVICE_BINARY} agent run --data /var/lib/infraternal/agent`);
   await access("/var/lib/infraternal/agent/identity.json");
-  await expect(access(join(dataHome, "infraternal/agent/join-key.pk8"))).rejects.toThrow();
+  expect(await readFile(userIdentity, "utf8")).toBe(userIdentityFixture);
+  await expect(access(join(userData, "join-key.pk8"))).rejects.toThrow();
 });
 
 async function enrolOwner(target: Page): Promise<void> {

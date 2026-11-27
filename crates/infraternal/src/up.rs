@@ -304,8 +304,10 @@ impl Drop for ApprovedInvitation {
 /// preparation and [`take_join_key`]. A failure in that short window deletes
 /// it on return or unwind (#263, J134 P3-5). A signal does not run `Drop`, so
 /// the copy must not outlive that window: see [`take_join_key`].
+#[cfg(any(target_os = "macos", test))]
 struct PendingKeyCopy<'a>(&'a Path);
 
+#[cfg(any(target_os = "macos", test))]
 impl Drop for PendingKeyCopy<'_> {
     fn drop(&mut self) {
         // Best effort; take_join_key has normally removed it already.
@@ -320,6 +322,7 @@ impl Drop for PendingKeyCopy<'_> {
 /// (#263, J145 P3-1). A retry needs a new approval anyway, so it gets a new
 /// key. Rejected: a signal handler that deletes the file, which adds async
 /// signal-safety and still loses to SIGKILL.
+#[cfg(any(target_os = "macos", test))]
 fn take_join_key(data: &Path) -> Result<Zeroizing<Vec<u8>>, Failure> {
     let key = crate::remote::prepared_join_key_pkcs8(data).map_err(|_| Failure::LocalState)?;
     crate::remote::retire_prepared_join_key(data).map_err(|_| Failure::LocalState)?;
@@ -394,28 +397,38 @@ pub(crate) fn run(
     }
     let hostname = local_hostname();
     let host_id = uuid::Uuid::new_v4();
-    let Ok(data) = crate::remote::default_data() else {
-        return fail(json_output, Failure::LocalState);
-    };
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
         return fail(json_output, Failure::Runtime);
     };
-    let key_digest = match runtime.block_on(crate::remote::prepare_machine_join_key(&origin, &data))
-    {
-        Ok(digest) => digest,
-        Err(error) => return fail(json_output, map_remote_failure(&error)),
+    #[cfg(target_os = "linux")]
+    let (key_digest, key_pkcs8) =
+        match runtime.block_on(crate::remote::prepare_system_join_key(&origin)) {
+            Ok(key) => key,
+            Err(error) => return fail(json_output, map_remote_failure(&error)),
+        };
+    #[cfg(target_os = "macos")]
+    let (key_digest, key_pkcs8) = {
+        let Ok(data) = crate::remote::default_data() else {
+            return fail(json_output, Failure::LocalState);
+        };
+        let digest = match runtime.block_on(crate::remote::prepare_machine_join_key(&origin, &data))
+        {
+            Ok(digest) => digest,
+            Err(error) => return fail(json_output, map_remote_failure(&error)),
+        };
+        let _key_copy = PendingKeyCopy(&data);
+        let key = match take_join_key(&data) {
+            Ok(key) => key,
+            Err(failure) => return fail(json_output, failure),
+        };
+        if crate::remote::key_digest_from_pkcs8(&key).ok() != Some(digest) {
+            return fail(json_output, Failure::LocalState);
+        }
+        (digest, key)
     };
-    let _key_copy = PendingKeyCopy(&data);
-    let key_pkcs8 = match take_join_key(&data) {
-        Ok(key) => key,
-        Err(failure) => return fail(json_output, failure),
-    };
-    if crate::remote::key_digest_from_pkcs8(&key_pkcs8).ok() != Some(key_digest) {
-        return fail(json_output, Failure::LocalState);
-    }
     let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(key_digest));
     let Some(short_key) = machine_key_short(&fingerprint) else {
         return fail(json_output, Failure::Failed);
@@ -1173,10 +1186,9 @@ fn parse_result_marker(output: &[u8]) -> Option<u8> {
 /// repeating the pass it just made.
 fn install_preflight() -> Result<Preflighted, Failure> {
     #[cfg(target_os = "linux")]
-    let system = install::preflight(Path::new("/"), 0);
+    let result = install::preflight(Path::new("/"), 0);
     #[cfg(target_os = "macos")]
-    let system = macos::preflight();
-    let result = system.and_then(|accepted| {
+    let result = macos::preflight().and_then(|accepted| {
         if let Ok(data) = crate::remote::default_data() {
             match fs::symlink_metadata(data.join("identity.json")) {
                 Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "An infraternal agent identity already exists for this user. Manage that installation instead of running infraternal up.")),
