@@ -278,6 +278,9 @@ async fn pump(helper: &mut Helper, leg: &mut Leg) -> Result<(), PluginError> {
                         return Err(PluginError::Rejected);
                     }
                     else if pending.front().is_some_and(|response| response.expected == kind) {
+                        if kind == Kind::InputResult {
+                            remember_missing_permission(&leg.metadata, &body);
+                        }
                         crate::measurement::control("source_control_ack", kind);
                         let response = pending.pop_front().ok_or(PluginError::Rejected)?;
                         if let Some(reply) = response.reply { let value = serde_json::from_slice(&body).map_err(|_| PluginError::Rejected); let _ = reply.send(value); }
@@ -305,10 +308,10 @@ fn remember_closed_window(metadata: &Metadata, body: &[u8]) {
         metadata.latch_gone(EndReason::from_helper_word(reply["reason"].as_str()));
     }
 }
-/// Keeps an explicit helper permission refusal so lane reconnects stop and the browser can explain it.
+/// Keeps an explicit helper permission refusal so lane reconnects stop or status replies can explain it.
 fn remember_missing_permission(metadata: &Metadata, body: &[u8]) {
     if let Ok(reply) = serde_json::from_slice::<Value>(body)
-        && reply["state"] == "permission_missing"
+        && (reply["state"] == "permission_missing" || reply["reason"] == "permission_missing")
         && let Some(permission) = reply["permission"].as_str()
     {
         metadata.latch_missing_permission(permission);
@@ -340,6 +343,26 @@ mod permission_tests {
 
         remember_missing_permission(&metadata, br#"{"state":"permission_missing","permission":"accessibility"}"#);
         assert_eq!(metadata.missing_permission(), Some("accessibility"));
+
+        let input_result = Metadata::new(
+            Start {
+                passive_geometry: false,
+                target: Target::Screen { display_id: 1 },
+                size: Size {
+                    width: 960,
+                    height: 600,
+                    canvas_width: 960.0,
+                    canvas_height: 600.0,
+                    backing_scale: 1.0,
+                },
+            },
+            0,
+        );
+        remember_missing_permission(
+            &input_result,
+            br#"{"accepted":false,"reason":"permission_missing","permission":"accessibility"}"#,
+        );
+        assert_eq!(input_result.missing_permission(), Some("accessibility"));
 
         let untouched = Metadata::new(
             Start {

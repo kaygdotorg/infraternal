@@ -169,7 +169,7 @@ fn a_console_change_during_a_leg_latches_gone() {
     assert_eq!(metadata.gone_reason(), EndReason::ConsoleUserChanged);
 }
 
-/// A missing native permission is returned on every reconnect preparation until the browser stops the session.
+/// A missing permission stops capture retries and remains available to the browser's status request.
 #[tokio::test]
 async fn a_missing_permission_stops_capture_retries_with_a_named_state() {
     let bridge = SourceBridge::new("missing-runtime".into(), "missing-helper".into(), 2);
@@ -185,6 +185,9 @@ async fn a_missing_permission_stops_capture_retries_with_a_named_state() {
     let reply = bridge.prepare(id, start()).unwrap();
     assert_eq!(reply["state"], "permission_missing");
     assert_eq!(reply["permission"], "screen_recording");
+    let status = bridge.clock(Some(id)).await.unwrap();
+    assert_eq!(status["state"], "permission_missing");
+    assert_eq!(status["permission"], "screen_recording");
     metadata.latch_missing_permission("unknown");
     assert_eq!(metadata.missing_permission(), Some("screen_recording"));
 }

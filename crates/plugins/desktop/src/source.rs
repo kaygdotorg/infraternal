@@ -631,12 +631,24 @@ impl SourceBridge {
     }
     /// Reads the capture clock. Asks the running worker of session `id` (or any
     /// running one when no id is given); if none is running, asks a short-lived
-    /// helper instead.
+    /// helper instead. A latched missing permission is returned directly so a
+    /// view-only capture can keep running while its browser explains the refused action.
     async fn clock(&self, id: Option<Uuid>) -> Result<Value, PluginError> {
         let sender = {
             let state = self.0.state.lock().map_err(|_| PluginError::Rejected)?;
             if !state.enabled {
                 return Err(PluginError::Rejected);
+            }
+            if let Some(id) = id
+                && let Some(permission) = state
+                    .prepared
+                    .get(&id)
+                    .and_then(|prepared| prepared.metadata.missing_permission())
+            {
+                return Ok(json!({
+                    "state": "permission_missing",
+                    "permission": permission
+                }));
             }
             let sender_for = |record: &Prepared| {
                 record
