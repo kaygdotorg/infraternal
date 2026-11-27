@@ -2,7 +2,7 @@
 //!
 //! Unit-file text is not a command: prefixes, environment substitution and escapes
 //! belong to systemd. We ask its manager for executable identities, skip inert
-//! stock units, and refuse identified CLI images or unresolved references to them.
+//! stock units, and refuse commands that can claim this installation's resources.
 #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
 use super::HOST_FIREWALL_SERVICE;
 use super::{SERVICE_NAME, refused};
@@ -11,7 +11,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs, io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -110,9 +110,146 @@ impl KnownImages {
     }
 }
 
-/// Refuse a running server or infraternal agent using its kernel image, never its chosen argv[0].
+/// Look for conflicts with the machine service using kernel process identities.
 pub(super) fn running_install(recovery: &super::journal::Snapshot) -> io::Result<()> {
-    processes(Path::new("/proc"), recovery)
+    processes(Path::new("/proc"), recovery)?;
+    #[cfg(feature = "plugin-mesh")]
+    if recovery.created.is_empty()
+        && fs::read_to_string("/proc/self/net/dev")?
+            .lines()
+            .any(|line| {
+                line.split_once(':').is_some_and(|(name, _)| {
+                    name.trim() == infraternal_plugin_mesh::wireguard::INTERFACE
+                })
+            })
+    {
+        return Err(refused(
+            "The host mesh interface is already present. Only one node can own the host mesh. Inspect the existing mesh before retrying infraternal up.",
+        ));
+    }
+    Ok(())
+}
+
+/// Find a long option in either CLI spelling, preserving the kernel's argument boundaries.
+fn option<'a>(arguments: &[&'a [u8]], name: &[u8]) -> Option<&'a [u8]> {
+    let mut words = arguments.iter().copied().take_while(|word| *word != b"--");
+    while let Some(word) = words.next() {
+        if word == name {
+            return words.next().filter(|value| !value.is_empty());
+        }
+        if let Some(value) = word
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix(b"="))
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Resolve an absolute path through its nearest existing parent, including symlink aliases.
+fn resolve_path(path: &Path) -> io::Result<PathBuf> {
+    for ancestor in path.ancestors() {
+        match fs::canonicalize(ancestor) {
+            Ok(resolved) => {
+                let suffix = path.strip_prefix(ancestor).map_err(io::Error::other)?;
+                if suffix
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::Normal(_)))
+                {
+                    return Ok(resolved.join(suffix));
+                }
+                break;
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && matches!(
+                        fs::symlink_metadata(ancestor),
+                        Err(missing) if missing.kind() == io::ErrorKind::NotFound
+                    ) => {}
+            // A dangling alias has an unknown destination. Only append genuinely missing names.
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::ErrorKind::InvalidInput.into())
+}
+
+/// A data root may live beside the installer, or in the dedicated server child of its shared base.
+fn data_conflicts(path: &Path) -> io::Result<bool> {
+    let path = resolve_path(path)?;
+    let base = Path::new("/var/lib/infraternal");
+    Ok(base.starts_with(&path)
+        || (path.starts_with(base) && !path.starts_with(base.join("server"))))
+}
+
+/// Check the machine runtime separately from durable enrollment and server data.
+fn runtime_conflicts(path: &Path) -> io::Result<bool> {
+    let path = resolve_path(path)?;
+    let runtime = Path::new("/run/infraternal");
+    Ok(runtime.starts_with(&path) || path.starts_with(runtime))
+}
+
+/// Read the effective UID from proc status. The proc directory itself can be root-owned
+/// for an ordinary account because the CLI marks its process non-dumpable.
+fn effective_uid(process: &Path) -> io::Result<u32> {
+    let status = fs::read(process.join("status"))?;
+    status
+        .split(|byte| *byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"Uid:"))
+        .and_then(|uids| {
+            uids.split(u8::is_ascii_whitespace)
+                .filter(|word| !word.is_empty())
+                .nth(1)
+        })
+        .and_then(|uid| std::str::from_utf8(uid).ok()?.parse().ok())
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+/// Resolve an explicit data path from the running command's working directory and root.
+fn process_data(process: &Path, value: &[u8]) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let data = Path::new(OsStr::from_bytes(value));
+    if data.is_absolute() {
+        Ok(fs::read_link(process.join("root"))?
+            .join(data.strip_prefix("/").map_err(io::Error::other)?))
+    } else {
+        Ok(fs::read_link(process.join("cwd"))?.join(data))
+    }
+}
+
+/// Protect shared data and allow the rootless infraternal agents of other accounts.
+fn running_conflict(process: &Path, arguments: &[u8]) -> io::Result<()> {
+    let role = command(arguments);
+    match role {
+        Some(b"server" | b"agent") => {
+            let words = arguments.split(|byte| *byte == 0).collect::<Vec<_>>();
+            if let Some(data) = option(&words[1..], b"--data")
+                && data_conflicts(&process_data(process, data)?)?
+            {
+                return Err(refused(
+                    "A running infraternal process uses the system installation's data directory. Move its data before retrying infraternal up.",
+                ));
+            }
+            if role == Some(b"agent")
+                && let Some(state) = option(&words[1..], b"--state")
+                && runtime_conflicts(&process_data(process, state)?)?
+            {
+                return Err(refused(
+                    "A running infraternal agent uses the system runtime directory. Give it a separate runtime directory before retrying infraternal up.",
+                ));
+            }
+            if role == Some(b"agent") && effective_uid(process)? == 0 {
+                return Err(refused(
+                    "A root infraternal agent is already running. Only one service can own the machine runtime state and host mesh. Manage the existing service before retrying infraternal up.",
+                ));
+            }
+            Ok(())
+        }
+        None => Err(refused(
+            "Could not resolve a running infraternal command. Inspect the existing process before retrying infraternal up.",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Inspect a process namespace; a pinned executable plus a second stat detects exec races.
@@ -163,29 +300,18 @@ fn processes(root: &Path, recovery: &super::journal::Snapshot) -> io::Result<()>
                 "A running executable changed during inspection. Retry infraternal up after the other installation finishes.",
             ));
         }
-        match command(&arguments) {
-            Some(b"server") => {
-                return Err(refused(
-                    "An infraternal server is running on this host. Use its embedded infraternal agent; run infraternal up on a different host.",
-                ));
-            }
-            Some(b"agent")
-                if recovery.created.iter().any(|entry| {
-                    entry.path.ends_with("var/lib/infraternal/bin/infraternal")
-                        && entry.identity == (metadata.dev(), metadata.ino())
-                        && recovery.owns(&entry.path)
-                }) => {}
-            Some(b"agent") => {
-                return Err(refused(
-                    "An infraternal agent is already running on this host. Manage the existing service instead of running infraternal up.",
-                ));
-            }
-            None => {
-                return Err(refused(
-                    "Could not resolve a running infraternal command. Inspect the existing process before retrying infraternal up.",
-                ));
-            }
-            _ => {}
+        if command(&arguments) == Some(b"agent")
+            && recovery.created.iter().any(|entry| {
+                entry.path.ends_with("var/lib/infraternal/bin/infraternal")
+                    && entry.identity == (metadata.dev(), metadata.ino())
+                    && recovery.owns(&entry.path)
+            })
+        {
+            continue;
+        }
+        match running_conflict(&process.path(), &arguments) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !process.path().exists() => {}
+            result => result?,
         }
     }
     Ok(())
@@ -424,6 +550,38 @@ fn wrapper_mentions_install(
     Ok(false)
 }
 
+/// Accept a directly resolved server with a separate literal data directory.
+///
+/// The manager display does not preserve every argument boundary. Accept the
+/// simple spelling and leave environment-expanded, wrapped and relative commands
+/// to inspection, where their working directory and argument vector are known.
+fn separate_server_data(arguments: &str) -> bool {
+    let Some(argv) = arguments
+        .strip_prefix("argv[]=")
+        .and_then(|record| record.split_once(" ; ").map(|(argv, _)| argv))
+    else {
+        return false;
+    };
+    let mut words = argv
+        .split_ascii_whitespace()
+        .skip(1)
+        .skip_while(|word| *word == "--json");
+    if words.next() != Some("server") {
+        return false;
+    }
+    let words = words.map(str::as_bytes).collect::<Vec<_>>();
+    let Some(data) = option(&words, b"--data").and_then(|data| std::str::from_utf8(data).ok())
+    else {
+        return false;
+    };
+    let path = Path::new(data);
+    path.is_absolute()
+        && data
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/_.-".contains(&byte))
+        && data_conflicts(path).is_ok_and(|conflict| !conflict)
+}
+
 /// Ignore inert stock units and classify executable identity rather than every resolution failure.
 /// Only unresolved commands mentioning infraternal refuse; missing unrelated programs do not.
 fn resolved_service(
@@ -470,7 +628,13 @@ fn resolved_service(
             }
             continue;
         };
-        if image_name(Path::new(program)) || wrapper_mentions_install(program, arguments, images)? {
+        if image_name(Path::new(program)) {
+            if separate_server_data(arguments) {
+                continue;
+            }
+            return Err(installed(unit));
+        }
+        if wrapper_mentions_install(program, arguments, images)? {
             return Err(installed(unit));
         }
         let Some(path) = executable_path(program, search) else {
@@ -488,7 +652,7 @@ fn resolved_service(
             _ if relevant => return Err(unresolved(unit)),
             _ => continue,
         };
-        if images.matches(&path, &mut image)? {
+        if images.matches(&path, &mut image)? && !separate_server_data(arguments) {
             return Err(installed(unit));
         }
     }
@@ -627,16 +791,17 @@ mod tests {
         let root = std::env::temp_dir().join(format!("up-proc-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("123")).unwrap();
         std::os::unix::fs::symlink("/proc/self/exe", root.join("123/exe")).unwrap();
+        std::os::unix::fs::symlink("/", root.join("123/root")).unwrap();
         fs::write(
             root.join("123/cmdline"),
-            b"harmless\0--json\0server\0--data\0/srv/private\0",
+            b"harmless\0--json\0server\0--data\0/var/lib/infraternal/agent\0",
         )
         .unwrap();
         assert!(
             processes(&root, &super::super::journal::Snapshot::default())
                 .unwrap_err()
                 .to_string()
-                .contains("server is running")
+                .contains("data directory")
         );
         fs::write(root.join("123/cmdline"), b"harmless\0ssh\0host\0server\0").unwrap();
         processes(&root, &super::super::journal::Snapshot::default()).unwrap();
@@ -656,6 +821,92 @@ mod tests {
         fs::write(root.join("123/cmdline"), b"infraternal\0server\0").unwrap();
         processes(&root, &super::super::journal::Snapshot::default()).unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A compute host can have multiple private test servers and rootless children.
+    /// Neither an overridden argv[0] nor a different data path hides a second root service.
+    #[test]
+    fn private_test_servers_coexist_until_a_root_agent_runs() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let proc = fixture.0.join("proc");
+        for (pid, arguments) in [
+            ("101", b"infraternal\0server\0--data\0first\0".as_slice()),
+            ("102", b"infra\0--json\0server\0--data=second\0".as_slice()),
+            (
+                "103",
+                b"infra\0agent\0--fd=3\0--mesh-state\0first/mesh\0".as_slice(),
+            ),
+            ("104", b"infra\0agent\0run\0--data\0per-user\0".as_slice()),
+        ] {
+            let process = proc.join(pid);
+            fs::create_dir_all(&process).unwrap();
+            std::os::unix::fs::symlink("/proc/self/exe", process.join("exe")).unwrap();
+            std::os::unix::fs::symlink(&fixture.0, process.join("cwd")).unwrap();
+            fs::write(process.join("cmdline"), arguments).unwrap();
+            fs::write(process.join("status"), b"Uid:\t0\t1000\t1000\t1000\n").unwrap();
+        }
+        let recovery = super::super::journal::Snapshot::default();
+        processes(&proc, &recovery).unwrap();
+        println!(
+            "compute-style scan accepted two private servers and two rootless infraternal agents"
+        );
+
+        fs::write(proc.join("104/status"), b"Uid:\t1000\t0\t0\t0\n").unwrap();
+        let error = processes(&proc, &recovery).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("A root infraternal agent is already running")
+        );
+        println!("{error}");
+    }
+
+    /// A live relative path can alias the system state through a symlink.
+    #[test]
+    fn private_server_path_cannot_alias_the_system_data() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        std::os::unix::fs::symlink(&fixture.0, fixture.0.join("cwd")).unwrap();
+        std::os::unix::fs::symlink("/var/lib", fixture.0.join("alias")).unwrap();
+        let error = running_conflict(
+            &fixture.0,
+            b"infra\0server\0--data=alias/infraternal/agent\0",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("data directory"));
+    }
+
+    /// The manager can identify a separate server without making every named server a conflict.
+    #[test]
+    fn manager_allows_direct_servers_with_separate_data() {
+        for command in [
+            "infra server --data /srv/private",
+            "infra --json server --listen 127.0.0.1:7443 --data=/srv/private",
+            "infra server --data /var/lib/infraternal/server",
+        ] {
+            resolved_service(
+                OsStr::new("private.service"),
+                &format!("LoadState=loaded\nExecStart={{ path=/opt/infra ; argv[]={command} ; }}"),
+            )
+            .unwrap();
+        }
+        for command in [
+            "infra server --data /var/lib/infraternal",
+            "infra server --data=/var/lib/infraternal/agent",
+            "infra server --data relative",
+            "infra server --data ${DATA}",
+            "infra agent run --data /srv/private",
+        ] {
+            assert!(
+                resolved_service(
+                    OsStr::new("conflict.service"),
+                    &format!(
+                        "LoadState=loaded\nExecStart={{ path=/opt/infra ; argv[]={command} ; }}"
+                    ),
+                )
+                .is_err(),
+                "{command}"
+            );
+        }
     }
 
     /// Manager identity catches renamed links without mistaking unrelated argument text for an executable.
@@ -1010,16 +1261,19 @@ mod tests {
             ("ExecStart=/usr/bin/true", false),
             (
                 "ExecStart=@/opt/infraternal harmless server --data /srv/private",
-                true,
+                false,
             ),
-            ("ExecStart=/opt/infra \\x73erver --data /srv/private", true),
+            ("ExecStart=/opt/infra \\x73erver --data /srv/private", false),
             (
                 "Environment=MODE=server\nExecStart=/opt/infra ${MODE} --data /srv/private",
                 true,
             ),
             ("ExecStart=infra server", true),
             ("ExecStart=-infra server", true),
-            ("ExecStart=/opt/infra \\\n server --data /srv/private", true),
+            (
+                "ExecStart=/opt/infra \\\n server --data /srv/private",
+                false,
+            ),
             ("ExecStart=/usr/bin/env infra server", true),
             ("ExecStart=/bin/sh -c \"exec /opt/infra server\"", true),
             (
@@ -1172,7 +1426,8 @@ mod tests {
         let namespace = fixture.0.join("proc/123");
         fs::create_dir_all(&namespace).unwrap();
         std::os::unix::fs::symlink(&copy, namespace.join("exe")).unwrap();
-        fs::write(namespace.join("cmdline"), b"harmless\0server\0").unwrap();
+        fs::write(namespace.join("cmdline"), b"harmless\0agent\0run\0").unwrap();
+        fs::write(namespace.join("status"), b"Uid:\t0\t0\t0\t0\n").unwrap();
         assert!(
             processes(
                 &fixture.0.join("proc"),

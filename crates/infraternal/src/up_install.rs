@@ -57,7 +57,7 @@ pub(super) struct Accepted {
 }
 
 /// Check every installation destination and its ancestry before the first write.
-/// Existing empty bases must already be 0711: this command never repairs their modes.
+/// Existing shared bases must already be 0711: this command never repairs their modes.
 pub(super) fn preflight(root: &Path, owner: u32) -> io::Result<Accepted> {
     let systemctl = if root == Path::new("/") {
         super::trusted_tool(&super::SYSTEMCTL_CANDIDATES, super::Failure::NoSystemd)
@@ -105,12 +105,9 @@ fn check_preflight(
     let base = root.join("var/lib/infraternal");
     if let Some(metadata) = remaining(&base, recovery)? {
         check_directory(&metadata, owner)?;
-        let mut entries = fs::read_dir(&base).map_err(|_| refused("An existing protected infraternal data directory was found. Use the existing service; infraternal up requires a fresh host and will not change its permissions."))?;
-        if entries.any(|entry| entry.map_or(true, |entry| !recovery.owns(&entry.path())))
-            || metadata.mode() & 0o7777 != 0o711
-        {
+        if metadata.mode() & 0o7777 != 0o711 || !shared_base(&base, owner, recovery)? {
             return Err(refused(
-                "An existing infraternal data directory was found. Use the server's embedded infraternal agent or the existing machine service; infraternal up will not change this directory.",
+                "The system infraternal data directory is already in use. Manage the existing service or move legacy server data into a dedicated directory before retrying infraternal up.",
             ));
         }
     }
@@ -153,6 +150,59 @@ fn check_preflight(
         }
     }
     Ok(())
+}
+
+/// Allow a shared base with protected server state and its separate firewall policy.
+fn shared_base(base: &Path, owner: u32, recovery: &journal::Snapshot) -> io::Result<bool> {
+    let entries = match fs::read_dir(base) {
+        Ok(entries) => entries,
+        // An ordinary account can traverse a 0711 base. The locked privileged pass
+        // must still enumerate it before making any changes.
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                && nix::unistd::geteuid().as_raw() != owner =>
+        {
+            return Ok(true);
+        }
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if recovery.owns(&entry.path()) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        let server_entry = match entry.file_name().as_encoded_bytes() {
+            b"server" => metadata.is_dir(),
+            b"host-firewall-server.json" => metadata.is_file(),
+            _ => false,
+        };
+        if !server_entry || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Run the ordinary installer preflight against a system base with split server state.
+#[cfg(test)]
+#[test]
+fn preflight_accepts_protected_server_child_but_refuses_data_alias() {
+    let fixture = crate::restart_binary::fixture::Directory::new();
+    let shared = fixture.0.join("var/lib/infraternal");
+    let server = shared.join("server");
+    fs::create_dir_all(&server).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o711)).unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(server.join("infraternal.sqlite"), b"server fixture").unwrap();
+    let owner = nix::unistd::geteuid().as_raw();
+    preflight(&fixture.0, owner).unwrap();
+    assert_eq!(
+        fs::read(server.join("infraternal.sqlite")).unwrap(),
+        b"server fixture"
+    );
+    std::os::unix::fs::symlink(&server, shared.join("agent")).unwrap();
+    assert!(preflight(&fixture.0, owner).is_err());
 }
 
 /// Hide only an exact pending inode from the hypothetical post-recovery filesystem.
