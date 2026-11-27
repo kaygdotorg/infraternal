@@ -169,6 +169,26 @@ fn a_console_change_during_a_leg_latches_gone() {
     assert_eq!(metadata.gone_reason(), EndReason::ConsoleUserChanged);
 }
 
+/// A missing native permission is returned on every reconnect preparation until the browser stops the session.
+#[tokio::test]
+async fn a_missing_permission_stops_capture_retries_with_a_named_state() {
+    let bridge = SourceBridge::new("missing-runtime".into(), "missing-helper".into(), 2);
+    bridge.set_enabled(true).await.unwrap();
+    let id = Uuid::from_u128(10);
+    bridge.prepare(id, start()).unwrap();
+    let metadata = bridge.0.state.lock().unwrap().prepared[&id]
+        .metadata
+        .clone();
+
+    metadata.latch_missing_permission("screen_recording");
+
+    let reply = bridge.prepare(id, start()).unwrap();
+    assert_eq!(reply["state"], "permission_missing");
+    assert_eq!(reply["permission"], "screen_recording");
+    metadata.latch_missing_permission("unknown");
+    assert_eq!(metadata.missing_permission(), Some("screen_recording"));
+}
+
 /// A console change tells the server why through the `gone` reply, so the viewer
 /// hears "the person changed" (Close 4411), while a closed window keeps its
 /// default reason, and the first reason a session latched stays (#146).

@@ -63,6 +63,9 @@ pub(super) struct Metadata {
     /// Why `gone` latched: 0 not yet, 1 the window is gone (the default), 2 the person at the Mac changed.
     /// Only read once `gone` is set; set it with [`Metadata::latch_gone`].
     pub(super) gone_reason: std::sync::atomic::AtomicU8,
+    /// Permission reported by the native companion when it could not start capture: 1 for Screen
+    /// Recording and 2 for Accessibility. A permission failure is sticky until this session stops.
+    pub(super) missing_permission: std::sync::atomic::AtomicU8,
     /// The console uid whose screen this session first showed, for a root
     /// agent's cross-user helper; 0 until then (root is never a console
     /// user). See [`Metadata::bind_console`].
@@ -77,6 +80,7 @@ impl Metadata {
             sequence: AtomicU64::new(sequence),
             gone: AtomicBool::new(false),
             gone_reason: std::sync::atomic::AtomicU8::new(0),
+            missing_permission: std::sync::atomic::AtomicU8::new(0),
             console: AtomicU32::new(0),
         }
     }
@@ -131,6 +135,26 @@ impl Metadata {
             EndReason::ConsoleUserChanged
         } else {
             EndReason::WindowClosed
+        }
+    }
+    /// Remembers a permission failure reported by the native companion so the server can end the
+    /// failed stream cleanly instead of reopening a lane every 200 ms.
+    pub(super) fn latch_missing_permission(&self, permission: &str) {
+        let code = match permission {
+            "screen_recording" => 1,
+            "accessibility" => 2,
+            _ => return,
+        };
+        let _ = self
+            .missing_permission
+            .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+    }
+    /// Returns the stable wire name of the permission that prevented capture, if any.
+    pub(super) fn missing_permission(&self) -> Option<&'static str> {
+        match self.missing_permission.load(Ordering::Acquire) {
+            1 => Some("screen_recording"),
+            2 => Some("accessibility"),
+            _ => None,
         }
     }
 }
@@ -427,6 +451,13 @@ impl SourceBridge {
             return Ok(
                 json!({"session_id":id,"state":"gone","reason":prepared.metadata.gone_reason().helper_word()}),
             );
+        }
+        if let Some(permission) = prepared.metadata.missing_permission() {
+            return Ok(json!({
+                "session_id": id,
+                "state": "permission_missing",
+                "permission": permission
+            }));
         }
         if passive_geometry {
             prepared

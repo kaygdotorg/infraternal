@@ -72,10 +72,10 @@ private var companionInput = FileHandle.standardInput
 /// Where replies are written: the private socket, or standard output without `--socket`.
 private var companionOutput = FileHandle.standardOutput
 
-/// Why an operation failed: `invalid` (malformed or out-of-range request), `permission` (Screen
-/// Recording or Accessibility missing), `gone` (WindowServer confirmed closure) or
+/// Why an operation failed: `invalid` (malformed or out-of-range request), `permission` (a named
+/// macOS grant is missing), `gone` (WindowServer confirmed closure) or
 /// `unavailable` (temporary failure). The text sent to the caller stays generic.
-enum HelperFailure: Error { case invalid, permission, gone, unavailable }
+enum HelperFailure: Error, Equatable { case invalid, permission(String), gone, unavailable }
 
 /// Connects to the Unix socket named by `--socket PATH` and uses it for all packets.
 ///
@@ -202,7 +202,8 @@ private final class Session {
     /// Runs one request and returns the reply kind and body. Throws `HelperFailure`.
     ///
     /// Kinds: 1 lists windows and displays; 2 starts sharing a `target` (`window` or `screen`) at
-    /// `size` and needs both permissions; 3 changes the output size; 4 posts input (see
+    /// `size` and needs Screen Recording; 3 changes the output size; 4 posts input and may request
+    /// Accessibility/event-posting access (see
     /// `RemoteControl.inject`); 5 stops; 6 refreshes geometry and stamps the time; 7 asks the surface
     /// capture for a keyframe; 8 lets go of held input; 9 reports congestion; 10 turns control on or
     /// off.
@@ -210,9 +211,12 @@ private final class Session {
         switch kind {
         case 1: return (65,try inventory(knownIcons: body["known_icons"]))
         case 2:
-            guard geometry == nil && screen == nil, CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(),
+            guard geometry == nil && screen == nil,
                   let target = body["target"] as? [String: Any], let type = target["type"] as? String,
-                  let size = body["size"] as? [String: Any], let w = size["width"] as? Int, let h = size["height"] as? Int else { throw HelperFailure.permission }
+                  let size = body["size"] as? [String: Any], let w = size["width"] as? Int, let h = size["height"] as? Int else { throw HelperFailure.invalid }
+            guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+                throw HelperFailure.permission(DesktopPermission.screenRecording.rawValue)
+            }
             do {
                 if surfaceMode {
                     guard let raw = body["capture_rect"] as? [String:Any] else { throw HelperFailure.invalid }
@@ -345,16 +349,45 @@ DispatchQueue.global(qos:.userInteractive).async {
                             session.surfacePending = false
                             Task {
                                 do { try await surface.start() }
-                                catch { if surface.stop() { try? sendPacket(69,Data("{\"error\":\"Desktop capture is unavailable.\"}".utf8)) } }
+                                catch {
+                                    if surface.stop() {
+                                        if !CGPreflightScreenCaptureAccess() {
+                                            _ = CGRequestScreenCaptureAccess()
+                                            try? sendPacket(69,try json([
+                                                "error":"The desktop operation is unavailable.",
+                                                "state":"permission_missing",
+                                                "permission":DesktopPermission.screenRecording.rawValue
+                                            ]))
+                                        } else {
+                                            try? sendPacket(69,Data("{\"error\":\"The desktop operation is unavailable.\"}".utf8))
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             } catch {
-                let message = error as? HelperFailure == .permission ? "Screen Recording and Accessibility are required." : "The desktop operation is unavailable."
-                var reply = ["error":message]
-                if error as? HelperFailure == .gone { reply["state"] = "gone" }
-                try sendPacket(69,try json(reply))
+                if kind == 4, let failure = error as? HelperFailure,
+                   case let .permission(permission) = failure {
+                    // A denied input request must not retire a view-only capture. The caller sees
+                    // the macOS prompt now and can retry the click or key after granting access.
+                    try sendPacket(67,try json(["accepted":false,"reason":"permission_missing","permission":permission]))
+                } else {
+                    var reply = ["error":"The desktop operation is unavailable."]
+                    if let failure = error as? HelperFailure {
+                        switch failure {
+                        case let .permission(permission):
+                            reply["state"] = "permission_missing"
+                            reply["permission"] = permission
+                        case .gone:
+                            reply["state"] = "gone"
+                        default:
+                            break
+                        }
+                    }
+                    try sendPacket(69,try json(reply))
+                }
             }
         }
     } catch {

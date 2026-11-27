@@ -245,7 +245,7 @@ func backingScale(_ frame: CGRect) -> CGFloat {
 }
 
 /// Everything the picker needs: `windows`, `displays` (id, name, frame, pixel size and backing
-/// scale), `permission_state` (screen recording and accessibility, read without prompting) and a
+/// scale), `permission_state` (screen recording and accessibility plus event posting, read without prompting) and a
 /// `source` marker. Throws `HelperFailure.unavailable` if the display list cannot be read.
 func inventory(knownIcons rawKnownIcons: Any? = nil) throws -> [String: Any] {
     var ids = [CGDirectDisplayID](repeating: 0, count: 32)
@@ -257,7 +257,7 @@ func inventory(knownIcons rawKnownIcons: Any? = nil) throws -> [String: Any] {
     }
     let windows = windowSnapshot()
     var response: [String: Any] = ["windows": windows, "displays": displays,
-                                   "permission_state": ["screen_recording": CGPreflightScreenCaptureAccess(), "accessibility": AXIsProcessTrusted()],
+                                   "permission_state": ["screen_recording": CGPreflightScreenCaptureAccess(), "accessibility": canControlDesktop()],
                                    "source": "core_graphics"]
     var icons = appIconCatalog(windows: windows, known: knownAppIconIdentities(rawKnownIcons))
     while !icons.isEmpty {

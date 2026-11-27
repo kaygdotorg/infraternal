@@ -101,20 +101,22 @@ final class WindowGeometry {
 
     /// Starts following a window.
     ///
-    /// Refuses missing Accessibility access, a missing window, or an invalid `size`.
+    /// Uses WindowServer geometry for view-only capture when Accessibility is not granted; in that
+    /// mode it does not observe or resize the app. Refuses a missing window or invalid `size`.
     /// Only a live WindowServer list can confirm that this window and process are gone.
     init(id: UInt32, pid: Int32, size: [String: Any], passive: Bool) throws {
-        guard AXIsProcessTrusted() else { throw HelperFailure.permission }
+        let hasAccessibility = AXIsProcessTrusted()
+        if !hasAccessibility { requestAccessibilityPermission() }
         guard let entry = windowSnapshot(applicationMetadata: false).first(where: {
             ($0["window_id"] as? UInt32) == id && ($0["owner_pid"] as? Int32) == pid
         }), let frame = entry["frame"] as? [String: Any] else {
             throw windowIsGone(id:id,pid:pid) ? HelperFailure.gone : HelperFailure.unavailable
         }
         self.pid = pid; self.id = id; original = try rect(frame); actual = original
-        desired = .zero; output = .zero; resizeEnabled = !passive
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.25)
-        let candidates = axValue(app, kAXWindowsAttribute as CFString) as? [AXUIElement] ?? []
+        desired = .zero; output = .zero; resizeEnabled = !passive && hasAccessibility
+        let app = hasAccessibility ? AXUIElementCreateApplication(pid) : nil
+        if let app { AXUIElementSetMessagingTimeout(app, 0.25) }
+        let candidates = app.flatMap { axValue($0, kAXWindowsAttribute as CFString) as? [AXUIElement] } ?? []
         // Public AX has no guaranteed CG window-ID attribute. Refuse ambiguous matches
         // rather than resizing another window with the same title or position.
         let originalFrame = original
@@ -126,6 +128,7 @@ final class WindowGeometry {
         window = matches.count == 1 ? matches.first : nil
         if let window { AXUIElementSetMessagingTimeout(window,0.025) }
         try setOutput(size)
+        guard let app else { return }
         var created: AXObserver?
         if AXObserverCreate(pid, { _, _, notification, context in
             guard let context else { return }
@@ -172,7 +175,7 @@ final class WindowGeometry {
               [cw,ch,scale,w,h].allSatisfy({ $0.isFinite && $0 > 0 }) else { throw HelperFailure.invalid }
         // The request describes output pixels (canvas × requested scale). AX takes
         // host points: divide by the actual display density, never an untrusted hint.
-        if activateResize { resizeEnabled = true }
+        if activateResize && window != nil { resizeEnabled = true }
         let hostScale = backingScale(actual)
         desired = CGSize(width: w / hostScale, height: h / hostScale)
         output = CGSize(width: w, height: h)

@@ -152,11 +152,20 @@ final class RemoteControl {
     ///
     /// Returns `["accepted": true]`, or `accepted: false` with a `reason`: `local_input` (the user is
     /// active; includes `pause_remaining_ms`), `letterbox` (outside the picture) or `occluded`
-    /// (another app's window is on top). Throws `HelperFailure.permission` without the needed
+    /// (another app's window is on top). The first denied request asks macOS for the missing
+    /// Accessibility or event-posting grant, then returns a named `HelperFailure.permission`.
+    /// Throws `HelperFailure.permission` without the needed
     /// permissions, `HelperFailure.invalid` for malformed input and `HelperFailure.unavailable` if
     /// the target cannot be activated within half a second.
     func inject(_ input: [String: Any], geometry: WindowGeometry?, screen: CGRect?, output: CGSize) throws -> [String: Any] {
-        guard AXIsProcessTrusted(), CGPreflightPostEventAccess(), let source else { throw HelperFailure.permission }
+        guard AXIsProcessTrusted() else {
+            requestAccessibilityPermission()
+            throw HelperFailure.permission(DesktopPermission.accessibility.rawValue)
+        }
+        guard CGPreflightPostEventAccess() || CGRequestPostEventAccess() else {
+            throw HelperFailure.permission(DesktopPermission.accessibility.rawValue)
+        }
+        guard let source else { throw HelperFailure.unavailable }
         let idle = localIdleSeconds()
         guard idle >= 2 else { releaseHeld(); return ["accepted": false, "reason": "local_input", "pause_remaining_ms": (2-idle)*1000] }
         guard let type = input["type"] as? String else { throw HelperFailure.invalid }
