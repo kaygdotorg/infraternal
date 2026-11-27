@@ -1328,6 +1328,8 @@ fn permission_error() -> io::Error {
 fn map_remote_failure(error: &io::Error) -> Failure {
     match crate::remote::Failure::of(error) {
         None => Failure::LocalState,
+        #[cfg(target_os = "linux")]
+        Some(crate::remote::Failure::ManagedPaths) => Failure::LocalState,
         Some(
             crate::remote::Failure::Dns(_)
             | crate::remote::Failure::Connect
@@ -1338,8 +1340,7 @@ fn map_remote_failure(error: &io::Error) -> Failure {
         Some(
             crate::remote::Failure::Refused
             | crate::remote::Failure::IdentityMismatch
-            | crate::remote::Failure::SharedFile
-            | crate::remote::Failure::ManagedPaths,
+            | crate::remote::Failure::SharedFile,
         ) => Failure::Permission,
     }
 }

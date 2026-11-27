@@ -119,6 +119,7 @@ const IDENTITY_MISMATCH: &str =
 const SHARED_FILE: &str = "A saved identity or key file is readable by other users, so the infraternal agent refuses to use it. Make the files private (`chmod 600`) and their directory `chmod 700`, then try again.";
 
 /// Advice for an invocation that mixed managed and standalone paths.
+#[cfg(target_os = "linux")]
 const MANAGED_PATHS: &str = "The managed infraternal agent needs its installed identity and session directories together. Start it with its installed service.";
 
 const PENDING_JOIN_KEY: &str = "join-key.pk8";
@@ -150,6 +151,7 @@ pub(crate) enum Failure {
     /// who copied the files to another machine (mode 0644) hunting through network settings (#554).
     SharedFile,
     /// The command mixed a managed SSH installation path with a different runtime layout.
+    #[cfg(target_os = "linux")]
     ManagedPaths,
 }
 
@@ -163,6 +165,7 @@ impl std::fmt::Display for Failure {
             Self::Upgrade => "The infraternal agent on this host reached the server over HTTPS, but the server or proxy did not accept the HTTP/1.1 WebSocket upgrade at /remote/agent. Check that the TLS proxy forwards WebSocket upgrades on this path, then try again.",
             Self::IdentityMismatch => IDENTITY_MISMATCH,
             Self::SharedFile => SHARED_FILE,
+            #[cfg(target_os = "linux")]
             Self::ManagedPaths => MANAGED_PATHS,
             Self::AgentLink => "The server opened the WebSocket at /remote/agent, but no infraternal agent link answered inside it. Deploy a server build that matches this infraternal agent and try again.",
         })
@@ -924,6 +927,7 @@ pub(crate) fn public_error(error: &io::Error) -> &'static str {
         }
         Some(Failure::IdentityMismatch) => IDENTITY_MISMATCH,
         Some(Failure::SharedFile) => SHARED_FILE,
+        #[cfg(target_os = "linux")]
         Some(Failure::ManagedPaths) => MANAGED_PATHS,
         Some(Failure::Refused) | None => "Remote infraternal agent operation failed",
     }

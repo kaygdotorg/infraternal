@@ -3337,11 +3337,12 @@ fn run_remote_agent(
                     Some(remote::Failure::Tls) => "TLS",
                     Some(remote::Failure::Upgrade) => "UPGRADE",
                     Some(remote::Failure::AgentLink) => "AGENT-LINK",
+                    #[cfg(target_os = "linux")]
+                    Some(remote::Failure::ManagedPaths) => "REFUSED",
                     Some(
                         remote::Failure::Refused
                         | remote::Failure::IdentityMismatch
-                        | remote::Failure::SharedFile
-                        | remote::Failure::ManagedPaths,
+                        | remote::Failure::SharedFile,
                     )
                     | None => "REFUSED",
                 };
@@ -3450,6 +3451,7 @@ fn run_remote_agent(
                         Exit::NotAllowed
                     }
                     Some(remote::Failure::Dns(_) | remote::Failure::Connect) => Exit::Unreachable,
+                    #[cfg(target_os = "linux")]
                     Some(remote::Failure::ManagedPaths) => Exit::Usage,
                     None if remote::mesh_restore_failure(error).is_some() => Exit::NotAllowed,
                     Some(

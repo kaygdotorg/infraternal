@@ -298,7 +298,7 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         )
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))
-        .and_then(std::convert::identity),
+        .flatten(),
     )?;
     // The peer holds an enrolled host key: from here it may send full frames.
     lift.lift();
