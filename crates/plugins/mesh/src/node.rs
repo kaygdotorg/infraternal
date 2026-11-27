@@ -1573,12 +1573,12 @@ impl Node {
     /// Reconcile a stable revision without visiting unchanged peers while the route basis is
     /// current. Full snapshots and uncertain bases still rederive the complete installed set.
     fn refresh_revision_routes(
-        &self,
+        route_state: &Mutex<PeerRouteState>,
         config: &Config,
         delta: &RouteDelta<'_>,
         allow_delta: bool,
     ) -> io::Result<RouteRollback> {
-        let mut state = lock_route_state(&self.peer_route_state);
+        let mut state = lock_route_state(route_state);
         if allow_delta && let Some(previous) = try_write_route_delta(&mut state, delta)? {
             return Ok(previous);
         }
@@ -3696,7 +3696,8 @@ impl Node {
                                 .apply(config.clone())?;
                         }
                     }
-                    previous_route_overrides = Some(self.refresh_revision_routes(
+                    previous_route_overrides = Some(Self::refresh_revision_routes(
+                        &self.peer_route_state,
                         &config,
                         &route_delta,
                         route_delta_allowed,
@@ -3859,9 +3860,12 @@ impl Node {
                     .apply(self.config.as_ref().ok_or(io::ErrorKind::NotConnected)?)?;
                 return Err(error);
             }
-            if let Err(error) =
-                self.refresh_revision_routes(&config, &RouteDelta::default(), route_delta_allowed)
-            {
+            if let Err(error) = Self::refresh_revision_routes(
+                &self.peer_route_state,
+                &config,
+                &RouteDelta::default(),
+                route_delta_allowed,
+            ) {
                 restore_engine(self)?;
                 self.firewall
                     .apply(self.config.as_ref().ok_or(io::ErrorKind::NotConnected)?)?;
@@ -3966,7 +3970,8 @@ impl Node {
                     ..RouteDelta::default()
                 },
             };
-            previous_route_overrides = Some(self.refresh_revision_routes(
+            previous_route_overrides = Some(Self::refresh_revision_routes(
+                &self.peer_route_state,
                 &config,
                 &route_delta,
                 route_delta_allowed && self.config.is_some(),
