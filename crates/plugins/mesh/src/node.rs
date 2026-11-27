@@ -2889,7 +2889,11 @@ impl Node {
             .values()
             .map(|policy| policy.peer.clone())
             .collect();
-        self.install_peer_routes(&peers, false)?;
+        refresh_full_peer_routes(
+            &mut lock_route_state(&self.peer_route_state),
+            &peers,
+            &BTreeSet::new(),
+        )?;
         self.set_mesh_mtu(link.ifindex, target)
     }
 

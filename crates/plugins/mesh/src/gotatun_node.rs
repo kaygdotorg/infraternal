@@ -1260,6 +1260,7 @@ impl RuntimeState {
     /// configuration says; only the address the next packet goes to changes. Check a candidate
     /// inside an approved subnet against its current kernel route before installing it.
     async fn set_endpoint(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
+        let device = self.device.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         // A late walk or relay callback must not recreate an identity removed by apply.
         if !self.installed_keys.contains(&key) {
             return Err(io::ErrorKind::NotFound.into());
@@ -1295,9 +1296,7 @@ impl RuntimeState {
             .find(|peer| peer.public_key.as_bytes() == &key.0)
             .ok_or(io::ErrorKind::NotFound)?;
         active.endpoint = Some(endpoint);
-        self.device
-            .as_ref()
-            .ok_or(io::ErrorKind::NotConnected)?
+        device
             .write(async |device| device.add_or_update_peers(peers).await)
             .await
             .map_err(|_| io::Error::other("GotaTun peer endpoint could not be installed."))
@@ -1438,6 +1437,7 @@ impl RuntimeState {
     /// Prepare a peer for relayed traffic while preserving any session it already established.
     #[cfg(feature = "relay")]
     async fn prepare_handshake(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
+        let device = self.device.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         // Resetting a handshake rewrites the peer; only currently admitted identities may move.
         if !self.installed_keys.contains(&key) {
             return Err(io::ErrorKind::NotFound.into());
@@ -1472,9 +1472,7 @@ impl RuntimeState {
             active.endpoint = None;
         }
         let public_key = X25519PublicKey::from(key.0);
-        self.device
-            .as_ref()
-            .ok_or(io::ErrorKind::NotConnected)?
+        device
             .write(async |device| {
                 device.remove_peer(&public_key).await;
                 device.add_or_update_peers(peers).await;
@@ -1486,9 +1484,15 @@ impl RuntimeState {
     /// Point `key` at a relay `endpoint` and start a handshake through it at once.
     #[cfg(feature = "relay")]
     async fn force_handshake(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
-        self.set_endpoint(key, endpoint).await?;
+        if self.device.is_none() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        if !self.installed_keys.contains(&key) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         self.walks.abandon(key);
         self.relayed.insert(key, endpoint);
+        self.set_endpoint(key, endpoint).await?;
         self.initiate(key)
     }
 

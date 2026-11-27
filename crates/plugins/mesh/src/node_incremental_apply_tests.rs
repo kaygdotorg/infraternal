@@ -442,7 +442,7 @@ fn random_snapshot_sequences_converge_to_a_full_apply() {
             for (id, policy) in &mut next.peers {
                 if (version / 7 + id.0) % 5 < 2 {
                     policy.peer.previous_key = Some(overlap_keys[peers[&id.0].key]);
-                    policy.peer.previous_active = (version / 7 + id.0) % 5 == 0;
+                    policy.peer.previous_active = (version / 7 + id.0).is_multiple_of(5);
                 }
             }
             deliver(&mut node, &next);

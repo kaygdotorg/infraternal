@@ -160,11 +160,11 @@ pub(super) fn try_write_route_delta(
     let Some(basis) = state.snapshot_basis else {
         return Ok(None);
     };
-    if settled_generation(state) != Some(basis.generation) {
-        return Ok(None);
-    }
     let mut writer = Device::peer_route_writer()?;
-    if writer.ifindex() != basis.ifindex || writer.ipv6() != basis.ipv6 {
+    if writer.ifindex() != basis.ifindex
+        || writer.ipv6() != basis.ipv6
+        || settled_generation(state) != Some(basis.generation)
+    {
         return Ok(None);
     }
     let changed_keys: BTreeSet<_> = delta.changed.iter().map(|peer| peer.key).collect();
