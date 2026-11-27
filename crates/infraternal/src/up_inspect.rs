@@ -189,6 +189,27 @@ fn runtime_conflicts(path: &Path) -> io::Result<bool> {
     Ok(runtime.starts_with(&path) || path.starts_with(runtime))
 }
 
+/// Check the embedded child's default runtime in its own mount namespace.
+///
+/// A test server can bind a private directory onto either `/run` or
+/// `/run/infraternal`. Both may have the same spelling as the host directory,
+/// so compare the directory inodes through the kernel's proc root.
+fn shares_machine_runtime(process: &Path) -> io::Result<bool> {
+    let identity = |path: &Path| match fs::metadata(path) {
+        Ok(entry) => Ok(Some((entry.dev(), entry.ino()))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    for relative in ["run/infraternal", "run"] {
+        let host = identity(&Path::new("/").join(relative))?;
+        let child = identity(&process.join("root").join(relative))?;
+        if let (Some(host), Some(child)) = (host, child) {
+            return Ok(host == child);
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
+}
+
 /// Read the effective UID from proc status. The proc directory itself can be root-owned
 /// for an ordinary account because the CLI marks its process non-dumpable.
 fn effective_uid(process: &Path) -> io::Result<u32> {
@@ -238,7 +259,12 @@ fn running_conflict(process: &Path, arguments: &[u8]) -> io::Result<()> {
                     "A running infraternal agent uses the system runtime directory. Give it a separate runtime directory before retrying infraternal up.",
                 ));
             }
-            if role == Some(b"agent") && effective_uid(process)? == 0 {
+            if role == Some(b"agent")
+                && effective_uid(process)? == 0
+                && (option(&words[1..], b"--fd").is_none()
+                    || (option(&words[1..], b"--state").is_none()
+                        && shares_machine_runtime(process)?))
+            {
                 return Err(refused(
                     "A root infraternal agent is already running. Only one service can own the machine runtime state and host mesh. Manage the existing service before retrying infraternal up.",
                 ));
@@ -849,6 +875,24 @@ mod tests {
         processes(&proc, &recovery).unwrap();
         println!(
             "compute-style scan accepted two private servers and two rootless infraternal agents"
+        );
+
+        let embedded = proc.join("103");
+        fs::write(embedded.join("status"), b"Uid:\t0\t0\t0\t0\n").unwrap();
+        std::os::unix::fs::symlink("/", embedded.join("root")).unwrap();
+        assert!(
+            processes(&proc, &recovery)
+                .unwrap_err()
+                .to_string()
+                .contains("machine runtime")
+        );
+        fs::remove_file(embedded.join("root")).unwrap();
+        let private = fixture.0.join("private-root");
+        fs::create_dir_all(private.join("run/infraternal")).unwrap();
+        std::os::unix::fs::symlink(private, embedded.join("root")).unwrap();
+        processes(&proc, &recovery).unwrap();
+        println!(
+            "compute-style scan accepted a root server's embedded infraternal agent with a private runtime"
         );
 
         fs::write(proc.join("104/status"), b"Uid:\t1000\t0\t0\t0\n").unwrap();
