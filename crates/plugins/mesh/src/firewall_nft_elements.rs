@@ -72,28 +72,28 @@ impl Elements {
             &mut sequence,
             b"mesh4\0",
             true,
-            self.add4.iter().map(|ip| ip.octets()),
+            self.add4.iter().map(Ipv4Addr::octets),
         )?;
         append_elements(
             &mut wire,
             &mut sequence,
             b"mesh4\0",
             false,
-            self.remove4.iter().map(|ip| ip.octets()),
+            self.remove4.iter().map(Ipv4Addr::octets),
         )?;
         append_elements(
             &mut wire,
             &mut sequence,
             b"mesh6\0",
             true,
-            self.add6.iter().map(|ip| ip.octets()),
+            self.add6.iter().map(Ipv6Addr::octets),
         )?;
         append_elements(
             &mut wire,
             &mut sequence,
             b"mesh6\0",
             false,
-            self.remove6.iter().map(|ip| ip.octets()),
+            self.remove6.iter().map(Ipv6Addr::octets),
         )?;
         append_request(&mut wire, 17, 0, sequence, &BATCH_HEADER)?;
         Socket::open(SockProtocol::NetlinkNetFilter)?.acknowledge_batch(&wire, 2..=sequence - 1)
