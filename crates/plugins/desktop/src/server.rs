@@ -1186,6 +1186,7 @@ fn prepared_capture(bytes: &[u8], id: SessionId) -> Result<PreparedCapture, Erro
     }
 }
 
+/// Tests capture preparation and viewer control state transitions.
 #[cfg(test)]
 mod viewer_tests {
     use super::*;

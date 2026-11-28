@@ -27,6 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Replaces the installed machine service with a validated release set.
 #[path = "up_macos_refresh.rs"]
 mod refresh;
 
