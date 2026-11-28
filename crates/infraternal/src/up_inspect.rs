@@ -112,10 +112,18 @@ impl KnownImages {
 
 /// Look for conflicts with the machine service using kernel process identities.
 pub(super) fn running_install(recovery: &super::journal::Snapshot) -> io::Result<()> {
-    processes(Path::new("/proc"), recovery)?;
+    running_install_in(Path::new("/proc"), recovery)
+}
+
+/// Inspect executable identities and the installer network in a proc tree.
+pub(super) fn running_install_in(
+    proc: &Path,
+    recovery: &super::journal::Snapshot,
+) -> io::Result<()> {
+    processes(proc, recovery)?;
     #[cfg(feature = "plugin-mesh")]
     if recovery.created.is_empty()
-        && fs::read_to_string("/proc/self/net/dev")?
+        && fs::read_to_string(proc.join("self/net/dev"))?
             .lines()
             .any(|line| {
                 line.split_once(':').is_some_and(|(name, _)| {
@@ -383,17 +391,31 @@ fn manager(systemctl: &Path, arguments: &[&OsStr]) -> io::Result<String> {
     String::from_utf8(output.stdout).map_err(|_| refused("The service manager returned an unreadable command. Inspect its configuration before retrying infraternal up."))
 }
 
-/// The query for the executables of services: their load state, every command
-/// they run and where bare command names are searched. Unit names follow.
-const UNIT_QUERY: [&str; 9] = [
+/// Ask for executable identities and the credentials and namespaces they inherit.
+const UNIT_QUERY: &[&str] = &[
     "show",
     "--no-pager",
+    "--property=Id",
     "--property=LoadState",
     "--property=ExecStart",
+    "--property=ExecStartEx",
     "--property=ExecStartPre",
+    "--property=ExecStartPreEx",
     "--property=ExecStartPost",
+    "--property=ExecStartPostEx",
     "--property=ExecCondition",
+    "--property=ExecConditionEx",
     "--property=ExecSearchPath",
+    "--property=User",
+    "--property=DynamicUser",
+    "--property=PrivateNetwork",
+    "--property=TemporaryFileSystem",
+    "--property=BindPaths",
+    "--property=BindReadOnlyPaths",
+    "--property=RuntimeDirectory",
+    "--property=MountImages",
+    "--property=NetworkNamespacePath",
+    "--property=JoinsNamespaceOf",
     // Ends the options, so no unit name can be read as one.
     "--",
 ];
@@ -608,6 +630,88 @@ fn separate_server_data(arguments: &str) -> bool {
         && data_conflicts(path).is_ok_and(|conflict| !conflict)
 }
 
+/// Read one systemd display property without interpreting any unit-file text.
+fn property<'a>(output: &'a str, name: &str) -> Option<&'a str> {
+    output.lines().find_map(|line| line.strip_prefix(name))
+}
+
+/// A dynamic user can reuse a statically assigned account, including a UID-zero alias.
+fn unprivileged_service(unit: &OsStr, output: &str) -> bool {
+    let dynamic = property(output, "DynamicUser=") == Some("yes");
+    let user = match property(output, "User=").unwrap_or_default() {
+        "" if dynamic => {
+            let canonical = property(output, "Id=").or_else(|| unit.to_str());
+            let Some(name) = canonical.and_then(|name| name.strip_suffix(".service")) else {
+                return false;
+            };
+            name
+        }
+        "" => return false,
+        user => user,
+    };
+    if user == "root" {
+        return false;
+    }
+    if let Ok(uid) = user.parse::<u32>() {
+        return uid != 0;
+    }
+    match nix::unistd::User::from_name(user) {
+        Ok(Some(account)) => !account.uid.is_root(),
+        Ok(None) => dynamic,
+        Err(_) => false,
+    }
+}
+
+/// A private /run also separates login records; a private network keeps the host mesh out of reach.
+/// Other mount directives can reintroduce host paths, so only accept independently private mounts.
+fn private_server_namespaces(output: &str) -> bool {
+    property(output, "PrivateNetwork=") == Some("yes")
+        && property(output, "TemporaryFileSystem=").is_some_and(|mounts| {
+            mounts
+                .split_ascii_whitespace()
+                .any(|mount| mount.split(':').next() == Some("/run"))
+        })
+        && [
+            "BindPaths=",
+            "BindReadOnlyPaths=",
+            "RuntimeDirectory=",
+            "MountImages=",
+            "NetworkNamespacePath=",
+            "JoinsNamespaceOf=",
+        ]
+        .iter()
+        .all(|name| property(output, name).unwrap_or_default().is_empty())
+}
+
+/// Grant the separate server exception only when this exact command keeps its unit's scope.
+/// The extended properties expose command prefixes that bypass credentials or namespaces.
+fn check_product_service(
+    unit: &OsStr,
+    output: &str,
+    arguments: &str,
+    extended: bool,
+) -> io::Result<()> {
+    if !separate_server_data(arguments) {
+        return Err(installed(unit));
+    }
+    let flags = extended
+        .then(|| arguments.rsplit_once(" ; flags="))
+        .flatten()
+        .and_then(|(_, value)| value.split_once(" ; ").map(|(flags, _)| flags));
+    if matches!(flags, Some("" | "ignore-failure" | "no-env-expand"))
+        && (unprivileged_service(unit, output) || private_server_namespaces(output))
+    {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "Server service {} may use the system runtime or host mesh. Run it under a non-root account or give it private runtime and network namespaces before retrying infraternal up.",
+            unit.to_string_lossy()
+        ),
+    ))
+}
+
 /// Ignore inert stock units and classify executable identity rather than every resolution failure.
 /// Only unresolved commands mentioning infraternal refuse; missing unrelated programs do not.
 fn resolved_service(
@@ -633,20 +737,39 @@ fn resolved_service(
     }
     // Bare names use the manager's exec search path, independently of the child environment.
     let search = search_path(output, default);
-    let commands = output
-        .lines()
-        .filter_map(|line| {
-            [
-                "ExecStart=",
-                "ExecStartPre=",
-                "ExecStartPost=",
-                "ExecCondition=",
-            ]
-            .iter()
-            .find_map(|prefix| line.strip_prefix(prefix))
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    for (legacy, extended) in [
+        ("ExecStart=", "ExecStartEx="),
+        ("ExecStartPre=", "ExecStartPreEx="),
+        ("ExecStartPost=", "ExecStartPostEx="),
+        ("ExecCondition=", "ExecConditionEx="),
+    ] {
+        let extended_commands = property(output, extended);
+        let commands = extended_commands
+            .or_else(|| property(output, legacy))
+            .unwrap_or_default();
+        inspect_service_commands(
+            unit,
+            output,
+            search,
+            images,
+            commands,
+            extended_commands.is_some(),
+            relevant,
+        )?;
+    }
+    Ok(())
+}
+
+/// Inspect one execution phase and preserve the manager's command scoping.
+fn inspect_service_commands(
+    unit: &OsStr,
+    output: &str,
+    search: &str,
+    images: &mut KnownImages,
+    commands: &str,
+    extended: bool,
+    relevant: bool,
+) -> io::Result<()> {
     for record in commands.split("{ path=").skip(1) {
         let Some((program, arguments)) = record.split_once(" ; ") else {
             if relevant {
@@ -655,10 +778,8 @@ fn resolved_service(
             continue;
         };
         if image_name(Path::new(program)) {
-            if separate_server_data(arguments) {
-                continue;
-            }
-            return Err(installed(unit));
+            check_product_service(unit, output, arguments, extended)?;
+            continue;
         }
         if wrapper_mentions_install(program, arguments, images)? {
             return Err(installed(unit));
@@ -678,8 +799,8 @@ fn resolved_service(
             _ if relevant => return Err(unresolved(unit)),
             _ => continue,
         };
-        if images.matches(&path, &mut image)? && !separate_server_data(arguments) {
-            return Err(installed(unit));
+        if images.matches(&path, &mut image)? {
+            check_product_service(unit, output, arguments, extended)?;
         }
     }
     if !commands.is_empty() && !commands.contains("{ path=") && relevant {
@@ -929,7 +1050,7 @@ mod tests {
         ] {
             resolved_service(
                 OsStr::new("private.service"),
-                &format!("LoadState=loaded\nExecStart={{ path=/opt/infra ; argv[]={command} ; }}"),
+                &format!("LoadState=loaded\nUser=65534\nExecStartEx={{ path=/opt/infra ; argv[]={command} ; flags= ; }}\nExecStart={{ path=/opt/infra ; argv[]={command} ; }}"),
             )
             .unwrap();
         }
@@ -951,6 +1072,62 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    /// An inactive server can start as root after up and claim the same runtime.
+    #[test]
+    fn manager_refuses_stopped_root_server_with_shared_runtime() {
+        let unit = OsStr::new("private.service");
+        let server = "LoadState=loaded\nExecStartEx={ path=/opt/infra ; argv[]=infra server --data /srv/private ; flags= ; }\nExecStart={ path=/opt/infra ; argv[]=infra server --data /srv/private ; }\n";
+        for shared in [
+            "",
+            "User=0\n",
+            "User=root\nDynamicUser=yes\n",
+            "PrivateTmp=yes\n",
+            "TemporaryFileSystem=/run/infraternal\nPrivateNetwork=yes\n",
+        ] {
+            assert!(
+                resolved_service(unit, &format!("{server}{shared}")).is_err(),
+                "{shared:?}"
+            );
+        }
+        for separate in [
+            "User=65534\n",
+            "DynamicUser=yes\n",
+            "TemporaryFileSystem=/run\nPrivateNetwork=yes\n",
+        ] {
+            resolved_service(unit, &format!("{server}{separate}")).unwrap();
+        }
+        let elevated = server.replace("flags= ;", "flags=fully-privileged ;");
+        assert!(resolved_service(unit, &format!("{elevated}User=65534\n")).is_err());
+        let elevated = server.replace("flags= ;", "flags=no-setuid ;");
+        assert!(resolved_service(unit, &format!("{elevated}DynamicUser=yes\n")).is_err());
+        assert!(
+            resolved_service(unit, &format!("{server}DynamicUser=yes\nId=root.service\n")).is_err()
+        );
+        let rebound =
+            format!("{server}TemporaryFileSystem=/run\nPrivateNetwork=yes\nBindPaths=/run:/run\n");
+        assert!(resolved_service(unit, &rebound).is_err());
+    }
+
+    /// A rootless agent must still avoid the system runtime if it supplies a path.
+    #[test]
+    fn explicit_runtime_checks_both_spellings_and_stops_at_the_option_boundary() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        std::os::unix::fs::symlink("/", fixture.0.join("root")).unwrap();
+        fs::write(fixture.0.join("status"), b"Uid:\t1000\t1000\t1000\t1000\n").unwrap();
+        for args in [
+            b"infra\0agent\0--state\0/run/infraternal\0".as_slice(),
+            b"infra\0agent\0--state=/run/infraternal\0".as_slice(),
+        ] {
+            assert!(
+                running_conflict(&fixture.0, args)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("system runtime")
+            );
+        }
+        running_conflict(&fixture.0, b"infra\0agent\0--\0--state=/run/infraternal\0").unwrap();
     }
 
     /// Manager identity catches renamed links without mistaking unrelated argument text for an executable.
@@ -1333,7 +1510,14 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            fs::write(&path, format!("[Service]\nType=oneshot\n{body}\n")).unwrap();
+            // The real user manager implies this UID. Make it explicit because the
+            // production classifier sees system manager units with a root default.
+            let uid = nix::unistd::geteuid().as_raw();
+            fs::write(
+                &path,
+                format!("[Service]\nType=oneshot\nUser={uid}\n{body}\n"),
+            )
+            .unwrap();
             assert!(
                 Command::new("/usr/bin/systemctl")
                     .args(["--user", "daemon-reload"])
@@ -1362,21 +1546,7 @@ mod tests {
         assert!(nix::unistd::geteuid().is_root());
         let unit = std::env::var("J198_REVIEW_UNIT").unwrap();
         assert!(unit.starts_with("j198-p3-") && unit.ends_with(".service") && !unit.contains('/'));
-        let output = super::manager(
-            Path::new("/usr/bin/systemctl"),
-            &[
-                OsStr::new("show"),
-                OsStr::new("--property=LoadState"),
-                OsStr::new("--property=ExecStart"),
-                OsStr::new("--property=ExecStartPre"),
-                OsStr::new("--property=ExecStartPost"),
-                OsStr::new("--property=ExecCondition"),
-                OsStr::new("--property=ExecSearchPath"),
-                OsStr::new("--"),
-                OsStr::new(&unit),
-            ],
-        )
-        .unwrap();
+        let output = show(Path::new("/usr/bin/systemctl"), &[OsStr::new(&unit)]).unwrap();
         let result = super::resolved_service(
             OsStr::new(&unit),
             &output,

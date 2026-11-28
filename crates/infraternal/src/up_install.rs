@@ -827,7 +827,13 @@ impl Install {
     }
 
     /// Publish the copied binary, alias and unit, committing only after the service's active check.
-    pub(super) fn activate_copied(mut self, image: VerifiedImage) -> io::Result<()> {
+    pub(super) fn activate_copied(self, image: VerifiedImage) -> io::Result<()> {
+        let proc = (self.root == Path::new("/")).then_some(Path::new("/proc"));
+        self.activate_copied_in(image, proc)
+    }
+
+    /// Activate in the installer's process and network namespaces when a proc tree is present.
+    fn activate_copied_in(mut self, image: VerifiedImage, proc: Option<&Path>) -> io::Result<()> {
         self.check_interruption()?;
         #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
         if self.host_firewall_policy.is_some() {
@@ -875,6 +881,14 @@ impl Install {
         self.journal.register()?;
         self.registered = true;
         run_systemctl(&self.systemctl, &["daemon-reload"], None)?;
+        self.check_interruption()?;
+        if let Some(proc) = proc {
+            // The retained journal lock coordinates up, but a server or SSH
+            // install could have started while enrollment was in flight.
+            // Nothing from this transaction has started yet, so the mesh
+            // interface check must run even with a live install journal.
+            inspect::running_install_in(proc, &journal::Snapshot::default())?;
+        }
         self.check_interruption()?;
         #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
         if self.host_firewall_installed {
@@ -1117,6 +1131,54 @@ impl Drop for Install {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A conflicting process or mesh that appears during enrollment blocks service startup.
+    #[test]
+    fn activation_refuses_a_conflict_that_appears_after_install_preflight() {
+        for mesh in [false, true] {
+            if mesh && !cfg!(feature = "plugin-mesh") {
+                continue;
+            }
+            let fixture = super::j218_review::Fixture::new();
+            let proc = fixture.0.join("proc");
+            let sys = fixture.0.join("manager");
+            let calls = fixture.0.join("calls");
+            crate::test_executable::write(
+                &sys,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = is-active ]; then echo active; fi\n",
+                    calls.display()
+                ),
+                0o700,
+            );
+            let binary = fixture.0.join("test-binary");
+            fs::write(&binary, b"fixture executable").unwrap();
+            let mut install =
+                Install::begin(&fixture.0, nix::unistd::geteuid().as_raw(), &sys).unwrap();
+            let image = install.stage_image(&binary).unwrap().copy().unwrap();
+
+            fs::create_dir_all(proc.join("self/net")).unwrap();
+            if mesh {
+                fs::write(proc.join("self/net/dev"), "infraternal0: 0 0 0 0\n").unwrap();
+            } else {
+                let process = proc.join("23");
+                fs::create_dir(&process).unwrap();
+                std::os::unix::fs::symlink("/proc/self/exe", process.join("exe")).unwrap();
+                fs::write(process.join("cmdline"), b"infra\0agent\0run\0").unwrap();
+                fs::write(process.join("status"), b"Uid:\t0\t0\t0\t0\n").unwrap();
+                fs::write(proc.join("self/net/dev"), "lo: 0 0 0 0\n").unwrap();
+            }
+
+            let error = install.activate_copied_in(image, Some(&proc)).unwrap_err();
+            assert!(error.to_string().contains(if mesh {
+                "host mesh interface"
+            } else {
+                "root infraternal agent"
+            }));
+            assert!(!fs::read_to_string(calls).unwrap().contains("enable --now"));
+            assert!(!fixture.0.join("var/lib/infraternal/agent").exists());
+        }
+    }
     /// A new inode is recoverable only for the recorded agent role with a valid product marker.
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
     #[test]

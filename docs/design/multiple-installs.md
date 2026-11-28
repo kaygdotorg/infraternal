@@ -24,8 +24,17 @@ infraternal agents. When checking a running
 process, it uses the kernel's executable identity and effective UID. For the
 server's data path, relative paths are interpreted against its working
 directory and aliases are resolved before comparing them with the install's
-paths. Unresolved service definitions that might claim the same resources
-still need inspection before installation.
+paths. For a stopped systemd server with separate data, the manager must
+show that it runs unprivileged or that it has both a private runtime and
+its own network namespace. Unresolved service definitions that might
+claim the same resources still need inspection before installation.
+
+`up` checks running processes and the mesh interface again before service
+activation, while it still holds its install journal lock. The lock
+serializes `up` transactions. A server or SSH-installed infraternal agent
+started independently can still race the final check. Common ownership
+across startup paths is tracked in
+[#637](https://git.kayg.org/kayg/infraternal/issues/637).
 
 A protected Linux shared base can contain the standard `server/` child
 (D395). A legacy server using the base itself needs its data moved before

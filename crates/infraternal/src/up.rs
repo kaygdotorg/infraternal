@@ -759,10 +759,7 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
             #[cfg(target_os = "macos")]
             let activation = env::current_exe().and_then(|image| install.activate(&image, host));
             activation.map_err(|error| {
-                #[cfg(target_os = "macos")]
                 eprintln!("{error}");
-                #[cfg(not(target_os = "macos"))]
-                let _ = error;
                 Failure::Partial
             })
         }
