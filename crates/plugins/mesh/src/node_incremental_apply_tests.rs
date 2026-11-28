@@ -178,7 +178,11 @@ fn snapshot(
                     } else {
                         TrafficPolicy::All
                     },
-                    outbound: TrafficPolicy::All,
+                    outbound: if facts.closed {
+                        TrafficPolicy::None
+                    } else {
+                        TrafficPolicy::All
+                    },
                     access_ssh: None,
                     networks: crate::dataplane::PeerNetworks::default(),
                 };
@@ -407,9 +411,10 @@ fn random_snapshot_sequences_converge_to_a_full_apply() {
         |_| vec![1240, 7, 260],
         |text| text.split(',').map(|seed| seed.parse().unwrap()).collect(),
     );
-    let keys: Vec<_> = (0..24)
+    let keys: Vec<_> = (0..48)
         .map(|_| crate::wireguard::Key::generate().unwrap().1)
         .collect();
+    let (keys, overlap_keys) = keys.split_at(24);
     for seed in seeds {
         let state = StateDir::new();
         let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
@@ -431,15 +436,30 @@ fn random_snapshot_sequences_converge_to_a_full_apply() {
                     .join("; ")
             };
             version += 1;
-            deliver(
-                &mut node,
-                &snapshot(identity.public_key, &keys, &peers, version),
-            );
-            let installed: BTreeSet<_> = node.installed_peer_keys().unwrap().into_iter().collect();
+            let mut next = snapshot(identity.public_key, keys, &peers, version);
+            // Rotate a different subset every seven revisions. The secondary keys come from a
+            // separate pool so the random primary moves cannot introduce a collision.
+            for (id, policy) in &mut next.peers {
+                if (version / 7 + id.0) % 5 < 2 {
+                    policy.peer.previous_key = Some(overlap_keys[peers[&id.0].key]);
+                    policy.peer.previous_active = (version / 7 + id.0).is_multiple_of(5);
+                }
+            }
+            deliver(&mut node, &next);
+            let installed: BTreeSet<_> = node
+                .retired_peer_keys(BTreeSet::new())
+                .unwrap()
+                .into_iter()
+                .collect();
             assert_eq!(
                 installed,
                 node.counters().unwrap().into_keys().collect(),
                 "key inventory at seed {seed} step {step}: {change}"
+            );
+            assert_eq!(
+                installed,
+                crate::gotatun_node::peer_keys_with_network_access(&next),
+                "configured keys at seed {seed} step {step}: {change}"
             );
             assert_matches_full_apply(&mut node, &format!("seed {seed} step {step}: {change}"));
         }
