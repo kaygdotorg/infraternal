@@ -817,7 +817,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
     await expect(failure.locator(".ah-text")).toHaveText("On mac-ssh.lab, run:");
     const command = `infraternal up ${new URL(page.url()).origin}`;
     await expect(failure.locator("[data-join-command]")).toHaveText(command);
-    const copy = failure.getByRole("button", { name: "Copy command" });
+    const copy = failure.locator("[data-ah='copy-join-command']");
     await expect(copy).toBeVisible();
     await expect(inWizard(page, "Use infraternal up")).toHaveCount(0);
     await page.screenshot({ path: tracerEvidencePath("addhost-614", `macos-command-${viewport.width}.png`) });
@@ -829,8 +829,8 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
     await details.locator("pre").scrollIntoViewIfNeeded();
     await page.screenshot({ path: tracerEvidencePath("addhost-614", `macos-details-${viewport.width}.png`) });
     await copy.click();
-    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
     await expect(copy).toHaveAttribute("aria-label", "Copied");
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
   });
 }
 
