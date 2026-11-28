@@ -452,6 +452,10 @@ impl HostNet for MacHostNet {
     type OpenTunnel = OpenUtun;
     type Tunnel = MacUtun;
     type NetworkStatus = subnet::NetworkStatus;
+    /// Delivers incoming packets through the macOS utun.
+    type PacketTx = MacUtunTx;
+    /// Reads outgoing packets from the macOS utun.
+    type PacketRx = MacUtunRx;
 
     fn register(open: OpenUtun, filter: Arc<PacketFilter>) -> io::Result<MacUtun> {
         MacUtun::from_open(open, filter)

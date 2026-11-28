@@ -34,7 +34,7 @@ use std::{
 /// # Errors
 /// Reports invalid host routes or a device that rejected the update; the caller rolls back.
 pub async fn update_peers<H: HostNet>(
-    device: &GotaDevice,
+    device: &GotaDevice<H>,
     applied: Option<&Config>,
     next: &Config,
     admitted: &BTreeSet<PublicKey>,
@@ -46,7 +46,8 @@ pub async fn update_peers<H: HostNet>(
         // tasks only when built with peers or resumed with them, never when a write adds the
         // first one. With no peer installed there is no session to keep, so the full re-install
         // (which resumes) is the right path here.
-        return super::replace_peers(device, peers_for_config(next, H::side_socket())?).await;
+        let peers = peers_for_config(next, H::side_socket())?;
+        return super::replace_peers::<H>(device, peers).await;
     }
     let changed = changed_peers(&previous, next)
         .map(|policy| {

@@ -1,9 +1,6 @@
 //! Serialize device updates while preserving the order of host effects and rollback.
 
-use super::{
-    udp::{BoundUdpFactory, bind_udp},
-    utun::{UtunRx, UtunTx},
-};
+use super::udp::{BoundUdpFactory, bind_udp};
 use crate::{
     dataplane::Config,
     handshake_admission::{ConfirmedEndpointFeed, PeerAdmission},
@@ -14,6 +11,7 @@ use crate::{
 };
 use gotatun::{
     device::{Device as WireGuardDevice, DeviceBuilder, Peer as WireGuardPeer},
+    tun::{IpRecv, IpSend},
     udp::socket::UdpSocket as GotaUdpSocket,
     x25519::{PublicKey as X25519PublicKey, StaticSecret},
 };
@@ -35,8 +33,9 @@ use tokio::{
     time::Instant,
 };
 
-/// The userspace `WireGuard` device using an Apple utun as its packet path.
-pub type GotaDevice = WireGuardDevice<(BoundUdpFactory, UtunTx, UtunRx)>;
+/// The userspace `WireGuard` device using the packet pair supplied by its host.
+pub type GotaDevice<H> =
+    WireGuardDevice<(BoundUdpFactory, <H as HostNet>::PacketTx, <H as HostNet>::PacketRx)>;
 
 /// Collect peer counters and authenticated endpoint observations.
 mod peer_stats;
@@ -60,11 +59,17 @@ pub trait HostNet: Send + Sync + Sized + 'static {
     /// Name of the host's registered tunnel.
     fn tunnel_name(utun: &Self::Tunnel) -> &str;
 
+    /// Deliver decrypted IP packets to the operating system.
+    type PacketTx: IpSend;
+
+    /// Read outbound IP packets from the operating system.
+    type PacketRx: IpRecv;
+
     /// Build the packet sender for the device.
-    fn sender(utun: &Self::Tunnel) -> UtunTx;
+    fn sender(utun: &Self::Tunnel) -> Self::PacketTx;
 
     /// Build the packet receiver for the device.
-    fn receiver(utun: &Self::Tunnel) -> UtunRx;
+    fn receiver(utun: &Self::Tunnel) -> Self::PacketRx;
 
     /// Publish the accepted MTU to the packet adapters.
     fn set_packet_mtu(utun: &Self::Tunnel, mtu: u16);
@@ -710,7 +715,7 @@ pub struct RuntimeState<H: HostNet> {
     /// Registered tunnel kept alive until shutdown is complete.
     pub utun: Option<H::Tunnel>,
     /// Live device, shared with handshake tasks until they stop.
-    pub device: Option<Arc<GotaDevice>>,
+    pub device: Option<Arc<GotaDevice<H>>>,
     /// Tasks sending handshakes without blocking the command loop.
     pub handshakes: tokio::task::JoinSet<()>,
     /// Per-peer candidate walks driven by the worker's event loop.
@@ -946,7 +951,7 @@ impl<H: HostNet> RuntimeState<H> {
         let peers_applied = if rollback_on_failure {
             walks::update_peers::<H>(device, old_config.as_ref(), &config, &admitted, before).await
         } else {
-            replace_peers(device, peers).await
+            replace_peers::<H>(device, peers).await
         };
         if let Err(error) = peers_applied {
             if rollback_on_failure {
@@ -1089,7 +1094,10 @@ impl<H: HostNet> RuntimeState<H> {
 pub static J472_REBUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Replace the complete peer inventory, discarding its previous session state.
-async fn replace_peers(device: &GotaDevice, peers: Vec<WireGuardPeer>) -> io::Result<()> {
+async fn replace_peers<H: HostNet>(
+    device: &GotaDevice<H>,
+    peers: Vec<WireGuardPeer>,
+) -> io::Result<()> {
     #[cfg(any(test, feature = "test-support"))]
     J472_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     device.suspend().await;
@@ -1120,7 +1128,7 @@ async fn replace_peers(device: &GotaDevice, peers: Vec<WireGuardPeer>) -> io::Re
 /// `mtu` is the MTU recorded for `config` when it was applied, so rollback starts no probes
 /// on the packet runtime.
 async fn rollback_device<H: HostNet>(
-    device: &GotaDevice,
+    device: &GotaDevice<H>,
     config: Option<&Config>,
     mtu: u16,
     utun: &H::Tunnel,
@@ -1128,7 +1136,7 @@ async fn rollback_device<H: HostNet>(
     if let Some(config) = config {
         let _ = H::configure_interface(utun, Some(config), mtu);
         if let Ok(peers) = peers_for_config(config, H::side_socket()) {
-            let _ = replace_peers(device, peers).await;
+            let _ = replace_peers::<H>(device, peers).await;
         }
     } else {
         let _ = H::set_interface_mtu(utun, mtu);
