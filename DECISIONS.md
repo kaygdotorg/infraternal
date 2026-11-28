@@ -84,6 +84,17 @@ access (#341 B19).
     removes the user agent. The agent supports systemd, openrc, runit, s6 and a
     fallback.
     - *Later (owner, 2026-11-21, #557):* on macOS, D203 C2 (amended 2026-11-20) makes user mode the default; root mode is the opt-in.
+    - *Amended (owner, 2026-11-28, #580):* Linux supports one system
+      installation and one per-user installation per Unix account. Each
+      uses its own service scope, identity and state. Installing the
+      system service can leave existing per-user installations in place.
+      One node per machine may own the host mesh interface, routes and DNS,
+      including an embedded infraternal agent that owns those resources.
+      Linux per-user installations use their existing transport without a
+      host mesh interface. Servers may coexist with separate data, runtime
+      state and available listeners. macOS keeps one registered helper
+      because it owns host routes and DNS. App-only user-mode mesh remains
+      a separate design under D228 M5.
 19. **Deployment.** One node, SQLite, and first-class backups (scheduled
     snapshot plus a restore command). No HA: HA comes from Kubernetes or
     Proxmox. The server ships as a static binary with a systemd unit, and also

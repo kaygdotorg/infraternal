@@ -1,5 +1,5 @@
 /** Exercises `infraternal up` through a real server and the production approval page (#263, J82's page). */
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { access, mkdir, readFile, readlink, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -7,8 +7,10 @@ import { expect, test, type BrowserContext, type Page } from "playwright/test";
 import { startRealServer, type RealServer } from "./server";
 
 const MACHINE = "up-e2e-node";
-const SHORT_KEY = /Machine key: ([A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4})/;
-const USER_CODE = /Code: ([A-Za-z0-9_-]{16})/;
+/** Read the four public key groups from the terminal's approval panel. */
+const SHORT_KEY = /Machine key[ \t]+([A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4})/;
+/** Read the short-lived approval code from the terminal without logging it. */
+const USER_CODE = /Code[ \t]+([A-Za-z0-9_-]{16})/;
 const SERVICE_BINARY = "/var/lib/infraternal/bin/infraternal";
 
 let server: RealServer;
@@ -29,7 +31,8 @@ test.beforeAll(async ({ browser }) => {
   const caBundle = process.env.UP_TEST_CA_BUNDLE;
   if (!caBundle) throw new Error("UP_TEST_CA_BUNDLE is required by the namespace proof");
   server = await startRealServer({
-    address: "127.0.0.1",
+    // Serve the browser on loopback and the CLI on the private fixture veth.
+    address: "0.0.0.0",
     hostname: "localhost",
     port: 443,
     remoteListen: "127.0.0.1:7443",
@@ -62,19 +65,23 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   const decoyCalls = process.env.UP_DECOY_CALLS;
   const root = process.env.UP_PRIVATE_ROOT;
   const caBundle = process.env.UP_TEST_CA_BUNDLE;
+  const clientNet = process.env.UP_E2E_CLIENT_NETNS;
   const evidence = process.env.INFRATERAL_UP_EVIDENCE_DIR;
   if (!control || !sudoCalls || !systemctlCalls || !serviceSystemctlCalls || !helperOutput || !decoyCalls || !root
-    || !caBundle) {
+    || !caBundle || !clientNet) {
     throw new Error("The namespace proof did not provide its private fixture paths");
   }
   const requestLines: string[] = [];
   const responseLines: string[] = [];
-  const addressAtRequest: string[] = [];
   const failedRequests: string[] = [];
   let inspectedResponse: import("playwright/test").Response | undefined;
   // `up` runs in the private root (paths below are as it sees them); /infraternal is server.binary.
   const dataHome = join(root, "home/up/data");
-  await mkdir(dataHome, { recursive: true, mode: 0o700 });
+  const userData = join(dataHome, "infraternal/agent");
+  const userIdentity = join(userData, "identity.json");
+  const userIdentityFixture = '{"fixture":"existing per-user identity"}\n';
+  await mkdir(userData, { recursive: true, mode: 0o700 });
+  await writeFile(userIdentity, userIdentityFixture, { mode: 0o600 });
   await writeFile(sudoCalls, "");
   await writeFile(helperOutput, "");
 
@@ -83,12 +90,12 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   const stdoutFile = join(control, "up-stdout");
   await writeFile(stdoutFile, "");
   const upCommand = [
+    "/usr/bin/nsenter", `--net=${clientNet}`, "--",
     "/usr/bin/unshare", "--pid", "--fork", `--mount-proc=${join(root, "proc")}`,
     "/usr/sbin/chroot", root, "/infraternal", "up", server.origin, "--json",
   ].map(shellQuote).join(" ");
-  const output = { terminal: "" };
   const stdout = async (): Promise<string> => readFile(stdoutFile, "utf8");
-  cli = spawn("/usr/bin/script", [
+  const startUp = () => spawn("/usr/bin/script", [
     "--quiet", "--flush", "--return", "--command", `exec ${upCommand} >${shellQuote(stdoutFile)}`, "/dev/null",
   ], {
     detached: true,
@@ -100,14 +107,44 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
       HOME: "/home/up",
       XDG_DATA_HOME: "/home/up/data",
       SSL_CERT_FILE: "/etc/ssl/certs/ca-certificates.crt",
+      // The compact QR needs a Unicode terminal with room to display it.
+      COLUMNS: "100",
+      LANG: "C.UTF-8",
+      TERM: "xterm",
+      NO_COLOR: "1",
     },
     // stdin stays an open pipe so the pseudo-terminal never reads end-of-file.
     stdio: ["pipe", "pipe", "pipe"],
   });
+  // Only this isolated client namespace gets a stand-in host mesh. A conflict must
+  // stop the real CLI before it requests an approval, then removing it permits retry.
+  const clientIp = (...args: string[]) => execFileSync(
+    "/usr/bin/nsenter", [`--net=${clientNet}`, "--", "ip", ...args],
+  );
+  clientIp("link", "add", "infraternal0", "type", "veth", "peer", "name", "up-mesh-peer");
+  try {
+    cli = startUp();
+    const closed = once(cli, "close");
+    let refused = "";
+    cli.stdout?.on("data", (chunk: Buffer) => { refused += chunk.toString("utf8"); });
+    cli.stderr?.on("data", (chunk: Buffer) => { refused += chunk.toString("utf8"); });
+    expect(await waitForExit(cli, 10_000)).toEqual({ code: 3, signal: null });
+    await closed;
+    expect(refused.includes("The host mesh interface is already present")).toBe(true);
+    expect(USER_CODE.test(refused)).toBe(false);
+    expect((await readFile(sudoCalls, "utf8")).length).toBe(0);
+    console.log("existing_client_mesh=refused_before_approval");
+  } finally {
+    clientIp("link", "del", "infraternal0");
+  }
+  const output = { terminal: "" };
+  cli = startUp();
   cli.stdout?.on("data", (chunk: Buffer) => { output.terminal += chunk.toString("utf8"); });
   cli.stderr?.on("data", (chunk: Buffer) => { output.terminal += chunk.toString("utf8"); });
 
-  await waitFor(() => USER_CODE.test(output.terminal) && SHORT_KEY.test(output.terminal), 45_000);
+  // Wait for the end of the prompt before checking the preceding QR, whose
+  // bytes can arrive in a later pseudo-terminal chunk than the text fields.
+  await waitFor(() => output.terminal.includes("Waiting for approval."), 45_000);
   expect((await stdout()).length, "up --json must keep pending progress off stdout").toBe(0);
   const code = output.terminal.match(USER_CODE)?.[1];
   const machineKey = output.terminal.match(SHORT_KEY)?.[1];
@@ -115,16 +152,26 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   expect(/^[A-Za-z0-9_-]{16}$/.test(code ?? "")).toBe(true);
   expect(/^[A-Za-z0-9+/]{4}( [A-Za-z0-9+/]{4}){3}$/.test(machineKey ?? "")).toBe(true);
   expect(output.terminal.includes(`${approvalOrigin}/#join=${code}`)).toBe(true);
-  expect(output.terminal.includes("##"), "the terminal approval output must include a QR").toBe(true);
+  expect(/[█▀▄]{3,}/.test(output.terminal), "the terminal approval output must include a QR").toBe(true);
   expect(!/poll_token|"token"\s*:/i.test(output.terminal)).toBe(true);
 
   // Force a new document before following the printed link: a fragment-only navigation does not rerun the page's startup.
   // Keep the same page target so its virtual passkey authenticator remains available for fresh approval.
+  // Check the fragment synchronously at fetch. The browser's request and history events can reach Playwright out of order.
+  await page.addInitScript(() => {
+    const hashes: boolean[] = [];
+    Object.defineProperty(window, "upAuthHashPresent", { value: hashes });
+    const fetch = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input, location.href);
+      if (url.pathname.startsWith("/auth/")) hashes.push(location.hash.length > 0);
+      return fetch(input, init);
+    };
+  });
   page.on("request", (request) => {
     const url = new URL(request.url());
     if (url.pathname.startsWith("/auth/")) {
       requestLines.push(url.pathname);
-      addressAtRequest.push(new URL(page.url()).hash);
     }
   });
   page.on("response", (response) => {
@@ -190,7 +237,9 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   expect(await page.evaluate(() => location.hash)).toBe("");
   expect(requestLines.length).toBeGreaterThan(0);
   expect(requestLines.every((line) => !line.includes(code!))).toBe(true);
-  expect(addressAtRequest.every((hash) => hash === "")).toBe(true);
+  const hashes = await page.evaluate(() => Reflect.get(window, "upAuthHashPresent") as boolean[]);
+  expect(hashes.length).toBeGreaterThan(0);
+  expect(hashes).not.toContain(true);
 
   if (evidence) {
     await mkdir(evidence, { recursive: true });
@@ -267,7 +316,8 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   const unit = await readFile("/etc/systemd/system/infraternal-agent.service", "utf8");
   expect(unit).toContain(`ExecStart=${SERVICE_BINARY} agent run --data /var/lib/infraternal/agent`);
   await access("/var/lib/infraternal/agent/identity.json");
-  await expect(access(join(dataHome, "infraternal/agent/join-key.pk8"))).rejects.toThrow();
+  expect(await readFile(userIdentity, "utf8")).toBe(userIdentityFixture);
+  await expect(access(join(userData, "join-key.pk8"))).rejects.toThrow();
 });
 
 async function enrolOwner(target: Page): Promise<void> {

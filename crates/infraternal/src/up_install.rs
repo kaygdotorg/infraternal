@@ -61,7 +61,7 @@ pub(super) struct Accepted {
 }
 
 /// Check every installation destination and its ancestry before the first write.
-/// Existing empty bases must already be 0711: this command never repairs their modes.
+/// Existing shared bases must already be 0711: this command never repairs their modes.
 pub(super) fn preflight(root: &Path, owner: u32) -> io::Result<Accepted> {
     let systemctl = if root == Path::new("/") {
         super::trusted_tool(&super::SYSTEMCTL_CANDIDATES, super::Failure::NoSystemd)
@@ -109,15 +109,9 @@ fn check_preflight(
     let base = root.join("var/lib/infraternal");
     if let Some(metadata) = remaining(&base, recovery)? {
         check_directory(&metadata, owner)?;
-        let mut entries = fs::read_dir(&base).map_err(|_| refused("An existing protected infraternal data directory was found. Use the existing service; infraternal up requires a fresh host and will not change its permissions."))?;
-        if entries.any(|entry| {
-            entry.map_or(true, |entry| {
-                !owns_recovery_path(root, recovery, &entry.path())
-            })
-        }) || metadata.mode() & 0o7777 != 0o711
-        {
+        if metadata.mode() & 0o7777 != 0o711 || !shared_base(root, &base, owner, recovery)? {
             return Err(refused(
-                "An existing infraternal data directory was found. Use the server's embedded infraternal agent or the existing machine service; infraternal up will not change this directory.",
+                "The system infraternal data directory is already in use. Manage the existing service or move legacy server data into a dedicated directory before retrying infraternal up.",
             ));
         }
     }
@@ -160,6 +154,64 @@ fn check_preflight(
         }
     }
     Ok(())
+}
+
+/// Allow a shared base with protected server state and its separate firewall policy.
+fn shared_base(
+    root: &Path,
+    base: &Path,
+    owner: u32,
+    recovery: &journal::Snapshot,
+) -> io::Result<bool> {
+    let entries = match fs::read_dir(base) {
+        Ok(entries) => entries,
+        // An ordinary account can traverse a 0711 base. The locked privileged pass
+        // must still enumerate it before making any changes.
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                && nix::unistd::geteuid().as_raw() != owner =>
+        {
+            return Ok(true);
+        }
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if owns_recovery_path(root, recovery, &entry.path()) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        let server_entry = match entry.file_name().as_encoded_bytes() {
+            b"server" => metadata.is_dir(),
+            b"host-firewall-server.json" => metadata.is_file(),
+            _ => false,
+        };
+        if !server_entry || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Run the ordinary installer preflight against a system base with split server state.
+#[cfg(test)]
+#[test]
+fn preflight_accepts_protected_server_child_but_refuses_data_alias() {
+    let fixture = crate::restart_binary::fixture::Directory::new();
+    let shared = fixture.0.join("var/lib/infraternal");
+    let server = shared.join("server");
+    fs::create_dir_all(&server).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o711)).unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(server.join("infraternal.sqlite"), b"server fixture").unwrap();
+    let owner = nix::unistd::geteuid().as_raw();
+    preflight(&fixture.0, owner).unwrap();
+    assert_eq!(
+        fs::read(server.join("infraternal.sqlite")).unwrap(),
+        b"server fixture"
+    );
+    std::os::unix::fs::symlink(&server, shared.join("agent")).unwrap();
+    assert!(preflight(&fixture.0, owner).is_err());
 }
 
 /// Hide only an exact pending inode from the hypothetical post-recovery filesystem.
@@ -775,7 +827,13 @@ impl Install {
     }
 
     /// Publish the copied binary, alias and unit, committing only after the service's active check.
-    pub(super) fn activate_copied(mut self, image: VerifiedImage) -> io::Result<()> {
+    pub(super) fn activate_copied(self, image: VerifiedImage) -> io::Result<()> {
+        let proc = (self.root == Path::new("/")).then_some(Path::new("/proc"));
+        self.activate_copied_in(image, proc)
+    }
+
+    /// Activate in the installer's process and network namespaces when a proc tree is present.
+    fn activate_copied_in(mut self, image: VerifiedImage, proc: Option<&Path>) -> io::Result<()> {
         self.check_interruption()?;
         #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
         if self.host_firewall_policy.is_some() {
@@ -823,6 +881,14 @@ impl Install {
         self.journal.register()?;
         self.registered = true;
         run_systemctl(&self.systemctl, &["daemon-reload"], None)?;
+        self.check_interruption()?;
+        if let Some(proc) = proc {
+            // The retained journal lock coordinates up, but a server or SSH
+            // install could have started while enrollment was in flight.
+            // Nothing from this transaction has started yet, so the mesh
+            // interface check must run even with a live install journal.
+            inspect::running_install_in(proc, &journal::Snapshot::default())?;
+        }
         self.check_interruption()?;
         #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
         if self.host_firewall_installed {
@@ -1065,6 +1131,54 @@ impl Drop for Install {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A conflicting process or mesh that appears during enrollment blocks service startup.
+    #[test]
+    fn activation_refuses_a_conflict_that_appears_after_install_preflight() {
+        for mesh in [false, true] {
+            if mesh && !cfg!(feature = "plugin-mesh") {
+                continue;
+            }
+            let fixture = super::j218_review::Fixture::new();
+            let proc = fixture.0.join("proc");
+            let sys = fixture.0.join("manager");
+            let calls = fixture.0.join("calls");
+            crate::test_executable::write(
+                &sys,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = is-active ]; then echo active; fi\n",
+                    calls.display()
+                ),
+                0o700,
+            );
+            let binary = fixture.0.join("test-binary");
+            fs::write(&binary, b"fixture executable").unwrap();
+            let mut install =
+                Install::begin(&fixture.0, nix::unistd::geteuid().as_raw(), &sys).unwrap();
+            let image = install.stage_image(&binary).unwrap().copy().unwrap();
+
+            fs::create_dir_all(proc.join("self/net")).unwrap();
+            if mesh {
+                fs::write(proc.join("self/net/dev"), "infraternal0: 0 0 0 0\n").unwrap();
+            } else {
+                let process = proc.join("23");
+                fs::create_dir(&process).unwrap();
+                std::os::unix::fs::symlink("/proc/self/exe", process.join("exe")).unwrap();
+                fs::write(process.join("cmdline"), b"infra\0agent\0run\0").unwrap();
+                fs::write(process.join("status"), b"Uid:\t0\t0\t0\t0\n").unwrap();
+                fs::write(proc.join("self/net/dev"), "lo: 0 0 0 0\n").unwrap();
+            }
+
+            let error = install.activate_copied_in(image, Some(&proc)).unwrap_err();
+            assert!(error.to_string().contains(if mesh {
+                "host mesh interface"
+            } else {
+                "root infraternal agent"
+            }));
+            assert!(!fs::read_to_string(calls).unwrap().contains("enable --now"));
+            assert!(!fixture.0.join("var/lib/infraternal/agent").exists());
+        }
+    }
     /// A new inode is recoverable only for the recorded agent role with a valid product marker.
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
     #[test]
@@ -1095,9 +1209,12 @@ mod tests {
         fs::rename(&staging, &path).unwrap();
         assert!(!recovery.owns(&path));
         validate_recovery(&fixture.0, &recovery).unwrap();
+        let base = path.parent().unwrap();
+        assert!(shared_base(&fixture.0, base, owner, &recovery).unwrap());
 
         fs::write(&path, b"foreign").unwrap();
         assert!(validate_recovery(&fixture.0, &recovery).is_err());
+        assert!(!shared_base(&fixture.0, base, owner, &recovery).unwrap());
         fs::write(&path, &marked).unwrap();
         recovery.created.retain(|entry| entry.path != path);
         assert!(validate_recovery(&fixture.0, &recovery).is_err());
