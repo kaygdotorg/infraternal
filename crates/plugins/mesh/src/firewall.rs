@@ -251,7 +251,9 @@ impl Firewall {
     /// (D197 M3): only the nft guard carries those rules, so the iptables fallback never forwards.
     #[must_use]
     pub(crate) fn forwards_served(&self) -> bool {
-        self.guard_only() && self.installed && self.backend == Some(Backend::Nft)
+        self.guard_only()
+            && self.guard_status.state == "installed"
+            && self.backend == Some(Backend::Nft)
     }
 
     /// Whether the selected node engine moves peer access decisions into `GotaTun`.
@@ -401,33 +403,7 @@ impl Firewall {
                     .all(crate::iptables::Ownership::complete);
             }
         } else {
-            let nft = nft()?;
-            let tables = Command::new(&nft)
-                .args(["-j", "list", "tables"])
-                .stderr(Stdio::null())
-                .output()
-                .map_err(|error| tool_error(&nft, "inspect tables", &error))?;
-            if !tables.status.success() {
-                return Err(tool_error(
-                    &nft,
-                    "inspect tables",
-                    &io::Error::new(io::ErrorKind::PermissionDenied, "the command failed"),
-                ));
-            }
-            let tables: serde_json::Value =
-                serde_json::from_slice(&tables.stdout).map_err(io::Error::other)?;
-            let exists = tables["nftables"].as_array().is_some_and(|tables| {
-                tables
-                    .iter()
-                    .any(|item| item["table"]["family"] == "inet" && item["table"]["name"] == TABLE)
-            });
-            self.installed = false;
-            if exists {
-                // D386 defines the infraternal_* namespace as product-owned.
-                // The stable table name is sufficient for takeover; an old
-                // marker is not a prerequisite for updating a hand-built table.
-                self.installed = true;
-            }
+            self.installed = nft_table_present(&nft()?)?;
         }
         Ok(())
     }
@@ -724,25 +700,16 @@ impl Firewall {
         }
         let applied = if self.is_fallback() {
             self.guard_script = None;
-            crate::iptables::apply_guard_only(config, aliases, proxy_ingress).map(|()| None)
+            crate::iptables::apply_guard_only(config, aliases, proxy_ingress)
         } else {
             self.install_nft_guard(config, aliases, proxy_ingress, nft_path)
         };
         match applied {
-            Ok(nft_path) => {
+            Ok(()) => {
                 self.installed = true;
                 self.fallback_complete = self.is_fallback();
                 self.previous_fence = false;
-                if let Some(path) = nft_path {
-                    self.guard_status = KernelGuardStatus {
-                        state: "installed",
-                        missing: Vec::new(),
-                        detail: format!(
-                            "nft at {} installed the kernel-only guard",
-                            path.display()
-                        ),
-                    };
-                } else if self.is_fallback() {
+                if self.is_fallback() {
                     self.refresh_guard_status();
                 }
                 Ok(())
@@ -761,7 +728,8 @@ impl Firewall {
     /// anything else, or a table whose content is not known, is replaced whole, as before. When
     /// the element transaction is refused (someone changed the table under us), the table is
     /// replaced whole as well, so the result is always exactly `script`. `nft` is only looked up
-    /// when a full replacement is actually needed.
+    /// when a full replacement is actually needed. Userspace continues enforcing peer grants
+    /// throughout kernel guard recovery.
     /// # Errors
     /// Reports a missing nft or a refused full replacement; the recorded table is then unknown.
     fn install_nft_guard(
@@ -769,8 +737,8 @@ impl Firewall {
         config: &Config,
         aliases: &[crate::policy::model::Addresses],
         proxy_ingress: &infraternal_mesh::proxy_ports::MeshProxyIngress,
-        mut nft_path: Option<PathBuf>,
-    ) -> io::Result<Option<PathBuf>> {
+        nft_path: Option<PathBuf>,
+    ) -> io::Result<()> {
         #[cfg(feature = "cutoff-measure")]
         let build =
             crate::cutoff_measure::Stage::new(config.node, config.version, "guard_ruleset_build");
@@ -796,6 +764,7 @@ impl Firewall {
         };
         #[cfg(feature = "cutoff-measure")]
         drop(build);
+        let mut missing_elements = false;
         let replace = match changes {
             GuardUpdate::Unchanged => false,
             GuardUpdate::Replace => true,
@@ -807,6 +776,9 @@ impl Firewall {
                     "guard_nft_batch",
                 );
                 if let Err(error) = changes.apply() {
+                    // ENOENT may name the table, a set, or an element. A full replacement
+                    // recovers all three without restoring any stale address data.
+                    missing_elements = error.kind() == io::ErrorKind::NotFound;
                     tracing::debug!(%error, "mesh guard element batch requires a full replacement");
                     true
                 } else {
@@ -815,7 +787,7 @@ impl Firewall {
             }
         };
         if replace {
-            let path = if let Some(path) = nft_path.take() {
+            let path = if let Some(path) = nft_path {
                 path
             } else {
                 #[cfg(feature = "cutoff-measure")]
@@ -826,15 +798,29 @@ impl Firewall {
                 );
                 nft()?
             };
-            let batch = script.render(self.installed);
             #[cfg(feature = "cutoff-measure")]
             let _invoke =
                 crate::cutoff_measure::Stage::new(config.node, config.version, "guard_nft_invoke");
-            run(&path, &["-f", "-"], &batch)?;
-            nft_path = Some(path);
+            let recovered_table = replace_nft_guard(&path, &script, self.installed)?;
+            let action = if recovered_table {
+                "recreated the kernel-only guard after its nft table disappeared"
+            } else if missing_elements {
+                "rebuilt the kernel-only guard after an expected nft object disappeared"
+            } else {
+                "installed the kernel-only guard"
+            };
+            let detail = format!("nft at {} {action}", path.display());
+            if recovered_table || missing_elements {
+                tracing::warn!(%detail, "mesh kernel guard recovered");
+            }
+            self.guard_status = KernelGuardStatus {
+                state: "installed",
+                missing: Vec::new(),
+                detail,
+            };
         }
         self.guard_script = Some(script);
-        Ok(nft_path)
+        Ok(())
     }
     /// Test seam (#260 J1240): forget the recorded guard content, so the next install replaces
     /// the whole table the way a first install after a restart does. Only the namespace tests
@@ -913,6 +899,56 @@ impl Firewall {
             self.previous_aliases.clear();
         }
         Ok(())
+    }
+}
+
+/// Check for the product-owned inet table by name (D386). A failed query cannot prove absence.
+fn nft_table_present(nft: &Path) -> io::Result<bool> {
+    let tables = Command::new(nft)
+        .args(["-j", "list", "tables"])
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|error| tool_error(nft, "inspect tables", &error))?;
+    if !tables.status.success() {
+        return Err(tool_error(
+            nft,
+            "inspect tables",
+            &io::Error::new(io::ErrorKind::PermissionDenied, "the command failed"),
+        ));
+    }
+    let tables: serde_json::Value =
+        serde_json::from_slice(&tables.stdout).map_err(io::Error::other)?;
+    let tables = tables["nftables"].as_array().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "nft did not return a table list",
+        )
+    })?;
+    Ok(tables
+        .iter()
+        .any(|item| item["table"]["family"] == "inet" && item["table"]["name"] == TABLE))
+}
+
+/// Write the complete wanted guard in one transaction. Return true when a previously
+/// installed table disappeared and was recreated.
+fn replace_nft_guard(nft: &Path, script: &GuardScript, installed: bool) -> io::Result<bool> {
+    let batch = script.render(installed);
+    match run(nft, &["-f", "-"], &batch) {
+        Ok(()) => Ok(false),
+        Err(error) if installed && matches!(nft_table_present(nft), Ok(false)) => {
+            // Ensure the delete has a table even if it is still absent. If an external
+            // writer recreated it since the query, delete that table in the same batch.
+            // The temporary empty table and partial rules are never published.
+            let recovery = format!("add table inet {TABLE}\n{batch}");
+            run(nft, &["-f", "-"], &recovery).map_err(|retry| {
+                io::Error::new(
+                    retry.kind(),
+                    format!("recreate the missing mesh guard after {error}: {retry}"),
+                )
+            })?;
+            Ok(true)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -2359,6 +2395,95 @@ mod tests {
         assert!(recovered.contains(&element(added4.into())));
         assert!(recovered.contains(&element(added6.into())));
         assert!(!recovered.contains(&element(removed.ipv6.into())));
+        assert!(
+            firewall
+                .guard_status
+                .detail
+                .contains("expected nft object disappeared")
+        );
+    }
+
+    /// A deleted table is recovered after either an element delta or a full replacement.
+    /// Both sets must contain only the desired local, alias and peer addresses.
+    #[test]
+    #[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN."]
+    fn deleted_guard_table_is_recreated_with_exact_sets() {
+        let _nft_override = crate::host_firewall::NftTestPathOverride::with_fixed_nft_fixture();
+        let nft = super::nft().expect("fixed root-owned nft path");
+        let mut firewall =
+            Firewall::for_node(Some(Backend::Nft), crate::gotatun_node::EngineKind::GotaTun);
+        let ingress = infraternal_mesh::proxy_ports::MeshProxyIngress::default();
+        let mut config = config();
+        config.peers.retain(|id, _| *id == NodeId(2));
+        firewall
+            .install_kernel_guard(&config, &[], &ingress)
+            .expect("first guard");
+
+        let alias = Addresses {
+            ipv4: "10.254.200.1".parse().expect("IPv4 alias"),
+            ipv6: "fd01::c8:1".parse().expect("IPv6 alias"),
+        };
+        for aliases in [&[][..], std::slice::from_ref(&alias)] {
+            run(&nft, &["-f", "-"], &format!("delete table inet {TABLE}\n"))
+                .expect("external table removal");
+            assert!(!nft_table_present(&nft).expect("inspect table list"));
+            // A peer move needs only set updates. Adding the alias changes the chains too.
+            config.version += 1;
+            let peer = config.peers.get_mut(&NodeId(2)).expect("peer");
+            peer.peer.addresses = Addresses {
+                ipv4: std::net::Ipv4Addr::new(
+                    10,
+                    254,
+                    1,
+                    u8::try_from(config.version).expect("small test revision"),
+                ),
+                ipv6: std::net::Ipv6Addr::from(
+                    (0xfd01_u128 << 112) + u128::from(config.version + 256),
+                ),
+            };
+            let peer = peer.peer.addresses;
+            firewall
+                .install_kernel_guard(&config, aliases, &ingress)
+                .expect("recover the complete guard");
+            let status = firewall.kernel_guard_status().expect("guard status");
+            assert_eq!(status.state, "installed");
+            assert_eq!(status.missing, [] as [&str; 0]);
+            assert!(status.detail.contains("after its nft table disappeared"));
+
+            let address_sources = [config.addresses, peer]
+                .into_iter()
+                .chain(aliases.iter().copied());
+            let expected4: std::collections::BTreeSet<_> = address_sources
+                .clone()
+                .map(|address| address.ipv4.to_string())
+                .collect();
+            let expected6: std::collections::BTreeSet<_> = address_sources
+                .map(|address| address.ipv6.to_string())
+                .collect();
+            let objects = table_json(&nft, TABLE);
+            for (name, expected) in [("mesh4", expected4), ("mesh6", expected6)] {
+                let elements = objects
+                    .iter()
+                    .find(|item| item["set"]["name"] == name)
+                    .expect("address set")["set"]["elem"]
+                    .as_array()
+                    .expect("literal set elements");
+                let actual = elements
+                    .iter()
+                    .map(|element| element.as_str().expect("literal address").to_owned())
+                    .collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(actual, expected, "{name} after recovery");
+            }
+
+            firewall
+                .install_kernel_guard(&config, aliases, &ingress)
+                .expect("steady-state apply");
+            assert_eq!(
+                table_json(&nft, TABLE),
+                objects,
+                "no table rewrite after repair"
+            );
+        }
     }
 
     /// Steady-state guard element updates and no-op refreshes do not look up or invoke `nft`.
