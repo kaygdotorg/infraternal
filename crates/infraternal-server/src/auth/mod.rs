@@ -392,7 +392,7 @@ impl Auth {
 
     /// Return the opted-in test time, if a test has installed one.
     #[cfg(test)]
-    pub(super) fn test_http_time(&self) -> Option<i64> {
+    pub(crate) fn test_http_time(&self) -> Option<i64> {
         let now = self
             .test_http_time
             .load(std::sync::atomic::Ordering::Relaxed);

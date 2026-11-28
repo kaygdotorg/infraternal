@@ -1312,7 +1312,7 @@ async fn source_admission(
         path.trim_start_matches("/auth/"),
         "device-start" | "device-redeem"
     );
-    let Ok(now) = unix_seconds() else {
+    let Ok(now) = admission_time(&policy.auth) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     if let Some((token, lane)) = browser_admission_token(&policy.auth, &request) {
@@ -1356,6 +1356,22 @@ async fn source_admission(
     }
     drop(buckets);
     next.run(request).await
+}
+
+/// Return the current Unix timestamp for auth admission.
+///
+/// Production builds always read the system clock. Tests that opt into
+/// [`Auth::set_test_http_time`] share that deterministic clock between
+/// runtime admission and the auth HTTP adapter so fixtures cannot drift
+/// against wall-clock time (#632).
+fn admission_time(auth: &Auth) -> Result<i64, ServerError> {
+    #[cfg(test)]
+    if let Some(now) = auth.test_http_time() {
+        return Ok(now);
+    }
+    #[cfg(not(test))]
+    let _ = auth;
+    unix_seconds()
 }
 
 /// Two startup reads per reload, plus headroom for foreground checks and several open tabs.
@@ -3404,6 +3420,56 @@ mod device_code_admission_tests {
         assert_eq!(refused.headers()[header::RETRY_AFTER], "60");
         println!(
             "30 public requests admitted, including rotating fake cookies; request 31 returned 429 with Retry-After 60"
+        );
+    }
+
+    /// Runtime admission shares [`Auth::set_test_http_time`] so session expiry and
+    /// rate-limit windows do not drift against the system clock (#632).
+    #[tokio::test]
+    async fn runtime_admission_follows_shared_test_clock_regardless_of_wall_time() {
+        let auth = auth().await;
+        // Year 2001 timestamp: long expired relative to wall-clock time.
+        let past_now = 1_000_000_000_i64;
+        let expiry = past_now + 30 * 86_400;
+        let token = "T".repeat(43);
+        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('owner','owner',1,'unused','owner','Owner')")
+            .execute(auth.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,'owner','test',?,?,1)")
+            .bind(auth::hash(&token))
+            .bind(expiry)
+            .bind(past_now)
+            .execute(auth.pool())
+            .await
+            .unwrap();
+        auth.set_test_http_time(past_now);
+        let app = app_with_auth(auth.clone());
+        let source = "203.0.113.17";
+        for _ in 0..30 {
+            assert_eq!(browser(&app, "status", source).await, StatusCode::OK);
+        }
+        assert_eq!(
+            browser(&app, "status", source).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Under the shared test clock the past-dated session is still live and enters its own lane.
+        assert_eq!(
+            browser_with_cookie(&app, "status", source, Some(&token))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        // Once the test clock reaches expiry, admission treats the session as expired and falls back to the spent source bucket.
+        auth.set_test_http_time(expiry);
+        for _ in 0..30 {
+            assert_eq!(browser(&app, "status", source).await, StatusCode::OK);
+        }
+        assert_eq!(
+            browser_with_cookie(&app, "status", source, Some(&token))
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
         );
     }
 
