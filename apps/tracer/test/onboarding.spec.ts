@@ -322,7 +322,7 @@ test("a setup chunk that fails to load shows a retry card, never a blank screen 
   for (const viewport of viewports) {
     await page.setViewportSize({ width: viewport.width, height: viewport.height });
     await page.goto("/?mock=1");
-    await expect(page.locator("#auth-error")).toHaveText("Could not load setup. Check your connection; it will retry.");
+    await expect(page.locator("#auth-error")).toHaveText("Couldn't load setup. Check your connection; this page retries when you're back online.");
     await page.screenshot({ path: testInfo.outputPath(`setup-load-failed-${viewport.id}.png`) });
     console.log("SETUP_LOAD_FAILED_SCREENSHOT", testInfo.outputPath(`setup-load-failed-${viewport.id}.png`));
   }
