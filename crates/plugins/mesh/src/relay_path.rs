@@ -69,23 +69,29 @@
 use crate::{
     dataplane,
     direct_probe::{self, Answer, DirectProbes},
+};
+#[cfg(target_os = "linux")]
+use crate::{
     seam::{Received, Seam},
     wireguard,
 };
 use bytes::{BufMut, BytesMut};
 use gotatun::x25519::{PublicKey as X25519PublicKey, StaticSecret};
 use infraternal_mesh::path_choice::{Path, Samples, Selector, band, first_choice};
+#[cfg(target_os = "linux")]
+use infraternal_plugin_relay::probe::{self, ProbeKey};
 use infraternal_plugin_relay::{
     client::{Client, Notices},
-    probe::{self, ProbeKey},
     quinn,
     tls::Credentials,
     wire::{self, HostId, LinkId, Notice, Token},
 };
+#[cfg(target_os = "linux")]
+use std::net::SocketAddrV4;
 use std::{
     collections::HashMap,
     io,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
     sync::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -175,6 +181,7 @@ const PONG: u8 = 0xF1;
 /// A link probe after the link id: kind, three zero bytes, a big-endian 64-bit token.
 const PROBE_LEN: usize = 12;
 /// Probe retransmissions after the first send (#220 design §2: 250/750 ms).
+#[cfg(target_os = "linux")]
 const PROBE_WAITS: [Duration; 3] = [
     Duration::from_millis(250),
     Duration::from_millis(500),
@@ -191,7 +198,7 @@ const PROBE_WAITS: [Duration; 3] = [
 /// relayed.
 #[must_use]
 pub fn direct_failed(
-    counters: Option<&wireguard::Counters>,
+    counters: Option<&infraternal_mesh_node::peer_stats::Counters>,
     endpoint_installed_at: SystemTime,
 ) -> bool {
     counters
@@ -226,7 +233,9 @@ impl PairSecret {
     /// # Errors
     /// Refuses a key that is not 32 bytes.
     pub fn from_private(bytes: &[u8]) -> io::Result<Self> {
-        let (secret, public) = crate::gotatun_node::secret_from_bytes(bytes)?;
+        let raw = <[u8; 32]>::try_from(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+        let secret = StaticSecret::from(raw);
+        let public = crate::policy::model::PublicKey(*X25519PublicKey::from(&secret).as_bytes());
         Ok(Self { secret, public })
     }
 
@@ -1061,6 +1070,7 @@ impl RelayPaths {
     /// `WireGuard` port, through `observer`.
     /// # Errors
     /// Fails if the relay is not connected, is not IPv4, or never answers.
+    #[cfg(target_os = "linux")]
     pub async fn observe(&self, observer: &Observer, index: usize) -> io::Result<SocketAddr> {
         let live = self
             .shared
@@ -1883,6 +1893,7 @@ async fn watch_relay_mtu(shared: Arc<Shared>, live: Arc<Live>) {
 
 /// Start a kernel-backed peer's first session through a new link (see `settle`).
 /// A peer with an existing handshake is left alone so endpoint changes keep its session.
+#[cfg(target_os = "linux")]
 pub(crate) fn start_kernel_handshake(peer: &dataplane::Peer) -> io::Result<()> {
     let counters = wireguard::Device::counters()?;
     if counters
@@ -1899,6 +1910,7 @@ pub(crate) fn start_kernel_handshake(peer: &dataplane::Peer) -> io::Result<()> {
 /// Prepare a kernel peer for the relay after its link is active.
 /// Preserve an established session with an endpoint-only update; reset an incomplete
 /// handshake to an endpoint-less responder so only the selected initiator starts a session.
+#[cfg(target_os = "linux")]
 pub(crate) fn prepare_kernel_handshake(peer: &dataplane::Peer) -> io::Result<()> {
     let counters = wireguard::Device::counters()?;
     if counters
@@ -2030,12 +2042,14 @@ async fn serve(shared: &Arc<Shared>, index: usize, client: Client, mut notices: 
 }
 
 /// Dispatches tapped probe replies to the observation waiting for them.
+#[cfg(target_os = "linux")]
 pub struct Observer {
     seam: Arc<Seam>,
     waiting: Arc<Mutex<HashMap<[u8; 16], mpsc::Sender<Received>>>>,
     reader: JoinHandle<()>,
 }
 
+#[cfg(target_os = "linux")]
 impl Observer {
     /// Take over `seam`'s receive side.
     #[must_use]
@@ -2105,6 +2119,7 @@ impl Observer {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Observer {
     fn drop(&mut self) {
         self.reader.abort();
@@ -2120,8 +2135,8 @@ mod tests {
         LinkId, PING, PONG, PROBE_LEN, PeerState, RelayMtuTracker, direct_failed, parse_probe,
         probe_frame, wire,
     };
-    use crate::wireguard::Counters;
     use infraternal_mesh::path_choice::Path;
+    use infraternal_mesh_node::peer_stats::Counters;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     /// The shim accepts only its engine's datagrams, preserves the relay prefix, and injects

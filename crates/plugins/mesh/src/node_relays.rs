@@ -654,16 +654,21 @@ impl RelayManager {
     }
 }
 
+/// Maximum relays a node connects to at once: one home relay plus at most three standbys (D402 Q9).
+pub(super) const MAX_CONNECTED_RELAYS: usize = 4;
+
 /// How long a `WireGuard` session stays usable after its handshake (`REJECT_AFTER_TIME`). A
 /// changed pair whose session is younger than this still has its direct path.
 const SESSION: Duration = Duration::from_secs(180);
 
 /// The engine's per-peer counters, by the key the peer's sessions use.
-pub(super) type EngineCounters =
-    BTreeMap<crate::policy::model::PublicKey, crate::wireguard::Counters>;
+pub(super) type EngineCounters = infraternal_mesh_node::peer_stats::CounterMap;
 
 /// Whether `counters` show a session with the peer younger than [`SESSION`] at `now`.
-fn live_session(counters: Option<&crate::wireguard::Counters>, now: SystemTime) -> bool {
+fn live_session(
+    counters: Option<&infraternal_mesh_node::peer_stats::Counters>,
+    now: SystemTime,
+) -> bool {
     counters
         .filter(|counters| counters.handshake_secs != 0)
         .and_then(|counters| {
@@ -747,7 +752,7 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         let Ok(node) = owner.node() else {
             return;
         };
-        let (Ok(secret), Some(port)) = (node.relay_pair_secret(), node.listen_port()) else {
+        let (Ok(secret), Some(port)) = (node_pair_secret(node), node.listen_port()) else {
             return;
         };
         let probes = node.direct_probes();
@@ -803,10 +808,24 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
     });
 }
 
-/// Resolve each listed relay to its first IPv4 address (the relay path is IPv4-only).
+/// Read this node's static mesh secret as a relay [`relay_path::PairSecret`] (D402 Q8).
+#[cfg(target_os = "linux")]
+fn node_pair_secret(node: &crate::node::Node) -> io::Result<relay_path::PairSecret> {
+    node.relay_pair_secret()
+}
+
+/// Read this Mac node's static mesh secret as a relay [`relay_path::PairSecret`] (D402 Q8).
+#[cfg(target_os = "macos")]
+fn node_pair_secret(node: &crate::node::Node) -> io::Result<relay_path::PairSecret> {
+    let key = node.relay_private_key()?;
+    relay_path::PairSecret::from_private(&key)
+}
+
+/// Resolve each listed relay to its first IPv4 address (the relay path is IPv4-only), bounded
+/// to one home relay and at most three standby connections (D402 Q9).
 async fn resolve(relays: &[RelayEntry]) -> Vec<RelaySpec> {
-    let mut specs = Vec::with_capacity(relays.len());
-    for relay in relays {
+    let mut specs = Vec::with_capacity(relays.len().min(MAX_CONNECTED_RELAYS));
+    for relay in relays.iter().take(MAX_CONNECTED_RELAYS) {
         let listed = relay
             .addresses
             .iter()
@@ -1006,9 +1025,9 @@ mod tests {
                 .checked_add(Duration::from_secs(secs))
                 .unwrap_or(std::time::UNIX_EPOCH)
         };
-        let counters = |handshake_secs| crate::wireguard::Counters {
+        let counters = |handshake_secs| infraternal_mesh_node::peer_stats::Counters {
             handshake_secs,
-            ..crate::wireguard::Counters::default()
+            ..infraternal_mesh_node::peer_stats::Counters::default()
         };
         assert!(live_session(Some(&counters(1_000)), at(1_100)));
         assert!(!live_session(Some(&counters(1_000)), at(1_180)));
@@ -1024,6 +1043,22 @@ mod tests {
             Reason::NoHandshake.sentence(),
             "no direct handshake within 5 seconds"
         );
+    }
+
+    /// A node connects to at most one home relay and three standbys even if more are listed (D402 Q9).
+    #[tokio::test]
+    async fn resolve_bounds_connected_relays_to_home_plus_three_standbys() {
+        let relays: Vec<RelayEntry> = (1_u8..=6)
+            .map(|index| RelayEntry {
+                name: format!("relay-{index}.example.org"),
+                addresses: vec![std::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, index))],
+                port: 443,
+            })
+            .collect();
+        let specs = resolve(&relays).await;
+        assert_eq!(specs.len(), MAX_CONNECTED_RELAYS);
+        assert_eq!(specs[0].name, "relay-1.example.org");
+        assert_eq!(specs[3].name, "relay-4.example.org");
     }
 
     /// Updating only the CA roots changes which host leaves the live relay accepts.
