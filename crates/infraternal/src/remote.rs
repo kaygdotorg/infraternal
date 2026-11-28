@@ -1129,14 +1129,14 @@ pub(crate) fn local_enrolled_host(data: &Path, uid: u32) -> io::Result<uuid::Uui
 #[cfg(test)]
 fn migrate_identity(data: &Path) -> io::Result<StoredIdentity> {
     let (stored, snapshot) = load_snapshot(data)?;
-    migrate_identity_snapshot(data, stored, snapshot)
+    migrate_identity_snapshot(data, stored, &snapshot)
 }
 
 /// Move a loaded enrollment off its legacy 7443 address before the service retries.
 fn migrate_identity_snapshot(
     data: &Path,
     mut stored: StoredIdentity,
-    snapshot: Snapshot,
+    snapshot: &Snapshot,
 ) -> io::Result<StoredIdentity> {
     let mut changed = false;
     if stored.public_origin.is_none() {
@@ -1152,7 +1152,7 @@ fn migrate_identity_snapshot(
     }
     if changed {
         let bytes = serialize_identity_document(&stored)?;
-        replace(data, &bytes, Some(&snapshot))?;
+        replace(data, &bytes, Some(snapshot))?;
     }
     Ok(stored)
 }
@@ -1323,7 +1323,7 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
     let data = data.as_path();
     #[cfg(not(target_os = "linux"))]
     let (stored, snapshot) = load_snapshot(data)?;
-    let stored = migrate_identity_snapshot(data, stored, snapshot)?;
+    let stored = migrate_identity_snapshot(data, stored, &snapshot)?;
     // An enrollment without the server's direct address can only link over
     // HTTPS, so it never gets App Windows lanes. The Hello says so, and the
     // canvas asks the person to add the machine again (#146, D349). This

@@ -544,9 +544,10 @@ fn explicit_rootless_runtime_does_not_require_ssh_installation() {
         (&plan.data, Some(state.as_path())),
         (&plan.data, None),
     ] {
-        let error = bootstrap_installation(candidate_data, candidate_state, &identity, &home.0, None)
-            .err()
-            .unwrap();
+        let error =
+            bootstrap_installation(candidate_data, candidate_state, &identity, &home.0, None)
+                .err()
+                .unwrap();
         assert_eq!(Failure::of(&error), Some(Failure::ManagedPaths));
         assert_eq!(public_error(&error), MANAGED_PATHS);
         assert_eq!(public_recovery(&error), "");
