@@ -2211,6 +2211,27 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+ "unicode-width",
+]
+
+[[package]]
+name = "infraternal-mesh-node"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "foldhash",
+ "gotatun",
+ "hickory-proto",
+ "infraternal-mesh",
+ "infraternal-plugin-api",
+ "ipnetwork",
+ "nix 0.32.0",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2272,12 +2293,12 @@ name = "infraternal-plugin-mesh"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "foldhash",
  "futures-util",
  "gotatun",
  "hickory-proto",
  "infraternal-linux-tun",
  "infraternal-mesh",
+ "infraternal-mesh-node",
  "infraternal-plugin-api",
  "infraternal-plugin-relay",
  "infraternal-protocol",
@@ -2285,6 +2306,8 @@ dependencies = [
  "libc",
  "nix 0.32.0",
  "openssl",
+ "quinn",
+ "ring",
  "security-framework",
  "serde",
  "serde_json",
@@ -2506,7 +2529,11 @@ dependencies = [
  "infraternal-mesh",
  "infraternal-shim",
  "nix 0.32.0",
+ "serde",
+ "serde_json",
+ "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

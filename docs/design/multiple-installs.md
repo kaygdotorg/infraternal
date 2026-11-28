@@ -17,8 +17,10 @@ use their existing enrollment paths. A test server running under a regular
 account with private data, such as those on compute01, can run beside the
 machine service. A user with their own enrollment can also run the system
 installer. The system enrollment key stays in memory until the privileged
-installer receives it. The system installer checks its own destinations, the system
-service and existing root infraternal agents. When checking a running
+installer receives it. If an interactive join offers to retire an existing
+per-user installation, keeping it is the default. The system installer
+checks its own destinations, the system service and existing root
+infraternal agents. When checking a running
 process, it uses the kernel's executable identity and effective UID. For the
 server's data path, relative paths are interpreted against its working
 directory and aliases are resolved before comparing them with the install's
