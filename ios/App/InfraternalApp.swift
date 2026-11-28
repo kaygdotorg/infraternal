@@ -226,7 +226,12 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         let manager = managers.first(where: { $0.localizedDescription == "Infraternal Simulator" })
             ?? NETunnelProviderManager()
         let tunnelProtocol = NETunnelProviderProtocol()
-        tunnelProtocol.providerBundleIdentifier = "org.kayg.infraternal.ios.PacketTunnel"
+        guard let tunnelIdentifier = Bundle.main.object(
+            forInfoDictionaryKey: "InfraternalTunnelBundleIdentifier"
+        ) as? String, !tunnelIdentifier.isEmpty else {
+            throw JoinFlowError.extensionUnavailable
+        }
+        tunnelProtocol.providerBundleIdentifier = tunnelIdentifier
         tunnelProtocol.serverAddress = "Infraternal device join"
         tunnelProtocol.providerConfiguration = ["hostname": deviceName]
         manager.protocolConfiguration = tunnelProtocol

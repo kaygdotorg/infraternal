@@ -44,5 +44,7 @@
 			<array><string>infraternal</string></array>
 		</dict>
 	</array>
+	<key>InfraternalTunnelBundleIdentifier</key>
+	<string>$(INF_TUNNEL_BUNDLE_ID)</string>
 </dict>
 </plist>
