@@ -4,7 +4,7 @@ use std::{
     fs::{self, DirBuilder},
     io,
     ops::Deref,
-    os::unix::{ffi::OsStrExt, fs::DirBuilderExt, fs::PermissionsExt, net::SocketAddr},
+    os::unix::{fs::DirBuilderExt, fs::PermissionsExt, net::SocketAddr},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -26,6 +26,11 @@ impl SocketTempDir {
     ///
     /// `socket_suffix` is the longest path, relative to the returned directory,
     /// that the fixture will pass to a Unix socket bind or connect call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `socket_suffix` is not a plain relative path, or when no
+    /// private directory can be created below `TMPDIR` or `/tmp`.
     pub fn new(socket_suffix: impl AsRef<Path>) -> io::Result<Self> {
         Self::in_root(std::env::temp_dir(), socket_suffix)
     }
@@ -34,6 +39,11 @@ impl SocketTempDir {
     ///
     /// This variant lets fixtures honor a job-specific state root and lets the
     /// regression tests model a long `TMPDIR` without changing process-global environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `socket_suffix` is not a plain relative path, or when neither
+    /// `root` nor `/tmp` can hold a private directory whose socket path fits.
     pub fn in_root(root: impl AsRef<Path>, socket_suffix: impl AsRef<Path>) -> io::Result<Self> {
         let root = root.as_ref();
         let suffix = socket_suffix.as_ref();
@@ -51,6 +61,7 @@ impl SocketTempDir {
     }
 
     /// Returns the directory that owns this fixture's temporary files and sockets.
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -122,7 +133,8 @@ fn create_below(parent: &Path, suffix: &Path) -> io::Result<Option<SocketTempDir
                 fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
                 return Ok(Some(directory));
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            // A clash with another fixture's name retries with the next sequence number.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     }
@@ -137,7 +149,7 @@ mod tests {
     //! Checks private directory ownership for ordinary and overlong temporary roots.
 
     use super::*;
-    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt, net::UnixListener};
 
     /// Uses the requested root when the complete socket pathname fits.
     #[test]

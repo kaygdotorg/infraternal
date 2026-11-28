@@ -9,6 +9,7 @@ use super::key_repaint_tests::{EVENT_GUARD, shim_rendezvous};
 use super::*;
 use crate::sessions::Reader;
 use infraternal_shim::frame::{MULTI_WRITER, SESSION_OWNER};
+use infraternal_test_support::SocketTempDir;
 use std::{path::PathBuf, time::Duration};
 use tokio::{io::AsyncReadExt, net::UnixStream, sync::mpsc, task::JoinHandle};
 
@@ -25,8 +26,8 @@ const STAGED_SEQ: u64 = (FIFO_SLOTS * FRAME) as u64;
 
 /// A relay connected to a fake shim that supports session ownership, as real shims do.
 struct OwnedShim {
-    /// The test's private state root, removed by [`stop`].
-    root: PathBuf,
+    /// The test's private state root. It is removed on drop, and [`stop`] removes it early.
+    root: SocketTempDir,
     /// The session's rendezvous socket, beside which an exit record is saved.
     path: PathBuf,
     /// The fake shim's data link; dropping it fails the relay's link.
