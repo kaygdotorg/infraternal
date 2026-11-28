@@ -516,7 +516,7 @@ async fn tcp_pair_is_linked_before_its_quic_pair_closes() {
             tokio::spawn(async move {
                 acceptor
                     .serve(server, std::net::Ipv4Addr::LOCALHOST.into())
-                    .await
+                    .await;
             });
             Ok(Box::new(client) as Box<dyn Carrier>)
         })
