@@ -1,11 +1,18 @@
 # GotaTun reserved receive share grill
 
-J1359 · D397 · **For owner approval** · [Forgejo #260](https://git.kayg.org/kayg/infraternal/issues/260)
+J1359 · D397 · **Approved 2026-11-28** · [Forgejo #260](https://git.kayg.org/kayg/infraternal/issues/260)
 
 The owner chose a reserved share for TCP and interactive traffic when many
 enrolled peers compete for receive work. This grill asks how traffic earns
 that share, when the engine uses it, and what would justify a production
 change. The deployed queue policy is D397's mark-first CoDel.
+
+On 2026-11-28 the owner answered “agreed with all” five recommendations.
+The approved experiment uses authenticated protocol history, a borrowable
+50% reserve with 25% as the next comparison arm, staging under pressure,
+and one bounded peer budget across live session indices. Adoption requires
+mix90 TCP goodput and loss-aware p99 both to improve beyond A/A, with
+ordinary 1- and 8-flow throughput, CPU/Gbit, and single-flow p99 holding.
 
 ## What the measurements show
 
@@ -37,8 +44,7 @@ of early admission. The p99 result fails the keep rule for this branch.
   it. An expiry keeps stale history from qualifying the next burst.
   The first prototype tested six points, an eight-point cap and one-second
   expiry. Short-lived TCP flows can miss the threshold, authorized peers
-  can send TCP-shaped traffic, and ordinary UDP covers interactive flows
-  that use UDP. The fixture exercised TCP and UDP classification together.
+  can send TCP-shaped traffic, and interactive UDP uses ordinary service. The fixture exercised TCP and UDP classification together.
 - **Recent rate, packet size or ACK timing.** A rate cutoff can favor a
   low-rate flood peer over bulk TCP. In J1328 the UDP senders averaged
   about 11 Mbit/s offered each, while the slowest TCP peer delivered
@@ -117,5 +123,5 @@ improve in mix90 beyond the paired A/A spread. Also require ordinary
 single-flow p99 against its own control. Report the slowest TCP peer,
 flood delivery, idle-peer p99 and socket drops. Use interleaved windows
 with matched offered UDP, plus a separate instrumentation run. Keep the
-current pin while the grill is open. Product adoption and any D397
+current pin pending the measurement verdict. Product adoption and any D397
 change come back to the owner with the receipts.
