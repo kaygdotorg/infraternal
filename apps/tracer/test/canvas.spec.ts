@@ -5,6 +5,7 @@
  */
 import { chromium, expect, test, type BrowserContext, type Page } from "playwright/test";
 import { paintOf } from "./glass-scenes";
+import { settled } from "./glass-settled";
 import { uiFactor } from "./ui-factor";
 
 type CanvasOffset = { x: number; y: number; minX: number; moving: boolean; transform: string };
@@ -625,6 +626,8 @@ test("shortcuts: ? morphs the capsule into the list, current area first, one sho
   // One shortcut per action: the palette shows Ctrl+K here, never ⌘K as well.
   const palette = await panel.locator(".ui-shortcuts-row", { hasText: "command palette" }).locator("kbd").allTextContents();
   expect(palette).toEqual(["Ctrl", "Shift", "K", "Ctrl", "Shift", "P"]); // the primary, then the alternate (dimmed) on the same row
+  // The adaptive fill can still be cross-fading after the shortcut panel's open motion finishes.
+  await settled(page, ".ui-shortcuts");
   const paint = await paintOf(page, ".ui-shortcuts");
   expect(paint.blur).toBe(paint.alpha === 1 ? 0 : 8);
   // At rest nothing is left animating: no transform, no opacity on the content.
