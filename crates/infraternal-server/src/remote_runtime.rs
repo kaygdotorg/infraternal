@@ -470,6 +470,11 @@ impl RemoteHosts {
             .map(|factory| factory.limits.devices.clone())
     }
 
+    /// Read the live plugin runtime for scoped device mesh coordination.
+    pub(crate) async fn device_mesh_runtime(&self) -> Option<crate::plugins::PluginRuntime> {
+        self.2.lock().await.upgrade()
+    }
+
     #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
     pub(crate) async fn node(
         &self,

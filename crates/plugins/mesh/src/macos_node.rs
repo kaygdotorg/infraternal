@@ -465,12 +465,8 @@ impl HostNet for MacHostNet {
         utun.name()
     }
 
-    fn sender(utun: &MacUtun) -> MacUtunTx {
-        utun.sender()
-    }
-
-    fn receiver(utun: &MacUtun) -> MacUtunRx {
-        utun.receiver()
+    fn packet_pair(utun: &MacUtun) -> io::Result<(MacUtunTx, MacUtunRx)> {
+        Ok((utun.sender(), utun.receiver()))
     }
 
     fn set_packet_mtu(utun: &MacUtun, mtu: u16) {
@@ -547,12 +543,13 @@ impl HostNet for MacHostNet {
         Ok(())
     }
 
-    async fn configure_interface(
-        utun: &MacUtun,
-        config: Option<&Config>,
+    /// Complete the existing synchronous macOS settings update on the worker.
+    fn configure_interface<'a>(
+        utun: &'a MacUtun,
+        config: Option<&'a Config>,
         mtu: u16,
-    ) -> io::Result<()> {
-        configure_interface(utun, config, mtu)
+    ) -> impl std::future::Future<Output = io::Result<()>> + Send + 'a {
+        std::future::ready(configure_interface(utun, config, mtu))
     }
 
     fn set_interface_mtu(utun: &MacUtun, mtu: u16) -> io::Result<()> {

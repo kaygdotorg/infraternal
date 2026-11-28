@@ -1,22 +1,29 @@
 //! Authenticate a device over the ordered carrier supplied by the platform.
 
 use crate::{
-    device::{DEVICE_CAPS, REPLY_DEADLINE},
+    device::{DEVICE_CAPS, DEVICE_MESH_CAP, HTTPS_KEEPALIVE, REPLY_DEADLINE},
     enrollment::Mode,
     join::Joined,
     quic::{ALPN, HANDSHAKE_DEADLINE, client_tls_config},
     server_leaf_floor::ServerLeafFloor,
     transport::{Receive, Transmit},
 };
-use infraternal_plugin_api::channel::Channel;
+use infraternal_plugin_api::{
+    MAX_ACTION_BYTES,
+    channel::{Channel, MAX_CONTROL_JSON},
+};
 use infraternal_protocol::Frame;
 use rustls::pki_types::ServerName;
-use std::{io, sync::Arc, time::Duration};
+use std::{future::Future, io, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
     sync::Mutex,
+    time::{Instant, sleep_until},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
+
+/// Actions allowed on the mesh control stream.
+pub use crate::device::DeviceMeshAction;
 
 /// One mutable control session over a platform-authenticated, upgraded byte carrier.
 pub struct DeviceStream<S> {
@@ -28,6 +35,8 @@ pub struct DeviceStream<S> {
     transmit: Transmit,
     /// Liveness probe counter.
     nonce: u64,
+    /// Whether the server granted the device-only configuration stream.
+    mesh_enabled: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> DeviceStream<S> {
@@ -42,6 +51,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DeviceStream<S> {
         joined: &Joined,
         floor: &ServerLeafFloor,
         client_info: &str,
+    ) -> io::Result<Self> {
+        Self::open(carrier, joined, floor, client_info, DEVICE_CAPS).await
+    }
+
+    /// Require the device-only mesh capability as part of the authenticated Hello.
+    /// # Errors
+    /// Reports a failed TLS or Hello exchange, or the server declining mesh control.
+    pub async fn connect_mesh(
+        carrier: S,
+        joined: &Joined,
+        floor: &ServerLeafFloor,
+        client_info: &str,
+    ) -> io::Result<Self> {
+        Self::open(carrier, joined, floor, client_info, DEVICE_MESH_CAP).await
+    }
+
+    /// Handshake policy shared by diagnostic and mesh-capable device links.
+    async fn open(
+        carrier: S,
+        joined: &Joined,
+        floor: &ServerLeafFloor,
+        client_info: &str,
+        requested: u64,
     ) -> io::Result<Self> {
         if joined.mode != Mode::Device {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -74,6 +106,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DeviceStream<S> {
             receive: Receive::default(),
             transmit: Transmit::default(),
             nonce: 0,
+            mesh_enabled: false,
         };
         link.transmit
             .send(
@@ -81,14 +114,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DeviceStream<S> {
                 0,
                 &Frame::Hello {
                     version: 1,
-                    caps: DEVICE_CAPS,
+                    caps: requested,
                     client_info,
                 },
             )
             .await?;
-        if !matches!(link.reply().await?, Frame::Hello { version: 1, .. }) {
+        let Frame::Hello {
+            version: 1, caps, ..
+        } = link.reply().await?
+        else {
             return Err(io::ErrorKind::InvalidData.into());
+        };
+        if caps & requested != requested {
+            return Err(io::ErrorKind::Unsupported.into());
         }
+        link.mesh_enabled = caps & requested & DEVICE_MESH_CAP != 0;
         Ok(link)
     }
 
@@ -130,6 +170,102 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DeviceStream<S> {
             _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }
+
+    /// Apply only coordinator instructions on a negotiated device mesh stream.
+    /// An idle probe shares the stream with coordinator calls, so a Call can
+    /// arrive while a Pong is pending without losing either response.
+    /// The handler owns the node's policy transaction. A refusal returns an
+    /// empty response body, and the entire link ends on invalid protocol data.
+    /// # Errors
+    /// Reports missing negotiation, timeout or transport/protocol failure.
+    pub async fn run_mesh<F, Pending>(&mut self, handle: F) -> io::Result<u16>
+    where
+        F: FnMut(DeviceMeshAction, Vec<u8>) -> Pending,
+        Pending: Future<Output = Option<Vec<u8>>>,
+    {
+        if !self.mesh_enabled {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        drive_mesh(
+            &self.control,
+            &mut self.receive,
+            &mut self.transmit,
+            &mut self.nonce,
+            handle,
+        )
+        .await
+    }
+}
+
+/// Keep the authenticated control connection alive while dispatching its bounded calls.
+async fn drive_mesh<F, Pending>(
+    control: &impl Channel,
+    receive: &mut Receive,
+    transmit: &mut Transmit,
+    nonce: &mut u64,
+    mut handle: F,
+) -> io::Result<u16>
+where
+    F: FnMut(DeviceMeshAction, Vec<u8>) -> Pending,
+    Pending: Future<Output = Option<Vec<u8>>>,
+{
+    let mut probe = None;
+    let mut wake = Instant::now() + HTTPS_KEEPALIVE;
+    loop {
+        let reply = tokio::select! {
+            biased;
+            () = sleep_until(wake) => {
+                if probe.is_some() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                *nonce = nonce.wrapping_add(1);
+                transmit.send(control, 0, &Frame::Ping {
+                    nonce: *nonce,
+                    sent_us: 0,
+                }).await?;
+                probe = Some(*nonce);
+                wake = Instant::now() + REPLY_DEADLINE;
+                continue;
+            }
+            reply = receive.next(control) => reply?,
+        };
+        if reply.stream_id != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let (call_id, action, input) = match reply.frame {
+            Frame::Close { code, .. } => return Ok(code),
+            Frame::Pong { nonce, .. } if probe == Some(nonce) => {
+                probe = None;
+                wake = Instant::now() + HTTPS_KEEPALIVE;
+                continue;
+            }
+            Frame::Call {
+                call_id,
+                action_id,
+                input_json,
+            } if input_json.len() <= MAX_ACTION_BYTES => {
+                let action =
+                    DeviceMeshAction::decode(action_id).ok_or(io::ErrorKind::PermissionDenied)?;
+                (call_id, action, input_json.to_vec())
+            }
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        let result = tokio::time::timeout(REPLY_DEADLINE, handle(action, input))
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?
+            .filter(|bytes| bytes.len() <= MAX_CONTROL_JSON);
+        transmit
+            .send(
+                control,
+                0,
+                &Frame::Result {
+                    call_id,
+                    ok: result.is_some(),
+                    json: result.as_deref().unwrap_or(b"{}"),
+                },
+            )
+            .await?;
+    }
 }
 
 /// Adapts one ordered TLS connection to the shared mux codec.
@@ -160,5 +296,84 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Channel for OrderedControl<S> {
         })
         .await
         .map_err(|_| io::ErrorKind::TimedOut)?
+    }
+}
+
+/// Exercise the coordinator and keepalive interleaving over an in-memory carrier.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A policy call remains usable while the client's idle probe is outstanding.
+    #[tokio::test(start_paused = true)]
+    async fn mesh_calls_can_arrive_before_keepalive_pong() -> io::Result<()> {
+        let (device, server) = tokio::io::duplex(1024);
+        let channel = |stream| {
+            let (reader, writer) = tokio::io::split(stream);
+            OrderedControl {
+                reader: Mutex::new(reader),
+                writer: Mutex::new(writer),
+            }
+        };
+        let (device, server) = (channel(device), channel(server));
+        let mut reader = Receive::default();
+        let mut writer = Transmit::default();
+        let mut nonce = 0;
+        let client = drive_mesh(
+            &device,
+            &mut reader,
+            &mut writer,
+            &mut nonce,
+            |action, input| {
+                assert_eq!(action, DeviceMeshAction::Configure);
+                assert_eq!(input, b"{}");
+                std::future::ready(Some(b"true".to_vec()))
+            },
+        );
+        let coordinator = async {
+            let mut read = Receive::default();
+            let mut write = Transmit::default();
+            let start = Instant::now();
+            let Frame::Ping { nonce, sent_us } = read.next(&server).await?.frame else {
+                return Err(io::ErrorKind::InvalidData.into());
+            };
+            assert_eq!(start.elapsed(), HTTPS_KEEPALIVE);
+            write
+                .send(
+                    &server,
+                    0,
+                    &Frame::Call {
+                        call_id: 7,
+                        action_id: "mesh.configure",
+                        input_json: b"{}",
+                    },
+                )
+                .await?;
+            assert!(matches!(
+                read.next(&server).await?.frame,
+                Frame::Result {
+                    call_id: 7,
+                    ok: true,
+                    json: b"true"
+                }
+            ));
+            write
+                .send(&server, 0, &Frame::Pong { nonce, sent_us })
+                .await?;
+            write
+                .send(
+                    &server,
+                    0,
+                    &Frame::Close {
+                        code: 17,
+                        reason: "",
+                    },
+                )
+                .await
+        };
+        let (device_result, coordinator_result) = tokio::join!(client, coordinator);
+        coordinator_result?;
+        assert_eq!(device_result?, 17);
+        Ok(())
     }
 }

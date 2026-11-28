@@ -100,6 +100,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         Task {
             let startedAt = ProcessInfo.processInfo.systemUptime
             var samples = [MemorySample(phase: "join_start", bytes: processFootprint())]
+            var startedConnection: HTTPSDeviceControl?
             do {
                 let request = try join.prepareJoin(invitationJson: invitation)
                 samples.append(MemorySample(phase: "csr_ready", bytes: processFootprint()))
@@ -121,7 +122,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 samples.append(MemorySample(phase: "http_reply", bytes: processFootprint()))
                 try join.finishJoin(response: body)
                 samples.append(MemorySample(phase: "certificate_verified", bytes: processFootprint()))
+#if targetEnvironment(simulator)
                 let carrier = try join.startHttpsCarrier()
+#else
+                let carrier = try join.startMeshHttps(
+                    directory: Self.meshDirectory(),
+                    settings: PacketFlowSettings(provider: self)
+                )
+#endif
                 guard let address = URL(string: carrier.websocketUrl()) else {
                     carrier.close()
                     completionHandler(errorReply())
@@ -129,6 +137,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 let socket = httpSession.webSocketTask(with: address)
                 let connection = HTTPSDeviceControl(socket: socket, carrier: carrier)
+                startedConnection = connection
                 let replaced = sessionLock.withLock {
                     guard self.join === join else { return false }
                     control?.close()
@@ -140,7 +149,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     completionHandler(errorReply())
                     return
                 }
-                let rtt = try await carrier.firstPingMillis()
+#if targetEnvironment(simulator)
+                let rtt: UInt64? = try await carrier.firstPingMillis()
+#else
+                let endpoint = try await carrier.takePacketFlow()
+                guard connection.startPackets(flow: packetFlow, endpoint: endpoint) else {
+                    throw TunnelError.Network
+                }
+                try await carrier.waitForMesh()
+                let rtt: UInt64? = nil
+#endif
                 guard sessionLock.withLock({ control === connection }) else {
                     completionHandler(errorReply())
                     return
@@ -154,9 +172,28 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 )
                 completionHandler(try JSONEncoder().encode(reply))
             } catch {
+                if let connection = startedConnection {
+                    sessionLock.withLock {
+                        if control === connection { control = nil }
+                    }
+                    connection.close()
+                }
                 completionHandler(errorReply())
             }
         }
+    }
+
+    /// Prepare extension-owned WireGuard state that remains readable after the first device unlock.
+    private static func meshDirectory() throws -> String {
+        var directory = URL.applicationSupportDirectory.appending(path: "MeshNode", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [
+            .posixPermissions: 0o700,
+            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+        ])
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try directory.setResourceValues(values)
+        return directory.path(percentEncoded: false)
     }
 
     /// Encodes a generic error without leaking response text or join bytes.
@@ -182,15 +219,134 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 }
 
+/// Installs one complete snapshot using the provider's documented settings API.
+final class PacketFlowSettings: DevicePacketSettingsOwner, @unchecked Sendable {
+    /// Settings are scoped to this provider instance, even after it stops.
+    private weak var provider: NEPacketTunnelProvider?
+
+    /// Bind the Rust worker's settings callback to its originating provider.
+    init(provider: NEPacketTunnelProvider) { self.provider = provider }
+
+    /// Reports the OS callback to Rust so the worker can commit or restore its snapshot.
+    func installSettings(
+        settings: DevicePacketSettings?,
+        completion: DevicePacketSettingsCompletion
+    ) {
+        guard let provider else {
+            completion.finish(installed: false)
+            return
+        }
+        let networkSettings = settings.map(Self.makeSettings)
+        provider.setTunnelNetworkSettings(networkSettings) { error in
+            completion.finish(installed: error == nil)
+        }
+    }
+
+    /// Applies exact routes to each mesh peer in its own address family.
+    private static func makeSettings(_ plan: DevicePacketSettings) -> NEPacketTunnelNetworkSettings {
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+        let hostMask = "255.255.255.255"
+        let hostPrefix = NSNumber(value: 128)
+        let ipv4 = NEIPv4Settings(addresses: [plan.ipv4], subnetMasks: [hostMask])
+        let ipv6 = NEIPv6Settings(addresses: [plan.ipv6], networkPrefixLengths: [hostPrefix])
+        ipv4.includedRoutes = plan.ipv4Peers.map {
+            NEIPv4Route(destinationAddress: $0, subnetMask: hostMask)
+        }
+        ipv6.includedRoutes = plan.ipv6Peers.map {
+            NEIPv6Route(destinationAddress: $0, networkPrefixLength: hostPrefix)
+        }
+        settings.ipv4Settings = ipv4
+        settings.ipv6Settings = ipv6
+        settings.mtu = NSNumber(value: plan.mtu)
+        return settings
+    }
+}
+
+/// Pumps plaintext IP packets between Network Extension and the shared Rust packet pair.
+final class PacketFlowPump: @unchecked Sendable {
+    /// Maximum batch length passed through Swift's FFI lowering step.
+    private static let maxBatch = 64
+    /// OS tunnel flow scoped to the current provider.
+    private let flow: NEPacketTunnelFlow
+    /// Bounded Rust endpoint for this generation of the worker.
+    private let endpoint: DevicePacketFlow
+    /// Prevents a late callback from using the flow after stop.
+    private let lock = NSLock()
+    /// Protected by the pump lock, along with the writer's cancellation handle.
+    private var running = true
+    /// One waiting delivery task, independent of the OS read callback chain.
+    private var writer: Task<Void, Never>?
+
+    /// Start one OS read and one mesh write loop as soon as the packet pair is available.
+    init(flow: NEPacketTunnelFlow, endpoint: DevicePacketFlow) {
+        self.flow = flow
+        self.endpoint = endpoint
+        lock.withLock {
+            writer = Task { [weak self, endpoint] in
+                while !Task.isCancelled {
+                    let batch = await endpoint.takePackets()
+                    guard !batch.isEmpty, self?.write(batch) == true else { break }
+                }
+                self?.stop()
+            }
+        }
+        read()
+    }
+
+    /// Stops both directions. Any pending OS read callback discards its delivery.
+    func stop() {
+        lock.withLock {
+            running = false
+            writer?.cancel()
+            writer = nil
+        }
+    }
+
+    /// Only read again after handing the previous batch to the bounded queue.
+    private func read() {
+        flow.readPackets { [weak self] packets, _ in
+            guard let self else { return }
+            let more = self.lock.withLock {
+                guard self.running else { return false }
+                do {
+                    try self.endpoint.submitPackets(packets: Array(packets.prefix(Self.maxBatch)))
+                    return true
+                } catch {
+                    return false
+                }
+            }
+            if more { self.read() } else { self.stop() }
+        }
+    }
+
+    /// Restore the platform's address-family metadata from validated IP bytes.
+    private func write(_ batch: [Data]) -> Bool {
+        let families = batch.map { packet in
+            NSNumber(value: (packet.first ?? 0) >> 4 == 6 ? AF_INET6 : AF_INET)
+        }
+        return lock.withLock { running && flow.writePackets(batch, withProtocols: families) }
+    }
+
+    /// Cancels the remaining write even if the provider released the pump during a read.
+    deinit { stop() }
+}
+
 /// Pumps only inner TLS ciphertext across the system-validated public WebSocket.
 private final class HTTPSDeviceControl {
     /// Rust's bounded inner TLS carrier.
     private let carrier: DeviceHttpsCarrier
     /// Platform WebSocket validates the invitation's HTTPS origin.
     private let socket: URLSessionWebSocketTask
-    /// One reader and one writer, so neither serializes the other.
+    /// Reads WebSocket ciphertext without waiting on the outgoing pump.
     private let incoming: Task<Void, Never>
+    /// Sends ciphertext emitted by the Rust TLS session.
     private let outgoing: Task<Void, Never>
+    /// Synchronizes packet-pump publication with a concurrent stop.
+    private let packetLock = NSLock()
+    /// The pump belongs to this authenticated control session alone.
+    private var packets: PacketFlowPump?
+    /// A stopped session cannot publish a late packet endpoint.
+    private var closed = false
 
     /// Whether the device has seen an authenticated Pong and the worker is still live.
     var isReady: Bool { carrier.isReady() }
@@ -228,8 +384,22 @@ private final class HTTPSDeviceControl {
         }
     }
 
+    /// Start packets only if this control session still owns the provider.
+    func startPackets(flow: NEPacketTunnelFlow, endpoint: DevicePacketFlow) -> Bool {
+        packetLock.withLock {
+            guard !closed && packets == nil else { return false }
+            packets = PacketFlowPump(flow: flow, endpoint: endpoint)
+            return true
+        }
+    }
+
     /// Cancel both pumps and close their transports.
     func close() {
+        packetLock.withLock {
+            closed = true
+            packets?.stop()
+            packets = nil
+        }
         carrier.close()
         socket.cancel(with: .goingAway, reason: nil)
         incoming.cancel()

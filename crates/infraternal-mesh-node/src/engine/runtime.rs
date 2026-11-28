@@ -68,11 +68,16 @@ pub trait HostNet: Send + Sync + Sized + 'static {
     /// Read outbound IP packets from the operating system.
     type PacketRx: IpRecv;
 
-    /// Build the packet sender for the device.
-    fn sender(utun: &Self::Tunnel) -> Self::PacketTx;
+    /// Hand the device the sender and its single packet reader.
+    /// # Errors
+    /// Reports an unavailable platform packet adapter.
+    fn packet_pair(utun: &Self::Tunnel) -> io::Result<(Self::PacketTx, Self::PacketRx)>;
 
-    /// Build the packet receiver for the device.
-    fn receiver(utun: &Self::Tunnel) -> Self::PacketRx;
+    /// Clear settings owned by a platform provider before dropping the packet adapters.
+    /// Descriptor-owned interfaces release their settings when the descriptor closes.
+    fn clear_interface(_utun: &Self::Tunnel) -> impl Future<Output = io::Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
 
     /// Publish the accepted MTU to the packet adapters.
     fn set_packet_mtu(utun: &Self::Tunnel, mtu: u16);
@@ -494,12 +499,13 @@ impl<H: HostNet> PendingWorker<H> {
                     // The guard knows the first peers before the device receives anything.
                     let keys = installed_keys(&peers);
                     admission.write().await.install(keys, &peers);
+                    let (tx, rx) = H::packet_pair(&utun)?;
                     let device = DeviceBuilder::new()
                         .with_udp(factory)
                         .with_private_key(private_key)
                         .with_listen_port(info.port)
                         .with_side_socket(H::side_socket())
-                        .with_ip_pair(H::sender(&utun), H::receiver(&utun))
+                        .with_ip_pair(tx, rx)
                         .with_peers(peers)
                         .build()
                         .await
@@ -529,6 +535,7 @@ impl<H: HostNet> PendingWorker<H> {
                 let device = match device {
                     Ok(device) => device,
                     Err(error) => {
+                        let _ = runtime.block_on(H::clear_interface(&utun));
                         let _ = ready_tx.send(Err(error));
                         return;
                     }
@@ -537,6 +544,7 @@ impl<H: HostNet> PendingWorker<H> {
                 let (device, dns_resolver, dns_integration) = device;
                 if ready_tx.send(Ok(())).is_err() {
                     runtime.block_on(device.stop());
+                    let _ = runtime.block_on(H::clear_interface(&utun));
                     return;
                 }
                 let state = RuntimeState::<H> {
@@ -1084,11 +1092,15 @@ impl<H: HostNet> RuntimeState<H> {
         if let Some(device) = self.device.take().and_then(Arc::into_inner) {
             device.stop().await;
         }
+        let interface_result = match &self.utun {
+            Some(utun) => H::clear_interface(utun).await,
+            None => Ok(()),
+        };
         self.utun.take();
         self.routes.clear();
         self.route_mtus.clear();
         self.config = None;
-        dns_result.and(route_result)
+        dns_result.and(route_result).and(interface_result)
     }
 }
 
@@ -1142,6 +1154,7 @@ async fn rollback_device<H: HostNet>(
             let _ = replace_peers::<H>(device, peers).await;
         }
     } else {
+        let _ = H::clear_interface(utun).await;
         let _ = H::set_interface_mtu(utun, mtu);
     }
     H::set_packet_mtu(utun, mtu);

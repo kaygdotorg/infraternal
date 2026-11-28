@@ -27,6 +27,14 @@ use uuid::Uuid;
 /// Ordered encrypted bytes exchanged with the platform-owned WebSocket.
 pub mod https_carrier;
 
+/// Flow packets and complete Network Extension updates across the Swift boundary.
+#[cfg(target_vendor = "apple")]
+pub mod packet_flow;
+
+/// Active node and its settings scoped to one authenticated device control session.
+#[cfg(target_vendor = "apple")]
+mod mobile_mesh;
+
 uniffi::setup_scaffolding!();
 
 /// Shared Apple mesh engine and node state machine available to the Packet Tunnel adapter.
@@ -348,6 +356,33 @@ impl DeviceJoin {
             .block_on(link.ping())
             .map_err(|_| TunnelError::Network)?;
         u64::try_from(duration.as_millis()).map_err(|_| TunnelError::Runtime)
+    }
+}
+
+/// Apple-only provider startup uses the same authenticated identity as the diagnostic link.
+#[cfg(target_vendor = "apple")]
+#[uniffi::export]
+impl DeviceJoin {
+    /// Open the device-scoped mesh session and prepare its private `GotaTun` node.
+    /// # Errors
+    /// Reports missing enrollment, an invalid state directory, or worker startup failure.
+    pub fn start_mesh_https(
+        &self,
+        directory: String,
+        settings: Arc<dyn packet_flow::DevicePacketSettingsOwner>,
+    ) -> Result<Arc<https_carrier::DeviceHttpsCarrier>, TunnelError> {
+        let directory = std::path::PathBuf::from(directory);
+        if !directory.is_absolute() {
+            return Err(TunnelError::Runtime);
+        }
+        let state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
+        let joined = state.joined.clone().ok_or(TunnelError::Join)?;
+        let floor = self
+            .leaf_floor
+            .lock()
+            .map_err(|_| TunnelError::Runtime)?
+            .clone();
+        https_carrier::DeviceHttpsCarrier::start_mesh(joined, floor, directory, settings)
     }
 }
 

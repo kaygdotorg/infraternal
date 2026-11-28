@@ -132,6 +132,9 @@ mod remote_autoswitch_probe;
 /// The server end of a device's held leg-B link, which serves nothing (#580).
 #[cfg(feature = "remote")]
 mod remote_device_link;
+/// The coordinator's narrowly scoped channel for an admitted device.
+#[cfg(feature = "remote")]
+mod remote_device_mesh;
 #[cfg(feature = "remote")]
 pub mod remote_enrollment;
 #[cfg(feature = "remote")]

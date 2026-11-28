@@ -74,6 +74,9 @@ async fn request_from(
 /// and what the tests need to reach into.
 struct DeviceServer {
     app: Router,
+    /// Bind explicit plugin fixtures to the same runtime as the HTTPS route.
+    #[cfg(feature = "mesh")]
+    hosts: RemoteHosts,
     auth: Auth,
     pool: SqlitePool,
     store: EnrollmentStore,
@@ -146,7 +149,10 @@ async fn device_server() -> DeviceServer {
             source.clone(),
             endpoint,
         ))
-        .merge(crate::remote_agent_http::router(hosts, store.clone()));
+        .merge(crate::remote_agent_http::router(
+            hosts.clone(),
+            store.clone(),
+        ));
     source
         .unlock_from(&Administrator(material.clone()))
         .unwrap();
@@ -168,6 +174,8 @@ async fn device_server() -> DeviceServer {
     });
     DeviceServer {
         app,
+        #[cfg(feature = "mesh")]
+        hosts,
         auth,
         pool,
         store,
@@ -311,7 +319,16 @@ async fn a_device_uses_the_https_control_carrier() {
     let endpoint = device_endpoint(&joined);
     let floor = ServerLeafFloor::default();
     let address = joined.quic_address().await.unwrap();
-    let native = open_link(&endpoint, address, &floor).await.unwrap();
+    let mut native = open_link(&endpoint, address, &floor).await.unwrap();
+    let unsupported = infraternal_link::device_stream::DeviceStream::connect_mesh(
+        server.device_carrier().await,
+        &joined,
+        &floor,
+        DEVICE,
+    )
+    .await;
+    assert!(unsupported.is_err());
+    native.ping().await.unwrap();
     let mut web = infraternal_link::device_stream::DeviceStream::connect(
         server.device_carrier().await,
         &joined,
@@ -327,6 +344,85 @@ async fn a_device_uses_the_https_control_carrier() {
     let close = tokio::time::timeout(Duration::from_secs(1), web.wait_for_close()).await;
     assert_eq!(u32::from(close.unwrap().unwrap()), REVOKED);
     assert!(!server.listeners.diagnostic_devices.holds(joined.host_id));
+}
+
+/// Supplies one coordinator operation plus a deliberately out-of-scope control call.
+#[cfg(feature = "mesh")]
+struct DeviceMeshFixture {
+    /// Captures the admitted UUID and whether each request was allowed.
+    result: tokio::sync::mpsc::Sender<(String, bool, bool)>,
+}
+
+#[cfg(feature = "mesh")]
+impl infraternal_plugin_api::Plugin for DeviceMeshFixture {
+    /// Recognize the fixture as the mesh lifecycle entry.
+    fn descriptor(&self) -> &'static infraternal_plugin_api::PluginDescriptor {
+        &infraternal_plugin_mesh::descriptor::DESCRIPTOR
+    }
+
+    /// Exercise the scoped node channel without a host actor or browser session.
+    fn node_connected(
+        &self,
+        channel: Arc<dyn infraternal_plugin_api::node_channel::NodeChannel>,
+    ) -> Option<infraternal_plugin_api::Operation<'static, ()>> {
+        let result = self.result.clone();
+        Some(Box::pin(async move {
+            let refused = channel
+                .call("host.facts.read", b"{}".to_vec())
+                .await
+                .is_err();
+            let configured = channel
+                .call("mesh.configure", br#"{"fixture":true}"#.to_vec())
+                .await
+                .is_ok_and(|reply| reply == br#"{"applied":true}"#);
+            let _ = result
+                .send((channel.id().to_owned(), refused, configured))
+                .await;
+        }))
+    }
+
+    /// This fixture accepts no generic socket work.
+    fn run(
+        &self,
+        _: Arc<dyn infraternal_plugin_api::SocketHost>,
+        _: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+        _: infraternal_plugin_api::ReplySender,
+        _: infraternal_plugin_api::SubscriptionRegistry,
+    ) -> infraternal_plugin_api::Operation<'static, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Carry a mesh-only instruction to the enrolled device and return its acknowledgement.
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn a_device_negotiates_only_the_mesh_coordinator() {
+    use infraternal_link::device_stream::{DeviceMeshAction, DeviceStream};
+    let server = device_server().await;
+    let (joined, _) = server.joined_device().await;
+    let (result, mut observed) = tokio::sync::mpsc::channel(1);
+    let plugins =
+        crate::plugins::PluginRuntime::new(vec![Arc::new(DeviceMeshFixture { result })], "server");
+    server.hosts.bind_plugins(&plugins).await.unwrap();
+    let mut link = DeviceStream::connect_mesh(
+        server.device_carrier().await,
+        &joined,
+        &ServerLeafFloor::default(),
+        DEVICE,
+    )
+    .await
+    .unwrap();
+    let finished = link.run_mesh(|action, input| async move {
+        assert_eq!(action, DeviceMeshAction::Configure);
+        assert_eq!(input, br#"{"fixture":true}"#);
+        Some(br#"{"applied":true}"#.to_vec())
+    });
+    let close = tokio::time::timeout(Duration::from_secs(2), finished).await;
+    assert_eq!(u32::from(close.unwrap().unwrap()), UNAVAILABLE);
+    assert_eq!(
+        observed.try_recv(),
+        Ok((joined.host_id.to_string(), true, true))
+    );
 }
 
 /// A QUIC client endpoint for `joined`'s identity, trusting only its CA.

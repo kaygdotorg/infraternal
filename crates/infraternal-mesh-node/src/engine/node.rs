@@ -549,6 +549,7 @@ impl<H: NodeHost> Node<H> {
         #[cfg(feature = "mesh-dns")]
         H::clear_dns()?;
         let path = H::public_state_path(state_directory);
+        let store = H::Store::open(state_directory)?;
         let (state, rotate) = match H::Store::load_public(&path)? {
             Some(saved) => reconcile(saved, enrolment),
             None => (
@@ -559,7 +560,6 @@ impl<H: NodeHost> Node<H> {
                 false,
             ),
         };
-        let store = H::Store::open(state_directory)?;
         if rotate {
             tracing::warn!(
                 "Mesh state is not bound to this enrolment; discarding its peers and starting with a new WireGuard key"

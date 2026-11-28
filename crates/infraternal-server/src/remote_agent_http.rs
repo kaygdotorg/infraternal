@@ -197,13 +197,13 @@ pub(crate) fn router(hosts: RemoteHosts, store: EnrollmentStore) -> Router {
 /// Accept the WebSocket upgrade by hand so the socket starts under a
 /// [`ProofBudget`]. The infraternal agent connects over HTTP/1.1 only, so
 /// this checks exactly the RFC 6455 opening handshake and answers 101.
-async fn upgrade(State(api): State<Api>, request: Request) -> Response {
-    upgrade_carrier(api, request, AdmissionKind::Host).await
+fn upgrade(State(api): State<Api>, request: Request) -> std::future::Ready<Response> {
+    std::future::ready(upgrade_carrier(api, request, AdmissionKind::Host))
 }
 
 /// Select the device-only ledger for this upgrade before accepting credentials.
-async fn upgrade_device(State(api): State<Api>, request: Request) -> Response {
-    upgrade_carrier(api, request, AdmissionKind::Device).await
+fn upgrade_device(State(api): State<Api>, request: Request) -> std::future::Ready<Response> {
+    std::future::ready(upgrade_carrier(api, request, AdmissionKind::Device))
 }
 
 /// Which ledger is allowed to authorize the authenticated carrier.
@@ -216,7 +216,7 @@ enum AdmissionKind {
 }
 
 /// Bound the unauthenticated upgrade work for either kind of dial.
-async fn upgrade_carrier(api: Api, mut request: Request, kind: AdmissionKind) -> Response {
+fn upgrade_carrier(api: Api, mut request: Request, kind: AdmissionKind) -> Response {
     let address = request
         .extensions()
         .get::<crate::runtime::ClientAddress>()
@@ -320,6 +320,12 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
             crate::remote_device_link::admit_within(&api.store, &connection.peer_fingerprint)
                 .await
                 .map_err(crate::remote_device_link::NotAdmitted::io_error)?;
+        let mesh = api
+            .hosts
+            .device_mesh_runtime()
+            .await
+            .filter(crate::plugins::PluginRuntime::device_mesh_available)
+            .map(|runtime| crate::remote_device_mesh::DeviceMeshContext { runtime, address });
         lift.lift();
         return crate::remote_device_link::serve_stream(
             &connection.channel,
@@ -328,6 +334,7 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
             api.store,
             links,
             (source, permit),
+            mesh,
         )
         .await;
     }

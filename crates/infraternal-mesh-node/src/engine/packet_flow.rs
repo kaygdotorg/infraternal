@@ -8,12 +8,18 @@ use gotatun::{
     packet::{Ip, Packet, PacketBufPool},
     tun::{IpRecv, IpSend, MtuWatcher},
 };
-use std::{io, sync::Arc};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::sync::{Mutex, mpsc, watch};
 
 /// Maximum queued packets in each direction before dropping to relieve pressure.
 const QUEUE_PACKETS: usize = 64;
-/// Size of a default GotaTun packet buffer. Bound allocations before copying platform bytes.
+/// Size of a default `GotaTun` packet buffer. Bound allocations before copying platform bytes.
 const MAX_PACKET_BYTES: usize = 4096;
 
 /// The platform-facing side of a packet tunnel.
@@ -24,30 +30,36 @@ pub struct PacketFlow {
     inbound: Mutex<mpsc::Receiver<Packet<[u8]>>>,
     /// Last installed MTU, shared with the packet workers.
     mtu: watch::Sender<u16>,
+    /// The owning control session has installed a current policy.
+    admitting: Arc<AtomicBool>,
 }
 
 impl PacketFlow {
-    /// Create one platform endpoint and the two GotaTun adapters it drives.
+    /// Create one platform endpoint and the two `GotaTun` adapters it drives.
     #[must_use]
     pub fn pair(mtu: u16, filter: Arc<PacketFilter>) -> (Self, FlowTx, FlowRx) {
         let (outbound, from_host) = mpsc::channel(QUEUE_PACKETS);
         let (to_host, inbound) = mpsc::channel(QUEUE_PACKETS);
         let (mtu, current) = watch::channel(mtu);
+        let admitting = Arc::new(AtomicBool::new(true));
         (
             Self {
                 outbound,
                 inbound: Mutex::new(inbound),
                 mtu,
+                admitting: Arc::clone(&admitting),
             },
             FlowTx {
                 queue: to_host,
                 mtu: current.clone().into(),
                 filter: Arc::clone(&filter),
+                admitting: Arc::clone(&admitting),
             },
             FlowRx {
                 queue: from_host,
                 mtu: current.into(),
                 filter,
+                admitting,
             },
         )
     }
@@ -57,10 +69,18 @@ impl PacketFlow {
         self.mtu.send_replace(mtu);
     }
 
+    /// Stop platform traffic until this control session installs its policy revision.
+    pub fn set_admitting(&self, admitting: bool) {
+        self.admitting.store(admitting, Ordering::Release);
+    }
+
     /// Copy a platform packet into the queue if it fits and a slot is ready.
     /// # Errors
     /// Invalid input, bounded queue pressure, or a stopped packet worker.
     pub fn submit(&self, bytes: &[u8]) -> io::Result<()> {
+        if !self.admitting.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         check_packet(bytes, *self.mtu.borrow())?;
         let slot = self.outbound.try_reserve().map_err(|error| match error {
             mpsc::error::TrySendError::Full(()) => io::ErrorKind::WouldBlock,
@@ -75,11 +95,15 @@ impl PacketFlow {
     /// Returns zero when the engine side closes. The caller may reuse the
     /// destination buffer and submit platform packets while this call waits.
     pub async fn receive(&self, packets: &mut Vec<Packet<[u8]>>) -> usize {
-        self.inbound
-            .lock()
-            .await
-            .recv_many(packets, QUEUE_PACKETS)
-            .await
+        let mut inbound = self.inbound.lock().await;
+        let start = packets.len();
+        loop {
+            let count = inbound.recv_many(packets, QUEUE_PACKETS).await;
+            if count == 0 || self.admitting.load(Ordering::Acquire) {
+                return count;
+            }
+            packets.truncate(start);
+        }
     }
 }
 
@@ -91,11 +115,17 @@ pub struct FlowTx {
     mtu: MtuWatcher,
     /// Current inbound grants.
     filter: Arc<PacketFilter>,
+    /// Shared session admission gate.
+    admitting: Arc<AtomicBool>,
 }
 
 impl IpSend for FlowTx {
     /// A saturated platform queue drops one datagram without blocking the engine.
+    #[allow(clippy::unused_async_trait_impl)] // Keep the packet device trait's async interface.
     async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
+        if !self.admitting.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut packet = packet.into_bytes();
         check_packet(packet.as_ref(), self.mtu.get())?;
         if !self.filter.check(packet.buf_mut(), Direction::MeshToHost) {
@@ -116,6 +146,8 @@ pub struct FlowRx {
     mtu: MtuWatcher,
     /// Current outbound grants.
     filter: Arc<PacketFilter>,
+    /// Shared session admission gate.
+    admitting: Arc<AtomicBool>,
 }
 
 impl IpRecv for FlowRx {
@@ -125,7 +157,9 @@ impl IpRecv for FlowRx {
         pool: &mut PacketBufPool,
     ) -> io::Result<impl Iterator<Item = Packet<Ip>> + Send + 'a> {
         while let Some(bytes) = self.queue.recv().await {
-            if check_packet(&bytes, self.mtu.get()).is_err() {
+            if !self.admitting.load(Ordering::Acquire)
+                || check_packet(&bytes, self.mtu.get()).is_err()
+            {
                 continue;
             }
             let mut packet = pool.get();
@@ -174,6 +208,12 @@ mod tests {
         let (flow, _tx, rx) = PacketFlow::pair(1280, Arc::new(PacketFilter::empty()));
         let mut bytes = [0; 1281];
         bytes[0] = 0x60;
+        flow.set_admitting(false);
+        assert_eq!(
+            flow.submit(&bytes[..1280]).map_err(|error| error.kind()),
+            Err(io::ErrorKind::WouldBlock)
+        );
+        flow.set_admitting(true);
         assert_eq!(
             flow.submit(&bytes).map_err(|error| error.kind()),
             Err(io::ErrorKind::InvalidData)

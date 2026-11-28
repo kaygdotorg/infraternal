@@ -6,7 +6,10 @@ extension for slice 1. The app sends device-start and redeem requests through
 `ASWebAuthenticationSession`, and passes the resulting invitation to the
 extension. The extension creates a P-256 key with CryptoKit in Simulator or
 the Secure Enclave on a device. Rust builds the CSR, checks the returned
-certificate, opens the authenticated device link over HTTPS, and reports a ping and memory samples.
+certificate, and opens the authenticated device link over HTTPS. On iPhone,
+the extension starts the shared GotaTun node and enables Apple’s packet flow
+after the server's authenticated policy has been applied. The device and
+Simulator report extension memory samples where the extension is available.
 
 Build on `kayg@std` while holding `/tmp/infraternal-std-sim.lock`:
 

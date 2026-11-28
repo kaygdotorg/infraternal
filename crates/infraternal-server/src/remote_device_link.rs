@@ -45,13 +45,14 @@
 
 use crate::{
     enrollment::{DeviceAuthority, EnrollmentError, EnrollmentStore},
+    remote_device_mesh::DeviceMeshContext,
     remote_guard::Revocation,
 };
 use infraternal_agent::{
     remote_native::NativeChannel,
     transport::{Receive, Transmit},
 };
-use infraternal_link::device::close;
+use infraternal_link::device::{DEVICE_MESH_CAP, close};
 use infraternal_plugin_api::channel::Channel;
 use infraternal_protocol::Frame;
 use std::{
@@ -387,13 +388,17 @@ pub(crate) async fn serve_stream<H: Send>(
     store: EnrollmentStore,
     links: Arc<DeviceLinks>,
     handshake: H,
+    mesh: Option<DeviceMeshContext>,
 ) -> io::Result<()> {
     let (_signal, mut cut) = watch_admitted(&store, &authority, &fingerprint)
         .await
         .map_err(NotAdmitted::io_error)?;
-    let mut receive = tokio::time::timeout(HELLO_DEADLINE, hello_frames(control))
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    let available = if mesh.is_some() { DEVICE_MESH_CAP } else { 0 };
+    let (mut receive, capabilities) =
+        tokio::time::timeout(HELLO_DEADLINE, hello_frames(control, available))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    let mesh = mesh.filter(|_| capabilities & DEVICE_MESH_CAP != 0);
     let (replaced, wait_replaced) = tokio::sync::oneshot::channel();
     let lease = links
         .register(authority.host, move |code| {
@@ -405,7 +410,12 @@ pub(crate) async fn serve_stream<H: Send>(
         biased;
         code = authority_ends(&mut cut, &authority, &fingerprint, &store) => code,
         code = wait_replaced => code.unwrap_or(close::UNAVAILABLE),
-        code = answer_stream_pings(control, &mut receive) => code,
+        code = async {
+            match mesh {
+                Some(mesh) => mesh.run(authority.host, control, &mut receive).await,
+                None => answer_stream_pings(control, &mut receive).await,
+            }
+        } => code,
     };
     drop(lease);
     let _ = Transmit::default()
@@ -427,7 +437,7 @@ async fn hello(connection: &quinn::Connection) -> io::Result<(NativeChannel, Rec
     tokio::time::timeout(HELLO_DEADLINE, async {
         let (send, receive) = connection.accept_bi().await.map_err(io::Error::other)?;
         let control = NativeChannel::control(send, receive)?;
-        let receive = hello_frames(&control).await?;
+        let (receive, _) = hello_frames(&control, 0).await?;
         Ok((control, receive))
     })
     .await
@@ -435,24 +445,35 @@ async fn hello(connection: &quinn::Connection) -> io::Result<(NativeChannel, Rec
 }
 
 /// Exchange only protocol-version-1 Hellos on the one device control stream.
-async fn hello_frames(control: &impl Channel) -> io::Result<Receive> {
+async fn hello_frames(control: &impl Channel, available: u64) -> io::Result<(Receive, u64)> {
     let mut receive = Receive::default();
     let first = receive.next(control).await?;
-    if first.stream_id != 0 || !matches!(first.frame, Frame::Hello { version: 1, .. }) {
+    let Frame::Hello {
+        version: 1, caps, ..
+    } = first.frame
+    else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    if first.stream_id != 0 {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    let agreed = caps & available;
     Transmit::default()
         .send(
             control,
             0,
             &Frame::Hello {
                 version: 1,
-                caps: 0,
+                caps: agreed,
                 client_info: "infraternal-server",
             },
         )
         .await?;
-    Ok(receive)
+    if caps & DEVICE_MESH_CAP != 0 && agreed & DEVICE_MESH_CAP == 0 {
+        // An unsupported probe has no right to replace the working carrier.
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok((receive, agreed))
 }
 
 /// Hold the link until it ends. Returns the close code, or `None` when the
