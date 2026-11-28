@@ -290,16 +290,27 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         "mutual TLS",
         remote_tls::accept_over(WebSocketCarrier::new(socket).into_carrier(), &tls).await,
     )?;
-    let authority = admission_phase(
+    let ledger = admission_phase(
         "enrolled certificate lookup",
         tokio::time::timeout(
             HANDSHAKE,
             AuthorityGuard::admit_transport(api.store.clone(), connection.peer_fingerprint),
         )
         .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))
-        .flatten(),
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut)),
     )?;
+    let authority = match admission_phase(
+        "enrolled certificate lookup",
+        trace_test_phase("host-ledger", ledger),
+    ) {
+        Ok(authority) => authority,
+        Err(error) => {
+            if crate::remote_accept::retired(&api.store, &connection.peer_fingerprint).await {
+                return crate::remote_link::send_retirement(&connection.channel).await;
+            }
+            return Err(error);
+        }
+    };
     // The peer holds an enrolled host key: from here it may send full frames.
     lift.lift();
     let link = admission_phase(
