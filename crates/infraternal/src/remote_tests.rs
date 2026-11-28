@@ -62,6 +62,8 @@ fn preparation_refuses_shared_and_symlinked_data_directories() {
     assert_eq!(std::fs::read_dir(data).unwrap().count(), 0);
 }
 
+/// An invitation that is too long or isn't one is refused before the data
+/// directory is created.
 #[tokio::test]
 async fn oversized_or_invalid_invitation_fails_before_local_state_is_created() {
     let directory = Directory::new();
