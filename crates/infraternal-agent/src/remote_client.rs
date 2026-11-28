@@ -303,7 +303,8 @@ async fn run_inner(
     // credentials temporarily prevent another connection attempt.
     #[cfg(target_os = "linux")]
     let lifetime = Mutex::new(None::<std::sync::Arc<std::fs::File>>);
-    let startup_notes = supervisor::LinkNotes::new();
+    let startup_notes =
+        supervisor::LinkNotes::with_summary("Infraternal agent local runtime", "startup failures");
     // The retry loop owns large QUIC/TLS state; keep that frame off the caller's stack.
     Box::pin(supervisor::run(|connected| {
         let service = &service;
@@ -422,9 +423,18 @@ fn startup_advice(kind: io::ErrorKind, managed: bool) -> &'static str {
             "Another infraternal agent may be using this runtime directory. Check for a running service before starting another."
         }
         _ => {
-            "The infraternal agent could not start its local runtime. Check the account's runtime directory, or pass --state with a directory this account owns with mode 0700."
+            "The infraternal agent could not start its local runtime. Check the account's runtime directory, or pass --state with an absolute, private runtime path under trusted directories."
         }
     }
+}
+
+/// Distinguish local install, lifetime lock, and runtime path failures in public advice.
+#[cfg(test)]
+#[test]
+fn startup_advice_explains_the_local_recovery() {
+    assert!(startup_advice(io::ErrorKind::PermissionDenied, true).contains("installed service"));
+    assert!(startup_advice(io::ErrorKind::WouldBlock, false).contains("running service"));
+    assert!(startup_advice(io::ErrorKind::NotFound, false).contains("--state"));
 }
 
 /// Keep the race in its own future. Its losing socket is dropped when this

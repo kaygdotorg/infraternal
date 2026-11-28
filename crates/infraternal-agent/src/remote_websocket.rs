@@ -528,6 +528,42 @@ mod tests {
         }
     }
 
+    /// Preflight failures give the operator a concrete action for each connection stage.
+    #[test]
+    fn preflight_advice_names_the_failing_stage() {
+        for (stage, kind, advice) in [
+            (
+                PreflightFailure::InvalidOrigin,
+                io::ErrorKind::InvalidInput,
+                "server address",
+            ),
+            (
+                PreflightFailure::Dns,
+                io::ErrorKind::AddrNotAvailable,
+                "resolve the server's name",
+            ),
+            (
+                PreflightFailure::Connect,
+                io::ErrorKind::NotConnected,
+                "reach the server over HTTPS",
+            ),
+            (
+                PreflightFailure::Tls,
+                io::ErrorKind::PermissionDenied,
+                "certificate and its chain",
+            ),
+            (
+                PreflightFailure::Upgrade,
+                io::ErrorKind::InvalidData,
+                "WebSocket upgrades at /remote/agent",
+            ),
+        ] {
+            let error = preflight_io(stage);
+            assert_eq!(error.kind(), kind);
+            assert!(error.to_string().contains(advice));
+        }
+    }
+
     /// A close ends the stream; a text message is a protocol error.
     #[tokio::test]
     async fn close_is_end_of_stream_and_text_is_refused() {

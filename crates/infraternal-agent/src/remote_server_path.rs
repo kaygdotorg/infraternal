@@ -907,7 +907,7 @@ pub(super) async fn run_observed(
     let mut cooling = false;
     // One line per minute at most, so a flapping link cannot flood the agent log.
     let notes = LinkNotes::new();
-    let https_notes = LinkNotes::new();
+    let https_notes = https_link_notes();
     loop {
         let attempt_started = tokio::time::Instant::now();
         // Reconnection itself never waits for a failed mesh probe. Once the
@@ -1061,7 +1061,7 @@ async fn run_https(
     connected: tokio::sync::watch::Sender<bool>,
 ) -> io::Result<()> {
     let mut backoff = Duration::from_millis(200);
-    let notes = LinkNotes::new();
+    let notes = https_link_notes();
     loop {
         let started = tokio::time::Instant::now();
         let ran = https_once(identity, &state, renewal, &registry, &connected, &notes).await?;
@@ -1071,6 +1071,11 @@ async fn run_https(
         tokio::time::sleep(retry_delay(backoff, started.elapsed())).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
+}
+
+/// HTTPS keeps a separate log window so a direct dial refusal cannot hide its advice.
+fn https_link_notes() -> LinkNotes {
+    LinkNotes::with_summary("Infraternal agent HTTPS server link", "closes or refusals")
 }
 
 /// One link over the public HTTPS origin, from dial to close.
