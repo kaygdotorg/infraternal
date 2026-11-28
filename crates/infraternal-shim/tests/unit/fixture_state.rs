@@ -65,7 +65,10 @@ fn deep_root_keeps_real_sockets_private_and_cleans_up_on_drop() {
     let fixture =
         fixture_state_in(&PathBuf::from("/unavailable").join("deep-worktree-".repeat(12)));
     let parent = fixture.parent().unwrap().to_path_buf();
-    assert_eq!(parent.parent().unwrap(), std::path::Path::new("/tmp"));
+    assert_eq!(
+        parent.parent().unwrap(),
+        infraternal_test_support::fallback_root().as_path()
+    );
     assert_eq!(
         std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
         0o700

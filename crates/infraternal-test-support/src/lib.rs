@@ -4,7 +4,10 @@ use std::{
     fs::{self, DirBuilder},
     io,
     ops::Deref,
-    os::unix::{fs::DirBuilderExt, fs::PermissionsExt, net::SocketAddr},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        net::SocketAddr,
+    },
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -15,8 +18,8 @@ static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 /// Owns one private directory whose socket paths fit the current Unix platform.
 ///
 /// The helper first tries the requested temporary root. If the longest socket
-/// suffix supplied by the caller would not fit, it uses a unique directory
-/// directly below `/tmp`. The same directory stays alive until this value drops.
+/// suffix supplied by the caller would not fit, it uses a unique directory below
+/// [`fallback_root`]. The same directory stays alive until this value drops.
 pub struct SocketTempDir {
     path: PathBuf,
 }
@@ -35,7 +38,7 @@ impl SocketTempDir {
         Self::in_root(std::env::temp_dir(), socket_suffix)
     }
 
-    /// Creates a private socket directory below `root`, falling back to `/tmp` if needed.
+    /// Creates a private socket directory below `root`, falling back to [`fallback_root`] if needed.
     ///
     /// This variant lets fixtures honor a job-specific state root and lets the
     /// regression tests model a long `TMPDIR` without changing process-global environment.
@@ -43,7 +46,7 @@ impl SocketTempDir {
     /// # Errors
     ///
     /// Returns an error when `socket_suffix` is not a plain relative path, or when neither
-    /// `root` nor `/tmp` can hold a private directory whose socket path fits.
+    /// `root` nor the fallback root can hold a private directory whose socket path fits.
     pub fn in_root(root: impl AsRef<Path>, socket_suffix: impl AsRef<Path>) -> io::Result<Self> {
         let root = root.as_ref();
         let suffix = socket_suffix.as_ref();
@@ -52,10 +55,10 @@ impl SocketTempDir {
         if let Some(directory) = create_below(root, suffix)? {
             return Ok(directory);
         }
-        create_below(Path::new("/tmp"), suffix)?.ok_or_else(|| {
+        create_below(&fallback_root(), suffix)?.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Unix socket path suffix is too long for the private /tmp fallback",
+                "Unix socket path suffix is too long for the private fallback directory",
             )
         })
     }
@@ -94,6 +97,24 @@ impl Drop for SocketTempDir {
     /// Removes this fixture directory, including any socket files left behind.
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Returns the private directory where socket fixtures go when `TMPDIR` is too long.
+///
+/// The per-user runtime directory `/run/user/<uid>` is owned by the account and is mode 0700,
+/// so the product's trusted-path checks accept fixtures placed under it. Shared `/tmp` is only
+/// the last resort: its sticky, world-writable ancestor fails those checks. The owner is read
+/// from `/proc/self`, which the kernel gives to the running process's effective uid, so no libc
+/// call is needed.
+pub fn fallback_root() -> PathBuf {
+    let Ok(own) = fs::metadata("/proc/self") else {
+        return PathBuf::from("/tmp");
+    };
+    let runtime = PathBuf::from(format!("/run/user/{}", own.uid()));
+    match fs::metadata(&runtime) {
+        Ok(dir) if dir.is_dir() && dir.uid() == own.uid() && dir.mode() & 0o077 == 0 => runtime,
+        _ => PathBuf::from("/tmp"),
     }
 }
 
@@ -180,7 +201,7 @@ mod tests {
             let socket = directory.join(&suffix);
             fs::create_dir_all(socket.parent().unwrap()).unwrap();
             let listener = UnixListener::bind(&socket).unwrap();
-            assert_eq!(directory.parent(), Some(Path::new("/tmp")));
+            assert_eq!(directory.parent(), Some(fallback_root().as_path()));
             assert_eq!(
                 fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
                 0o700
