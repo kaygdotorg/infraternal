@@ -27,10 +27,13 @@ export function rowsResize(cx: Ctx, rec: WinRec): { begin(colEl: HTMLElement, ed
       leftOrigin = parseFloat(root.style.marginLeft) || 0;
       const top = (parseFloat(root.style.marginTop) || 0) * cam.z;
       const width = root.offsetWidth * cam.z;
-      const widest = maxColumnWidth(cx.viewport.clientWidth) * cam.z;
-      const screenLeft = cx.camera.tx + rec.owner.x * cam.z + leftOrigin * cam.z;
+      const viewportWidth = cx.viewport.clientWidth;
+      const widest = Math.min(maxColumnWidth(viewportWidth), viewportWidth) * cam.z;
+      // Read actual screen geometry once at gesture start; resize frames do not trigger layout reads.
+      const viewport = cx.viewport.getBoundingClientRect();
+      const screenLeft = root.getBoundingClientRect().left - viewport.left;
       const available = edge.includes("e")
-        ? cx.viewport.clientWidth - screenLeft
+        ? viewportWidth - screenLeft
         : edge.includes("w")
           ? screenLeft + width
           : widest;

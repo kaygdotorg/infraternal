@@ -225,10 +225,13 @@ export function resizeHost(cx: Ctx, rec: WinRec): WindowResizeHost {
       const width = (drawnWidthOf(colEl) || colEl.offsetWidth) * cam.z;
       origin = { x: rec.owner.x, w: Math.round(width / cam.z) };
       const top = (parseFloat(rec.card.root.style.marginTop) || 0) * cam.z;
-      const widest = maxColumnWidth(cx.viewport.clientWidth) * cam.z;
-      const screenLeft = camera.tx + rec.owner.x * cam.z;
+      const viewportWidth = cx.viewport.clientWidth;
+      const widest = Math.min(maxColumnWidth(viewportWidth), viewportWidth) * cam.z;
+      // Read actual screen geometry once at gesture start; a frame must not force layout while the finger moves.
+      const viewport = cx.viewport.getBoundingClientRect();
+      const screenLeft = rec.card.root.getBoundingClientRect().left - viewport.left;
       const available = edge.includes("e")
-        ? cx.viewport.clientWidth - screenLeft
+        ? viewportWidth - screenLeft
         : edge.includes("w")
           ? screenLeft + width
           : widest;
