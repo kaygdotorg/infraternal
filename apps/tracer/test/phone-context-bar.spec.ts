@@ -56,6 +56,7 @@ for (const theme of ["ink", "paper"]) {
       const input = windows.first().locator("textarea");
       await expect(action(page, "host")).toBeVisible();
       await expect(input).toBeAttached();
+      await expect.poll(() => page.evaluate(() => window.__tracerProductTestDouble?.isConnected())).toBe(true);
       await expect(page.locator(".top")).toBeHidden();
       const down = await geometry(page);
       expect(down.height).toBeCloseTo(91, 0);
@@ -69,9 +70,9 @@ for (const theme of ["ink", "paper"]) {
       for (const size of sizes) expect(Math.min(size.width, size.height), size.action).toBeGreaterThanOrEqual(44);
       await capture(page, theme, "console");
 
-      await action(page, "host").tap();
+      await action(page, "host").locator(".ui-window-host").tap();
       await expect(page.locator(".canvas-popover")).toBeVisible();
-      await action(page, "host").tap();
+      await action(page, "host").locator(".ui-window-host").tap();
       await expect(page.locator(".canvas-popover")).toBeHidden();
 
       await action(page, "keyboard").tap();
@@ -122,6 +123,12 @@ for (const theme of ["ink", "paper"]) {
       await action(page, "console").tap();
       await expect(action(page, "arrange")).toBeVisible();
       await expect(page.locator(".cl-world")).not.toHaveAttribute("data-moving");
+      const notice = page.locator(".terminal-screen > .ui-toast-stack");
+      if (await notice.isVisible()) {
+        const notices = await notice.boundingBox();
+        const card = await page.locator("#keybar").boundingBox();
+        expect(notices!.y + notices!.height).toBeLessThanOrEqual(card!.y);
+      }
       await capture(page, theme, "canvas");
       await action(page, "arrange").tap();
       await expect(action(page, "split")).toBeVisible();

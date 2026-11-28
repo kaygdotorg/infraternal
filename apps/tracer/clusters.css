@@ -598,6 +598,13 @@
 .terminal-screen[data-phone-context] .test-double-badge {
   bottom: calc(var(--phone-card-height) + var(--phone-card-gap) + 8px);
 }
+/* Keep screen notices and the paste field in reach without covering any part of the card. */
+.terminal-screen[data-phone-context] > .ui-toast-stack {
+  bottom: calc(var(--phone-card-height) + var(--phone-card-gap) + 10px + var(--ui-toast-stack-offset, 0px));
+}
+.terminal-screen[data-phone-context] > .paste-target {
+  bottom: calc(var(--phone-card-height) + var(--phone-card-gap) + 8px);
+}
 .terminal-screen[data-phone-context] #keybar {
   display: block;
   left: max(12px, env(safe-area-inset-left));
@@ -657,8 +664,8 @@
 .phone-context-host .ui-window-pill::after,
 .phone-context-host .ui-window-user { display: none; }
 .phone-context-host .ui-window-mark { flex: none; }
-.phone-context-host .ui-window-mark svg { width: var(--ui-icon-sm); height: var(--ui-icon-sm); }
-.phone-context-host .ui-window-conn svg { width: 100%; height: 100%; }
+#keybar .phone-context-host .ui-window-mark svg { width: var(--ui-icon-sm); height: var(--ui-icon-sm); }
+#keybar .phone-context-host .ui-window-conn svg { width: 100%; height: 100%; }
 #keybar .phone-context-button[data-context-action="close"] { color: var(--danger); }
 #keybar .phone-context-button:disabled { opacity: 0.5; }
 .phone-context-nav .phone-context-button { flex: 1; }
