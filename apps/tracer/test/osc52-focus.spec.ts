@@ -51,7 +51,13 @@ for (const viewport of VIEWPORTS) {
       const offer = page.locator(".ui-toast").filter({ hasText: /^From / });
       await expect(offer).toBeVisible({ timeout: 10_000 });
       await expect(offer.locator(".ui-toast-action", { hasText: "Copy" })).toBeVisible();
-      expect(await offer.locator(".ui-toast-message").evaluate((el) => Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight))), "the name is on one line").toBe(1);
+      // Count lines of text independently of the shared toast's control-slot padding.
+      const lines = await offer.locator(".ui-toast-message").evaluate((el) => {
+        const text = document.createRange();
+        text.selectNodeContents(el);
+        return new Set([...text.getClientRects()].map((rect) => rect.top)).size;
+      });
+      expect(lines, "the name is on one line").toBe(1);
       const box = (await offer.boundingBox())!;
       expect(box.x).toBeGreaterThanOrEqual(0);
       expect(box.x + box.width).toBeLessThanOrEqual(viewport.width);

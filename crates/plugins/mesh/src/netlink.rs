@@ -281,6 +281,35 @@ pub fn attribute(target: &mut Vec<u8>, kind: u16, payload: &[u8]) -> io::Result<
     target.resize(align(target.len()), 0);
     Ok(())
 }
+
+/// Append one aligned request to an atomic netlink datagram.
+///
+/// Returns an error before extending the datagram past the socket's message bound.
+pub(crate) fn append_request(
+    wire: &mut Vec<u8>,
+    kind: u16,
+    flags: u16,
+    sequence: u32,
+    payload: &[u8],
+) -> io::Result<()> {
+    let length = HEADER + payload.len();
+    let aligned = align(length);
+    if aligned > DATAGRAM_BYTES.saturating_sub(wire.len()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    wire.extend(
+        u32::try_from(length)
+            .map_err(io::Error::other)?
+            .to_ne_bytes(),
+    );
+    wire.extend(kind.to_ne_bytes());
+    wire.extend((flags | 1).to_ne_bytes());
+    wire.extend(sequence.to_ne_bytes());
+    wire.extend(0_u32.to_ne_bytes());
+    wire.extend(payload);
+    wire.resize(wire.len() + aligned - length, 0);
+    Ok(())
+}
 /// Rounds `size` up to the next multiple of four.
 fn align(size: usize) -> usize {
     size.saturating_add(3) & !3
@@ -288,6 +317,37 @@ fn align(size: usize) -> usize {
 /// Shorthand for the `InvalidData` error returned for any malformed input.
 fn invalid<T>() -> io::Result<T> {
     Err(io::ErrorKind::InvalidData.into())
+}
+
+/// Validate one kernel reply datagram for [`Socket::acknowledge_batch`] and retire every
+/// acknowledged operation sequence from `pending`.
+fn process_batch_reply(
+    sender: Option<NetlinkAddr>,
+    datagram: &[u8],
+    buffer_len: usize,
+    pending: &mut std::collections::BTreeSet<u32>,
+) -> io::Result<()> {
+    if sender.is_none_or(|addr| addr.pid() != 0) || datagram.len() == buffer_len {
+        return invalid();
+    }
+    for message in messages(datagram)? {
+        if message.kind != 2 || message.flags & 0x10 != 0 {
+            return invalid();
+        }
+        let error = i32::from_ne_bytes(u32_at(message.payload, 0)?.to_ne_bytes());
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(
+                error
+                    .checked_neg()
+                    .filter(|code| *code > 0)
+                    .ok_or(io::ErrorKind::InvalidData)?,
+            ));
+        }
+        if !pending.remove(&message.sequence) {
+            return invalid();
+        }
+    }
+    Ok(())
 }
 /// Reads a native-endian `u32` at byte `offset` of a kernel payload.
 ///
@@ -347,6 +407,37 @@ impl Socket {
             wire: zeroize::Zeroizing::new(Vec::with_capacity(DATAGRAM_BYTES)),
             buffer: zeroize::Zeroizing::new(vec![0; 64 * 1024]),
         })
+    }
+
+    /// Send one complete batch on a fresh socket and require each operation's acknowledgement.
+    ///
+    /// Netfilter delivers operation replies after processing the batch, with any commit error
+    /// queued first. Older kernels acknowledge the individual operations but omit a success
+    /// reply for the batch-end marker. Errors on the begin or end marker also fail the batch.
+    /// Reusing this socket after a failed batch could mix its unread replies with a new one, so
+    /// take ownership and close it when the exchange ends.
+    pub(crate) fn acknowledge_batch(
+        mut self,
+        wire: &[u8],
+        operations: std::ops::RangeInclusive<u32>,
+    ) -> io::Result<()> {
+        let mut pending: std::collections::BTreeSet<_> = operations.collect();
+        if pending.is_empty() || wire.len() > DATAGRAM_BYTES {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        sendto(
+            self.fd.as_raw_fd(),
+            wire,
+            &NetlinkAddr::new(0, 0),
+            MsgFlags::empty(),
+        )?;
+        let buffer = &mut self.buffer;
+        let buffer_len = buffer.len();
+        while !pending.is_empty() {
+            let (length, sender) = recvfrom::<NetlinkAddr>(self.fd.as_raw_fd(), buffer)?;
+            process_batch_reply(sender, &buffer[..length], buffer_len, &mut pending)?;
+        }
+        Ok(())
     }
     /// Sends one request and returns the payload of every reply message, in
     /// order, until the kernel acknowledges or finishes the dump. The request
@@ -469,6 +560,7 @@ impl Socket {
     }
 }
 
+/// Unit tests for netlink message framing, attribute parsing and batch-reply validation.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,5 +699,162 @@ mod tests {
         attribute(&mut missing_prefix, 1, &2_u16.to_ne_bytes()).unwrap();
         attribute(&mut missing_prefix, 2, &[10, 254, 0, 2]).unwrap();
         assert!(host_address(&missing_prefix).is_err());
+    }
+
+    /// Build one aligned netlink reply message for batch-reply validation tests.
+    fn reply_message(kind: u16, flags: u16, sequence: u32, payload: &[u8]) -> Vec<u8> {
+        let length = HEADER + payload.len();
+        let aligned = align(length);
+        let mut wire = Vec::with_capacity(aligned);
+        wire.extend(u32::try_from(length).unwrap().to_ne_bytes());
+        wire.extend(kind.to_ne_bytes());
+        wire.extend(flags.to_ne_bytes());
+        wire.extend(sequence.to_ne_bytes());
+        wire.extend(0_u32.to_ne_bytes());
+        wire.extend(payload);
+        wire.resize(aligned, 0);
+        wire
+    }
+
+    /// `append_request` accepts a datagram right up to `DATAGRAM_BYTES` and rejects any overflow
+    /// without mutating the buffer (#260 J1357 P2).
+    #[test]
+    fn append_request_enforces_the_60_kib_datagram_boundary() {
+        let mut exact = Vec::new();
+        let max_payload = vec![0_u8; DATAGRAM_BYTES - HEADER];
+        append_request(&mut exact, 16, 0, 1, &max_payload).unwrap();
+        assert_eq!(exact.len(), DATAGRAM_BYTES);
+
+        let before = exact.len();
+        let overflow = append_request(&mut exact, 17, 0, 2, &[0, 0, 0, 10]);
+        assert_eq!(overflow.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(exact.len(), before);
+
+        let mut single_over = Vec::new();
+        let too_large = vec![0_u8; DATAGRAM_BYTES - HEADER + 1];
+        let err = append_request(&mut single_over, 16, 0, 1, &too_large).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(single_over, [] as [u8; 0]);
+    }
+
+    /// `acknowledge_batch` reply validation rejects wrong sender PIDs, unknown or duplicate
+    /// sequences, non-`NLMSG_ERROR` replies, interrupted flags, truncated buffers and positive
+    /// error codes (#260 J1357 P2).
+    #[test]
+    fn acknowledge_batch_reply_validation_rejects_malformed_and_unexpected_replies() {
+        use std::collections::BTreeSet;
+
+        let kernel = Some(NetlinkAddr::new(0, 0));
+        let ack = |seq: u32| reply_message(2, 0, seq, &0_i32.to_ne_bytes());
+
+        // Valid ACKs retire both pending sequences.
+        let mut pending: BTreeSet<u32> = [2, 3].into_iter().collect();
+        let mut both = ack(2);
+        both.extend(ack(3));
+        process_batch_reply(kernel, &both, 64 * 1024, &mut pending).unwrap();
+        assert!(pending.is_empty());
+
+        // Wrong sender PID or missing sender.
+        let mut pending: BTreeSet<u32> = [2].into_iter().collect();
+        assert_eq!(
+            process_batch_reply(
+                Some(NetlinkAddr::new(42, 0)),
+                &ack(2),
+                64 * 1024,
+                &mut pending
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            process_batch_reply(None, &ack(2), 64 * 1024, &mut pending)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Sequence mismatch and duplicate sequence.
+        let mut pending: BTreeSet<u32> = [2].into_iter().collect();
+        assert_eq!(
+            process_batch_reply(kernel, &ack(99), 64 * 1024, &mut pending)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut duplicate = ack(2);
+        duplicate.extend(ack(2));
+        assert_eq!(
+            process_batch_reply(kernel, &duplicate, 64 * 1024, &mut pending)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Non-NLMSG_ERROR reply (NLMSG_DONE = 3, NLMSG_NOOP = 1) and NLM_F_DUMP_INTR (0x10).
+        let mut pending: BTreeSet<u32> = [2].into_iter().collect();
+        assert_eq!(
+            process_batch_reply(
+                kernel,
+                &reply_message(3, 0, 2, &0_i32.to_ne_bytes()),
+                64 * 1024,
+                &mut pending,
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            process_batch_reply(
+                kernel,
+                &reply_message(2, 0x10, 2, &0_i32.to_ne_bytes()),
+                64 * 1024,
+                &mut pending,
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Positive error code and i32::MIN are rejected as InvalidData; negative errno maps to OS error.
+        let mut pending: BTreeSet<u32> = [2].into_iter().collect();
+        for bad_code in [1_i32, i32::MAX, i32::MIN] {
+            assert_eq!(
+                process_batch_reply(
+                    kernel,
+                    &reply_message(2, 0, 2, &bad_code.to_ne_bytes()),
+                    64 * 1024,
+                    &mut pending,
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(
+            process_batch_reply(
+                kernel,
+                &reply_message(
+                    2,
+                    0,
+                    2,
+                    &(-(nix::errno::Errno::ENOENT as i32)).to_ne_bytes()
+                ),
+                64 * 1024,
+                &mut pending,
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // Truncated datagram (fills the receive buffer).
+        let msg = ack(2);
+        assert_eq!(
+            process_batch_reply(kernel, &msg, msg.len(), &mut pending)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

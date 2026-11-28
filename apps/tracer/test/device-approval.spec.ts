@@ -125,7 +125,7 @@ test("device approval link reviews the exact laptop and scopes before approval",
 
   await page.getByText("I checked that this code matches the code in my terminal").click();
   await page.getByRole("button", { name: "Approve with passkey" }).click();
-  await expect(page.getByRole("alert")).toContainText("passkey prompt was cancelled");
+  await expect(page.getByRole("alert")).toContainText("Passkey prompt was cancelled or timed out. Try again.");
   expect(approvalStarts).toBe(1);
   expect(approvals).toBe(0);
   expect(await page.evaluate(() => Reflect.get(window, "__deviceApprovalPasskeyPrompted"))).toBe(true);
@@ -275,7 +275,7 @@ test("a signed-out browser must sign in before it can inspect a device request",
   await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible();
   expect(inspections).toBe(0);
   await page.getByRole("button", { name: "Continue with passkey" }).click();
-  await expect(page.getByRole("alert")).toContainText("passkey prompt was cancelled");
+  await expect(page.getByRole("alert")).toContainText("Passkey prompt was cancelled or timed out. Try again.");
   expect(loginStarts).toBe(1);
   expect(inspections).toBe(0);
   expect(approvals).toBe(0);
