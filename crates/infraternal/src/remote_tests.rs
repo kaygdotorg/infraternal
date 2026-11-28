@@ -616,6 +616,43 @@ fn bootstrap_runtime_aliases_keep_managed_binding() {
     assert_eq!(public_recovery(&error), "");
 }
 
+/// A home reached through a link keeps the installer's spelling, which server
+/// removal compares literally. Only a linked share directory is resolved, so
+/// the setup guard has a real directory to sit in.
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_runtime_keeps_the_installed_spelling_of_a_linked_home() {
+    let root = Directory::new();
+    let identity = bootstrap_identity(12345);
+    let real = root.0.join("var-home");
+    let home = root.0.join("home");
+    std::fs::create_dir_all(real.join(".local/share/infraternal/state")).unwrap();
+    std::fs::create_dir(real.join(".local/share/infraternal/sessions")).unwrap();
+    symlink(&real, &home).unwrap();
+    let classify = || {
+        let plan = infraternal_plugin_remote::uninstall::installation(
+            &identity.host_id.simple().to_string(),
+            &home,
+            identity.execution_uid,
+        );
+        let context =
+            bootstrap_installation(&plan.data, Some(&plan.sessions), &identity, &home, None)
+                .unwrap()
+                .unwrap();
+        (context.data, context.sessions, plan)
+    };
+    let (data, sessions, plan) = classify();
+    assert_eq!((data, sessions), (plan.data, plan.sessions));
+
+    let moved = root.0.join("moved-share");
+    std::fs::rename(real.join(".local/share"), &moved).unwrap();
+    symlink(&moved, real.join(".local/share")).unwrap();
+    let moved = std::fs::canonicalize(moved).unwrap();
+    let (data, sessions, _) = classify();
+    assert_eq!(data, moved.join("infraternal/state"));
+    assert_eq!(sessions, moved.join("infraternal/sessions"));
+}
+
 /// The directory that yielded the identity controls managed classification even if a path changes.
 #[cfg(target_os = "linux")]
 #[test]

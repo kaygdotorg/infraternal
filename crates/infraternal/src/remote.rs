@@ -1498,6 +1498,13 @@ fn has_bootstrap_marker(path: &Path) -> io::Result<bool> {
 /// Classify the SSH installer's two reserved slots together, including aliases.
 /// Pass the reserved paths to runtime acquisition so managed starts always
 /// take the installer's setup guard and check its owner and rollback receipts.
+///
+/// Aliases are resolved only to compare. A managed start gets the installer's
+/// own spelling of `home`, because the removal handler checks the paths against
+/// it character for character; resolving a linked home would silently leave the
+/// server unable to remove the machine. The one exception is a linked share
+/// directory (`~/.local/share`), which is resolved so the setup guard still
+/// sits in a real directory.
 #[cfg(target_os = "linux")]
 fn bootstrap_installation(
     data: &Path,
@@ -1506,20 +1513,19 @@ fn bootstrap_installation(
     home: &Path,
     pinned_data: Option<&std::fs::Metadata>,
 ) -> io::Result<Option<infraternal_plugin_remote::uninstall::Context>> {
-    let mut managed = infraternal_plugin_remote::uninstall::installation(
+    let managed = infraternal_plugin_remote::uninstall::installation(
         &identity.host_id.simple().to_string(),
         home,
         identity.execution_uid,
     );
     // Keep the setup guard beside the installed base. A final base symlink is
     // classified by its target below, then refused instead of moving the guard.
-    let base = managed.data.parent().ok_or_else(refused)?;
-    let share = layout_path(base.parent().ok_or_else(refused)?)?;
-    let base = share.join(base.file_name().ok_or_else(refused)?);
-    managed.data = base.join("state");
-    managed.sessions = base.join("sessions");
-    let expected_data = layout_path(&managed.data)?;
-    let expected_state = layout_path(&managed.sessions)?;
+    let installed_base = managed.data.parent().ok_or_else(refused)?;
+    let share = installed_base.parent().ok_or_else(refused)?;
+    let base = layout_path(share)?.join(installed_base.file_name().ok_or_else(refused)?);
+    let resolved_slots = [base.join("state"), base.join("sessions")];
+    let expected_data = layout_path(&resolved_slots[0])?;
+    let expected_state = layout_path(&resolved_slots[1])?;
     let resolved_data = layout_path(data)?;
     let managed_data = same_layout_slot(&resolved_data, pinned_data, &expected_data)?;
     let fallback = if state.is_none() {
@@ -1541,7 +1547,7 @@ fn bootstrap_installation(
     };
 
     if managed_data && managed_state && state.is_some() {
-        for path in [&base, &managed.data, &managed.sessions] {
+        for path in std::iter::once(&base).chain(&resolved_slots) {
             match std::fs::symlink_metadata(path) {
                 Ok(entry) if !entry.is_dir() => {
                     return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
@@ -1551,7 +1557,17 @@ fn bootstrap_installation(
                 Err(error) => return Err(error),
             }
         }
-        return Ok(Some(managed));
+        let linked_share = std::fs::symlink_metadata(share).is_ok_and(|entry| entry.is_symlink());
+        let [data, sessions] = resolved_slots;
+        return Ok(Some(if linked_share {
+            infraternal_plugin_remote::uninstall::Context {
+                data,
+                sessions,
+                ..managed
+            }
+        } else {
+            managed
+        }));
     }
     if managed_data
         || managed_state
