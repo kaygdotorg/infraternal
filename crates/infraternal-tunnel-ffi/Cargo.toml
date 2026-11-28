@@ -31,3 +31,9 @@ uuid.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+infraternal-plugin-api.workspace = true
+infraternal-protocol.workspace = true
+openssl.workspace = true
+tokio-rustls.workspace = true

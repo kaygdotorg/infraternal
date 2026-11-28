@@ -348,3 +348,8 @@ impl MobileNode {
         Some((serde_json::to_vec(&reply).ok()?, applied))
     }
 }
+
+/// The Apple host regression uses only loopback and a fixture settings callback.
+#[cfg(all(test, target_os = "macos"))]
+#[path = "mobile_mesh_tests.rs"]
+mod tests;
