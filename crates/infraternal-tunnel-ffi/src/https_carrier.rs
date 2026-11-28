@@ -2,17 +2,12 @@
 
 use crate::TunnelError;
 #[cfg(target_vendor = "apple")]
-use crate::{
-    mobile_mesh::MeshStart,
-    packet_flow::{DevicePacketFlow, DevicePacketSettingsOwner},
-};
+use crate::mobile_mesh::DeviceMeshSession;
 use infraternal_link::{
     device::HTTPS_KEEPALIVE, device_stream::DeviceStream, join::Joined,
     server_leaf_floor::ServerLeafFloor,
 };
 use std::{future::pending, sync::Arc, time::Duration};
-#[cfg(target_vendor = "apple")]
-use tokio::sync::oneshot;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf},
     sync::{Mutex, watch},
@@ -46,7 +41,7 @@ enum Mode {
     Ping,
     /// Attach only the provider that asked for this device mesh session.
     #[cfg(target_vendor = "apple")]
-    Mesh(MeshStart),
+    Mesh(Arc<DeviceMeshSession>),
 }
 
 /// Gives Swift the inner TLS byte stream for one authorized device WebSocket.
@@ -62,9 +57,6 @@ pub struct DeviceHttpsCarrier {
     readiness: watch::Receiver<Readiness>,
     /// Stops inner TLS and releases either blocked byte pump.
     stop: watch::Sender<bool>,
-    /// Delivers the registered packet endpoint to the active platform pump once.
-    #[cfg(target_vendor = "apple")]
-    flow: Mutex<Option<oneshot::Receiver<Arc<DevicePacketFlow>>>>,
 }
 
 impl DeviceHttpsCarrier {
@@ -73,30 +65,17 @@ impl DeviceHttpsCarrier {
         joined: Arc<Joined>,
         floor: Arc<ServerLeafFloor>,
     ) -> Result<Arc<Self>, TunnelError> {
-        Self::open(
-            joined,
-            floor,
-            Mode::Ping,
-            #[cfg(target_vendor = "apple")]
-            None,
-        )
+        Self::open(joined, floor, Mode::Ping)
     }
 
-    /// Open an HTTPS session that starts the shared node after device admission.
+    /// Open another HTTPS carrier for the same provider-owned node.
     #[cfg(target_vendor = "apple")]
     pub(crate) fn start_mesh(
         joined: Arc<Joined>,
         floor: Arc<ServerLeafFloor>,
-        directory: std::path::PathBuf,
-        settings: Arc<dyn DevicePacketSettingsOwner>,
+        session: Arc<DeviceMeshSession>,
     ) -> Result<Arc<Self>, TunnelError> {
-        let (flow, ready) = oneshot::channel();
-        let mode = Mode::Mesh(MeshStart {
-            directory,
-            settings,
-            flow,
-        });
-        Self::open(joined, floor, mode, Some(ready))
+        Self::open(joined, floor, Mode::Mesh(session))
     }
 
     /// Hold one bounded TLS byte bridge and one cancellable worker for this carrier.
@@ -104,7 +83,6 @@ impl DeviceHttpsCarrier {
         joined: Arc<Joined>,
         floor: Arc<ServerLeafFloor>,
         mode: Mode,
-        #[cfg(target_vendor = "apple")] flow: Option<oneshot::Receiver<Arc<DevicePacketFlow>>>,
     ) -> Result<Arc<Self>, TunnelError> {
         let origin = joined
             .public_origin
@@ -127,10 +105,10 @@ impl DeviceHttpsCarrier {
                         match mode {
                             Mode::Ping => drive(rust, &joined, &floor, &ready).await,
                             #[cfg(target_vendor = "apple")]
-                            Mode::Mesh(start) => {
+                            Mode::Mesh(session) => {
                                 let ready = ready.clone();
-                                start
-                                    .run(rust, &joined, &floor, move || {
+                                session
+                                    .run(rust, move || {
                                         ready.send_replace(Readiness::MeshActive);
                                     })
                                     .await;
@@ -155,8 +133,6 @@ impl DeviceHttpsCarrier {
             incoming: Mutex::new(incoming),
             readiness,
             stop,
-            #[cfg(target_vendor = "apple")]
-            flow: Mutex::new(flow),
         }))
     }
 }
@@ -270,6 +246,11 @@ impl DeviceHttpsCarrier {
         }
     }
 
+    /// Finish platform input after queued TLS bytes have been handed to the worker.
+    pub async fn end_input(&self) {
+        let _ = self.incoming.lock().await.shutdown().await;
+    }
+
     /// End the worker and release its byte pumps.
     pub fn close(&self) {
         self.stop.send_replace(true);
@@ -280,12 +261,14 @@ impl DeviceHttpsCarrier {
 #[cfg(target_vendor = "apple")]
 #[uniffi::export]
 impl DeviceHttpsCarrier {
-    /// Await the authenticated worker's packet endpoint exactly once.
-    /// # Errors
-    /// Reports a failed startup, a diagnostic link, or a repeated take.
-    pub async fn take_packet_flow(&self) -> Result<Arc<DevicePacketFlow>, TunnelError> {
-        let flow = self.flow.lock().await.take().ok_or(TunnelError::Runtime)?;
-        flow.await.map_err(|_| TunnelError::Network)
+    /// Wait until the connection ends so the provider can reconnect without a poll timer.
+    pub async fn wait_for_end(&self) {
+        let mut state = self.readiness.clone();
+        while !matches!(*state.borrow_and_update(), Readiness::Closed) {
+            if state.changed().await.is_err() {
+                break;
+            }
+        }
     }
 
     /// Wait for the first accepted and installed peer-policy revision.

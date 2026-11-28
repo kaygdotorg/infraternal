@@ -20,6 +20,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let sessionLock = NSLock()
     /// The active public HTTPS carrier and its encrypted byte pumps.
     private var control: HTTPSDeviceControl?
+    /// The mesh worker belongs to the provider and persists across control carriers.
+    private var meshSession: DeviceMeshSession?
+    /// One packet pump for the lifetime of the mesh interface.
+    private var packetPump: PacketFlowPump?
+    /// Reconnects the device control stream after a transport loss.
+    private var reconnect: Task<Void, Never>?
     /// The readable device label sent to the server for owner approval.
     private var hostname = "iphone-simulator"
 
@@ -54,6 +60,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ) {
         let retired = sessionLock.withLock {
             join = nil
+            reconnect?.cancel()
+            reconnect = nil
+            packetPump?.stop()
+            packetPump = nil
+            meshSession?.close()
+            meshSession = nil
             let previous = control
             control = nil
             return previous
@@ -101,6 +113,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let startedAt = ProcessInfo.processInfo.systemUptime
             var samples = [MemorySample(phase: "join_start", bytes: processFootprint())]
             var startedConnection: HTTPSDeviceControl?
+            var startedMesh: DeviceMeshSession?
             do {
                 let request = try join.prepareJoin(invitationJson: invitation)
                 samples.append(MemorySample(phase: "csr_ready", bytes: processFootprint()))
@@ -125,18 +138,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 #if targetEnvironment(simulator)
                 let carrier = try join.startHttpsCarrier()
 #else
-                let carrier = try join.startMeshHttps(
+                let mesh = try join.meshSession(
                     directory: Self.meshDirectory(),
                     settings: PacketFlowSettings(provider: self)
                 )
-#endif
-                guard let address = URL(string: carrier.websocketUrl()) else {
-                    carrier.close()
-                    completionHandler(errorReply())
-                    return
+                startedMesh = mesh
+                guard installMesh(mesh, for: join) else {
+                    throw TunnelError.Network
                 }
-                let socket = httpSession.webSocketTask(with: address)
-                let connection = HTTPSDeviceControl(socket: socket, carrier: carrier)
+                let carrier = try mesh.startHttps()
+#endif
+                let connection = try openControl(carrier)
                 startedConnection = connection
                 let replaced = sessionLock.withLock {
                     guard self.join === join else { return false }
@@ -152,11 +164,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 #if targetEnvironment(simulator)
                 let rtt: UInt64? = try await carrier.firstPingMillis()
 #else
-                let endpoint = try await carrier.takePacketFlow()
-                guard connection.startPackets(flow: packetFlow, endpoint: endpoint) else {
+                try await carrier.waitForMesh()
+                let endpoint = try mesh.packetFlow()
+                guard startPackets(endpoint, mesh: mesh, connection: connection) else {
                     throw TunnelError.Network
                 }
-                try await carrier.waitForMesh()
                 let rtt: UInt64? = nil
 #endif
                 guard sessionLock.withLock({ control === connection }) else {
@@ -178,9 +190,104 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }
                     connection.close()
                 }
+                if let mesh = startedMesh { retireMesh(mesh) }
                 completionHandler(errorReply())
             }
         }
+    }
+
+    /// Open a platform-trusted WebSocket for the enrolled origin.
+    private func openControl(_ carrier: DeviceHttpsCarrier) throws -> HTTPSDeviceControl {
+        guard let address = URL(string: carrier.websocketUrl()) else {
+            carrier.close()
+            throw TunnelError.Network
+        }
+        return HTTPSDeviceControl(socket: httpSession.webSocketTask(with: address), carrier: carrier)
+    }
+
+    /// Make the new enrollment the only one that can publish packets or reconnect.
+    private func installMesh(_ mesh: DeviceMeshSession, for join: DeviceJoin) -> Bool {
+        sessionLock.withLock {
+            guard self.join === join else { return false }
+            reconnect?.cancel()
+            reconnect = nil
+            packetPump?.stop()
+            packetPump = nil
+            meshSession?.close()
+            control?.close()
+            control = nil
+            meshSession = mesh
+            return true
+        }
+    }
+
+    /// Start packet delivery once and keep the interface in place as control connections change.
+    private func startPackets(
+        _ endpoint: DevicePacketFlow,
+        mesh: DeviceMeshSession,
+        connection: HTTPSDeviceControl
+    ) -> Bool {
+        sessionLock.withLock {
+            guard meshSession === mesh, control === connection, packetPump == nil else { return false }
+            packetPump = PacketFlowPump(flow: packetFlow, endpoint: endpoint)
+            reconnect = Task { [weak self] in
+                await self?.keepControl(mesh, startingWith: connection)
+            }
+            return true
+        }
+    }
+
+    /// Reconnect after a dead WebSocket without reinstalling interface settings or restarting packets.
+    private func keepControl(_ mesh: DeviceMeshSession, startingWith first: HTTPSDeviceControl) async {
+        var connection = first
+        var delay = 0
+        while !Task.isCancelled {
+            await connection.waitForEnd()
+            connection.close()
+            while !Task.isCancelled && !mesh.isRetired() {
+                do {
+                    if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
+                    let replacement = try openControl(mesh.startHttps())
+                    let installed = sessionLock.withLock {
+                        guard meshSession === mesh, !Task.isCancelled else { return false }
+                        control = replacement
+                        return true
+                    }
+                    guard installed else {
+                        replacement.close()
+                        return
+                    }
+                    do {
+                        try await replacement.waitForMesh()
+                    } catch {
+                        replacement.close()
+                        throw error
+                    }
+                    connection = replacement
+                    delay = 0
+                    break
+                } catch {
+                    delay = min(8, max(1, delay * 2))
+                }
+            }
+            if mesh.isRetired() { break }
+        }
+        if !Task.isCancelled { retireMesh(mesh) }
+    }
+
+    /// Tear down only this enrollment so a stale attempt cannot clear a newer provider session.
+    private func retireMesh(_ mesh: DeviceMeshSession) {
+        sessionLock.withLock {
+            guard meshSession === mesh else { return }
+            reconnect?.cancel()
+            reconnect = nil
+            packetPump?.stop()
+            packetPump = nil
+            control?.close()
+            control = nil
+            meshSession = nil
+        }
+        mesh.close()
     }
 
     /// Prepare extension-owned WireGuard state that remains readable after the first device unlock.
@@ -341,13 +448,6 @@ private final class HTTPSDeviceControl {
     private let incoming: Task<Void, Never>
     /// Sends ciphertext emitted by the Rust TLS session.
     private let outgoing: Task<Void, Never>
-    /// Synchronizes packet-pump publication with a concurrent stop.
-    private let packetLock = NSLock()
-    /// The pump belongs to this authenticated control session alone.
-    private var packets: PacketFlowPump?
-    /// A stopped session cannot publish a late packet endpoint.
-    private var closed = false
-
     /// Whether the device has seen an authenticated Pong and the worker is still live.
     var isReady: Bool { carrier.isReady() }
 
@@ -358,16 +458,13 @@ private final class HTTPSDeviceControl {
         socket.maximumMessageSize = 64 * 1024
         socket.resume()
         incoming = Task {
-            defer {
-                carrier.close()
-                socket.cancel(with: .goingAway, reason: nil)
-            }
             do {
                 while !Task.isCancelled {
                     guard case .data(let bytes) = try await socket.receive() else { break }
                     try await carrier.receiveCiphertext(bytes: bytes)
                 }
             } catch {}
+            await carrier.endInput()
         }
         outgoing = Task {
             defer {
@@ -384,22 +481,14 @@ private final class HTTPSDeviceControl {
         }
     }
 
-    /// Start packets only if this control session still owns the provider.
-    func startPackets(flow: NEPacketTunnelFlow, endpoint: DevicePacketFlow) -> Bool {
-        packetLock.withLock {
-            guard !closed && packets == nil else { return false }
-            packets = PacketFlowPump(flow: flow, endpoint: endpoint)
-            return true
-        }
-    }
+    /// Wait until the control worker has processed any final authenticated message.
+    func waitForEnd() async { await carrier.waitForEnd() }
 
-    /// Cancel both pumps and close their transports.
+    /// Wait for an authenticated policy update on this connection.
+    func waitForMesh() async throws { try await carrier.waitForMesh() }
+
+    /// Cancel both ciphertext pumps and close their transports.
     func close() {
-        packetLock.withLock {
-            closed = true
-            packets?.stop()
-            packets = nil
-        }
         carrier.close()
         socket.cancel(with: .goingAway, reason: nil)
         incoming.cancel()

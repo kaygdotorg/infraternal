@@ -128,13 +128,13 @@ impl DevicePacketFlow {
         OpenPacketFlow::new(Arc::new(ForeignSettings(settings)))
     }
 
-    /// Await the worker's endpoint without blocking a platform thread.
+    /// Take the endpoint registered by the successfully started worker.
     /// # Errors
     /// Reports a worker that failed before registering the packet pair.
-    pub async fn from_ready(
-        ready: oneshot::Receiver<Arc<PacketFlow>>,
+    pub(crate) fn from_registered(
+        mut ready: oneshot::Receiver<Arc<PacketFlow>>,
     ) -> Result<Arc<Self>, TunnelError> {
-        let flow = ready.await.map_err(|_| TunnelError::Runtime)?;
+        let flow = ready.try_recv().map_err(|_| TunnelError::Runtime)?;
         Ok(Arc::new(Self { flow }))
     }
 }

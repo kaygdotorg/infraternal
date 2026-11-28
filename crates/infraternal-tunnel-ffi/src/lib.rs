@@ -363,14 +363,14 @@ impl DeviceJoin {
 #[cfg(target_vendor = "apple")]
 #[uniffi::export]
 impl DeviceJoin {
-    /// Open the device-scoped mesh session and prepare its private `GotaTun` node.
+    /// Create one provider-scoped mesh session to hold across authenticated carriers.
     /// # Errors
     /// Reports missing enrollment, an invalid state directory, or worker startup failure.
-    pub fn start_mesh_https(
+    pub fn mesh_session(
         &self,
         directory: String,
         settings: Arc<dyn packet_flow::DevicePacketSettingsOwner>,
-    ) -> Result<Arc<https_carrier::DeviceHttpsCarrier>, TunnelError> {
+    ) -> Result<Arc<mobile_mesh::DeviceMeshSession>, TunnelError> {
         let directory = std::path::PathBuf::from(directory);
         if !directory.is_absolute() {
             return Err(TunnelError::Runtime);
@@ -382,7 +382,7 @@ impl DeviceJoin {
             .lock()
             .map_err(|_| TunnelError::Runtime)?
             .clone();
-        https_carrier::DeviceHttpsCarrier::start_mesh(joined, floor, directory, settings)
+        mobile_mesh::DeviceMeshSession::new(directory, settings, joined, floor)
     }
 }
 

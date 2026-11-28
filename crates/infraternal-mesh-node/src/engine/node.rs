@@ -1103,6 +1103,11 @@ impl<H: NodeHost> Node<H> {
             .map_or_else(|| Ok(CounterMap::new()), Worker::counters)
     }
 
+    /// Forget an incomplete update from the previous authenticated control stream.
+    pub fn discard_pending_snapshot(&mut self) {
+        self.state.pending = None;
+    }
+
     /// Apply only a complete, authenticated configuration revision and persist its public intent.
     /// # Errors
     /// Refuses wrong identity bindings, incomplete chunks, unsafe routes, or failed engine updates.
