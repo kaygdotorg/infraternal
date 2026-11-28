@@ -101,10 +101,13 @@ for (const viewport of VIEWPORTS) {
 
     test("when the browser refuses the write, a Copy action waits and its tap completes the copy", async ({ context }) => {
       mkdirSync(OUT, { recursive: true });
-      // Reading is granted so the test can look; writing is not, as on a page that has had no gesture.
-      await context.grantPermissions(["clipboard-read"]);
+      // Seed the clipboard before installing the denial stub. A focused run may follow a case that copied COPIED.
+      await context.grantPermissions(["clipboard-read", "clipboard-write"]);
       const page = await open(context);
       await focusTerminal(page);
+      await page.evaluate(() => navigator.clipboard.writeText("untouched"));
+      await context.clearPermissions();
+      await context.grantPermissions(["clipboard-read"]);
       await page.evaluate(() => {
         const real = navigator.clipboard.writeText.bind(navigator.clipboard);
         // Refuse until a tap: a write outside a gesture is rejected by Safari and by a Chromium page without permission.
@@ -116,14 +119,13 @@ for (const viewport of VIEWPORTS) {
         };
         document.execCommand = () => false;
       });
-      await page.evaluate(() => navigator.clipboard.writeText("untouched").catch(() => undefined));
       // The shell prompt sits on the last row, as it does in a real session; the notice must not cover it.
       await output(context, `\u001b[2J\u001b[Hremote\u001b[999;1H$ ${copySequence(COPIED)}`);
       const toast = page.locator(".ui-toast").filter({ hasText: /copy/i });
       await expect(toast).toBeVisible({ timeout: 10_000 });
       const action = toast.locator(".ui-toast-action", { hasText: "Copy" });
       await expect(action).toBeVisible();
-      expect(await clipboard(page)).not.toBe(COPIED);
+      expect(await clipboard(page)).toBe("untouched");
       await page.screenshot({ path: `${OUT}/${viewport.name}-copy-prompt.png` });
       await expectNoticeClearOfPrompt(page, toast);
       // The action stays inside the viewport and is a real tap target.
