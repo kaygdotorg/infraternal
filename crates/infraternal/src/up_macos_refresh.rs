@@ -100,7 +100,7 @@ pub(super) fn refresh_existing_as_root(source: &Path) -> io::Result<bool> {
         ));
     }
 
-    let status = macos_service::control("status", false, binary)?.unwrap_or_default();
+    let status = macos_service::control("status", false, binary, false)?.unwrap_or_default();
     if same_file(source, binary) && desktop_current {
         if !status.running {
             lock.set_service("up", binary)?;
@@ -344,7 +344,7 @@ fn remove_path(path: &Path) -> io::Result<()> {
 fn wait_until_running() -> io::Result<()> {
     let deadline = Instant::now() + START_WAIT;
     loop {
-        if macos_service::control("status", false, Path::new(MACHINE_BINARY))?
+        if macos_service::control("status", false, Path::new(MACHINE_BINARY), false)?
             .is_some_and(|status| status.running)
         {
             return Ok(());
