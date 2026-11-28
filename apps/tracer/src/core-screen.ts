@@ -1155,6 +1155,8 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     if (!(target instanceof Element)) return;
     const button = target.closest<HTMLButtonElement>("button");
     if (!button || button.disabled || button.classList.contains("dpad")) return;
+    // The phone context actions own their focus changes, including deliberately blurring the terminal.
+    if (button.dataset.contextAction) { terminalFocusTarget = null; return; }
     const key = button.dataset.key;
     const text = button.dataset.text;
     if (button.dataset.mod) {
@@ -1219,6 +1221,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   };
   const autoRow = (): void => {
     if (canvasRowEl.hidden || editing) return;
+    if (stage.hasAttribute("data-phone-context")) { showKeys(true); settleRow(1, true); return; }
     const wanted = Boolean(rowLock) || isTerminalFocus(document.activeElement) || keytray.contains(document.activeElement);
     showKeys(wanted);
     settleRow(wanted ? 1 : 0);
@@ -1235,7 +1238,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   let rowSwipe: { id: number; x: number; y: number; from: number; axis: "" | "x" | "y"; samples: Array<{ y: number; t: number }> } | undefined;
   keytray.addEventListener("pointerdown", (event) => {
     rowSwipeMoved = false;
-    if (canvasRowEl.hidden || keysRowEl.hidden || !event.isPrimary || editing) return;
+    if (stage.hasAttribute("data-phone-context") || canvasRowEl.hidden || keysRowEl.hidden || !event.isPrimary || editing) return;
     rowSwipe = { id: event.pointerId, x: event.clientX, y: event.clientY, from: rowSpring.value, axis: "", samples: [{ y: event.clientY, t: event.timeStamp }] };
   }, true);
   keytray.addEventListener("pointermove", (event) => {

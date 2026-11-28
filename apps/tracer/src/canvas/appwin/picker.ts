@@ -92,6 +92,7 @@ export class Picker {
   constructor(private readonly cx: Ctx, private readonly machines: Machines, anchor: HTMLElement, source: PopoverSource, private readonly choose: (choice: Choice, how: PopoverSource) => void, onClosed: () => void, initialQuery = "") {
     const { stage } = cx;
     this.popover = openAnchoredPopover({ stage, anchor, label: "New window", className: "cl-sx-pop aw-pop", align: "start", maxWidth: 400,
+      ...(anchor.closest(".phone-context-actions") ? { side: "above" as const } : {}),
       // On a phone the key tray (and the canvas row it carries) sits at the foot of the screen: the card stops above it.
       bottomLimit: () => { const tray = stage.querySelector<HTMLElement>("#keybar"); return tray && getComputedStyle(tray).display !== "none" ? tray.getBoundingClientRect().top - 8 : undefined; } }, () => { this.dispose(); onClosed(); });
     const root = this.popover.root;

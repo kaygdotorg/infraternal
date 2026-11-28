@@ -34,12 +34,14 @@ interface DetailsInput {
   read: () => DetailsFacts;
   /** The destructive action at the end of the Connection tab (remove host, D385); it asks inside the panel. */
   action?: DetailsAction;
+  /** The focused card still limits the panel when its trigger is down in the phone dock. */
+  window?: HTMLElement;
 }
 
 /** The window header's padding: the gap kept between the popover and its window's edges. */
 const INSET = 8;
 
-/** Opens the popover under `anchor`; `onClosed` runs once it has gone. */
+/** Opens the popover from its window or phone trigger and calls `onClosed` once it has gone. */
 export function openDetailsPopover(
   stage: HTMLElement,
   anchor: HTMLElement,
@@ -138,21 +140,24 @@ export function openDetailsPopover(
   // top. The visible viewport and the key tray only ever shrink it further.
   const place = (): void => {
     const pill = anchor.getBoundingClientRect();
-    const win = anchor.closest(".ui-window")?.getBoundingClientRect() ?? pill;
+    const card = input.window ?? anchor.closest(".ui-window");
+    const win = card?.getBoundingClientRect() ?? pill;
+    const docked = Boolean(input.window);
     const screen = stage.getBoundingClientRect();
-    const frame = parseFloat(getComputedStyle(anchor.closest(".ui-window") ?? anchor).borderLeftWidth) || 0;
+    const frame = parseFloat(getComputedStyle(card ?? anchor).borderLeftWidth) || 0;
     const inset = INSET + frame;
     const width = Math.min(400 * currentUiScale(), win.width - inset * 2);
     const left = Math.round(Math.max(win.left + inset, Math.min(pill.left, win.right - inset - width)));
-    const top = Math.round(pill.bottom + INSET);
+    const top = Math.round(docked ? win.top + inset : pill.bottom + INSET);
     const tray = stage.querySelector<HTMLElement>("#keybar");
     const trayTop = tray && getComputedStyle(tray).display !== "none" ? tray.getBoundingClientRect().top : screen.bottom;
-    const bottom = Math.min(win.bottom - inset, trayTop - INSET, (keyboardIsOpen() ? window.visualViewport?.height ?? innerHeight : innerHeight) - INSET);
+    const bottom = Math.min(win.bottom - inset, trayTop - INSET, (keyboardIsOpen() ? screen.bottom : innerHeight) - INSET);
     root.style.left = `${left - screen.left}px`;
-    root.style.top = `${top - screen.top}px`;
+    root.style.top = docked ? "auto" : `${top - screen.top}px`;
+    if (docked) root.style.bottom = `${screen.bottom - bottom}px`;
     root.style.width = `${Math.round(width)}px`;
     root.style.maxHeight = `${Math.max(0, Math.floor(bottom - top))}px`;
-    root.style.transformOrigin = `${Math.round(pill.left + pill.width / 2 - left)}px 0`;
+    root.style.transformOrigin = `${Math.round(pill.left + pill.width / 2 - left)}px ${docked ? "100%" : "0"}`;
   };
   // Placed before it is attached: every measurement (the pill, the window, the stage, the key tray) is read
   // while no new content is pending, so the browser lays out once, after the single write below.
@@ -250,7 +255,8 @@ export function createDetails(cx: Ctx, source: DetailsSource): DetailsModule {
       if (cx.adapters.privilege && !access) { void loadAccess().then(() => module.toggle(rec, how)); return; }
       let stop = (): void => {};
       let repaint = (): void => {};
-      const popover = openDetailsPopover(cx.stage, rec.card.pill, { windowId: rec.model.id, read: () => withAccess(rec, source.facts(rec)!, () => repaint()), ...(rec.model.hostId && cx.adapters.hostRemoval?.label() ? { action: { label: cx.adapters.hostRemoval.label()!, hint: REMOVAL_EFFECT, subject: rec.model.host, status: () => hostStatus(cx, rec.model.hostId!), runConfirmed: async () => (await cx.adapters.hostRemoval?.remove(rec.model.hostId!, rec.model.host, null, undefined, true)) ?? { state: "refused", message: "Removing hosts is not available right now." } } } : {}) }, how, () => {
+      const trigger = rec.card.pill;
+      const popover = openDetailsPopover(cx.stage, trigger, { windowId: rec.model.id, ...(trigger.dataset.contextAction === "host" ? { window: rec.card.root } : {}), read: () => withAccess(rec, source.facts(rec)!, () => repaint()), ...(rec.model.hostId && cx.adapters.hostRemoval?.label() ? { action: { label: cx.adapters.hostRemoval.label()!, hint: REMOVAL_EFFECT, subject: rec.model.host, status: () => hostStatus(cx, rec.model.hostId!), runConfirmed: async () => (await cx.adapters.hostRemoval?.remove(rec.model.hostId!, rec.model.host, null, undefined, true)) ?? { state: "refused", message: "Removing hosts is not available right now." } } } : {}) }, how, () => {
         stop();
         if (open === popover) open = undefined;
       });
