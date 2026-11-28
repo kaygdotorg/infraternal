@@ -477,7 +477,7 @@ export function failureDiagnostics(failure: FailureDetail | undefined, guide: Gu
   if (!failure || failure.already_added) return [];
   const visible = `${guide.happened} ${guide.next}`;
   const evidence = [failure.kind !== "stale_previous_attempt" ? failure.message : "", ...failure.log_tail];
-  return [...new Set(evidence.filter((line) => line && !visible.includes(line) && !BOUNDARY_NOTES.some((note) => line.startsWith(note)))];
+  return [...new Set(evidence.filter((line) => line && !visible.includes(line) && !BOUNDARY_NOTES.some((note) => line.startsWith(note))))];
 }
 
 /** Reuse the opening-time formatter across the terminal list without charging every row its own setup. */
