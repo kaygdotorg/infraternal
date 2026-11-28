@@ -834,7 +834,7 @@ mod tests {
         assert_eq!(
             process_batch_reply(
                 kernel,
-                &reply_message(2, 0, 2, &(-libc::ENOENT).to_ne_bytes()),
+                &reply_message(2, 0, 2, &(-(nix::errno::Errno::ENOENT as i32)).to_ne_bytes()),
                 64 * 1024,
                 &mut pending,
             )
