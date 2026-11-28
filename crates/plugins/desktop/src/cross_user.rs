@@ -58,7 +58,7 @@ use std::{
     fs, io,
     os::{
         fd::BorrowedFd,
-        unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        unix::fs::{DirBuilderExt, MetadataExt},
     },
     path::{Path, PathBuf},
     process::Command,
@@ -138,22 +138,16 @@ pub fn console_user() -> Option<ConsoleUser> {
 /// # Errors
 /// Refuses an unsafe existing folder; it is not repaired.
 pub fn prepare_base(base: &Path) -> io::Result<()> {
-    let mut created = false;
     match fs::symlink_metadata(base) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             match fs::DirBuilder::new().mode(0o711).create(base) {
-                Ok(()) => created = true,
+                Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
         }
         Err(error) => return Err(error),
         Ok(_) => {}
-    }
-    if created {
-        // DirBuilder applies the caller's umask; the logged-in user must still
-        // be able to traverse this root-owned base folder.
-        fs::set_permissions(base, fs::Permissions::from_mode(0o711))?;
     }
     let metadata = fs::symlink_metadata(base)?;
     if !metadata.is_dir()
