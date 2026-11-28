@@ -141,7 +141,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                     authSession?.cancel()
                     authSession = nil
                     status = "Joining"
-                    detail = "Rust is verifying the invitation and opening the QUIC device link."
+                    detail = "Verifying the invitation and opening the device control link."
                     let result = try await sendProviderMessage(tunnel, invitation: json)
                     let payload = try JSONDecoder().decode(JoinResult.self, from: result)
                     updateMemory(payload.memorySamples)
@@ -184,7 +184,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         let active = measured.filter { $0.0 != "idle" }.map(\.1).max()
         let idleText = idle.map { String(format: "%.2f MiB", Double($0) / 1_048_576) } ?? "not measured"
         let activeText = active.map { String(format: "%.2f MiB", Double($0) / 1_048_576) } ?? "not measured"
-        let required = ["idle", "join_start", "csr_ready", "http_reply", "certificate_verified", "quic_connected"]
+        let required = ["idle", "join_start", "csr_ready", "http_reply", "certificate_verified", "control_connected"]
         let phases = Set(samples.map(\.phase))
         let limit: String
         if !required.allSatisfy(phases.contains) {

@@ -34,8 +34,11 @@ use tokio::{
 };
 
 /// The userspace `WireGuard` device using the packet pair supplied by its host.
-pub type GotaDevice<H> =
-    WireGuardDevice<(BoundUdpFactory, <H as HostNet>::PacketTx, <H as HostNet>::PacketRx)>;
+pub type GotaDevice<H> = WireGuardDevice<(
+    BoundUdpFactory,
+    <H as HostNet>::PacketTx,
+    <H as HostNet>::PacketRx,
+)>;
 
 /// Collect peer counters and authenticated endpoint observations.
 mod peer_stats;
@@ -131,11 +134,11 @@ pub trait HostNet: Send + Sync + Sized + 'static {
     /// Configure the owned tunnel and its optional mesh addresses.
     /// # Errors
     /// Reports a rejected platform networking operation.
-    fn configure_interface(
-        utun: &Self::Tunnel,
-        config: Option<&Config>,
+    fn configure_interface<'a>(
+        utun: &'a Self::Tunnel,
+        config: Option<&'a Config>,
         mtu: u16,
-    ) -> io::Result<()>;
+    ) -> impl Future<Output = io::Result<()>> + Send + 'a;
 
     /// Set the MTU after route metrics have been reconciled.
     /// # Errors
@@ -461,7 +464,7 @@ impl<H: HostNet> PendingWorker<H> {
                 }
                 let device = runtime.block_on(async {
                     let mtu = interface_mtu;
-                    H::configure_interface(&utun, config.as_ref(), mtu)?;
+                    H::configure_interface(&utun, config.as_ref(), mtu).await?;
                     H::set_packet_mtu(&utun, mtu);
                     #[cfg(feature = "mesh-dns")]
                     let mut dns_integration = H::DnsIntegration::default();
@@ -910,7 +913,7 @@ impl<H: HostNet> RuntimeState<H> {
         let old_route_mtus = self.route_mtus.clone();
         let old_mtu = self.interface_mtu;
         let staging_mtu = old_mtu.max(new_mtu).max(crate::mesh_mtu::IPV6_MINIMUM_MTU);
-        if let Err(error) = H::configure_interface(utun, Some(&config), staging_mtu) {
+        if let Err(error) = H::configure_interface(utun, Some(&config), staging_mtu).await {
             if rollback_on_failure {
                 rollback_device::<H>(device, old_config.as_ref(), old_mtu, utun).await;
             }
@@ -1134,7 +1137,7 @@ async fn rollback_device<H: HostNet>(
     utun: &H::Tunnel,
 ) {
     if let Some(config) = config {
-        let _ = H::configure_interface(utun, Some(config), mtu);
+        let _ = H::configure_interface(utun, Some(config), mtu).await;
         if let Ok(peers) = peers_for_config(config, H::side_socket()) {
             let _ = replace_peers::<H>(device, peers).await;
         }

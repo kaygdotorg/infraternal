@@ -4,7 +4,7 @@ import Foundation
 import Darwin
 import NetworkExtension
 
-/// Owns the Rust join key and QUIC link for the lifetime of the extension.
+/// Owns the Rust join key and authenticated control connection.
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Rejects redirects so the one-time invitation stays on its approved origin.
     private let redirectDelegate = NoHTTPRedirects()
@@ -16,6 +16,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     )
     /// Rust identity and link state scoped to this extension process.
     private var join: DeviceJoin?
+    /// Serializes session publication against an asynchronous tunnel stop.
+    private let sessionLock = NSLock()
+    /// The active public HTTPS carrier and its encrypted byte pumps.
+    private var control: HTTPSDeviceControl?
     /// The readable device label sent to the server for owner approval.
     private var hostname = "iphone-simulator"
 
@@ -27,7 +31,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         hostname = (protocolConfiguration as? NETunnelProviderProtocol)?
             .providerConfiguration?["hostname"] as? String ?? hostname
         do {
-            join = try DeviceJoin(signer: DeviceIdentity())
+            let device = try DeviceJoin(signer: DeviceIdentity())
+            sessionLock.withLock { join = device }
         } catch {
             completionHandler(error)
             return
@@ -42,12 +47,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// Closes the extension's QUIC endpoint when the app stops the tunnel.
+    /// Closes the connection and interrupts both byte pumps on tunnel stop.
     override func stopTunnel(
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
-        join = nil
+        let retired = sessionLock.withLock {
+            join = nil
+            let previous = control
+            control = nil
+            return previous
+        }
+        retired?.close()
         completionHandler()
     }
 
@@ -58,7 +69,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ) {
         guard let completionHandler else { return }
         guard let message = try? JSONDecoder().decode(ProviderCommand.self, from: messageData),
-              let join else {
+              let join = sessionLock.withLock({ self.join }) else {
             completionHandler(nil)
             return
         }
@@ -72,8 +83,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
         if message.command == "memory" {
+            let connected = sessionLock.withLock { control?.isReady ?? false }
             let reply = JoinStatusReply(
-                status: join.status().description,
+                status: connected ? "Connected" : join.status().description,
                 rttMilliseconds: nil,
                 joinElapsedMilliseconds: nil,
                 memorySamples: [MemorySample(phase: "idle", bytes: processFootprint())]
@@ -109,9 +121,31 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 samples.append(MemorySample(phase: "http_reply", bytes: processFootprint()))
                 try join.finishJoin(response: body)
                 samples.append(MemorySample(phase: "certificate_verified", bytes: processFootprint()))
-                _ = try join.connect()
-                samples.append(MemorySample(phase: "quic_connected", bytes: processFootprint()))
-                let rtt = try join.pingMillis()
+                let carrier = try join.startHttpsCarrier()
+                guard let address = URL(string: carrier.websocketUrl()) else {
+                    carrier.close()
+                    completionHandler(errorReply())
+                    return
+                }
+                let socket = httpSession.webSocketTask(with: address)
+                let connection = HTTPSDeviceControl(socket: socket, carrier: carrier)
+                let replaced = sessionLock.withLock {
+                    guard self.join === join else { return false }
+                    control?.close()
+                    control = connection
+                    return true
+                }
+                guard replaced else {
+                    connection.close()
+                    completionHandler(errorReply())
+                    return
+                }
+                let rtt = try await carrier.firstPingMillis()
+                guard sessionLock.withLock({ control === connection }) else {
+                    completionHandler(errorReply())
+                    return
+                }
+                samples.append(MemorySample(phase: "control_connected", bytes: processFootprint()))
                 let reply = JoinStatusReply(
                     status: "Connected",
                     rttMilliseconds: rtt,
@@ -148,6 +182,64 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 }
 
+/// Pumps only inner TLS ciphertext across the system-validated public WebSocket.
+private final class HTTPSDeviceControl {
+    /// Rust's bounded inner TLS carrier.
+    private let carrier: DeviceHttpsCarrier
+    /// Platform WebSocket validates the invitation's HTTPS origin.
+    private let socket: URLSessionWebSocketTask
+    /// One reader and one writer, so neither serializes the other.
+    private let incoming: Task<Void, Never>
+    private let outgoing: Task<Void, Never>
+
+    /// Whether the device has seen an authenticated Pong and the worker is still live.
+    var isReady: Bool { carrier.isReady() }
+
+    /// Start both directions and release the worker if either direction stops.
+    init(socket: URLSessionWebSocketTask, carrier: DeviceHttpsCarrier) {
+        self.socket = socket
+        self.carrier = carrier
+        socket.maximumMessageSize = 64 * 1024
+        socket.resume()
+        incoming = Task {
+            defer {
+                carrier.close()
+                socket.cancel(with: .goingAway, reason: nil)
+            }
+            do {
+                while !Task.isCancelled {
+                    guard case .data(let bytes) = try await socket.receive() else { break }
+                    try await carrier.receiveCiphertext(bytes: bytes)
+                }
+            } catch {}
+        }
+        outgoing = Task {
+            defer {
+                carrier.close()
+                socket.cancel(with: .goingAway, reason: nil)
+            }
+            do {
+                while !Task.isCancelled {
+                    let bytes = try await carrier.takeCiphertext()
+                    guard !bytes.isEmpty else { break }
+                    try await socket.send(.data(bytes))
+                }
+            } catch {}
+        }
+    }
+
+    /// Cancel both pumps and close their transports.
+    func close() {
+        carrier.close()
+        socket.cancel(with: .goingAway, reason: nil)
+        incoming.cancel()
+        outgoing.cancel()
+    }
+
+    /// Retire the pumps with the owning tunnel.
+    deinit { close() }
+}
+
 /// Gives the UniFFI link state a stable string for the app's status line.
 private extension LinkStatus {
     /// Gives each Rust link state a stable label for the app's status line.
@@ -172,7 +264,7 @@ private struct ProviderCommand: Decodable {
 private struct JoinStatusReply: Encodable {
     /// Human-readable state for the app's status label.
     let status: String
-    /// QUIC ping time after a successful Hello exchange.
+    /// Control ping time after a successful Hello exchange.
     let rttMilliseconds: UInt64?
     /// Duration from join message receipt through the first link ping.
     let joinElapsedMilliseconds: UInt64?

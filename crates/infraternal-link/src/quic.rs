@@ -159,6 +159,25 @@ pub fn client_config_with_liveness(
     idle: Duration,
 ) -> io::Result<quinn::ClientConfig> {
     check_liveness(keep_alive, idle)?;
+    let tls = client_tls_config(identity, roots)?;
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|_| denied())?;
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    config.transport_config(transport_with_liveness(
+        u32::try_from(TERMINAL_STREAM_CREDIT).map_err(|_| denied())?,
+        keep_alive,
+        idle,
+        true,
+    ));
+    Ok(config)
+}
+
+/// Build the same pinned TLS policy for the native and ordered byte carriers.
+/// # Errors
+/// Refuses unusable roots, an unmatched identity or unavailable crypto.
+pub(crate) fn client_tls_config(
+    identity: &ClientIdentity,
+    roots: &[CertificateDer<'static>],
+) -> io::Result<rustls::ClientConfig> {
     let key = identity.certified_key().map_err(|_| denied())?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -169,15 +188,7 @@ pub fn client_config_with_liveness(
     tls.alpn_protocols = vec![ALPN.to_vec()];
     // No replayable 0-RTT: terminal input and enrollment are stateful authority.
     tls.enable_early_data = false;
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|_| denied())?;
-    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-    config.transport_config(transport_with_liveness(
-        u32::try_from(TERMINAL_STREAM_CREDIT).map_err(|_| denied())?,
-        keep_alive,
-        idle,
-        true,
-    ));
-    Ok(config)
+    Ok(tls)
 }
 
 /// How long one QUIC handshake may take before the dial gives up.

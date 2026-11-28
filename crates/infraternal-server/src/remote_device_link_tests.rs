@@ -111,12 +111,13 @@ async fn device_server() -> DeviceServer {
     let session = session(&pool).await;
     let material = crate::ca::tests::test_material();
     let leaf = crate::server_leaf::issue(&material, "localhost", None, unix_now() - 3600).unwrap();
+    let hosts = RemoteHosts::default();
     let listeners = RemoteListeners::start(
         "127.0.0.1:0".parse().unwrap(),
         &leaf,
         std::slice::from_ref(material.issuer()),
         store.clone(),
-        RemoteHosts::default(),
+        hosts.clone(),
     )
     .await
     .unwrap();
@@ -137,15 +138,15 @@ async fn device_server() -> DeviceServer {
             endpoint: endpoint.clone(),
         },
     );
-    let app = crate::auth::router_with_invitation_issuer(auth.clone(), Some(issuer)).merge(
-        router_with_store(
+    let app = crate::auth::router_with_invitation_issuer(auth.clone(), Some(issuer))
+        .merge(router_with_store(
             auth.clone(),
             pool.clone(),
             store.clone(),
             source.clone(),
             endpoint,
-        ),
-    );
+        ))
+        .merge(crate::remote_agent_http::router(hosts, store.clone()));
     source
         .unlock_from(&Administrator(material.clone()))
         .unwrap();
@@ -253,6 +254,79 @@ impl DeviceServer {
             .unwrap();
         (joined, started.elapsed())
     }
+
+    /// Verify the public HTTPS hop, then open its dedicated device WebSocket.
+    async fn device_carrier(
+        &self,
+    ) -> infraternal_agent::remote_websocket::WebSocketCarrier<
+        tokio_openssl::SslStream<tokio::net::TcpStream>,
+    > {
+        use infraternal_agent::remote_websocket::{WebSocketCarrier, carrier_config};
+        use openssl::ssl::{SslConnector, SslMethod};
+        let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+        connector
+            .cert_store_mut()
+            .add_cert(self.material.issuer().clone())
+            .unwrap();
+        let tls = connector
+            .build()
+            .configure()
+            .unwrap()
+            .into_ssl("localhost")
+            .unwrap();
+        let tcp = tokio::net::TcpStream::connect(self.https).await.unwrap();
+        let mut stream = tokio_openssl::SslStream::new(tls, tcp).unwrap();
+        std::pin::Pin::new(&mut stream).connect().await.unwrap();
+        let route = format!("wss://localhost:{}/remote/device", self.https.port());
+        let (socket, _) =
+            tokio_tungstenite::client_async_with_config(route, stream, Some(carrier_config()))
+                .await
+                .unwrap();
+        WebSocketCarrier::new(socket)
+    }
+
+    /// Revoke the device using the production retirement fence and time its commit.
+    async fn retire_device(&self, device: Uuid) -> Instant {
+        let mut transaction = self.pool.begin().await.unwrap();
+        sqlx::query("UPDATE remote_hosts SET revoked_at=? WHERE id=?")
+            .bind(unix_now())
+            .bind(device.as_bytes().as_slice())
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        self.store
+            .commit_device_retirement(transaction, device)
+            .await
+            .unwrap();
+        started
+    }
+}
+
+/// HTTPS replaces the QUIC lease and closes when the admitted device is revoked.
+#[tokio::test]
+async fn a_device_uses_the_https_control_carrier() {
+    let server = device_server().await;
+    let (joined, _) = server.joined_device().await;
+    let endpoint = device_endpoint(&joined);
+    let floor = ServerLeafFloor::default();
+    let address = joined.quic_address().await.unwrap();
+    let native = open_link(&endpoint, address, &floor).await.unwrap();
+    let mut web = infraternal_link::device_stream::DeviceStream::connect(
+        server.device_carrier().await,
+        &joined,
+        &floor,
+        DEVICE,
+    )
+    .await
+    .unwrap();
+    web.ping().await.unwrap();
+    assert_eq!(close_code(&native).await, Some(REPLACED.into()));
+    assert!(server.listeners.diagnostic_devices.holds(joined.host_id));
+    server.retire_device(joined.host_id).await;
+    let close = tokio::time::timeout(Duration::from_secs(1), web.wait_for_close()).await;
+    assert_eq!(u32::from(close.unwrap().unwrap()), REVOKED);
+    assert!(!server.listeners.diagnostic_devices.holds(joined.host_id));
 }
 
 /// A QUIC client endpoint for `joined`'s identity, trusting only its CA.
@@ -568,19 +642,7 @@ async fn removing_a_device_closes_its_link_at_once() {
 
     // The removal's own commit path (`retire_device`): revoke the row, then
     // commit through the revocation fence.
-    let mut transaction = server.pool.begin().await.unwrap();
-    sqlx::query("UPDATE remote_hosts SET revoked_at=? WHERE id=?")
-        .bind(unix_now())
-        .bind(joined.host_id.as_bytes().as_slice())
-        .execute(&mut *transaction)
-        .await
-        .unwrap();
-    let removed = Instant::now();
-    server
-        .store
-        .commit_device_retirement(transaction, joined.host_id)
-        .await
-        .unwrap();
+    let removed = server.retire_device(joined.host_id).await;
     assert_eq!(close_code(&link).await, Some(REVOKED.into()));
     let latency = removed.elapsed();
     assert!(latency < Duration::from_secs(1), "closed in {latency:?}");

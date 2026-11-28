@@ -547,7 +547,11 @@ impl HostNet for MacHostNet {
         Ok(())
     }
 
-    fn configure_interface(utun: &MacUtun, config: Option<&Config>, mtu: u16) -> io::Result<()> {
+    async fn configure_interface(
+        utun: &MacUtun,
+        config: Option<&Config>,
+        mtu: u16,
+    ) -> io::Result<()> {
         configure_interface(utun, config, mtu)
     }
 

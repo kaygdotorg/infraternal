@@ -2,6 +2,8 @@
 
 /// Stage and check incoming configuration chunks.
 pub mod config;
+/// Transfer packets through bounded platform-facing queues.
+pub mod packet_flow;
 /// Bind the Apple userspace device socket.
 #[cfg(target_vendor = "apple")]
 pub mod udp;
