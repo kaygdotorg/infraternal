@@ -36,11 +36,13 @@ async function settle(page: Page): Promise<void> {
 /** What the layer should show, computed from the terminal itself, and what it shows. */
 async function truth(page: Page) {
   return page.evaluate(() => {
-    const m = window.__tracerTestDouble!.rendererMetrics()!;
-    const canvas = document.querySelector<HTMLCanvasElement>("#terminal-host canvas")!;
-    const layer = window.__tracerTestDouble!.cursorLayerState()!.layer!;
+    const double = window.__tracerTestDouble!;
+    const m = double.rendererMetrics()!;
+    const canvas = document.querySelector<HTMLCanvasElement>("#terminal-host canvas:not(.terminal-text-overlay)")!;
+    const layer = double.cursorLayerState()!.layer!;
+    const predictedCursor = double.predictiveEcho()?.overlay?.cursor;
     return {
-      want: { visible: m.cursorVisible && m.viewportY === 0, x: canvas.offsetLeft + m.cursorX * m.cellWidth, y: canvas.offsetTop + m.cursorY * m.cellHeight },
+      want: { visible: m.cursorVisible && m.viewportY === 0 && !predictedCursor, x: canvas.offsetLeft + m.cursorX * m.cellWidth, y: canvas.offsetTop + m.cursorY * m.cellHeight },
       got: { visible: layer.visible, x: layer.x, y: layer.y, color: layer.color },
       cursor: { x: m.cursorX, y: m.cursorY, viewportY: m.viewportY, cols: m.cols, rows: m.rows, cellWidth: m.cellWidth },
     };
@@ -78,8 +80,10 @@ async function watchFrames(page: Page): Promise<void> {
       watch.frames += 1;
       if (s.renderPasses !== lastPasses && lastPasses !== -1 && s.layer) {
         watch.passFrames += 1;
-        const canvas = document.querySelector<HTMLCanvasElement>("#terminal-host canvas")!;
-        const wantVisible = m.cursorVisible && m.viewportY === 0;
+        const canvas = document.querySelector<HTMLCanvasElement>("#terminal-host canvas:not(.terminal-text-overlay)")!;
+        // Prediction draws its own cursor and the real layer yields until the echo arrives (D130).
+        const predictedCursor = double.predictiveEcho()?.overlay?.cursor;
+        const wantVisible = m.cursorVisible && m.viewportY === 0 && !predictedCursor;
         const x = canvas.offsetLeft + m.cursorX * m.cellWidth, y = canvas.offsetTop + m.cursorY * m.cellHeight;
         const stale = s.layer.visible !== wantVisible || (wantVisible && (s.layer.x !== x || s.layer.y !== y));
         // Two stale pass-frames in a row: one can be output that arrived between two frames and is placed by the pass
