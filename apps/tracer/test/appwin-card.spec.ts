@@ -205,6 +205,61 @@ test("the header's actions are the shared pill, level with the title pill", asyn
 
 test.describe("on a phone", () => {
   test.use({ viewport: { width: 393, height: 852 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+  /** A card at the phone's width limit cannot grow offscreen, but stays resizable inward. */
+  test("a full-width stream stops at the screen edge and still shrinks from a corner grip", async ({ page }) => {
+    await openCanvas(page);
+    await openApp(page);
+    const card = appWindow(page);
+    const viewportWidth = await page.evaluate(() => window.visualViewport?.width ?? window.innerWidth);
+    const initial = (await card.boundingBox())!;
+    expect(initial.width).toBeGreaterThan(viewportWidth * 0.95);
+
+    const headerPoint = await card.evaluate((root) => {
+      const header = root.querySelector<HTMLElement>(".ui-window-head")!.getBoundingClientRect();
+      const y = header.top + header.height / 2;
+      for (let x = header.left + 1; x < header.right - 1; x += 1) {
+        const target = document.elementFromPoint(x, y);
+        if (!target?.closest(".ui-window-pill, .cl-port")) return { x, y };
+      }
+      return null;
+    });
+    expect(headerPoint, "the phone header needs a reachable hold area for resize mode").not.toBeNull();
+    const input = await page.context().newCDPSession(page);
+    const touch = (type: "touchStart" | "touchMove" | "touchEnd", x = 0, y = 0) =>
+      input.send("Input.dispatchTouchEvent", {
+        type,
+        touchPoints: type === "touchEnd" ? [] : [{ x, y, id: 1 }],
+      });
+    await touch("touchStart", headerPoint!.x, headerPoint!.y);
+    await expect(card).toHaveAttribute("data-resize", "touch");
+    await touch("touchEnd");
+
+    const outwardGrip = (await card.locator('.ui-window-resize[data-edge="se"]').boundingBox())!;
+    const outwardStart = { x: outwardGrip.x + outwardGrip.width / 2, y: outwardGrip.y + outwardGrip.height / 2 };
+    await touch("touchStart", outwardStart.x, outwardStart.y);
+    await touch("touchMove", outwardStart.x + 64, outwardStart.y + 40);
+    await touch("touchEnd");
+    await expect.poll(async () => (await card.boundingBox())!.width).toBeLessThanOrEqual(initial.width + 1);
+
+    const beforeShrink = (await card.boundingBox())!;
+    const inwardGrip = (await card.locator('.ui-window-resize[data-edge="se"]').boundingBox())!;
+    const inwardStart = { x: inwardGrip.x + inwardGrip.width / 2, y: inwardGrip.y + inwardGrip.height / 2 };
+    await touch("touchStart", inwardStart.x, inwardStart.y);
+    await touch("touchMove", inwardStart.x - 64, inwardStart.y - 40);
+    await touch("touchEnd");
+    await expect.poll(async () => (await card.boundingBox())!.width).toBeLessThan(beforeShrink.width - 24);
+    const afterShrink = (await card.boundingBox())!;
+    expect(afterShrink.width).toBeLessThanOrEqual(viewportWidth);
+    await expect(stage(page)).toHaveAttribute("data-picture", "live");
+    const fitted = await stage(page).evaluate((element) => {
+      const canvas = element.querySelector("canvas")!;
+      const box = element.getBoundingClientRect();
+      return { aspect: box.width / box.height, sourceAspect: canvas.width / canvas.height };
+    });
+    expect(Math.abs(fitted.aspect / fitted.sourceAspect - 1)).toBeLessThan(0.03);
+    await input.detach();
+  });
+
   test("the header keeps the shared action pill with Close, level with the title pill", async ({ page }) => {
     await openCanvas(page);
     await openApp(page);
