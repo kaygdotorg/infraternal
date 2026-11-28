@@ -19,17 +19,31 @@ import { isTerminal } from "../views/body";
 import { viewKeys } from "./viewlist";
 import { bindingText, hintWithKeys } from "./shortcuts";
 import { hostEntries } from "./palette-hosts.on-demand";
+import { hostRowDetails } from "./palette-host-detail";
 
 /**
  * "Open shell on <host>" for every admitted host the sessions adapter lists, offline and locked ones included (a host never vanishes from a
- * list because it cannot be reached right now). Keywords ride in the hint so "ssh", "terminal" and "console" find them. The palette lists these
- * rows with the rest, and the "+" beside the top pill shows only these (D390).
+ * list because it cannot be reached right now). Keywords ride in `search` so "ssh", "terminal" and "console" find them while the visible
+ * hint front-loads connection state and distinguishing details (#628). The palette lists these rows with the rest, and the "+" beside the
+ * top pill shows only these (D390).
  */
 export function openShellEntries(cx: Ctx): PaletteEntry[] {
-  return cx.adapters.sessions.hosts().filter((host) => !host.state).map((host) => ({
-    group: "Console", glyph: "›_", icon: ICON.terminal, label: `Open shell on ${host.name}`,
-    hint: `terminal · ssh · console${host.online === false ? " · offline" : ""}`, action: `canvas:open:${host.id}`,
-  }));
+  const hosts = cx.adapters.sessions.hosts().filter((host) => !host.state);
+  const details = hostRowDetails(hosts);
+  return hosts.map((host) => {
+    const info = details.get(host.id);
+    const hint = info?.detail || "terminal · ssh · console";
+    return {
+      group: "Console",
+      glyph: "›_",
+      icon: ICON.terminal,
+      label: `Open shell on ${host.name}`,
+      hint,
+      search: `terminal ssh console ${hint}`,
+      action: `canvas:open:${host.id}`,
+      ...(info?.duplicated ? { detail: true } : {}),
+    };
+  });
 }
 
 /** Every row the canvas offers, for the state as it is now. */
