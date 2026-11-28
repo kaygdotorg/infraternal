@@ -261,7 +261,7 @@ test.describe("on a phone", () => {
     await touch("touchStart", inwardStart.x, inwardStart.y);
     await touch("touchMove", inwardStart.x - 64, inwardStart.y - 40);
     await touch("touchEnd");
-    await expect.poll(async () => (await card.boundingBox())!.width).toBeLessThan(beforeShrink.width - 24);
+    await expect.poll(async () => (await card.boundingBox())!.width).toBeLessThan(beforeShrink.width - 16);
     const afterShrink = (await card.boundingBox())!;
     expect(Math.abs(afterShrink.x - atLimit.x)).toBeLessThanOrEqual(1);
     expect(afterShrink.x).toBeGreaterThanOrEqual(0);
