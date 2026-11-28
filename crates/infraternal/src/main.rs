@@ -3503,14 +3503,7 @@ fn run_remote_agent(
                 "The infraternal agent could not finish.",
                 remote::public_error,
             ),
-            result
-                .as_ref()
-                .err()
-                .and_then(remote::mesh_restore_failure)
-                .map_or(
-                    "Check the server address and that this machine is still enrolled, then run the command again.",
-                    |(_, recovery)| recovery,
-                ),
+            result.as_ref().err().map_or("", remote::public_recovery),
             result
                 .as_ref()
                 .err()
@@ -3520,7 +3513,9 @@ fn run_remote_agent(
                     }
                     Some(remote::Failure::Dns(_) | remote::Failure::Connect) => Exit::Unreachable,
                     #[cfg(target_os = "linux")]
-                    Some(remote::Failure::ManagedPaths) => Exit::Usage,
+                    Some(remote::Failure::ManagedPaths | remote::Failure::UnsafeRuntime) => {
+                        Exit::Usage
+                    }
                     None if remote::mesh_restore_failure(error).is_some() => Exit::NotAllowed,
                     Some(
                         remote::Failure::Refused

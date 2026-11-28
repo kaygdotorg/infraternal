@@ -122,6 +122,10 @@ const SHARED_FILE: &str = "A saved identity or key file is readable by other use
 #[cfg(target_os = "linux")]
 const MANAGED_PATHS: &str = "The managed infraternal agent needs its installed identity and session directories together. Start it with its installed service.";
 
+/// Advice when an explicitly chosen standalone runtime fails its local privacy checks.
+#[cfg(target_os = "linux")]
+const UNSAFE_RUNTIME: &str = "Use an absolute --state path without symlinks or dot components. Choose a location under directories owned by root or this account and writable only by their owners. The runtime and its sessions directory must belong to this account and have mode 0700.";
+
 const PENDING_JOIN_KEY: &str = "join-key.pk8";
 
 /// Why a join step failed, in the classes a caller acts on.
@@ -153,6 +157,9 @@ pub(crate) enum Failure {
     /// The command mixed a managed SSH installation path with a different runtime layout.
     #[cfg(target_os = "linux")]
     ManagedPaths,
+    /// The explicit standalone runtime path failed its local privacy checks.
+    #[cfg(target_os = "linux")]
+    UnsafeRuntime,
 }
 
 impl std::fmt::Display for Failure {
@@ -167,6 +174,8 @@ impl std::fmt::Display for Failure {
             Self::SharedFile => SHARED_FILE,
             #[cfg(target_os = "linux")]
             Self::ManagedPaths => MANAGED_PATHS,
+            #[cfg(target_os = "linux")]
+            Self::UnsafeRuntime => UNSAFE_RUNTIME,
             Self::AgentLink => "The server opened the WebSocket at /remote/agent, but no infraternal agent link answered inside it. Deploy a server build that matches this infraternal agent and try again.",
         })
     }
@@ -939,8 +948,25 @@ pub(crate) fn public_error(error: &io::Error) -> &'static str {
         Some(Failure::SharedFile) => SHARED_FILE,
         #[cfg(target_os = "linux")]
         Some(Failure::ManagedPaths) => MANAGED_PATHS,
+        #[cfg(target_os = "linux")]
+        Some(Failure::UnsafeRuntime) => UNSAFE_RUNTIME,
         Some(Failure::Refused) | None => "Remote infraternal agent operation failed",
     }
+}
+
+/// Supply a generic retry hint only when the refusal has no runtime instructions of its own.
+pub(crate) fn public_recovery(error: &io::Error) -> &'static str {
+    #[cfg(target_os = "linux")]
+    if matches!(
+        Failure::of(error),
+        Some(Failure::ManagedPaths | Failure::UnsafeRuntime)
+    ) {
+        return "";
+    }
+    mesh_restore_failure(error).map_or(
+        "Check the server address and that this machine is still enrolled, then run the command again.",
+        |(_, recovery)| recovery,
+    )
 }
 
 /// Redeem a machine invitation over HTTPS using its pinned trust when provided.
@@ -1099,9 +1125,19 @@ pub(crate) fn local_enrolled_host(data: &Path, uid: u32) -> io::Result<uuid::Uui
     Ok(identity.host_id)
 }
 
-/// Move an enrolled identity off its legacy 7443 address before the service retries.
+/// Read and migrate the private fixture identity.
+#[cfg(test)]
 fn migrate_identity(data: &Path) -> io::Result<StoredIdentity> {
-    let (mut stored, snapshot) = load_snapshot(data)?;
+    let (stored, snapshot) = load_snapshot(data)?;
+    migrate_identity_snapshot(data, stored, snapshot)
+}
+
+/// Move a loaded enrollment off its legacy 7443 address before the service retries.
+fn migrate_identity_snapshot(
+    data: &Path,
+    mut stored: StoredIdentity,
+    snapshot: Snapshot,
+) -> io::Result<StoredIdentity> {
     let mut changed = false;
     if stored.public_origin.is_none() {
         let legacy_origin = format!("https://{}", stored.server_name);
@@ -1247,7 +1283,25 @@ fn identity_https_root(stored: &StoredIdentity) -> io::Result<Option<X509>> {
 
 /// Run the remote client from the stored identity in `data`.
 pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
-    let stored = migrate_identity(data)?;
+    let (stored, snapshot) = load_snapshot(data)?;
+    #[cfg(target_os = "linux")]
+    let (data, state, installation) = {
+        let uid = nix::unistd::Uid::effective();
+        if stored.execution_uid != uid.as_raw() {
+            return Err(refused());
+        }
+        let home = account_home(uid)?;
+        let installation = bootstrap_installation(data, state.as_deref(), &stored, &home)?;
+        let (data, state) = if let Some(context) = installation.as_ref() {
+            (context.data.clone(), Some(context.sessions.clone()))
+        } else {
+            (data.to_owned(), state)
+        };
+        (data, state, installation)
+    };
+    #[cfg(target_os = "linux")]
+    let data = data.as_path();
+    let stored = migrate_identity_snapshot(data, stored, snapshot)?;
     // An enrollment without the server's direct address can only link over
     // HTTPS, so it never gets App Windows lanes. The Hello says so, and the
     // canvas asks the person to add the machine again (#146, D349). This
@@ -1270,6 +1324,11 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
         .public_eq(&key)
     {
         return Err(Failure::IdentityMismatch.error(io::ErrorKind::PermissionDenied));
+    }
+    #[cfg(target_os = "linux")]
+    if let (None, Some(state)) = (&installation, &state) {
+        infraternal_plugin_remote::runtime_lock::prepare_explicit(state)
+            .map_err(|error| Failure::UnsafeRuntime.error(error.kind()))?;
     }
     // The mesh node presents this host leaf to relays (D402 Q3), read fresh at each start of
     // its relay paths so a renewed leaf is picked up.
@@ -1295,13 +1354,6 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
         execution_uid: stored.execution_uid,
         server_leaf: std::sync::Arc::new(ServerLeafFile::floor(data, stored.host_id)),
     };
-    #[cfg(target_os = "linux")]
-    let installation = bootstrap_installation(
-        data,
-        state.as_deref(),
-        &stored,
-        &std::env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from),
-    )?;
     // The Mac node discards saved mesh state that another enrolment issued (#265, #325).
     #[cfg(all(target_os = "macos", feature = "plugin-mesh"))]
     let installation = Some(infraternal_plugin_mesh::node::Enrolment::new(
@@ -1341,10 +1393,82 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-/// Recognize the SSH installer's reserved identity and session paths together.
-/// An explicit runtime directory also works for a standalone enrollment. The
-/// managed paths still require the installer's owner marker and rollback check
-/// under the runtime lock, including when the marker has gone missing.
+/// Use the account record for managed paths, independent of the service environment.
+#[cfg(target_os = "linux")]
+fn account_home(uid: nix::unistd::Uid) -> io::Result<PathBuf> {
+    if uid.is_root() {
+        // The root install uses /var/lib/infraternal regardless of its home.
+        return Ok(PathBuf::from("/"));
+    }
+    nix::unistd::User::from_uid(uid)?
+        .map(|account| account.dir)
+        .filter(|home| home.is_absolute())
+        .ok_or_else(|| Failure::ManagedPaths.error(io::ErrorKind::InvalidInput))
+}
+
+/// Resolve a directory alias, allowing only its final entry to be absent.
+#[cfg(target_os = "linux")]
+fn layout_path(path: &Path) -> io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let Some(leaf) = path.file_name() else {
+                return Err(error);
+            };
+            let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
+            match std::fs::canonicalize(parent.unwrap_or_else(|| Path::new("."))) {
+                Ok(parent) => Ok(parent.join(leaf)),
+                // A fresh installation may not have created its base yet.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path.to_owned()),
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Compare installation slots by resolved pathname and, for existing entries, by inode.
+#[cfg(target_os = "linux")]
+fn same_layout_slot(left: &Path, right: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    if left == right {
+        return Ok(true);
+    }
+    /// Return the filesystem identity of an existing slot.
+    fn inode(path: &Path) -> io::Result<Option<(u64, u64)>> {
+        match std::fs::metadata(path) {
+            Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    let left = inode(left)?;
+    Ok(left.is_some() && left == inode(right)?)
+}
+
+/// Refuse standalone use of an installation with evidence of SSH bootstrap ownership.
+#[cfg(target_os = "linux")]
+fn has_bootstrap_marker(path: &Path) -> io::Result<bool> {
+    let Some(parent) = path.parent() else {
+        return Ok(false);
+    };
+    for name in [
+        ".bootstrap-owner",
+        ".bootstrap-lock",
+        ".bootstrap-transaction",
+    ] {
+        match std::fs::symlink_metadata(parent.join(name)) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+/// Classify the SSH installer's two reserved slots together, including aliases.
+/// Pass the reserved paths to runtime acquisition so managed starts always
+/// take the installer's setup guard and check its owner and rollback receipts.
 #[cfg(target_os = "linux")]
 fn bootstrap_installation(
     data: &Path,
@@ -1352,20 +1476,68 @@ fn bootstrap_installation(
     identity: &StoredIdentity,
     home: &Path,
 ) -> io::Result<Option<infraternal_plugin_remote::uninstall::Context>> {
-    let managed = infraternal_plugin_remote::uninstall::installation(
+    let mut managed = infraternal_plugin_remote::uninstall::installation(
         &identity.host_id.simple().to_string(),
         home,
         identity.execution_uid,
     );
-    match (
-        data == managed.data,
-        state == Some(managed.sessions.as_path()),
-    ) {
-        (true, true) => Ok(Some(managed)),
-        (false, false) => Ok(None),
-        _ => Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput)),
+    // Keep the setup guard beside the installed base. A final base symlink is
+    // classified by its target below, then refused instead of moving the guard.
+    let base = managed.data.parent().ok_or_else(refused)?;
+    let share = layout_path(base.parent().ok_or_else(refused)?)?;
+    let base = share.join(base.file_name().ok_or_else(refused)?);
+    managed.data = base.join("state");
+    managed.sessions = base.join("sessions");
+    let expected_data = layout_path(&managed.data)?;
+    let expected_state = layout_path(&managed.sessions)?;
+    let resolved_data = layout_path(data)?;
+    let managed_data = same_layout_slot(&resolved_data, &expected_data)?;
+    let fallback = if state.is_none() {
+        infraternal_agent::sessions::state_path(None).ok()
+    } else {
+        None
+    };
+    let runtime = state.or(fallback.as_deref());
+    let resolved_state = runtime.map(layout_path).transpose()?;
+    let managed_state = match &resolved_state {
+        Some(path) => same_layout_slot(path, &expected_state)?,
+        None => false,
+    };
+
+    if managed_data && managed_state && state.is_some() {
+        for path in [&base, &managed.data, &managed.sessions] {
+            match std::fs::symlink_metadata(path) {
+                Ok(entry) if !entry.is_dir() => {
+                    return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        return Ok(Some(managed));
     }
+    if managed_data
+        || managed_state
+        || same_layout_slot(&resolved_data, &expected_state)?
+        || has_bootstrap_marker(data)?
+        || has_bootstrap_marker(&resolved_data)?
+    {
+        return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
+    }
+    if let Some(path) = &resolved_state
+        && same_layout_slot(path, &expected_data)?
+    {
+        return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
+    }
+    for path in runtime.into_iter().chain(resolved_state.as_deref()) {
+        if has_bootstrap_marker(path)? {
+            return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
+        }
+    }
+    Ok(None)
 }
+
 /// Stops the proven systemd service, if one owns this retired process.
 #[cfg(target_os = "linux")]
 #[path = "remote_retire_service.rs"]

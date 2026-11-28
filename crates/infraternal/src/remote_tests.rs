@@ -519,20 +519,7 @@ fn explicit_rootless_runtime_does_not_require_ssh_installation() {
         .unwrap();
     let data = base.join("agent");
     let state = base.join("state");
-    let identity = StoredIdentity {
-        host_id: uuid::Uuid::new_v4(),
-        execution_uid: uid,
-        endpoint: None,
-        server_name: "localhost".into(),
-        public_origin: Some("https://localhost".into()),
-        https_der: None,
-        https_system_roots: false,
-        ca_der: String::new(),
-        certificate_der: String::new(),
-        key_der: Zeroizing::new(String::new()),
-        identity_rotation: None,
-        completed_identity_rotation: None,
-    };
+    let identity = bootstrap_identity(uid);
     assert!(
         bootstrap_installation(&data, Some(&state), &identity, &home.0)
             .unwrap()
@@ -554,6 +541,200 @@ fn explicit_rootless_runtime_does_not_require_ssh_installation() {
     );
     assert!(bootstrap_installation(&data, Some(&plan.sessions), &identity, &home.0).is_err());
     assert!(bootstrap_installation(&plan.data, Some(&state), &identity, &home.0).is_err());
+}
+
+/// Minimal enrollment for tests that only classify installation paths.
+#[cfg(target_os = "linux")]
+fn bootstrap_identity(uid: u32) -> StoredIdentity {
+    StoredIdentity {
+        host_id: uuid::Uuid::new_v4(),
+        execution_uid: uid,
+        endpoint: None,
+        server_name: "localhost".into(),
+        public_origin: Some("https://localhost".into()),
+        https_der: None,
+        https_system_roots: false,
+        ca_der: String::new(),
+        certificate_der: String::new(),
+        key_der: Zeroizing::new(String::new()),
+        identity_rotation: None,
+        completed_identity_rotation: None,
+    }
+}
+
+/// Alias either side of the installed layout and keep both paths subject to the owner guard.
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_runtime_aliases_keep_managed_binding() {
+    use std::os::unix::fs::symlink;
+
+    let home = Directory::new();
+    let identity = bootstrap_identity(12345);
+    let plan = infraternal_plugin_remote::uninstall::installation(
+        &identity.host_id.simple().to_string(),
+        &home.0,
+        identity.execution_uid,
+    );
+    std::fs::create_dir_all(&plan.data).unwrap();
+    std::fs::create_dir_all(&plan.sessions).unwrap();
+    let base = plan.data.parent().unwrap();
+    let alias = home.0.join("alias");
+    symlink(base, &alias).unwrap();
+    let via_parent = base.join("state/../sessions");
+    for state in [&via_parent, &alias.join("sessions")] {
+        assert!(
+            bootstrap_installation(&alias.join("state"), Some(state), &identity, &home.0)
+                .unwrap()
+                .is_some()
+        );
+        let wrong_data = home.0.join("elsewhere");
+        assert!(matches!(
+            Failure::of(
+                &bootstrap_installation(&wrong_data, Some(state), &identity, &home.0)
+                    .err()
+                    .unwrap()
+            ),
+            Some(Failure::ManagedPaths)
+        ));
+    }
+    let error = bootstrap_installation(&alias.join("state"), None, &identity, &home.0)
+        .err()
+        .unwrap();
+    assert!(matches!(Failure::of(&error), Some(Failure::ManagedPaths)));
+    assert_eq!(public_error(&error), MANAGED_PATHS);
+    assert_eq!(public_recovery(&error), "");
+}
+
+/// The account record wins with either a blank or redirected service environment.
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_home_ignores_environment() {
+    const CHILD: &str = "INFRATERNAL_J1347_TEST_ACCOUNT_HOME";
+    let uid = nix::unistd::Uid::effective();
+    if std::env::var_os(CHILD).is_some() {
+        let expected = if uid.is_root() {
+            PathBuf::from("/")
+        } else {
+            nix::unistd::User::from_uid(uid).unwrap().unwrap().dir
+        };
+        assert_eq!(account_home(uid).unwrap(), expected);
+        return;
+    }
+    let prefix = module_path!().split_once("::").unwrap().1;
+    let test = format!("{prefix}::bootstrap_home_ignores_environment");
+    for home in [None, Some("/somewhere-else")] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", &test])
+            .env(CHILD, "1")
+            .env_remove("HOME");
+        if let Some(home) = home {
+            child.env("HOME", home);
+        }
+        let output = child.output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+}
+
+/// Aliases of a retired or relocated installation still honor its bootstrap markers.
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_markers_keep_relocated_paths_out_of_standalone_mode() {
+    let home = Directory::new();
+    let identity = bootstrap_identity(12345);
+    let moved_base = home.0.join("old");
+    std::fs::create_dir_all(moved_base.join("state")).unwrap();
+    std::fs::create_dir_all(moved_base.join("sessions")).unwrap();
+    let alias = home.0.join("data-alias");
+    symlink(moved_base.join("state"), &alias).unwrap();
+    for name in [
+        ".bootstrap-owner",
+        ".bootstrap-lock",
+        ".bootstrap-transaction",
+    ] {
+        let marker = moved_base.join(name);
+        symlink(moved_base.join("missing"), &marker).unwrap();
+        for (data, state) in [
+            (alias.clone(), home.0.join("standalone")),
+            (home.0.join("standalone"), moved_base.join("sessions")),
+        ] {
+            let error = bootstrap_installation(&data, Some(&state), &identity, &home.0)
+                .err()
+                .unwrap();
+            assert_eq!(Failure::of(&error), Some(Failure::ManagedPaths));
+        }
+        std::fs::remove_file(marker).unwrap();
+    }
+}
+
+/// An explicit standalone runtime checks each path component and both private directories.
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_runtime_checks_path_and_exact_private_modes() {
+    use infraternal_plugin_remote::runtime_lock::prepare_explicit;
+
+    let home = Directory::new();
+    let base = home.0.join("parent");
+    std::fs::create_dir(&base).unwrap();
+    let state = base.join("state");
+    let alias = home.0.join("alias");
+    symlink(&base, &alias).unwrap();
+
+    for invalid in [
+        PathBuf::from("relative-state"),
+        base.join("../parent/state"),
+        base.join("./state"),
+        alias.join("state"),
+    ] {
+        assert!(prepare_explicit(&invalid).is_err());
+        assert!(!state.exists());
+    }
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(prepare_explicit(&state).is_err());
+    assert!(!state.exists());
+
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    prepare_explicit(&state).unwrap();
+    let sessions = state.join("sessions");
+    for path in [&state, &sessions] {
+        assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, 0o700);
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o1700)).unwrap();
+        assert!(prepare_explicit(&state).is_err());
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::remove_dir(&sessions).unwrap();
+    symlink(&base, &sessions).unwrap();
+    assert!(prepare_explicit(&state).is_err());
+}
+
+/// Relative paths still bind to the reserved layout when they name its directories.
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_runtime_resolves_relative_arguments() {
+    let home = Directory::new();
+    let identity = bootstrap_identity(12345);
+    let plan = infraternal_plugin_remote::uninstall::installation(
+        &identity.host_id.simple().to_string(),
+        &home.0,
+        identity.execution_uid,
+    );
+    std::fs::create_dir_all(&plan.data).unwrap();
+    let mut relative_root = PathBuf::new();
+    for _ in std::env::current_dir().unwrap().components().skip(1) {
+        relative_root.push("..");
+    }
+    let relative = |path: &Path| relative_root.join(path.strip_prefix("/").unwrap());
+    assert!(
+        bootstrap_installation(
+            &relative(&plan.data),
+            Some(&relative(&plan.sessions)),
+            &identity,
+            &home.0,
+        )
+        .unwrap()
+        .is_some()
+    );
 }
 
 /// Build a disposable CA certificate that OpenSSL can accept when an environment path is trusted.

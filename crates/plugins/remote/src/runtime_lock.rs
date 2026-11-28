@@ -113,6 +113,81 @@ fn checked_lock(file: &File, path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+/// Open or create the final directory through its pinned parent, then enforce exact privacy.
+fn private_child(parent: &File, name: &std::ffi::OsStr, uid: u32) -> io::Result<File> {
+    use nix::{
+        errno::Errno,
+        fcntl::openat,
+        sys::stat::{Mode, mkdirat},
+    };
+    match mkdirat(parent, name, Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let child = File::from(openat(
+        parent,
+        name,
+        explicit_directory_flags(),
+        Mode::empty(),
+    )?);
+    let metadata = child.metadata()?;
+    if metadata.uid() != uid || metadata.mode() & 0o7777 != 0o700 {
+        return Err(refused());
+    }
+    Ok(child)
+}
+
+/// Descriptor flags shared by each step of an explicit runtime path walk.
+fn explicit_directory_flags() -> nix::fcntl::OFlag {
+    use nix::fcntl::OFlag;
+    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
+}
+
+/// Prepare an explicit standalone runtime before any agent or shim uses its pathname.
+/// # Errors
+/// Refuses relative paths, dot components, symlinks, and ancestors writable by
+/// other accounts. Both the runtime and its session directory must have mode 0700.
+/// Ancestors are opened relative to pinned parents, so checking one entry and
+/// opening the next never traverses even a transient redirected pathname.
+pub fn prepare_explicit(state: &Path) -> io::Result<()> {
+    use nix::{
+        fcntl::{open, openat},
+        sys::stat::Mode,
+    };
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let bytes = state.as_os_str().as_bytes();
+    let rest = bytes.strip_prefix(b"/").ok_or_else(refused)?;
+    let mut names = rest.rsplit(|byte| *byte == b'/').map(OsStr::from_bytes);
+    let leaf = names.next().ok_or_else(refused)?;
+    let parent = state.parent().ok_or_else(refused)?;
+    if matches!(leaf.as_bytes(), b"" | b"." | b"..")
+        || names.any(|name| matches!(name.as_bytes(), b"" | b"." | b".."))
+    {
+        return Err(refused());
+    }
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let flags = explicit_directory_flags();
+    let mut dir = File::from(open("/", flags, Mode::empty())?);
+    check_explicit_ancestor(&dir, uid)?;
+    for part in parent.components().skip(1) {
+        dir = File::from(openat(&dir, part.as_os_str(), flags, Mode::empty())?);
+        check_explicit_ancestor(&dir, uid)?;
+    }
+    let runtime = private_child(&dir, leaf, uid)?;
+    private_child(&runtime, std::ffi::OsStr::new("sessions"), uid)?;
+    Ok(())
+}
+
+/// Check the owner and write bits of a pinned ancestor of an explicit runtime.
+fn check_explicit_ancestor(dir: &File, uid: u32) -> io::Result<()> {
+    let metadata = dir.metadata()?;
+    if (metadata.uid() != 0 && metadata.uid() != uid) || metadata.mode() & 0o022 != 0 {
+        return Err(refused());
+    }
+    Ok(())
+}
+
 /// Acquire before any socket bind and retain until all runtime work has stopped.
 /// # Errors
 /// Refuses unsafe paths or a second running infraternal agent/cleanup.
@@ -173,20 +248,12 @@ fn acquire_bound(state: &Path, host: Option<&str>) -> io::Result<File> {
     }
     // Cleanup holds the exclusive setup guard. This shared admission guard
     // prevents starting between lock-file unlink and root retirement. It is
-    // the install's owner-only guard file, never the shared parent directory
-    // that any local account could lock (#399, J569 P1-1). Setup installs
-    // only under a private parent (it refuses any other), so a runtime whose
-    // base sits elsewhere (a development or test directory) has no setup to
-    // wait for and takes no admission lock.
+    // the install's owner-only guard file (#399). Standalone starts never
+    // take this guard and never create it.
     let base = state.parent().ok_or_else(refused)?;
-    let _admission = if super::uninstall::private_parent(base) {
+    let _admission = if let Some(host) = host {
         let guard = super::uninstall::open_setup_guard(base)?;
         guard.lock_shared()?;
-        Some(guard)
-    } else {
-        None
-    };
-    if let Some(host) = host {
         let _root = directory(base)?;
         if super::uninstall::public_file(
             &base.join(".bootstrap-owner"),
@@ -205,7 +272,10 @@ fn acquire_bound(state: &Path, host: Option<&str>) -> io::Result<File> {
                 return Err(refused());
             }
         }
-    }
+        Some(guard)
+    } else {
+        None
+    };
     match fs::DirBuilder::new().mode(0o700).create(state) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
