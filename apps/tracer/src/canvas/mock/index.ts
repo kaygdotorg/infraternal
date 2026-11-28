@@ -128,6 +128,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
   }
 
   const canvas: CanvasController = createCanvas(core, {
+    phoneContext: query.get("contextbar") === "1",
     float: true,
     dots: new URLSearchParams(location.search).get("dots") !== "0",
     adapters: {

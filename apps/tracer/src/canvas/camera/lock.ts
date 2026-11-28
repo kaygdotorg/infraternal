@@ -160,7 +160,7 @@ export function createNav(cx: Ctx): Nav {
         const d = Math.hypot(dx, dy);
         if (d < bestD) { best = c; bestD = d; }
       }
-      if (best && best.view.id !== state.currentView) { state.currentView = best.view.id; cx.pill.paint(); }
+      if (best && best.view.id !== state.currentView) { state.currentView = best.view.id; cx.pill.paint(); cx.toolbar?.phone?.paint(); }
     },
     onLockChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
   };

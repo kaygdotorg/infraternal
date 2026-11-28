@@ -342,6 +342,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     ...(options.sessionIncarnation ? { sessionIncarnation: options.sessionIncarnation } : {}),
   }));
   const canvas = createCanvas(core, {
+    phoneContext: true,
     adapters: { teach: (hint) => teachOnce(options.accountId, hint), sessions, activeTerminal: () => sessions.activeClient(), inventory, details, store, ...(lookBridge() ? { look: lookBridge()! } : {}), settings: { sections: [], ...productRows, ...(accountStatuses ? { accountStatuses, accountRefresh: () => { void loadAccount().then((session) => session.model.refresh?.()).catch(() => undefined); } } : {}) }, mesh, docs: createRowsDocs(() => docs), hostRemoval: removal, addHost: () => addHost.open(), authority, appWindows, startupHints },
     float: false,
     persisted: (id) => id !== "settings",

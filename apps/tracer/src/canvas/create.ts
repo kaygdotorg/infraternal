@@ -50,6 +50,8 @@ import { createVisibility } from "./windows/visibility";
 
 export interface CanvasOptions {
   adapters: Adapters;
+  /** Mounts the production context bar at touch-phone widths. */
+  phoneContext?: boolean;
   /** The floating terminal; off until a session binding can mirror itself. */
   float?: boolean;
   /** Draw the dotted backdrop (default true). */
@@ -109,7 +111,7 @@ export function createCanvas(core: CoreScreen, options: CanvasOptions): CanvasCo
   let terminalsFrozen = false;
   const freezeTerminals = (frozen: boolean): void => { if (frozen === terminalsFrozen) return; terminalsFrozen = frozen; options.adapters.sessions.freeze?.(frozen); };
   (cx as { camera: Camera }).camera = new Camera(viewport, world, {
-    onTransform: (t) => backdrop?.update(t),
+    onTransform: (t) => { backdrop?.update(t); cx.toolbar?.phone?.frame(t); },
     onLabelScale: (inv) => { for (const c of cx.views.values()) c.label.style.setProperty("--label-inv", inv); },
     onLod: () => { cx.pill.paint(); cx.visibility.lodChanged(); },
     onBand: () => cx.view.hideSummary(),
@@ -172,7 +174,7 @@ export function createCanvas(core: CoreScreen, options: CanvasOptions): CanvasCo
     };
     warmAppWindows();
   }
-  cx.toolbar = createToolbar(cx);
+  cx.toolbar = createToolbar(cx, options.phoneContext ?? false);
   installGestures(cx);
   const removeShortcuts = installShortcuts(cx);
   const removePalette = installPalette(cx);
