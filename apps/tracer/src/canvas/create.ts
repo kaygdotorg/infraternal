@@ -47,6 +47,7 @@ import { createSessionHooks } from "./windows/session-hooks";
 import { setPerfProbe } from "../perf-activity";
 import { loadGroups } from "./layout/groups-handle";
 import { createVisibility } from "./windows/visibility";
+import { createEdgeFade } from "./windows/edge-fade";
 
 export interface CanvasOptions {
   adapters: Adapters;
@@ -109,7 +110,7 @@ export function createCanvas(core: CoreScreen, options: CanvasOptions): CanvasCo
   let terminalsFrozen = false;
   const freezeTerminals = (frozen: boolean): void => { if (frozen === terminalsFrozen) return; terminalsFrozen = frozen; options.adapters.sessions.freeze?.(frozen); };
   (cx as { camera: Camera }).camera = new Camera(viewport, world, {
-    onTransform: (t) => backdrop?.update(t),
+    onTransform: (t) => { backdrop?.update(t); cx.edgeFade?.update(t); },
     onLabelScale: (inv) => { for (const c of cx.views.values()) c.label.style.setProperty("--label-inv", inv); },
     onLod: () => { cx.pill.paint(); cx.visibility.lodChanged(); },
     onBand: () => cx.view.hideSummary(),
@@ -130,6 +131,7 @@ export function createCanvas(core: CoreScreen, options: CanvasOptions): CanvasCo
   cx.inputLock = createInputLock(cx);
   if (options.adapters.inventory) cx.sessionUi = createSessionHooks(cx);
   cx.visibility = createVisibility(cx);
+  cx.edgeFade = createEdgeFade(cx);
   cx.pill = createPill(cx);
   cx.viewList = createViewList(cx);
   cx.tree = createTree(cx);

@@ -36,6 +36,7 @@ import type { FloatModule } from "./windows/float.on-demand";
 import type { DetailsModule } from "./windows/details.on-demand";
 import type { InputLock } from "./windows/input-lock";
 import type { Visibility } from "./windows/visibility";
+import type { EdgeFade } from "./windows/edge-fade";
 import type { PillModule } from "./toolbar/pill";
 import type { ViewList } from "./toolbar/viewlist";
 import type { TreeModule } from "./toolbar/tree";
@@ -212,6 +213,8 @@ export interface Ctx {
   /** The session manager, the final-screen strip and the size badge; exists only with an inventory. */
   sessionUi?: SessionUi;
   visibility: Visibility;
+  /** Soft viewport-edge fade for half-visible windows (#641). */
+  edgeFade?: EdgeFade;
   pill: PillModule;
   viewList: ViewList;
   tree: TreeModule;
