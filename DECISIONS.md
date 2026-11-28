@@ -1126,16 +1126,18 @@ access (#341 B19).
      *Pointer (2026-11-08, #341 B4):* D216 settles the default per edition:
      allow by default in Community, deny by default in Enterprise. D242 and D252
      refine removal of access and the access words; D302 restates D216.
-165. **Mesh addressing and names:**
+165. **Mesh addressing and names** (amended 2026-11-28 by the owner: record the shipped server-domain suffix and `.internal` fallback/alias):
      - **IPv4:** a fixed range per deployment, **10.254.0.0/16** by default.
        Setup checks it against routes in use and offers another range on
        overlap; it never changes silently.
      - **IPv6:** each node also gets a fixed private (ULA) address, used
        for routing; the UI shows IPv4.
-     - **DNS:** every node gets a name, `<host>.internal` by default. The
-       suffix is changeable to any domain (e.g. `vpn.kayg.org`). The
-       infraternal agent's resolver answers only that suffix and never
-       takes over the host's DNS.
+     - **DNS:** every node gets a name under the server's domain by default
+       (for example, `<host>.ssh.kayg.org` when the server runs at
+       `ssh.kayg.org`). `.internal` is always available as well, and is the
+       default when the server has no domain. The suffix is changeable to any
+       domain (e.g. `vpn.kayg.org`). The infraternal agent's resolver answers
+       only mesh suffixes and never takes over the host's DNS.
 166. **Mesh keys and failure behaviour:**
      - **Rotation:** each node replaces its own key silently every **7
        days** by default (configurable), with no dropped connections.
