@@ -17,7 +17,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Rust identity and link state scoped to this extension process.
     private var join: DeviceJoin?
     /// The readable device label sent to the server for owner approval.
-    private var hostname = "iPhone Simulator"
+    private var hostname = "iphone-simulator"
 
     /// Starts a route-free tunnel fixture and creates the Simulator identity.
     override func startTunnel(

@@ -37,7 +37,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// The public HTTPS origin the user wants to join.
     @Published var server = "https://test.ssh.kayg.org"
     /// The device label the owner sees in the approval sheet.
-    @Published var deviceName = "iPhone Simulator"
+    @Published var deviceName = "iphone-simulator"
     /// The latest join or link state shown on screen.
     @Published var status = "Not joined"
     /// A short explanation of the current state.
@@ -60,12 +60,19 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// Starts the extension, obtains its device facts and asks the server for approval.
     func beginJoin() {
         guard !busy else { return }
+        let name = deviceName
+        let allowed = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-".utf8)
+        guard (1...128).contains(name.utf8.count), name.utf8.allSatisfy(allowed.contains) else {
+            status = "Join failed"
+            detail = "Use 1–128 letters (A–Z), digits, periods, underscores or hyphens in the device name."
+            return
+        }
         busy = true
         status = "Starting"
         detail = "Preparing a device identity in the extension."
         joinTask = Task { [weak self] in
             guard let self else { return }
-            await self.runJoin()
+            await self.runJoin(deviceName: name)
             self.joinTask = nil
         }
     }
@@ -102,10 +109,10 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     }
 
     /// Runs the complete approval and device-link exchange.
-    private func runJoin() async {
+    private func runJoin(deviceName: String) async {
         do {
             let origin = try serverOrigin(input: server)
-            let tunnel = try await startExtension()
+            let tunnel = try await startExtension(deviceName: deviceName)
             let facts = try await sendProviderMessage(tunnel, command: "enrolment")
             if let bytes = try? await sendProviderMessage(tunnel, command: "memory"),
                let reading = try? JSONDecoder().decode(JoinResult.self, from: bytes),
@@ -214,7 +221,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     }
 
     /// Creates and starts the Packet Tunnel provider with no included routes.
-    private func startExtension() async throws -> NETunnelProviderSession {
+    private func startExtension(deviceName: String) async throws -> NETunnelProviderSession {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
         let manager = managers.first(where: { $0.localizedDescription == "Infraternal Simulator" })
             ?? NETunnelProviderManager()
@@ -388,6 +395,8 @@ private struct ContentView: View {
                         .keyboardType(.URL)
                         .autocorrectionDisabled()
                     TextField("Device name", text: $model.deviceName)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                 }
                 Section("Device link") {
                     Label(model.status, systemImage: model.status == "Connected" ? "checkmark.circle.fill" : "network")
