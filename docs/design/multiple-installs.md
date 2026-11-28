@@ -1,9 +1,10 @@
 # Multiple installations on one machine
 
-Proposal for [#580](https://git.kayg.org/kayg/infraternal/issues/580), 2026-11-27.
-The owner decides whether to amend D18. D395 still governs install paths.
+The owner approved this model on 2026-11-28 for
+[#580](https://git.kayg.org/kayg/infraternal/issues/580). D18 defines install
+scope and D395 governs install paths.
 
-| Combination | Proposed behavior |
+| Combination | Behavior |
 | --- | --- |
 | Two machine-wide infraternal agents | Refuse. They share the system service, enrollment and runtime paths. A root mesh node also owns the host interface, routes, DNS and firewall policy. |
 | A machine-wide infraternal agent and per-user infraternal agents | Allow one per account, with separate service names scoped by the service manager, enrollment, runtime state and listeners. A Linux per-user install gets no host mesh interface. |
@@ -29,15 +30,14 @@ A protected Linux shared base can contain the standard `server/` child
 the machine install can use that base. The installer leaves existing data
 and permissions in place.
 
-## Proposed decision for the owner
+## Host mesh ownership
 
-Amend D18 to scope the standalone infraternal agent to one system service
-plus one service per Unix account. Keep one host-integrated mesh node per
-machine. Keep Linux per-user installs on their existing transport for this
-slice. Consider app-only user-mode mesh separately under D228 M5, with
-private state and listeners and no changes to host routes or DNS.
+On Linux, D18 scopes the standalone infraternal agent to one system service
+plus one service per Unix account. One node per machine can own the host
+mesh. Linux per-user installs use their existing transport. D228 M5 covers
+app-only user-mode mesh separately, with private state and listeners and
+no changes to host routes or DNS.
 
-macOS user mode currently uses a helper registered to one UID and installs
-host routes and DNS. Keep the existing helper restriction while deciding
-how macOS should support additional per-user services. Apply the same
-one-owner rule to the host mesh regardless of which service requests it.
+macOS user mode uses a helper registered to one UID that installs host
+routes and DNS. The host mesh has one owner regardless of which service
+requests it.
