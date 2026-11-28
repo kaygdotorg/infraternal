@@ -1,0 +1,274 @@
+/// Regression tests for the Packet Tunnel's recovery logic (#580).
+///
+/// Run them with `scripts/ios/test-tunnel`. The fixtures stand in for the OS
+/// packet flow, the Rust mesh session and the control carrier.
+
+import Foundation
+
+/// How long a test waits for something that should happen at once.
+let patience = Duration.seconds(5)
+/// A retry step far longer than `patience`, so only a skipped wait can pass in time.
+let longRetry = Duration.seconds(30)
+
+/// Collects failed expectations across all tests.
+final class Report: @unchecked Sendable {
+    /// Protects the failure list.
+    private let lock = NSLock()
+    /// One line for each failed expectation.
+    private var failures: [String] = []
+
+    /// Records `message` when `holds` is false.
+    func expect(_ holds: Bool, _ message: String) {
+        if !holds { lock.withLock { failures.append(message) } }
+    }
+
+    /// Takes the failures recorded since the last call.
+    func drain() -> [String] {
+        lock.withLock {
+            defer { failures = [] }
+            return failures
+        }
+    }
+}
+
+/// The failures of the test now running.
+let report = Report()
+
+/// Polls until `holds` is true or `patience` runs out.
+func eventually(_ holds: () -> Bool) async -> Bool {
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: patience)
+    while !holds() {
+        if clock.now >= deadline { return false }
+        // sleep: polling step for a condition set by another task.
+        try? await Task.sleep(for: .milliseconds(2))
+    }
+    return true
+}
+
+/// A value shared between a fixture and the test that inspects it.
+final class Shared<Value>: @unchecked Sendable {
+    /// Protects the value.
+    private let lock = NSLock()
+    /// The current value.
+    private var stored: Value
+
+    /// Starts from `value`.
+    init(_ value: Value) { stored = value }
+
+    /// Reads the current value.
+    var value: Value { lock.withLock { stored } }
+
+    /// Changes the value in one step and returns what `change` returns.
+    @discardableResult
+    func update<Result>(_ change: (inout Value) -> Result) -> Result {
+        lock.withLock { change(&stored) }
+    }
+}
+
+/// A control carrier that stays open until closed.
+final class FakeConnection: ControlConnection, @unchecked Sendable {
+    /// Whether `close` has run.
+    let closed = Shared(false)
+    /// Whether the mesh policy arrives. Otherwise the wait lasts until close.
+    private let ready: Bool
+
+    /// A carrier that does, or does not, receive the mesh policy.
+    init(ready: Bool = true) { self.ready = ready }
+
+    /// Returns once closed.
+    func waitForEnd() async { await untilClosed() }
+
+    /// Succeeds at once when ready, and otherwise fails when closed.
+    func waitForMesh() async throws {
+        if ready { return }
+        await untilClosed()
+        throw URLError(.networkConnectionLost)
+    }
+
+    /// Marks the carrier ended.
+    func close() { closed.update { $0 = true } }
+
+    /// Waits for `close` or task cancellation.
+    private func untilClosed() async {
+        while !closed.value && !Task.isCancelled {
+            // sleep: polling step for the fixture's close flag.
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+    }
+}
+
+/// An enrolment the test can retire as the server would.
+final class FakeEnrolment: TunnelEnrolment, @unchecked Sendable {
+    /// Whether access has ended.
+    let retired = Shared(false)
+
+    /// Reports the flag.
+    func isRetired() -> Bool { retired.value }
+
+    /// Closing ends access too, as the Rust session does.
+    func close() { retired.update { $0 = true } }
+}
+
+/// An OS packet flow whose reads and writes the test drives.
+final class FakeSystem: PacketSystem, @unchecked Sendable {
+    /// The callback of the read in progress.
+    let pendingRead = Shared<(([Data]) -> Void)?>(nil)
+    /// How many reads the pump has asked for.
+    let reads = Shared(0)
+    /// How many of the next writes the OS refuses.
+    let refusals = Shared(0)
+    /// How many writes were attempted.
+    let attempts = Shared(0)
+    /// Batches the OS accepted.
+    let written = Shared<[[Data]]>([])
+
+    /// Keeps the callback until `deliver`.
+    func readBatch(_ deliver: @escaping ([Data]) -> Void) {
+        pendingRead.update { $0 = deliver }
+        reads.update { $0 += 1 }
+    }
+
+    /// Completes the pending read with `packets`.
+    func deliver(_ packets: [Data]) {
+        let callback = pendingRead.update { pending in
+            defer { pending = nil }
+            return pending
+        }
+        callback?(packets)
+    }
+
+    /// Refuses while `refusals` is positive.
+    func writeBatch(_ packets: [Data]) -> Bool {
+        attempts.update { $0 += 1 }
+        let refused = refusals.update { remaining in
+            guard remaining > 0 else { return false }
+            remaining -= 1
+            return true
+        }
+        if !refused { written.update { $0.append(packets) } }
+        return !refused
+    }
+}
+
+/// A mesh endpoint that records submissions and serves queued batches.
+final class FakeEndpoint: PacketEndpoint, @unchecked Sendable {
+    /// Every packet the pump handed over, in order.
+    let submitted = Shared<[Data]>([])
+    /// Batches waiting for the pump to take them.
+    let outgoing = Shared<[[Data]]>([])
+    /// While true, a submission does not finish.
+    let holding = Shared(false)
+
+    /// Records the packets, then waits while the test holds the queue full.
+    func submitPackets(packets: [Data]) async throws {
+        submitted.update { $0 += packets }
+        while holding.value {
+            // sleep: polling step for the test to release backpressure.
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    /// Returns the next queued batch, or an empty one when cancelled.
+    func takePackets() async -> [Data] {
+        while !Task.isCancelled {
+            let next: [Data]? = outgoing.update { $0.isEmpty ? nil : $0.removeFirst() }
+            if let next { return next }
+            // sleep: polling step for the test to queue a batch.
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        return []
+    }
+}
+
+/// Distinct one-byte-tagged packets.
+func packets(_ range: Range<Int>) -> [Data] {
+    range.map { Data([0x45, UInt8($0 >> 8), UInt8($0 & 0xff)]) }
+}
+
+/// A keeper wired to fixtures: each open hands out the next connection of a script.
+final class KeeperFixture: @unchecked Sendable {
+    /// The enrolment under test.
+    let enrolment = FakeEnrolment()
+    /// The connection the keeper starts with.
+    let first = FakeConnection()
+    /// How many times the keeper asked for a connection.
+    let opens = Shared(0)
+    /// Connections handed out, in order.
+    let opened = Shared<[FakeConnection]>([])
+    /// Produces the connection for an attempt number, or throws.
+    private let script: (Int, KeeperFixture) throws -> FakeConnection
+    /// The retry step passed to the keeper.
+    private let retryUnit: Duration
+    /// The keeper under test.
+    private(set) lazy var keeper = ControlKeeper<FakeConnection>(
+        enrolment: enrolment,
+        current: first,
+        retryUnit: retryUnit,
+        open: { [unowned self] in
+            let attempt = opens.update { count in
+                count += 1
+                return count
+            }
+            let connection = try script(attempt, self)
+            opened.update { $0.append(connection) }
+            return connection
+        },
+        adopt: { _ in true }
+    )
+
+    /// Builds the fixture around `script`.
+    init(
+        retryUnit: Duration = longRetry,
+        script: @escaping (Int, KeeperFixture) throws -> FakeConnection
+    ) {
+        self.retryUnit = retryUnit
+        self.script = script
+    }
+
+    /// Runs the keeper until the test cancels it.
+    func start() -> Task<Bool, Never> {
+        let keeper = self.keeper
+        return Task { await keeper.run() }
+    }
+}
+
+/// An ended connection is replaced while the enrolment lasts.
+func anEndedConnectionIsReplaced() async {
+    let fixture = KeeperFixture { _, _ in FakeConnection() }
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(await eventually { fixture.opens.value == 1 }, "no replacement was opened")
+    running.cancel()
+    report.expect(await running.value == false, "a cancelled keeper asked for retirement")
+}
+
+/// Packets move in both directions.
+func packetsMoveBothWays() async {
+    let system = FakeSystem()
+    let endpoint = FakeEndpoint()
+    let pump = PacketPump(system: system, endpoint: endpoint, refused: {})
+    system.deliver(packets(0..<3))
+    report.expect(await eventually { endpoint.submitted.value == packets(0..<3) }, "outgoing packets lost")
+    endpoint.outgoing.update { $0.append(packets(3..<5)) }
+    report.expect(await eventually { system.written.value == [packets(3..<5)] }, "incoming packets lost")
+    pump.stop()
+}
+
+/// Every test, by the behaviour it protects.
+let tests: [(String, () async -> Void)] = [
+    ("an ended connection is replaced", anEndedConnectionIsReplaced),
+    ("packets move both ways", packetsMoveBothWays),
+]
+
+/// How many tests failed.
+var failed = 0
+for (name, test) in tests {
+    await test()
+    let failures = report.drain()
+    print("\(failures.isEmpty ? "PASS" : "FAIL") \(name)")
+    for failure in failures { print("    \(failure)") }
+    if !failures.isEmpty { failed += 1 }
+}
+print("TUNNEL_TESTS passed=\(tests.count - failed) failed=\(failed)")
+exit(failed == 0 ? 0 : 1)

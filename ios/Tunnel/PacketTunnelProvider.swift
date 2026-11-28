@@ -24,13 +24,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// The mesh worker belongs to the provider and persists across control carriers.
     private var meshSession: DeviceMeshSession?
     /// One packet pump for the lifetime of the mesh interface.
-    private var packetPump: PacketFlowPump?
+    private var packetPump: PacketPump?
     /// Reconnects the device control stream after a transport loss.
     private var reconnect: Task<Void, Never>?
     /// Watches the default network so a usable replacement need not wait for a keepalive timeout.
     private var pathMonitor: NWPathMonitor?
-    /// Records the previous path on the same lock that protects the current control carrier.
-    private var previousPath: Underlay?
     /// The readable device label sent to the server for owner approval.
     private var hostname = "iphone-simulator"
 
@@ -236,97 +234,69 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ) -> Bool {
         sessionLock.withLock {
             guard meshSession === mesh, control === connection, packetPump == nil else { return false }
-            packetPump = PacketFlowPump(flow: packetFlow, endpoint: endpoint)
-            watchUnderlay(for: mesh)
+            packetPump = PacketPump(system: packetFlow, endpoint: endpoint, refused: {})
+            let keeper = ControlKeeper(
+                enrolment: mesh,
+                current: connection,
+                open: { [weak self] in
+                    guard let self else { throw TunnelError.Network }
+                    return try self.openControl(mesh.startHttps())
+                },
+                adopt: { [weak self] replacement in
+                    self?.adopt(replacement, for: mesh) ?? false
+                }
+            )
+            watchUnderlay(for: keeper)
             reconnect = Task { [weak self] in
-                await self?.keepControl(mesh, startingWith: connection)
+                if await keeper.run() { self?.retireMesh(mesh) }
             }
             return true
         }
     }
 
+    /// Publish a replacement carrier only while its enrollment still owns the provider.
+    private func adopt(_ replacement: HTTPSDeviceControl, for mesh: DeviceMeshSession) -> Bool {
+        sessionLock.withLock {
+            guard meshSession === mesh, !Task.isCancelled else { return false }
+            control = replacement
+            return true
+        }
+    }
+
     /// Start watching after the interface is installed. The caller holds the session lock.
-    private func watchUnderlay(for mesh: DeviceMeshSession) {
+    private func watchUnderlay(for keeper: ControlKeeper<HTTPSDeviceControl>) {
         let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self, weak mesh] path in
-            guard let self, let mesh else { return }
-            self.underlayChanged(Underlay(path), for: mesh)
+        monitor.pathUpdateHandler = { [weak keeper] path in
+            keeper?.pathChanged(to: Underlay(path))
         }
         pathMonitor = monitor
         monitor.start(queue: DispatchQueue(label: "infraternal.tunnel.underlay"))
     }
 
-    /// Ignore the first observation and changes that leave no usable path.
-    private func underlayChanged(_ path: Underlay, for mesh: DeviceMeshSession) {
-        let previous = sessionLock.withLock {
-            guard meshSession === mesh else { return nil as HTTPSDeviceControl? }
-            let old = previousPath
-            previousPath = path
-            guard path.isUsable, let old, old != path else { return nil }
-            return control
-        }
-        previous?.close()
-    }
-
-    /// Cancel the observation and drop its baseline before the provider installs a new mesh.
+    /// Cancel the observation before the provider installs a new mesh.
     private func stopWatchingUnderlay() {
         pathMonitor?.cancel()
         pathMonitor = nil
-        previousPath = nil
-    }
-
-    /// Reconnect after a dead WebSocket without reinstalling interface settings or restarting packets.
-    private func keepControl(_ mesh: DeviceMeshSession, startingWith first: HTTPSDeviceControl) async {
-        var connection = first
-        var delay = 0
-        while !Task.isCancelled {
-            await connection.waitForEnd()
-            connection.close()
-            while !Task.isCancelled && !mesh.isRetired() {
-                do {
-                    if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
-                    let replacement = try openControl(mesh.startHttps())
-                    let installed = sessionLock.withLock {
-                        guard meshSession === mesh, !Task.isCancelled else { return false }
-                        control = replacement
-                        return true
-                    }
-                    guard installed else {
-                        replacement.close()
-                        return
-                    }
-                    do {
-                        try await replacement.waitForMesh()
-                    } catch {
-                        replacement.close()
-                        throw error
-                    }
-                    connection = replacement
-                    delay = 0
-                    break
-                } catch {
-                    delay = min(8, max(1, delay * 2))
-                }
-            }
-            if mesh.isRetired() { break }
-        }
-        if !Task.isCancelled { retireMesh(mesh) }
     }
 
     /// Tear down only this enrollment so a stale attempt cannot clear a newer provider session.
     private func retireMesh(_ mesh: DeviceMeshSession) {
-        sessionLock.withLock {
-            guard meshSession === mesh else { return }
-            reconnect?.cancel()
-            reconnect = nil
-            stopWatchingUnderlay()
-            packetPump?.stop()
-            packetPump = nil
-            control?.close()
-            control = nil
-            meshSession = nil
-        }
-        mesh.close()
+        retireEnrolment(mesh, detach: {
+            sessionLock.withLock {
+                guard meshSession === mesh else { return false }
+                reconnect?.cancel()
+                reconnect = nil
+                stopWatchingUnderlay()
+                packetPump?.stop()
+                packetPump = nil
+                control?.close()
+                control = nil
+                meshSession = nil
+                return true
+            }
+        }, cancelTunnel: { [weak self] end in
+            self?.cancelTunnelWithError(end)
+        })
     }
 
     /// Prepare extension-owned WireGuard state that remains readable after the first device unlock.
@@ -365,17 +335,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 }
 
-/// Network changes that can move the control stream to another physical interface.
-private struct Underlay: Equatable {
-    /// Whether the OS can make a new connection on this path.
-    let isUsable: Bool
-    /// The first physical interface eligible for the default path, in OS preference order.
-    let interface: NWInterface?
-
+/// Reads the facts the reconnect loop compares from a system path.
+private extension Underlay {
     /// Capture only the parts relevant to replacing a TCP carrier.
     init(_ path: Network.NWPath) {
-        isUsable = path.status == .satisfied
-        interface = path.availableInterfaces.first { interface in
+        let preferred = path.availableInterfaces.first { interface in
             switch interface.type {
             case .wifi, .cellular, .wiredEthernet:
                 path.usesInterfaceType(interface.type)
@@ -383,8 +347,34 @@ private struct Underlay: Equatable {
                 false
             }
         }
+        self.init(
+            isUsable: path.status == .satisfied,
+            interface: preferred.map { "\($0.name)/\($0.index)" }
+        )
     }
 }
+
+/// Adapts the provider's documented packet flow to the shared pump.
+extension NEPacketTunnelFlow: PacketSystem {
+    /// Reads one batch. The pump asks again after handing it on.
+    func readBatch(_ deliver: @escaping ([Data]) -> Void) {
+        readPackets { packets, _ in deliver(packets) }
+    }
+
+    /// Restore the platform's address-family metadata from validated IP bytes.
+    func writeBatch(_ packets: [Data]) -> Bool {
+        let families = packets.map { packet in
+            NSNumber(value: (packet.first ?? 0) >> 4 == 6 ? AF_INET6 : AF_INET)
+        }
+        return writePackets(packets, withProtocols: families)
+    }
+}
+
+/// The Rust packet pair is the pump's mesh side.
+extension DevicePacketFlow: PacketEndpoint {}
+
+/// The Rust mesh session is the enrolment the reconnect loop authenticates as.
+extension DeviceMeshSession: TunnelEnrolment {}
 
 /// Installs one complete snapshot using the provider's documented settings API.
 final class PacketFlowSettings: DevicePacketSettingsOwner, @unchecked Sendable {
@@ -429,77 +419,8 @@ final class PacketFlowSettings: DevicePacketSettingsOwner, @unchecked Sendable {
     }
 }
 
-/// Pumps plaintext IP packets between Network Extension and the shared Rust packet pair.
-final class PacketFlowPump: @unchecked Sendable {
-    /// Maximum batch length passed through Swift's FFI lowering step.
-    private static let maxBatch = 64
-    /// OS tunnel flow scoped to the current provider.
-    private let flow: NEPacketTunnelFlow
-    /// Bounded Rust endpoint for this generation of the worker.
-    private let endpoint: DevicePacketFlow
-    /// Prevents a late callback from using the flow after stop.
-    private let lock = NSLock()
-    /// Protected by the pump lock, along with the writer's cancellation handle.
-    private var running = true
-    /// One waiting delivery task, independent of the OS read callback chain.
-    private var writer: Task<Void, Never>?
-
-    /// Start one OS read and one mesh write loop as soon as the packet pair is available.
-    init(flow: NEPacketTunnelFlow, endpoint: DevicePacketFlow) {
-        self.flow = flow
-        self.endpoint = endpoint
-        lock.withLock {
-            writer = Task { [weak self, endpoint] in
-                while !Task.isCancelled {
-                    let batch = await endpoint.takePackets()
-                    guard !batch.isEmpty, self?.write(batch) == true else { break }
-                }
-                self?.stop()
-            }
-        }
-        read()
-    }
-
-    /// Stops both directions. Any pending OS read callback discards its delivery.
-    func stop() {
-        lock.withLock {
-            running = false
-            writer?.cancel()
-            writer = nil
-        }
-    }
-
-    /// Only read again after handing the previous batch to the bounded queue.
-    private func read() {
-        flow.readPackets { [weak self] packets, _ in
-            guard let self else { return }
-            let more = self.lock.withLock {
-                guard self.running else { return false }
-                do {
-                    try self.endpoint.submitPackets(packets: Array(packets.prefix(Self.maxBatch)))
-                    return true
-                } catch {
-                    return false
-                }
-            }
-            if more { self.read() } else { self.stop() }
-        }
-    }
-
-    /// Restore the platform's address-family metadata from validated IP bytes.
-    private func write(_ batch: [Data]) -> Bool {
-        let families = batch.map { packet in
-            NSNumber(value: (packet.first ?? 0) >> 4 == 6 ? AF_INET6 : AF_INET)
-        }
-        return lock.withLock { running && flow.writePackets(batch, withProtocols: families) }
-    }
-
-    /// Cancels the remaining write even if the provider released the pump during a read.
-    deinit { stop() }
-}
-
 /// Pumps only inner TLS ciphertext across the system-validated public WebSocket.
-private final class HTTPSDeviceControl {
+private final class HTTPSDeviceControl: ControlConnection {
     /// Rust's bounded inner TLS carrier.
     private let carrier: DeviceHttpsCarrier
     /// Platform WebSocket validates the invitation's HTTPS origin.

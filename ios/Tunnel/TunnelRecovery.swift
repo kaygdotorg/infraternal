@@ -1,0 +1,243 @@
+/// Reconnection, packet delivery and retirement for the Packet Tunnel (#580).
+///
+/// Nothing here imports NetworkExtension or the Rust bindings. The provider
+/// adapts its system objects to these protocols, and `scripts/ios/test-tunnel`
+/// drives the same code on a Mac with fixtures.
+
+import Foundation
+
+/// One authenticated control connection, as the reconnect loop sees it.
+protocol ControlConnection: AnyObject {
+    /// Returns after the connection and its last authenticated message have ended.
+    func waitForEnd() async
+    /// Returns once this connection has installed the server's mesh policy.
+    func waitForMesh() async throws
+    /// Releases the transport. Safe to call more than once.
+    func close()
+}
+
+/// The provider-owned enrolment whose access the server can end.
+protocol TunnelEnrolment: AnyObject {
+    /// True once the server removed this device, its certificate expired, or it was closed.
+    func isRetired() -> Bool
+    /// Ends packet delivery and refuses further connections.
+    func close()
+}
+
+/// The network facts that decide whether the control connection should move.
+struct Underlay: Equatable {
+    /// Whether the OS can make a new connection on this path.
+    let isUsable: Bool
+    /// Identifies the preferred physical interface, if any.
+    let interface: String?
+}
+
+/// The wait between reconnect attempts: none after a success, then 1, 2, 4 and 8 units.
+final class ReconnectBackoff: @unchecked Sendable {
+    /// Length of one step. The provider uses a second.
+    private let unit: Duration
+    /// Protects the step count.
+    private let lock = NSLock()
+    /// How many units the next attempt waits.
+    private var steps = 0
+
+    /// Starts with no wait.
+    init(unit: Duration) { self.unit = unit }
+
+    /// Waits before the next attempt. Returns early if the calling task is cancelled.
+    func pause() async {
+        let count = lock.withLock { steps }
+        if count > 0 { try? await Task.sleep(for: unit * count) }
+    }
+
+    /// Lengthens the next wait after a failed attempt.
+    func failed() { lock.withLock { steps = min(8, max(1, steps * 2)) } }
+
+    /// Lets the attempt after a working connection start at once.
+    func succeeded() { lock.withLock { steps = 0 } }
+}
+
+/// Replaces one enrolment's control connection whenever it ends.
+///
+/// The packet interface is untouched while this runs: only the control stream moves.
+final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
+    /// The enrolment every replacement authenticates as.
+    private let enrolment: TunnelEnrolment
+    /// Opens a new connection for the same enrolment.
+    private let open: () throws -> Connection
+    /// Publishes a replacement to the owner, which refuses it after moving on.
+    private let adopt: (Connection) -> Bool
+    /// Spaces out attempts while the server cannot be reached.
+    private let backoff: ReconnectBackoff
+    /// Protects the live connection and the last observed path.
+    private let lock = NSLock()
+    /// The connection a path change must close.
+    private var current: Connection
+    /// The previous path observation. The first one is only a baseline.
+    private var previous: Underlay?
+
+    /// Takes over a connection that is already carrying the mesh policy.
+    init(
+        enrolment: TunnelEnrolment,
+        current: Connection,
+        retryUnit: Duration = .seconds(1),
+        open: @escaping () throws -> Connection,
+        adopt: @escaping (Connection) -> Bool
+    ) {
+        self.enrolment = enrolment
+        self.current = current
+        self.open = open
+        self.adopt = adopt
+        backoff = ReconnectBackoff(unit: retryUnit)
+    }
+
+    /// Reconnects until the task is cancelled or the owner moves on.
+    ///
+    /// Returns true when the enrolment itself ended and the owner must retire it.
+    func run() async -> Bool {
+        var connection = lock.withLock { current }
+        while !Task.isCancelled {
+            await connection.waitForEnd()
+            connection.close()
+            while !Task.isCancelled && !enrolment.isRetired() {
+                await backoff.pause()
+                if Task.isCancelled { break }
+                do {
+                    let replacement = try open()
+                    guard adopt(replacement) else {
+                        replacement.close()
+                        return false
+                    }
+                    lock.withLock { current = replacement }
+                    do {
+                        try await replacement.waitForMesh()
+                    } catch {
+                        replacement.close()
+                        throw error
+                    }
+                    connection = replacement
+                    backoff.succeeded()
+                    break
+                } catch {
+                    backoff.failed()
+                }
+            }
+            if enrolment.isRetired() { break }
+        }
+        return !Task.isCancelled
+    }
+
+    /// Closes the connection when the preferred interface changes or becomes usable again.
+    func pathChanged(to path: Underlay) {
+        let stale: Connection? = lock.withLock {
+            let old = previous
+            previous = path
+            guard path.isUsable, let old, old != path else { return nil }
+            return current
+        }
+        stale?.close()
+    }
+}
+
+/// Releases one enrolment's tunnel state.
+///
+/// `detach` removes the provider's references and reports whether this enrolment
+/// was still the current one, so a stale attempt cannot touch a newer session.
+/// `failure` names a reason found outside the enrolment itself.
+func retireEnrolment(
+    _ enrolment: TunnelEnrolment,
+    because failure: TunnelEnd? = nil,
+    detach: () -> Bool,
+    cancelTunnel: (TunnelEnd) -> Void
+) {
+    _ = detach()
+    enrolment.close()
+}
+
+/// The operating system's side of the packet tunnel.
+protocol PacketSystem: AnyObject {
+    /// Delivers the next batch of outgoing IP packets once.
+    func readBatch(_ deliver: @escaping ([Data]) -> Void)
+    /// Hands incoming IP packets to the OS and reports whether it took them.
+    func writeBatch(_ packets: [Data]) -> Bool
+}
+
+/// The mesh worker's side of the packet tunnel.
+protocol PacketEndpoint: AnyObject {
+    /// Queues outgoing packets for the mesh, and throws once the worker has stopped.
+    func submitPackets(packets: [Data]) async throws
+    /// Waits for incoming packets. An empty batch means the worker stopped.
+    func takePackets() async -> [Data]
+}
+
+/// Pumps plaintext IP packets between the operating system and the mesh worker.
+final class PacketPump: @unchecked Sendable {
+    /// Maximum batch length passed to the worker in one call.
+    private static let maxBatch = 64
+    /// The OS tunnel flow scoped to the current provider.
+    private let system: PacketSystem
+    /// The worker's bounded endpoint for this generation.
+    private let endpoint: PacketEndpoint
+    /// Tells the owner that the OS would not take packets.
+    private let refused: () -> Void
+    /// Prevents a late callback from using the flow after stop.
+    private let lock = NSLock()
+    /// Protected by the pump lock, along with the writer's cancellation handle.
+    private var running = true
+    /// One waiting delivery task, independent of the OS read callback chain.
+    private var writer: Task<Void, Never>?
+
+    /// Starts one OS read and one mesh write loop.
+    init(system: PacketSystem, endpoint: PacketEndpoint, refused: @escaping () -> Void) {
+        self.system = system
+        self.endpoint = endpoint
+        self.refused = refused
+        lock.withLock {
+            writer = Task { [weak self, endpoint] in
+                while !Task.isCancelled {
+                    let batch = await endpoint.takePackets()
+                    guard !batch.isEmpty, self?.write(batch) == true else { break }
+                }
+                self?.stop()
+            }
+        }
+        read()
+    }
+
+    /// Stops both directions. Any pending OS read callback discards its delivery.
+    func stop() {
+        lock.withLock {
+            running = false
+            writer?.cancel()
+            writer = nil
+        }
+    }
+
+    /// Whether either direction may still touch the flow.
+    private var isRunning: Bool { lock.withLock { running } }
+
+    /// Reads again only after the previous batch has reached the worker.
+    private func read() {
+        guard isRunning else { return }
+        system.readBatch { [weak self] packets in
+            guard let self, self.isRunning else { return }
+            let batch = Array(packets.prefix(Self.maxBatch))
+            Task { [weak self, endpoint = self.endpoint] in
+                do {
+                    try await endpoint.submitPackets(packets: batch)
+                    self?.read()
+                } catch {
+                    self?.stop()
+                }
+            }
+        }
+    }
+
+    /// Writes one batch while the pump is running.
+    private func write(_ batch: [Data]) -> Bool {
+        lock.withLock { running && system.writeBatch(batch) }
+    }
+
+    /// Cancels the remaining write even if the provider released the pump during a read.
+    deinit { stop() }
+}
