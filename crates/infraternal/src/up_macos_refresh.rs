@@ -84,7 +84,7 @@ pub(super) fn refresh_existing_as_root(source: &Path) -> io::Result<bool> {
             Some(artifacts) => {
                 same_file(&helper, &artifacts.helper) && same_tree(&app, &artifacts.app)
             }
-            None => !existing(&helper)?.is_some() && !existing(&app)?.is_some(),
+            None => existing(&helper)?.is_none() && existing(&app)?.is_none(),
         }
     };
     #[cfg(not(feature = "desktop"))]

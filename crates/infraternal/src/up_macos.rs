@@ -74,9 +74,8 @@ pub(super) struct DesktopArtifacts {
 pub(super) fn desktop_artifacts(source: &Path) -> io::Result<Option<DesktopArtifacts>> {
     use infraternal_shim::code_identity;
 
-    let signer = match code_identity::own_signer() {
-        Ok(signer) => signer,
-        Err(_) => return Ok(None),
+    let Ok(signer) = code_identity::own_signer() else {
+        return Ok(None);
     };
     verify_signature(source, &code_identity::signed_by(&signer))?;
 
