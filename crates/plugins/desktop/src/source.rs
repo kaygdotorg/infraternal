@@ -145,9 +145,9 @@ impl Metadata {
             "accessibility" => 2,
             _ => return,
         };
-        let _ = self
-            .missing_permission
-            .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+        let _ =
+            self.missing_permission
+                .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
     }
     /// Returns the stable wire name of the permission that prevented capture, if any.
     pub(super) fn missing_permission(&self) -> Option<&'static str> {

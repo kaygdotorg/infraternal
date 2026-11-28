@@ -1170,7 +1170,10 @@ fn prepared_capture(bytes: &[u8], id: SessionId) -> Result<PreparedCapture, Erro
                 value["reason"].as_str(),
             )))
         } else if value["state"] == "permission_missing" {
-            if matches!(value["permission"].as_str(), Some("screen_recording" | "accessibility")) {
+            if matches!(
+                value["permission"].as_str(),
+                Some("screen_recording" | "accessibility")
+            ) {
                 Ok(PreparedCapture::PermissionMissing)
             } else {
                 Err(Error::Invalid)
@@ -1206,7 +1209,10 @@ mod viewer_tests {
             "permission": "screen_recording"
         }))
         .unwrap();
-        assert!(matches!(prepared_capture(&body, id), Ok(PreparedCapture::PermissionMissing)));
+        assert!(matches!(
+            prepared_capture(&body, id),
+            Ok(PreparedCapture::PermissionMissing)
+        ));
 
         let unknown = serde_json::to_vec(&json!({
             "session_id": id,
@@ -1214,7 +1220,10 @@ mod viewer_tests {
             "permission": "listen_event"
         }))
         .unwrap();
-        assert!(matches!(prepared_capture(&unknown, id), Err(Error::Invalid)));
+        assert!(matches!(
+            prepared_capture(&unknown, id),
+            Err(Error::Invalid)
+        ));
     }
     #[tokio::test]
     async fn waiting_input_cannot_cross_a_controller_handover() {

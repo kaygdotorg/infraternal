@@ -341,7 +341,10 @@ mod permission_tests {
             0,
         );
 
-        remember_missing_permission(&metadata, br#"{"state":"permission_missing","permission":"accessibility"}"#);
+        remember_missing_permission(
+            &metadata,
+            br#"{"state":"permission_missing","permission":"accessibility"}"#,
+        );
         assert_eq!(metadata.missing_permission(), Some("accessibility"));
 
         let input_result = Metadata::new(
