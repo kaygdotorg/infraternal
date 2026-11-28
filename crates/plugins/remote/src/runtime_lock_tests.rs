@@ -458,6 +458,9 @@ listener.bind(path)
 os.chmod(path, 0o600)
 listener.listen(1)
 ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
+# PR_SET_PDEATHSIG (1) with SIGKILL (9): if the test process dies first, this fixture is
+# killed with it instead of being orphaned and left running.
+ctypes.CDLL(None).prctl(1, 9, 0, 0, 0)
 print('READY', flush=True)
 peer, _ = listener.accept()
 def frame(body):
@@ -485,8 +488,10 @@ if reported_pid == 'close':
     peer.close()
     sys.exit(0)
 assert read_frame() == b'\x21'
-while True:
-    peer.recv(1)
+# Serve until the test closes its end. recv returns b'' at EOF, so the loop must end there;
+# a `while True` loop would spin at 100% CPU forever once the peer is gone.
+while peer.recv(1):
+    pass
 ";
     let mut server = std::process::Command::new("python3")
         .args(["-c", shim])
