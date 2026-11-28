@@ -1204,9 +1204,10 @@ mod viewer_tests {
     /// Accepts the source's named privacy refusal so a viewer can diagnose inventory and offer Retry.
     #[test]
     fn preparation_permission_refusal_is_distinct_from_ready() {
-        let id = uuid::Uuid::from_u128(11);
+        let id = uuid::Uuid::from_u128(11).into_bytes();
+        let session_id = uuid::Uuid::from_bytes(id).to_string();
         let body = serde_json::to_vec(&json!({
-            "session_id": id,
+            "session_id": session_id,
             "state": "permission_missing",
             "permission": "screen_recording"
         }))
@@ -1217,7 +1218,7 @@ mod viewer_tests {
         ));
 
         let unknown = serde_json::to_vec(&json!({
-            "session_id": id,
+            "session_id": session_id,
             "state": "permission_missing",
             "permission": "listen_event"
         }))
