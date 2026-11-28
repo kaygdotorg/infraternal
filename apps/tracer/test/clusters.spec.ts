@@ -5,6 +5,7 @@
 import { paletteOpen } from "./settings-palette";
 import { expect, test, type Browser, type Page } from "playwright/test";
 
+/** The mock canvas controls and observations used to drive browser scenarios. */
 type Probe = {
   scene(): number;
   camera(): { cx: number; cy: number; z: number; lod: string; zoomBand: string; tx: number; ty: number };
