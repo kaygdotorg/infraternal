@@ -397,6 +397,28 @@ class Topology:
         run("ip", "netns", "add", name)
         ns(name, "ip", "link", "set", "lo", "up")
 
+    def hold(self, name: str) -> int:
+        """Start a process that keeps namespace `name` alive, and return its PID once it is inside.
+
+        Nodes and fixtures join a namespace with `nsenter -t <pid> -n`, which copies whatever
+        namespace the holder is in at that moment. `ip netns exec` enters `name` only after it
+        has started, so a node launched right after `Popen` can land in the profile's outer
+        namespace instead. That is what happened to the relay node, started at once after its
+        holder: its UDP relay port was bound where no packet arrives, while the HTTPS entrance
+        still worked through its Unix socket, so about four in ten relay trials ran over TCP
+        only (J1367b, #580). Waiting for the holder's namespace to match removes the race.
+        """
+        holder = subprocess.Popen(["ip", "netns", "exec", name, "sleep", "900"])
+        self.holders.append(holder)
+        wanted = os.stat(f"/run/netns/{name}").st_ino
+        deadline = time.monotonic() + 5
+        while os.stat(f"/proc/{holder.pid}/ns/net").st_ino != wanted:
+            if holder.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError(f"the holder of namespace {name} never entered it")
+            # sleep: poll until `ip netns exec` has joined the namespace (a few milliseconds).
+            time.sleep(0.001)
+        return holder.pid
+
     def pair(self, left: str, left_name: str, right: str, right_name: str, mtu: int = 1500) -> None:
         """Connect two namespaces with one veth pair."""
         a, b = f"v{self.links}a", f"v{self.links}b"
@@ -438,9 +460,7 @@ class Topology:
                 tiers = self.scenario.side_a if side == "A" else self.scenario.side_b
                 self.build_side(side, index + 1, tiers)
         for side, node in self.nodes.items():
-            holder = subprocess.Popen(["ip", "netns", "exec", node, "sleep", "900"])
-            self.holders.append(holder)
-            self.node_pid[side] = holder.pid
+            self.node_pid[side] = self.hold(node)
         return self
 
     def build_side(self, side: str, index: int, tiers: tuple[Nat, ...]) -> None:
@@ -591,9 +611,7 @@ class Topology:
         self.core_link("node-s", SERVER_ADDRESS)
         self.node_address["S"] = SERVER_ADDRESS
         self.public_address["S"] = SERVER_ADDRESS
-        holder = subprocess.Popen(["ip", "netns", "exec", "node-s", "sleep", "900"])
-        self.holders.append(holder)
-        self.node_pid["S"] = holder.pid
+        self.node_pid["S"] = self.hold("node-s")
 
     def cleanup(self) -> None:
         """Stop the namespace holders; the private world disappears with the process."""
