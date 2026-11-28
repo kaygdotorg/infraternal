@@ -882,6 +882,11 @@ impl Install {
         self.registered = true;
         run_systemctl(&self.systemctl, &["daemon-reload"], None)?;
         self.check_interruption()?;
+        // Reload can expose a changed configuration or a unit written during enrollment.
+        // Skip only the unit files that still match this transaction's journal.
+        let recovery = self.journal.current_snapshot()?;
+        inspect::installed_services(&self.root, &self.systemctl, &recovery)?;
+        self.check_interruption()?;
         if let Some(proc) = proc {
             // The retained journal lock coordinates up, but a server or SSH
             // install could have started while enrollment was in flight.
@@ -1131,6 +1136,40 @@ impl Drop for Install {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The installer must read the new manager state after its own daemon-reload.
+    #[test]
+    fn activation_refuses_a_server_units_new_loaded_scope() {
+        let fixture = super::j218_review::Fixture::new();
+        let units = fixture.0.join("etc/systemd/system");
+        fs::create_dir_all(&units).unwrap();
+        let server = units.join("separate.service");
+        fs::write(&server, "[Service]\n").unwrap();
+        let manager = fixture.0.join("manager");
+        let reload = fixture.0.join("reloaded");
+        let calls = fixture.0.join("calls");
+        crate::test_executable::write(
+            &manager,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n daemon-reload) : > '{}' ;;\n show)\n  user=65534; if [ -f '{}' ]; then user=0; fi\n  printf 'LoadState=loaded\\nUser=%s\\nExecStartEx={{ path=/opt/infra ; argv[]=infra server --data /srv/private ; flags= ; }}\\n' \"$user\";;\n is-active) echo active;;\nesac\n",
+                calls.display(),
+                reload.display(),
+                reload.display(),
+            ),
+            0o700,
+        );
+        let source = fixture.0.join("test-binary");
+        fs::write(&source, b"fixture executable").unwrap();
+        let install =
+            Install::begin(&fixture.0, nix::unistd::geteuid().as_raw(), &manager).unwrap();
+        let error = install.activate(&source).unwrap_err();
+        assert!(error.to_string().contains("separate.service"));
+        let calls = fs::read_to_string(calls).unwrap();
+        assert!(calls.contains("daemon-reload"));
+        assert!(!calls.contains("enable --now"));
+        assert!(server.exists());
+        assert!(!units.join(SERVICE_NAME).exists());
+    }
 
     /// A conflicting process or mesh that appears during enrollment blocks service startup.
     #[test]
