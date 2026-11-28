@@ -80,7 +80,8 @@ export interface WindowResizeHost {
   holdOnPill?: boolean;
   /** Where a released size rests, within the limits (for example a default size it clings to). */
   snap?(frame: ResizeFrame): ResizeFrame;
-  begin(): ResizeStart;
+  /** Starts a resize for this edge so the host can limit width to the space that edge can use. */
+  begin(edge: ResizeEdge): ResizeStart;
   /** Called at most once per animation frame while dragging; make one layout write. */
   apply(frame: ResizeFrame): void;
   /** Called once on release (or cancel). */
@@ -173,7 +174,7 @@ export function attachWindowResize(card: WindowCard, host: WindowResizeHost): Wi
   // ---- the drag ----------------------------------------------------------------------------
   const drag = (event: PointerEvent, handle: HTMLElement): void => {
     const edge = handle.dataset.edge as ResizeEdge;
-    const start = host.begin();
+    const start = host.begin(edge);
     const originX = event.clientX, originY = event.clientY;
     const bottom = start.top + start.height;
     handle.setPointerCapture(event.pointerId);

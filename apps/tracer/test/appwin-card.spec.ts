@@ -241,8 +241,8 @@ test.describe("on a phone", () => {
     await touch("touchMove", expandStart.x + 160, expandStart.y + 90);
     await touch("touchEnd");
     const expanded = (await card.boundingBox())!;
-    expect(expanded.width).toBeGreaterThan(viewportWidth * 0.95);
-    expect(expanded.width).toBeLessThanOrEqual(viewportWidth);
+    expect(expanded.width).toBeGreaterThan(initial.width + 1);
+    expect(Math.abs(expanded.x + expanded.width - viewportWidth)).toBeLessThanOrEqual(2);
 
     const outwardGrip = (await card.locator('.ui-window-resize[data-edge="se"]').boundingBox())!;
     const outwardStart = { x: outwardGrip.x + outwardGrip.width / 2, y: outwardGrip.y + outwardGrip.height / 2 };
@@ -252,7 +252,8 @@ test.describe("on a phone", () => {
     const atLimit = (await card.boundingBox())!;
     expect(atLimit.width).toBeLessThanOrEqual(expanded.width + 1);
     expect(atLimit.x).toBeGreaterThanOrEqual(0);
-    expect(atLimit.x + atLimit.width).toBeLessThanOrEqual(viewportWidth + 1);
+    expect(Math.abs(atLimit.x + atLimit.width - viewportWidth)).toBeLessThanOrEqual(2);
+    await page.screenshot({ path: tracerEvidencePath("j1342-app-window-phone-at-width-limit.png") });
 
     const beforeShrink = atLimit;
     const inwardGrip = (await card.locator('.ui-window-resize[data-edge="se"]').boundingBox())!;
@@ -262,6 +263,7 @@ test.describe("on a phone", () => {
     await touch("touchEnd");
     await expect.poll(async () => (await card.boundingBox())!.width).toBeLessThan(beforeShrink.width - 24);
     const afterShrink = (await card.boundingBox())!;
+    expect(Math.abs(afterShrink.x - atLimit.x)).toBeLessThanOrEqual(1);
     expect(afterShrink.x).toBeGreaterThanOrEqual(0);
     expect(afterShrink.x + afterShrink.width).toBeLessThanOrEqual(viewportWidth + 1);
     await expect(stage(page)).toHaveAttribute("data-picture", "live");
