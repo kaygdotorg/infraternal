@@ -687,25 +687,36 @@ impl Firewall {
         aliases: &[crate::policy::model::Addresses],
         proxy_ingress: &infraternal_mesh::proxy_ports::MeshProxyIngress,
     ) -> io::Result<()> {
-        #[cfg(feature = "cutoff-measure")]
-        let lookup =
-            crate::cutoff_measure::Stage::new(config.node, config.version, "guard_tool_lookup");
-        // A trusted nft is the first choice unless this node retained the compatibility
-        // frontend explicitly. Resolve it once for selection, execution and status.
-        let preferred = (!self.is_fallback()).then(nft);
-        let nft_path = match preferred {
-            Some(Ok(path)) => {
-                self.backend = Some(Backend::Nft);
-                Some(path)
+        // When the nft guard is already installed with a known table, try the unchanged and
+        // netlink element-batch paths before looking up `nft` on disk; only a full table
+        // replacement needs the binary.
+        let nft_path = if self.installed
+            && self.backend == Some(Backend::Nft)
+            && self.guard_script.is_some()
+        {
+            None
+        } else {
+            #[cfg(feature = "cutoff-measure")]
+            let lookup =
+                crate::cutoff_measure::Stage::new(config.node, config.version, "guard_tool_lookup");
+            // A trusted nft is the first choice unless this node retained the compatibility
+            // frontend explicitly. Resolve it once for selection, execution and status.
+            let preferred = (!self.is_fallback()).then(nft);
+            let path = match preferred {
+                Some(Ok(path)) => {
+                    self.backend = Some(Backend::Nft);
+                    Some(path)
+                }
+                Some(Err(error)) if self.nft_required() => return Err(error),
+                _ => None,
+            };
+            if path.is_none() && !self.select_optional_backend() {
+                return Ok(());
             }
-            Some(Err(error)) if self.nft_required() => return Err(error),
-            _ => None,
+            #[cfg(feature = "cutoff-measure")]
+            drop(lookup);
+            path
         };
-        if nft_path.is_none() && !self.select_optional_backend() {
-            return Ok(());
-        }
-        #[cfg(feature = "cutoff-measure")]
-        drop(lookup);
         if !self.installed
             && let Err(error) = self.adopt()
         {
@@ -719,10 +730,7 @@ impl Firewall {
             self.guard_script = None;
             crate::iptables::apply_guard_only(config, aliases, proxy_ingress).map(|()| None)
         } else {
-            nft_path.map_or_else(nft, Ok).and_then(|path| {
-                self.install_nft_guard(config, aliases, proxy_ingress, &path)?;
-                Ok(Some(path))
-            })
+            self.install_nft_guard(config, aliases, proxy_ingress, nft_path)
         };
         match applied {
             Ok(nft_path) => {
@@ -738,7 +746,7 @@ impl Firewall {
                             path.display()
                         ),
                     };
-                } else {
+                } else if self.is_fallback() {
                     self.refresh_guard_status();
                 }
                 Ok(())
@@ -756,7 +764,8 @@ impl Firewall {
     /// An unchanged table sends nothing, and changed address sets send one element transaction;
     /// anything else, or a table whose content is not known, is replaced whole, as before. When
     /// the element transaction is refused (someone changed the table under us), the table is
-    /// replaced whole as well, so the result is always exactly `script`.
+    /// replaced whole as well, so the result is always exactly `script`. `nft` is only looked up
+    /// when a full replacement is actually needed.
     /// # Errors
     /// Reports a missing nft or a refused full replacement; the recorded table is then unknown.
     fn install_nft_guard(
@@ -764,8 +773,8 @@ impl Firewall {
         config: &Config,
         aliases: &[crate::policy::model::Addresses],
         proxy_ingress: &infraternal_mesh::proxy_ports::MeshProxyIngress,
-        nft: &Path,
-    ) -> io::Result<()> {
+        mut nft_path: Option<PathBuf>,
+    ) -> io::Result<Option<PathBuf>> {
         #[cfg(feature = "cutoff-measure")]
         let build =
             crate::cutoff_measure::Stage::new(config.node, config.version, "guard_ruleset_build");
@@ -810,14 +819,26 @@ impl Firewall {
             }
         };
         if replace {
+            let path = if let Some(path) = nft_path.take() {
+                path
+            } else {
+                #[cfg(feature = "cutoff-measure")]
+                let _lookup = crate::cutoff_measure::Stage::new(
+                    config.node,
+                    config.version,
+                    "guard_tool_lookup",
+                );
+                nft()?
+            };
             let batch = script.render(self.installed);
             #[cfg(feature = "cutoff-measure")]
             let _invoke =
                 crate::cutoff_measure::Stage::new(config.node, config.version, "guard_nft_invoke");
-            run(nft, &["-f", "-"], &batch)?;
+            run(&path, &["-f", "-"], &batch)?;
+            nft_path = Some(path);
         }
         self.guard_script = Some(script);
-        Ok(())
+        Ok(nft_path)
     }
     /// Test seam (#260 J1240): forget the recorded guard content, so the next install replaces
     /// the whole table the way a first install after a restart does. Only the namespace tests
@@ -2342,6 +2363,52 @@ mod tests {
         assert!(recovered.contains(&element(added4.into())));
         assert!(recovered.contains(&element(added6.into())));
         assert!(!recovered.contains(&element(removed.ipv6.into())));
+    }
+
+    /// Steady-state guard element updates and no-op refreshes do not look up or invoke `nft`.
+    #[test]
+    #[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN."]
+    fn guard_element_updates_succeed_without_nft_binary() {
+        let _nft_override = crate::host_firewall::NftTestPathOverride::with_fixed_nft_fixture();
+        let nft = super::nft().expect("fixed root-owned nft path");
+        let mut firewall =
+            Firewall::for_node(Some(Backend::Nft), crate::gotatun_node::EngineKind::GotaTun);
+        let mut config = config();
+        let ingress = infraternal_mesh::proxy_ports::MeshProxyIngress::default();
+        firewall
+            .install_kernel_guard(&config, &[], &ingress)
+            .expect("initial guard install");
+
+        let added4 = "10.254.201.1".parse().expect("IPv4");
+        let added6 = "fd01::c9:1".parse().expect("IPv6");
+        {
+            let _missing_nft = crate::host_firewall::NftTestPathOverride::install(Path::new(
+                "/nonexistent/infraternal-missing-nft",
+            ));
+            // Unchanged table: skips both `nft` lookup and netlink batch.
+            firewall
+                .install_kernel_guard(&config, &[], &ingress)
+                .expect("unchanged guard succeeds without nft");
+            // Changed peer address: applies over netlink without `nft`.
+            config.version += 1;
+            config
+                .peers
+                .values_mut()
+                .next()
+                .expect("peer")
+                .peer
+                .addresses = Addresses {
+                ipv4: added4,
+                ipv6: added6,
+            };
+            firewall
+                .install_kernel_guard(&config, &[], &ingress)
+                .expect("element delta succeeds without nft");
+            assert_eq!(firewall.guard_status.state, "installed");
+        }
+        let table = serde_json::to_string(&table_json(&nft, TABLE)).expect("table JSON");
+        assert!(table.contains(&format!("\"{added4}\"")));
+        assert!(table.contains(&format!("\"{added6}\"")));
     }
     /// First adoption replaces an unmarked product-owned mesh table safely.
     #[test]
