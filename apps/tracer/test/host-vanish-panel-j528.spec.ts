@@ -14,6 +14,7 @@
  * here asserts speed. Heights are layout heights (`offsetHeight`), which the open animation's scale does not change.
  */
 import { expect, test, type Page } from "playwright/test";
+import { machinePill, showHosts } from "./phone-controls";
 import { decodeMuxedFrame, encodeMuxedFrame } from "../../../packages/protocol/src/codec";
 import { tracerEvidencePath } from "./evidence-path";
 
@@ -78,12 +79,12 @@ async function serve(page: Page, options: { online: boolean; locked?: boolean; f
 async function openProduct(page: Page): Promise<void> {
   await page.request.post("/__mock/reset");
   await page.goto("/?mock=1&proto=product&fresh=1&bg=none&theme=ink");
-  await expect(page.locator(".ui-window").first().locator(".ui-window-host")).toHaveText(/\S/, { timeout: 40_000 });
+  await expect(machinePill(page, page.locator(".ui-window").first()).locator(".ui-window-host")).toHaveText(/\S/, { timeout: 40_000 });
 }
 
 /** Opens the sidebar (the Views list) and waits for the Console's hosts to be drawn. */
 async function openSidebar(page: Page): Promise<void> {
-  await page.locator("#sidebar-toggle").click();
+  await showHosts(page);
   await expect(page.locator('#tree[data-rows="ready"]')).toHaveCount(1, { timeout: 30_000 });
 }
 
@@ -165,7 +166,7 @@ for (const size of SIZES) {
     try {
       await serve(page, { online: true, factsDelayMs: 900 });
       await openProduct(page);
-      await page.locator(".ui-window").first().locator(".ui-window-pill").click();
+      await machinePill(page, page.locator(".ui-window").first()).click();
       const panel = page.locator(".canvas-popover");
       await expect(panel).toBeVisible();
       // Record the layout height on every frame until the facts have landed (the Kernel row shows its value), and a little after.

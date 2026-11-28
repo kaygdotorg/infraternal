@@ -9,7 +9,7 @@
  * 2. resizing a card follows on the machine but never shows control (D208 A2 and A3);
  * 3. "Reconnecting" and "Paused" are the pill's dot and mark plus a dimmed picture, never a bordered text strip (TASTE);
  * 4. a dimmed picture keeps its contrast in light mode, so it reads as paused and not as a grey slab;
- * 5. the header's actions are the shared action pill, level with the title pill, on a desktop and on a phone;
+ * 5. the machine pill and Close share a centre line in the desktop header and in the phone dock;
  * 6. a narrow pill gives up the quiet part (machine, app) before the title, and the title comes first.
  */
 import { expect, test, type Page } from "playwright/test";
@@ -205,17 +205,16 @@ test("the header's actions are the shared pill, level with the title pill", asyn
 
 test.describe("on a phone", () => {
   test.use({ viewport: { width: 393, height: 852 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
-  test("the header keeps the shared action pill with Close, level with the title pill", async ({ page }) => {
+  test("the phone card keeps Close level with the app window's machine pill", async ({ page }) => {
     await openCanvas(page);
     await openApp(page);
-    const m = await appWindow(page).evaluate((card) => {
-      const rect = (selector: string) => card.querySelector<HTMLElement>(selector)!.getBoundingClientRect();
-      const pill = rect(".ui-window-pill"), actions = rect(".ui-window-actions");
-      return { pillH: pill.height, actionsH: actions.height, pillMid: pill.top + pill.height / 2, actionsMid: actions.top + actions.height / 2, actionNames: [...card.querySelectorAll(".ui-window-actions > .ui-window-action:not(.ui-window-more)")].map((b) => b.getAttribute("aria-label")) };
-    });
-    expect(Math.abs(m.pillH - m.actionsH)).toBeLessThanOrEqual(0.5);
-    expect(Math.abs(m.pillMid - m.actionsMid)).toBeLessThanOrEqual(0.5);
-    expect(m.actionNames).toContain("Close");
+    const pill = page.locator('[data-context-action="host"]');
+    const close = page.locator('[data-context-action="close"]');
+    await expect(pill.locator(".aw-pillmark")).toBeVisible();
+    await expect(close).toBeVisible();
+    const [hostBox, closeBox] = await Promise.all([pill.boundingBox(), close.boundingBox()]);
+    expect(Math.abs(hostBox!.y + hostBox!.height / 2 - closeBox!.y - closeBox!.height / 2)).toBeLessThanOrEqual(0.5);
+    expect(Math.min(closeBox!.width, closeBox!.height)).toBeGreaterThanOrEqual(44);
   });
 });
 

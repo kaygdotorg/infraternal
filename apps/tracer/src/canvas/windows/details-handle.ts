@@ -17,7 +17,7 @@ export function createDetailsHandle(cx: Ctx, loadSource: DetailsSourceLoader): D
     onDemand(() => import("./details.on-demand")), loadSource(),
   ]).then(([m, source]) => (real = m.createDetails(cx, source)));
   return {
-    toggle: (rec, how, anchor) => { void load().then((d) => { if (!cx.signal.aborted && rec.card.root.isConnected) d.toggle(rec, how, anchor); }); },
+    toggle: (rec, how) => { void load().then((d) => { if (!cx.signal.aborted && rec.card.root.isConnected) d.toggle(rec, how); }); },
     close: (instant) => real?.close(instant),
     refresh: (windowId) => real?.refresh(windowId),
     isOpen: () => real?.isOpen() ?? false,

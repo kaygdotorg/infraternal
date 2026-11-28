@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** The phone's focused-window actions and view controls share a card with the existing terminal key tray. */
 import { ICONS } from "../../../../../packages/ui/src/icons";
-import { hostIconMarkup } from "../../../../../packages/ui/src/host-icons";
 import { refreshTip } from "../../../../../packages/ui/src/tooltip";
 import { keyboardIsOpen, watchKeyboard } from "../../keyboard-viewport";
 import type { CameraHooks } from "../camera/camera";
@@ -43,9 +42,13 @@ export function createPhoneContextBar(
   const nav = el("nav", "phone-context-nav");
   nav.setAttribute("aria-label", "Views and search");
   const closeControls = el("div", "phone-context-compact-actions");
+  const host = el("div", "phone-context-host");
+  host.hidden = true;
+  let docked: WinRec | undefined;
   let expanded: WinRec | undefined;
   let keyboardFrame = 0;
   let followsKeyboard = false;
+  let lastKeyboardAt = -Infinity;
 
   /** Builds a shared pill with a warm tooltip, keeping its node stable across focus and keyboard changes. */
   const button = (id: string, label: string, icon: string, select: (e: MouseEvent) => void, text = ""): HTMLButtonElement => {
@@ -142,15 +145,25 @@ export function createPhoneContextBar(
     void cx.win.split(win, "down");
   };
 
-  const host = button("host", "Machine details", "", (event) => {
-    const win = focused();
-    if (!win) return;
-    const source = event.detail === 0 ? "keyboard" : "pointer";
-    if (win.setup?.handlePill(source)) return;
-    if ((win.model.kind === "app" || win.model.kind === "screen") && cx.adapters.appWindows?.available()) {
-      void cx.appWindows?.load().then((runtime) => { if (runtime && focused() === win && host.isConnected) runtime.togglePicker(host, source, win.model.host); });
-    } else cx.details?.toggle(win, source, host);
-  });
+  /** Moves the actual machine pill so its name, setup state and link indicator stay live. */
+  const dockMachine = (win: WinRec | undefined): void => {
+    if (docked === win) return;
+    if (docked) {
+      const { pill, header } = docked.card;
+      delete pill.dataset.contextAction;
+      pill.classList.remove("phone-context-button");
+      header.prepend(pill);
+    }
+    docked = win;
+    host.hidden = !win;
+    if (win) {
+      const { pill } = win.card;
+      pill.classList.add("phone-context-button");
+      pill.dataset.contextAction = "host";
+      host.append(pill);
+    }
+  };
+
   const splitButton = button("split", "Split terminal", ICONS.splitDown, split);
   const full = button("fullscreen", "Full screen", ICONS.expandPage, toggleFullscreen);
   const keyboard = button("keyboard", "Show keyboard", KEYBOARD, () => focused()?.binding?.focus());
@@ -216,17 +229,7 @@ export function createPhoneContextBar(
     const interactive = Boolean(context && isInteractive(win));
     const splitAllowed = terminal && !win?.model.noAccess && !win?.owner.view.team;
     const canvas = console && !context;
-    host.hidden = !interactive;
-    if (interactive && win) {
-      const name = win.model.host;
-      label(host, `${name}, machine details`);
-      if (host.dataset.host !== name || host.dataset.os !== win.model.os) {
-        host.dataset.host = name;
-        host.dataset.os = win.model.os ?? "";
-        host.innerHTML = hostIconMarkup(win.model.os ?? "unknown", "ui-host-mark");
-        host.append(el("span", "phone-context-text", name));
-      }
-    }
+    dockMachine(interactive ? win : undefined);
     splitButton.hidden = compactSplit.hidden = !splitAllowed;
     full.hidden = compactFull.hidden = !interactive;
     keyboard.hidden = !terminal || !win?.binding;
@@ -263,7 +266,9 @@ export function createPhoneContextBar(
     const viewport = window.visualViewport;
     const short = viewport && viewport.height * viewport.scale < innerHeight - 2;
     const open = keyboardIsOpen();
-    followsKeyboard = open || (followsKeyboard && Boolean(short));
+    const now = performance.now();
+    if (open) lastKeyboardAt = now;
+    followsKeyboard = open || (followsKeyboard && Boolean(short) && now - lastKeyboardAt < 420);
     stage.toggleAttribute("data-phone-typing", followsKeyboard && (
       Boolean(document.activeElement?.closest(".terminal-host")) || (!open && stage.hasAttribute("data-phone-typing"))
     ));
@@ -290,6 +295,7 @@ export function createPhoneContextBar(
       queueViewport();
     } else {
       collapse();
+      dockMachine(undefined);
       followsKeyboard = false;
       stage.removeAttribute("data-phone-typing");
       stage.style.removeProperty("--phone-visible-height");
@@ -310,6 +316,7 @@ export function createPhoneContextBar(
     frame,
     dispose() {
       collapse();
+      dockMachine(undefined);
       cancelAnimationFrame(keyboardFrame);
       stopKeyboard();
       stage.removeAttribute("data-phone-context");

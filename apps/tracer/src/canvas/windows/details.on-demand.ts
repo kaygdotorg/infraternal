@@ -211,7 +211,7 @@ export function openDetailsPopover(
 /** Controls the one open machine panel and keeps it aligned with its window identity. */
 export interface DetailsModule {
   /** Opens the popover for a window, or closes it when it is that window's. */
-  toggle(rec: WinRec, source: "pointer" | "keyboard", anchor?: HTMLElement): void;
+  toggle(rec: WinRec, source: "pointer" | "keyboard"): void;
   /** Closes it (instantly when `instant`). */
   close(instant?: boolean): void;
   /** Re-read an open window after its host identity changes, keeping the loading state current. */
@@ -248,16 +248,15 @@ export function createDetails(cx: Ctx, source: DetailsSource): DetailsModule {
   };
   const close = (instant = false): void => { open?.close(instant ? "keyboard" : "pointer"); };
   const module: DetailsModule = {
-    toggle(rec, how, anchor) {
+    toggle(rec, how) {
       if (open?.windowId === rec.model.id) { open.close(how); return; }
       open?.close("keyboard");
       if (!source.facts(rec)) return;
-      if (cx.adapters.privilege && !access) { void loadAccess().then(() => module.toggle(rec, how, anchor)); return; }
+      if (cx.adapters.privilege && !access) { void loadAccess().then(() => module.toggle(rec, how)); return; }
       let stop = (): void => {};
       let repaint = (): void => {};
-      const phonePill = cx.state.activeWin === rec ? cx.stage.querySelector<HTMLElement>(":scope[data-phone-context]:not([data-phone-typing]) [data-context-action=host]:not([hidden])") : null;
-      const trigger = anchor ?? phonePill ?? rec.card.pill;
-      const popover = openDetailsPopover(cx.stage, trigger, { windowId: rec.model.id, ...(trigger === rec.card.pill ? {} : { window: rec.card.root }), read: () => withAccess(rec, source.facts(rec)!, () => repaint()), ...(rec.model.hostId && cx.adapters.hostRemoval?.label() ? { action: { label: cx.adapters.hostRemoval.label()!, hint: REMOVAL_EFFECT, subject: rec.model.host, status: () => hostStatus(cx, rec.model.hostId!), runConfirmed: async () => (await cx.adapters.hostRemoval?.remove(rec.model.hostId!, rec.model.host, null, undefined, true)) ?? { state: "refused", message: "Removing hosts is not available right now." } } } : {}) }, how, () => {
+      const trigger = rec.card.pill;
+      const popover = openDetailsPopover(cx.stage, trigger, { windowId: rec.model.id, ...(trigger.dataset.contextAction === "host" ? { window: rec.card.root } : {}), read: () => withAccess(rec, source.facts(rec)!, () => repaint()), ...(rec.model.hostId && cx.adapters.hostRemoval?.label() ? { action: { label: cx.adapters.hostRemoval.label()!, hint: REMOVAL_EFFECT, subject: rec.model.host, status: () => hostStatus(cx, rec.model.hostId!), runConfirmed: async () => (await cx.adapters.hostRemoval?.remove(rec.model.hostId!, rec.model.host, null, undefined, true)) ?? { state: "refused", message: "Removing hosts is not available right now." } } } : {}) }, how, () => {
         stop();
         if (open === popover) open = undefined;
       });

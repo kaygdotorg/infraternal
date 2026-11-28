@@ -14,6 +14,7 @@
  * Functional: nothing asserts speed. Checked at 1440 and 402 px wide.
  */
 import { expect, test, type Page } from "playwright/test";
+import { machinePill, showHosts } from "./phone-controls";
 import { tracerEvidencePath } from "./evidence-path";
 
 /** The admitted id of the added host. */
@@ -42,7 +43,7 @@ async function openProduct(page: Page, options: { hosts: unknown[]; locked: bool
   await page.request.post("/__mock/remote-hosts", { data: { hosts: options.hosts } });
   await page.request.post("/__mock/ca", { data: { locked: options.locked } });
   await page.goto("/?mock=1&proto=product&fresh=1&bg=none&theme=ink");
-  await expect(page.locator(".ui-window").first().locator(".ui-window-host")).toHaveText(/\S/, { timeout: 40_000 });
+  await expect(machinePill(page, page.locator(".ui-window").first()).locator(".ui-window-host")).toHaveText(/\S/, { timeout: 40_000 });
 }
 
 /** Closes the one open window the palette's way, so the view is empty. */
@@ -55,7 +56,7 @@ async function closeAllWindows(page: Page): Promise<void> {
 
 /** Opens the sidebar and waits for its rows. */
 async function openSidebar(page: Page): Promise<void> {
-  if (await page.locator("#sidebar").evaluate((el) => (el as HTMLElement).hidden)) await page.locator("#sidebar-toggle").click();
+  await showHosts(page);
   await expect(page.locator('#tree[data-rows="ready"]')).toHaveCount(1, { timeout: 30_000 });
 }
 

@@ -1,5 +1,6 @@
 /** Keeps live VT replies out of the PTY when Settings navigation restores the product canvas. */
 import { expect, test, type APIRequestContext, type Page } from "playwright/test";
+import { showHosts } from "./phone-controls";
 import { QUERY_OUTPUT } from "./terminal-query-fixture";
 
 type MockState = {
@@ -78,7 +79,7 @@ async function clickPaletteAction(page: Page, label: string, action: string): Pr
 
 async function openSettings(page: Page): Promise<void> {
   const toggle = page.locator("#sidebar-toggle");
-  if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
+  await showHosts(page);
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
   await page.locator(".ui-sidebar-foot .ui-sidebar-settings").click();
   await expect.poll(() => productProbe(page).then((probe) => probe.currentView), { timeout: 10_000 }).toBe("settings");
