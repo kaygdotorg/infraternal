@@ -248,8 +248,9 @@ impl DesktopServer {
                             .and_then(|bytes| prepared_capture(&bytes, id))
                             .and_then(|state| match state {
                                 PreparedCapture::Ready => Ok(()),
-                                PreparedCapture::Gone(_) => Err(Error::Unavailable),
-                                PreparedCapture::PermissionMissing => Err(Error::Unavailable),
+                                PreparedCapture::Gone(_) | PreparedCapture::PermissionMissing => {
+                                    Err(Error::Unavailable)
+                                }
                             })
                     },
                 };
