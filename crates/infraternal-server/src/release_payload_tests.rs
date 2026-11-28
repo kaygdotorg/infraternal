@@ -163,6 +163,8 @@ impl Drop for Bucket {
     }
 }
 
+/// A signed release fixture: its private root, the files it serves, and the trust line that
+/// verifies them.
 pub(crate) struct Release {
     pub(crate) root: PathBuf,
     pub(crate) files: HashMap<String, Vec<u8>>,

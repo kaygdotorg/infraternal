@@ -1585,6 +1585,7 @@ mod tests {
     };
     use tower::ServiceExt;
 
+    /// A private socket fixture directory for one server test, removed when the value drops.
     fn temp_dir() -> SocketTempDir {
         SocketTempDir::new("setup-token.sock").expect("create private server test directory")
     }
@@ -3043,6 +3044,7 @@ mod tests {
         std::fs::remove_dir_all(data_dir).expect("remove temporary data directory");
     }
 
+    /// Proxy mode refuses to start until an explicit allowlist of peers is configured.
     #[tokio::test]
     async fn proxy_mode_requires_an_explicit_peer_allowlist() {
         let directory = temp_dir();

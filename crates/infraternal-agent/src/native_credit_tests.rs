@@ -2,6 +2,7 @@
 use super::*;
 use infraternal_test_support::SocketTempDir;
 
+/// A burst of private credit waits for its shim without retiring the native stream.
 #[tokio::test]
 async fn private_credit_burst_waits_for_its_shim_without_retiring_native_stream() {
     let id = uuid::Uuid::new_v4();

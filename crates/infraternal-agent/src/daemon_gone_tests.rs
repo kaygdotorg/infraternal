@@ -45,6 +45,7 @@ fn send(wire: &mut Vec<u8>, stream: u32, frame: &Frame<'_>) {
     wire.extend_from_slice(&encoded);
 }
 
+/// A session that vanishes gets one final close, and the channel stays up for the others.
 #[tokio::test]
 async fn a_vanished_session_gets_a_final_close_and_the_channel_stays_up() {
     let socket_directory =

@@ -3,12 +3,14 @@
 use super::*;
 use infraternal_test_support::SocketTempDir;
 
+/// A session socket path and the private directory that owns it.
 struct SocketFixture {
     path: std::path::PathBuf,
     #[expect(dead_code, reason = "owns the private socket fixture directory")]
     directory: SocketTempDir,
 }
 
+/// Creates a socket fixture for session `id`, with its socket inside a private directory.
 fn socket_fixture_base(id: uuid::Uuid) -> SocketFixture {
     let directory = SocketTempDir::new(format!("q00000000/sessions/{}.sock", id.simple())).unwrap();
     SocketFixture {

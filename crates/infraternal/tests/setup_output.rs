@@ -14,6 +14,7 @@ use std::{
     thread,
 };
 
+/// Setup output must stay readable by both the legacy reader and the versioned reader.
 #[test]
 fn setup_output_keeps_legacy_and_versioned_readers() {
     let data = SocketTempDir::new("setup-token.sock").expect("private fixture directory");

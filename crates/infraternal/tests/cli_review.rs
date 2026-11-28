@@ -19,6 +19,7 @@ use infraternal_test_support::SocketTempDir;
 use nix::poll::{PollFd, PollFlags, poll};
 use serde_json::Value;
 
+/// A private socket fixture that serves as the CLI home for one test. The tag only labels the call.
 fn home(_tag: &str) -> SocketTempDir {
     SocketTempDir::new("state/plugins.sock").unwrap()
 }

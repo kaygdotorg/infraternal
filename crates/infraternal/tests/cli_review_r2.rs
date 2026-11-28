@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_infraternal");
 
+/// A private socket fixture that serves as the CLI home for one test. The tag only labels the call.
 fn home(_tag: &str) -> SocketTempDir {
     SocketTempDir::new("state/plugins.sock").unwrap()
 }

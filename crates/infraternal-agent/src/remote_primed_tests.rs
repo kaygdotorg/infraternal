@@ -10,6 +10,8 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+/// One fake remote with its private socket root, the task that answers for it, and the shim
+/// messages it has seen.
 struct Fixture {
     #[expect(dead_code, reason = "owns the private socket fixture root")]
     directory: SocketTempDir,
@@ -26,6 +28,7 @@ impl Drop for Fixture {
     }
 }
 impl Fixture {
+    /// Creates the private state root and starts the fake remote for one test.
     fn new() -> Self {
         let id = *uuid::Uuid::new_v4().as_bytes();
         let directory = SocketTempDir::in_root(

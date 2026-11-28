@@ -42,6 +42,8 @@ pub(crate) fn fixture_state() -> FixtureState {
     fixture_state_in(&root)
 }
 
+/// Builds the fixture state under `root`, keeping its socket root private and short. The state
+/// itself stays absent, so startup-refusal tests see no earlier state.
 fn fixture_state_in(root: &std::path::Path) -> FixtureState {
     let socket_directory = SocketTempDir::in_root(
         root,

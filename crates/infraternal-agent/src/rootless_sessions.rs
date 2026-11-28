@@ -422,6 +422,8 @@ mod tests {
         assert_eq!(revoked.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
+    /// Dedicated cleanup counts as confirmed only with the bound identity and proof that the shim
+    /// was reaped.
     #[tokio::test]
     async fn dedicated_cleanup_requires_bound_identity_and_reaping_proof() {
         for case in 0..5 {
@@ -472,6 +474,7 @@ mod tests {
         }
     }
 
+    /// A shim that does not support cleanup, or a reply that does not match, never confirms it.
     #[tokio::test]
     async fn unsupported_or_wrong_reply_never_confirms_cleanup() {
         for caps in [0, SHELL_CLEANUP] {

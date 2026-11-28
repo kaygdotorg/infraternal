@@ -100,6 +100,8 @@ impl Channel for HeldReply {
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 }
+/// The observer key and private socket root for one census retry test. Dropping it forgets the
+/// observer and removes the root, so each test starts from a clean state.
 struct State(
     PathBuf,
     #[expect(dead_code, reason = "owns the private socket fixture root")] SocketTempDir,
@@ -111,7 +113,8 @@ impl Drop for State {
     }
 }
 
-// Keep the full ordered fixture visible: no request is sent after retirement.
+/// A full control lane retries the retirement census once capacity returns, and sends no request
+/// before then. Keep the full ordered fixture visible: no request is sent after retirement.
 #[tokio::test]
 async fn full_control_lane_retries_retirement_census_on_capacity_without_requests() {
     let fixture = SocketTempDir::in_root(
