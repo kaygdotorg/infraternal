@@ -23,7 +23,7 @@ async function mockViewport(page: Page): Promise<void> {
       height: { get: () => innerHeight - shrink },
       offsetTop: { get: () => offset },
     });
-    (window as ViewportTestWindow).setPhoneViewport = (nextShrink, nextOffset) => {
+    (window as unknown as ViewportTestWindow).setPhoneViewport = (nextShrink, nextOffset) => {
       shrink = nextShrink;
       offset = nextOffset;
       viewport.dispatchEvent(new Event("resize"));
@@ -78,7 +78,7 @@ for (const theme of ["ink", "paper"]) {
       await expect(input).toBeFocused();
       await page.evaluate(async () => {
         for (const shrink of [132, 195, 264, 302]) {
-          (window as ViewportTestWindow).setPhoneViewport(shrink, 24);
+          (window as unknown as ViewportTestWindow).setPhoneViewport(shrink, 24);
           await new Promise(requestAnimationFrame);
         }
       });
@@ -101,13 +101,13 @@ for (const theme of ["ink", "paper"]) {
       await expect(windows.first()).not.toHaveAttribute("data-phone-expanded");
       await action(page, "hide-keyboard").tap();
       await expect(input).not.toBeFocused();
-      await page.evaluate(() => (window as ViewportTestWindow).setPhoneViewport(0, 0));
+      await page.evaluate(() => (window as unknown as ViewportTestWindow).setPhoneViewport(0, 0));
       await expect(action(page, "close")).toBeVisible();
       await action(page, "keyboard").tap();
-      await page.evaluate(() => (window as ViewportTestWindow).setPhoneViewport(302, 0));
+      await page.evaluate(() => (window as unknown as ViewportTestWindow).setPhoneViewport(302, 0));
       await action(page, "keyboard-split").tap();
       await expect(windows).toHaveCount(2);
-      await page.evaluate(() => (window as ViewportTestWindow).setPhoneViewport(0, 0));
+      await page.evaluate(() => (window as unknown as ViewportTestWindow).setPhoneViewport(0, 0));
 
       await action(page, "console").tap();
       await expect(action(page, "arrange")).toBeVisible();
