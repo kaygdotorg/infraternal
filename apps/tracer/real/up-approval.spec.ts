@@ -1,5 +1,5 @@
 /** Exercises `infraternal up` through a real server and the production approval page (#263, J82's page). */
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { access, mkdir, readFile, readlink, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -92,9 +92,8 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
     "/usr/bin/unshare", "--pid", "--fork", `--mount-proc=${join(root, "proc")}`,
     "/usr/sbin/chroot", root, "/infraternal", "up", server.origin, "--json",
   ].map(shellQuote).join(" ");
-  const output = { terminal: "" };
   const stdout = async (): Promise<string> => readFile(stdoutFile, "utf8");
-  cli = spawn("/usr/bin/script", [
+  const startUp = () => spawn("/usr/bin/script", [
     "--quiet", "--flush", "--return", "--command", `exec ${upCommand} >${shellQuote(stdoutFile)}`, "/dev/null",
   ], {
     detached: true,
@@ -110,6 +109,29 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
     // stdin stays an open pipe so the pseudo-terminal never reads end-of-file.
     stdio: ["pipe", "pipe", "pipe"],
   });
+  // Only this isolated client namespace gets a stand-in host mesh. A conflict must
+  // stop the real CLI before it requests an approval, then removing it permits retry.
+  const clientIp = (...args: string[]) => execFileSync(
+    "/usr/bin/nsenter", [`--net=${clientNet}`, "--", "ip", ...args],
+  );
+  clientIp("link", "add", "infraternal0", "type", "veth", "peer", "name", "up-mesh-peer");
+  try {
+    cli = startUp();
+    const closed = once(cli, "close");
+    let refused = "";
+    cli.stdout?.on("data", (chunk: Buffer) => { refused += chunk.toString("utf8"); });
+    cli.stderr?.on("data", (chunk: Buffer) => { refused += chunk.toString("utf8"); });
+    expect(await waitForExit(cli, 10_000)).toEqual({ code: 3, signal: null });
+    await closed;
+    expect(refused.includes("The host mesh interface is already present")).toBe(true);
+    expect(USER_CODE.test(refused)).toBe(false);
+    expect((await readFile(sudoCalls, "utf8")).length).toBe(0);
+    console.log("existing_client_mesh=refused_before_approval");
+  } finally {
+    clientIp("link", "del", "infraternal0");
+  }
+  const output = { terminal: "" };
+  cli = startUp();
   cli.stdout?.on("data", (chunk: Buffer) => { output.terminal += chunk.toString("utf8"); });
   cli.stderr?.on("data", (chunk: Buffer) => { output.terminal += chunk.toString("utf8"); });
 
