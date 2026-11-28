@@ -14,6 +14,7 @@
  */
 import { expect, test, type Page } from "playwright/test";
 import { requireFixtureH264 } from "./appwin/codec-support";
+import { tracerEvidencePath } from "./evidence-path";
 
 test.beforeAll(() => {
   test.skip(process.env.TRACER_DOUBLE_APPWIN !== "1", "needs TRACER_DOUBLE_APPWIN=1 (the app-window double)");
@@ -258,6 +259,7 @@ test.describe("on a phone", () => {
     });
     expect(Math.abs(fitted.aspect / fitted.sourceAspect - 1)).toBeLessThan(0.03);
     await input.detach();
+    await page.screenshot({ path: tracerEvidencePath("j1342-app-window-phone-resized.png") });
   });
 
   test("the header keeps the shared action pill with Close, level with the title pill", async ({ page }) => {
