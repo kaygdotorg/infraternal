@@ -75,7 +75,10 @@ fn deep_scratch_fallback_is_private_short_and_owned() {
     let deep = PathBuf::from("/unavailable").join("deep-worktree-".repeat(12));
     let scratch = scratch_root(Some(deep.clone()), deep);
     let path = scratch.directory.path().to_path_buf();
-    assert_eq!(path.parent().unwrap(), std::path::Path::new("/tmp"));
+    assert_eq!(
+        path.parent().unwrap(),
+        infraternal_test_support::fallback_root().as_path()
+    );
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o700

@@ -107,7 +107,12 @@ fn setup_token_finds_the_data_dir_from_a_system_service_without_flags() {
 
 #[test]
 fn unreadable_system_service_data_prints_one_sudo_command_line() {
-    let root = std::env::temp_dir().join(format!("it-setup-denied-{}", std::process::id()));
+    // The setup socket lives at `server-state/setup-token.sock`, and that path must fit the Unix
+    // path cap even under a long TMPDIR. A longer path makes connect fail with a name error,
+    // which the CLI reports as "no active socket" rather than the permission message under test.
+    let fixture =
+        SocketTempDir::new("server-state/setup-token.sock").expect("private fixture directory");
+    let root = fixture.path().to_path_buf();
     let data = root.join("server-state");
     let units = root.join("systemd");
     fs::create_dir_all(&data).expect("private fixture directory");
