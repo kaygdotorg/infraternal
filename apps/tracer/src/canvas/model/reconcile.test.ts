@@ -189,6 +189,7 @@ test("a shared retarget immediately replaces the open panel's old facts with pen
 });
 
 test("reconcile preserves runtime split-pair tags across server snapshots and drops orphaned pairs (#641)", async () => {
+  const metrics = metricsFor(1440, 900, false);
   const w1: WindowModel = { id: "w1", kind: "terminal", host: "alpha", sessionId: "s1" };
   const w2: WindowModel = { id: "w2", kind: "terminal", host: "alpha", sessionId: "s2", splitOf: "w1" };
   const view: ViewModel = {
