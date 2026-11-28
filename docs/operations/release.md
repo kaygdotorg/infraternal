@@ -2,7 +2,8 @@
 # Signed releases
 
 Stable releases use the workspace `x.y.z` version in `Cargo.toml`. Edge releases
-use `edge-YYYYMMDDTHHMMSSZ`, stamped from UTC at build time [226]. The public bucket
+use `edge-YYYYMMDDTHHMMSSZ`, stamped from UTC at build time [226]. The Pages Function serves the
+`infraternal-builds` bucket at `https://infraternal.com/releases/…` [401]. The bucket
 contains `releases/<version>/infraternal-{x86_64,aarch64}-musl` (the add-host
 payloads, without a `server` command), the initial-shell
 `infraternal-{x86_64,aarch64}-session-musl` images, the x86_64 server image
@@ -48,6 +49,45 @@ carry the same stamped identity.
 The build marks the binaries as release builds: missing public releases and
 verification failures cannot enable the development fallback.
 
+## Deploy the release route (D401)
+
+1. In the existing Pages project for `infraternal.com`, open **Settings →
+   Bindings**. Add an **R2 bucket** binding named `RELEASES` pointing to
+   `infraternal-builds` in **Production**. Add the same binding in **Preview**
+   if that environment will be used to smoke-test public downloads. The
+   signer keeps its separate `BUILDS` binding to the same bucket.
+2. Build the site from the reviewed commit. Run Wrangler from `apps/website`
+   so it bundles the adjacent `functions/` directory. Use the existing Pages
+   project name and its configured production branch. Supply the Pages-scoped
+   credentials through the environment.
+
+   ```sh
+   # From the repository root, with the existing production values set.
+   (cd apps/tracer && bun install --frozen-lockfile && bun run site-build.ts ../website/site-dist)
+   (cd apps/website && npx wrangler pages deploy site-dist \
+       --project-name "$PAGES_PROJECT" --branch "$PAGES_PRODUCTION_BRANCH")
+   ```
+
+   The build writes `_routes.json`, which sends `/releases/*` to the Function
+   and preserves the static `/releases/` page. The Function uses the bucket's
+   existing keys. Channel pointers and the index bypass the edge cache and
+   carry `Cache-Control: no-store`. Complete versioned downloads can be cached
+   for one year. Do not configure a zone cache rule that overrides the
+   metadata responses' cache policy.
+3. Smoke-test `/releases/`, `/releases/channels/edge.json` and
+   `/install/?channel=edge` on `infraternal.com`. Check a signed version with
+   `scripts/release/verify VERSION`. Check that `HEAD` on its binary returns the
+   length and ETag, `Range: bytes=0-15` returns `206`, and `If-None-Match`
+   with that ETag returns `304`.
+4. Publish and apply the first release with the new defaults while the old
+   custom domain still works, so already-running binaries can fetch the
+   cutover build. Once managed consumers run that release, disconnect
+   `builds.infraternal.com` from **R2 → infraternal-builds → Settings → Custom
+   Domains**. Remove the old DNS record if it remains, and remove the bucket
+   CORS policy used to let the install page fetch from that domain. Keep the
+   bucket, its objects, the S3 publication endpoint, and the signer. The old
+   hostname has no redirect or fallback after retirement.
+
 ## The macOS binary (#483)
 
 A release can also carry `infraternal-aarch64-darwin`. That is the
@@ -80,7 +120,7 @@ People install it by hand for now, which the one-command join (D311) will
 replace:
 
 ```sh
-v=<version>; b=https://builds.infraternal.com/releases/$v
+v=<version>; b=https://infraternal.com/releases/$v
 curl -fsSLO "$b/SHA256SUMS" -O "$b/SHA256SUMS.sig" -O "$b/infraternal-aarch64-darwin"
 ssh-keygen -Y verify -f allowed_signers -I release@infraternal.com -n infraternal-release -s SHA256SUMS.sig < SHA256SUMS
 shasum -a 256 --ignore-missing -c SHA256SUMS
@@ -88,6 +128,78 @@ chmod +x infraternal-aarch64-darwin && ./infraternal-aarch64-darwin up https://<
 ```
 
 `allowed_signers` is `release/allowed_signers` from this repository.
+
+### Signed and notarized macOS bundle (D321, #615)
+
+App windows on macOS require Developer ID-signed, notarized executables sharing
+one Apple Team ID (`infraternal`, `infraternal-desktop-helper`, and
+`InfraternalCaptureHelper.app`), because the agent's cross-user helper check
+(`crates/infraternal-shim/src/code_identity.rs`) rejects ad-hoc or unsigned
+helpers and macOS TCC/Gatekeeper require a signed, stapled app bundle.
+
+This optional release step runs on the arm64 Mac build host inside the
+repository's Nix dev shell (`nix develop`), using:
+
+- a **temporary, dedicated signing keychain** created for the single build and
+  deleted on exit (the login keychain and every other keychain on the Mac are
+  never opened, unlocked or modified);
+- an App Store Connect API key directory on the Mac (`~/.config/asc` holding
+  `AuthKey_<KEY_ID>.p8` mode `0600`, `key-id.txt`, and `issuer-id.txt`);
+- the Developer ID Application `.p12` and its password read from 1Password on
+  the control host and streamed over SSH stdin into `scripts/release/macos-signed`.
+
+No signing certificate, password, or API key is stored in the repository, passed
+in argv, or written to logs:
+
+```sh
+# On the control host (reads the 1Password service-account token in a subshell
+# and streams the .p12 + password over SSH stdin to the arm64 Mac build host):
+(
+  OP_SERVICE_ACCOUNT_TOKEN="$(cat ~/.config/1passwd/infraternal.env)"
+  export OP_SERVICE_ACCOUNT_TOKEN
+  tmp="$(mktemp -d)" && chmod 0700 "$tmp" && trap 'rm -rf -- "$tmp"' EXIT
+  op read 'op://Apps / Infraternal/Apple Certificates/Developer ID Application.p12' --out-file "$tmp/cert.p12" >/dev/null
+  op read 'op://Apps / Infraternal/Apple Certificates/password' > "$tmp/pass.txt"
+  python3 -c '
+import base64, json, sys
+print(json.dumps({
+    "p12_b64": base64.b64encode(open(sys.argv[1], "rb").read()).decode("ascii"),
+    "p12_pass": open(sys.argv[2], encoding="utf-8").read().rstrip("\r\n"),
+}))
+' "$tmp/cert.p12" "$tmp/pass.txt"
+) | netbird ssh kayg@std.vpn.kayg.org \
+  'nix develop /path/to/checkout -c /path/to/checkout/scripts/release/macos-signed /absolute/output/dir --asc-dir "$HOME/.config/asc"'
+```
+
+`scripts/release/macos-signed` invokes `scripts/macos-release` with
+`--delete-keychain` and `--asc-dir`, builds the `release_macos_host_cargo_args`
+CLI and `release_macos_helper_cargo_args` desktop helper, assembles
+`InfraternalCaptureHelper.app` with `scripts/desktop-helper-bundle`, signs all
+three with the hardened runtime and a secure timestamp, submits to Apple's
+notary service, staples `InfraternalCaptureHelper.app`, verifies `codesign
+--verify --strict`, verifies all three share one Team ID and satisfy the agent's
+helper `PeerRequirement`, runs `spctl -a -vv` and `xcrun stapler validate` on
+the app bundle, writes `infraternal-macos-arm64-<version>-<commit>.zip` and
+`SHA256SUMS`, and deletes the temporary keychain before exiting.
+
+To install the signed bundle into an existing user-mode macOS install
+(`~/Library/Application Support/infraternal/bin`, D395) and restart the agent:
+
+```sh
+unzip -q infraternal-macos-arm64-<version>-<commit>.zip -d /tmp/infraternal-mac-unpack
+src="/tmp/infraternal-mac-unpack/infraternal-macos-arm64-<version>-<commit>"
+bin="$HOME/Library/Application Support/infraternal/bin"
+mkdir -p "$bin"
+# Stage and atomically replace binaries so macOS does not invalidate running code pages.
+install -m 0755 "$src/infraternal" "$bin/infraternal.new" && mv -f "$bin/infraternal.new" "$bin/infraternal"
+ln -sfn infraternal "$bin/infra"
+install -m 0755 "$src/infraternal-desktop-helper" "$bin/infraternal-desktop-helper.new" && mv -f "$bin/infraternal-desktop-helper.new" "$bin/infraternal-desktop-helper"
+rm -rf "$bin/InfraternalCaptureHelper.app.new"
+ditto "$src/InfraternalCaptureHelper.app" "$bin/InfraternalCaptureHelper.app.new"
+rm -rf "$bin/InfraternalCaptureHelper.app"
+mv "$bin/InfraternalCaptureHelper.app.new" "$bin/InfraternalCaptureHelper.app"
+launchctl kickstart -k "gui/$(id -u)/kayg.infraternal.agent"
+```
 
 The orchestrator supplies `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`,
 `R2_SECRET_ACCESS_KEY` and `RELEASE_CALLER_TOKEN` in the publishing process
@@ -516,7 +628,7 @@ Production today: root, data `/var/lib/infraternal`, unit
    image is `infraternal`; `infraternal-x86_64-musl` in the same release is the
    add-host payload, which has no `server` command, so never use it here:
    ```sh
-   v=<version>; b=https://builds.infraternal.com/releases/$v
+   v=<version>; b=https://infraternal.com/releases/$v
    sudo install -d -m 700 /root/releases/$v && cd /root/releases/$v
    for f in SHA256SUMS SHA256SUMS.sig VERSION infraternal infraternal-web.tar; do
      sudo curl -fsSLo "$f" "$b/$f"
