@@ -1457,9 +1457,6 @@ fn same_layout_slot(
     right: &Path,
 ) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    if left == right {
-        return Ok(true);
-    }
     /// Return the filesystem identity of an existing slot.
     fn inode(path: &Path) -> io::Result<Option<(u64, u64)>> {
         match std::fs::metadata(path) {
@@ -1467,6 +1464,9 @@ fn same_layout_slot(
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
+    }
+    if left == right {
+        return Ok(true);
     }
     let left = match pinned {
         Some(metadata) => Some((metadata.dev(), metadata.ino())),

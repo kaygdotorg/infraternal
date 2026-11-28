@@ -650,7 +650,7 @@ fn bootstrap_home_ignores_environment() {
     }
     let prefix = module_path!().split_once("::").unwrap().1;
     let test = format!("{prefix}::bootstrap_home_ignores_environment");
-    for home in [None, Some("/somewhere-else")] {
+    for home in [None, Some(""), Some("/somewhere-else")] {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child
             .args(["--exact", &test])
