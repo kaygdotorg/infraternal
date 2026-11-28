@@ -13,9 +13,12 @@ import { expect, test, type Page } from "playwright/test";
 import { decodeMuxedFrame, encodeMuxedFrame } from "../../../packages/protocol/src/codec";
 import { tracerEvidencePath } from "./evidence-path";
 
+/** Shared hostname repeated across all five fixture enrollments (#628). */
 const HOST_NAME = "infraternal-macos-01-std";
+/** UUID of the specific offline enrollment selected to verify exact row targeting. */
 const TARGET_ID = "22222222-2222-4333-8444-555555555552";
 
+/** Builds five enrollments sharing one hostname, with two colliding rows to exercise the last-resort ID suffix. */
 function duplicateFixtureHosts(): Record<string, unknown>[] {
   const now = Math.floor(Date.now() / 1000);
   return [
@@ -27,6 +30,7 @@ function duplicateFixtureHosts(): Record<string, unknown>[] {
   ];
 }
 
+/** Opens the production tracer with the five duplicate enrollments intercepted on `remote.host.list`. */
 async function openWithDuplicates(page: Page, theme: "ink" | "paper"): Promise<{ startedIds: string[] }> {
   await page.request.post("/__mock/reset");
   const hosts = duplicateFixtureHosts();

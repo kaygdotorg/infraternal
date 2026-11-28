@@ -560,12 +560,16 @@ mod tests {
         assert!(entry["added_at"].as_i64().is_some_and(|ts| ts > 0));
         assert!(entry.get("last_seen").is_none());
 
-        sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen,remote_host_id) VALUES('sess-1','owner',200,450,?)")
+        let s1 = Uuid::from_u128(1001);
+        let s2 = Uuid::from_u128(1002);
+        sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen,remote_host_id) VALUES(?,'owner',200,450,?)")
+            .bind(s1.as_bytes().as_slice())
             .bind(host.as_bytes().as_slice())
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen,remote_host_id) VALUES('sess-2','owner',300,725,?)")
+        sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen,remote_host_id) VALUES(?,'owner',300,725,?)")
+            .bind(s2.as_bytes().as_slice())
             .bind(host.as_bytes().as_slice())
             .execute(&pool)
             .await

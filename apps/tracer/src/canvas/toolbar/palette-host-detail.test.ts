@@ -6,7 +6,9 @@ import { hostEntries, openShellEntries } from "./palette-hosts.on-demand";
 import type { Ctx } from "../context";
 import type { HostEntry } from "../sessions/adapter";
 
+/** Fixed reference timestamp (Unix seconds) used across relative-age assertions. */
 const NOW_S = 1_700_500_000;
+/** Fixed reference timestamp (Unix milliseconds) matching {@link NOW_S}. */
 const NOW_MS = NOW_S * 1000;
 
 test("formatShortAgo formats compact relative ages without filler", () => {
