@@ -148,6 +148,8 @@ fn create_below(parent: &Path, suffix: &Path) -> io::Result<Option<SocketTempDir
 mod tests {
     //! Checks private directory ownership for ordinary and overlong temporary roots.
 
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
     use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt, net::UnixListener};
 

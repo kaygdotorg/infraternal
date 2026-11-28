@@ -64,6 +64,10 @@ fn a_repaint_budget_triggers_when_bulk_credit_is_empty_without_a_queued_frame() 
 
 /// One terminal relay paired with a fake shim data socket.
 struct RelayFixture {
+    #[expect(
+        dead_code,
+        reason = "owns the private socket fixture root until the relay drops"
+    )]
     root: SocketTempDir,
     id: [u8; 16],
     stream: u32,
