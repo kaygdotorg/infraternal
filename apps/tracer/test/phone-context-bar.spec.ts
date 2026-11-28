@@ -123,12 +123,10 @@ for (const theme of ["ink", "paper"]) {
       await action(page, "console").tap();
       await expect(action(page, "arrange")).toBeVisible();
       await expect(page.locator(".cl-world")).not.toHaveAttribute("data-moving");
-      const notice = page.locator(".terminal-screen > .ui-toast-stack");
-      if (await notice.isVisible()) {
-        const notices = await notice.boundingBox();
-        const card = await page.locator("#keybar").boundingBox();
-        expect(notices!.y + notices!.height).toBeLessThanOrEqual(card!.y);
-      }
+      const card = await page.locator("#keybar").boundingBox();
+      const noticeBottoms = await page.locator(".terminal-screen > .ui-toast-stack:visible").evaluateAll((stacks) =>
+        stacks.map((stack) => stack.getBoundingClientRect().bottom));
+      for (const bottom of noticeBottoms) expect(bottom).toBeLessThanOrEqual(card!.y);
       await capture(page, theme, "canvas");
       await action(page, "arrange").tap();
       await expect(action(page, "split")).toBeVisible();
@@ -156,6 +154,21 @@ for (const theme of ["ink", "paper"]) {
     }
   });
 }
+
+test("an offered Mesh view opens from the phone card in one tap", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: SIZE, isMobile: true, hasTouch: true });
+  try {
+    const page = await context.newPage();
+    await page.goto("/?mock=1&proto=clusters&scene=3&contextbar=1");
+    await action(page, "mesh").tap();
+    await expect(action(page, "mesh")).toHaveAttribute("aria-current", "page");
+    await expect(action(page, "fit")).toBeVisible();
+    await action(page, "console").tap();
+    await expect(action(page, "console")).toHaveAttribute("aria-current", "page");
+  } finally {
+    await context.close();
+  }
+});
 
 test("the phone card is absent on a desktop, even at a narrow width", async ({ page }) => {
   await page.setViewportSize(SIZE);
