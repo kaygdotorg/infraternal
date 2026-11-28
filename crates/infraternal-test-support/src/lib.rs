@@ -107,13 +107,17 @@ impl Drop for SocketTempDir {
 /// the last resort: its sticky, world-writable ancestor fails those checks. The owner is read
 /// from `/proc/self`, which the kernel gives to the running process's effective uid, so no libc
 /// call is needed.
+#[must_use]
 pub fn fallback_root() -> PathBuf {
     let Ok(own) = fs::metadata("/proc/self") else {
         return PathBuf::from("/tmp");
     };
     let runtime = PathBuf::from(format!("/run/user/{}", own.uid()));
     match fs::metadata(&runtime) {
-        Ok(dir) if dir.is_dir() && dir.uid() == own.uid() && dir.mode() & 0o077 == 0 => runtime,
+        // No group or other bits: the directory is private to its owner.
+        Ok(dir) if dir.is_dir() && dir.uid() == own.uid() && dir.mode().trailing_zeros() >= 6 => {
+            runtime
+        }
         _ => PathBuf::from("/tmp"),
     }
 }
