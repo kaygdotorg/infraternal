@@ -67,8 +67,10 @@ test("the field autofocuses on desktop but not on touch", async ({ browser }) =>
   for (const viewport of [DESKTOP, PHONE]) {
     const { context, page } = await open(browser, viewport);
     try {
-      const focused = await page.evaluate(() => document.activeElement?.classList.contains("ui-chip-text") ?? false);
-      expect(focused).toBe(!viewport.touch);
+      const field = page.locator(".ah-page[data-page='discovery'] .ui-chip-text");
+      // The discovery pane can become visible before its focus handoff.
+      if (viewport.touch) await expect(field).not.toBeFocused();
+      else await expect(field).toBeFocused();
     } finally {
       await context.close();
     }
