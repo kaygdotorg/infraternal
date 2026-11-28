@@ -28,7 +28,12 @@ const copySequence = (text: string, targets = "c", end = "\u0007"): string => `\
 /** The notice is one line and stays off the rows around the cursor (where the prompt is). */
 async function expectNoticeClearOfPrompt(page: Page, toast: import("playwright/test").Locator): Promise<void> {
   const message = toast.locator(".ui-toast-message");
-  const lines = await message.evaluate((el) => Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)));
+  // The shared toast pads its message to centre the first line against the controls.
+  const lines = await message.evaluate((el) => {
+    const text = document.createRange();
+    text.selectNodeContents(el);
+    return new Set([...text.getClientRects()].map((rect) => rect.top)).size;
+  });
   expect(lines, "the notice text is on one line").toBe(1);
   const box = (await toast.boundingBox())!;
   const rows = await page.evaluate(() => {
