@@ -7,7 +7,7 @@ use crate::{
 };
 use infraternal_link::{
     device::close,
-    device_stream::{DeviceMeshAction, DeviceStream},
+    device_stream::{DeviceMeshAction, DeviceStream, admission_close_code},
     join::Joined,
     server_leaf_floor::{ServerLeafFloor, validity_seconds},
 };
@@ -185,11 +185,24 @@ impl DeviceMeshSession {
         carrier: DuplexStream,
         on_policy: impl Fn() + Send + Sync + 'static,
     ) {
-        let Ok(mut control) =
-            DeviceStream::connect_mesh(carrier, &self.joined, &self.floor, "infraternal-ios/1")
-                .await
-        else {
+        let Ok(attempt_generation) = self.state.lock().map(|state| state.generation) else {
             return;
+        };
+        let mut control = match DeviceStream::connect_mesh(
+            carrier,
+            &self.joined,
+            &self.floor,
+            "infraternal-ios/1",
+        )
+        .await
+        {
+            Ok(control) => control,
+            Err(error) => {
+                if admission_close_code(&error).is_some_and(ends_enrollment) {
+                    self.retire(Some(attempt_generation));
+                }
+                return;
+            }
         };
         let session = Arc::clone(&self);
         let Ok(Ok(generation)) = spawn_blocking(move || session.attach()).await else {
@@ -213,7 +226,7 @@ impl DeviceMeshSession {
                 }
             })
             .await
-            && matches!(u32::from(code), close::REVOKED | close::EXPIRED)
+            && ends_enrollment(code)
         {
             self.retire(Some(generation));
         }
@@ -237,6 +250,11 @@ impl DeviceMeshSession {
         }
         Some(result)
     }
+}
+
+/// Only a confirmed revocation or expiry ends the provider's enrollment.
+fn ends_enrollment(code: u16) -> bool {
+    matches!(u32::from(code), close::REVOKED | close::EXPIRED)
 }
 
 #[uniffi::export]

@@ -245,15 +245,15 @@ pub(crate) enum NotAdmitted {
 
 impl NotAdmitted {
     /// The close code that tells the device why its link ends.
-    fn close_code(self) -> u32 {
+    pub(crate) fn close_code(self) -> u32 {
         match self {
             Self::Refused => close::REVOKED,
             Self::Unavailable => close::UNAVAILABLE,
         }
     }
 
-    /// Express the admission result without returning ledger details.
-    pub(crate) fn io_error(self) -> io::Error {
+    /// Report native QUIC admission failure after sending its application close.
+    fn io_error(self) -> io::Error {
         match self {
             Self::Refused => io::ErrorKind::PermissionDenied,
             Self::Unavailable => io::ErrorKind::WouldBlock,
@@ -390,9 +390,13 @@ pub(crate) async fn serve_stream<H: Send>(
     handshake: H,
     mesh: Option<DeviceMeshContext>,
 ) -> io::Result<()> {
-    let (_signal, mut cut) = watch_admitted(&store, &authority, &fingerprint)
-        .await
-        .map_err(NotAdmitted::io_error)?;
+    let (_signal, mut cut) = match watch_admitted(&store, &authority, &fingerprint).await {
+        Ok(admission) => admission,
+        Err(reason) => {
+            send_stream_close(control, reason.close_code()).await;
+            return Ok(());
+        }
+    };
     let available = if mesh.is_some() { DEVICE_MESH_CAP } else { 0 };
     let (mut receive, capabilities) =
         tokio::time::timeout(HELLO_DEADLINE, hello_frames(control, available))
@@ -418,17 +422,24 @@ pub(crate) async fn serve_stream<H: Send>(
         } => code,
     };
     drop(lease);
-    let _ = Transmit::default()
-        .send(
+    send_stream_close(control, code).await;
+    Ok(())
+}
+
+/// Deliver a terminal status inside the already authenticated stream, even before Hello.
+pub(crate) async fn send_stream_close(control: &impl Channel, code: u32) {
+    let _ = tokio::time::timeout(
+        HELLO_DEADLINE,
+        Transmit::default().send(
             control,
             0,
             &Frame::Close {
                 code: u16::try_from(code).unwrap_or_default(),
                 reason: "",
             },
-        )
-        .await;
-    Ok(())
+        ),
+    )
+    .await;
 }
 
 /// Accept control stream 0 and read the device's version-1 Hello, then send

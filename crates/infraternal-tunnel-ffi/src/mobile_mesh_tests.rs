@@ -1,4 +1,4 @@
-//! Cut an authenticated control stream while a real WireGuard packet flow is alive.
+//! Cut an authenticated control stream while a real `WireGuard` packet flow is alive.
 #![allow(clippy::unwrap_used)]
 
 use super::*;
@@ -228,8 +228,8 @@ impl Channel for Control {
 }
 
 impl Control {
-    /// Authenticate both ends and negotiate the real mesh stream.
-    async fn open(
+    /// Authenticate both ends without granting mesh control.
+    async fn authenticate(
         session: Arc<DeviceMeshSession>,
         acceptor: &TlsAcceptor,
     ) -> (Self, JoinHandle<()>) {
@@ -241,6 +241,15 @@ impl Control {
             reader: AsyncMutex::new(reader),
             writer: AsyncMutex::new(writer),
         };
+        (control, worker)
+    }
+
+    /// Negotiate the real mesh stream after authentication.
+    async fn open(
+        session: Arc<DeviceMeshSession>,
+        acceptor: &TlsAcceptor,
+    ) -> (Self, JoinHandle<()>) {
+        let (control, worker) = Self::authenticate(session, acceptor).await;
         let mut receive = Receive::default();
         let first = receive.next(&control).await.unwrap().frame;
         assert!(matches!(
@@ -263,6 +272,23 @@ impl Control {
             .await
             .unwrap();
         (control, worker)
+    }
+
+    /// Return the same authenticated pre-Hello close as the HTTP device route.
+    async fn refuse(session: Arc<DeviceMeshSession>, acceptor: &TlsAcceptor, code: u32) {
+        let (control, worker) = Self::authenticate(session, acceptor).await;
+        Transmit::default()
+            .send(
+                &control,
+                0,
+                &Frame::Close {
+                    code: u16::try_from(code).unwrap(),
+                    reason: "",
+                },
+            )
+            .await
+            .unwrap();
+        worker.await.unwrap();
     }
 
     /// Send one coordinator request and decode its matching reply.
@@ -296,7 +322,7 @@ impl Control {
 /// The values needed to route packets from one fixture node to the other.
 #[derive(serde::Deserialize)]
 struct PeerIdentity {
-    /// Live WireGuard key.
+    /// Live `WireGuard` key.
     public_key: PublicKey,
     /// Port bound on loopback.
     port: u16,
@@ -355,10 +381,10 @@ fn tcp(left: bool, flags: u8, sequence: u32, ack: u32, payload: &[u8]) -> Vec<u8
 /// Exchange one plaintext packet through the two live encrypted packet adapters.
 async fn deliver(sender: &DevicePacketFlow, receiver: &DevicePacketFlow, packet: Vec<u8>) {
     sender.submit_packets(vec![packet.clone()]).unwrap();
-    let received = tokio::time::timeout(WAIT, receiver.take_packets())
+    let packets = tokio::time::timeout(WAIT, receiver.take_packets())
         .await
         .unwrap();
-    assert_eq!(received, vec![packet]);
+    assert_eq!(packets, vec![packet]);
 }
 
 /// An existing TCP flow survives EOF and an authenticated replacement with a new server epoch.
@@ -414,6 +440,8 @@ async fn tcp_flow_survives_an_authenticated_carrier_replacement() {
         deliver(&a_flow, &b_flow, tcp(true, 0x10, 101, 201, b"")).await;
         drop(a);
         a_worker.await.unwrap();
+        Control::refuse(Arc::clone(&left), &acceptor, close::UNAVAILABLE).await;
+        assert!(!left.is_retired());
         deliver(&a_flow, &b_flow, tcp(true, 0x18, 101, 201, b"before")).await;
 
         let (replacement, replacement_worker) = Control::open(Arc::clone(&left), &acceptor).await;
@@ -430,18 +458,9 @@ async fn tcp_flow_survives_an_authenticated_carrier_replacement() {
         assert!(Arc::ptr_eq(&a_flow, &left.packet_flow().unwrap()));
         assert_eq!(left_settings.installed.load(Ordering::Relaxed), 1);
         deliver(&a_flow, &b_flow, tcp(true, 0x18, 107, 201, b"after")).await;
-        Transmit::default()
-            .send(
-                &replacement,
-                0,
-                &Frame::Close {
-                    code: u16::try_from(close::REVOKED).unwrap(),
-                    reason: "",
-                },
-            )
-            .await
-            .unwrap();
+        drop(replacement);
         replacement_worker.await.unwrap();
+        Control::refuse(Arc::clone(&left), &acceptor, close::REVOKED).await;
         assert!(left.is_retired());
         assert!(left.packet_flow().is_err());
         left_settings.cleared.notified().await;

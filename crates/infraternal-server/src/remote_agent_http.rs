@@ -317,9 +317,19 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
             .device_links()
             .ok_or(io::ErrorKind::NotConnected)?;
         let authority =
-            crate::remote_device_link::admit_within(&api.store, &connection.peer_fingerprint)
+            match crate::remote_device_link::admit_within(&api.store, &connection.peer_fingerprint)
                 .await
-                .map_err(crate::remote_device_link::NotAdmitted::io_error)?;
+            {
+                Ok(authority) => authority,
+                Err(reason) => {
+                    crate::remote_device_link::send_stream_close(
+                        &connection.channel,
+                        reason.close_code(),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            };
         let mesh = api
             .hosts
             .device_mesh_runtime()

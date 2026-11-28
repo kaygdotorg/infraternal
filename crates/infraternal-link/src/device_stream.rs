@@ -25,6 +25,28 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 /// Actions allowed on the mesh control stream.
 pub use crate::device::DeviceMeshAction;
 
+/// A close delivered by the verified server before it admitted the device.
+#[derive(Debug)]
+struct AdmissionClose(u16);
+
+impl std::fmt::Display for AdmissionClose {
+    /// Describe the authenticated refusal without returning response contents.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "device admission closed ({})", self.0)
+    }
+}
+
+impl std::error::Error for AdmissionClose {}
+
+/// Recover an authenticated admission close from a failed device stream open.
+#[must_use]
+pub fn admission_close_code(error: &io::Error) -> Option<u16> {
+    error
+        .get_ref()?
+        .downcast_ref::<AdmissionClose>()
+        .map(|close| close.0)
+}
+
 /// One mutable control session over a platform-authenticated, upgraded byte carrier.
 pub struct DeviceStream<S> {
     /// Inner TLS confines the enrolled key and device frames to the pinned server.
@@ -119,11 +141,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DeviceStream<S> {
                 },
             )
             .await?;
-        let Frame::Hello {
-            version: 1, caps, ..
-        } = link.reply().await?
-        else {
-            return Err(io::ErrorKind::InvalidData.into());
+        let caps = match link.reply().await? {
+            Frame::Hello {
+                version: 1, caps, ..
+            } => caps,
+            Frame::Close { code, .. } => return Err(io::Error::other(AdmissionClose(code))),
+            _ => return Err(io::ErrorKind::InvalidData.into()),
         };
         if caps & requested != requested {
             return Err(io::ErrorKind::Unsupported.into());

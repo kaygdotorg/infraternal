@@ -314,6 +314,8 @@ impl DeviceServer {
 /// HTTPS replaces the QUIC lease and closes when the admitted device is revoked.
 #[tokio::test]
 async fn a_device_uses_the_https_control_carrier() {
+    use infraternal_link::device_stream::{DeviceStream, admission_close_code};
+
     let server = device_server().await;
     let (joined, _) = server.joined_device().await;
     let endpoint = device_endpoint(&joined);
@@ -344,6 +346,12 @@ async fn a_device_uses_the_https_control_carrier() {
     let close = tokio::time::timeout(Duration::from_secs(1), web.wait_for_close()).await;
     assert_eq!(u32::from(close.unwrap().unwrap()), REVOKED);
     assert!(!server.listeners.diagnostic_devices.holds(joined.host_id));
+    let refused =
+        DeviceStream::connect_mesh(server.device_carrier().await, &joined, &floor, DEVICE)
+            .await
+            .err()
+            .expect("a revoked device cannot reattach");
+    assert_eq!(admission_close_code(&refused).map(u32::from), Some(REVOKED));
 }
 
 /// Supplies one coordinator operation plus a deliberately out-of-scope control call.
