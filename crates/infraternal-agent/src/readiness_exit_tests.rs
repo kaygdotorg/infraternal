@@ -8,14 +8,11 @@ async fn ownership_eof_does_not_discard_private_terminal_output() {
     use infraternal_shim::frame::{MULTI_WRITER, SESSION_OWNER};
     use std::time::Duration;
     let id = *uuid::Uuid::new_v4().as_bytes();
-    let root = PathBuf::from(
-        std::env::var_os("INFRATERNAL_TEST_STATE_ROOT").unwrap_or_else(|| "../../target".into()),
-    )
-    .join(format!(
-        "e{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    let fixture = crate::socket_test_dir(format!(
+        "state/sessions/{}.sock",
+        uuid::Uuid::from_bytes(id).simple()
     ));
-    let state = sessions::state(Some(root)).unwrap();
+    let state = sessions::state(Some(fixture.path().join("state"))).unwrap();
     let path = sessions::rendezvous(&state, id);
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let (retired, done) = oneshot::channel();

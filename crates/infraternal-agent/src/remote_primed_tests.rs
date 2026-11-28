@@ -2,6 +2,7 @@
 use super::*;
 use crate::sessions::Reader;
 use infraternal_shim::frame::{Frame as Shim, MULTI_WRITER, SEQUENCED_INPUT, SHARED_WRITER};
+use infraternal_test_support::SocketTempDir;
 use std::{os::unix::fs::DirBuilderExt, path::PathBuf};
 use tokio::{
     io::AsyncWriteExt,
@@ -10,6 +11,8 @@ use tokio::{
 };
 
 struct Fixture {
+    #[expect(dead_code, reason = "owns the private socket fixture root")]
+    directory: SocketTempDir,
     state: PathBuf,
     task: JoinHandle<()>,
     seen: mpsc::Receiver<Shim>,
@@ -24,15 +27,21 @@ impl Drop for Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let state = crate::test_state_root()
-            .join("mc")
-            .join(&uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let id = *uuid::Uuid::new_v4().as_bytes();
+        let directory = SocketTempDir::in_root(
+            crate::test_state_root(),
+            format!(
+                "state/sessions/{}.sock",
+                uuid::Uuid::from_bytes(id).simple()
+            ),
+        )
+        .unwrap();
+        let state = directory.path().join("state");
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(state.join("sessions"))
             .unwrap();
-        let id = *uuid::Uuid::new_v4().as_bytes();
         let socket = state
             .join("sessions")
             .join(format!("{}.sock", uuid::Uuid::from_bytes(id).simple()));
@@ -84,6 +93,7 @@ impl Fixture {
             }
         });
         Self {
+            directory,
             state,
             task,
             seen,

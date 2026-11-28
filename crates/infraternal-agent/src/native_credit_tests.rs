@@ -1,14 +1,16 @@
 //! Exercises private native-stream credit backpressure while a real Unix shim handshake is deliberately paused [64][130], #78.
 use super::*;
+use infraternal_test_support::SocketTempDir;
 
 #[tokio::test]
 async fn private_credit_burst_waits_for_its_shim_without_retiring_native_stream() {
     let id = uuid::Uuid::new_v4();
-    let base = crate::test_state_root();
-    let path = sessions::state(Some(
-        base.join(format!("c{}", &id.simple().to_string()[..8])),
-    ))
+    let base = SocketTempDir::in_root(
+        crate::test_state_root(),
+        "state/sessions/00000000000000000000000000000000.sock",
+    )
     .unwrap();
+    let path = sessions::state(Some(base.path().join("state"))).unwrap();
     let state = State { path, pid: None };
     let socket = state
         .path

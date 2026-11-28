@@ -1,42 +1,33 @@
 //! Gives SSH fixtures owned roots short enough for their longest Linux Unix-socket path.
 #![allow(clippy::expect_used)]
 
-use std::{ops::Deref, os::unix::ffi::OsStrExt, path::PathBuf};
+use infraternal_test_support::SocketTempDir;
+use std::{ops::Deref, path::PathBuf};
 
-const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
 const RECOVERY_SOCKET_SUFFIX_BYTES: usize = 72;
 
-/// Must outlive fixture children; only a private fallback is removed on drop.
+/// Must outlive fixture children; its unique directory is removed on drop.
 pub struct ScratchRoot {
-    path: PathBuf,
-    private: bool,
+    directory: SocketTempDir,
 }
 
 impl Deref for ScratchRoot {
-    type Target = PathBuf;
+    type Target = std::path::Path;
 
-    fn deref(&self) -> &PathBuf {
-        &self.path
+    fn deref(&self) -> &std::path::Path {
+        self.directory.path()
     }
 }
 
 impl AsRef<std::path::Path> for ScratchRoot {
     fn as_ref(&self) -> &std::path::Path {
-        &self.path
+        self.directory.path()
     }
 }
 
 impl AsRef<std::ffi::OsStr> for ScratchRoot {
     fn as_ref(&self) -> &std::ffi::OsStr {
-        self.path.as_os_str()
-    }
-}
-
-impl Drop for ScratchRoot {
-    fn drop(&mut self) {
-        if self.private {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
+        self.directory.path().as_os_str()
     }
 }
 
@@ -67,30 +58,13 @@ pub fn recovery_scratch() -> ScratchRoot {
 }
 
 fn scratch_root(requested: Option<PathBuf>, default_root: PathBuf) -> ScratchRoot {
-    let process_id = format!("{:x}", std::process::id());
-    // The recovery socket adds a 72-byte suffix and a process-id/sequence
-    // directory of at most eight bytes. Reserve one separator before the
-    // Linux 107-byte pathname limit; the kernel adds the terminating NUL.
-    let max_root_bytes =
-        MAX_UNIX_SOCKET_PATH_BYTES - RECOVERY_SOCKET_SUFFIX_BYTES - 1 - process_id.len() - 2;
     let requested = requested.unwrap_or(default_root);
-    let private = requested.as_os_str().as_bytes().len() > max_root_bytes;
-    let root = if private {
-        // The owner outlives each fixture, including any child using its paths.
-        // HOME and TMPDIR cannot provide a bounded socket-path fallback.
-        nix::unistd::mkdtemp("/tmp/is-XXXXXX").expect("create private SSH fixture root")
-    } else {
-        requested
-    };
-    assert!(
-        root.as_os_str().as_bytes().len() <= max_root_bytes,
-        "SSH test fallback root exceeds the Unix socket path budget"
-    );
-    std::fs::create_dir_all(&root).expect("prepare job scratch");
-    ScratchRoot {
-        path: root,
-        private,
-    }
+    // Reserve the same 80-byte relative pathname used by the limit regression
+    // below; the fixture root itself stays independently owned and private.
+    let socket_suffix = "a".repeat(RECOVERY_SOCKET_SUFFIX_BYTES + 8);
+    let directory =
+        SocketTempDir::in_root(requested, socket_suffix).expect("create private SSH fixture root");
+    ScratchRoot { directory }
 }
 
 #[test]
@@ -100,7 +74,7 @@ fn deep_scratch_fallback_is_private_short_and_owned() {
 
     let deep = PathBuf::from("/unavailable").join("deep-worktree-".repeat(12));
     let scratch = scratch_root(Some(deep.clone()), deep);
-    let path = scratch.path.clone();
+    let path = scratch.directory.path().to_path_buf();
     assert_eq!(path.parent().unwrap(), std::path::Path::new("/tmp"));
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,

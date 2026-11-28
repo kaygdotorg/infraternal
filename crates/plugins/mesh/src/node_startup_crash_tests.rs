@@ -12,6 +12,7 @@
 )]
 
 use super::{Device, EngineKind, Node};
+use infraternal_test_support::SocketTempDir;
 use std::{
     io,
     os::unix::{fs::DirBuilderExt as _, net::UnixDatagram, process::ExitStatusExt as _},
@@ -85,7 +86,7 @@ fn startup_child() {
 }
 
 /// One test's private scratch directory, removed when the test ends, even on a failed assertion.
-struct Fixture(PathBuf);
+struct Fixture(SocketTempDir);
 
 impl Fixture {
     /// Check that the namespace is disposable, then create the scratch directory.
@@ -104,9 +105,10 @@ impl Fixture {
             Device::active_link().unwrap().is_none(),
             "run only in a namespace without a mesh interface"
         );
-        let fixture =
-            Self(std::env::temp_dir().join(format!("j1287-{name}-{}", std::process::id())));
-        private_directory(&fixture.0);
+        let fixture = Self(
+            SocketTempDir::new(format!("j1287-{name}-checkpoint"))
+                .expect("create private startup-crash fixture"),
+        );
         fixture
     }
 
@@ -149,13 +151,6 @@ impl Fixture {
         assert_eq!(&message[..length], step.as_bytes());
         killed.unwrap();
         assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
-    }
-}
-
-impl Drop for Fixture {
-    /// Delete only the directory this fixture created.
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

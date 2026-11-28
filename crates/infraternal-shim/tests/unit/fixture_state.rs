@@ -1,18 +1,12 @@
 //! Short per-run socket state paths for native fixtures, independent of build and home paths.
-use std::{
-    fs::DirBuilder,
-    ops::Deref,
-    os::unix::fs::DirBuilderExt,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
-
-static NEXT: AtomicU64 = AtomicU64::new(0);
+use infraternal_test_support::SocketTempDir;
+use std::{ops::Deref, path::PathBuf};
 
 /// Retains the private parent while callers pass path copies to real sessions.
 pub(crate) struct FixtureState {
     path: PathBuf,
-    private_root: Option<PathBuf>,
+    #[expect(dead_code, reason = "keeps the shared private socket root alive")]
+    socket_directory: SocketTempDir,
 }
 
 impl Deref for FixtureState {
@@ -38,9 +32,6 @@ impl AsRef<std::ffi::OsStr> for FixtureState {
 impl Drop for FixtureState {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
-        if let Some(root) = &self.private_root {
-            let _ = std::fs::remove_dir_all(root);
-        }
     }
 }
 
@@ -52,39 +43,16 @@ pub(crate) fn fixture_state() -> FixtureState {
 }
 
 fn fixture_state_in(root: &std::path::Path) -> FixtureState {
-    let name = format!(
-        "p{:x}-{:x}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    );
-    let fits = |root: &std::path::Path| {
-        // Include the relay's longer suffix, just as the Python fixtures do.
-        let socket = root
-            .join(&name)
-            .join("sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.upstream");
-        nix::sys::socket::UnixAddr::new(&socket).is_ok()
-    };
-    // mkdtemp creates a private, unique parent atomically. Explicit /tmp keeps
-    // the fallback independent of both HOME and TMPDIR, including deep builds.
-    let private_root = (!fits(root)).then(|| {
-        nix::unistd::mkdtemp("/tmp/if-XXXXXX").expect("create private socket fixture root")
-    });
-    let root = private_root.as_deref().unwrap_or(root);
-    assert!(
-        fits(root),
-        "test state path is too long for an AF_UNIX socket after fallback: {}",
-        root.join(&name).display()
-    );
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(root)
-        .expect("prepare test state parent directories");
+    let socket_directory = SocketTempDir::in_root(
+        root,
+        "state/base/sessions/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sock",
+    )
+    .expect("create private socket fixture root");
     // Leave the state itself absent for startup-refusal tests. The session
     // constructor must still create and validate its own private directory.
     FixtureState {
-        path: root.join(name),
-        private_root,
+        path: socket_directory.path().join("state"),
+        socket_directory,
     }
 }
 

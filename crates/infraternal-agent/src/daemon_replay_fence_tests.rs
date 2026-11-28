@@ -26,14 +26,11 @@ const HANG_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 async fn output_frame_crossing_the_replay_fence_is_delivered_without_another_command() {
     use infraternal_shim::frame::MULTI_WRITER;
     let id = *uuid::Uuid::new_v4().as_bytes();
-    let root = PathBuf::from(
-        std::env::var_os("INFRATERNAL_TEST_STATE_ROOT").unwrap_or_else(|| "../../target".into()),
-    )
-    .join(format!(
-        "f{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    let fixture = crate::socket_test_dir(format!(
+        "state/sessions/{}.sock",
+        uuid::Uuid::from_bytes(id).simple()
     ));
-    let state = sessions::state(Some(root)).unwrap();
+    let state = sessions::state(Some(fixture.path().join("state"))).unwrap();
     let path = sessions::rendezvous(&state, id);
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let peer = tokio::spawn(async move {
@@ -169,14 +166,11 @@ enum Wire {
 async fn order_behind_a_full_writer(head: u64, after: AfterOutput) -> Vec<Wire> {
     use infraternal_shim::frame::MULTI_WRITER;
     let id = *uuid::Uuid::new_v4().as_bytes();
-    let root = PathBuf::from(
-        std::env::var_os("INFRATERNAL_TEST_STATE_ROOT").unwrap_or_else(|| "../../target".into()),
-    )
-    .join(format!(
-        "o{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    let fixture = crate::socket_test_dir(format!(
+        "state/sessions/{}.sock",
+        uuid::Uuid::from_bytes(id).simple()
     ));
-    let state = sessions::state(Some(root)).unwrap();
+    let state = sessions::state(Some(fixture.path().join("state"))).unwrap();
     let path = sessions::rendezvous(&state, id);
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let (go, start_output) = tokio::sync::oneshot::channel::<()>();
@@ -398,14 +392,11 @@ enum AfterDetach {
 async fn order_after_a_starvation_detach(after: AfterDetach) -> Vec<Wire> {
     use infraternal_shim::frame::MULTI_WRITER;
     let id = *uuid::Uuid::new_v4().as_bytes();
-    let root = PathBuf::from(
-        std::env::var_os("INFRATERNAL_TEST_STATE_ROOT").unwrap_or_else(|| "../../target".into()),
-    )
-    .join(format!(
-        "d{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    let fixture = crate::socket_test_dir(format!(
+        "state/sessions/{}.sock",
+        uuid::Uuid::from_bytes(id).simple()
     ));
-    let state = sessions::state(Some(root)).unwrap();
+    let state = sessions::state(Some(fixture.path().join("state"))).unwrap();
     let path = sessions::rendezvous(&state, id);
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let (go, start_output) = tokio::sync::oneshot::channel::<()>();
@@ -581,14 +572,11 @@ async fn ended_after_a_detached_command_never_drops_an_output_held_for_the_write
 async fn a_cursor_rewind_marker_never_overtakes_an_output_held_for_the_writer() {
     use infraternal_shim::frame::{MULTI_WRITER, SHARED_WRITER};
     let id = *uuid::Uuid::new_v4().as_bytes();
-    let root = PathBuf::from(
-        std::env::var_os("INFRATERNAL_TEST_STATE_ROOT").unwrap_or_else(|| "../../target".into()),
-    )
-    .join(format!(
-        "r{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    let fixture = crate::socket_test_dir(format!(
+        "state/sessions/{}.sock",
+        uuid::Uuid::from_bytes(id).simple()
     ));
-    let state = sessions::state(Some(root)).unwrap();
+    let state = sessions::state(Some(fixture.path().join("state"))).unwrap();
     let path = sessions::rendezvous(&state, id);
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let (go, start_output) = tokio::sync::oneshot::channel::<()>();

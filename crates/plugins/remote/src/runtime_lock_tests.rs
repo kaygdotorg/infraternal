@@ -1,6 +1,7 @@
 //! Real lifetime-lock and admission checks for remote runtime/cleanup exclusion (#230).
 #![allow(clippy::unwrap_used)]
 use super::*;
+use infraternal_test_support::SocketTempDir;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 #[path = "../../../infraternal-shim/tests/unit/fixture_state.rs"]
@@ -11,27 +12,38 @@ struct Fixture(
     PathBuf,
     #[expect(dead_code, reason = "held only so its Drop removes the shared root")]
     Option<fixture_state::FixtureState>,
+    #[expect(dead_code, reason = "owns the extra-short socket fixture root")] Option<SocketTempDir>,
 );
 impl Fixture {
     fn new() -> Self {
         let state = fixture_state::fixture_state();
-        Self::prepare(state.to_path_buf(), Some(state))
+        Self::prepare(state.to_path_buf(), Some(state), None)
     }
 
     /// Session shims bind `base/sessions/sessions/<32 hex>.sock`, which is
     /// longer than the shared fixture's `AF_UNIX` budget allows for, so these
     /// tests take a private directory directly under /tmp.
     fn short() -> Self {
-        let root = nix::unistd::mkdtemp("/tmp/rl-XXXXXX").unwrap();
-        Self::prepare(root, None)
+        let socket_directory =
+            SocketTempDir::new("base/sessions/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sock")
+                .unwrap();
+        Self::prepare(
+            socket_directory.path().to_path_buf(),
+            None,
+            Some(socket_directory),
+        )
     }
 
-    fn prepare(root: PathBuf, state: Option<fixture_state::FixtureState>) -> Self {
+    fn prepare(
+        root: PathBuf,
+        state: Option<fixture_state::FixtureState>,
+        socket_directory: Option<SocketTempDir>,
+    ) -> Self {
         fs::create_dir_all(root.join("base/sessions")).unwrap();
         for path in [&root, &root.join("base"), &root.join("base/sessions")] {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        Self(root, state)
+        Self(root, state, socket_directory)
     }
     fn state(&self) -> PathBuf {
         self.0.join("base/sessions")

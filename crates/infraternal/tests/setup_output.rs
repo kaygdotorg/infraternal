@@ -2,6 +2,7 @@
 #![cfg(all(unix, feature = "plugin-server"))]
 #![allow(clippy::expect_used)]
 
+use infraternal_test_support::SocketTempDir;
 use std::{
     fs,
     io::{Read, Write},
@@ -15,8 +16,7 @@ use std::{
 
 #[test]
 fn setup_output_keeps_legacy_and_versioned_readers() {
-    let data = std::env::temp_dir().join(format!("it-setup-output-{}", std::process::id()));
-    fs::create_dir(&data).expect("private fixture directory");
+    let data = SocketTempDir::new("setup-token.sock").expect("private fixture directory");
     fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).expect("private permissions");
     let listener = UnixListener::bind(data.join("setup-token.sock")).expect("fixture socket");
     // This public synthetic string is never registered as an authentication capability.
@@ -53,7 +53,8 @@ fn setup_output_keeps_legacy_and_versioned_readers() {
 
 #[test]
 fn setup_token_finds_the_data_dir_from_a_system_service_without_flags() {
-    let root = std::env::temp_dir().join(format!("it-setup-unit-{}", std::process::id()));
+    let root =
+        SocketTempDir::new("server-state/setup-token.sock").expect("private fixture directory");
     let data = root.join("server-state");
     let units = root.join("systemd");
     fs::create_dir_all(&data).expect("private fixture directory");
@@ -144,9 +145,11 @@ fn unreadable_system_service_data_prints_one_sudo_command_line() {
 }
 #[test]
 fn setup_token_reads_a_traversable_directory_without_listing_access() {
-    let root = std::path::PathBuf::from(std::env::var_os("HOME").expect("fixture home"))
+    let requested = std::path::PathBuf::from(std::env::var_os("HOME").expect("fixture home"))
         .join(".cache/codex-scratch/review-setup-token-data/fixtures")
         .join(format!("execute-{}", std::process::id()));
+    let root = SocketTempDir::in_root(requested, "data/setup-token.sock")
+        .expect("private traversable fixture");
     let data = root.join("data");
     fs::create_dir_all(&data).expect("create socket fixture");
     let socket_path = data.join("setup-token.sock");
@@ -186,9 +189,11 @@ fn setup_token_reads_a_traversable_directory_without_listing_access() {
 }
 #[test]
 fn setup_token_permission_hint_covers_a_private_socket_in_a_readable_directory() {
-    let root = std::path::PathBuf::from(std::env::var_os("HOME").expect("fixture home"))
+    let requested = std::path::PathBuf::from(std::env::var_os("HOME").expect("fixture home"))
         .join(".cache/codex-scratch/review-setup-token-data/fixtures")
         .join(format!("socket-{}", std::process::id()));
+    let root = SocketTempDir::in_root(requested, "setup-token.sock")
+        .expect("private socket permission fixture");
     fs::create_dir_all(&root).expect("create readable fixture directory");
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755))
         .expect("set readable directory permissions");
@@ -221,9 +226,11 @@ fn setup_token_permission_hint_covers_a_private_socket_in_a_readable_directory()
 /// discovery is reached.
 #[test]
 fn setup_token_discovers_a_service_installed_through_a_versioned_binary_symlink() {
-    let root = std::path::PathBuf::from(std::env::var_os("HOME").expect("fixture home"))
+    let requested = std::path::PathBuf::from(std::env::var_os("HOME").expect("fixture home"))
         .join(".cache/codex-scratch/review-setup-token-data/fixtures")
         .join(format!("r-{}", std::process::id()));
+    let root =
+        SocketTempDir::in_root(requested, "d/setup-token.sock").expect("private symlink fixture");
     let data = root.join("d");
     let units = root.join("u");
     fs::create_dir_all(&data).expect("create data fixture");

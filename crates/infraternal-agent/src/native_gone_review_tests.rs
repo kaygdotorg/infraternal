@@ -1,28 +1,20 @@
 //! Independent #158 review: a native attachment must deliver the final session-gone answer before retirement.
 
 use super::*;
+use infraternal_test_support::SocketTempDir;
 
 struct SocketFixture {
     path: std::path::PathBuf,
-}
-
-impl Drop for SocketFixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+    #[expect(dead_code, reason = "owns the private socket fixture directory")]
+    directory: SocketTempDir,
 }
 
 fn socket_fixture_base(id: uuid::Uuid) -> SocketFixture {
-    use std::os::unix::fs::DirBuilderExt as _;
-
-    // Job-specific state roots can exceed AF_UNIX's 108-byte path limit after the rendezvous suffix.
-    // A private UUID directory in /tmp keeps this socket fixture short and isolates parallel test runs.
-    let path = std::path::PathBuf::from("/tmp").join(format!("if-{}", id.simple()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&path)
-        .unwrap();
-    SocketFixture { path }
+    let directory = SocketTempDir::new(format!("q00000000/sessions/{}.sock", id.simple())).unwrap();
+    SocketFixture {
+        path: directory.path().to_path_buf(),
+        directory,
+    }
 }
 
 /// A native peer that accepts `AttachTerm` but never consumes the final reply.

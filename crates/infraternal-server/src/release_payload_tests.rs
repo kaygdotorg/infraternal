@@ -1,6 +1,7 @@
 //! Real OpenSSH release fixtures and a local bucket exercise architecture selection and verified cache reuse [225].
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
+use infraternal_test_support::SocketTempDir;
 use std::time::Duration;
 use std::{
     collections::HashMap,
@@ -166,6 +167,8 @@ pub(crate) struct Release {
     pub(crate) root: PathBuf,
     pub(crate) files: HashMap<String, Vec<u8>>,
     pub(crate) trust: String,
+    /// Keeps the private fixture root alive while update tests bind its control socket.
+    _socket_directory: SocketTempDir,
 }
 impl Release {
     pub(crate) fn new(size: usize) -> Self {
@@ -201,7 +204,9 @@ impl Release {
         use std::process::Command;
         // The downloader bounds every write and fsync at 30 s; the slow build disk's
         // fsync stalls exceed that, so the fixture lives on the private TMPDIR (#509).
-        let root = std::env::temp_dir().join(format!("bucket-{}", uuid::Uuid::new_v4()));
+        let socket_directory =
+            SocketTempDir::new("restart/control.sock").expect("create private release fixture");
+        let root = socket_directory.path().to_path_buf();
         // The same fixture root owns latest-check staging and the payload cache.
         super::private_directory(&root).unwrap();
         let key = root.join("fixture-key");
@@ -297,7 +302,12 @@ impl Release {
             .chain(session_files)
             .map(|(name, bytes)| (format!("/releases/{version_name}/{name}"), bytes))
             .collect();
-        Self { root, files, trust }
+        Self {
+            root,
+            files,
+            trust,
+            _socket_directory: socket_directory,
+        }
     }
     /// Build a release resolver against this test bucket and isolated cache.
     fn resolver(&self, origin: String, cache: &str, development: bool) -> ReleasePayload {
@@ -319,12 +329,6 @@ impl Release {
         }
     }
 }
-impl Drop for Release {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.root).unwrap();
-    }
-}
-
 #[tokio::test]
 async fn signed_download_cache_hit_offline_and_tampered_cache() {
     let release = Release::new(1024);
