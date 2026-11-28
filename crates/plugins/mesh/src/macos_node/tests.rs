@@ -363,6 +363,13 @@ fn recording_worker_with_replace_hook(
                 WorkerCommand::Counters(reply) => {
                     let _ = reply.send(super::CounterMap::new());
                 }
+                #[cfg(feature = "relay")]
+                WorkerCommand::PrepareHandshake { reply, .. }
+                | WorkerCommand::ForceHandshake { reply, .. }
+                | WorkerCommand::RestorePeer { reply, .. }
+                | WorkerCommand::SetRelayRouteMtu { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
                 WorkerCommand::Stop(reply) => {
                     let _ = reply.send(Ok(()));
                     break;
@@ -376,6 +383,8 @@ fn recording_worker_with_replace_hook(
         commands,
         join: Some(join),
         probe_paths: super::probe_paths,
+        #[cfg(feature = "relay")]
+        probes: None,
     }
 }
 

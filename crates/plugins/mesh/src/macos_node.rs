@@ -568,6 +568,13 @@ impl HostNet for MacHostNet {
         probe_paths(config)
     }
 
+    fn user_mode_mtu_bounds() -> Option<(u16, u16)> {
+        crate::macos_helper::user_mode().then_some((
+            crate::macos_user_mode::MIN_MTU,
+            crate::macos_user_mode::MAX_MTU,
+        ))
+    }
+
     #[cfg(feature = "mesh-dns")]
     fn bind_dns(config: &Config) -> io::Result<crate::dns::Resolver> {
         crate::dns::Resolver::bind(config)

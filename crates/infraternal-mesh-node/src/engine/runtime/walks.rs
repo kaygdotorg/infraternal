@@ -39,6 +39,7 @@ pub async fn update_peers<H: HostNet>(
     next: &Config,
     admitted: &BTreeSet<PublicKey>,
     before: &BTreeMap<PublicKey, EngineEndpoint>,
+    relayed: &BTreeMap<PublicKey, SocketAddr>,
 ) -> io::Result<()> {
     let previous = installed_by_key(applied);
     if previous.is_empty() {
@@ -55,7 +56,7 @@ pub async fn update_peers<H: HostNet>(
             if let Some(at) = kept_address(
                 &policy.peer,
                 before.get(&key).copied().unwrap_or_default(),
-                None,
+                relayed.get(&key).copied(),
             ) && let Some(active) = peers
                 .iter_mut()
                 .find(|peer| peer.public_key.as_bytes() == &key.0)
@@ -200,12 +201,24 @@ impl<H: HostNet> RuntimeState<H> {
         let Ok(counters) = self.counters().await else {
             return;
         };
-        let started = self.walks.start(
-            wanted,
-            &observed(&counters),
-            before,
-            std::time::Instant::now(),
-        );
+        let observed = observed(&counters);
+        // A relayed peer is owned by its relay shim and is never walked off it (J699 P3-1).
+        #[cfg(feature = "relay")]
+        wanted.retain(|key, _| {
+            let engine_at = observed.get(key).and_then(|seen| seen.endpoint);
+            let relayed = self
+                .relayed
+                .get(key)
+                .copied()
+                .is_some_and(|shim| engine_at.is_none() || engine_at == Some(shim));
+            if relayed {
+                self.walks.abandon(*key);
+            }
+            !relayed
+        });
+        let started = self
+            .walks
+            .start(wanted, &observed, before, std::time::Instant::now());
         let mut moved = Vec::with_capacity(started.len());
         for walk in started {
             if walk.engine_at != Some(walk.address)
@@ -281,7 +294,11 @@ impl<H: HostNet> RuntimeState<H> {
     /// # Errors
     /// Reports an address inside the mesh, a peer the configuration does not install, or a
     /// device that rejected the update.
-    async fn set_endpoint(&self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
+    pub(super) async fn set_endpoint(
+        &self,
+        key: PublicKey,
+        endpoint: SocketAddr,
+    ) -> io::Result<()> {
         let address = endpoint.ip().to_canonical();
         if self.routes.contains(&address) {
             return Err(io::ErrorKind::InvalidInput.into());

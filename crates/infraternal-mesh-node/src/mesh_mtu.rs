@@ -1,6 +1,6 @@
 //! Derive mesh route budgets from MTUs supplied by the host platform.
 
-use std::io;
+use std::{collections::BTreeMap, io, net::IpAddr};
 
 /// The per-peer route MTU used before an endpoint route is available or when lookup fails.
 pub const FALLBACK_MESH_MTU: u16 = 1200;
@@ -55,6 +55,57 @@ pub fn interface_mtu(peer_mtus: &[u16]) -> u16 {
         .max()
         .unwrap_or(FALLBACK_MESH_MTU)
         .max(IPV6_MINIMUM_MTU)
+}
+
+/// Overlay active per-peer relay MTU overrides onto direct-path route budgets.
+///
+/// A relayed peer uses its active relay link's derived MTU instead of its direct underlay
+/// budget; peers without an override keep their direct budget from `base_route_mtus`.
+/// In system mode (`user_mode_bounds == None`), the shared interface MTU follows the largest
+/// effective peer budget floored at [`IPV6_MINIMUM_MTU`]. In user mode
+/// (`user_mode_bounds == Some((min, max))`), one prefix route covers every peer, so the
+/// interface MTU follows the smallest effective peer budget clamped to `[min, max]`.
+#[must_use]
+pub fn apply_relay_mtu_overrides(
+    config: &crate::dataplane::Config,
+    base_route_mtus: &BTreeMap<IpAddr, u16>,
+    relay_mtus: &BTreeMap<crate::policy::model::PublicKey, u16>,
+    user_mode_bounds: Option<(u16, u16)>,
+) -> (BTreeMap<IpAddr, u16>, u16) {
+    let mut route_mtus = base_route_mtus.clone();
+    let mut peer_mtus = Vec::with_capacity(config.peers.len());
+    for policy in config.peers.values() {
+        let override_mtu = relay_mtus.get(&policy.peer.key).copied().or_else(|| {
+            policy
+                .peer
+                .previous_key
+                .and_then(|previous| relay_mtus.get(&previous).copied())
+        });
+        let peer_mtu = if let Some(mtu) = override_mtu {
+            for address in policy.peer.routed_addresses() {
+                route_mtus.insert(address, mtu);
+            }
+            mtu
+        } else {
+            policy
+                .peer
+                .routed_addresses()
+                .filter_map(|address| base_route_mtus.get(&address).copied())
+                .min()
+                .unwrap_or(FALLBACK_MESH_MTU)
+        };
+        peer_mtus.push(peer_mtu);
+    }
+    let iface_mtu = match user_mode_bounds {
+        Some((min_mtu, max_mtu)) => peer_mtus
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or(min_mtu)
+            .clamp(min_mtu, max_mtu),
+        None => interface_mtu(&peer_mtus),
+    };
+    (route_mtus, iface_mtu)
 }
 
 /// Return the safe inner MTU after reserving IPv6 encapsulation and encryption padding.
@@ -205,6 +256,129 @@ mod tests {
     #[test]
     fn interface_mtu_uses_the_ipv6_floor_without_peer_routes() {
         assert_eq!(interface_mtu(&[]), IPV6_MINIMUM_MTU);
+    }
+
+    /// System mode overrides only the relayed peer's host routes while keeping direct peers
+    /// and the shared interface at their larger budgets; user mode lowers the shared utun MTU
+    /// to fit the narrowest effective peer budget clamped to its helper bounds.
+    #[test]
+    fn relay_mtu_overrides_respect_system_and_user_mode_bounds() {
+        use crate::{
+            dataplane::{Config, DefaultPolicy, Peer, PeerPolicy},
+            policy::{
+                model::{Addresses, NodeId, PublicKey},
+                rules::TrafficPolicy,
+            },
+        };
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let peer_a = Peer {
+            key: PublicKey([1; 32]),
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 2),
+                ipv6: "fd01::2".parse::<Ipv6Addr>().unwrap_or(Ipv6Addr::LOCALHOST),
+            },
+            endpoint: None,
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let peer_b = Peer {
+            key: PublicKey([2; 32]),
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 3),
+                ipv6: "fd01::3".parse::<Ipv6Addr>().unwrap_or(Ipv6Addr::LOCALHOST),
+            },
+            endpoint: None,
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let config = Config {
+            version: 1,
+            authority_epoch: None,
+            rotation_operation: None,
+            node: NodeId(1),
+            server: None,
+            local_key: None,
+            #[cfg(feature = "mesh-dns")]
+            name: None,
+            #[cfg(feature = "mesh-dns")]
+            dns_suffix: "internal".to_owned(),
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 1),
+                ipv6: "fd01::1".parse::<Ipv6Addr>().unwrap_or(Ipv6Addr::LOCALHOST),
+            },
+            default_policy: DefaultPolicy::Deny,
+            exposure: None,
+            peers: BTreeMap::from([
+                (
+                    NodeId(2),
+                    PeerPolicy {
+                        peer: peer_a.clone(),
+                        inbound: TrafficPolicy::All,
+                        outbound: TrafficPolicy::All,
+                        access_ssh: None,
+                        networks: crate::dataplane::PeerNetworks::default(),
+                    },
+                ),
+                (
+                    NodeId(3),
+                    PeerPolicy {
+                        peer: peer_b.clone(),
+                        inbound: TrafficPolicy::All,
+                        outbound: TrafficPolicy::All,
+                        access_ssh: None,
+                        networks: crate::dataplane::PeerNetworks::default(),
+                    },
+                ),
+            ]),
+            #[cfg(feature = "mesh-dns")]
+            peer_names: BTreeMap::new(),
+        };
+        let mut base = BTreeMap::new();
+        for addr in peer_a.routed_addresses().chain(peer_b.routed_addresses()) {
+            base.insert(addr, 1408);
+        }
+        let overrides = BTreeMap::from([(peer_a.key, 1328)]);
+
+        let (sys_routes, sys_iface) = apply_relay_mtu_overrides(&config, &base, &overrides, None);
+        assert_eq!(
+            sys_routes.get(&IpAddr::V4(peer_a.addresses.ipv4)),
+            Some(&1328)
+        );
+        assert_eq!(
+            sys_routes.get(&IpAddr::V4(peer_b.addresses.ipv4)),
+            Some(&1408)
+        );
+        assert_eq!(sys_iface, 1408);
+
+        let (_, user_iface) =
+            apply_relay_mtu_overrides(&config, &base, &overrides, Some((IPV6_MINIMUM_MTU, 1420)));
+        assert_eq!(user_iface, 1328);
+
+        // A relay budget below IPv6's floor still clamps the user-mode utun MTU to 1280.
+        let narrow = BTreeMap::from([(peer_a.key, 1168)]);
+        let (_, narrow_user_iface) =
+            apply_relay_mtu_overrides(&config, &base, &narrow, Some((IPV6_MINIMUM_MTU, 1420)));
+        assert_eq!(narrow_user_iface, IPV6_MINIMUM_MTU);
+
+        // Clearing overrides restores both routes and interface MTU to the direct budget.
+        let (restored_routes, restored_user_iface) = apply_relay_mtu_overrides(
+            &config,
+            &base,
+            &BTreeMap::new(),
+            Some((IPV6_MINIMUM_MTU, 1420)),
+        );
+        assert_eq!(
+            restored_routes.get(&IpAddr::V4(peer_a.addresses.ipv4)),
+            Some(&1408)
+        );
+        assert_eq!(restored_user_iface, 1408);
     }
 
     /// macOS route output supplies an interface MTU in a header and its matching value row.

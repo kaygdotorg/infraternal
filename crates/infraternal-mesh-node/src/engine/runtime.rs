@@ -1,9 +1,13 @@
 //! Serialize device updates while preserving the order of host effects and rollback.
 
+#[cfg(feature = "relay")]
+use super::udp::DirectProbeHandle;
 use super::{
     udp::{BoundUdpFactory, bind_udp},
     utun::{UtunRx, UtunTx},
 };
+#[cfg(feature = "relay")]
+use crate::policy::model::PublicKey;
 use crate::{
     dataplane::Config,
     handshake_admission::{ConfirmedEndpointFeed, PeerAdmission},
@@ -18,6 +22,8 @@ use gotatun::{
     x25519::{PublicKey as X25519PublicKey, StaticSecret},
 };
 use ipnetwork::IpNetwork;
+#[cfg(feature = "relay")]
+use std::net::SocketAddr;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -150,6 +156,14 @@ pub trait HostNet: Send + Sync + Sized + 'static {
 
     /// Read the effective mesh budget with a fresh, per-snapshot probe cache.
     fn probe_paths(config: Option<&Config>) -> PathBudgets;
+
+    /// Interface MTU clamp `(min, max)` when the platform routes the whole mesh prefix instead
+    /// of per-peer host routes (macOS user mode); `None` when per-peer host routes carry their
+    /// own MTUs (system mode).
+    #[must_use]
+    fn user_mode_mtu_bounds() -> Option<(u16, u16)> {
+        None
+    }
 
     /// Bind a DNS listener for the snapshot's local resolver address.
     #[cfg(feature = "mesh-dns")]
@@ -369,6 +383,44 @@ pub enum WorkerCommand {
     },
     /// Read live counters from the device.
     Counters(sync::SyncSender<CounterMap>),
+    /// Clear any incomplete handshake so the relay initiator starts cleanly, or move a live session.
+    #[cfg(feature = "relay")]
+    PrepareHandshake {
+        /// Peer whose handshake state is prepared for relay takeover.
+        key: PublicKey,
+        /// Local relay shim address for this peer.
+        endpoint: SocketAddr,
+        /// Result of preparing the peer on the live device.
+        reply: sync::SyncSender<io::Result<()>>,
+    },
+    /// Point `key` at the relay shim `endpoint` and initiate a handshake immediately.
+    #[cfg(feature = "relay")]
+    ForceHandshake {
+        /// Peer to move onto `endpoint` and initiate toward.
+        key: PublicKey,
+        /// Local relay shim address for this peer.
+        endpoint: SocketAddr,
+        /// Result of updating the endpoint and spawning the handshake.
+        reply: sync::SyncSender<io::Result<()>>,
+    },
+    /// Remove any relay endpoint override and restore `key` from the accepted configuration.
+    #[cfg(feature = "relay")]
+    RestorePeer {
+        /// Peer whose configured direct endpoint should be restored.
+        key: PublicKey,
+        /// Result of restoring the peer.
+        reply: sync::SyncSender<io::Result<()>>,
+    },
+    /// Apply or clear a relayed peer's derived route MTU override.
+    #[cfg(feature = "relay")]
+    SetRelayRouteMtu {
+        /// Peer whose route or interface MTU budget changed.
+        key: PublicKey,
+        /// Active relay MTU override, or `None` to restore the direct budget.
+        mtu: Option<u16>,
+        /// Result of applying the host route/interface MTU update.
+        reply: sync::SyncSender<io::Result<()>>,
+    },
     /// Request teardown and wait for host cleanup.
     Stop(sync::SyncSender<io::Result<()>>),
     /// Hand a real-Mac test the worker's admission guard, so it can check what the guard
@@ -385,6 +437,9 @@ pub struct Worker {
     pub join: Option<JoinHandle<()>>,
     /// Probe snapshot MTUs on the caller thread.
     pub probe_paths: fn(Option<&Config>) -> PathBudgets,
+    /// Direct-path probes bound to the worker's UDP socket, handed to `RelayPaths`.
+    #[cfg(feature = "relay")]
+    pub probes: Option<DirectProbeHandle>,
 }
 
 /// Worker initialization paused until the node commits its startup state.
@@ -395,6 +450,8 @@ pub struct PendingWorker<H: HostNet> {
     gate: Option<sync::SyncSender<bool>>,
     ready: sync::Receiver<io::Result<()>>,
     info: RuntimeInfo,
+    #[cfg(feature = "relay")]
+    probes: Option<DirectProbeHandle>,
 }
 
 impl<H: HostNet> PendingWorker<H> {
@@ -447,11 +504,17 @@ impl<H: HostNet> PendingWorker<H> {
                 };
                 let admission = Arc::clone(&factory.admission);
                 let udp = factory.send.clone();
+                #[cfg(feature = "relay")]
+                let probes = factory.probes.clone();
                 let PathBudgets {
                     route_mtus: initial_route_mtus,
                     interface_mtu,
                 } = budgets;
-                if info_tx.send(Ok(info.clone())).is_err() || !gate_rx.recv().unwrap_or(false) {
+                #[cfg(feature = "relay")]
+                let info_payload = (info.clone(), probes);
+                #[cfg(not(feature = "relay"))]
+                let info_payload = info.clone();
+                if info_tx.send(Ok(info_payload)).is_err() || !gate_rx.recv().unwrap_or(false) {
                     return;
                 }
                 let device = runtime.block_on(async {
@@ -537,6 +600,15 @@ impl<H: HostNet> PendingWorker<H> {
                     device: Some(Arc::new(device)),
                     handshakes: tokio::task::JoinSet::new(),
                     walks: crate::candidate_walks::Walks::default(),
+                    #[cfg(feature = "relay")]
+                    relayed: BTreeMap::new(),
+                    #[cfg(feature = "relay")]
+                    relay_mtus: BTreeMap::new(),
+                    #[cfg(feature = "relay")]
+                    base_budgets: PathBudgets {
+                        route_mtus: initial_route_mtus.clone(),
+                        interface_mtu,
+                    },
                     config,
                     routes: info.routes,
                     route_mtus: initial_route_mtus,
@@ -555,6 +627,15 @@ impl<H: HostNet> PendingWorker<H> {
                 };
                 runtime.block_on(run_worker(receiver, state));
             })?;
+        #[cfg(feature = "relay")]
+        let (info, probes) = match info_rx.recv().map_err(|_| io::ErrorKind::BrokenPipe)? {
+            Ok(info) => info,
+            Err(error) => {
+                let _ = join.join();
+                return Err(error);
+            }
+        };
+        #[cfg(not(feature = "relay"))]
         let info = match info_rx.recv().map_err(|_| io::ErrorKind::BrokenPipe)? {
             Ok(info) => info,
             Err(error) => {
@@ -569,6 +650,8 @@ impl<H: HostNet> PendingWorker<H> {
             gate: Some(gate_tx),
             ready: ready_rx,
             info,
+            #[cfg(feature = "relay")]
+            probes,
         })
     }
 
@@ -600,6 +683,8 @@ impl<H: HostNet> PendingWorker<H> {
                 commands: self.commands.clone(),
                 join: Some(join),
                 probe_paths: H::probe_paths,
+                #[cfg(feature = "relay")]
+                probes: self.probes.take(),
             },
             self.info.clone(),
         ))
@@ -694,6 +779,116 @@ impl Worker {
         }
         stopped
     }
+
+    /// Return the direct-path probes bound to this worker's UDP socket and, on the first call,
+    /// the receiver of their finished answers.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn direct_probes(
+        &self,
+    ) -> Option<(
+        crate::direct_probe::DirectProbes,
+        Option<mpsc::Receiver<crate::direct_probe::Answer>>,
+    )> {
+        let (probes, answers) = self.probes.as_ref()?;
+        let taken = answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        Some((probes.clone(), taken))
+    }
+
+    /// Return a relay callback that points `key` at `endpoint` and initiates a handshake.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn handshake_starter(
+        &self,
+        key: PublicKey,
+        endpoint: SocketAddr,
+    ) -> Arc<dyn Fn() + Send + Sync> {
+        let commands = self.commands.clone();
+        Arc::new(move || {
+            let (reply, result) = sync::sync_channel(1);
+            if commands
+                .send(WorkerCommand::ForceHandshake {
+                    key,
+                    endpoint,
+                    reply,
+                })
+                .is_ok()
+            {
+                let _ = result.recv();
+            }
+        })
+    }
+
+    /// Return a relay callback that preserves a live session or clears an incomplete handshake.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn handshake_preparer(
+        &self,
+        key: PublicKey,
+        endpoint: SocketAddr,
+    ) -> Arc<dyn Fn() -> io::Result<()> + Send + Sync> {
+        let commands = self.commands.clone();
+        Arc::new(move || {
+            let (reply, result) = sync::sync_channel(1);
+            commands
+                .send(WorkerCommand::PrepareHandshake {
+                    key,
+                    endpoint,
+                    reply,
+                })
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            result.recv().map_err(|_| io::ErrorKind::BrokenPipe)?
+        })
+    }
+
+    /// Restore `key`'s configured direct endpoint after its relay shim stops.
+    /// # Errors
+    /// Reports a stopped worker or a rejected device update.
+    #[cfg(feature = "relay")]
+    pub fn restore_peer(&self, key: PublicKey) -> io::Result<()> {
+        let (reply, result) = sync::sync_channel(1);
+        self.commands
+            .send(WorkerCommand::RestorePeer { key, reply })
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        result.recv().map_err(|_| io::ErrorKind::BrokenPipe)?
+    }
+
+    /// Return a relay callback that restores `key` from the latest accepted configuration.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn endpoint_restorer(
+        &self,
+        key: PublicKey,
+    ) -> Arc<dyn Fn() -> io::Result<()> + Send + Sync> {
+        let commands = self.commands.clone();
+        Arc::new(move || {
+            let (reply, result) = sync::sync_channel(1);
+            commands
+                .send(WorkerCommand::RestorePeer { key, reply })
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            result.recv().map_err(|_| io::ErrorKind::BrokenPipe)?
+        })
+    }
+
+    /// Return a relay callback that keeps `key`'s route or interface MTU on its active path budget.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn route_mtu_updater(
+        &self,
+        key: PublicKey,
+    ) -> Arc<dyn Fn(Option<u16>) -> io::Result<()> + Send + Sync> {
+        let commands = self.commands.clone();
+        Arc::new(move |mtu| {
+            let (reply, result) = sync::sync_channel(1);
+            commands
+                .send(WorkerCommand::SetRelayRouteMtu { key, mtu, reply })
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            result.recv().map_err(|_| io::ErrorKind::BrokenPipe)?
+        })
+    }
 }
 
 impl Drop for Worker {
@@ -715,6 +910,15 @@ pub struct RuntimeState<H: HostNet> {
     pub handshakes: tokio::task::JoinSet<()>,
     /// Per-peer candidate walks driven by the worker's event loop.
     pub walks: crate::candidate_walks::Walks,
+    /// Relayed peers and their active loopback shim endpoints, preserved across snapshot updates.
+    #[cfg(feature = "relay")]
+    pub relayed: BTreeMap<PublicKey, SocketAddr>,
+    /// Active per-peer relay MTU overrides, layered over `base_budgets`.
+    #[cfg(feature = "relay")]
+    pub relay_mtus: BTreeMap<PublicKey, u16>,
+    /// Direct-path budgets from the most recent snapshot, before relay MTU overrides.
+    #[cfg(feature = "relay")]
+    pub base_budgets: PathBudgets,
     /// Snapshot successfully applied to the device.
     pub config: Option<Config>,
     /// Host routes installed for the current snapshot.
@@ -805,7 +1009,15 @@ impl<H: HostNet> RuntimeState<H> {
                     .map(H::tunnel_name)
                     .ok_or(io::ErrorKind::NotConnected)?
                     .to_owned();
+                #[cfg(feature = "relay")]
+                let base_budgets = budgets.clone();
+                #[cfg(feature = "relay")]
+                let budgets = self.effective_budgets(&config, &budgets);
                 self.refresh_unchanged_mesh_mtus(budgets).await?;
+                #[cfg(feature = "relay")]
+                {
+                    self.base_budgets = base_budgets;
+                }
                 H::filter(self.utun.as_ref().ok_or(io::ErrorKind::NotConnected)?)
                     .publish_policy(policy);
                 self.config = Some(config);
@@ -898,6 +1110,10 @@ impl<H: HostNet> RuntimeState<H> {
         let old_config = self.config.clone();
         let old_routes = self.routes.clone();
         let device = self.device.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        #[cfg(feature = "relay")]
+        let base_budgets = budgets.clone();
+        #[cfg(feature = "relay")]
+        let budgets = self.effective_budgets(&config, &budgets);
         let PathBudgets {
             route_mtus: new_route_mtus,
             interface_mtu: new_mtu,
@@ -943,8 +1159,20 @@ impl<H: HostNet> RuntimeState<H> {
         }
         // An authority replacement may have reached this path because the installed keys
         // disagreed with the snapshot. Rebuild from the complete list in that case.
+        #[cfg(feature = "relay")]
+        let relayed_ref = &self.relayed;
+        #[cfg(not(feature = "relay"))]
+        let relayed_ref = &BTreeMap::new();
         let peers_applied = if rollback_on_failure {
-            walks::update_peers::<H>(device, old_config.as_ref(), &config, &admitted, before).await
+            walks::update_peers::<H>(
+                device,
+                old_config.as_ref(),
+                &config,
+                &admitted,
+                before,
+                relayed_ref,
+            )
+            .await
         } else {
             replace_peers(device, peers).await
         };
@@ -1019,6 +1247,12 @@ impl<H: HostNet> RuntimeState<H> {
         self.routes.clone_from(&new_routes);
         self.route_mtus = new_route_mtus;
         self.interface_mtu = new_mtu;
+        #[cfg(feature = "relay")]
+        {
+            self.base_budgets = base_budgets;
+            self.relayed.retain(|key, _| admitted.contains(key));
+            self.relay_mtus.retain(|key, _| admitted.contains(key));
+        }
         #[cfg(feature = "mesh-dns")]
         {
             let resolver = self
@@ -1046,6 +1280,12 @@ impl<H: HostNet> RuntimeState<H> {
         admission.set_configured_endpoints(admitted_endpoints);
         drop(admission);
         H::filter(utun).publish_policy(policy);
+        #[cfg(feature = "relay")]
+        let readdressed: Vec<_> = walks::readdressed(old_config.as_ref(), &config)
+            .into_iter()
+            .filter(|key| !self.relayed.contains_key(key))
+            .collect();
+        #[cfg(not(feature = "relay"))]
         let readdressed = walks::readdressed(old_config.as_ref(), &config);
         self.config = Some(config);
         self.rehandshake_all(readdressed);
@@ -1079,8 +1319,156 @@ impl<H: HostNet> RuntimeState<H> {
         self.utun.take();
         self.routes.clear();
         self.route_mtus.clear();
+        #[cfg(feature = "relay")]
+        {
+            self.relayed.clear();
+            self.relay_mtus.clear();
+        }
         self.config = None;
         dns_result.and(route_result)
+    }
+
+    /// Overlay active per-peer relay MTU overrides onto `base` direct-path budgets.
+    #[cfg(feature = "relay")]
+    fn effective_budgets(&self, config: &Config, base: &PathBudgets) -> PathBudgets {
+        if self.relay_mtus.is_empty() {
+            return base.clone();
+        }
+        let (route_mtus, interface_mtu) = crate::mesh_mtu::apply_relay_mtu_overrides(
+            config,
+            &base.route_mtus,
+            &self.relay_mtus,
+            H::user_mode_mtu_bounds(),
+        );
+        PathBudgets {
+            route_mtus,
+            interface_mtu,
+        }
+    }
+
+    /// Preserve a completed session on `endpoint`, or clear an incomplete direct handshake so
+    /// the relay initiator starts a fresh session cleanly.
+    /// # Errors
+    /// Reports a stopped device, unknown peer, or rejected device update.
+    #[cfg(feature = "relay")]
+    async fn prepare_handshake(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
+        let device = self.device.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        let policy = self
+            .config
+            .as_ref()
+            .and_then(|config| {
+                installed_peers(config)
+                    .find(|policy| policy.peer.key == key || policy.peer.previous_key == Some(key))
+            })
+            .cloned()
+            .ok_or(io::ErrorKind::NotFound)?;
+        self.walks.abandon(key);
+        self.relayed.insert(key, endpoint);
+        let has_session = self
+            .counters()
+            .await?
+            .get(&key)
+            .is_some_and(|counters| counters.handshake_secs != 0);
+        if has_session {
+            return self.set_endpoint(key, endpoint).await;
+        }
+        let mut peers = peer_for_policy(&policy, H::side_socket())?;
+        if let Some(active) = peers.iter_mut().find(|peer| !peer.allowed_ips.is_empty()) {
+            active.endpoint = None;
+        }
+        let public_key = X25519PublicKey::from(key.0);
+        device
+            .write(async |device| {
+                device.remove_peer(&public_key).await;
+                device.add_or_update_peers(peers).await;
+            })
+            .await
+            .map_err(|_| io::Error::other("WireGuard relay peer could not be reset."))
+    }
+
+    /// Point `key` at the relay shim `endpoint` and initiate a handshake immediately.
+    /// # Errors
+    /// Reports a stopped device, unknown peer, or rejected endpoint update.
+    #[cfg(feature = "relay")]
+    async fn force_handshake(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
+        if self.device.is_none() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let installed = self.config.as_ref().is_some_and(|config| {
+            installed_peers(config)
+                .any(|policy| policy.peer.key == key || policy.peer.previous_key == Some(key))
+        });
+        if !installed {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        self.walks.abandon(key);
+        self.relayed.insert(key, endpoint);
+        self.set_endpoint(key, endpoint).await?;
+        self.initiate(key)
+    }
+
+    /// Send a handshake initiation to `key`'s current address without blocking the worker loop.
+    #[cfg(feature = "relay")]
+    fn initiate(&mut self, key: PublicKey) -> io::Result<()> {
+        let device = Arc::clone(self.device.as_ref().ok_or(io::ErrorKind::NotConnected)?);
+        let key = X25519PublicKey::from(key.0);
+        self.handshakes.spawn(async move {
+            let _ = tokio::time::timeout(
+                crate::candidate_walks::HANDSHAKE_WAIT,
+                device.force_handshake(&key),
+            )
+            .await;
+        });
+        Ok(())
+    }
+
+    /// Remove the relay endpoint override and restore `key` from the accepted configuration.
+    /// Never re-inserts a peer that has since lost network access.
+    /// # Errors
+    /// Reports a stopped device or rejected device update.
+    #[cfg(feature = "relay")]
+    async fn restore_peer(&mut self, key: PublicKey) -> io::Result<()> {
+        self.walks.abandon(key);
+        self.relayed.remove(&key);
+        let peers = self
+            .config
+            .as_ref()
+            .and_then(|config| {
+                installed_peers(config)
+                    .find(|policy| policy.peer.key == key || policy.peer.previous_key == Some(key))
+            })
+            .map(|policy| peer_for_policy(policy, H::side_socket()))
+            .transpose()?
+            .unwrap_or_default();
+        if peers.is_empty() {
+            return Ok(());
+        }
+        self.device
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .write(async |device| device.add_or_update_peers(peers).await)
+            .await
+            .map_err(|_| io::Error::other("WireGuard relay peer could not be restored."))
+    }
+
+    /// Apply or clear a relayed peer's derived route or interface MTU override.
+    /// # Errors
+    /// Reports a failed route or utun MTU update.
+    #[cfg(feature = "relay")]
+    async fn set_relay_route_mtu(&mut self, key: PublicKey, mtu: Option<u16>) -> io::Result<()> {
+        match mtu {
+            Some(mtu) => {
+                self.relay_mtus.insert(key, mtu);
+            }
+            None => {
+                self.relay_mtus.remove(&key);
+            }
+        }
+        let Some(config) = self.config.as_ref() else {
+            return Ok(());
+        };
+        let effective = self.effective_budgets(config, &self.base_budgets);
+        self.refresh_unchanged_mesh_mtus(effective).await
     }
 }
 
@@ -1230,6 +1618,34 @@ pub async fn run_worker<H: HostNet>(
                     WorkerCommand::Counters(reply) => {
                         let counters = state.counters().await.unwrap_or_default();
                         let _ = reply.send(counters);
+                    }
+                    #[cfg(feature = "relay")]
+                    WorkerCommand::PrepareHandshake {
+                        key,
+                        endpoint,
+                        reply,
+                    } => {
+                        let result = state.prepare_handshake(key, endpoint).await;
+                        let _ = reply.send(result);
+                    }
+                    #[cfg(feature = "relay")]
+                    WorkerCommand::ForceHandshake {
+                        key,
+                        endpoint,
+                        reply,
+                    } => {
+                        let result = state.force_handshake(key, endpoint).await;
+                        let _ = reply.send(result);
+                    }
+                    #[cfg(feature = "relay")]
+                    WorkerCommand::RestorePeer { key, reply } => {
+                        let result = state.restore_peer(key).await;
+                        let _ = reply.send(result);
+                    }
+                    #[cfg(feature = "relay")]
+                    WorkerCommand::SetRelayRouteMtu { key, mtu, reply } => {
+                        let result = state.set_relay_route_mtu(key, mtu).await;
+                        let _ = reply.send(result);
                     }
                     WorkerCommand::Stop(reply) => {
                         let result = state.stop().await;
