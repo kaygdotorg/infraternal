@@ -77,6 +77,7 @@ async function clickPaletteAction(page: Page, label: string, action: string): Pr
   await row.click();
 }
 
+/** Opens Settings from the Hosts sidebar, using the current layout’s normal entry point. */
 async function openSettings(page: Page): Promise<void> {
   const toggle = page.locator("#sidebar-toggle");
   await showHosts(page);

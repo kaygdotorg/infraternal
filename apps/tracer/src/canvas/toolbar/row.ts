@@ -16,6 +16,7 @@ import { SESSION_ICON } from "../views/icons";
 import { bindingText } from "./shortcuts";
 import { createPhoneContextBar, PHONE_CONTEXT_QUERY, type PhoneContextBar } from "./phone-context-bar";
 
+/** Owns the Canvas actions in the toolbar and the phone card. */
 export interface ToolbarModule {
   /** Repaints item state (lock, selection) from the shared state. */
   update(): void;

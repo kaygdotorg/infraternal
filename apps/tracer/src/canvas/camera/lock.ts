@@ -47,6 +47,7 @@ export interface Nav {
   onLockChange(listener: () => void): () => void;
 }
 
+/** Builds the camera and view navigation actions shared by all Canvas controls. */
 export function createNav(cx: Ctx): Nav {
   const { camera, state, views, world, viewport } = cx;
   const cam = camera.cam;

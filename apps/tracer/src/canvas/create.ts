@@ -48,6 +48,7 @@ import { setPerfProbe } from "../perf-activity";
 import { loadGroups } from "./layout/groups-handle";
 import { createVisibility } from "./windows/visibility";
 
+/** Supplies product or preview services and selects the optional Canvas surfaces. */
 export interface CanvasOptions {
   adapters: Adapters;
   /** Mounts the production context bar at touch-phone widths. */
