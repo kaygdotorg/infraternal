@@ -315,6 +315,8 @@ pub struct Component {
     pub state: String,
     /// Extra fact for the same row (peer count, version, unit).
     pub detail: String,
+    /// This node's last accepted mesh snapshot carries the edge role.
+    pub edge_assigned: bool,
 }
 
 /// The whole answer.
@@ -901,6 +903,7 @@ fn row(name: &str, state: &str, detail: impl Into<String>) -> Component {
         name: name.to_owned(),
         state: state.to_owned(),
         detail: detail.into(),
+        edge_assigned: false,
     }
 }
 
@@ -1032,6 +1035,26 @@ fn peer_count(bytes: &[u8]) -> Option<usize> {
     None
 }
 
+/// Add the assigned role to the mesh row using the same saved snapshot as the peer count.
+fn with_edge_assignment(mut component: Component, bytes: &[u8]) -> Component {
+    // Exposure is serialized before the peer map. The journal anchor is rewritten
+    // on a full snapshot when this field changes, so no journal replay is needed.
+    let flag = br#""edge_assigned":true"#;
+    if bytes
+        .get(..2048)
+        .unwrap_or(bytes)
+        .windows(flag.len())
+        .any(|field| field == flag)
+    {
+        component.edge_assigned = true;
+        if !component.detail.is_empty() {
+            component.detail.push_str(", ");
+        }
+        component.detail.push_str("edge assigned");
+    }
+    component
+}
+
 /// Whether an enabled public mesh state is waiting for its first accepted server snapshot.
 fn waiting_for_server_configuration(bytes: &[u8]) -> bool {
     // State writes these fields first, in this order, so status stays a bounded prefix check instead of parsing all peers.
@@ -1111,6 +1134,7 @@ fn mesh(units: &[(Unit, Activity)], roots: &Roots) -> Component {
     let mut found = false;
     let mut peers = None;
     let mut waiting = false;
+    let mut saved = None;
     for dir in dirs {
         match fs::read(dir.join("mesh-public.json")) {
             Ok(bytes) => {
@@ -1124,13 +1148,14 @@ fn mesh(units: &[(Unit, Activity)], roots: &Roots) -> Component {
                     peers = peer_count(&bytes);
                 }
                 waiting = waiting_for_server_configuration(&bytes);
+                saved = Some(bytes);
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => unreadable = true,
             Err(_) => {}
         }
     }
-    if waiting {
+    let component = if waiting {
         mesh_waiting()
     } else {
         match (link, peers) {
@@ -1140,6 +1165,10 @@ fn mesh(units: &[(Unit, Activity)], roots: &Roots) -> Component {
             (false, _) if found => row("mesh", "Stopped", "interface is down"),
             (false, _) => row("mesh", "Not set up", ""),
         }
+    };
+    match saved {
+        Some(bytes) => with_edge_assignment(component, &bytes),
+        None => component,
     }
 }
 

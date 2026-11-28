@@ -81,9 +81,12 @@ pub const LOCAL_ACTIONS: [&str; 7] = [
     UPDATE_SETTINGS.id,
 ];
 
-/// The subnet-route actions this socket runs for `infraternal server mesh routes` (D197 M3).
+/// Local mesh actions for subnet routes (D197 M3) and edge role assignments (#640).
 #[cfg(feature = "mesh")]
-pub const MESH_ACTIONS: [&str; 3] = [
+pub const MESH_ACTIONS: [&str; 6] = [
+    infraternal_plugin_mesh::edge_api::LIST,
+    infraternal_plugin_mesh::edge_api::MARK,
+    infraternal_plugin_mesh::edge_api::UNMARK,
     infraternal_plugin_mesh::route_api::LIST,
     infraternal_plugin_mesh::route_api::APPROVE,
     infraternal_plugin_mesh::route_api::REVOKE,
@@ -138,7 +141,7 @@ fn registered_mesh(data: &Path) -> Option<infraternal_plugin_mesh::api::MeshServ
         .map(|(_, service)| service.clone())
 }
 
-/// Run one `mesh.route.*` action as the local operator (D400) for the server at `data`.
+/// Run one mesh control action as the local operator (D400) for the server at `data`.
 #[cfg(feature = "mesh")]
 async fn mesh_reply(data: &Path, action: &str, input: &Value) -> Value {
     let Some(service) = registered_mesh(data) else {
@@ -150,12 +153,14 @@ async fn mesh_reply(data: &Path, action: &str, input: &Value) -> Value {
         .ok()
         .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
         .unwrap_or(0);
-    match tokio::time::timeout(
-        ACTION_LIMIT,
-        service.execute_local_route(action, &input, now),
-    )
-    .await
-    {
+    let execute = async {
+        if action.starts_with("mesh.edge.") {
+            service.execute_local_edge(action, &input, now).await
+        } else {
+            service.execute_local_route(action, &input, now).await
+        }
+    };
+    match tokio::time::timeout(ACTION_LIMIT, execute).await {
         Ok(Ok(value)) => json!({"ok":true,"value":value}),
         Ok(Err(error)) => {
             let text = serde_json::from_slice::<Value>(error.wire_error())

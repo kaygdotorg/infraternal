@@ -31,6 +31,8 @@ struct State {
 #[derive(Clone)]
 struct Loaded {
     coordinator: std::sync::Arc<Coordinator>,
+    /// Stable node IDs assigned the edge role by the server operator.
+    edges: std::sync::Arc<BTreeSet<NodeId>>,
     /// The one address an older node gets for each peer: reflexive when known, else the guess.
     endpoints: std::sync::Arc<BTreeMap<NodeId, SocketAddr>>,
     /// Every known direct-path candidate per node (#515); [`crate::candidates::order`] picks per pair.
@@ -214,6 +216,9 @@ impl Snapshot {
             _ => storage_error("configuration compilation failed"),
         })?;
         config.authority_epoch = Some(self.loaded.authority_epoch.clone());
+        if let Some(exposure) = &mut config.exposure {
+            exposure.edge_assigned = self.loaded.edges.contains(&node);
+        }
         config.rotation_operation =
             rotations
                 .get(&node)
@@ -2369,17 +2374,18 @@ impl Store {
         .flatten();
         #[cfg(feature = "mesh-dns")]
         let nodes_query = sqlx::query(
-            "SELECT id,name,name_source,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history FROM mesh_nodes ORDER BY id",
+            "SELECT id,name,name_source,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,edge_assigned FROM mesh_nodes ORDER BY id",
         );
         #[cfg(not(feature = "mesh-dns"))]
         let nodes_query = sqlx::query(
-            "SELECT id,name,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history FROM mesh_nodes ORDER BY id",
+            "SELECT id,name,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,edge_assigned FROM mesh_nodes ORDER BY id",
         );
         let rows = nodes_query
             .fetch_all(&mut *tx)
             .await
             .map_err(|error| storage_sql_error(error))?;
         let mut nodes = Vec::new();
+        let mut edges = BTreeSet::new();
         let mut endpoints = BTreeMap::new();
         let mut candidates = BTreeMap::new();
         let mut accepts_candidates = BTreeSet::new();
@@ -2423,6 +2429,12 @@ impl Store {
                 == "placeholder"
             {
                 dns_placeholders.insert(id);
+            }
+            if row
+                .try_get::<bool, _>("edge_assigned")
+                .map_err(storage_sql_error)?
+            {
+                edges.insert(id);
             }
             let tags = tags_by_node.remove(&raw_id).unwrap_or_default();
             let key: Vec<u8> = row
@@ -2816,6 +2828,7 @@ impl Store {
             .map_err(|error| storage_sql_error(error))?;
         Ok(Loaded {
             coordinator: std::sync::Arc::new(coordinator),
+            edges: std::sync::Arc::new(edges),
             endpoints: std::sync::Arc::new(endpoints),
             candidates: std::sync::Arc::new(candidates),
             accepts_candidates: std::sync::Arc::new(accepts_candidates),

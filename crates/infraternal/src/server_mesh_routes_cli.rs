@@ -6,6 +6,9 @@
 //! | `routes` | `mesh.route.list` |
 //! | `routes approve <NODE> <NETWORK> [--keep-source]` | `mesh.route.approve` |
 //! | `routes revoke <ROUTE>` | `mesh.route.revoke` |
+//! | `edges` | `mesh.edge.list` |
+//! | `edges mark <NODE>` | `mesh.edge.mark` |
+//! | `edges unmark <NODE>` | `mesh.edge.unmark` |
 //!
 //! Like `server update`, these are a thin client over the running server's own actions, reached
 //! through its private control socket ([`infraternal_server::release_control`]): they work only on
@@ -21,7 +24,7 @@ use infraternal_server::release_control::{CallError, call};
 use serde_json::{Value, json};
 use std::{path::Path, process::ExitCode};
 
-/// Run one `infraternal server mesh routes` command selected by `definition`.
+/// Run an operator route or edge command over the server control socket.
 pub(crate) fn run(
     definition: &infraternal_plugin_api::ActionDefinition,
     matches: &clap::ArgMatches,
@@ -47,6 +50,11 @@ pub(crate) fn run(
     let name = definition.command.last().map_or("", String::as_str);
     let result = crate::block_on(&runtime, async {
         match name {
+            "edges" => edges(&data).await,
+            "mark" | "unmark" => {
+                let node = matches.get_one::<String>("node").map_or("", String::as_str);
+                change_edge(&data, name, node).await
+            }
             "approve" => {
                 let node = matches
                     .get_one::<String>("node")
@@ -272,4 +280,95 @@ async fn revoke(data: &Path, route: i64) -> Answer {
         String::new(),
         value,
     ))
+}
+
+/// List assigned nodes, including assignments that the target has yet to receive.
+async fn edges(data: &Path) -> Answer {
+    let value = call(data, "mesh.edge.list", &json!({}))
+        .await
+        .map_err(from_edge_call)?;
+    let rows: Vec<_> = value["edges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|edge| {
+            vec![
+                edge["node_id"].to_string(),
+                edge["name"].as_str().unwrap_or("?").to_owned(),
+            ]
+        })
+        .collect();
+    let body = infraternal_plugin_api::present::table(
+        &["Node", "Machine"],
+        &rows,
+        2,
+        crate::cli::output::RenderOptions::detect(false).usable_width(),
+        None,
+    );
+    let message = if rows.is_empty() {
+        "No mesh nodes have the edge role.".to_owned()
+    } else {
+        format!("Edge is assigned to {} mesh node(s).", rows.len())
+    };
+    Ok((message, body, value))
+}
+
+/// Change one assignment using the same resolved node identity for reads and writes.
+async fn change_edge(data: &Path, verb: &str, node: &str) -> Answer {
+    let action = if verb == "mark" {
+        "mesh.edge.mark"
+    } else {
+        "mesh.edge.unmark"
+    };
+    let value = call(data, action, &json!({"node":node}))
+        .await
+        .map_err(from_edge_call)?;
+    let name = value["edge"]["name"].as_str().unwrap_or(node);
+    let message = if value["assigned"] == true {
+        format!("Edge is assigned to {name}.")
+    } else {
+        format!("{name} has no edge assignment.")
+    };
+    Ok((message, String::new(), value))
+}
+
+/// Explain a role-management failure with the shared D303 exit codes.
+fn from_edge_call(error: CallError) -> (String, &'static str, Exit) {
+    const HELP: &str = "See infraternal server mesh edges --help.";
+    match error {
+        CallError::NotAllowed => (
+            "Only root or the account the server runs as may manage edge assignments here.".into(),
+            "Run it on the server machine as root or as the server account.",
+            Exit::NotAllowed,
+        ),
+        CallError::Closed => (
+            "The server closed the connection without answering.".into(),
+            "Check that the running server supports edge assignments.",
+            Exit::Unreachable,
+        ),
+        CallError::Refused(reason) => match reason.as_str() {
+            "invalid input" => (
+                "The server did not accept the node selector.".into(),
+                HELP,
+                Exit::Usage,
+            ),
+            "not found" => (
+                "No mesh node matches that selector.".into(),
+                HELP,
+                Exit::NotFound,
+            ),
+            "forbidden" => (
+                "Finish setting up the server owner first.".into(),
+                HELP,
+                Exit::NotAllowed,
+            ),
+            "mesh unavailable" => (
+                "Mesh is unavailable on this server.".into(),
+                HELP,
+                Exit::Unreachable,
+            ),
+            _ => (format!("The server refused: {reason}."), HELP, Exit::Failed),
+        },
+        other => from_call(other),
+    }
 }

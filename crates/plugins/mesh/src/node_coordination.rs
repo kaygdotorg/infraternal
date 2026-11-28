@@ -182,6 +182,19 @@ async fn read_side_socket(channel: &dyn NodeChannel) -> Option<bool> {
     parse_side_socket(&reply)
 }
 
+/// Probe independently so older nodes still receive a mesh configuration they can decode.
+async fn understands_edge_role(channel: &dyn NodeChannel) -> Option<bool> {
+    match channel
+        .call("mesh.identity", br#"{"edge_role":true}"#.to_vec())
+        .await
+    {
+        Ok(reply) => parse_coordination_reply::<serde_json::Value>(&reply)
+            .map(|reply| reply["edge_role"] == true),
+        Err(infraternal_plugin_api::node_channel::CALL_REFUSED) => Some(false),
+        Err(_) => None,
+    }
+}
+
 /// Asks a node which networks it advertises (D197 M3), on its own like the other probes so a strict older
 /// node refuses only this one. `Some(networks)` when the node understands subnet routes, `None` otherwise.
 async fn read_routes(channel: &dyn NodeChannel) -> Option<Vec<crate::policy::networks::Network>> {
@@ -392,6 +405,7 @@ pub async fn run(
     // Whether this node reports its IPv6 state (#578, J1142), and what it last said. A node's state
     // changes when it applies a snapshot, so each configure reply is read for it below.
     let mut ipv6_reporting = false;
+    let mut edge_role = false;
     let mut known_ipv4_only = false;
     let mut presence_updates = service.subscribe_presence();
     let mut rotation_updates = service.subscribe_rotation_progress();
@@ -484,6 +498,14 @@ pub async fn run(
                     // Asked on every identity refresh: the node raises `mesh.changed` when its
                     // advertised networks change, which brings the worker back here (D197 M3).
                     let routes = read_routes(channel.as_ref()).await;
+                    if let Some(supported) = understands_edge_role(channel.as_ref()).await {
+                        if supported != edge_role {
+                            installed = None;
+                        }
+                        edge_role = supported;
+                    } else {
+                        identity_retry = Some(tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY);
+                    }
                     ipv6_reporting = ipv6.is_some();
                     known_ipv4_only = ipv6 == Some(true);
                     let Ok(_permit) = work.acquire().await else {
@@ -599,8 +621,12 @@ pub async fn run(
                         }
                     }
                 }
-                // A reset needs a full snapshot so the receiver irreversibly fences old peers.
-                let delta_base = if authority_changed {
+                // The receiver fences an old authority on a full snapshot and accepts
+                // changes to its exposure identity only on that same path.
+                let exposure_changed = old
+                    .as_ref()
+                    .is_some_and(|old| old.exposure != config.exposure);
+                let delta_base = if authority_changed || exposure_changed {
                     None
                 } else {
                     old.as_ref()
@@ -646,6 +672,9 @@ pub async fn run(
                         chunk.rotation_operation = None;
                     }
                     chunk.authority_epoch.clone_from(&authority_epoch);
+                    if !edge_role && let Some(exposure) = &mut chunk.exposure {
+                        exposure.edge_assigned = false;
+                    }
                     if !channel.supports_server_paths() {
                         chunk.server = None;
                     }

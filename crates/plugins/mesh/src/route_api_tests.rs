@@ -463,3 +463,65 @@ async fn a_declined_network_is_remembered_until_the_owner_approves_it() {
     let waiting = owner(&service, LIST, json!({})).await;
     assert_eq!(waiting["routes"][0]["state"], "waiting for approval");
 }
+
+/// Edge assignments follow stable node IDs, are audited once, and change no mesh access.
+#[tokio::test]
+async fn edge_assignments_reach_only_the_selected_node() {
+    use crate::edge_api::{LIST, MARK, UNMARK};
+
+    let (service, [server, selected, other], pool) = mesh().await;
+    let store = service.dataplane();
+    let before = store.config(selected).await.unwrap();
+    let mark = serde_json::to_vec(&json!({"node": selected.0.to_string()})).unwrap();
+    let initial = service.execute_local_edge(LIST, b"{}", 1000).await.unwrap();
+    assert_eq!(initial["edges"], json!([]));
+    let bad = service
+        .execute_local_edge(MARK, br#"{"node":"missing"}"#, 1001)
+        .await;
+    assert_eq!(bad, Err(MeshApiError::NotFound));
+    let assigned = service.execute_local_edge(MARK, &mark, 1002).await.unwrap();
+    assert_eq!(assigned["edge"]["node_id"], selected.0);
+    assert_eq!(assigned["assigned"], true);
+    assert_eq!(assigned["changed"], true);
+    let same = service.execute_local_edge(MARK, &mark, 1003).await.unwrap();
+    assert_eq!(same["changed"], false);
+    assert!(same.get("revision").is_none());
+    let assigned_nodes = service.execute_local_edge(LIST, b"{}", 1004).await.unwrap();
+    assert_eq!(assigned_nodes["edges"], json!([assigned["edge"]]));
+    let updated = store.config(selected).await.unwrap();
+    assert!(updated.exposure.unwrap().edge_assigned);
+    assert_eq!(updated.peers, before.peers);
+    for node in [server, other] {
+        assert!(
+            !store
+                .config(node)
+                .await
+                .unwrap()
+                .exposure
+                .unwrap()
+                .edge_assigned
+        );
+    }
+    let name = serde_json::to_vec(&json!({"node": assigned["edge"]["name"]})).unwrap();
+    let cleared = service
+        .execute_local_edge(UNMARK, &name, 1005)
+        .await
+        .unwrap();
+    assert_eq!(cleared["assigned"], false);
+    assert!(
+        !store
+            .config(selected)
+            .await
+            .unwrap()
+            .exposure
+            .unwrap()
+            .edge_assigned
+    );
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM mesh_audit WHERE action LIKE 'mesh.edge.%' ORDER BY revision",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit, [MARK, UNMARK]);
+}

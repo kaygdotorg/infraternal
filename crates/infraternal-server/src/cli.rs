@@ -63,7 +63,71 @@ pub fn plugin() -> PluginDefinition {
             "Approve and revoke the networks machines advertise, from the server machine.",
         );
     }
+    #[cfg(all(feature = "release", feature = "mesh", feature = "proxy"))]
+    {
+        plugin.actions.extend(server_mesh_edge_actions());
+        plugin = plugin.with_group("server mesh edges", "Manage edge roles on mesh nodes.");
+    }
     plugin
+}
+
+/// Declare the local operator's assignment and listing commands (#640).
+#[cfg(all(
+    feature = "cli-plugin",
+    feature = "release",
+    feature = "mesh",
+    feature = "proxy"
+))]
+fn server_mesh_edge_actions() -> [ActionDefinition; 3] {
+    use infraternal_plugin_mesh::edge_api::{LIST, MARK, UNMARK};
+    let list = ActionDefinition::new(
+        ["server", "mesh", "edges"],
+        "List the mesh nodes assigned the edge role.",
+        "Run this on the server machine as root or as the account that runs the server.",
+        ["The list shows role assignments. Use mesh status on a node to check its local state."],
+        JsonSchema::empty_object(),
+        JsonSchema::command_result(),
+        ActionContract::new(
+            ActionTarget::Global,
+            ActionEffect::Read,
+            LIST,
+            DryRun::Unsupported,
+        ),
+    )
+    .with_cli_handler(CliHandler::ServerMeshEdges);
+    let change = |verb, description, id| {
+        ActionDefinition::new(
+            ["server", "mesh", "edges", verb],
+            description,
+            "Run this on the server machine as root or as the account that runs the server.",
+            ["Give the mesh name or node number."],
+            JsonSchema::object(
+                [(
+                    "node".to_owned(),
+                    JsonSchema::string("Mesh name or node number."),
+                )],
+                ["node".to_owned()],
+            ),
+            JsonSchema::command_result(),
+            ActionContract::new(
+                ActionTarget::Global,
+                ActionEffect::Write,
+                id,
+                DryRun::Unsupported,
+            ),
+        )
+        .with_cli_handler(CliHandler::ServerMeshEdges)
+        .with_cli_positionals(["node"])
+    };
+    [
+        list,
+        change("mark", "Assign the edge role to a mesh node.", MARK),
+        change(
+            "unmark",
+            "Remove the edge assignment from a mesh node.",
+            UNMARK,
+        ),
+    ]
 }
 
 /// What every `infraternal server mesh routes` command says about who may run it (D400).
