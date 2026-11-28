@@ -144,7 +144,7 @@ test("closing either side of a horizontal or nested split restores the remaining
   await clickWindowAction(page, thirdId!, "close");
   await expect(page.locator(`.ui-window[data-window-id="${thirdId}"]`)).toHaveCount(0);
   await expect.poll(
-    () => page.locator(`.ui-window[data-window-id="${partnerId}"]`).evaluate((el) => Math.abs(el.getBoundingClientRect().width - halfWidth)),
+    () => page.locator(`.ui-window[data-window-id="${partnerId}"]`).evaluate((el, want) => Math.abs(el.getBoundingClientRect().width - want), halfWidth),
     { timeout: 3000 },
   ).toBeLessThan(4);
 
@@ -152,7 +152,7 @@ test("closing either side of a horizontal or nested split restores the remaining
   await clickWindowAction(page, partnerId!, "close");
   await expect(page.locator(`.ui-window[data-window-id="${partnerId}"]`)).toHaveCount(0);
   await expect.poll(
-    () => page.locator(`.ui-window[data-window-id="${initialId}"]`).evaluate((el) => Math.abs(el.getBoundingClientRect().width - initialWidth)),
+    () => page.locator(`.ui-window[data-window-id="${initialId}"]`).evaluate((el, want) => Math.abs(el.getBoundingClientRect().width - want), initialWidth),
     { timeout: 3000 },
   ).toBeLessThan(4);
 });
