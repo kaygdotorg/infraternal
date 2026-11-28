@@ -17,6 +17,11 @@ Build on `kayg@std` while holding `/tmp/infraternal-std-sim.lock`:
 scripts/ios/build-xcframework "$HOME/.cache/codex-scratch/j1312/xcframework"
 ```
 
+It first runs `scripts/ios/test-tunnel`, which tests the extension's reconnect,
+packet pump and retirement logic on the Mac without the Rust libraries. That
+logic lives in `Tunnel/TunnelRecovery.swift`, apart from NetworkExtension, so
+those tests can reach it. Run the script alone while changing that file.
+
 The script takes that lock itself, enters the repository's pinned Nix shell,
 sets private `TMPDIR` directories inside Nix, creates the device and Simulator
 XCFramework slices, generates the matching UniFFI Swift sources, and builds
