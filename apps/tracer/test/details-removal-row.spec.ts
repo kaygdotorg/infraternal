@@ -69,6 +69,17 @@ for (const size of sizes) test(`details card ${size.id}: the destructive action 
     await expect(page.locator(".ui-confirm-tip")).toHaveCount(0);
     await expect(ask.locator("[data-keep]")).toHaveText("Keep");
     await expect(ask.locator("[data-yes]")).toHaveText("Remove");
+    // The panel's Remove is the same destructive button as the card's: white on the red fill, at 4.5:1 or better (#644).
+    const yes = await ask.locator("[data-yes]").evaluate((el) => {
+      const lum = (css: string): number => {
+        const [r = 0, g = 0, b = 0] = (css.match(/[\d.]+/g) ?? []).map(Number).map((c) => { const v = c / 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      };
+      const style = getComputedStyle(el);
+      return { colour: style.color, ratio: (lum(style.color) + 0.05) / (lum(style.backgroundColor) + 0.05) };
+    });
+    expect(yes.colour).toBe("rgb(255, 255, 255)");
+    expect(yes.ratio).toBeGreaterThanOrEqual(4.5);
     await expect(ask.locator(".canvas-popover-ask-effect")).toHaveText("Revokes its access, then uninstalls the infraternal agent from it.");
     await ask.locator("[data-keep]").click();
     await expect(page.locator(".canvas-popover-action .ui-sp-row")).toBeVisible();

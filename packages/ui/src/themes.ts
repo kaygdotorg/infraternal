@@ -1,7 +1,7 @@
 /** Curated UI and terminal palettes; one theme keeps both color systems coherent. */
 import { entityPaletteCss } from "./entity-palette";
 
-import { contrastRatio } from "./color";
+import { contrastRatio, hexToOklab, oklabToHex } from "./color";
 
 export type Ansi = [string, string, string, string, string, string, string, string];
 
@@ -370,6 +370,7 @@ export function applyTheme(active: Theme, root: HTMLElement, cardLevel = DEFAULT
   style.setProperty("--dot-color", active.dark ? "color-mix(in oklab, var(--mesh-3) 40%, white)" : "color-mix(in oklab, var(--mesh-3) 55%, black)");
   style.setProperty("--warn", active.ansi[3]); // the theme's amber: slow links, approximate screens
   style.setProperty("--danger", active.ansi[1]);
+  style.setProperty("--danger-fill", dangerFill(active));
   const themeId = Object.keys(THEMES).find((key) => THEMES[key] === active);
   if (themeId) root.dataset.theme = themeId;
   style.setProperty("--overlay-solid", overlay.overlaySolid);
@@ -390,6 +391,21 @@ export function applyTheme(active: Theme, root: HTMLElement, cardLevel = DEFAULT
   style.setProperty("--mesh-2", active.ansi[4]);
   style.setProperty("--mesh-3", active.ansi[5]);
   style.setProperty("--mesh-4", active.ansi[6]);
+}
+
+/**
+ * The fill of a destructive button, which carries a white label (TASTE §4, #644): the theme's own red, deepened in OKLab
+ * lightness only (hue and chroma kept, as D365 repairs text) and only as far as white needs to reach 4.5:1 on it, so a
+ * theme whose red is already deep keeps it unchanged. It is written as `--danger-fill`, apart from `--danger`, because
+ * glass surfaces move `--danger` toward the text's side to keep it readable *as text* on the card (a pale red on a dark
+ * theme), which is exactly what a white label cannot sit on.
+ */
+export function dangerFill(active: Theme): string {
+  const [lightness, a, b] = hexToOklab(active.ansi[1]);
+  let fill = active.ansi[1];
+  // Ends at black at the latest, where white is 21:1. The 0.1 over the line absorbs eight-bit rounding on screen.
+  for (let step = 1; contrastRatio("#ffffff", fill) < 4.6; step += 1) fill = oklabToHex([lightness - step / 100, a, b]);
+  return fill;
 }
 
 /** A colour a fraction of the way from `from` to `to`, in sRGB, as six-digit hex. */

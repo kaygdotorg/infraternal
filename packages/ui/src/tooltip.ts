@@ -95,7 +95,7 @@ const STYLE = `
    own text keeps no halo: on the filled confirm button it only smears the glyphs. */
 .ui-confirm-tip button { text-shadow: none; }
 :is(.ui-confirm-tip, .ui-confirm-bar) .ui-confirm-yes { background: var(--fg); color: var(--bg); }
-:is(.ui-confirm-tip, .ui-confirm-bar) .ui-confirm-yes[data-tone="danger"] { background: var(--danger); color: #fff; }
+:is(.ui-confirm-tip, .ui-confirm-bar) .ui-confirm-yes[data-tone="danger"] { background: var(--danger-fill); color: #fff; }
 :is(.ui-confirm-tip, .ui-confirm-bar) .ui-confirm-yes svg { stroke-width: 2; }
 /* The secondary action keeps to the start of the row so the answer and the dismissal stay together on the right. */
 .ui-confirm-tip .ui-confirm-alt { margin-right: auto; }
@@ -171,7 +171,7 @@ export interface ConfirmTipOptions {
   confirmLabel: string;
   /**
    * Tone of the confirming button: omit for the default primary fill, or `"danger"` for a destructive removal
-   * (`--danger` fill with white text, matching the inline removal button in TASTE §4).
+   * (the theme's `--danger-fill` red with white text, matching the inline removal button in TASTE §4).
    */
   tone?: "danger";
   /** Disable the confirming action while keeping its explanation visible. */
