@@ -213,7 +213,7 @@ test.describe("on a phone", () => {
     const card = appWindow(page);
     const viewportWidth = await page.evaluate(() => window.visualViewport?.width ?? window.innerWidth);
     const initial = (await card.boundingBox())!;
-    expect(initial.width).toBeGreaterThan(viewportWidth * 0.95);
+    expect(initial.width).toBeLessThan(viewportWidth * 0.95);
 
     const headerPoint = await card.evaluate((root) => {
       const header = root.querySelector<HTMLElement>(".ui-window-head")!.getBoundingClientRect();
@@ -235,14 +235,26 @@ test.describe("on a phone", () => {
     await expect(card).toHaveAttribute("data-resize", "touch");
     await touch("touchEnd");
 
+    const expandGrip = (await card.locator('.ui-window-resize[data-edge="se"]').boundingBox())!;
+    const expandStart = { x: expandGrip.x + expandGrip.width / 2, y: expandGrip.y + expandGrip.height / 2 };
+    await touch("touchStart", expandStart.x, expandStart.y);
+    await touch("touchMove", expandStart.x + 160, expandStart.y + 90);
+    await touch("touchEnd");
+    const expanded = (await card.boundingBox())!;
+    expect(expanded.width).toBeGreaterThan(viewportWidth * 0.95);
+    expect(expanded.width).toBeLessThanOrEqual(viewportWidth);
+
     const outwardGrip = (await card.locator('.ui-window-resize[data-edge="se"]').boundingBox())!;
     const outwardStart = { x: outwardGrip.x + outwardGrip.width / 2, y: outwardGrip.y + outwardGrip.height / 2 };
     await touch("touchStart", outwardStart.x, outwardStart.y);
     await touch("touchMove", outwardStart.x + 64, outwardStart.y + 40);
     await touch("touchEnd");
-    await expect.poll(async () => (await card.boundingBox())!.width).toBeLessThanOrEqual(initial.width + 1);
+    const atLimit = (await card.boundingBox())!;
+    expect(atLimit.width).toBeLessThanOrEqual(expanded.width + 1);
+    expect(atLimit.x).toBeGreaterThanOrEqual(0);
+    expect(atLimit.x + atLimit.width).toBeLessThanOrEqual(viewportWidth + 1);
 
-    const beforeShrink = (await card.boundingBox())!;
+    const beforeShrink = atLimit;
     const inwardGrip = (await card.locator('.ui-window-resize[data-edge="se"]').boundingBox())!;
     const inwardStart = { x: inwardGrip.x + inwardGrip.width / 2, y: inwardGrip.y + inwardGrip.height / 2 };
     await touch("touchStart", inwardStart.x, inwardStart.y);
@@ -250,7 +262,8 @@ test.describe("on a phone", () => {
     await touch("touchEnd");
     await expect.poll(async () => (await card.boundingBox())!.width).toBeLessThan(beforeShrink.width - 24);
     const afterShrink = (await card.boundingBox())!;
-    expect(afterShrink.width).toBeLessThanOrEqual(viewportWidth);
+    expect(afterShrink.x).toBeGreaterThanOrEqual(0);
+    expect(afterShrink.x + afterShrink.width).toBeLessThanOrEqual(viewportWidth + 1);
     await expect(stage(page)).toHaveAttribute("data-picture", "live");
     const fitted = await stage(page).evaluate((element) => {
       const canvas = element.querySelector("canvas")!;
