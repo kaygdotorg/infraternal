@@ -168,9 +168,12 @@ mod tests {
             add6: (1..=2_000).map(addr6).collect(),
             remove6: Vec::new(),
         };
-        let (wire, ops) = within.encode_batch().expect("2,000 IPv6 elements fit");
-        assert!(wire.len() <= DATAGRAM_BYTES);
-        assert_eq!(ops, 2..=2);
+        let encoded = within.encode_batch();
+        assert!(encoded.is_ok(), "2,000 IPv6 elements fit under 60 KiB");
+        if let Ok((wire, ops)) = encoded {
+            assert!(wire.len() <= DATAGRAM_BYTES);
+            assert_eq!(ops, 2..=2);
+        }
 
         let oversized = Elements {
             add4: Vec::new(),
@@ -179,15 +182,12 @@ mod tests {
             remove6: Vec::new(),
         };
         assert_eq!(
-            oversized
-                .encode_batch()
-                .expect_err("batch past 60 KiB")
-                .kind(),
-            io::ErrorKind::InvalidInput
+            oversized.encode_batch().map_err(|error| error.kind()),
+            Err(io::ErrorKind::InvalidInput)
         );
         assert_eq!(
-            oversized.apply().expect_err("apply past 60 KiB").kind(),
-            io::ErrorKind::InvalidInput
+            oversized.apply().map_err(|error| error.kind()),
+            Err(io::ErrorKind::InvalidInput)
         );
     }
 }

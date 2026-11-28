@@ -734,7 +734,7 @@ mod tests {
         let too_large = vec![0_u8; DATAGRAM_BYTES - HEADER + 1];
         let err = append_request(&mut single_over, 16, 0, 1, &too_large).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(single_over.is_empty());
+        assert_eq!(single_over, [] as [u8; 0]);
     }
 
     /// `acknowledge_batch` reply validation rejects wrong sender PIDs, unknown or duplicate
