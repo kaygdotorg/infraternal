@@ -408,11 +408,16 @@ const UNIT_QUERY: &[&str] = &[
     "--property=ExecSearchPath",
     "--property=User",
     "--property=DynamicUser",
+    "--property=AmbientCapabilities",
     "--property=PrivateNetwork",
     "--property=TemporaryFileSystem",
     "--property=BindPaths",
     "--property=BindReadOnlyPaths",
     "--property=RuntimeDirectory",
+    "--property=StateDirectory",
+    "--property=CacheDirectory",
+    "--property=LogsDirectory",
+    "--property=ConfigurationDirectory",
     "--property=MountImages",
     "--property=NetworkNamespacePath",
     "--property=JoinsNamespaceOf",
@@ -603,7 +608,7 @@ fn wrapper_mentions_install(
 /// The manager display does not preserve every argument boundary. Accept the
 /// simple spelling and leave environment-expanded, wrapped and relative commands
 /// to inspection, where their working directory and argument vector are known.
-fn separate_server_data(arguments: &str) -> bool {
+fn separate_server_data(arguments: &str, instance_probe: Option<&str>) -> bool {
     let Some(argv) = arguments
         .strip_prefix("argv[]=")
         .and_then(|record| record.split_once(" ; ").map(|(argv, _)| argv))
@@ -624,6 +629,7 @@ fn separate_server_data(arguments: &str) -> bool {
     };
     let path = Path::new(data);
     path.is_absolute()
+        && instance_probe.is_none_or(|probe| !data.contains(probe))
         && data
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"/_.-".contains(&byte))
@@ -633,6 +639,21 @@ fn separate_server_data(arguments: &str) -> bool {
 /// Read one systemd display property without interpreting any unit-file text.
 fn property<'a>(output: &'a str, name: &str) -> Option<&'a str> {
     output.lines().find_map(|line| line.strip_prefix(name))
+}
+
+/// An embedded newline can turn an argv fragment into another apparent property.
+/// A complete answer has one line per reported key and no unqueried keys.
+fn single_line_properties(output: &str) -> bool {
+    let mut seen = BTreeSet::new();
+    output.lines().all(|line| {
+        let Some((key, _)) = line.split_once('=') else {
+            return false;
+        };
+        UNIT_QUERY
+            .iter()
+            .any(|option| option.strip_prefix("--property=") == Some(key))
+            && seen.insert(key)
+    })
 }
 
 /// A dynamic user can reuse a statically assigned account, including a UID-zero alias.
@@ -683,6 +704,26 @@ fn private_server_namespaces(output: &str) -> bool {
         .all(|name| property(output, name).unwrap_or_default().is_empty())
 }
 
+/// Systemd can grant capabilities and manage host directories even for an unprivileged unit.
+fn claims_system_resources(output: &str) -> bool {
+    property(output, "AmbientCapabilities=").is_some_and(|caps| !caps.trim().is_empty())
+        || [
+            "RuntimeDirectory=",
+            "StateDirectory=",
+            "CacheDirectory=",
+            "LogsDirectory=",
+            "ConfigurationDirectory=",
+        ]
+        .into_iter()
+        .filter_map(|name| property(output, name))
+        .flat_map(str::split_ascii_whitespace)
+        .any(|entry| {
+            entry
+                .split(':')
+                .any(|directory| Path::new(directory).starts_with("infraternal"))
+        })
+}
+
 /// Grant the separate server exception only when this exact command keeps its unit's scope.
 /// The extended properties expose command prefixes that bypass credentials or namespaces.
 fn check_product_service(
@@ -690,9 +731,26 @@ fn check_product_service(
     output: &str,
     arguments: &str,
     extended: bool,
+    instance_probe: Option<&str>,
 ) -> io::Result<()> {
-    if !separate_server_data(arguments) {
+    if !separate_server_data(arguments, instance_probe) {
         return Err(installed(unit));
+    }
+    if instance_probe.is_some_and(|probe| {
+        output.lines().any(|line| {
+            !line.starts_with("Id=") && !line.starts_with("Exec") && line.contains(probe)
+        })
+    }) {
+        return Err(unresolved(unit));
+    }
+    if claims_system_resources(output) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Server service {} has ambient capabilities or manages a protected infraternal directory. Inspect its settings before retrying infraternal up.",
+                unit.to_string_lossy()
+            ),
+        ));
     }
     let flags = extended
         .then(|| arguments.rsplit_once(" ; flags="))
@@ -719,8 +777,12 @@ fn resolved_service(
     output: &str,
     default: &str,
     images: &mut KnownImages,
+    instance_probe: Option<&str>,
 ) -> io::Result<()> {
     let relevant = mentions_install(&unit.to_string_lossy()) || mentions_install(output);
+    if !single_line_properties(output) {
+        return Err(unresolved(unit));
+    }
     let state = output
         .lines()
         .find_map(|line| line.strip_prefix("LoadState="));
@@ -737,6 +799,9 @@ fn resolved_service(
     }
     // Bare names use the manager's exec search path, independently of the child environment.
     let search = search_path(output, default);
+    let check_product = |arguments: &str, extended| {
+        check_product_service(unit, output, arguments, extended, instance_probe)
+    };
     for (legacy, extended) in [
         ("ExecStart=", "ExecStartEx="),
         ("ExecStartPre=", "ExecStartPreEx="),
@@ -749,12 +814,12 @@ fn resolved_service(
             .unwrap_or_default();
         inspect_service_commands(
             unit,
-            output,
             search,
             images,
             commands,
             extended_commands.is_some(),
             relevant,
+            check_product,
         )?;
     }
     Ok(())
@@ -763,13 +828,16 @@ fn resolved_service(
 /// Inspect one execution phase and preserve the manager's command scoping.
 fn inspect_service_commands(
     unit: &OsStr,
-    output: &str,
     search: &str,
     images: &mut KnownImages,
     commands: &str,
     extended: bool,
     relevant: bool,
+    check_product: impl Fn(&str, bool) -> io::Result<()>,
 ) -> io::Result<()> {
+    if !commands.is_empty() && !commands.trim_end().ends_with(" }") {
+        return Err(unresolved(unit));
+    }
     for record in commands.split("{ path=").skip(1) {
         let Some((program, arguments)) = record.split_once(" ; ") else {
             if relevant {
@@ -778,7 +846,7 @@ fn inspect_service_commands(
             continue;
         };
         if image_name(Path::new(program)) {
-            check_product_service(unit, output, arguments, extended)?;
+            check_product(arguments, extended)?;
             continue;
         }
         if wrapper_mentions_install(program, arguments, images)? {
@@ -800,13 +868,24 @@ fn inspect_service_commands(
             _ => continue,
         };
         if images.matches(&path, &mut image)? {
-            check_product_service(unit, output, arguments, extended)?;
+            check_product(arguments, extended)?;
         }
     }
     if !commands.is_empty() && !commands.contains("{ path=") && relevant {
         return Err(unresolved(unit));
     }
     Ok(())
+}
+
+/// Query a fresh, inert instance to see the manager's effective template commands.
+/// The marker is alphanumeric so systemd's instance escaping preserves it in paths.
+fn probe_unit_name(unit: &OsStr, probe: &str) -> OsString {
+    unit.to_str()
+        .and_then(|name| name.strip_suffix("@.service"))
+        .map_or_else(
+            || unit.to_owned(),
+            |name| format!("{name}@{probe}.service").into(),
+        )
 }
 
 /// Inspect only an unresolved unit's text for identity hints; never parse commands from it.
@@ -872,12 +951,8 @@ pub(super) fn installed_services(
     if root == Path::new("/") {
         manager_units(systemctl, &mut units)?;
     }
-    // Templates run nothing themselves, and a unit this run's unfinished install
-    // published is about to be recovered.
+    // Skip the unit files that still match this transaction's publication journal.
     units.retain(|unit| {
-        if unit.as_encoded_bytes().ends_with(b"@.service") {
-            return false;
-        }
         if unit == SERVICE_NAME && recovery.owns(&root.join("etc/systemd/system").join(unit)) {
             return false;
         }
@@ -891,25 +966,40 @@ pub(super) fn installed_services(
     });
     let default_search = default_search_path();
     let mut images = KnownImages::new()?;
-    // Our own service name is refused below without asking about it.
-    let asked = units
+    let probe = format!("probe{}", uuid::Uuid::new_v4().simple());
+    let requested = units
         .iter()
-        .filter(|unit| *unit != SERVICE_NAME)
-        .map(OsString::as_os_str)
+        .map(|unit| (unit, probe_unit_name(unit, &probe)))
+        .collect::<Vec<_>>();
+    // Our own service name is refused below without asking about it.
+    let asked = requested
+        .iter()
+        .filter(|(unit, _)| *unit != SERVICE_NAME)
+        .map(|(_, name)| name.as_os_str())
         .collect::<Vec<_>>();
     let mut together = show_together(systemctl, &asked).map(Vec::into_iter);
-    for unit in &units {
+    for (unit, name) in requested {
         if unit == SERVICE_NAME {
             return Err(refused(
                 "An infraternal agent service is already known to systemd. Manage that service instead of running infraternal up.",
             ));
         }
+        let instance_probe = (&name != unit).then_some(probe.as_str());
         let answer = match together.as_mut().and_then(Iterator::next) {
             Some(answer) => Ok(answer),
-            None => show(systemctl, &[unit]),
+            None => show(systemctl, &[&name]),
         };
         match answer {
-            Ok(output) => resolved_service(unit, &output, &default_search, &mut images)?,
+            Ok(output)
+                if instance_probe.is_some()
+                    && property(&output, "LoadState=") == Some("not-found")
+                    && unit_mentions_install(root, unit) =>
+            {
+                return Err(unresolved(unit));
+            }
+            Ok(output) => {
+                resolved_service(unit, &output, &default_search, &mut images, instance_probe)?;
+            }
             Err(_) if unit_mentions_install(root, unit) => return Err(unresolved(unit)),
             Err(_) => {}
         }
@@ -922,6 +1012,99 @@ pub(super) fn installed_services(
 mod tests {
     use super::*;
 
+    /// A separate data path can coexist only if the unit leaves system resources alone.
+    #[test]
+    fn separate_server_refuses_ambient_caps_and_managed_infraternal_directories() {
+        let unit = OsStr::new("separate.service");
+        let command = "LoadState=loaded\nExecStartEx={ path=/opt/infra ; argv[]=infra server --data /srv/private ; flags= ; }\n";
+        for scope in [
+            "User=65534\n",
+            "TemporaryFileSystem=/run\nPrivateNetwork=yes\n",
+        ] {
+            resolved_service(unit, &format!("{command}{scope}")).unwrap();
+            for setting in [
+                "AmbientCapabilities=cap_net_admin",
+                "RuntimeDirectory=infraternal",
+                "StateDirectory=other infraternal/state",
+                "CacheDirectory=infraternal/cache",
+                "LogsDirectory=infraternal",
+                "ConfigurationDirectory=infraternal",
+            ] {
+                let error =
+                    resolved_service(unit, &format!("{command}{scope}{setting}\n")).unwrap_err();
+                assert!(error.to_string().contains("separate.service"), "{setting}");
+            }
+        }
+        resolved_service(
+            unit,
+            &format!("{command}User=65534\nRuntimeDirectory=infraternal-other\nStateDirectory=other/infraternal\n"),
+        )
+        .unwrap();
+    }
+
+    /// An argv continuation can conceal another command in the same execution phase.
+    #[test]
+    fn manager_refuses_unchecked_multiline_commands() {
+        let unit = OsStr::new("custom.service");
+        for line in ["continuation", "", "User=0"] {
+            let output = format!(
+                "LoadState=loaded\nUser=65534\nExecStartPreEx={{ path=/usr/bin/true ; argv[]=/usr/bin/true first\n{line} second ; flags= ; }} {{ path=/opt/infra ; argv[]=infra server --data /srv/private ; flags= ; }}\n",
+            );
+            let error = resolved_service(unit, &output).unwrap_err();
+            assert!(
+                error.to_string().contains("Could not resolve"),
+                "{line:?}: {error}"
+            );
+        }
+        let apparent_mask = "ExecStart={ path=/opt/infra ; argv[]=infra server --data /srv/private\nLoadState=masked\ncontinued ; }\nLoadState=loaded\n";
+        assert!(resolved_service(unit, apparent_mask).is_err());
+    }
+
+    /// Inspect future instances of a dormant template without starting one.
+    #[test]
+    fn manager_probes_inactive_templates_and_checks_instance_dependent_data() {
+        for (user, use_instance, should_refuse) in [
+            ("", false, true),
+            ("65534", false, false),
+            ("65534", true, true),
+        ] {
+            let fixture = crate::restart_binary::fixture::Directory::new();
+            let units = fixture.0.join("etc/systemd/system");
+            fs::create_dir_all(&units).unwrap();
+            fs::write(units.join("worker@.service"), "[Service]\n").unwrap();
+            let manager = fixture.0.join("systemctl");
+            let calls = fixture.0.join("calls");
+            let data = if use_instance {
+                "/srv/$instance"
+            } else {
+                "/srv/private"
+            };
+            crate::test_executable::write(
+                &manager,
+                format!(
+                    "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done; shift\ncase \"$1\" in worker@probe*.service) ;; *) exit 2;; esac\nprintf '%s\\n' \"$1\" >> '{}'\ninstance=${{1#*@}}\ninstance=${{instance%.service}}\nprintf 'LoadState=loaded\\nUser={user}\\nExecStartEx={{ path=/opt/infra ; argv[]=infra server --data %s ; flags= ; }}\\n' \"{data}\"\n",
+                    calls.display(),
+                ),
+                0o700,
+            );
+            let result = installed_services(
+                &fixture.0,
+                &manager,
+                &super::super::journal::Snapshot::default(),
+            );
+            assert_eq!(
+                result.is_err(),
+                should_refuse,
+                "{user}/{use_instance}: {result:?}"
+            );
+            assert!(
+                fs::read_to_string(calls)
+                    .unwrap()
+                    .starts_with("worker@probe")
+            );
+        }
+    }
+
     /// Exercise manager classification with the standard executable search directories.
     fn resolved_service(unit: &OsStr, output: &str) -> io::Result<()> {
         super::resolved_service(
@@ -929,6 +1112,7 @@ mod tests {
             output,
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             &mut KnownImages::new()?,
+            None,
         )
     }
 
@@ -1258,41 +1442,39 @@ mod tests {
         );
     }
 
-    /// The manager's executable search is independent of the environment passed to the child.
+    /// Resolve bare commands with the manager's configured or default search path.
     #[test]
-    fn manager_search_path_ignores_unit_environment() {
+    fn manager_search_path_resolves_bare_commands() {
         let fixture = crate::restart_binary::fixture::Directory::new();
         let directory = fixture.0.join("private binaries");
         fs::create_dir(&directory).unwrap();
         std::os::unix::fs::symlink(std::env::current_exe().unwrap(), directory.join("python3"))
             .unwrap();
-        let hidden = "LoadState=loaded\nEnvironment=PATH=/nonexistent\nExecStart={ path=python3 ; argv[]=python3 server ; }\n";
+        let bare = "LoadState=loaded\nExecStart={ path=python3 ; argv[]=python3 server ; }\n";
         assert!(
             super::resolved_service(
                 OsStr::new("custom.service"),
-                hidden,
+                bare,
                 directory.to_str().unwrap(),
                 &mut KnownImages::new().unwrap(),
+                None,
             )
             .is_err(),
-            "child PATH hid the manager's inode alias"
-        );
-        let unrelated = format!(
-            "LoadState=loaded\nEnvironment=\"PATH={}\"\nExecStart={{ path=python3 ; argv[]=python3 server ; }}\n",
-            directory.display()
+            "manager's default search path missed the inode alias"
         );
         assert!(
             super::resolved_service(
                 OsStr::new("custom.service"),
-                &unrelated,
+                bare,
                 "/usr/bin:/bin",
                 &mut KnownImages::new().unwrap(),
+                None,
             )
             .is_ok(),
-            "child PATH invented an installed executable"
+            "an unrelated search path invented an installed executable"
         );
         let explicit = format!(
-            "LoadState=loaded\nEnvironment=PATH=/nonexistent\nExecSearchPath={}\nExecStart={{ path=python3 ; argv[]=python3 server ; }}\n",
+            "LoadState=loaded\nExecSearchPath={}\nExecStart={{ path=python3 ; argv[]=python3 server ; }}\n",
             directory.display()
         );
         assert!(resolved_service(OsStr::new("custom.service"), &explicit).is_err());
@@ -1360,8 +1542,8 @@ mod tests {
     fn unresolved_references_require_whole_program_components() {
         for value in [
             "LoadState=loaded\nExecStart={ path=/opt/infrastructure-tools/missing ; argv[]=missing --x ; }\n",
-            "LoadState=loaded\nEnvironment=LABEL=infrastructure\nExecStart={ path=/opt/missing ; argv[]=missing ; }\n",
-            "LoadState=error\nDescription=an infrasonic monitor\n",
+            "LoadState=loaded\nExecStart={ path=/opt/missing ; argv[]=missing --label=infrastructure ; }\n",
+            "LoadState=error\nId=an-infrasonic-monitor.service\n",
             "LoadState=loaded\nExecStart={ path=/opt/my-infra-helper/missing ; argv[]=missing ; }\n",
             "LoadState=loaded\nExecStart={ path=/opt/-infra/missing ; argv[]=missing ; }\n",
         ] {
@@ -1552,6 +1734,7 @@ mod tests {
             &output,
             &default_search_path(),
             &mut KnownImages::new().unwrap(),
+            None,
         );
         println!("real system manager {unit}: {result:?}");
         assert_eq!(

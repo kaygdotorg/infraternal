@@ -26,10 +26,15 @@ server's data path, relative paths are interpreted against its working
 directory and aliases are resolved before comparing them with the install's
 paths. For a stopped systemd server with separate data, the manager must
 show that it runs unprivileged or that it has both a private runtime and
-its own network namespace. Unresolved service definitions that might
-claim the same resources still need inspection before installation.
+its own network namespace. Accepted servers have no ambient capabilities
+or systemd-managed directories named `infraternal` or below it. The
+installer inspects a synthetic instance of each service template without
+starting it. Instance-dependent server data or scope still needs
+inspection, as does multiline manager output whose command boundaries
+cannot be verified.
 
-`up` checks running processes and the mesh interface again before service
+`up` checks the loaded unit configuration again after reloading systemd.
+It checks running processes and the mesh interface before service
 activation, while it still holds its install journal lock. The lock
 serializes `up` transactions. A server or SSH-installed infraternal agent
 started independently can still race the final check. Common ownership
