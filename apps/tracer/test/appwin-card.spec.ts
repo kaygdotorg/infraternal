@@ -268,11 +268,25 @@ test.describe("on a phone", () => {
     expect(afterShrink.x + afterShrink.width).toBeLessThanOrEqual(viewportWidth + 1);
     await expect(stage(page)).toHaveAttribute("data-picture", "live");
     const fitted = await stage(page).evaluate((element) => {
-      const canvas = element.querySelector("canvas")!;
+      const canvas = element.querySelector<HTMLCanvasElement>("canvas")!;
       const box = element.getBoundingClientRect();
-      return { aspect: box.width / box.height, sourceAspect: canvas.width / canvas.height };
+      const surface = canvas.getBoundingClientRect();
+      return {
+        objectFit: getComputedStyle(canvas).objectFit,
+        frameWidth: box.width,
+        frameHeight: box.height,
+        surfaceWidth: surface.width,
+        surfaceHeight: surface.height,
+        sourceWidth: canvas.width,
+        sourceHeight: canvas.height,
+      };
     });
-    expect(Math.abs(fitted.aspect / fitted.sourceAspect - 1)).toBeLessThan(0.03);
+    // A hand-sized phone card may not match the app's aspect; contain keeps its live picture undistorted inside the frame.
+    expect(fitted.objectFit).toBe("contain");
+    expect(fitted.surfaceWidth).toBeCloseTo(fitted.frameWidth, 1);
+    expect(fitted.surfaceHeight).toBeCloseTo(fitted.frameHeight, 1);
+    expect(fitted.sourceWidth).toBeGreaterThan(0);
+    expect(fitted.sourceHeight).toBeGreaterThan(0);
     await input.detach();
     await page.screenshot({ path: tracerEvidencePath("j1342-app-window-phone-resized.png") });
   });
