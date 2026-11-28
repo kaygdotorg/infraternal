@@ -163,23 +163,23 @@ impl ComponentPlugin for DesktopComponent {
                         retire(child)?;
                     }
                     guard.take();
-                    let mut command = match &console_user {
-                        Some(console) => {
-                            let mut command = (console.launch)(console.uid)
-                                .map_err(|_| "Desktop helper could not start.")?;
-                            command
-                                .arg(&executable)
-                                // Set here so the helper never re-executes
-                                // itself to add it (helper.rs main).
-                                .env("SCREENCAPTUREKIT_COMPLETION_TIMEOUT_SECS", "3");
-                            command
-                        }
-                        None => {
-                            let mut command = Command::new(&executable);
-                            #[cfg(target_os = "macos")]
+                    let mut command = if let Some(console) = &console_user {
+                        let mut command = (console.launch)(console.uid)
+                            .map_err(|_| "Desktop helper could not start.")?;
+                        command
+                            .arg(&executable)
+                            // Set here so the helper never re-executes
+                            // itself to add it (helper.rs main).
+                            .env("SCREENCAPTUREKIT_COMPLETION_TIMEOUT_SECS", "3");
+                        command
+                    } else {
+                        let mut command = Command::new(&executable);
+                        // Only the macOS helper reads it; a constant test keeps
+                        // `mut` used on every platform without a cfg'd statement.
+                        if cfg!(target_os = "macos") {
                             command.env("SCREENCAPTUREKIT_COMPLETION_TIMEOUT_SECS", "3");
-                            command
                         }
+                        command
                     };
                     command.arg(runtime);
                     if once {
