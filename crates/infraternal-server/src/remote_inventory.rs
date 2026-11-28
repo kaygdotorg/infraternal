@@ -579,6 +579,122 @@ mod tests {
         assert_eq!(with_sessions["hosts"][0]["last_seen"], 725);
         assert_eq!(with_sessions["hosts"][0]["mode"], "rootless");
     }
+
+    /// `remote.host.list` resolves `MAX(last_seen)` per host via a covering index seek on
+    /// `terminal_sessions(remote_host_id, last_seen)` instead of scanning `terminal_sessions` (#628).
+    #[tokio::test]
+    async fn host_list_last_seen_uses_covering_index_without_scanning_sessions() {
+        let (_, pool, _) = crate::enrollment::authority::tests::enrolled().await;
+        let query = "EXPLAIN QUERY PLAN SELECT h.id,COALESCE(b.address,''),COALESCE(b.os,h.reported_os,h.device_os),h.hostname,h.mode,CASE WHEN EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) THEN CASE WHEN EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id AND c.revoked_at IS NULL AND c.not_after>unixepoch()) THEN 'pending' ELSE 'retired-unreachable' END END,h.created_at,(SELECT MAX(s.last_seen) FROM terminal_sessions s WHERE s.remote_host_id=h.id) FROM remote_hosts h LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id WHERE h.owner_id=? AND h.revoked_at IS NULL AND typeof(h.id)='blob' AND length(h.id)=16 AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id) AND (? IS NULL OR h.id>?) ORDER BY h.id LIMIT 129";
+        let plan_rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(query)
+            .bind("owner")
+            .bind(Option::<&[u8]>::None)
+            .bind(Option::<&[u8]>::None)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let plan: String = plan_rows
+            .iter()
+            .map(|(_, _, _, detail)| detail.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("terminal_sessions_remote_host_seen"),
+            "expected covering index seek in plan:\n{plan}"
+        );
+        assert!(
+            !plan.contains("SCAN s"),
+            "unexpected full scan of terminal_sessions in plan:\n{plan}"
+        );
+    }
+
+    /// Measures `EXPLAIN QUERY PLAN` and wall-clock latency of `remote.host.list` before and after
+    /// `terminal_sessions_remote_host_seen` on a seeded fixture of 50 hosts and 20,000 sessions (#628).
+    #[tokio::test]
+    #[ignore = "timing proof for #628: 50 hosts x 20,000 sessions before/after index"]
+    async fn host_list_last_seen_timing_before_and_after_index() {
+        let (_, pool, first_host) = crate::enrollment::authority::tests::enrolled().await;
+        let mut tx = pool.begin().await.unwrap();
+        let mut host_ids = vec![first_host];
+        for i in 1_u128..50 {
+            let id = Uuid::from_u128(10_000 + i);
+            let mut fp = [0_u8; 32];
+            fp[..16].copy_from_slice(id.as_bytes());
+            sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootless',1002,100)")
+                .bind(id.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO remote_certificates(fingerprint,host_id,issuer_fingerprint,public_key,not_before,not_after,execution_uid) VALUES(?,?,zeroblob(32),zeroblob(32),100,604900,1002)")
+                .bind(fp.as_slice())
+                .bind(id.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            host_ids.push(id);
+        }
+        for s in 0_u128..20_000 {
+            let sid = Uuid::from_u128(100_000 + s);
+            let hid = host_ids[(s as usize) % host_ids.len()];
+            let seen = 1_000 + s as i64;
+            let closed = if s % 5 == 0 { None } else { Some(seen) };
+            sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen,closed_at,remote_host_id) VALUES(?,'owner',1000,?,?,?)")
+                .bind(sid.as_bytes().as_slice())
+                .bind(seen)
+                .bind(closed)
+                .bind(hid.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let source = Source {
+            pool: pool.clone(),
+            hosts: RemoteHosts::default(),
+            #[cfg(feature = "mesh")]
+            mesh: None,
+        };
+        let eqp_sql = "EXPLAIN QUERY PLAN SELECT h.id,COALESCE(b.address,''),COALESCE(b.os,h.reported_os,h.device_os),h.hostname,h.mode,CASE WHEN EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) THEN CASE WHEN EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id AND c.revoked_at IS NULL AND c.not_after>unixepoch()) THEN 'pending' ELSE 'retired-unreachable' END END,h.created_at,(SELECT MAX(s.last_seen) FROM terminal_sessions s WHERE s.remote_host_id=h.id) FROM remote_hosts h LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id WHERE h.owner_id=? AND h.revoked_at IS NULL AND typeof(h.id)='blob' AND length(h.id)=16 AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id) AND (? IS NULL OR h.id>?) ORDER BY h.id LIMIT 129";
+
+        for (label, drop_first) in [("BEFORE (no index)", true), ("AFTER (with index)", false)] {
+            if drop_first {
+                sqlx::query("DROP INDEX IF EXISTS terminal_sessions_remote_host_seen")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query("CREATE INDEX IF NOT EXISTS terminal_sessions_remote_host_seen ON terminal_sessions(remote_host_id, last_seen)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            let plan_rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(eqp_sql)
+                .bind("owner")
+                .bind(Option::<&[u8]>::None)
+                .bind(Option::<&[u8]>::None)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            println!("=== EXPLAIN QUERY PLAN {label} ===");
+            for (_, _, _, detail) in &plan_rows {
+                println!("  {detail}");
+            }
+            let mut times_ms = Vec::new();
+            for _ in 0..5 {
+                let t0 = std::time::Instant::now();
+                let res = source.list("owner", None).await.unwrap();
+                let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(res["hosts"].as_array().unwrap().len(), 50);
+                times_ms.push(elapsed);
+            }
+            times_ms.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "TIMING {label}: median={:.3} ms min={:.3} ms max={:.3} ms all={:?}",
+                times_ms[2], times_ms[0], times_ms[4], times_ms
+            );
+        }
+    }
 }
 
 /// Inventory pages stay bounded with long destinations.
