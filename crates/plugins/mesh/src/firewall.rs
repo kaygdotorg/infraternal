@@ -2382,9 +2382,8 @@ mod tests {
         let added4 = "10.254.201.1".parse().expect("IPv4");
         let added6 = "fd01::c9:1".parse().expect("IPv6");
         {
-            let _missing_nft = crate::host_firewall::NftTestPathOverride::install(Path::new(
-                "/nonexistent/infraternal-missing-nft",
-            ));
+            let _hidden_tools = crate::firewall_tools::HiddenToolsForTest::install();
+            assert!(super::nft().is_err(), "nft lookup must be hidden");
             // Unchanged table: skips both `nft` lookup and netlink batch.
             firewall
                 .install_kernel_guard(&config, &[], &ingress)
