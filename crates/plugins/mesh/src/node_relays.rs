@@ -659,10 +659,15 @@ impl RelayManager {
                     .get(&label(*node))
                     .copied()
                     .flatten()
-                    .and_then(|index| names.get(index).copied());
+                    .and_then(|index| {
+                        let running = &state.paths.as_ref()?.running;
+                        names.get(running.relay_index(index)).copied()
+                    });
                 Some(serde_json::json!({
                     "node": node.0,
                     "via": via,
+                    "warm_standby": state.paths.as_ref().is_some_and(|paths|
+                        paths.running.warm_standby(label(*node))),
                     "because": reason.sentence(),
                 }))
             })

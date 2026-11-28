@@ -69,6 +69,20 @@ are bounded at 21 and 1,504 bytes respectively, and a length outside the
 range for its kind closes the stream. Both transports share one table, so
 a node on WebSocket can link to a node on QUIC using the same pair token.
 
+When both carriers are offered, a relayed pair keeps a second authenticated
+connection to the same relay within the four-connection limit. The relay
+issues a separate link ID on each common carrier. The two links share the
+host and pair queue budgets. A carrier ending leaves the other link in place.
+Revoking a host closes both carriers and withdraws all of its requests.
+
+While QUIC carries data and its TCP link is ready, pair traffic starts a probe
+at most once per second. The first unanswered probe promotes TCP after 650 ms.
+A reply cancels that deadline. A peer receiving data on the TCP standby follows
+the switch, so an outage in one direction can recover too. The pair keeps its
+shim and WireGuard session through the change. QUIC can regain the pair with
+a fresh sustained win under the existing dwell rule. Idle pairs start no
+probes or failure timers (D402 Q7).
+
 ## Relay list and the relay role (D402 Q2–Q4)
 
 The coordinator sends each node the control action `mesh.relays` on the same

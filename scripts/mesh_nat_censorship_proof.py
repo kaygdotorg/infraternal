@@ -66,7 +66,9 @@ build the CLI with `mesh-transport-proof` and pass the server's
 `mesh_relay_https_fixture` example as `--relay-https-fixture`. The example serves
 the app's HTTPS route on the fixture core with no route to the host network.
 `--block-quic-relay` drops only traffic to the QUIC relay's port for a matched
-comparison of QUIC and HTTPS on the same NAT profile.
+comparison of QUIC and HTTPS on the same NAT profile. `--quic-cuts 20` makes
+20 fresh symmetric-NAT pairs, waits for the TCP standby on both nodes, and drops
+the only QUIC carrier while the pair is carrying traffic.
 
 NAT model
 ---------
@@ -627,18 +629,18 @@ class Pinger:
             if "bytes from" in line and match:
                 self.replies.put((time.monotonic(), float(match.group(1))))
 
-    def first_after(self, start: float, timeout: float) -> float | None:
-        """Return seconds from `start` to the first reply received after it, or None."""
+    def first_after(self, start: float, timeout: float, *, sent_after: bool = False) -> float | None:
+        """Return seconds to the first reply; optionally require a post-cut request."""
         deadline = start + timeout
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
                 return None
             try:
-                at, _ = self.replies.get(timeout=left)
+                at, rtt = self.replies.get(timeout=left)
             except queue.Empty:
                 return None
-            if at >= start:
+            if (at - rtt / 1000 if sent_after else at) >= start:
                 return at - start
 
     def take(self) -> list[float]:
@@ -964,10 +966,51 @@ def relay_status(node: object) -> dict[str, object]:
         return {"error": str(error)}
 
 
+def cut_quic(topology: Topology, members: list, pinger: Pinger, port: int, phase_ms: int) -> dict:
+    """Wait for real standby links, drop both UDP legs, and time post-cut mesh replies."""
+    def ready(side: dict) -> bool:
+        """Require the carrying QUIC link and a linked TCP standby on this node."""
+        return (any(pair.get("warm_standby") for pair in (side.get("relayed") or []))
+                and side["relays"][0]["transport"] == "quic")
+
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        if all(ready(relay_status(node)) for node in members):
+            break
+        time.sleep(0.02)
+    else:
+        raise RuntimeError("both nodes must be on QUIC with TCP pre-linked before the cut")
+    # Cover different offsets within the active probe cadence across independent trials.
+    time.sleep(phase_ms / 1000)
+    if not all(ready(relay_status(node)) for node in members):
+        raise RuntimeError("the carrying QUIC link or TCP standby changed before the cut")
+    pinger.take()
+    started = time.monotonic()
+    for side in ("A", "B"):
+        # Only this namespace's relay egress changes. Its whole topology is discarded afterward.
+        ns(topology.nodes[side], "nft", "-f", "-", input_data=f"""table ip relay_cut {{
+            chain output {{
+                type filter hook output priority filter; policy accept;
+                ip daddr {SERVER_ADDRESS} udp dport {port} counter drop
+            }}
+        }}""")
+    installed = time.monotonic()
+    recovered = pinger.first_after(installed, 12, sent_after=True)
+    selected = [relay_status(node)["relays"][0]["transport"] for node in members]
+    return {
+        "phase_ms": phase_ms,
+        "firewall_install_ms": round((installed - started) * 1000, 3),
+        "first_reply_ms": round((installed - started + recovered) * 1000, 3)
+        if recovered is not None else None,
+        "after": selected,
+    }
+
+
 def run_relay_profile(
     scenario: Scenario, binary: str, coordinator_path: str, scratch: str, relay_fixture: str,
     relay_https_fixture: str | None = None,
     block_quic_relay: bool = False,
+    cut_phase_ms: int | None = None,
 ) -> dict[str, object]:
     """The relay model: candidates plus a relay node on the public core (module docs)."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1064,6 +1107,9 @@ def run_relay_profile(
         if first is None:
             row["conntrack"] = topology.conntrack()
             return row
+        if cut_phase_ms is not None:
+            row["quic_cut"] = cut_quic(topology, members, pinger, served["serving"], cut_phase_ms)
+            return row
         pinger.take()
         # sleep: one second of unloaded pings gives the at-rest round-trip baseline.
         time.sleep(1.0)
@@ -1121,13 +1167,14 @@ def run_profile(
     relay_fixture: str | None = None,
     relay_https_fixture: str | None = None,
     block_quic_relay: bool = False,
+    cut_phase_ms: int | None = None,
 ) -> dict[str, object]:
     """Build the network, start both nodes, connect them as production would, and measure."""
     if model == "product":
         return run_product_profile(scenario, binary, coordinator_path, scratch)
     if model == "relay":
         return run_relay_profile(scenario, binary, coordinator_path, scratch, relay_fixture,
-                                 relay_https_fixture, block_quic_relay)
+                                 relay_https_fixture, block_quic_relay, cut_phase_ms)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from mesh_agent_fixture import BinaryNode, CoordinatorFixture
 
@@ -1235,7 +1282,8 @@ def inner(args: argparse.Namespace) -> int:
     scenario = scenario_named(args.scenario[0])
     try:
         row = run_profile(scenario, args.binary, args.coordinator, args.scratch, args.model,
-                          args.relay_fixture, args.relay_https_fixture, args.block_quic_relay)
+                          args.relay_fixture, args.relay_https_fixture, args.block_quic_relay,
+                          args.cut_phase_ms)
     except Exception as error:
         row = {"scenario": scenario.name, "harness_error": f"{type(error).__name__}: {error}"}
     print("ROW " + json.dumps(row, sort_keys=True), flush=True)
@@ -1248,9 +1296,11 @@ def outer(args: argparse.Namespace) -> int:
     scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
     selected = [scenario_named(name) for name in args.scenario] if args.scenario else list(SCENARIOS)
     rows = []
-    for scenario in selected:
+    if args.quic_cuts:
+        selected *= args.quic_cuts
+    for trial, scenario in enumerate(selected):
         # Short per-profile directory: node sockets live under it and Unix paths stop at 108 bytes.
-        state = scratch / f"{SCENARIOS.index(scenario):02d}"
+        state = scratch / f"{trial:02d}"
         shutil.rmtree(state, ignore_errors=True)
         state.mkdir(mode=0o700)
         command = ["unshare", "-Urnm", "--propagation", "private", sys.executable, os.path.abspath(__file__),
@@ -1262,6 +1312,8 @@ def outer(args: argparse.Namespace) -> int:
             command += ["--relay-https-fixture", args.relay_https_fixture]
         if args.block_quic_relay:
             command.append("--block-quic-relay")
+        if args.quic_cuts:
+            command += ["--cut-phase-ms", str((trial * 137) % 1000)]
         started = time.monotonic()
         environment = {**os.environ, "TMPDIR": str(state)}
         if args.model == "relay":
@@ -1285,9 +1337,17 @@ def outer(args: argparse.Namespace) -> int:
         rows.append(row)
         print(json.dumps({key: row.get(key) for key in (
             "scenario", "direct", "relayed", "first_packet_ms", "rtt_p50_ms_rest", "loaded_p99_ms",
-            "rebind_recovery_ms", "after_idle_first_packet_ms", "harness_error", "wall_seconds")}), flush=True)
+            "rebind_recovery_ms", "after_idle_first_packet_ms", "quic_cut", "harness_error", "wall_seconds")}), flush=True)
         if args.report:
             write_report(args, rows)
+    if args.quic_cuts:
+        cuts = [row.get("quic_cut") or {} for row in rows]
+        recovered = [cut["first_reply_ms"] for cut in cuts
+                     if cut.get("first_reply_ms") is not None
+                     and cut.get("after") == ["websocket", "websocket"]]
+        p99 = percentile(recovered, 0.99) if len(recovered) == len(rows) else None
+        print(json.dumps({"cuts": len(rows), "recovered": len(recovered), "p99_ms": p99}))
+        return int(p99 is None or p99 >= 2_000)
     if args.relay_https_fixture:
         for row in rows:
             if "harness_error" in row:
@@ -1336,6 +1396,8 @@ def main() -> None:
     parser.add_argument("--relay-fixture", help="absolute path of the relay_fixture example (--model relay)")
     parser.add_argument("--relay-https-fixture", help="absolute path of mesh_relay_https_fixture (optional TCP 443)")
     parser.add_argument("--block-quic-relay", action="store_true", help="drop UDP to the fixture relay port only")
+    parser.add_argument("--quic-cuts", type=int, default=0, help="repeat the live symmetric-NAT QUIC cut")
+    parser.add_argument("--cut-phase-ms", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.list:
@@ -1351,6 +1413,12 @@ def main() -> None:
         parser.error("--relay-https-fixture needs --model relay and an absolute path")
     if args.block_quic_relay and not args.relay_https_fixture:
         parser.error("--block-quic-relay needs --relay-https-fixture")
+    if args.quic_cuts:
+        if args.quic_cuts < 0 or not args.relay_https_fixture or args.block_quic_relay:
+            parser.error("--quic-cuts needs HTTPS and an initially reachable QUIC relay")
+        if args.scenario and args.scenario != ["symmetric-both"]:
+            parser.error("--quic-cuts uses the symmetric-both profile")
+        args.scenario = ["symmetric-both"]
     raise SystemExit(inner(args) if args.inner else outer(args))
 
 
