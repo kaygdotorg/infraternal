@@ -12,7 +12,7 @@
  * exists only after this module has run, so a caller that finds a group can use `groupsLoaded()` without waiting.
  */
 import { COLUMN_GAP, drawnWidth } from "./geometry";
-import { columnEls, setColumnWidth } from "./column-els";
+import { columnEls, popHalf, setColumnWidth, topHalf } from "./column-els";
 import { bandHeights, copy, insertBand, insertSorted, locate, newRight, runOf, runsOf, settle, splitDown, splitRight, type Col, type ColIn, type Run, type Win } from "./grid";
 import { registerGroups } from "./groups-handle";
 import type { Ctx, ViewRec } from "../context";
@@ -424,9 +424,14 @@ function normalize(input: Col[], gap: number): Col[] {
       let crossed = false;
       for (let k = 0; k < j; k++) for (const v of c[k]!.wins) if (k + v.span > j) { crossed = true; v.span -= 1; }
       const gone = c[j]!;
-      const partner = gone.half !== undefined ? c.findIndex((x, k) => k !== j && x.half === gone.half) : -1;
-      // The width of a closed half goes back to its partner; a column that was crossed hands its width to a neighbour.
-      if (partner >= 0) c[partner]!.w += gone.w + gap;
+      const gonePair = topHalf(gone.half);
+      const partner = gonePair !== undefined ? c.findIndex((x, k) => k !== j && topHalf(x.half) === gonePair) : -1;
+      // The width of a closed half goes back to its partner (popping the matched pair from its stack); a column that was crossed hands its width to a neighbour.
+      if (partner >= 0) {
+        c[partner]!.w += gone.w + gap;
+        const remaining = popHalf(c[partner]!.half);
+        if (remaining) c[partner]!.half = remaining; else delete c[partner]!.half;
+      }
       else if (crossed && j > 0) c[j - 1]!.w += gone.w + gap;
       else if (crossed && j + 1 < c.length) c[j + 1]!.w += gone.w + gap;
       c.splice(j, 1);

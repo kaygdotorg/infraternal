@@ -79,6 +79,8 @@ export function createViews(cx: Ctx): ViewsModule {
   const newCol = (col: ColumnModel): HTMLElement => {
     const colEl = el("div", "cl-col");
     colEl.dataset.id = col.id;
+    if (col.half) colEl.dataset.half = col.half;
+    if (col.group) colEl.dataset.group = col.group;
     setColumnWidth(colEl, col.w, state.metrics);
     return colEl;
   };
@@ -225,6 +227,8 @@ export function createViews(cx: Ctx): ViewsModule {
       c.view.cols = [...c.colsEl.querySelectorAll<HTMLElement>(":scope > .cl-col")].map((colEl) => ({
         id: colEl.dataset.id ?? `c${++state.serial}`,
         w: Number(colEl.dataset.w) || state.metrics.colW,
+        ...(colEl.dataset.half ? { half: colEl.dataset.half } : {}),
+        ...(colEl.dataset.group ? { group: colEl.dataset.group } : {}),
         wins: [...colEl.querySelectorAll<HTMLElement>(":scope > .ui-window")].map((n) => c.wins.get(n.dataset.windowId ?? "")?.model).filter((m): m is WindowModel => !!m),
       })).filter((col) => col.wins.length > 0 || c.colsEl.querySelector(".cl-slot"));
     }

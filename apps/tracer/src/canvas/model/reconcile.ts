@@ -1,6 +1,7 @@
 /** Paint shared layout changes without replacing live terminal bindings or this device's focus/camera (D178). */
 import type { Ctx, ViewRec } from "../context";
 import { CELL } from "../layout/geometry";
+import { columnEls, pruneHalf } from "../layout/column-els";
 import { loadGroups } from "../layout/groups-handle";
 import { columnsFromDocument, viewFromDocument, type CanvasDocument, type DocTarget, type DocView } from "./document";
 import { makeBody } from "../views/body";
@@ -69,6 +70,23 @@ export async function reconcile(cx: Ctx, read: () => SharedPaint, resolve: (targ
         if (retargeted && (!sameHost || !rec.binding?.retarget?.(rec.model))) { rec.binding?.dispose(); makeBody(cx, rec); rec.binding?.setActive(cx.state.activeWin === rec); }
         if (relabel || retargeted) rec.card.setTitle(windowTitle(rec.model));
       }
+    }
+    // Preserve runtime split-pair tags across server snapshots (#641): the canonical document stores column weights,
+    // not ephemeral pair ids, so without carrying them forward `applyCols` would wipe `data-half` right after a split
+    // and closing one side would leave its partner stuck at half width.
+    const priorHalf = new Map<string, string>();
+    for (const col of c.view.cols) if (col.half) priorHalf.set(col.id, col.half);
+    if (c.colsEl) for (const colEl of columnEls(c.colsEl)) if (colEl.dataset.id && colEl.dataset.half) priorHalf.set(colEl.dataset.id, colEl.dataset.half);
+    const pairCounts = new Map<string, number>();
+    for (const col of columns) {
+      const h = col.half ?? priorHalf.get(col.id);
+      if (!h) continue;
+      for (const id of h.trim().split(/\s+/)) if (id) pairCounts.set(id, (pairCounts.get(id) ?? 0) + 1);
+    }
+    const livePairs = new Set([...pairCounts.entries()].filter(([, n]) => n >= 2).map(([id]) => id));
+    for (const col of columns) {
+      const kept = pruneHalf(col.half ?? priorHalf.get(col.id), livePairs);
+      if (kept) col.half = kept; else delete col.half;
     }
     // Bindings keep the original model object. Columns must share it so asynchronous reference
     // completion reaches the next document instead of reopening the same shell on every paint.

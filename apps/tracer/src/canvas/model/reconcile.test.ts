@@ -187,3 +187,49 @@ test("a shared retarget immediately replaces the open panel's old facts with pen
     if (originalLocation) Object.defineProperty(globalThis, "location", originalLocation); else Reflect.deleteProperty(globalThis, "location");
   }
 });
+
+test("reconcile preserves runtime split-pair tags across server snapshots and drops orphaned pairs (#641)", async () => {
+  const w1: WindowModel = { id: "w1", kind: "terminal", host: "alpha", sessionId: "s1" };
+  const w2: WindowModel = { id: "w2", kind: "terminal", host: "alpha", sessionId: "s2", splitOf: "w1" };
+  const view: ViewModel = {
+    id: "console", name: "Console", layout: "tiled", nodes: [], x: 0, y: 0,
+    cols: [
+      { id: "c1", w: 450, half: "p1", wins: [w1] },
+      { id: "c2", w: 450, half: "p1", wins: [w2] },
+    ],
+  };
+  const applied: Array<{ id: string; half?: string }> = [];
+  const rec1 = { model: w1, card: { setTitle() {}, dispose() {} } };
+  const rec2 = { model: w2, card: { setTitle() {}, dispose() {} } };
+  const viewRec = {
+    view, label: { querySelector: () => null },
+    sx: { set() {} }, sy: { set() {} },
+    wins: new Map([["w1", rec1], ["w2", rec2]]),
+  };
+  const cx = {
+    views: new Map([["console", viewRec]]),
+    state: { metrics, currentView: "console", activeWin: rec1 },
+    adapters: { inventory: { setLayout() {} } },
+    view: { geometry() {}, paintEmpty() {}, settle() {} },
+    win: { setActive() {} },
+    visibility: { unwatch() {}, lodChanged() {} },
+    store: { reset() {}, changed() {} }, tree: { render() {} }, pill: { paint() {} }, toolbar: { update() {} },
+  } as unknown as Ctx;
+  registerGroups({
+    applyCols(_cx: Ctx, _c: unknown, cols: Array<{ id: string; half?: string }>) {
+      applied.length = 0;
+      for (const col of cols) applied.push({ id: col.id, ...(col.half ? { half: col.half } : {}) });
+    },
+  } as unknown as Groups);
+  try {
+    await reconcile(cx, () => ({ document: toDocument([view], metrics, 1), protectedIds: new Set(), protectedViews: new Set() }), (target) => ({ sessionId: target.type === "session" ? target.id : undefined }), () => true);
+    expect(applied).toEqual([{ id: "c1", half: "p1" }, { id: "c2", half: "p1" }]);
+    // When one half is removed in the snapshot, the orphaned pair tag is pruned.
+    const single: ViewModel = { ...view, cols: [{ id: "c1", w: 900, wins: [w1] }] };
+    await reconcile(cx, () => ({ document: toDocument([single], metrics, 2), protectedIds: new Set(), protectedViews: new Set() }), (target) => ({ sessionId: target.type === "session" ? target.id : undefined }), () => true);
+    expect(applied).toEqual([{ id: "c1" }]);
+  } finally {
+    const { groups } = await import("../layout/groups.on-demand");
+    registerGroups(groups);
+  }
+});

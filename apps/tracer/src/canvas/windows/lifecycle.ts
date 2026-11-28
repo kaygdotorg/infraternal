@@ -25,7 +25,7 @@ import type { Ctx, ViewRec, WinRec } from "../context";
 import { COLUMN_GAP } from "../layout/geometry";
 import { columnEls, freshColumnId, topItem } from "../layout/columns";
 import { groupsLoaded, inGroup } from "../layout/groups-handle";
-import { setColumnWidth } from "../layout/column-els";
+import { popHalf, setColumnWidth, topHalf } from "../layout/column-els";
 import type { ViewId, WindowModel } from "../model/types";
 import { coarse, reduced } from "../dom";
 import { makeWindow, setActive } from "./frame";
@@ -216,19 +216,43 @@ export function createWindows(cx: Ctx): WindowsModule {
       else if (colEl) {
         const rest = [...colEl.querySelectorAll<HTMLElement>(":scope > .ui-window")];
         if (!rest.length) {
-          // A split half that empties gives its width back to the other half, so the layout returns to what it was.
-          const partner = colEl.dataset.half ? columnEls(c.colsEl).find((x) => x.dataset.half === colEl.dataset.half && x !== colEl) ?? null : null;
+          // A split half that empties gives its width back to the other half, so the layout returns to what it was (#641).
+          const allCols = columnEls(c.colsEl);
+          const colW = Number(colEl.dataset.w) || state.metrics.colW;
+          const pair = topHalf(colEl.dataset.half);
+          let partner = pair ? allCols.find((x) => topHalf(x.dataset.half) === pair && x !== colEl) ?? null : null;
+          // After a page reload, runtime split-pair tags are absent from the document schema. When two adjacent, un-resized
+          // columns together fit inside one default column width, treat the neighbour as the split partner and restore it.
+          if (!partner && !colEl.dataset.user && colW < state.metrics.colW * 0.75) {
+            const idx = allCols.indexOf(colEl);
+            for (const candidate of [allCols[idx - 1], allCols[idx + 1]]) {
+              if (!candidate || candidate.dataset.user) continue;
+              const cw = Number(candidate.dataset.w) || state.metrics.colW;
+              if (cw < state.metrics.colW * 0.75 && colW + COLUMN_GAP + cw <= state.metrics.colW + 4) { partner = candidate; break; }
+            }
+          }
           if (partner) {
-            const w = (Number(partner.dataset.w) || state.metrics.colW) + COLUMN_GAP + (Number(colEl.dataset.w) || state.metrics.colW);
-            setColumnWidth(partner, w, state.metrics); delete partner.dataset.half;
+            const w = (Number(partner.dataset.w) || state.metrics.colW) + COLUMN_GAP + colW;
+            setColumnWidth(partner, w, state.metrics);
+            const remaining = pair ? popHalf(partner.dataset.half) : undefined;
+            if (remaining) partner.dataset.half = remaining; else delete partner.dataset.half;
           }
           colEl.remove();
         }
-        else if (rest.length === 1) { rest[0]!.style.height = ""; rest[0]!.style.flex = ""; }
+        else if (rest.length === 1) {
+          rest[0]!.style.height = ""; rest[0]!.style.flex = "";
+          const only = c.wins.get(rest[0]!.dataset.windowId ?? "")?.model;
+          if (only) delete only.h;
+        }
         else {
           const total = rest.reduce((sum, w) => sum + w.offsetHeight, 0) + (rest.length - 1) * COLUMN_GAP;
           const k = (total + freed) / total;
-          for (const w of rest) { w.style.height = `${Math.round(w.offsetHeight * k)}px`; w.style.flex = "none"; }
+          for (const w of rest) {
+            const h = Math.round(w.offsetHeight * k);
+            w.style.height = `${h}px`; w.style.flex = "none";
+            const model = c.wins.get(w.dataset.windowId ?? "")?.model;
+            if (model) model.h = h;
+          }
         }
       }
       cx.view.geometry(c);
