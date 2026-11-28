@@ -267,6 +267,7 @@ test.describe("on a phone", () => {
     expect(afterShrink.x).toBeGreaterThanOrEqual(0);
     expect(afterShrink.x + afterShrink.width).toBeLessThanOrEqual(viewportWidth + 1);
     await expect(stage(page)).toHaveAttribute("data-picture", "live");
+    await page.screenshot({ path: tracerEvidencePath("j1342-app-window-phone-resized.png") });
     const fitted = await stage(page).evaluate((element) => {
       const canvas = element.querySelector<HTMLCanvasElement>("canvas")!;
       const box = element.getBoundingClientRect();
@@ -288,7 +289,6 @@ test.describe("on a phone", () => {
     expect(fitted.sourceWidth).toBeGreaterThan(0);
     expect(fitted.sourceHeight).toBeGreaterThan(0);
     await input.detach();
-    await page.screenshot({ path: tracerEvidencePath("j1342-app-window-phone-resized.png") });
   });
 
   test("the header keeps the shared action pill with Close, level with the title pill", async ({ page }) => {
