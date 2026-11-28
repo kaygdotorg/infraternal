@@ -14,7 +14,7 @@ import { el } from "../dom";
 import { isInteractive, isTerminal } from "../views/body";
 import { SESSION_ICON } from "../views/icons";
 import { bindingText } from "./shortcuts";
-import { createPhoneContextBar, PHONE_CONTEXT_QUERY, type PhoneContextBar } from "./phone-context-bar";
+import type { createPhoneContextBar, PhoneContextBar } from "./phone-context-bar";
 
 /** Owns the Canvas actions in the toolbar and the phone card. */
 export interface ToolbarModule {
@@ -26,7 +26,7 @@ export interface ToolbarModule {
 }
 
 /** Builds the canvas toolbar row (previous and next window, the four window actions, search, sessions and the rest) for the canvas `cx`. */
-export function createToolbar(cx: Ctx, phoneContext: boolean): ToolbarModule {
+export function createToolbar(cx: Ctx, phoneContext?: typeof createPhoneContextBar): ToolbarModule {
   const { stage, signal, state, core } = cx;
   const openPalette = (): void => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: isMacPlatform(), ctrlKey: !isMacPlatform(), bubbles: true })); };
 
@@ -104,7 +104,7 @@ export function createToolbar(cx: Ctx, phoneContext: boolean): ToolbarModule {
     row.update("new-window-below", { disabled: !terminal });
     if (cx.adapters.inventory) row.update("sessions", { disabled: !terminal });
   };
-  const phone = phoneContext && matchMedia(PHONE_CONTEXT_QUERY).matches ? createPhoneContextBar(cx, addWindow) : undefined;
+  const phone = phoneContext?.(cx, addWindow);
   const offLock = cx.nav.onLockChange(update);
   update();
   return { update, ...(phone ? { phone } : {}), dispose() { phone?.dispose(); offLock(); row.dispose(); lockBtn.remove(); if (add) { add.disabled = true; add.removeAttribute("data-tip"); } } };

@@ -32,6 +32,7 @@ import { createDocumentSync } from "./model/sync";
 import type { ViewModel } from "./model/types";
 import { createPill } from "./toolbar/pill";
 import { installPalette } from "./toolbar/palette";
+import type { createPhoneContextBar } from "./toolbar/phone-context-bar";
 import { createToolbar } from "./toolbar/row";
 import { installShortcuts } from "./toolbar/shortcuts";
 import { createTree } from "./toolbar/tree";
@@ -51,8 +52,8 @@ import { createVisibility } from "./windows/visibility";
 /** Supplies product or preview services and selects the optional Canvas surfaces. */
 export interface CanvasOptions {
   adapters: Adapters;
-  /** Mounts the production context bar at touch-phone widths. */
-  phoneContext?: boolean;
+  /** Mounts the optional phone card before the Canvas's first layout. */
+  phoneContext?: typeof createPhoneContextBar;
   /** The floating terminal; off until a session binding can mirror itself. */
   float?: boolean;
   /** Draw the dotted backdrop (default true). */
@@ -175,7 +176,7 @@ export function createCanvas(core: CoreScreen, options: CanvasOptions): CanvasCo
     };
     warmAppWindows();
   }
-  cx.toolbar = createToolbar(cx, options.phoneContext ?? false);
+  cx.toolbar = createToolbar(cx, options.phoneContext);
   installGestures(cx);
   const removeShortcuts = installShortcuts(cx);
   const removePalette = installPalette(cx);

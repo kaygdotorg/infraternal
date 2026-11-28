@@ -9,6 +9,7 @@ import { el } from "../dom";
 import type { ViewId } from "../model/types";
 import { isInteractive, isTerminal } from "../views/body";
 import { lineIcon, viewIcon } from "../views/icons";
+import { PHONE_CONTEXT_QUERY } from "./phone-context-loader";
 
 /** Paints the current phone context and keeps an expanded window aligned with the visible canvas. */
 export interface PhoneContextBar {
@@ -20,8 +21,6 @@ export interface PhoneContextBar {
   dispose(): void;
 }
 
-/** Touch phones use the bottom card, including at narrow widths where a desktop still has its header. */
-export const PHONE_CONTEXT_QUERY = "(pointer: coarse) and (max-width: 720px), (pointer: coarse) and (max-device-width: 480px), (pointer: coarse) and (max-device-height: 480px)";
 /** The keyboard affordance opens the terminal's existing input rather than creating a second input. */
 const KEYBOARD = '<rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/>';
 /** The same corners as Expand, directed inward. */

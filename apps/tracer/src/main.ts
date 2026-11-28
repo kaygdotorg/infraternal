@@ -23,6 +23,7 @@ import { recoveryUiEnabled } from "./recovery-ui";
 import type { HumanTrace, PerformanceProbe, ProbeTraceSample } from "./perf-probe.on-demand";
 import { onDemand } from "./on-demand";
 import { deferredStylesReady } from "./deferred-styles";
+import { loadPhoneContext } from "./canvas/toolbar/phone-context-loader";
 // Ghostty and its WASM are fetched only once an authenticated user reaches the terminal.
 import type { TerminalClient } from "./terminal";
 import { predictiveEchoEnabled } from "./host-echo-signal";
@@ -541,6 +542,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   // Start every signed-in module, the terminal engine and the deferred canvas styles in parallel instead of chaining them (#573).
   const coreScreenPromise = import("./core-screen");
   const productCanvasPromise = useCanvas ? import("./canvas/product") : undefined;
+  const phoneContextPromise = useCanvas ? loadPhoneContext() : undefined;
   const terminalPromise = import("./terminal");
   void terminalPromise.then(({ TerminalClient }) => TerminalClient.warmEngine()).catch(() => undefined);
   const font = initialFont(activeUserId);
@@ -615,7 +617,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   if (useCanvas) {
     screen.setRecoveryPending(identity?.recovery_pending?.ready_at);
     try {
-      const { mountProductCanvas } = await productCanvasPromise!;
+      const [{ mountProductCanvas }, phoneContext] = await Promise.all([productCanvasPromise!, phoneContextPromise]);
       const layoutReview = reviewLayout
         ? await import("./canvas/model/layout-review-double").then(({ createLayoutReviewDouble }) => createLayoutReviewDouble(
           activeUserId ?? "account", hostName, query.get("reviewSession") ?? "review-session", query.get("reviewWide") === "1",
@@ -623,6 +625,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         : undefined;
       if (generation !== sessionGeneration) return;
       const mounted = await mountProductCanvas(screen, {
+        ...(phoneContext ? { phoneContext } : {}),
         host: { name: hostName },
         accountId: activeUserId ?? "account",
         ...(identity && "session_incarnation" in identity && identity.session_incarnation ? { sessionIncarnation: identity.session_incarnation } : {}),

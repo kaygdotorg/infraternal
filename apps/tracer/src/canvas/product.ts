@@ -26,7 +26,7 @@ import type { AddHost } from "./addhost";
 import { createAuthorityControl } from "./addhost/authority-unlock";
 import type { ProvisioningService } from "./addhost/service";
 import { installDocsSource } from "./docs/docs-source";
-import { createCanvas, type CanvasController } from "./create";
+import { createCanvas, type CanvasController, type CanvasOptions } from "./create";
 import { CELL, boxOf } from "./layout/geometry";
 import { columnsFromDocument, viewFromDocument, docHasGroups, type DocTarget } from "./model/document";
 import { loadGroups } from "./layout/groups-handle";
@@ -60,6 +60,8 @@ const HOSTS_FALLBACK_MS = 2000;
 
 /** Startup options for {@link mountProductCanvas}: host identity, account scope, hooks and deferred-style guard. */
 export interface ProductCanvasOptions {
+  /** The phone toolbar, already loaded alongside the rest of the signed-in screen. */
+  phoneContext?: CanvasOptions["phoneContext"];
   /** Isolated preview documents never use the production transport. */
   previewStore?: CanvasStore;
   /** The embedded host's name and the person's login. */
@@ -342,7 +344,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     ...(options.sessionIncarnation ? { sessionIncarnation: options.sessionIncarnation } : {}),
   }));
   const canvas = createCanvas(core, {
-    phoneContext: true,
+    ...(options.phoneContext ? { phoneContext: options.phoneContext } : {}),
     adapters: { teach: (hint) => teachOnce(options.accountId, hint), sessions, activeTerminal: () => sessions.activeClient(), inventory, details, store, ...(lookBridge() ? { look: lookBridge()! } : {}), settings: { sections: [], ...productRows, ...(accountStatuses ? { accountStatuses, accountRefresh: () => { void loadAccount().then((session) => session.model.refresh?.()).catch(() => undefined); } } : {}) }, mesh, docs: createRowsDocs(() => docs), hostRemoval: removal, addHost: () => addHost.open(), authority, appWindows, startupHints },
     float: false,
     persisted: (id) => id !== "settings",

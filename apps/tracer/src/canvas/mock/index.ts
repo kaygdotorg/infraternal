@@ -58,6 +58,7 @@ import { buildSettingsMapView } from "../settings-rows/model";
 import { rebuildSettingsView } from "../settings-rows/rebuild";
 import { onRoutesSource } from "../mesh/networks";
 import { createRowsDocs } from "../settings-rows/docs-adapter";
+import { loadPhoneContext } from "../toolbar/phone-context-loader";
 
 const CLOSE = '<path d="m7 7 10 10M17 7 7 17"/>';
 
@@ -127,8 +128,9 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
     }
   }
 
+  const phoneContext = query.get("contextbar") === "1" ? await loadPhoneContext() : undefined;
   const canvas: CanvasController = createCanvas(core, {
-    phoneContext: query.get("contextbar") === "1",
+    ...(phoneContext ? { phoneContext } : {}),
     float: true,
     dots: new URLSearchParams(location.search).get("dots") !== "0",
     adapters: {
