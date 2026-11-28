@@ -188,8 +188,11 @@ async fn understands_edge_role(channel: &dyn NodeChannel) -> Option<bool> {
         .call("mesh.identity", br#"{"edge_role":true}"#.to_vec())
         .await
     {
-        Ok(reply) => parse_coordination_reply::<serde_json::Value>(&reply)
-            .map(|reply| reply["edge_role"] == true),
+        Ok(reply) => {
+            let reply = parse_coordination_reply::<serde_json::Value>(&reply)?;
+            // A node without a live Mesh identity answers null. Retry when it returns.
+            reply.is_object().then(|| reply["edge_role"] == true)
+        }
         Err(infraternal_plugin_api::node_channel::CALL_REFUSED) => Some(false),
         Err(_) => None,
     }
