@@ -125,3 +125,19 @@ flood delivery, idle-peer p99 and socket drops. Use interleaved windows
 with matched offered UDP, plus a separate instrumentation run. Keep the
 current pin pending the measurement verdict. Product adoption and any D397
 change come back to the owner with the receipts.
+
+## Approved experiment result
+
+The pressure-only fork `e46ce4e` held ordinary throughput, CPU/Gbit and
+single-flow p99 against the pin. In mix90, TCP goodput rose from
+1.007 Gbit/s to 1.120 at 50% and 1.116 at 25%. The gains of 11.3% and
+10.8% cleared the 1.1% A/A gap. Bulk TCP p99 went from 17.315 ms to
+16.822 and 17.052 ms. Both p99 moves were within the 9.4% A/A gap, so
+question 5 keeps `db9d51d0` as the production pin.
+
+Separate diagnostic windows recorded 15.39–17.50 ms p99 from packet
+receipt to preparation. The sampled prepare-to-crypto dispatch and
+completion-to-TUN enqueue stages each stayed below 0.9 ms p99. A next
+experiment would split the receive-to-prepare interval into socket wait,
+scheduler time, and peer-lock time before changing the reserve again.
+[Measurement tables and raw cells on #260](https://git.kayg.org/kayg/infraternal/issues/260)
