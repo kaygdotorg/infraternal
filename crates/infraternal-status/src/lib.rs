@@ -977,10 +977,12 @@ fn component(id: &str, role: Role, units: &[(Unit, Activity)], roots: &Roots) ->
             if role == Role::None {
                 row(id, "Not installed", "")
             } else {
+                // Match `infraternal --version`: use the pipeline-stamped release version
+                // rather than Cargo's static package version (#653).
                 row(
                     id,
                     "Ready",
-                    format!("version {}", env!("CARGO_PKG_VERSION")),
+                    format!("version {}", infraternal_plugin_api::VERSION),
                 )
             }
         }
