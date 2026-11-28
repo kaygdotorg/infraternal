@@ -1312,7 +1312,9 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
         let (data, state) = if let Some(context) = installation.as_ref() {
             (context.data.clone(), Some(context.sessions.clone()))
         } else {
-            if has_bootstrap_marker(data)? || has_bootstrap_marker(&std::fs::read_link(fd_path)?)? {
+            if has_bootstrap_marker(data, DATA_SLOT)?
+                || has_bootstrap_marker(&std::fs::read_link(fd_path)?, DATA_SLOT)?
+            {
                 return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
             }
             (resolved_data, state)
@@ -1475,9 +1477,26 @@ fn same_layout_slot(
     Ok(left.is_some() && left == inode(right)?)
 }
 
-/// Refuse standalone use of an installation with evidence of SSH bootstrap ownership.
+/// The installer's reserved name for the identity directory inside its base.
 #[cfg(target_os = "linux")]
-fn has_bootstrap_marker(path: &Path) -> io::Result<bool> {
+const DATA_SLOT: &str = "state";
+
+/// The installer's reserved name for the runtime directory inside its base.
+#[cfg(target_os = "linux")]
+const RUNTIME_SLOT: &str = "sessions";
+
+/// Report whether `path` is the installer's `slot` with evidence of SSH
+/// bootstrap ownership beside it, which refuses standalone use.
+///
+/// Only a directory with the reserved name is judged by its neighbours. The
+/// installer's base also holds things that aren't the installation's, such as a
+/// manually joined node's data in `agent` on the same account (#235), and those
+/// stay usable while an installation is live, half set up or left behind.
+#[cfg(target_os = "linux")]
+fn has_bootstrap_marker(path: &Path, slot: &str) -> io::Result<bool> {
+    if path.file_name() != Some(std::ffi::OsStr::new(slot)) {
+        return Ok(false);
+    }
     let Some(parent) = path.parent() else {
         return Ok(false);
     };
@@ -1572,8 +1591,8 @@ fn bootstrap_installation(
     if managed_data
         || managed_state
         || same_layout_slot(&resolved_data, pinned_data, &expected_state)?
-        || has_bootstrap_marker(data)?
-        || has_bootstrap_marker(&resolved_data)?
+        || has_bootstrap_marker(data, DATA_SLOT)?
+        || has_bootstrap_marker(&resolved_data, DATA_SLOT)?
     {
         return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
     }
@@ -1583,7 +1602,7 @@ fn bootstrap_installation(
         return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
     }
     for path in runtime.into_iter().chain(resolved_state.as_deref()) {
-        if has_bootstrap_marker(path)? {
+        if has_bootstrap_marker(path, RUNTIME_SLOT)? {
             return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
         }
     }

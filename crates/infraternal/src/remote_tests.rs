@@ -744,6 +744,53 @@ fn bootstrap_markers_keep_relocated_paths_out_of_standalone_mode() {
     }
 }
 
+/// A manually joined node keeps its data in `agent`, inside the base an SSH
+/// installation also uses (#235). A live, half set up or left behind
+/// installation there must not stop it starting; the reserved `state` still
+/// refuses. The saved certificate deliberately differs from the key, so a run
+/// that passes the layout checks stops there, before any network use.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn manual_node_beside_a_managed_installation_runs_standalone() {
+    let home = Directory::new();
+    let base = home.0.join("share/infraternal");
+    let key = PKey::generate_ed25519().unwrap();
+    let other = self_signed(&PKey::generate_ed25519().unwrap());
+    let mut stored = bootstrap_identity(nix::unistd::Uid::effective().as_raw());
+    stored.endpoint = Some("127.0.0.1:9".parse().unwrap());
+    stored.ca_der = B64.encode(other.to_der().unwrap());
+    stored.certificate_der.clone_from(&stored.ca_der);
+    stored.key_der = Zeroizing::new(B64.encode(key.private_key_to_pkcs8().unwrap()));
+    let bytes = serde_json::to_vec(&stored).unwrap();
+    let manual = base.join("agent");
+    let reserved = base.join("state");
+    publish(&manual, &bytes).unwrap();
+    publish(&reserved, &bytes).unwrap();
+    let runtime = home.0.join("runtime");
+    for name in [
+        ".bootstrap-owner",
+        ".bootstrap-lock",
+        ".bootstrap-transaction",
+    ] {
+        let marker = base.join(name);
+        std::fs::write(&marker, b"public fixture").unwrap();
+        assert!(
+            bootstrap_installation(&manual, Some(&runtime), &stored, &home.0, None)
+                .unwrap()
+                .is_none()
+        );
+        for (data, expected) in [
+            (&manual, Failure::IdentityMismatch),
+            (&reserved, Failure::ManagedPaths),
+        ] {
+            let error = run(data, Some(runtime.clone())).await.unwrap_err();
+            assert_eq!(Failure::of(&error), Some(expected), "{name}");
+        }
+        std::fs::remove_file(marker).unwrap();
+    }
+    assert!(!runtime.exists());
+}
+
 /// An explicit standalone runtime checks each path component and both private directories.
 #[cfg(target_os = "linux")]
 #[test]
