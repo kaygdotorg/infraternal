@@ -35,9 +35,15 @@ async function openCanvas(page: Page, before: Record<string, unknown> = {}, them
   await page.keyboard.press("Escape");
 }
 
+/** Opens an app through the window picker on desktop or the phone's Canvas card. */
 async function openApp(page: Page, name: RegExp = /Editor, stream\.ts/): Promise<void> {
   await requireFixtureH264(page);
-  await page.getByRole("button", { name: "New window", exact: true }).click();
+  const consoleTab = page.locator('[data-context-action="console"]');
+  if (await consoleTab.isVisible()) {
+    const add = page.locator('[data-context-action="add"]');
+    if (!(await add.isVisible())) await consoleTab.tap();
+    await add.tap();
+  } else await page.getByRole("button", { name: "New window", exact: true }).click();
   await page.getByRole("option", { name }).click();
   await expect(stage(page).first()).toHaveAttribute("data-picture", "live", { timeout: 20_000 });
 }
@@ -210,7 +216,7 @@ test.describe("on a phone", () => {
     await openApp(page);
     const pill = page.locator('[data-context-action="host"]');
     const close = page.locator('[data-context-action="close"]');
-    await expect(pill.locator(".aw-pillmark")).toBeVisible();
+    await expect(pill.locator(".ui-window-host")).toHaveText("stream.ts · Editor");
     await expect(close).toBeVisible();
     const [hostBox, closeBox] = await Promise.all([pill.boundingBox(), close.boundingBox()]);
     expect(Math.abs(hostBox!.y + hostBox!.height / 2 - closeBox!.y - closeBox!.height / 2)).toBeLessThanOrEqual(0.5);
