@@ -1773,7 +1773,7 @@ fn arm_standby_deadline(
 ) {
     let mut state = lock(&peer.state);
     if state.links[index] != Some(id)
-        || !state.probing[index].is_some_and(|(pending, _)| pending == token)
+        || state.probing[index].is_none_or(|(pending, _)| pending != token)
     {
         return;
     }
@@ -1793,6 +1793,7 @@ fn arm_standby_deadline(
 }
 
 /// Evidence that the currently selected QUIC link should yield to its linked TCP sibling.
+#[derive(Clone, Copy)]
 enum StandbySwitch {
     /// The QUIC link ID and token of an unanswered local probe.
     Missed(LinkId, u64),
