@@ -139,10 +139,13 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
     }
 }
 
-/// Releases one enrolment's tunnel state.
+/// Releases one enrolment's tunnel state, and takes the tunnel down when the server
+/// ended its access, so the system stops showing a VPN that carries nothing.
 ///
 /// `detach` removes the provider's references and reports whether this enrolment
 /// was still the current one, so a stale attempt cannot touch a newer session.
+/// An enrolment that is still valid here failed for a local reason, such as an
+/// unreachable server, and leaves the tunnel up for another attempt.
 /// `failure` names a reason found outside the enrolment itself.
 func retireEnrolment(
     _ enrolment: TunnelEnrolment,
@@ -150,8 +153,11 @@ func retireEnrolment(
     detach: () -> Bool,
     cancelTunnel: (TunnelEnd) -> Void
 ) {
-    _ = detach()
+    // Read this first: closing the enrolment below retires it too.
+    let accessEnded = enrolment.isRetired()
+    let wasCurrent = detach()
     enrolment.close()
+    if wasCurrent && accessEnded { cancelTunnel(.accessEnded) }
 }
 
 /// The operating system's side of the packet tunnel.

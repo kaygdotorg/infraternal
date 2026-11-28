@@ -86,11 +86,35 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         Task { await stopAndRemoveProfile() }
     }
 
+    /// Shows why the tunnel ended whenever the extension takes it down itself.
+    func watchTunnel() async {
+        for await change in NotificationCenter.default.notifications(named: .NEVPNStatusDidChange) {
+            guard let connection = change.object as? NEVPNConnection,
+                  connection === manager?.connection else { continue }
+            showTunnelEnd(of: connection)
+        }
+    }
+
+    /// Replaces the link status with the extension's reason. A stop without one,
+    /// such as the person turning the VPN off, leaves the screen as it is.
+    private func showTunnelEnd(of connection: NEVPNConnection) {
+        guard connection.status == .disconnected else { return }
+        connection.fetchLastDisconnectError { [weak self] error in
+            guard let end = TunnelEnd(error) else { return }
+            Task { @MainActor in
+                self?.status = "Disconnected"
+                self?.detail = end.message
+                self?.busy = false
+            }
+        }
+    }
+
     /// Loads this app's existing profile so the stop action also works after relaunch.
     func loadExistingProfile() async {
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             manager = managers.first(where: { $0.localizedDescription == "Infraternal Simulator" })
+            if let connection = manager?.connection { showTunnelEnd(of: connection) }
             if manager?.connection.status == .connected {
                 status = "Tunnel active"
                 detail = "The Simulator Packet Tunnel is active and can be stopped below."
@@ -422,6 +446,7 @@ private struct ContentView: View {
         }
         .fontDesign(.monospaced)
         .task { await model.loadExistingProfile() }
+        .task { await model.watchTunnel() }
     }
 }
 

@@ -194,8 +194,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }
                     connection.close()
                 }
-                if let mesh = startedMesh { retireMesh(mesh) }
+                // Answer the app first: retiring a revoked enrolment takes the tunnel down.
                 completionHandler(errorReply())
+                if let mesh = startedMesh { retireMesh(mesh) }
             }
         }
     }

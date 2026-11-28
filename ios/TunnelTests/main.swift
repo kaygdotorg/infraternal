@@ -274,11 +274,61 @@ func aLongReadBatchIsKeptWhole() async {
     pump.stop()
 }
 
+/// Retires `enrolment` as the provider does and returns the reasons it cancelled with.
+func retire(_ enrolment: FakeEnrolment, current: Bool = true) -> [TunnelEnd] {
+    let cancelled = Shared<[TunnelEnd]>([])
+    retireEnrolment(enrolment, detach: { current }, cancelTunnel: { end in
+        cancelled.update { $0.append(end) }
+    })
+    return cancelled.value
+}
+
+/// Revocation or expiry while connected takes the tunnel down with a reason.
+func anEndedEnrolmentCancelsTheTunnel() async {
+    let fixture = KeeperFixture { _, _ in FakeConnection() }
+    let running = fixture.start()
+    fixture.enrolment.retired.update { $0 = true }
+    fixture.first.close()
+    report.expect(await running.value, "the keeper did not ask for retirement")
+    report.expect(fixture.opens.value == 0, "a retired enrolment reconnected")
+    let reasons = retire(fixture.enrolment)
+    report.expect(reasons == [.accessEnded], "cancelled with \(reasons)")
+}
+
+/// A join that fails while its enrolment is still valid leaves the tunnel up.
+func aLocalFailureLeavesTheTunnelUp() async {
+    let enrolment = FakeEnrolment()
+    report.expect(retire(enrolment) == [], "a local failure cancelled the tunnel")
+    report.expect(enrolment.isRetired(), "the failed enrolment was not closed")
+}
+
+/// A superseded enrolment cannot take down the session that replaced it.
+func aStaleEnrolmentCannotCancelTheTunnel() async {
+    let enrolment = FakeEnrolment()
+    enrolment.retired.update { $0 = true }
+    report.expect(retire(enrolment, current: false) == [], "a stale enrolment cancelled the tunnel")
+}
+
+/// The app recognises the extension's reasons and no other error.
+func theAppRecognisesTunnelReasons() async {
+    for end in TunnelEnd.allCases {
+        let crossed = NSError(domain: TunnelEnd.errorDomain, code: end.errorCode)
+        report.expect(TunnelEnd(crossed) == end, "\(end) was not recognised")
+        report.expect(!end.message.isEmpty, "\(end) has no words")
+    }
+    report.expect(TunnelEnd(URLError(.timedOut)) == nil, "another error was taken for a reason")
+    report.expect(TunnelEnd(nil) == nil, "no error was taken for a reason")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
     ("packets move both ways", packetsMoveBothWays),
     ("a long read batch is kept whole", aLongReadBatchIsKeptWhole),
+    ("an ended enrolment cancels the tunnel", anEndedEnrolmentCancelsTheTunnel),
+    ("a local failure leaves the tunnel up", aLocalFailureLeavesTheTunnelUp),
+    ("a stale enrolment cannot cancel the tunnel", aStaleEnrolmentCannotCancelTheTunnel),
+    ("the app recognises tunnel reasons", theAppRecognisesTunnelReasons),
 ]
 
 /// How many tests failed.
