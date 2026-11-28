@@ -89,7 +89,7 @@ for (const size of SIZES) for (const scheme of ["dark", "light"] as const) {
           };
         });
       });
-      expect(callouts.map((c) => c.kind).sort()).toEqual(["caution", ...Array(9).fill("facts"), "important", "note", "tip", ...Array(10).fill("warning")]);
+      expect(callouts.map((c) => c.kind).sort()).toEqual(["caution", ...Array(9).fill("facts"), "important", "note", "tip", ...Array(9).fill("warning")]);
       const bodyBg = scheme === "dark" ? "rgb(16, 17, 19)" : "rgb(246, 246, 244)";
       for (const c of callouts) {
         expect(Math.abs(c.left), `${c.kind}: the panel starts on the text's left edge`).toBeLessThanOrEqual(0.5);

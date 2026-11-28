@@ -11,8 +11,8 @@ type Viewport = { width: number; height: number; touch?: boolean };
 const DESKTOP: Viewport = { width: 1440, height: 900 };
 const PHONE: Viewport = { width: 393, height: 852, touch: true };
 
-/** `signIns` seeds the account's sign-in count (hints.ts) before the page loads; 1 is a first sign-in. */
-async function open(browser: Browser, viewport: Viewport, scene = 0, theme = "ink", signIns = 1, blockStorage = false): Promise<{ context: BrowserContext; page: Page }> {
+/** Opens the session scene, optionally seeding sign-in count (D312) or pinning the Solid look for motion measurements. */
+async function open(browser: Browser, viewport: Viewport, scene = 0, theme = "ink", signIns = 1, blockStorage = false, solid = false): Promise<{ context: BrowserContext; page: Page }> {
   const context = await browser.newContext({ viewport: { width: viewport.width, height: viewport.height }, hasTouch: !!viewport.touch, isMobile: !!viewport.touch });
   await context.addInitScript(([n, block]) => {
     if (block) { Storage.prototype.getItem = () => { throw new Error("blocked"); }; Storage.prototype.setItem = () => { throw new Error("blocked"); }; return; }
@@ -20,7 +20,7 @@ async function open(browser: Browser, viewport: Viewport, scene = 0, theme = "in
     if (!localStorage.getItem("tracer.hints")) localStorage.setItem("tracer.hints", JSON.stringify({ signIns: n, shown: {} }));
   }, [signIns, blockStorage] as const);
   const page = await context.newPage();
-  await page.goto(`/?mock=1&proto=clusters&scene=3&theme=${theme}&bg=none${scene ? `&sessions=${scene}` : ""}`);
+  await page.goto(`/?mock=1&proto=clusters&scene=3&theme=${theme}&bg=none${scene ? `&sessions=${scene}` : ""}${solid ? "&look=solid" : ""}`);
   await expect(page.locator("[data-view='console'] .ui-window")).toHaveCount(4, { timeout: 20_000 });
   await expect.poll(() => page.evaluate(() => typeof (window as unknown as { __tracerClusters?: { sessions?: unknown } }).__tracerClusters?.sessions)).toBe("function");
   await page.waitForTimeout(600);
@@ -96,7 +96,8 @@ test("choosing a session attaches the window to it; the old one keeps running", 
 });
 
 test("attaching moves only opacity and transform, and leaves nothing animating at rest", async ({ browser }) => {
-  const { context, page } = await open(browser, DESKTOP, 1);
+  // D365's adaptive fill cross-fade is tested separately. Solid isolates the attachment animation.
+  const { context, page } = await open(browser, DESKTOP, 1, "ink", 1, false, true);
   try {
     await page.evaluate(() => {
       const seen: string[] = [];

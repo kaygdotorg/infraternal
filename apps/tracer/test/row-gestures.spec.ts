@@ -69,7 +69,7 @@ test.describe("phone 393×852", () => {
     await page.keyboard.press("Escape");
   });
 
-  test("a short left swipe reveals End on the row's edge; tapping it asks in the row; Cancel puts the row back", async ({ page }) => {
+  test("a short left swipe reveals End on the row's edge; tapping it asks in the row; Keep puts the row back", async ({ page }) => {
     const box = (await leaf(page).boundingBox())!;
     await finger(page, ID, box.x + box.width - 30, -110);
     await expect(page.locator("#tree [data-swiped='left']")).toHaveCount(1);
@@ -84,7 +84,7 @@ test.describe("phone 393×852", () => {
     const ask = page.locator(".ui-row-ask");
     await expect(ask).toBeVisible();
     await expect(page.locator(".ui-confirm-tip")).toHaveCount(0);
-    await page.getByRole("button", { name: "Cancel" }).tap();
+    await ask.getByRole("button", { name: "Keep", exact: true }).tap();
     await expect(ask).toHaveCount(0);
     await expect(page.locator("#tree [data-swiped]")).toHaveCount(0);
     await expect(leaf(page)).toHaveCount(1);

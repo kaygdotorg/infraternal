@@ -72,10 +72,11 @@ test("a controlled layout reload skips duplicate offline warming", async ({ page
 
 /** Access failures must not expose a guessed form or browser exception details. */
 test("status failure, invalid setup token, and cancelled passkey have distinct guidance", async ({ page }, info) => {
+  const statusGuidance = "Server error while completing sign-in. Wait a moment and try again.";
   await page.context().request.post("/__mock/reset");
   await page.route("**/auth/status", (route) => route.fulfill({ status: 503, json: {} }));
   await page.goto("/");
-  await expect(page.getByRole("alert")).toHaveText("The server could not complete the request. Try again.");
+  await expect(page.getByRole("alert")).toHaveText(statusGuidance);
   await expect(page.locator("form")).toHaveCount(0);
   // Keep production error-state evidence at the desktop and phone review sizes.
   for (const [width, height] of [[1440, 900], [393, 852], [375, 667]] as const) {
@@ -83,7 +84,7 @@ test("status failure, invalid setup token, and cancelled passkey have distinct g
       await page.setViewportSize({ width, height });
       await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
       await page.goto("/");
-      await expect(page.getByRole("alert")).toHaveText("The server could not complete the request. Try again.");
+      await expect(page.getByRole("alert")).toHaveText(statusGuidance);
       await page.evaluate(() => document.fonts.ready);
       const leftEdges = await page.locator("#unavailable-title, #status-error, #retry-status")
         .evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().left));
@@ -118,7 +119,7 @@ test("status failure, invalid setup token, and cancelled passkey have distinct g
   await page.goto("/?setup=1");
   await expect(page.locator("#login-passkey")).toBeVisible();
   await page.getByRole("button", { name: "Continue with passkey" }).click();
-  await expect(page.locator("#auth-error")).toHaveText("The passkey prompt was cancelled or timed out. Try again when you are ready.");
+  await expect(page.locator("#auth-error")).toHaveText("Passkey prompt was cancelled or timed out. Try again.");
 });
 
 /** Both access states must finish rendering; elapsed-time budgets run on the perf VM. */

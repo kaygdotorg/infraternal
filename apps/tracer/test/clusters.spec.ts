@@ -5,11 +5,14 @@
 import { paletteOpen } from "./settings-palette";
 import { expect, test, type Browser, type Page } from "playwright/test";
 
+/** The mock canvas controls and observations used to drive browser scenarios. */
 type Probe = {
   scene(): number;
   camera(): { cx: number; cy: number; z: number; lod: string; zoomBand: string; tx: number; ty: number };
   views(): Array<{ id: string; name: string; team: boolean; x: number; y: number; w: number; h: number; windows: string[] }>;
   grants(): Array<{ id: string; from: string; to: string }>;
+  /** Navigates to a named view so its live cards enter the viewport. */
+  flyView(id: string): void;
   float(): { cols: number; rows: number; width: number; height: number } | undefined;
   canvasLock(): { on: boolean; index: number; stops: number; view: string };
   setScene(n: number): void;
@@ -868,7 +871,7 @@ const SETTINGS_WINDOWS = {
   terminal: ["s-terminal-typing", "s-terminal-hosts", "s-terminal-scrollback", "s-terminal-multiplexer"],
   you: ["s-you-profile", "s-you-passkeys", "s-you-recovery", "s-you-apps", "s-you-devices"],
   machines: ["s-machines-new-machines", "s-machines-updates", "s-machines-app-windows"],
-  mesh: ["s-mesh-keys", "s-mesh-names", "s-mesh-access", "s-mesh-connections"],
+  mesh: ["s-mesh-keys", "s-mesh-names", "s-mesh-access", "s-mesh-networks", "s-mesh-connections"],
   sharing: ["s-sharing-published-services", "s-sharing-certificates"],
   about: ["s-about-version", "s-about-licences"],
 };
@@ -1056,7 +1059,11 @@ test("descenders: g j p q y fit inside the window pill, a Mesh node pill, the vi
     expect(r.slack, `${sel} clipped by ${r.ancestor}`).toBeGreaterThanOrEqual(0);
   }
   await open(page, 6);
-  const node = await glyphFit(page, '.ui-window[aria-label$="node"] .ui-window-host');
+  // Fly into Mesh so the renderer mounts node cards instead of drawing thumbnails at overview scale.
+  await probe(page, (p) => p.flyView("mesh"));
+  const nodeTitle = '.cl[data-view="mesh"] .ui-window[data-window-id^="n-"] .ui-window-host';
+  await expect(page.locator(nodeTitle).first()).toBeVisible();
+  const node = await glyphFit(page, nodeTitle);
   expect(node.slack, `node pill clipped by ${node.ancestor}`).toBeGreaterThanOrEqual(0);
 });
 
