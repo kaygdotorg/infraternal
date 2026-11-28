@@ -476,7 +476,8 @@ async fn credentials_from_pem_serve_and_a_mismatched_key_is_refused() {
     let (certificate, key) = ca.issue_pem(Purpose::Relay(NAME));
     let root = ca.pem();
     let credentials =
-        tls::Credentials::from_pem(&format!("{certificate}{key}"), &[root.clone()]).unwrap();
+        tls::Credentials::from_pem(&format!("{certificate}{key}"), std::slice::from_ref(&root))
+            .unwrap();
     let relay = Relay::start(
         "127.0.0.1:0".parse().unwrap(),
         credentials,

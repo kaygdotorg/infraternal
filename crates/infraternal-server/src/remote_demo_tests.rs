@@ -78,7 +78,13 @@ struct TlsProxyState {
 
 /// Accept both HTTP/2 and HTTP/1.1 at a TLS edge, then forward to the plain app listener.
 fn tls_proxy(app: Router, backend: SocketAddr) -> Router {
-    Router::new()
+    let router = Router::new();
+    #[cfg(all(feature = "mesh", target_os = "linux"))]
+    let router = router.route(
+        infraternal_plugin_mesh::relay_list::STREAM_PATH,
+        get(proxy_websocket),
+    );
+    router
         .route("/remote/agent", get(proxy_websocket))
         .route("/v1/ws", get(proxy_websocket))
         .fallback(proxy_http)
@@ -711,6 +717,169 @@ async fn agent_websocket_upgrade_uses_the_app_listener_and_speaks_leg_b_tls() {
         "the app listener sent something before the inner TLS ClientHello"
     );
     socket.close(None).await.unwrap();
+}
+
+/// One UDP host and one HTTPS-only host can link through the same relay, with deployment
+/// authentication surviving termination of the ordinary HTTPS certificate at the proxy.
+#[cfg(all(feature = "mesh", target_os = "linux"))]
+#[tokio::test]
+async fn mesh_relay_exchanges_datagrams_across_a_tls_terminating_websocket_proxy() {
+    use infraternal_plugin_relay::{
+        client,
+        relay::{Limits, Relay},
+        stream::{Carrier, Client, OpenCarrier},
+        testing::{Authority, Purpose},
+        tls,
+        wire::{HostId, Notice, Request, Token},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::AsyncReadExt;
+
+    let directory = Directory::new();
+    let path = directory.0.join("relay.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let (https, material) = crate::remote_runtime::tests::server_material();
+    let https_root = material.issuer().clone();
+    let http_tls = axum_server::tls_openssl::OpenSSLConfig::from_der(
+        &https.certificate.to_der().unwrap(),
+        &https.key.private_key_to_der().unwrap(),
+    )
+    .unwrap();
+    let mut ca = Authority::new();
+    let name = "relay.mesh.test";
+    let allowed = Arc::new(AtomicBool::new(true));
+    let tcp_host = HostId([1; 16]);
+    let relay = Relay::start(
+        "127.0.0.1:0".parse().unwrap(),
+        ca.issue(Purpose::Relay(name)),
+        Limits::default(),
+        {
+            let allowed = allowed.clone();
+            Arc::new(move |host| host != tcp_host || allowed.load(Ordering::Acquire))
+        },
+    )
+    .unwrap();
+    let accept = relay.stream_acceptor();
+    let bridge = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut source = [0; 16];
+            if socket.read_exact(&mut source).await.is_ok() {
+                let accept = accept.clone();
+                tokio::spawn(async move {
+                    accept
+                        .serve(socket, std::net::Ipv6Addr::from(source).into())
+                        .await;
+                });
+            }
+        }
+    });
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_address = backend.local_addr().unwrap();
+    let backend_route = crate::relay_http::router(path);
+    let app = tokio::spawn(async move {
+        axum::serve(
+            backend,
+            backend_route.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+    });
+    let edge_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    edge_listener.set_nonblocking(true).unwrap();
+    let port = edge_listener.local_addr().unwrap().port();
+    let edge = tokio::spawn(
+        axum_server::from_tcp(edge_listener)
+            .unwrap()
+            .acceptor(OpenSSLAcceptor::new(http_tls))
+            .serve(
+                tls_proxy(Router::new(), backend_address)
+                    .into_make_service_with_connect_info::<SocketAddr>(),
+            ),
+    );
+    let open: OpenCarrier = Arc::new(move || {
+        let root = https_root.clone();
+        Box::pin(async move {
+            let stream = infraternal_agent::remote_websocket::open_carrier(
+                &format!("https://localhost:{port}"),
+                infraternal_plugin_mesh::relay_list::STREAM_PATH,
+                Some(&root),
+                false,
+            )
+            .await?;
+            Ok(Box::new(stream) as Box<dyn Carrier>)
+        })
+    });
+    let wait = Duration::from_secs(5);
+    let admitted = ca.issue(Purpose::Host(tcp_host));
+    let mut foreign = Authority::new().issue(Purpose::Host(tcp_host));
+    // This peer trusts the relay's real leaf, but presents a host leaf from a different CA.
+    foreign.roots.clone_from(&admitted.roots);
+    assert!(Client::connect(&open, foreign, name, wait).await.is_err());
+    assert_eq!(relay.stats().hosts, 0);
+    let (tcp, mut tcp_notices) = Client::connect(&open, admitted, name, wait).await.unwrap();
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let config = tls::client_config(ca.issue(Purpose::Host(HostId([2; 16])))).unwrap();
+    let (udp, mut udp_notices) =
+        client::Client::connect(&endpoint, config, relay.local_addr().unwrap(), name, wait)
+            .await
+            .unwrap();
+    let token = Token([9; 16]);
+    tcp.send(Request::Link(token)).unwrap();
+    udp.link(token).await.unwrap();
+    let Some(Notice::Linked { token: agreed, id }) = tokio::time::timeout(wait, tcp_notices.recv())
+        .await
+        .unwrap()
+    else {
+        panic!("the HTTPS carrier did not join the UDP host");
+    };
+    assert_eq!(agreed, token);
+    assert_eq!(
+        tokio::time::timeout(wait, udp_notices.next())
+            .await
+            .unwrap(),
+        Some(Notice::Linked { token, id }),
+    );
+    let mut packet = id.0.to_be_bytes().to_vec();
+    packet.extend_from_slice(b"ciphertext");
+    let packet = bytes::Bytes::from(packet);
+    tcp.send_datagram(packet.clone()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(wait, udp.connection().read_datagram())
+            .await
+            .unwrap()
+            .unwrap(),
+        packet,
+    );
+    udp.connection().send_datagram(packet.clone()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(wait, tcp.read_datagram())
+            .await
+            .unwrap()
+            .unwrap(),
+        packet,
+    );
+    assert_eq!(relay.stats().forwarded, 2);
+    allowed.store(false, Ordering::Release);
+    relay.recheck();
+    assert!(
+        tokio::time::timeout(wait, tcp_notices.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        tokio::time::timeout(wait, udp_notices.next())
+            .await
+            .unwrap(),
+        Some(Notice::Unlinked { token }),
+    );
+    assert_eq!(relay.stats().hosts, 1);
+    relay.close().await;
+    edge.abort();
+    app.abort();
+    let _ = edge.await;
+    let _ = app.await;
+    bridge.abort();
+    let _ = bridge.await;
 }
 
 async fn open_remote(browser: &mut Browser, host: uuid::Uuid, started: Instant) -> uuid::Uuid {

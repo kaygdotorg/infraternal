@@ -121,6 +121,12 @@ mod mesh_api_tests;
 pub mod plugins;
 #[cfg(feature = "ssh")]
 pub mod preferred_accounts;
+/// WebSocket entrance to the embedded Linux relay role.
+#[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+mod relay_http;
+/// The production relay entrance as used by the isolated NAT matrix.
+#[cfg(all(feature = "mesh-transport-proof", target_os = "linux"))]
+pub use relay_http::router as mesh_relay_proof_router;
 #[cfg(feature = "remote")]
 mod remote_accept;
 #[cfg(feature = "remote")]

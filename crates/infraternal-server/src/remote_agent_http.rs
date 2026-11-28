@@ -196,17 +196,7 @@ pub(crate) fn router(hosts: RemoteHosts, store: EnrollmentStore) -> Router {
 /// [`ProofBudget`]. The infraternal agent connects over HTTP/1.1 only, so
 /// this checks exactly the RFC 6455 opening handshake and answers 101.
 async fn upgrade(State(api): State<Api>, mut request: Request) -> Response {
-    let address = request
-        .extensions()
-        .get::<crate::runtime::ClientAddress>()
-        .map(|address| address.0)
-        .or_else(|| {
-            request
-                .extensions()
-                .get::<ConnectInfo<std::net::SocketAddr>>()
-                .map(|address| address.0.ip())
-        })
-        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    let address = client_address(&request);
     let Some(accept) = websocket_accept(request.headers()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -234,6 +224,26 @@ async fn upgrade(State(api): State<Api>, mut request: Request) -> Response {
             eprintln!("Infraternal agent HTTPS link ended ({:?})", error.kind());
         }
     });
+    upgrade_response(accept)
+}
+
+/// Resolve the same trusted client address for all proof-carrying upgrade routes.
+pub(crate) fn client_address(request: &Request) -> IpAddr {
+    request
+        .extensions()
+        .get::<crate::runtime::ClientAddress>()
+        .map(|address| address.0)
+        .or_else(|| {
+            request
+                .extensions()
+                .get::<ConnectInfo<std::net::SocketAddr>>()
+                .map(|address| address.0.ip())
+        })
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+}
+
+/// Return the HTTP/1.1 switch response for an accepted WebSocket opening request.
+pub(crate) fn upgrade_response(accept: HeaderValue) -> Response {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     let headers = response.headers_mut();
@@ -245,7 +255,7 @@ async fn upgrade(State(api): State<Api>, mut request: Request) -> Response {
 
 /// Check an HTTP/1.1 WebSocket opening request and return the
 /// `Sec-WebSocket-Accept` value for it, or `None` when it is not one.
-fn websocket_accept(headers: &HeaderMap) -> Option<HeaderValue> {
+pub(crate) fn websocket_accept(headers: &HeaderMap) -> Option<HeaderValue> {
     let has_token = |name: header::HeaderName, token: &str| {
         headers.get_all(name).iter().any(|value| {
             value.to_str().is_ok_and(|value| {

@@ -46,18 +46,43 @@ refused at either limit before a serving task is spawned. Each TLS handshake
 and control-hello wait has a five-second deadline; the source and global slots
 are released when the host is admitted or the attempt ends.
 
+## HTTPS fallback (D313 Q6, D391, D402 Q1)
+
+The node uses direct UDP first, then the relay's QUIC port, then the HTTPS
+fallback if advertised. The fallback opens `/remote/mesh-relay` on its
+enrolled HTTPS origin with the same HTTPS trust used for the agent link.
+The app's existing HTTPS listener or reverse proxy accepts an HTTP/1.1
+WebSocket upgrade. There is no additional public TCP port.
+
+An inner TLS 1.3 session runs across the WebSocket and into the embedded
+relay role. It uses the same deployment roots, certificate purposes, relay
+name, host identity checks, revocation and expiry as QUIC. The HTTP server
+passes the trusted source address to the role over its private Unix socket
+for handshake accounting. It carries only ciphertext after that address.
+The WebSocket and both forwarding queues have fixed limits.
+
+The node writes `IFR2` and the relay replies with `IFR2` after admitting
+the host. Subsequent frames have one kind byte and a two-byte big-endian
+payload length. Kind 0 carries one existing control request or notice.
+Kind 1 carries the same link ID and ciphertext as a QUIC DATAGRAM. Payloads
+are bounded at 21 and 1,504 bytes respectively, and a length outside the
+range for its kind closes the stream. Both transports share one table, so
+a node on WebSocket can link to a node on QUIC using the same pair token.
+
 ## Relay list and the relay role (D402 Q2–Q4)
 
 The coordinator sends each node the control action `mesh.relays` on the same
 authenticated channel as its mesh configuration, after a configuration was
 delivered and whenever the list changes. It is a separate action, not new
 `Config` fields, because `Config` and `Chunk` refuse unknown fields and the
-previous release parses the saved `mesh-public.json` strictly. A node that
-refuses the action is not asked again until the coordinator reads its identity
-again. The body is one object:
+previous release parses the saved `mesh-public.json` strictly. If the extended
+list is refused, the coordinator retries the legacy list with only QUIC.
+A refusal of that list is retried after the coordinator reads the node's
+identity again. The body is one object:
 
 - `relays`: at most 8 entries of `name` (the relay leaf's DNS name, lowercase
-  host name), `port` (UDP, nonzero) and optional `addresses` (at most 4; empty
+  host name), `port` (UDP, nonzero), optional `websocket` (the relay also
+  accepts HTTPS on the enrolled origin), and optional `addresses` (at most 4; empty
   means the node resolves `name`). The node saves this part in
   `mesh-relays.json` beside its mesh state and starts from it after a restart,
   so it keeps its relays while the server is down (D285).

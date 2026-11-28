@@ -82,7 +82,7 @@ use infraternal_mesh::path_choice::{Path, Samples, Selector, band, first_choice}
 use infraternal_plugin_relay::probe::{self, ProbeKey};
 use infraternal_plugin_relay::{
     client::{Client, Notices},
-    quinn,
+    quinn, stream,
     tls::Credentials,
     wire::{self, HostId, LinkId, Notice, Token},
 };
@@ -157,6 +157,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5);
 const BACKOFF_RECENT_MAX: Duration = Duration::from_millis(250);
 const RECENT_HEALTH: Duration = Duration::from_secs(60);
 const CONNECT: Duration = Duration::from_secs(5);
+/// Give QUIC one short reachability window before trying HTTPS on a dual-transport relay.
+const CONNECT_BEFORE_TCP: Duration = Duration::from_millis(1250);
 /// Avoid letting a failed handshake wait through QUIC's longer idle timeout during quick recovery.
 const CONNECT_RECENT: Duration = Duration::from_millis(750);
 /// Recheck Quinn's live application-payload limit for path-MTU changes.
@@ -268,7 +270,10 @@ impl std::fmt::Debug for PairSecret {
 /// One relay in the shared, ordered list.
 #[derive(Clone, Debug)]
 pub struct RelaySpec {
-    pub address: SocketAddr,
+    /// The relay's QUIC endpoint, when this node can resolve a usable address.
+    pub address: Option<SocketAddr>,
+    /// The relay entrance on the enrolled HTTPS origin is available.
+    pub websocket: bool,
     /// The DNS name in the relay's server-purpose certificate.
     pub name: String,
 }
@@ -379,11 +384,106 @@ struct Counters {
     receive_errors: AtomicU64,
 }
 
+/// One node's transport to a relay. The relay table and pair tokens are independent of it.
+enum Session {
+    /// QUIC with unreliable datagrams and streamed control.
+    Quic(Box<Client>),
+    /// TLS/WebSocket with bounded frame queues.
+    Tcp(stream::Client),
+}
+
+impl Session {
+    /// Request the same link token on either carrier.
+    async fn link(&self, token: Token) -> io::Result<()> {
+        match self {
+            Self::Quic(client) => client.link(token).await,
+            Self::Tcp(client) => client.send(wire::Request::Link(token)),
+        }
+    }
+
+    /// Withdraw a link request.
+    async fn unlink(&self, token: Token) -> io::Result<()> {
+        match self {
+            Self::Quic(client) => client.unlink(token).await,
+            Self::Tcp(client) => client.send(wire::Request::Unlink(token)),
+        }
+    }
+
+    /// Queue an encrypted datagram without blocking the mesh socket.
+    fn send_datagram(&self, packet: bytes::Bytes) -> Result<(), quinn::SendDatagramError> {
+        match self {
+            Self::Quic(client) => client.connection().send_datagram(packet),
+            Self::Tcp(client) => client.send_datagram(packet),
+        }
+    }
+
+    /// Read the next relayed datagram.
+    async fn read_datagram(&self) -> io::Result<bytes::Bytes> {
+        match self {
+            Self::Quic(client) => client
+                .connection()
+                .read_datagram()
+                .await
+                .map_err(io::Error::other),
+            Self::Tcp(client) => client.read_datagram().await,
+        }
+    }
+
+    /// Largest ciphertext frame this session can send, including the link header.
+    fn max_datagram_size(&self) -> Option<usize> {
+        match self {
+            Self::Quic(client) => client.connection().max_datagram_size(),
+            Self::Tcp(_) => Some(stream::SEND_DATAGRAM_MAX),
+        }
+    }
+
+    /// Measured relay-leg RTT for QUIC, where it can bound a candidate path.
+    fn rtt(&self) -> Option<Duration> {
+        match self {
+            Self::Quic(client) => Some(client.connection().rtt()),
+            Self::Tcp(_) => None,
+        }
+    }
+
+    /// Keys for reflecting a UDP socket's public address exist only on QUIC.
+    #[cfg(target_os = "linux")]
+    fn probe_key(&self) -> Option<&infraternal_plugin_relay::probe::ProbeKey> {
+        match self {
+            Self::Quic(client) => Some(client.probe_key()),
+            Self::Tcp(_) => None,
+        }
+    }
+
+    /// Close the active relay transport.
+    fn close(&self) {
+        match self {
+            Self::Quic(client) => client.close(),
+            Self::Tcp(client) => client.close(),
+        }
+    }
+}
+
+/// Receive relay control notices in wire order on either transport.
+enum SessionNotices {
+    Quic(Notices),
+    Tcp(mpsc::Receiver<Notice>),
+}
+
+impl SessionNotices {
+    /// Return the next notice or signal that the carrier closed.
+    async fn next(&mut self) -> Option<Notice> {
+        match self {
+            Self::Quic(notices) => notices.next().await,
+            Self::Tcp(notices) => notices.recv().await,
+        }
+    }
+}
+
 /// Holds a connected relay session and the peer links that use it.
 struct Live {
     /// Relay slot that owns this connection.
     index: usize,
-    client: Client,
+    client: Session,
     links: RwLock<HashMap<LinkId, HostId>>,
 }
 
@@ -666,6 +766,7 @@ struct Shared {
     wg_port: u16,
     endpoint: quinn::Endpoint,
     config: ClientConfigSource,
+    fallback: Option<TcpFallback>,
     relays: Vec<RelaySpec>,
     live: Vec<RwLock<Option<Arc<Live>>>>,
     peers: RwLock<HashMap<HostId, Arc<Peer>>>,
@@ -682,6 +783,14 @@ struct Shared {
 
 /// Builds a fresh client identity for each relay connection attempt.
 type ClientConfigSource = Arc<dyn Fn() -> io::Result<quinn::ClientConfig> + Send + Sync>;
+
+/// The HTTPS fallback uses the enrolled origin and reads the current host leaf on every dial.
+pub(crate) struct TcpFallback {
+    /// Open the WebSocket on the enrolled server.
+    pub open: stream::OpenCarrier,
+    /// Load a fresh leaf and its deployment roots for the inner handshake.
+    pub credentials: Arc<dyn Fn() -> io::Result<Credentials> + Send + Sync>,
+}
 
 impl Shared {
     /// Monotonic time since this node's relay paths started.
@@ -798,6 +907,18 @@ impl RelayPaths {
         config: impl Fn() -> io::Result<quinn::ClientConfig> + Send + Sync + 'static,
         events: mpsc::Sender<Event>,
     ) -> io::Result<Self> {
+        Self::start_with_fallback(secret, wg_port, relays, config, None, events)
+    }
+
+    /// Start relay paths with the enrolled HTTPS transport available for opted-in relays.
+    pub(crate) fn start_with_fallback(
+        secret: PairSecret,
+        wg_port: u16,
+        relays: Vec<RelaySpec>,
+        config: impl Fn() -> io::Result<quinn::ClientConfig> + Send + Sync + 'static,
+        fallback: Option<TcpFallback>,
+        events: mpsc::Sender<Event>,
+    ) -> io::Result<Self> {
         let config: ClientConfigSource = Arc::new(config);
         // Catch a bad current leaf before installing paths; later calls refresh it after renewal.
         let _ = config()?;
@@ -809,6 +930,7 @@ impl RelayPaths {
             wg_port,
             endpoint,
             config,
+            fallback,
             live: relays.iter().map(|_| RwLock::new(None)).collect(),
             relays,
             peers: RwLock::new(HashMap::new()),
@@ -1080,10 +1202,20 @@ impl RelayPaths {
             .get(index)
             .and_then(|slot| read(slot).clone())
             .ok_or(io::ErrorKind::NotConnected)?;
-        let SocketAddr::V4(address) = self.shared.relays[index].address else {
+        let Some(SocketAddr::V4(address)) = self.shared.relays[index].address else {
             return Err(io::ErrorKind::Unsupported.into());
         };
-        observer.observe(live.client.probe_key(), address).await
+        let key = live.client.probe_key().ok_or(io::ErrorKind::Unsupported)?;
+        observer.observe(key, address).await
+    }
+
+    /// The transport currently connected at one relay index, for node status.
+    pub(crate) fn transport(&self, index: usize) -> Option<&'static str> {
+        let slot = self.shared.live.get(index)?;
+        match &read(slot).as_ref()?.client {
+            Session::Quic(_) => Some("quic"),
+            Session::Tcp(_) => Some("websocket"),
+        }
     }
 
     /// Data-path counters so far.
@@ -1242,7 +1374,7 @@ async fn outbound(shared: Arc<Shared>, peer: Arc<Peer>) {
         buffer[..wire::HEADER].copy_from_slice(&id.0.to_be_bytes());
         // Whether this packet is data worth a probe round, decided before the buffer is sent.
         let carries_data = direct_probe::is_traffic(&buffer[wire::HEADER..]);
-        match live.client.connection().send_datagram(buffer.freeze()) {
+        match live.client.send_datagram(buffer.freeze()) {
             Ok(()) => {
                 shared.counters.sent.fetch_add(1, Ordering::Relaxed);
                 // Only the pair's data starts a round: an idle pair's engine keepalives, which
@@ -1256,9 +1388,8 @@ async fn outbound(shared: Arc<Shared>, peer: Arc<Peer>) {
                 if !peer.refreshing_route_mtu.swap(true, Ordering::AcqRel) {
                     if let Some(generation) = route_generation_for_live(&shared, &peer, &live) {
                         let refresh = peer.clone();
-                        let mtu = crate::mesh_mtu::for_relay_datagram(
-                            live.client.connection().max_datagram_size(),
-                        );
+                        let mtu =
+                            crate::mesh_mtu::for_relay_datagram(live.client.max_datagram_size());
                         tokio::spawn(async move {
                             if !update_peer_route_mtu(&refresh, generation, Some(mtu)).await {
                                 tracing::warn!(
@@ -1296,7 +1427,7 @@ fn standby_link(shared: &Shared, peer: &Peer) -> Option<(Arc<Live>, LinkId)> {
 /// Relayed ciphertext from one relay connection, into the kernel.
 async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
     loop {
-        let Ok(datagram) = live.client.connection().read_datagram().await else {
+        let Ok(datagram) = live.client.read_datagram().await else {
             #[cfg(feature = "test-support")]
             shared
                 .counters
@@ -1338,7 +1469,6 @@ async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
                 // Answer on the same link, so the round trip is this relay's both ways.
                 if live
                     .client
-                    .connection()
                     .send_datagram(probe_frame(id, PONG, token))
                     .is_ok()
                 {
@@ -1463,7 +1593,6 @@ fn probe_round(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         if let Some(live) = live(shared, index)
             && live
                 .client
-                .connection()
                 .send_datagram(probe_frame(id, PING, token))
                 .is_ok()
         {
@@ -1626,7 +1755,7 @@ fn consider_relays(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         };
         let leg = (0..shared.relays.len())
             .filter_map(|index| live(shared, index))
-            .map(|live| live.client.connection().rtt())
+            .filter_map(|live| live.client.rtt())
             .min();
         let worthwhile = leg.is_some_and(|leg| leg + band(newest) < newest);
         state.want_relay |= worthwhile;
@@ -1758,12 +1887,12 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
         return;
     }
     let was_linked = read(&peer.active).is_some();
-    let previous_mtu = read(&peer.active).as_ref().map(|(live, _)| {
-        crate::mesh_mtu::for_relay_datagram(live.client.connection().max_datagram_size())
-    });
-    let route_mtu = installed.as_ref().map(|(live, _)| {
-        crate::mesh_mtu::for_relay_datagram(live.client.connection().max_datagram_size())
-    });
+    let previous_mtu = read(&peer.active)
+        .as_ref()
+        .map(|(live, _)| crate::mesh_mtu::for_relay_datagram(live.client.max_datagram_size()));
+    let route_mtu = installed
+        .as_ref()
+        .map(|(live, _)| crate::mesh_mtu::for_relay_datagram(live.client.max_datagram_size()));
     match (previous_mtu, route_mtu) {
         (Some(previous), Some(next)) => {
             // The smaller budget is safe on both connections while the data path switches.
@@ -1861,7 +1990,10 @@ async fn update_peer_route_mtu(peer: &Arc<Peer>, generation: u64, mtu: Option<u1
 
 /// Poll a live connection for path-MTU changes and refresh every peer using that connection.
 async fn watch_relay_mtu(shared: Arc<Shared>, live: Arc<Live>) {
-    let connection = live.client.connection().clone();
+    let Session::Quic(client) = &live.client else {
+        return;
+    };
+    let connection = client.connection().clone();
     let mut ticker = tokio::time::interval(RELAY_MTU_POLL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tracker = RelayMtuTracker::default();
@@ -1933,6 +2065,7 @@ pub(crate) fn prepare_kernel_handshake(peer: &dataplane::Peer) -> io::Result<()>
 async fn drive(shared: Arc<Shared>, index: usize) {
     let mut failures = 0_u32;
     let mut last_healthy = None;
+    let mut udp_unreachable_until = None;
     loop {
         let spec = &shared.relays[index];
         let recently_healthy =
@@ -1942,19 +2075,12 @@ async fn drive(shared: Arc<Shared>, index: usize) {
         } else {
             CONNECT
         };
-        let connection = match (shared.config)() {
-            Ok(config) => Client::connect(
-                &shared.endpoint,
-                config,
-                spec.address,
-                &spec.name,
-                connect_deadline,
-            )
-            .await
-            .ok(),
-            Err(_) => None,
-        };
+        let try_udp = udp_unreachable_until.is_none_or(|until| Instant::now() >= until);
+        let connection = connect(&shared, spec, connect_deadline, try_udp).await;
         if let Some((client, notices)) = connection {
+            if matches!(client, Session::Tcp(_)) && try_udp {
+                udp_unreachable_until = Some(Instant::now() + RECENT_HEALTH);
+            }
             serve(&shared, index, client, notices).await;
             last_healthy = Some(Instant::now());
             failures = 0;
@@ -1971,8 +2097,43 @@ async fn drive(shared: Arc<Shared>, index: usize) {
     }
 }
 
+/// Try the preferred UDP relay first, or go straight to HTTPS without a usable UDP endpoint.
+async fn connect(
+    shared: &Shared,
+    spec: &RelaySpec,
+    deadline: Duration,
+    try_udp: bool,
+) -> Option<(Session, SessionNotices)> {
+    let fallback = shared.fallback.as_ref().filter(|_| spec.websocket);
+    if try_udp
+        && let Some(address) = spec.address
+        && let Ok(config) = (shared.config)()
+    {
+        let deadline = if fallback.is_some() {
+            deadline.min(CONNECT_BEFORE_TCP)
+        } else {
+            deadline
+        };
+        if let Ok((client, notices)) =
+            Client::connect(&shared.endpoint, config, address, &spec.name, deadline).await
+        {
+            return Some((
+                Session::Quic(Box::new(client)),
+                SessionNotices::Quic(notices),
+            ));
+        }
+    }
+    let fallback = fallback?;
+    let credentials = (fallback.credentials)().ok()?;
+    let (client, notices) =
+        stream::Client::connect(&fallback.open, credentials, &spec.name, CONNECT)
+            .await
+            .ok()?;
+    Some((Session::Tcp(client), SessionNotices::Tcp(notices)))
+}
+
 /// Serve one relay connection until its control stream closes, watching path MTU changes too.
-async fn serve(shared: &Arc<Shared>, index: usize, client: Client, mut notices: Notices) {
+async fn serve(shared: &Arc<Shared>, index: usize, client: Session, mut notices: SessionNotices) {
     let live = Arc::new(Live {
         index,
         client,
@@ -2736,10 +2897,10 @@ mod review_j375_tests {
         .unwrap();
         let live = Arc::new(Live {
             index: 0,
-            client,
+            client: Session::Quic(Box::new(client)),
             links: RwLock::default(),
         });
-        let maximum = live.client.connection().max_datagram_size();
+        let maximum = live.client.max_datagram_size();
         assert_eq!(maximum, Some(1434));
         let budget = Arc::new(AtomicU16::new(1392));
         let callback_budget = budget.clone();
@@ -2779,6 +2940,7 @@ mod review_j375_tests {
             wg_port: 0,
             endpoint,
             config: Arc::new(move || Ok(client_config.clone())),
+            fallback: None,
             relays: vec![],
             live: vec![],
             peers: RwLock::new(HashMap::from([(host, peer.clone())])),
@@ -2805,7 +2967,7 @@ mod review_j375_tests {
         let mut tracker = RelayMtuTracker::default();
         assert_eq!(tracker.update(maximum), Some(1392));
         assert_eq!(tracker.update(maximum), None);
-        live.client.connection().close(0_u32.into(), b"done");
+        live.client.close();
         relay.close().await;
         println!(
             "direct MTU=1200, stale relay MTU=1392, final route MTU={final_budget}, unchanged relay limit produces no further refresh"
@@ -2852,7 +3014,8 @@ mod relay_identity_refresh_tests {
             PairSecret::from_private(&[5; 32]).unwrap(),
             9,
             vec![RelaySpec {
-                address: relay.local_addr().unwrap(),
+                address: Some(relay.local_addr().unwrap()),
+                websocket: false,
                 name: "relay.example.org".into(),
             }],
             source,

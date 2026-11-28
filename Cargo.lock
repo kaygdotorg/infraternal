@@ -2504,6 +2504,7 @@ dependencies = [
  "ring",
  "rustls",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -2605,6 +2606,7 @@ dependencies = [
  "infraternal-plugin-canvas",
  "infraternal-plugin-desktop",
  "infraternal-plugin-mesh",
+ "infraternal-plugin-relay",
  "infraternal-plugin-release",
  "infraternal-plugin-remote",
  "infraternal-plugin-ssh",

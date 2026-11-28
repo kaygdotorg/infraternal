@@ -22,11 +22,24 @@ use std::sync::{
 #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
 #[path = "node_relays.rs"]
 mod relays;
+/// Enrolled-origin carrier used by the relay client's TLS fallback.
+#[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+pub use infraternal_plugin_relay::stream::{
+    Carrier as RelayCarrier, OpenCarrier as RelayOpenCarrier,
+};
 #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
 pub use relays::{
     CredentialSource as RelayCredentialSource, HostLeaf as RelayHostLeaf,
     set_credentials as set_relay_credentials,
 };
+
+/// Read disposable proof credentials, with the proof's public WebSocket opener.
+#[cfg(all(
+    feature = "test-support",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use relays::test_credentials as test_relay_credentials;
 
 /// The process retains kernel state across a remote-channel reconnect. A socket loss
 /// never drops this owner; only explicit down retires the component [166].
@@ -692,10 +705,10 @@ impl AgentPlugin for MeshNodePlugin {
                         tracing::warn!(%error, "mesh: could not save the relay list");
                     }
                     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
-                    let (accepted, serving) = self
-                        .relays
-                        .as_ref()
-                        .map_or((true, None), |relays| relays.set_list(&list));
+                    let (accepted, serving, websocket) =
+                        self.relays.as_ref().map_or((true, None, false), |relays| {
+                            relays.set_list(&list, owner_path.as_deref())
+                        });
                     #[cfg(not(all(
                         feature = "relay",
                         any(target_os = "linux", target_os = "macos")
@@ -706,7 +719,16 @@ impl AgentPlugin for MeshNodePlugin {
                         any(target_os = "linux", target_os = "macos")
                     )))]
                     let serving: Option<u16> = None;
-                    json!(crate::relay_list::RelaysReply { accepted, serving })
+                    #[cfg(not(all(
+                        feature = "relay",
+                        any(target_os = "linux", target_os = "macos")
+                    )))]
+                    let websocket = false;
+                    json!(crate::relay_list::RelaysReply {
+                        accepted,
+                        serving,
+                        websocket
+                    })
                 }
                 Request::Peers(page) => {
                     if page.cursor.as_ref().is_some_and(|cursor| {
@@ -1208,6 +1230,7 @@ mod tests {
         let mut ca = Authority::new();
         let (leaf, key) = ca.issue_pem(Purpose::Relay(NAME));
         let role = ServeRelay {
+            websocket: false,
             name: NAME.into(),
             port: 0,
             leaf: format!("{leaf}{key}"),

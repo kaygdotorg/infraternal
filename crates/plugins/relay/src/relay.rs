@@ -20,6 +20,7 @@
 
 use crate::{
     probe::{self, ProbeKey},
+    stream::{self, Frame},
     tls,
     wire::{self, HostId, LinkId, Notice, Request, Token},
 };
@@ -31,12 +32,15 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, RwLock, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, ready},
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{mpsc, watch},
+};
 
 const QUEUE_ACCOUNTING_UNIT_BYTES: usize = 1024;
 const QUEUE_ENTRY_OVERHEAD_BYTES: usize = 128;
@@ -57,11 +61,11 @@ pub struct Limits {
     pub hosts: usize,
     /// Outstanding link requests per host.
     pub requests_per_host: usize,
-    /// In-flight QUIC handshakes and control hellos across the relay.
+    /// In-flight TLS handshakes and control hellos across the relay.
     pub handshakes: usize,
-    /// In-flight QUIC handshakes and control hellos from one source IP.
+    /// In-flight TLS handshakes and control hellos from one source IP.
     pub handshakes_per_ip: usize,
-    /// Time allowed for the QUIC handshake and the control hello.
+    /// Time allowed for authentication and the control hello.
     pub handshake: Duration,
 }
 
@@ -175,10 +179,60 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Distinguish QUIC's connection identity from locally assigned stream IDs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectionId {
+    /// Quinn's stable connection ID.
+    Quic(usize),
+    /// A stream registered by this process.
+    Stream(u64),
+}
+
+/// The send side of a connected host. Both transports share the same link table.
+#[derive(Clone)]
+enum Connection {
+    /// Send through the existing QUIC datagram queue.
+    Quic(quinn::Connection),
+    /// Queue packets for a bounded TLS stream writer.
+    Stream {
+        id: u64,
+        datagrams: mpsc::Sender<bytes::Bytes>,
+        close: watch::Sender<bool>,
+    },
+}
+
+impl Connection {
+    /// Identify a connection across reconnects and both transports.
+    fn stable_id(&self) -> ConnectionId {
+        match self {
+            Self::Quic(connection) => ConnectionId::Quic(connection.stable_id()),
+            Self::Stream { id, .. } => ConnectionId::Stream(*id),
+        }
+    }
+
+    /// Close the transport and cause its registration to be released.
+    fn close(&self, code: u32, reason: &[u8]) {
+        match self {
+            Self::Quic(connection) => connection.close(code.into(), reason),
+            Self::Stream { close, .. } => {
+                close.send_replace(true);
+            }
+        }
+    }
+
+    /// Send without waiting for a slow receiver. The frame owns its budget until sent or dropped.
+    fn send_datagram(&self, datagram: bytes::Bytes) -> bool {
+        match self {
+            Self::Quic(connection) => connection.send_datagram(datagram).is_ok(),
+            Self::Stream { datagrams, .. } => datagrams.try_send(datagram).is_ok(),
+        }
+    }
+}
+
 /// One connected, admitted host: its connection, notice queue, the tokens it asked for and
 /// its share of the forwarding budget.
 struct Host {
-    connection: quinn::Connection,
+    connection: Connection,
     notices: mpsc::Sender<Notice>,
     wants: HashSet<Token>,
     datagrams: Arc<QueueBudget>,
@@ -285,7 +339,7 @@ fn queue_forward_datagram(
 /// A formed link: the two hosts (and the connections they had when it formed) and the pair's
 /// forwarding budget. `Table::pairs` maps the pair's token to it.
 struct Link {
-    ends: [(HostId, quinn::Connection); 2],
+    ends: [(HostId, Connection); 2],
     datagrams: Arc<QueueBudget>,
 }
 
@@ -306,7 +360,8 @@ struct Table {
 }
 
 impl Table {
-    fn current(&self, host: HostId, connection: usize) -> Option<&Host> {
+    /// Look up a host only when this connection still owns its registration.
+    fn current(&self, host: HostId, connection: ConnectionId) -> Option<&Host> {
         self.hosts
             .get(&host)
             .filter(|entry| entry.connection.stable_id() == connection)
@@ -438,11 +493,11 @@ impl Table {
 /// closing it is the only bounded choice.
 fn notify(host: &Host, notice: Notice) {
     if host.notices.try_send(notice).is_err() {
-        host.connection
-            .close(quinn::VarInt::from_u32(2), b"control queue full");
+        host.connection.close(2, b"control queue full");
     }
 }
 
+/// Relay state seen by both transports and the authenticated UDP address probes.
 struct Shared {
     table: RwLock<Table>,
     probes: RwLock<HashMap<u64, ProbeKey>>,
@@ -451,6 +506,12 @@ struct Shared {
     pre_auth: Arc<PreAuthLimiter>,
     limits: Limits,
     admission: Admission,
+    /// Current mutual TLS configuration for new stream handshakes.
+    stream_tls: RwLock<Arc<rustls::ServerConfig>>,
+    /// Monotonic IDs for connections without a Quinn identity.
+    stream_ids: AtomicU64,
+    /// Once set, reject registrations that race relay shutdown.
+    stopping: AtomicBool,
 }
 
 impl fmt::Debug for Shared {
@@ -479,21 +540,20 @@ impl Shared {
     fn register(
         &self,
         host: HostId,
-        connection: &quinn::Connection,
+        connection: &Connection,
         notices: mpsc::Sender<Notice>,
     ) -> bool {
         let mut table = self.write();
         // The TLS admission check happens before the client sends its control hello. Recheck
         // under the table lock so `recheck()` cannot miss a host that is still opening that
         // stream and then have `register()` admit it after revocation.
-        if !(self.admission)(host) {
+        if self.stopping.load(Ordering::Acquire) || !(self.admission)(host) {
             return false;
         }
         if let Some(previous) = table.hosts.get(&host) {
-            previous.connection.close(
-                quinn::VarInt::from_u32(3),
-                b"replaced by a newer connection",
-            );
+            previous
+                .connection
+                .close(3, b"replaced by a newer connection");
             table.remove_host(host);
         } else if table.hosts.len() >= self.limits.hosts {
             return false;
@@ -512,7 +572,7 @@ impl Shared {
     }
 
     /// Apply one control request from `host`'s current connection; false ends that connection.
-    fn request(&self, host: HostId, connection: usize, request: Request) -> bool {
+    fn request(&self, host: HostId, connection: ConnectionId, request: Request) -> bool {
         let mut table = self.write();
         let Some(entry) = table.hosts.get_mut(&host) else {
             return false;
@@ -546,14 +606,16 @@ impl Shared {
         true
     }
 
-    fn unregister(&self, host: HostId, connection: usize) {
+    /// Retire an ended connection without touching its replacement.
+    fn unregister(&self, host: HostId, connection: ConnectionId) {
         let mut table = self.write();
         if table.current(host, connection).is_some() {
             table.remove_host(host);
         }
     }
 
-    fn forward(&self, connection: usize, datagram: bytes::Bytes) {
+    /// Forward a budgeted frame only to the other end of one of this connection's links.
+    fn forward(&self, connection: ConnectionId, datagram: bytes::Bytes) {
         let Some((id, _)) = wire::split(&datagram) else {
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -574,7 +636,7 @@ impl Shared {
         let forwarded = target.is_some_and(|(source, target, pair_budget)| {
             table.hosts.get(&source).is_some_and(|host| {
                 queue_forward_datagram(&self.datagrams, &host.datagrams, pair_budget, datagram)
-                    .is_some_and(|datagram| target.send_datagram(datagram).is_ok())
+                    .is_some_and(|datagram| target.send_datagram(datagram))
             })
         });
         let counter = if forwarded {
@@ -683,7 +745,8 @@ impl Relay {
         limits: Limits,
         admission: Admission,
     ) -> io::Result<Self> {
-        let config = tls::server_config(credentials)?;
+        let stream_tls = Arc::new(tls::stream_server_config(credentials)?);
+        let config = tls::quic_server_config((*stream_tls).clone())?;
         let shared = Arc::new(Shared {
             table: RwLock::new(Table::default()),
             probes: RwLock::new(HashMap::new()),
@@ -692,6 +755,9 @@ impl Relay {
             pre_auth: PreAuthLimiter::new(limits.handshakes, limits.handshakes_per_ip),
             limits,
             admission,
+            stream_tls: RwLock::new(stream_tls),
+            stream_ids: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
         });
         let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
         let socket = Arc::new(ProbeSocket {
@@ -712,6 +778,22 @@ impl Relay {
         })
     }
 
+    /// Expose the stream entrance to the same relay table as the UDP listener.
+    #[must_use]
+    pub fn stream_acceptor(&self) -> StreamAcceptor {
+        StreamAcceptor(self.shared.clone())
+    }
+
+    /// Signal every stream to terminate when the relay role stops.
+    fn close_streams(&self) {
+        self.shared.stopping.store(true, Ordering::Release);
+        for host in self.shared.read().hosts.values() {
+            if matches!(host.connection, Connection::Stream { .. }) {
+                host.connection.close(0, b"relay stopped");
+            }
+        }
+    }
+
     /// The bound UDP address.
     /// # Errors
     /// Fails if the socket address cannot be read.
@@ -724,8 +806,14 @@ impl Relay {
     /// # Errors
     /// Refuses credentials the TLS stack cannot use; the old leaf keeps serving.
     pub fn set_credentials(&self, credentials: tls::Credentials) -> io::Result<()> {
-        self.endpoint
-            .set_server_config(Some(tls::server_config(credentials)?));
+        let stream_tls = Arc::new(tls::stream_server_config(credentials)?);
+        let quic = tls::quic_server_config((*stream_tls).clone())?;
+        self.endpoint.set_server_config(Some(quic));
+        *self
+            .shared
+            .stream_tls
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = stream_tls;
         Ok(())
     }
 
@@ -733,7 +821,7 @@ impl Relay {
     /// now refuses, ending its links (D402 Q3: a leaf checked at its handshake can be
     /// revoked later). Call it whenever what admission reads has changed.
     pub fn recheck(&self) {
-        let refused: Vec<(HostId, quinn::Connection)> = self
+        let refused: Vec<(HostId, Connection)> = self
             .shared
             .read()
             .hosts
@@ -742,7 +830,7 @@ impl Relay {
             .map(|(host, entry)| (*host, entry.connection.clone()))
             .collect();
         for (host, connection) in refused {
-            connection.close(quinn::VarInt::from_u32(1), b"not admitted");
+            connection.close(1, b"not admitted");
             self.shared.unregister(host, connection.stable_id());
         }
     }
@@ -764,6 +852,7 @@ impl Relay {
 
     /// Stop accepting, close every connection and wait briefly for the close to send.
     pub async fn close(self) {
+        self.close_streams();
         self.accept.abort();
         self.endpoint
             .close(quinn::VarInt::from_u32(0), b"relay stopped");
@@ -773,6 +862,7 @@ impl Relay {
 
 impl Drop for Relay {
     fn drop(&mut self) {
+        self.close_streams();
         self.accept.abort();
         self.endpoint
             .close(quinn::VarInt::from_u32(0), b"relay stopped");
@@ -815,7 +905,7 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
         return;
     };
     let (notices, mut queue) = mpsc::channel::<Notice>(64);
-    if !shared.register(host, &connection, notices) {
+    if !shared.register(host, &Connection::Quic(connection.clone()), notices) {
         connection.close(quinn::VarInt::from_u32(4), b"relay full");
         return;
     }
@@ -834,7 +924,7 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
         }
         std::collections::hash_map::Entry::Occupied(_) => false,
     };
-    let id = connection.stable_id();
+    let id = ConnectionId::Quic(connection.stable_id());
     let writer = async {
         while let Some(notice) = queue.recv().await {
             let (bytes, len) = notice.encode();
@@ -871,16 +961,7 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
     };
     // A host's leaf stops admitting it when it expires, even mid-connection (D402 Q3). One
     // timer per connection, armed once: an idle relay still has no periodic wakeup.
-    let expiry = async {
-        let left = tls::peer_not_after(&connection).and_then(|not_after| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_secs();
-            u64::try_from(not_after).ok()?.checked_sub(now)
-        });
-        tokio::time::sleep(Duration::from_secs(left.unwrap_or(0))).await;
-    };
+    let expiry = expire(tls::peer_not_after(&connection));
     tokio::select! {
         () = writer => {}
         () = control => {}
@@ -896,6 +977,150 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
             .remove(&session);
     }
     connection.close(quinn::VarInt::from_u32(0), b"control ended");
+}
+
+/// Close a live session when the authenticated host leaf expires.
+async fn expire(not_after: Option<i64>) {
+    let left = not_after.and_then(|not_after| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        u64::try_from(not_after).ok()?.checked_sub(now)
+    });
+    tokio::time::sleep(Duration::from_secs(left.unwrap_or(0))).await;
+}
+
+/// Retire an authenticated stream even if its carrier owner cancels the task.
+struct StreamRegistration<'a> {
+    relay: &'a Shared,
+    host: HostId,
+    id: ConnectionId,
+}
+
+impl Drop for StreamRegistration<'_> {
+    /// Remove only this registration. A reconnect may already have replaced it.
+    fn drop(&mut self) {
+        self.relay.unregister(self.host, self.id);
+    }
+}
+
+/// Accept mutual TLS over an upgraded connection, using the relay's existing admission,
+/// revocations, link tokens, forwarding budgets and counters.
+#[derive(Clone)]
+pub struct StreamAcceptor(Arc<Shared>);
+
+impl StreamAcceptor {
+    /// Run one stream until the connection ends. The source is the address of the local
+    /// bridge unless it can authoritatively pass through the client's source address.
+    pub async fn serve(&self, carrier: impl AsyncRead + AsyncWrite + Unpin, source: IpAddr) {
+        let shared = &self.0;
+        let Some(permit) = shared.pre_auth.try_acquire(source) else {
+            return;
+        };
+        let config = shared
+            .stream_tls
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let handshake = async {
+            let mut stream = tokio_rustls::TlsAcceptor::from(config)
+                .accept(carrier)
+                .await
+                .ok()?;
+            let peer = stream.get_ref().1;
+            if peer.alpn_protocol() != Some(tls::ALPN) {
+                return None;
+            }
+            let leaf = peer.peer_certificates()?.first()?.as_ref();
+            let host = tls::leaf_host(leaf).filter(|host| (shared.admission)(*host))?;
+            let expires = tls::leaf_not_after(leaf)?;
+            let mut hello = [0; tls::HELLO.len()];
+            stream.read_exact(&mut hello).await.ok()?;
+            (hello == tls::HELLO).then_some((stream, host, expires))
+        };
+        let Ok(Some((mut stream, host, expires))) =
+            tokio::time::timeout(shared.limits.handshake, handshake).await
+        else {
+            return;
+        };
+        let (notices, queue) = mpsc::channel(stream::CONTROL_QUEUE);
+        let (datagrams, outgoing) = mpsc::channel(stream::DATAGRAM_QUEUE);
+        let (close, mut closing) = watch::channel(false);
+        let id = shared.stream_ids.fetch_add(1, Ordering::Relaxed);
+        let connection = Connection::Stream {
+            id,
+            datagrams,
+            close,
+        };
+        if !shared.register(host, &connection, notices) {
+            return;
+        }
+        drop(permit);
+        let id = connection.stable_id();
+        let _registration = StreamRegistration {
+            relay: shared,
+            host,
+            id,
+        };
+        // Registration is the only point that can acknowledge a host, and every exit below
+        // unregisters it. The close signal also interrupts a backed-up handshake reply.
+        let io = async {
+            stream.write_all(&tls::HELLO).await?;
+            stream.flush().await?;
+            let (mut reader, writer) = tokio::io::split(stream);
+            let read = async {
+                while let Ok(frame) = Frame::read(&mut reader).await {
+                    match frame {
+                        Frame::Control(bytes) => {
+                            let Some(request) = Request::decode(bytes[0], &bytes[1..]) else {
+                                break;
+                            };
+                            if !shared.request(host, id, request) {
+                                break;
+                            }
+                        }
+                        Frame::Datagram(bytes) => shared.forward(id, bytes),
+                    }
+                }
+            };
+            tokio::select! {
+                () = read => {},
+                () = write_stream(writer, queue, outgoing) => {},
+            }
+            io::Result::Ok(())
+        };
+        tokio::select! {
+            _ = io => {}
+            _ = closing.changed() => {}
+            () = expire(Some(expires)) => {}
+        }
+    }
+}
+
+/// Write notices ahead of datagrams, bounding how much packet traffic can delay control.
+async fn write_stream(
+    mut writer: impl AsyncWrite + Unpin,
+    mut notices: mpsc::Receiver<Notice>,
+    mut datagrams: mpsc::Receiver<bytes::Bytes>,
+) {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            notice = notices.recv() => {
+                let Some(notice) = notice else { break };
+                let (bytes, len) = notice.encode();
+                Frame::Control(bytes::Bytes::copy_from_slice(&bytes[..len]))
+            }
+            packet = datagrams.recv() => {
+                let Some(packet) = packet else { break };
+                Frame::Datagram(packet)
+            }
+        };
+        if frame.write(&mut writer).await.is_err() {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
