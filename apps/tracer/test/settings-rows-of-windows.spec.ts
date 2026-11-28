@@ -477,11 +477,11 @@ test("phone: a row for each component, the breadcrumb fits, rows align, \"?\" op
   await page.waitForTimeout(1500);
   await shot(page, "p03b-docs");
   await palette(page, "machine names");
-  // Search can also return Docs and key settings. Pick the Names window this breadcrumb check measures.
-  const namesWindow = page.locator('#palette-results .result[data-action="canvas:settings:mesh.names"]');
-  await expect(namesWindow).toBeVisible();
+  // Search also returns Docs and key settings. Choose the name suffix control in the Names window.
+  const nameSuffix = page.locator('#palette-results .result[data-action="canvas:settings:mesh.names.name-suffix"]');
+  await expect(nameSuffix).toBeVisible();
   await shot(page, "p04-palette");
-  await namesWindow.click();
+  await nameSuffix.click();
   await expect.poll(() => crumbs(page)).toEqual(["Settings", "Mesh", "Names"]);
   await page.locator("#sidebar-toggle").click();
   await page.waitForTimeout(700);
