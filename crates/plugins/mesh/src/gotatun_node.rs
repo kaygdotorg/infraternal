@@ -1521,17 +1521,22 @@ impl RuntimeState {
     async fn restore_peer(&mut self, key: PublicKey) -> io::Result<()> {
         self.walks.abandon(key);
         self.relayed.remove(&key);
-        let peers =
-            self.config
-                .as_ref()
-                .and_then(|config| {
-                    config.peers.values().find(|policy| {
-                        policy.peer.key == key || policy.peer.previous_key == Some(key)
-                    })
+        // A late relay-shim cleanup must never re-insert a peer that apply already retired.
+        if !self.installed_keys.contains(&key) {
+            return Ok(());
+        }
+        let peers = self
+            .config
+            .as_ref()
+            .and_then(|config| {
+                config.peers.values().find(|policy| {
+                    policy.has_network_access()
+                        && (policy.peer.key == key || policy.peer.previous_key == Some(key))
                 })
-                .map(peer_for_policy)
-                .transpose()?
-                .unwrap_or_default();
+            })
+            .map(peer_for_policy)
+            .transpose()?
+            .unwrap_or_default();
         if peers.is_empty() {
             return Ok(());
         }
@@ -3536,5 +3541,109 @@ mod tests {
                 .any(|ip| ip.to_string() == "10.254.0.1/32")
         );
         assert_eq!(previous.endpoint, Some(endpoint));
+    }
+
+    /// A late relay-shim restore callback after access revocation must clear the relay override
+    /// without re-inserting the revoked peer into `GotaTun` (#260 J1357 P1).
+    #[cfg(feature = "relay")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_peer_never_reinstalls_a_revoked_peer() {
+        use super::{
+            Health, LinuxPacketIo, PacketFilter, PendingDevice, RuntimeInfo, RuntimeState,
+            bind_udp, build_device,
+        };
+        use gotatun::x25519::StaticSecret;
+        use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
+        use std::sync::Arc;
+
+        let private_key = StaticSecret::from([9; 32]);
+        let (_kernel, device_fd) = socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+        )
+        .expect("TUN stand-in");
+        let health = Arc::new(Health::default());
+        let endpoint: SocketAddr = "192.0.2.4:51831".parse().expect("endpoint");
+        let mut config = one_peer_config(Some(endpoint));
+        let policy = config.peers.get_mut(&NodeId(1)).expect("configured peer");
+        let key = policy.peer.key;
+        // Access revoked in both directions: still present in `config.peers`, absent from GotaTun.
+        policy.inbound = TrafficPolicy::None;
+        policy.outbound = TrafficPolicy::None;
+        let filter = Arc::new(
+            PacketFilter::new(
+                &config,
+                infraternal_mesh::proxy_ports::MeshProxyIngress::default(),
+            )
+            .expect("compile filter"),
+        );
+        let tun = LinuxPacketIo::new(
+            crate::gotatun_tun::LinuxTun::from_fd(device_fd, true, Arc::clone(&health.refused))
+                .expect("TUN stand-in registers"),
+            filter,
+        );
+        let (factory, port) = bind_udp(
+            Request {
+                port: 0,
+                allow_fallback: true,
+            },
+            private_key.clone(),
+        )
+        .await
+        .expect("engine socket");
+        let device = build_device(
+            factory.clone(),
+            private_key.clone(),
+            port,
+            peers_for_config(&config).expect("peers"),
+            admitted_peer_keys(&config),
+            tun.clone(),
+        )
+        .await
+        .expect("device");
+        let mut relayed = BTreeMap::new();
+        relayed.insert(key, "127.0.0.1:41000".parse().expect("relay endpoint"));
+        let mut state = RuntimeState {
+            tun: Some(tun),
+            installed_keys: admitted_peer_keys(&config),
+            device: Some(Arc::new(device)),
+            handshakes: tokio::task::JoinSet::new(),
+            pending: Some(PendingDevice {
+                factory,
+                private_key,
+            }),
+            config: Some(config),
+            info: RuntimeInfo {
+                interface: "test-tun".to_owned(),
+                port,
+                thp_disabled: true,
+                offloads_enabled: true,
+                probes: None,
+            },
+            health,
+            restart_at: None,
+            walks: crate::candidate_walks::Walks::default(),
+            relayed,
+        };
+        assert!(state.installed_keys.is_empty());
+        state
+            .restore_peer(key)
+            .await
+            .expect("restore_peer ignores revoked identity");
+        assert!(
+            !state.relayed.contains_key(&key),
+            "stale relay override is cleared"
+        );
+        assert!(
+            !state
+                .counters()
+                .await
+                .expect("device counters")
+                .contains_key(&key),
+            "revoked peer must not be re-inserted into GotaTun"
+        );
+        state.stop().await;
     }
 }
