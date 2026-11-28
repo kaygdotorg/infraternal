@@ -175,6 +175,7 @@ export interface AppWindowsLoader {
   dispose(): void;
 }
 
+/** Shared canvas context passed to every canvas module and service (assembled by `create.ts`). */
 export interface Ctx {
   readonly core: CoreScreen;
   readonly stage: HTMLElement;
