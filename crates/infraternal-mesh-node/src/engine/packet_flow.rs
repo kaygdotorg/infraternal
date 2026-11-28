@@ -17,7 +17,8 @@ use std::{
 };
 use tokio::sync::{Mutex, mpsc, watch};
 
-/// Maximum queued packets in each direction before dropping to relieve pressure.
+/// Maximum queued packets in each direction. Platform input waits for room, while
+/// delivery to the platform drops to relieve pressure.
 const QUEUE_PACKETS: usize = 64;
 /// Size of a default `GotaTun` packet buffer. Bound allocations before copying platform bytes.
 const MAX_PACKET_BYTES: usize = 4096;
@@ -74,20 +75,37 @@ impl PacketFlow {
         self.admitting.store(admitting, Ordering::Release);
     }
 
-    /// Copy a platform packet into the queue if it fits and a slot is ready.
+    /// Queue every packet of one platform read, in order, waiting for the engine to make room.
+    ///
+    /// The wait is the platform's backpressure: it reads its next batch only after
+    /// this one is queued, so a batch longer than the queue loses nothing. A packet
+    /// outside the MTU, or arriving while delivery is paused, is dropped on its own.
     /// # Errors
-    /// Invalid input, bounded queue pressure, or a stopped packet worker.
-    pub fn submit(&self, bytes: &[u8]) -> io::Result<()> {
-        if !self.admitting.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::WouldBlock.into());
+    /// The packet worker has stopped.
+    pub async fn submit_batch(&self, packets: Vec<Vec<u8>>) -> io::Result<()> {
+        for packet in packets {
+            if !self.admitting.load(Ordering::Acquire)
+                || check_packet(&packet, *self.mtu.borrow()).is_err()
+            {
+                continue;
+            }
+            let slot = self
+                .outbound
+                .reserve()
+                .await
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            slot.send(packet);
         }
-        check_packet(bytes, *self.mtu.borrow())?;
-        let slot = self.outbound.try_reserve().map_err(|error| match error {
-            mpsc::error::TrySendError::Full(()) => io::ErrorKind::WouldBlock,
-            mpsc::error::TrySendError::Closed(()) => io::ErrorKind::BrokenPipe,
-        })?;
-        slot.send(bytes.to_vec());
+        if self.outbound.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         Ok(())
+    }
+
+    /// Whether platform packets are currently accepted, for the provider's startup test.
+    #[cfg(all(test, target_vendor = "apple"))]
+    pub(crate) fn is_admitting(&self) -> bool {
+        self.admitting.load(Ordering::Acquire)
     }
 
     /// Drain available packets into the platform's next write batch.
@@ -202,34 +220,70 @@ fn check_packet(bytes: &[u8], mtu: u16) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    /// An oversized frame cannot occupy a queue slot, and the queue has a hard cap.
-    #[test]
-    fn submission_checks_mtu_and_capacity() -> io::Result<()> {
-        let (flow, _tx, rx) = PacketFlow::pair(1280, Arc::new(PacketFilter::empty()));
-        let mut bytes = [0; 1281];
-        bytes[0] = 0x60;
+    /// An IPv6-versioned packet of `length` bytes whose second byte numbers it.
+    fn numbered(index: usize, length: usize) -> Vec<u8> {
+        let mut packet = vec![0; length];
+        packet[0] = 0x60;
+        packet[1] = u8::try_from(index % 256).unwrap_or_default();
+        packet
+    }
+
+    /// Paused and oversized packets never take a queue slot, and a stopped worker is reported.
+    #[tokio::test]
+    async fn submission_checks_admission_mtu_and_the_worker() -> io::Result<()> {
+        let (flow, _tx, mut rx) = PacketFlow::pair(1280, Arc::new(PacketFilter::empty()));
         flow.set_admitting(false);
-        assert_eq!(
-            flow.submit(&bytes[..1280]).map_err(|error| error.kind()),
-            Err(io::ErrorKind::WouldBlock)
-        );
+        flow.submit_batch(vec![numbered(1, 1280)]).await?;
         flow.set_admitting(true);
-        assert_eq!(
-            flow.submit(&bytes).map_err(|error| error.kind()),
-            Err(io::ErrorKind::InvalidData)
-        );
-        for _ in 0..QUEUE_PACKETS {
-            flow.submit(&bytes[..1280])?;
-        }
-        assert_eq!(
-            flow.submit(&bytes[..1280]).map_err(|error| error.kind()),
-            Err(io::ErrorKind::WouldBlock)
-        );
+        flow.submit_batch(vec![numbered(2, 1281), numbered(3, 1280)])
+            .await?;
+        assert_eq!(rx.queue.try_recv().ok(), Some(numbered(3, 1280)));
+        assert!(rx.queue.try_recv().is_err());
         drop(rx);
         assert_eq!(
-            flow.submit(&bytes[..1280]).map_err(|error| error.kind()),
+            flow.submit_batch(vec![numbered(4, 1280)])
+                .await
+                .map_err(|error| error.kind()),
             Err(io::ErrorKind::BrokenPipe)
         );
+        Ok(())
+    }
+
+    /// A platform batch longer than the queue arrives whole and in order, and the
+    /// submission stays pending while the queue is full.
+    #[tokio::test]
+    async fn a_long_batch_waits_for_room_and_loses_nothing() -> io::Result<()> {
+        let (flow, _tx, mut rx) = PacketFlow::pair(1280, Arc::new(PacketFilter::empty()));
+        let batch: Vec<_> = (0..=3 * QUEUE_PACKETS)
+            .map(|index| numbered(index, 60))
+            .collect();
+        let submission = flow.submit_batch(batch.clone());
+        tokio::pin!(submission);
+        assert!(
+            std::future::poll_fn(|context| std::task::Poll::Ready(
+                submission.as_mut().poll(context).is_pending()
+            ))
+            .await,
+            "the submission finished although the queue cannot hold the batch"
+        );
+        let drain = async {
+            let mut received = Vec::new();
+            while received.len() < batch.len() {
+                let Some(packet) = rx.queue.recv().await else {
+                    break;
+                };
+                received.push(packet);
+            }
+            received
+        };
+        let (submitted, received) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(submission, drain)
+            })
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?;
+        submitted?;
+        assert_eq!(received, batch);
         Ok(())
     }
 }

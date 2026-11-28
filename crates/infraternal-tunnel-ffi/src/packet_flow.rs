@@ -12,9 +12,6 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-/// Hard cap per FFI call, matching the capacity of the shared Rust packet queues.
-const PLATFORM_BATCH: usize = 64;
-
 /// One Network Extension settings update from an accepted coordinator snapshot.
 #[derive(uniffi::Record)]
 pub struct DevicePacketSettings {
@@ -141,22 +138,18 @@ impl DevicePacketFlow {
 
 #[uniffi::export]
 impl DevicePacketFlow {
-    /// Copy a batch of packets from the OS into the bounded `GotaTun` input.
+    /// Queue every packet of one OS read into the bounded `GotaTun` input, in order.
     ///
-    /// Invalid packets and queue pressure drop individual datagrams. A stopped
-    /// worker ends the pump, so Swift never keeps reading into an orphaned flow.
+    /// Returns once the whole batch is queued, so Swift reads the next batch only
+    /// then. Invalid packets are dropped one by one. A stopped worker ends the
+    /// pump, so Swift never keeps reading into an orphaned flow.
     /// # Errors
     /// Reports that the shared packet worker has stopped.
-    #[allow(clippy::needless_pass_by_value)] // Swift transfers ownership of its FFI packet batch.
-    pub fn submit_packets(&self, packets: Vec<Vec<u8>>) -> Result<(), TunnelError> {
-        for packet in packets.iter().take(PLATFORM_BATCH) {
-            if let Err(error) = self.flow.submit(packet)
-                && error.kind() == io::ErrorKind::BrokenPipe
-            {
-                return Err(TunnelError::Runtime);
-            }
-        }
-        Ok(())
+    pub async fn submit_packets(&self, packets: Vec<Vec<u8>>) -> Result<(), TunnelError> {
+        self.flow
+            .submit_batch(packets)
+            .await
+            .map_err(|_| TunnelError::Runtime)
     }
 
     /// Take one batch for the OS. An empty batch means the worker stopped.

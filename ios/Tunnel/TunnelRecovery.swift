@@ -164,7 +164,8 @@ protocol PacketSystem: AnyObject {
 
 /// The mesh worker's side of the packet tunnel.
 protocol PacketEndpoint: AnyObject {
-    /// Queues outgoing packets for the mesh, and throws once the worker has stopped.
+    /// Queues every outgoing packet for the mesh, waiting for room, and throws once
+    /// the worker has stopped.
     func submitPackets(packets: [Data]) async throws
     /// Waits for incoming packets. An empty batch means the worker stopped.
     func takePackets() async -> [Data]
@@ -172,8 +173,6 @@ protocol PacketEndpoint: AnyObject {
 
 /// Pumps plaintext IP packets between the operating system and the mesh worker.
 final class PacketPump: @unchecked Sendable {
-    /// Maximum batch length passed to the worker in one call.
-    private static let maxBatch = 64
     /// The OS tunnel flow scoped to the current provider.
     private let system: PacketSystem
     /// The worker's bounded endpoint for this generation.
@@ -216,15 +215,14 @@ final class PacketPump: @unchecked Sendable {
     /// Whether either direction may still touch the flow.
     private var isRunning: Bool { lock.withLock { running } }
 
-    /// Reads again only after the previous batch has reached the worker.
+    /// Hands the whole batch to the worker, and reads again only once it is queued.
     private func read() {
         guard isRunning else { return }
         system.readBatch { [weak self] packets in
             guard let self, self.isRunning else { return }
-            let batch = Array(packets.prefix(Self.maxBatch))
             Task { [weak self, endpoint = self.endpoint] in
                 do {
-                    try await endpoint.submitPackets(packets: batch)
+                    try await endpoint.submitPackets(packets: packets)
                     self?.read()
                 } catch {
                     self?.stop()

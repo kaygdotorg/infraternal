@@ -380,7 +380,7 @@ fn tcp(left: bool, flags: u8, sequence: u32, ack: u32, payload: &[u8]) -> Vec<u8
 
 /// Exchange one plaintext packet through the two live encrypted packet adapters.
 async fn deliver(sender: &DevicePacketFlow, receiver: &DevicePacketFlow, packet: Vec<u8>) {
-    sender.submit_packets(vec![packet.clone()]).unwrap();
+    sender.submit_packets(vec![packet.clone()]).await.unwrap();
     let packets = tokio::time::timeout(WAIT, receiver.take_packets())
         .await
         .unwrap();

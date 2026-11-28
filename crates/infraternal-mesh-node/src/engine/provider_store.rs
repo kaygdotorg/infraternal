@@ -431,12 +431,7 @@ mod tests {
             Node::<PacketFlowHost>::restore_with_open(&fixture.0, Some(&enrolled), || Ok(open))?;
         assert!(node.active());
         let flow = ready.blocking_recv().map_err(io::Error::other)?;
-        let mut packet = [0; 20];
-        packet[0] = 0x45;
-        assert_eq!(
-            flow.submit(&packet).map_err(|err| err.kind()),
-            Err(io::ErrorKind::WouldBlock)
-        );
+        assert!(!flow.is_admitting());
         drop(node);
         assert_eq!(settings.0.load(Ordering::Relaxed), 1);
         Ok(())

@@ -255,10 +255,30 @@ func packetsMoveBothWays() async {
     pump.stop()
 }
 
+/// A read batch longer than the worker's queue reaches it whole and in order, and
+/// the next read waits until the worker has taken it.
+func aLongReadBatchIsKeptWhole() async {
+    let system = FakeSystem()
+    let endpoint = FakeEndpoint()
+    endpoint.holding.update { $0 = true }
+    let pump = PacketPump(system: system, endpoint: endpoint, refused: {})
+    system.deliver(packets(0..<200))
+    report.expect(await eventually { !endpoint.submitted.value.isEmpty }, "nothing was submitted")
+    report.expect(
+        endpoint.submitted.value == packets(0..<200),
+        "\(endpoint.submitted.value.count) of 200 packets reached the worker"
+    )
+    report.expect(system.reads.value == 1, "the next read started before the batch was queued")
+    endpoint.holding.update { $0 = false }
+    report.expect(await eventually { system.reads.value == 2 }, "reading did not resume")
+    pump.stop()
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
     ("packets move both ways", packetsMoveBothWays),
+    ("a long read batch is kept whole", aLongReadBatchIsKeptWhole),
 ]
 
 /// How many tests failed.
