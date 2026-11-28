@@ -223,11 +223,11 @@ test("reconcile preserves runtime split-pair tags across server snapshots and dr
     },
   } as unknown as Groups);
   try {
-    await reconcile(cx, () => ({ document: toDocument([view], metrics, 1), protectedIds: new Set(), protectedViews: new Set() }), (target) => ({ sessionId: target.type === "session" ? target.id : undefined }), () => true);
+    await reconcile(cx, () => ({ document: toDocument([view], metrics, 1), protectedIds: new Set(), protectedViews: new Set() }), (target) => (target.type === "session" ? { sessionId: target.id } : {}), () => true);
     expect(applied).toEqual([{ id: "c1", half: "p1" }, { id: "c2", half: "p1" }]);
     // When one half is removed in the snapshot, the orphaned pair tag is pruned.
     const single: ViewModel = { ...view, cols: [{ id: "c1", w: 900, wins: [w1] }] };
-    await reconcile(cx, () => ({ document: toDocument([single], metrics, 2), protectedIds: new Set(), protectedViews: new Set() }), (target) => ({ sessionId: target.type === "session" ? target.id : undefined }), () => true);
+    await reconcile(cx, () => ({ document: toDocument([single], metrics, 2), protectedIds: new Set(), protectedViews: new Set() }), (target) => (target.type === "session" ? { sessionId: target.id } : {}), () => true);
     expect(applied).toEqual([{ id: "c1" }]);
   } finally {
     const { groups } = await import("../layout/groups.on-demand");
