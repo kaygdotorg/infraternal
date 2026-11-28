@@ -29,11 +29,9 @@
 //! connection; the reply can therefore be lost. Callers treat a closed connection after such a
 //! request as "the switch started" and read the outcome from `release.update.status`.
 //!
-//! **Subnet routes (D197 M3, #580).** The same request kind also runs the three `mesh.route.*`
-//! actions ([`MESH_ACTIONS`]) for `infraternal server mesh routes`, on the server's own
-//! [`MeshService`](infraternal_plugin_mesh::api::MeshService) ([`register_mesh`]), with the same
-//! caller rule and for the same reason: approving a network is owner authority, and root on the
-//! server machine already holds it. Other devices approve with the owner's fresh passkey.
+//! **Mesh administration (D400, #580, #640).** The same request kind routes the subnet
+//! and edge commands in [`MESH_ACTIONS`] to the running server's mesh service. Assignment
+//! writes share the local operator's peer-credential check with subnet approvals.
 use infraternal_plugin_release::{
     descriptor::{
         UPDATE_APPLY, UPDATE_CANCEL, UPDATE_CHECK, UPDATE_HISTORY, UPDATE_ROLLBACK,

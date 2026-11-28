@@ -898,6 +898,7 @@ fn word(activity: Activity) -> &'static str {
     }
 }
 
+/// Build a component row before adding any observed mesh role.
 fn row(name: &str, state: &str, detail: impl Into<String>) -> Component {
     Component {
         name: name.to_owned(),
