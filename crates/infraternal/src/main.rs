@@ -3428,7 +3428,7 @@ fn run_remote_agent(
             std::io::stdin().take(8193).read_to_end(&mut invitation)?;
             infraternal_agent::block_on_io(
                 &runtime,
-                Box::pin(remote::join(&url, &data, &invitation)),
+                Box::pin(remote::join(&url, &data, state.as_deref(), &invitation)),
             )?;
             // A new enrolment must not inherit the previous one's mesh peers or
             // WireGuard key (#265, #325), but a join into another data directory
@@ -3513,9 +3513,11 @@ fn run_remote_agent(
                     }
                     Some(remote::Failure::Dns(_) | remote::Failure::Connect) => Exit::Unreachable,
                     #[cfg(target_os = "linux")]
-                    Some(remote::Failure::ManagedPaths | remote::Failure::UnsafeRuntime) => {
-                        Exit::Usage
-                    }
+                    Some(
+                        remote::Failure::ManagedPaths
+                        | remote::Failure::JoinPaths
+                        | remote::Failure::UnsafeRuntime,
+                    ) => Exit::Usage,
                     None if remote::mesh_restore_failure(error).is_some() => Exit::NotAllowed,
                     Some(
                         remote::Failure::Refused

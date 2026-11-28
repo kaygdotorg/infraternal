@@ -122,6 +122,15 @@ const SHARED_FILE: &str = "A saved identity or key file is readable by other use
 #[cfg(target_os = "linux")]
 const MANAGED_PATHS: &str = "The managed infraternal agent needs its installed identity and session directories together. Start it with its installed service.";
 
+/// Why `agent join` refused its directories before it contacted the server.
+#[cfg(target_os = "linux")]
+const JOIN_PATHS: &str = "This --data or --state directory is reserved for the infraternal agent that SSH setup installs, so this machine wasn't joined.";
+
+/// The next step after [`JOIN_PATHS`]; the default directories are never reserved.
+#[cfg(target_os = "linux")]
+const JOIN_PATHS_RECOVERY: &str =
+    "Choose another directory, or leave out --data and --state, then run agent join again.";
+
 /// Advice when an explicitly chosen standalone runtime fails its local privacy checks.
 #[cfg(target_os = "linux")]
 const UNSAFE_RUNTIME: &str = "Use an absolute --state path without symlinks or dot components. Choose a location under directories owned by root or this account and writable only by their owners. The runtime and its sessions directory must belong to this account and have mode 0700.";
@@ -157,6 +166,10 @@ pub(crate) enum Failure {
     /// The command mixed a managed SSH installation path with a different runtime layout.
     #[cfg(target_os = "linux")]
     ManagedPaths,
+    /// `agent join` named a directory reserved for the SSH-managed installation,
+    /// so it stopped before enrolling the machine.
+    #[cfg(target_os = "linux")]
+    JoinPaths,
     /// The explicit standalone runtime path failed its local privacy checks.
     #[cfg(target_os = "linux")]
     UnsafeRuntime,
@@ -174,6 +187,8 @@ impl std::fmt::Display for Failure {
             Self::SharedFile => SHARED_FILE,
             #[cfg(target_os = "linux")]
             Self::ManagedPaths => MANAGED_PATHS,
+            #[cfg(target_os = "linux")]
+            Self::JoinPaths => JOIN_PATHS,
             #[cfg(target_os = "linux")]
             Self::UnsafeRuntime => UNSAFE_RUNTIME,
             Self::AgentLink => "The server opened the WebSocket at /remote/agent, but no infraternal agent link answered inside it. Deploy a server build that matches this infraternal agent and try again.",
@@ -223,8 +238,30 @@ pub(crate) fn default_data() -> io::Result<PathBuf> {
     Ok(root.join("infraternal/agent"))
 }
 
-pub(crate) async fn join(url: &str, data: &Path, input: &[u8]) -> io::Result<()> {
-    join_with_key_inner(url, data, input, None).await
+/// Enroll this machine for `agent join`, storing the identity under `data`.
+///
+/// `state` is the command's `--state`. On Linux, directories that a later
+/// `agent run` would refuse as the SSH installer's are refused here, before the
+/// server is contacted, so no machine is enrolled that can't come online.
+pub(crate) async fn join(
+    url: &str,
+    data: &Path,
+    state: Option<&Path>,
+    input: &[u8],
+) -> io::Result<()> {
+    join_with_key_inner(url, data, input, None, |host_id, uid| {
+        #[cfg(target_os = "linux")]
+        {
+            let home = account_home(nix::unistd::Uid::from_raw(uid))?;
+            check_join_paths(data, state, host_id, uid, &home)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (state, host_id, uid);
+            Ok(())
+        }
+    })
+    .await
 }
 
 /// Enroll the exact key whose public fingerprint was approved before system elevation.
@@ -234,15 +271,20 @@ pub(crate) async fn join_with_key(
     invitation: &[u8],
     key_pkcs8: &[u8],
 ) -> io::Result<()> {
-    join_with_key_inner(url, data, invitation, Some(key_pkcs8)).await
+    join_with_key_inner(url, data, invitation, Some(key_pkcs8), |_, _| Ok(())).await
 }
 
 /// Join a server with a join key and store the resulting identity under `data`.
+///
+/// `admit` gets the invited host ID and this account's uid. It runs once the
+/// invitation is accepted for this account, before anything is created on disk
+/// or sent to the server, and its error ends the join.
 async fn join_with_key_inner(
     url: &str,
     data: &Path,
     input: &[u8],
     key_pkcs8: Option<&[u8]>,
+    admit: impl FnOnce(uuid::Uuid, u32) -> io::Result<()>,
 ) -> io::Result<()> {
     if input.len() > 8192 {
         return Err(refused());
@@ -264,6 +306,7 @@ async fn join_with_key_inner(
     {
         return Err(refused());
     }
+    admit(invitation.host_id, uid)?;
     // The host key is immutable (#78): SSH setup copies an enrolled identity
     // into its transaction before joining, and a published-setup Retry joins
     // the same host again (#87, #230). Re-enroll that host's own key only when
@@ -949,6 +992,8 @@ pub(crate) fn public_error(error: &io::Error) -> &'static str {
         #[cfg(target_os = "linux")]
         Some(Failure::ManagedPaths) => MANAGED_PATHS,
         #[cfg(target_os = "linux")]
+        Some(Failure::JoinPaths) => JOIN_PATHS,
+        #[cfg(target_os = "linux")]
         Some(Failure::UnsafeRuntime) => UNSAFE_RUNTIME,
         Some(Failure::Refused) | None => "Remote infraternal agent operation failed",
     }
@@ -956,6 +1001,10 @@ pub(crate) fn public_error(error: &io::Error) -> &'static str {
 
 /// Supply a generic retry hint only when the refusal has no runtime instructions of its own.
 pub(crate) fn public_recovery(error: &io::Error) -> &'static str {
+    #[cfg(target_os = "linux")]
+    if Failure::of(error) == Some(Failure::JoinPaths) {
+        return JOIN_PATHS_RECOVERY;
+    }
     #[cfg(target_os = "linux")]
     if matches!(
         Failure::of(error),
@@ -1305,7 +1354,8 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
         let installation = bootstrap_installation(
             &resolved_data,
             state.as_deref(),
-            &stored,
+            stored.host_id,
+            stored.execution_uid,
             &home,
             Some(&pinned.metadata()?),
         )?;
@@ -1528,14 +1578,15 @@ fn has_bootstrap_marker(path: &Path, slot: &str) -> io::Result<bool> {
 fn bootstrap_installation(
     data: &Path,
     state: Option<&Path>,
-    identity: &StoredIdentity,
+    host_id: uuid::Uuid,
+    uid: u32,
     home: &Path,
     pinned_data: Option<&std::fs::Metadata>,
 ) -> io::Result<Option<infraternal_plugin_remote::uninstall::Context>> {
     let managed = infraternal_plugin_remote::uninstall::installation(
-        &identity.host_id.simple().to_string(),
+        &host_id.simple().to_string(),
         home,
-        identity.execution_uid,
+        uid,
     );
     // Keep the setup guard beside the installed base. A final base symlink is
     // classified by its target below, then refused instead of moving the guard.
@@ -1607,6 +1658,27 @@ fn bootstrap_installation(
         }
     }
     Ok(None)
+}
+
+/// Apply [`bootstrap_installation`] to an `agent join` that hasn't enrolled yet.
+///
+/// A managed pair and any standalone layout pass, including the installer's own
+/// enrollment into its staged directory. A refused layout is reported with the
+/// join's own sentence, since there is no installed service to start yet.
+#[cfg(target_os = "linux")]
+fn check_join_paths(
+    data: &Path,
+    state: Option<&Path>,
+    host_id: uuid::Uuid,
+    uid: u32,
+    home: &Path,
+) -> io::Result<()> {
+    bootstrap_installation(data, state, host_id, uid, home, None)
+        .map(drop)
+        .map_err(|error| match Failure::of(&error) {
+            Some(Failure::ManagedPaths) => Failure::JoinPaths.error(error.kind()),
+            _ => error,
+        })
 }
 
 /// Stops the proven systemd service, if one owns this retired process.

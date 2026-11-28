@@ -67,7 +67,7 @@ async fn oversized_or_invalid_invitation_fails_before_local_state_is_created() {
     let directory = Directory::new();
     let data = directory.0.join("data");
     for input in [vec![0; 8193], b"invalid public fixture".to_vec()] {
-        let error = join("https://localhost/remote/join", &data, &input)
+        let error = join("https://localhost/remote/join", &data, None, &input)
             .await
             .unwrap_err();
         assert_eq!(
@@ -180,7 +180,7 @@ async fn uid_and_privilege_mismatch_fails_before_key_generation() {
         };
         let input = serde_json::to_vec(&invitation).unwrap();
         assert!(
-            join("https://localhost/remote/join", &data, &input)
+            join("https://localhost/remote/join", &data, None, &input)
                 .await
                 .is_err()
         );
@@ -521,9 +521,16 @@ fn explicit_rootless_runtime_does_not_require_ssh_installation() {
     let state = base.join("state");
     let identity = bootstrap_identity(uid);
     assert!(
-        bootstrap_installation(&data, Some(&state), &identity, &home.0, None)
-            .unwrap()
-            .is_none()
+        bootstrap_installation(
+            &data,
+            Some(&state),
+            identity.host_id,
+            identity.execution_uid,
+            &home.0,
+            None
+        )
+        .unwrap()
+        .is_none()
     );
     let _runtime = runtime_lock::acquire(&state).unwrap();
     assert!(state.join(runtime_lock::LOCK).is_file());
@@ -535,19 +542,32 @@ fn explicit_rootless_runtime_does_not_require_ssh_installation() {
         uid,
     );
     assert!(
-        bootstrap_installation(&plan.data, Some(&plan.sessions), &identity, &home.0, None)
-            .unwrap()
-            .is_some()
+        bootstrap_installation(
+            &plan.data,
+            Some(&plan.sessions),
+            identity.host_id,
+            identity.execution_uid,
+            &home.0,
+            None
+        )
+        .unwrap()
+        .is_some()
     );
     for (candidate_data, candidate_state) in [
         (&data, Some(plan.sessions.as_path())),
         (&plan.data, Some(state.as_path())),
         (&plan.data, None),
     ] {
-        let error =
-            bootstrap_installation(candidate_data, candidate_state, &identity, &home.0, None)
-                .err()
-                .unwrap();
+        let error = bootstrap_installation(
+            candidate_data,
+            candidate_state,
+            identity.host_id,
+            identity.execution_uid,
+            &home.0,
+            None,
+        )
+        .err()
+        .unwrap();
         assert_eq!(Failure::of(&error), Some(Failure::ManagedPaths));
         assert_eq!(public_error(&error), MANAGED_PATHS);
         assert_eq!(public_recovery(&error), "");
@@ -594,23 +614,44 @@ fn bootstrap_runtime_aliases_keep_managed_binding() {
     let via_parent = base.join("state/../sessions");
     for state in [&via_parent, &alias.join("sessions")] {
         assert!(
-            bootstrap_installation(&alias.join("state"), Some(state), &identity, &home.0, None)
-                .unwrap()
-                .is_some()
+            bootstrap_installation(
+                &alias.join("state"),
+                Some(state),
+                identity.host_id,
+                identity.execution_uid,
+                &home.0,
+                None
+            )
+            .unwrap()
+            .is_some()
         );
         let wrong_data = home.0.join("elsewhere");
         assert!(matches!(
             Failure::of(
-                &bootstrap_installation(&wrong_data, Some(state), &identity, &home.0, None)
-                    .err()
-                    .unwrap()
+                &bootstrap_installation(
+                    &wrong_data,
+                    Some(state),
+                    identity.host_id,
+                    identity.execution_uid,
+                    &home.0,
+                    None
+                )
+                .err()
+                .unwrap()
             ),
             Some(Failure::ManagedPaths)
         ));
     }
-    let error = bootstrap_installation(&alias.join("state"), None, &identity, &home.0, None)
-        .err()
-        .unwrap();
+    let error = bootstrap_installation(
+        &alias.join("state"),
+        None,
+        identity.host_id,
+        identity.execution_uid,
+        &home.0,
+        None,
+    )
+    .err()
+    .unwrap();
     assert!(matches!(Failure::of(&error), Some(Failure::ManagedPaths)));
     assert_eq!(public_error(&error), MANAGED_PATHS);
     assert_eq!(public_recovery(&error), "");
@@ -635,10 +676,16 @@ fn bootstrap_runtime_keeps_the_installed_spelling_of_a_linked_home() {
             &home,
             identity.execution_uid,
         );
-        let context =
-            bootstrap_installation(&plan.data, Some(&plan.sessions), &identity, &home, None)
-                .unwrap()
-                .unwrap();
+        let context = bootstrap_installation(
+            &plan.data,
+            Some(&plan.sessions),
+            identity.host_id,
+            identity.execution_uid,
+            &home,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         (context.data, context.sessions, plan)
     };
     let (data, sessions, plan) = classify();
@@ -672,7 +719,8 @@ fn bootstrap_uses_metadata_of_open_identity_directory() {
     let error = bootstrap_installation(
         &separate_data,
         Some(&separate_state),
-        &identity,
+        identity.host_id,
+        identity.execution_uid,
         &home.0,
         Some(&pinned),
     )
@@ -735,9 +783,16 @@ fn bootstrap_markers_keep_relocated_paths_out_of_standalone_mode() {
             (alias.clone(), home.0.join("standalone")),
             (home.0.join("standalone"), moved_base.join("sessions")),
         ] {
-            let error = bootstrap_installation(&data, Some(&state), &identity, &home.0, None)
-                .err()
-                .unwrap();
+            let error = bootstrap_installation(
+                &data,
+                Some(&state),
+                identity.host_id,
+                identity.execution_uid,
+                &home.0,
+                None,
+            )
+            .err()
+            .unwrap();
             assert_eq!(Failure::of(&error), Some(Failure::ManagedPaths));
         }
         std::fs::remove_file(marker).unwrap();
@@ -775,9 +830,16 @@ async fn manual_node_beside_a_managed_installation_runs_standalone() {
         let marker = base.join(name);
         std::fs::write(&marker, b"public fixture").unwrap();
         assert!(
-            bootstrap_installation(&manual, Some(&runtime), &stored, &home.0, None)
-                .unwrap()
-                .is_none()
+            bootstrap_installation(
+                &manual,
+                Some(&runtime),
+                stored.host_id,
+                stored.execution_uid,
+                &home.0,
+                None,
+            )
+            .unwrap()
+            .is_none()
         );
         for (data, expected) in [
             (&manual, Failure::IdentityMismatch),
@@ -789,6 +851,89 @@ async fn manual_node_beside_a_managed_installation_runs_standalone() {
         std::fs::remove_file(marker).unwrap();
     }
     assert!(!runtime.exists());
+}
+
+/// `agent join` refuses the installer's reserved directories before it creates a
+/// key or contacts the server. The manual data directory beside them goes on to
+/// the server, which here is a closed loopback port.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn join_refuses_reserved_directories_before_enrolling() {
+    let home = Directory::new();
+    let base = home.0.join("old");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&base)
+        .unwrap();
+    std::fs::write(base.join(".bootstrap-owner"), b"public fixture").unwrap();
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let invitation = serde_json::to_vec(&JoinInvitation {
+        host_id: uuid::Uuid::new_v4(),
+        mode: if uid == 0 {
+            Mode::Rootful
+        } else {
+            Mode::Rootless
+        },
+        execution_uid: uid,
+        token: "public fixture token".into(),
+        ca_der: B64.encode(
+            self_signed(&PKey::generate_ed25519().unwrap())
+                .to_der()
+                .unwrap(),
+        ),
+        public_origin: "https://127.0.0.1:1".into(),
+        https_der: None,
+        https_system_roots: true,
+        endpoint: None,
+        server_name: "localhost".into(),
+    })
+    .unwrap();
+    let url = "https://127.0.0.1:1/remote/join";
+    let manual = base.join("agent");
+    for (data, state) in [
+        (base.join("state"), None),
+        (manual.clone(), Some(base.join("sessions"))),
+    ] {
+        let error = join(url, &data, state.as_deref(), &invitation)
+            .await
+            .unwrap_err();
+        assert_eq!(Failure::of(&error), Some(Failure::JoinPaths));
+        assert_eq!(public_error(&error), JOIN_PATHS);
+        assert_eq!(public_recovery(&error), JOIN_PATHS_RECOVERY);
+        assert!(!data.exists());
+    }
+    let error = join(url, &manual, None, &invitation).await.unwrap_err();
+    assert_eq!(Failure::of(&error), Some(Failure::Connect));
+    assert!(manual.join(PENDING_JOIN_KEY).is_file());
+}
+
+/// SSH setup enrolls into its staged directory, also named `state`, while the
+/// previous installation is still in place. The join check must let that and the
+/// installed pair through, and refuse the installed identity directory alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn join_check_admits_staged_setup_and_the_installed_pair() {
+    let home = Directory::new();
+    let host_id = uuid::Uuid::new_v4();
+    let uid = 12345;
+    let plan = infraternal_plugin_remote::uninstall::installation(
+        &host_id.simple().to_string(),
+        &home.0,
+        uid,
+    );
+    let base = plan.data.parent().unwrap();
+    let staged = base.join(".bootstrap-lock/state");
+    for path in [&plan.data, &plan.sessions, &staged] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(base.join(".bootstrap-owner"), b"public fixture").unwrap();
+    let check =
+        |data: &Path, state: Option<&Path>| check_join_paths(data, state, host_id, uid, &home.0);
+    check(&staged, None).unwrap();
+    check(&base.join("agent"), None).unwrap();
+    check(&plan.data, Some(&plan.sessions)).unwrap();
+    let error = check(&plan.data, None).unwrap_err();
+    assert_eq!(Failure::of(&error), Some(Failure::JoinPaths));
 }
 
 /// An explicit standalone runtime checks each path component and both private directories.
@@ -861,7 +1006,8 @@ fn bootstrap_runtime_resolves_relative_arguments() {
         bootstrap_installation(
             &relative(&plan.data),
             Some(&relative(&plan.sessions)),
-            &identity,
+            identity.host_id,
+            identity.execution_uid,
             &home.0,
             None,
         )
@@ -1104,6 +1250,7 @@ async fn join_re_enrolls_the_same_hosts_identity_and_refuses_another_host() {
     let error = join(
         "https://infraternal-fixture-no-such-host.invalid/remote/join",
         &data,
+        None,
         &invitation(host_id),
     )
     .await
@@ -1115,6 +1262,7 @@ async fn join_re_enrolls_the_same_hosts_identity_and_refuses_another_host() {
     let error = join(
         "https://infraternal-fixture-no-such-host.invalid/remote/join",
         &data,
+        None,
         &invitation(uuid::Uuid::new_v4()),
     )
     .await
@@ -1243,6 +1391,7 @@ async fn join_refuses_the_same_host_id_from_another_server() {
     let error = join(
         "https://infraternal-fixture-no-such-host.invalid/remote/join",
         &data,
+        None,
         &invitation,
     )
     .await
@@ -1301,14 +1450,14 @@ async fn join_re_enrolls_for_a_moved_server_but_not_a_renamed_one() {
         .unwrap()
     };
     let url = "https://infraternal-fixture-no-such-host.invalid/remote/join";
-    let error = join(url, &data, &invitation("localhost"))
+    let error = join(url, &data, None, &invitation("localhost"))
         .await
         .unwrap_err();
     assert_eq!(
         error.to_string(),
         "The infraternal agent on this host cannot reach the server over HTTPS. Allow outbound TCP 443 to the server's public origin, then try again."
     );
-    let error = join(url, &data, &invitation("renamed.invalid"))
+    let error = join(url, &data, None, &invitation("renamed.invalid"))
         .await
         .unwrap_err();
     assert_eq!(
