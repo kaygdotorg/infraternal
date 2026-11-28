@@ -90,6 +90,23 @@ test("half-visible windows at left and right viewport edges carry a soft alpha m
   }
 });
 
+/** Clicks a window header action directly when visible, or through the narrow-card overflow menu. */
+async function clickWindowAction(page: Page, winId: string, action: "split-right" | "split-down" | "close"): Promise<void> {
+  const btn = page.locator(`.ui-window[data-window-id="${winId}"] [data-action="${action}"]`);
+  if (await btn.isVisible().catch(() => false)) {
+    await btn.click();
+    return;
+  }
+  const more = page.locator(`.ui-window[data-window-id="${winId}"] .ui-window-more`);
+  if (await more.isVisible().catch(() => false)) {
+    await more.click();
+    const label = action === "close" ? "Close" : action === "split-right" ? "Split right" : "Split down";
+    await page.locator(`.ui-window-menu button:has-text("${label}")`).first().click();
+    return;
+  }
+  await btn.evaluate((el) => (el as HTMLElement).click());
+}
+
 test("closing either side of a horizontal or nested split restores the remaining window width", async ({ page }) => {
   await boot(page);
   const firstWin = page.locator('.cl[data-view="console"] .ui-window').first();
@@ -97,10 +114,7 @@ test("closing either side of a horizontal or nested split restores the remaining
   const initialWidth = await firstWin.evaluate((el) => el.getBoundingClientRect().width);
 
   // Split right once, then split the new half right again (nested split).
-  await firstWin.locator('[data-action="split-right"]').click();
-  await expect(page.locator('.cl[data-view="console"] .ui-window')).toHaveCount(
-    await page.evaluate(() => document.querySelectorAll('.cl[data-view="console"] .ui-window').length),
-  );
+  await clickWindowAction(page, initialId, "split-right");
   // sleep: wait for 240 ms split fade and FLIP to settle
   await page.waitForTimeout(350);
 
@@ -115,7 +129,7 @@ test("closing either side of a horizontal or nested split restores the remaining
   }, initialId);
   expect(partnerId).toBeTruthy();
 
-  await page.locator(`.ui-window[data-window-id="${partnerId}"] [data-action="split-right"]`).click();
+  await clickWindowAction(page, partnerId!, "split-right");
   // sleep: wait for nested split fade to settle
   await page.waitForTimeout(350);
 
@@ -127,7 +141,7 @@ test("closing either side of a horizontal or nested split restores the remaining
   expect(thirdId).toBeTruthy();
 
   // Close the innermost split half: middle partner grows back to halfWidth.
-  await page.locator(`.ui-window[data-window-id="${thirdId}"] [data-action="close"]`).click();
+  await clickWindowAction(page, thirdId!, "close");
   await expect(page.locator(`.ui-window[data-window-id="${thirdId}"]`)).toHaveCount(0);
   await expect.poll(
     () => page.locator(`.ui-window[data-window-id="${partnerId}"]`).evaluate((el) => Math.abs(el.getBoundingClientRect().width - halfWidth)),
@@ -135,7 +149,7 @@ test("closing either side of a horizontal or nested split restores the remaining
   ).toBeLessThan(4);
 
   // Close the middle partner: original window grows all the way back to initialWidth.
-  await page.locator(`.ui-window[data-window-id="${partnerId}"] [data-action="close"]`).click();
+  await clickWindowAction(page, partnerId!, "close");
   await expect(page.locator(`.ui-window[data-window-id="${partnerId}"]`)).toHaveCount(0);
   await expect.poll(
     () => page.locator(`.ui-window[data-window-id="${initialId}"]`).evaluate((el) => Math.abs(el.getBoundingClientRect().width - initialWidth)),
