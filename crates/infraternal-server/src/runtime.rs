@@ -3545,11 +3545,8 @@ mod device_code_admission_tests {
                 .await
                 .unwrap();
         }
-        let admission = SourceAdmission::new(
-            auth.clone(),
-            true,
-            vec!["192.0.2.0/24".parse().unwrap()],
-        );
+        let admission =
+            SourceAdmission::new(auth.clone(), true, vec!["192.0.2.0/24".parse().unwrap()]);
         let app = auth::router(auth).layer(from_fn_with_state(admission.clone(), source_admission));
 
         // One unauthenticated source fills its per-source concurrency cap.
@@ -3642,8 +3639,7 @@ mod device_code_admission_tests {
                 net_index += 1;
             }
         }
-        let global_full =
-            browser_with_cookie(&app, "status", "203.0.113.99", Some(&second)).await;
+        let global_full = browser_with_cookie(&app, "status", "203.0.113.99", Some(&second)).await;
         assert_eq!(global_full.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(global_full.headers()[header::RETRY_AFTER], "1");
 
@@ -3656,6 +3652,108 @@ mod device_code_admission_tests {
                 .status(),
             StatusCode::OK
         );
+    }
+
+    /// Public setup, sign-in, unlock, recovery, and device-code actions stay on
+    /// their tight per-source 30/min or 10/min budgets even when carrying a live
+    /// unlocked browser session cookie (#631).
+    #[tokio::test]
+    async fn public_auth_actions_keep_tight_source_budgets_with_unlocked_session() {
+        const PUBLIC_CASES: [(&str, usize); 13] = [
+            ("setup-check", 30),
+            ("setup-start", 30),
+            ("registration-finish", 30),
+            ("login-start", 30),
+            ("login-finish", 30),
+            ("unlock-session", 30),
+            ("unlock-finish", 30),
+            ("recovery-start", 30),
+            ("recovery-resume", 30),
+            ("recovery-status", 30),
+            ("recovery-ready", 30),
+            ("device-start", 10),
+            ("device-redeem", 10),
+        ];
+
+        let auth = auth().await;
+        let now = 1_800_000_000_i64;
+        auth.set_test_http_time(now);
+        let session = "S".repeat(43);
+        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('owner','owner',1,'unused','owner','Owner')")
+            .execute(auth.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,'owner','test',?,?,1)")
+            .bind(auth::hash(&session))
+            .bind(now + 30 * 86_400)
+            .bind(now)
+            .execute(auth.pool())
+            .await
+            .unwrap();
+        let app = app_with_auth(auth);
+
+        for (index, &(action, limit)) in PUBLIC_CASES.iter().enumerate() {
+            // Give each table row its own IPv6 /48 so neither runtime buckets
+            // nor inner enclosing-network caps interfere across rows.
+            let source = format!("2001:db8:{:x}:1::1", 0x100 + index);
+            for attempt in 0..limit {
+                let response = browser_with_cookie(&app, action, &source, Some(&session)).await;
+                assert_ne!(
+                    response.status(),
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "{action}: request {attempt} of {limit} must be admitted"
+                );
+            }
+            let refused = browser_with_cookie(&app, action, &source, Some(&session)).await;
+            assert_eq!(
+                refused.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "{action}: request past {limit}/min must be throttled even with an unlocked session"
+            );
+            assert_eq!(refused.headers()[header::RETRY_AFTER], "60");
+            // Prove the cookie is still live and unlocked on an allow-listed session route.
+            assert_eq!(
+                browser_with_cookie(&app, "status", &source, Some(&session))
+                    .await
+                    .status(),
+                StatusCode::OK,
+                "{action}: allow-listed session route must remain admitted"
+            );
+        }
+
+        // Spending the public 30/min bucket anonymously immediately throttles all 30/min
+        // public routes even when the caller presents the live unlocked session cookie.
+        let spent_public = "203.0.113.41";
+        for _ in 0..30 {
+            assert_eq!(browser(&app, "status", spent_public).await, StatusCode::OK);
+        }
+        for &(action, limit) in &PUBLIC_CASES {
+            if limit == 30 {
+                let refused = browser_with_cookie(&app, action, spent_public, Some(&session)).await;
+                assert_eq!(
+                    refused.status(),
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "{action}: spent public source bucket must throttle unlocked session"
+                );
+            }
+        }
+        // Spending the 10/min device-code bucket anonymously throttles both device actions
+        // even with the live unlocked session cookie.
+        let spent_device = "203.0.113.42";
+        for _ in 0..10 {
+            assert_ne!(
+                browser(&app, "device-redeem", spent_device).await,
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+        for action in ["device-start", "device-redeem"] {
+            let refused = browser_with_cookie(&app, action, spent_device, Some(&session)).await;
+            assert_eq!(
+                refused.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "{action}: spent device source bucket must throttle unlocked session"
+            );
+        }
     }
 
     /// Missing or fabricated cookies share the original 30-request source budget.
