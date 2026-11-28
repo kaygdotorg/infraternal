@@ -41,7 +41,7 @@ describe("stagesOf", () => {
   });
 
   test("an unsupported host fails the system check, after sign-in", () => {
-    const failure = { kind: "unsupported" as const, message: "No user systemd.", log_tail: [] };
+    const failure = { kind: "unsupported" as const, message: "This account cannot run the infraternal agent in the background.", log_tail: [] };
     const states2 = states(event("check", { authentication: { method: "server-key" } }), event("failed", { failure }));
     expect(states2).toEqual(["done", "failed", "pending", "pending", "pending"]);
   });
@@ -291,8 +291,8 @@ test("takeover failures show the trusted manager and terminal messages unchanged
     [74, "Take over closed the terminals you confirmed, but could not confirm that the old infraternal agent was no longer in use. The old install's files were kept, and those terminals stay closed. Try again."],
     [75, "This install or its open terminals changed since you reviewed them, so no terminal was closed and the old install was left as it was found. Try again to review it before taking over."],
     [79, "A terminal you confirmed would not close, so Take over stopped. Some terminals may already be closed; any that closed stay closed. The old install was put back as it was. Try again."],
-    [80, "The host's service manager could not stop or update the old infraternal agent's service, so Take over stopped. No terminal was closed. The old install's files were kept. Try again."],
-    [81, "Take over closed the terminals you confirmed, but the host's service manager could not finish updating the old infraternal agent's service. The old install's files were kept, and those terminals stay closed. Try again."],
+    [80, "The earlier infraternal agent could not be stopped or updated, so Take over stopped. No terminal was closed. The earlier install's files were kept. Try again."],
+    [81, "Take over closed the terminals you confirmed, but the earlier infraternal agent could not finish updating. Its files were kept, and those terminals stay closed. Try again."],
   ] as const) {
     const failure: FailureDetail = { kind: exit_status >= 80 ? "install" : "unrecognized_install", message, exit_status, failed_step: "install", log_tail: [] };
     const guide = guideFor("fixture", failure);
@@ -306,8 +306,8 @@ test("takeover failures show the trusted manager and terminal messages unchanged
 /** #433 P3: cached clients discard exit_status, so the wire kind must remain truthful on its own. */
 test("manager failures without exit status have a generic setup headline and retain the cause", () => {
   for (const message of [
-    "The host's service manager could not stop or update the old infraternal agent's service, so Take over stopped. No terminal was closed. The old install's files were kept. Try again.",
-    "Take over closed the terminals you confirmed, but the host's service manager could not finish updating the old infraternal agent's service. The old install's files were kept, and those terminals stay closed. Try again.",
+    "The earlier infraternal agent could not be stopped or updated, so Take over stopped. No terminal was closed. The earlier install's files were kept. Try again.",
+    "Take over closed the terminals you confirmed, but the earlier infraternal agent could not finish updating. Its files were kept, and those terminals stay closed. Try again.",
   ]) {
     const failure: FailureDetail = { kind: "install", failed_step: "install", message, log_tail: [] };
     const guide = guideFor("fixture", failure);

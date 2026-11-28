@@ -56,8 +56,8 @@ pub static DESCRIPTOR: PluginDescriptor = PluginDescriptor {
         default_enabled: true,
     }],
     max_frame_len: 64 * 1024,
-    unavailable: br#"{"error":"SSH host provisioning is off"}"#,
-    unavailable_event: br#"{"error":"SSH host provisioning is off"}"#,
+    unavailable: br#"{"error":"Adding hosts over SSH is turned off."}"#,
+    unavailable_event: br#"{"error":"Adding hosts over SSH is turned off."}"#,
     id: "ssh",
     api: API_VERSION,
     // Provisioning streams use the component adapter's bounded event protocol.
@@ -131,7 +131,7 @@ pub static DESCRIPTOR: PluginDescriptor = PluginDescriptor {
         ),
         action(
             "ssh.up",
-            "Turn on SSH host provisioning",
+            "Enable adding hosts over SSH",
             &["Choose an existing node.", "Turn on its SSH component."],
             "ssh.empty",
             "ssh.status",
@@ -139,7 +139,7 @@ pub static DESCRIPTOR: PluginDescriptor = PluginDescriptor {
         ),
         action(
             "ssh.down",
-            "Turn off SSH host provisioning",
+            "Disable adding hosts over SSH",
             &[
                 "Choose the node's SSH component.",
                 "Wait for its host work and cleanup to finish.",

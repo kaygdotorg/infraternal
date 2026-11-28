@@ -2342,12 +2342,12 @@ fn earlier_attempt_refusal_names_its_cause_from_fixed_text() {
             .unwrap_err()
             .message
     };
-    assert!(parse("entry").contains("holds a file this version does not recognize"));
-    assert!(parse("receipt").contains("older or changed format"));
+    assert!(parse("entry").contains("has a file this version does not recognize"));
+    assert!(parse("receipt").contains("recovery information is from a different version"));
     // A token this version does not know never reaches the person verbatim.
     assert_eq!(
         parse("something-new"),
-        "The earlier setup journal has an unsupported or changed format. Host provisioning left it untouched."
+        "An earlier setup on this host has saved information this version cannot safely read. No changes were made."
     );
 }
 

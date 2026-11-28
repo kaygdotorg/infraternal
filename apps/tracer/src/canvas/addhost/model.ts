@@ -81,7 +81,7 @@ function installSentence(failure: FailureDetail): string {
   return [failure.message, ...failure.log_tail.filter((line) => !BOUNDARY_NOTES.some((note) => line.startsWith(note)))].join(" ");
 }
 /** Details lines that only mark where a command stopped; the page never repeats them. */
-const BOUNDARY_NOTES = ["Remote command returned", "The remote setup command returned"];
+const BOUNDARY_NOTES = ["Remote command returned", "The remote setup command returned", "The command on the host could not finish", "The SSH command did not finish", "The SSH connection could not be made"];
 
 /** The progress row's line for an install failure, by the step that stopped. */
 const SHORT_STEP_LINE: Record<NonNullable<FailureDetail["failed_step"]>, string> = {
@@ -197,8 +197,8 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
   };
   if (failure?.join_locally === "macos") return {
     title: `Add ${name} from the Mac`,
-    happened: "SSH sign-in worked, but Macs join from their own terminal.",
-    next: `Run infraternal up on ${name} to add it.`,
+    happened: "Macs join from their own terminal.",
+    next: `On ${name}, run:`,
     fix: "join-command", tone: "info",
   };
   switch (failure?.kind) {
@@ -234,7 +234,7 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
     case "unsupported": return {
       title: `${name} can't run the infraternal agent yet`,
       happened: "This host is missing something the infraternal agent needs.",
-      next: "Use a Linux host (Intel, AMD or ARM) with systemd, then add it again.",
+      next: "Use a Linux host that can run the infraternal agent as a background service, then try again.",
       fix: "none",
       tone: "danger",
     };
@@ -477,7 +477,7 @@ export function failureDiagnostics(failure: FailureDetail | undefined, guide: Gu
   if (!failure || failure.already_added) return [];
   const visible = `${guide.happened} ${guide.next}`;
   const evidence = [failure.kind !== "stale_previous_attempt" ? failure.message : "", ...failure.log_tail];
-  return [...new Set(evidence.filter((line) => line && !visible.includes(line)))];
+  return [...new Set(evidence.filter((line) => line && !visible.includes(line) && !BOUNDARY_NOTES.some((note) => line.startsWith(note)))];
 }
 
 /** Reuse the opening-time formatter across the terminal list without charging every row its own setup. */

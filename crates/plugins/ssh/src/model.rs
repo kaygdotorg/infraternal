@@ -505,11 +505,9 @@ impl Serialize for Failure {
 }
 
 impl Failure {
-    /// Explain how to enroll a Mac after its SSH system check succeeded.
+    /// Explain that a Mac must be enrolled from its own terminal.
     pub(crate) fn macos_join() -> Self {
-        let mut failure = Self::unsupported(
-            "The SSH system check found macOS. Installing over SSH requires Linux with systemd.",
-        );
+        let mut failure = Self::unsupported("Macs must be added from their own terminal.");
         failure.ids.get_or_insert_with(Box::default).macos_join = true;
         failure
     }
@@ -893,10 +891,10 @@ impl Failure {
             FailureKind::Unsupported => "unsupported",
             FailureKind::StalePreviousAttempt => "leftovers",
             FailureKind::SetupRunning => "setup-running",
-            FailureKind::Install if self.log_tail.contains(&"The SSH command channel failed.") => {
+            FailureKind::Install if self.log_tail.contains(&"The SSH command did not finish.") => {
                 "channel"
             }
-            FailureKind::Install if self.log_tail.contains(&"The SSH connection setup failed.") => {
+            FailureKind::Install if self.log_tail.contains(&"The SSH connection could not be made.") => {
                 "transport"
             }
             FailureKind::Install => "setup",
@@ -916,12 +914,12 @@ impl Failure {
             // Authentication completed and the command returned a status. Its
             // refusal is setup evidence, not a broken SSH command channel.
             self.log_tail
-                .retain(|line| *line != "The SSH command channel failed.");
-            "The remote setup command returned a failure status."
+                .retain(|line| *line != "The SSH command did not finish.");
+            "The command on the host could not finish."
         } else if channel {
-            "The SSH command channel failed."
+            "The SSH command did not finish."
         } else {
-            "The SSH connection setup failed."
+            "The SSH connection could not be made."
         };
         if !self.log_tail.contains(&boundary) {
             self.log_tail.push(boundary);
@@ -1014,7 +1012,7 @@ impl Failure {
             // ACTIVATE could not give the root agent binary an SELinux type
             // that systemd may start (#401).
             (Some(78), _) => {
-                self.message = "SELinux would not let systemd start the infraternal agent: setup could not mark its binary in /var/lib/infraternal/bin as a program (bin_t). Check the host's SELinux policy, then try again.";
+                self.message = "The host's security policy blocked the infraternal agent from starting. Check that policy, then try again.";
             }
             (Some(76), _) => self.message = SOCKET_PROBE_UNAVAILABLE,
             (Some(77), _) => self.message = SOCKET_PROBE_UNCERTAIN,
@@ -1135,7 +1133,7 @@ mod failure_serialization_tests {
         assert!(
             failure
                 .message
-                .starts_with("SELinux would not let systemd start")
+                .starts_with("The host's security policy blocked the infraternal agent")
         );
     }
 

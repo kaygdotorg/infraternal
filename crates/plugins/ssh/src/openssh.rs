@@ -254,12 +254,12 @@ pub(crate) async fn effective_destination(
     .await?;
     if !configuration.success {
         return Err(Failure::unsupported(
-            "The SSH configuration cannot be used for bootstrap.",
+            "The saved SSH settings could not be used to add this host.",
         ));
     }
     PublicSshConfiguration::parse(destination, &configuration.stdout).ok_or_else(|| {
         Failure::unsupported(
-            "SSH proxies or invalid effective addresses are unsupported by bootstrap.",
+            "This SSH proxy or address cannot be used to add the host.",
         )
     })
 }
@@ -500,7 +500,7 @@ pub fn classify(stderr: &[u8], ssh_failure: bool, mesh: MeshEvidence) -> Failure
             "This host couldn't find an account with that user name.",
         )
     } else if !ssh_failure {
-        Failure::install("The remote bootstrap command failed.")
+        Failure::install("The command on the host could not finish.")
     } else if text.lines().any(|line| {
         line.trim() == "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @"
             || line.trim() == "REMOTE HOST IDENTIFICATION HAS CHANGED"
@@ -534,7 +534,7 @@ pub fn classify(stderr: &[u8], ssh_failure: bool, mesh: MeshEvidence) -> Failure
             "The SSH host could not be reached.",
         )
     } else {
-        Failure::install("The remote bootstrap command failed.")
+        Failure::install("The command on the host could not finish.")
     };
     if ssh_failure {
         if let Some(reason) = connection_diagnostics::dial_reason(&text)
@@ -560,7 +560,7 @@ pub fn classify(stderr: &[u8], ssh_failure: bool, mesh: MeshEvidence) -> Failure
         }
         FailureKind::Unreachable => "OpenSSH could not establish the connection.",
         FailureKind::NoAccount => "The host's SSH server couldn't find that account.",
-        _ => "Remote command returned a failure status; raw output was withheld.",
+        _ => "The command on the host could not finish. Additional output was hidden.",
     });
     // Copy only canonical public error lines, never arbitrary remote bytes.
     // Even a compromised banner can select a category but cannot inject secrets.
@@ -638,7 +638,7 @@ mod tests {
     fn only_trusted_setup_scripts_retain_bounded_child_stderr() {
         let marker = b"private setup output";
         let setup = capture_setup_stderr(
-            Failure::install("The remote bootstrap command failed."),
+            Failure::install("The command on the host could not finish."),
             "# INFRATERNAL_SETUP_STEPS_V1\ncommand",
             marker,
         );
@@ -652,7 +652,7 @@ mod tests {
         assert_eq!(ordinary.captured_setup_stderr(), None);
 
         let oversized = capture_setup_stderr(
-            Failure::install("The remote bootstrap command failed."),
+            Failure::install("The command on the host could not finish."),
             "# INFRATERNAL_TRANSFER_SETUP_V1\ncommand",
             &[b'x'; 9 * 1024],
         );

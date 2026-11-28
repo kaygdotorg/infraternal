@@ -501,7 +501,7 @@ impl Bootstrap {
         };
         let result = tokio::select! {
             biased;
-            _ = enabled.changed() => Err(Failure::install("SSH host provisioning is off.")),
+            _ = enabled.changed() => Err(Failure::install("Adding hosts over SSH is turned off.")),
             _ = self.backend.authority_cancelled(&authority) => Err(Failure::unsupported("The setup request is no longer authorized.")),
             _ = self.backend.setup_cancelled(host) => Err(Failure::unsupported("The host setup is no longer authorized.")),
             result = work => result,
@@ -665,7 +665,7 @@ impl Bootstrap {
     ) -> Result<Batch, Failure> {
         if session.expose().is_empty() || session.expose().len() > 512 {
             return Err(Failure::unsupported(
-                "The bootstrap session is unavailable.",
+                "The host setup session is unavailable.",
             ));
         }
         self.start_authority(
@@ -692,7 +692,7 @@ impl Bootstrap {
         targets: Vec<Target>,
     ) -> Result<Batch, Failure> {
         if !valid_api_key_hash(&key_hash) {
-            return Err(Failure::unsupported("The bootstrap key is unavailable."));
+            return Err(Failure::unsupported("The access key is unavailable."));
         }
         self.start_authority(
             Authority {
@@ -720,7 +720,7 @@ impl Bootstrap {
     ) -> Result<Batch, Failure> {
         if session.expose().is_empty() || session.expose().len() > 512 {
             return Err(Failure::unsupported(
-                "The bootstrap session is unavailable.",
+                "The host setup session is unavailable.",
             ));
         }
         self.start_authority(
@@ -783,12 +783,12 @@ impl Bootstrap {
                 || private.insert(input.target, input.auth).is_some()
             {
                 return Err(Failure::unsupported(
-                    "One-use credentials need unique selected targets.",
+                    "Provide sign-in details once for each selected host.",
                 ));
             }
         }
         let permit = self.batches.clone().try_acquire_owned().map_err(|_| {
-            Failure::install("Too many bootstrap batches are running. Try again shortly.")
+            Failure::install("Too many host setup requests are running. Try again shortly.")
         })?;
         let (changed, _) = watch::channel(0);
         let (cancel, _) = watch::channel(false);
@@ -825,7 +825,7 @@ impl Bootstrap {
         auth_once: Option<OneUseAuth>,
     ) -> Result<(), Failure> {
         if *batch.cancel.borrow() {
-            return Err(Failure::install("The host setup batch has stopped."));
+            return Err(Failure::install("This host setup request has stopped."));
         }
         let activity = self.activity().map_err(Failure::install)?;
         if let Some(material) = &auth_once {
@@ -835,7 +835,7 @@ impl Bootstrap {
             let mut states = lock(&batch.states);
             let state = states
                 .get_mut(id)
-                .ok_or_else(|| Failure::unsupported("This host is not in the batch."))?;
+                .ok_or_else(|| Failure::unsupported("This host is not part of this setup request."))?;
             if state.running || state.attempt > 0 && !state.failed || state.attempt >= 8 {
                 return Err(Failure::unsupported(
                     "Only failed hosts can be retried, up to eight attempts.",
@@ -891,11 +891,11 @@ impl Bootstrap {
                 permit = async {
                     if let Some(limit) = queue_limit {
                         match tokio::time::timeout(limit, self.concurrency.clone().acquire_owned()).await {
-                            Ok(permit) => permit.map_err(|_| Failure::install("Bootstrap is shutting down.")),
-                            Err(_) => Err(Failure::unsupported("Queued SSH credentials expired. Retry with fresh material.")),
+                            Ok(permit) => permit.map_err(|_| Failure::install("Host setup is stopping. Try again shortly.")),
+                            Err(_) => Err(Failure::unsupported("Sign-in details expired while waiting. Try again.")),
                         }
                     } else {
-                        self.concurrency.clone().acquire_owned().await.map_err(|_| Failure::install("Bootstrap is shutting down."))
+                        self.concurrency.clone().acquire_owned().await.map_err(|_| Failure::install("Host setup is stopping. Try again shortly."))
                     }
                 } => permit,
             }
@@ -1113,7 +1113,7 @@ impl Bootstrap {
                 .await
                 .map_err(|_| {
                     Failure::unsupported(
-                        "Queued SSH credentials expired. Retry with fresh material.",
+                        "Sign-in details expired while waiting. Try again.",
                     )
                 })??
         } else {
@@ -1124,7 +1124,7 @@ impl Bootstrap {
         if let Some(material) = auth_once {
             let Credentials::Automatic(base) = resolved.credentials else {
                 return Err(Failure::unsupported(
-                    "One-use credentials need automatic authentication.",
+                    "This retry needs a saved sign-in method.",
                 ));
             };
             resolved.credentials = Credentials::Automatic(material.layer(base));
@@ -1603,7 +1603,7 @@ impl Bootstrap {
                 resources.installation =
                     Some(Installation::new_pending(session.clone(), target, host)?);
                 let transaction = resources.installation.as_ref().ok_or_else(|| {
-                    Failure::install("The installation transaction is unavailable.")
+                    Failure::install("The installation details are unavailable.")
                 })?;
                 let digest = transaction.prepare_join_key(&binary, origin).await?;
                 staged_payload = Some((session_binary, full_binary));
@@ -1682,7 +1682,7 @@ impl Bootstrap {
             let transaction = resources
                 .installation
                 .as_ref()
-                .ok_or_else(|| Failure::install("The installation transaction is unavailable."))?;
+                .ok_or_else(|| Failure::install("The installation details are unavailable."))?;
             emit(
                 batch,
                 target,
@@ -1914,7 +1914,7 @@ impl Bootstrap {
                             self.backend.terminal_canary(authority, host).await?;
                         }
                         release.send(()).map_err(|()| {
-                            Failure::install("The host commit command ended before terminal proof.")
+                            Failure::install("Host setup ended before the terminal could be checked.")
                         })
                     },
                     installation.commit_after(approved, commit_timeout),
@@ -1966,20 +1966,20 @@ impl Bootstrap {
         let _activity = self.activity().map_err(Failure::install)?;
         let mut enabled = self.enabled_changes();
         if !*enabled.borrow() {
-            return Err(Failure::install("SSH host provisioning is off."));
+            return Err(Failure::install("Adding hosts over SSH is turned off."));
         }
         tokio::select! {
             biased;
-            _ = enabled.changed() => Err(Failure::install("SSH host provisioning is off.")),
+            _ = enabled.changed() => Err(Failure::install("Adding hosts over SSH is turned off.")),
             result = async {
         if batch.inner.authority.owner != owner || *batch.inner.cancel.borrow() {
-            return Err(Failure::unsupported("The bootstrap batch is unavailable."));
+            return Err(Failure::unsupported("This host setup request is unavailable."));
         }
         let target = {
             let states = lock(&batch.inner.states);
             let state = states
                 .get(id)
-                .ok_or_else(|| Failure::unsupported("This host is not in the batch."))?;
+                .ok_or_else(|| Failure::unsupported("This host is not part of this setup request."))?;
             let failure = state.last_failure.as_ref().ok_or_else(|| {
                 Failure::unsupported("Retry the host check before confirming trust.")
             })?;
@@ -2030,28 +2030,28 @@ impl Bootstrap {
     ) -> Result<(), Failure> {
         let _activity = self.activity().map_err(Failure::install)?;
         if batch.inner.authority.owner != owner || *batch.inner.cancel.borrow() {
-            return Err(Failure::unsupported("The host setup batch is unavailable."));
+            return Err(Failure::unsupported("This host setup request is unavailable."));
         }
         let mut states = lock(&batch.inner.states);
         let state = states
             .get_mut(id)
-            .ok_or_else(|| Failure::unsupported("This host is not in the batch."))?;
+            .ok_or_else(|| Failure::unsupported("This host is not part of this setup request."))?;
         if !state.running
             || state.start_fresh.as_ref().is_none_or(|pending| {
                 pending.challenge != challenge && pending.skip != Some(challenge)
             })
         {
             return Err(Failure::unsupported(
-                "This earlier setup observation is no longer available. Retry the host check.",
+                "The earlier setup check is no longer available. Check this host again.",
             ));
         }
         let pending = state
             .start_fresh
             .take()
-            .ok_or_else(|| Failure::unsupported("This host is not waiting to start fresh."))?;
+            .ok_or_else(|| Failure::unsupported("This host is no longer waiting for you to start fresh."))?;
         let confirmed = pending.challenge == challenge;
         pending.resume.send(confirmed).map_err(|_| {
-            Failure::unsupported("This host setup observation expired. Retry the host check.")
+            Failure::unsupported("The host check expired. Check this host again.")
         })
     }
 
@@ -2184,7 +2184,7 @@ impl Bootstrap {
             let held = resources.slot.take().is_some();
             tokio::time::timeout(CONFIRMATION_WAIT, async {
                 let confirmed = resumed.await.map_err(|_| {
-                    Failure::install("Host provisioning stopped while waiting to start fresh.")
+                    Failure::install("Host setup stopped while waiting to start fresh.")
                 })?;
                 if held {
                     resources.slot = Some(
@@ -2192,7 +2192,7 @@ impl Bootstrap {
                             .clone()
                             .acquire_owned()
                             .await
-                            .map_err(|_| Failure::install("Bootstrap is shutting down."))?,
+                            .map_err(|_| Failure::install("Host setup is stopping. Try again shortly."))?,
                     );
                 }
                 Ok::<_, Failure>(confirmed)
@@ -2558,7 +2558,7 @@ impl Bootstrap {
     /// Refuses a foreign batch owner, unknown/running/successful host or excessive attempts.
     pub fn retry(&self, batch: &Batch, owner: &str, id: &str) -> Result<(), Failure> {
         if batch.inner.authority.owner != owner || *batch.inner.cancel.borrow() {
-            return Err(Failure::unsupported("The bootstrap batch is unavailable."));
+            return Err(Failure::unsupported("This host setup request is unavailable."));
         }
         self.retry_with_auth(batch, owner, id, None)
     }
@@ -2574,7 +2574,7 @@ impl Bootstrap {
         auth_once: Option<OneUseAuth>,
     ) -> Result<(), Failure> {
         if batch.inner.authority.owner != owner || *batch.inner.cancel.borrow() {
-            return Err(Failure::unsupported("The bootstrap batch is unavailable."));
+            return Err(Failure::unsupported("This host setup request is unavailable."));
         }
         self.schedule(batch.inner.clone(), id, auth_once)
     }

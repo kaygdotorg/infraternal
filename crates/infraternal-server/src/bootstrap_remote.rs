@@ -95,7 +95,7 @@ impl RemoteBackend {
             Ok(())
         } else {
             Err(Failure::unsupported(
-                "The bootstrap session is no longer authorized.",
+                "This host setup session is no longer authorized.",
             ))
         }
     }
@@ -671,7 +671,7 @@ impl Backend for RemoteBackend {
                 .await
                 .map_err(|_| unavailable())?
                 .ok_or_else(|| {
-                    Failure::install("The host's SSH-proved key is unavailable; retry add-host.")
+                    Failure::install("The saved SSH key for this host is unavailable. Try adding the host again.")
                 })?;
             let request = InvitationRequest {
                 host_id: host,

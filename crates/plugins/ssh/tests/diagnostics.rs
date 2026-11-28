@@ -239,7 +239,7 @@ fn every_failed_step_names_the_step_and_a_next_action() {
         InstallStep::Join,
         InstallStep::Start,
     ] {
-        let failure = Failure::install("The remote bootstrap command failed.").at(step);
+        let failure = Failure::install("The command on the host could not finish.").at(step);
         assert!(
             failure.message.contains("Check") || failure.message.contains("Try"),
             "{}",
@@ -269,11 +269,11 @@ fn bootstrap_status_mapping_covers_each_step_and_approved_mode() {
             InstallStep::Start,
         ] {
             for status in [71, 72, 73, 1, 126, 255] {
-                let mut failure = Failure::install("The remote bootstrap command failed.");
+                let mut failure = Failure::install("The command on the host could not finish.");
                 failure.exit_status = Some(status);
                 failure
                     .log_tail
-                    .push("Remote command returned a failure status; raw output was withheld.");
+                    .push("The command on the host could not finish. Additional output was hidden.");
                 let failure = failure.at(step).in_mode(mode);
                 let public = serde_json::to_value(&failure).unwrap();
                 assert_eq!(public["exit_status"], status);
@@ -372,7 +372,7 @@ fn failure_diagnostics_distinguish_auth_trust_transport_and_channel_without_raw_
     assert!(
         !command
             .log_tail
-            .contains(&"The SSH command channel failed.")
+            .contains(&"The SSH command did not finish.")
     );
     assert!(
         !serde_json::to_string(&command)
@@ -410,7 +410,7 @@ fn script_status_diagnostics_are_honest_for_all_nonzero_codes() {
         assert!(
             !failure
                 .log_tail
-                .contains(&"The SSH command channel failed.")
+                .contains(&"The SSH command did not finish.")
         );
         assert_eq!(failure.exit_status, Some(status));
     }

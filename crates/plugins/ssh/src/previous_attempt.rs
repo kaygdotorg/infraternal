@@ -489,11 +489,11 @@ pub const TAKEOVER_CLOSE_UNFINISHED: &str = "A terminal you confirmed would not 
 
 /// A service-manager operation failed before Take over closed any terminal (host exit 80, #433 P3).
 /// Unlike 73, this status is not evidence of an unexpected holder.
-pub const TAKEOVER_MANAGER_FAILED: &str = "The host's service manager could not stop or update the old infraternal agent's service, so Take over stopped. No terminal was closed. The old install's files were kept. Try again.";
+pub const TAKEOVER_MANAGER_FAILED: &str = "The earlier infraternal agent could not be stopped or updated, so Take over stopped. No terminal was closed. The earlier install's files were kept. Try again.";
 
 /// Disabling the old service or reloading the manager failed after every confirmed terminal stopped
 /// (host exit 81, #433 P3). Closed terminals cannot be reopened by restoring the install.
-pub const TAKEOVER_MANAGER_FAILED_AFTER_CLOSE: &str = "Take over closed the terminals you confirmed, but the host's service manager could not finish updating the old infraternal agent's service. The old install's files were kept, and those terminals stay closed. Try again.";
+pub const TAKEOVER_MANAGER_FAILED_AFTER_CLOSE: &str = "Take over closed the terminals you confirmed, but the earlier infraternal agent could not finish updating. Its files were kept, and those terminals stay closed. Try again.";
 
 /// The refusal when the install or its terminals changed between review and confirmation (host exit
 /// 75). Every 75 happens before any terminal is closed (#433 P2).
@@ -1576,7 +1576,7 @@ pub fn classify(mut error: Failure) -> Failure {
         }
         Some(75) => REFUSED_MESSAGE,
         Some(71 | 72) => {
-            "Host provisioning cannot safely remove these leftovers because their ownership is not proven."
+            "This setup cannot safely remove these files because it cannot verify who owns them."
         }
         Some(76) => crate::model::SOCKET_PROBE_UNAVAILABLE,
         Some(77) => crate::model::SOCKET_PROBE_UNCERTAIN,
@@ -1585,50 +1585,50 @@ pub fn classify(mut error: Failure) -> Failure {
     error.log_tail.clear();
     error
 }
-const REFUSED_MESSAGE: &str = "The earlier setup journal has an unsupported or changed format. Host provisioning left it untouched.";
+const REFUSED_MESSAGE: &str = "An earlier setup on this host has saved information this version cannot safely read. No changes were made.";
 
 /// Map the check's fixed cause token to trusted text; the host never supplies prose (#305).
 /// An unknown token keeps the generic refusal rather than echoing remote bytes.
 fn refusal_message(cause: &str) -> &'static str {
     match cause {
         "entry" => {
-            "The earlier setup lock holds a file this version does not recognize. Host provisioning left it untouched."
+            "An earlier setup has a file this version does not recognize. No changes were made."
         }
         "kind" => {
-            "The earlier setup journal records a setup kind this version does not recognize. Host provisioning left it untouched."
+            "An earlier setup has a type this version does not recognize. No changes were made."
         }
         "transaction" => {
-            "The earlier setup lock and its journal name different setup attempts. Host provisioning left them untouched."
+            "The earlier setup records do not match. No changes were made."
         }
         "lease" => {
-            "The earlier setup lease record is malformed. Host provisioning left it untouched."
+            "The earlier setup record is damaged. No changes were made."
         }
         "marker" => {
-            "The earlier setup journal's progress markers contradict each other. Host provisioning left it untouched."
+            "The earlier setup records disagree about its progress. No changes were made."
         }
         "cache" => {
-            "The earlier setup's payload cache has an unrecognized owner record. Host provisioning left it untouched."
+            "The earlier setup has downloaded files whose owner is unclear. No changes were made."
         }
         "owner" => {
-            "The setup directory's owner record is malformed or names another host. Host provisioning left it untouched."
+            "The setup folder belongs to an unexpected account or host. No changes were made."
         }
         "receipt" => {
-            "The earlier setup's rollback receipt has an older or changed format. Host provisioning left it untouched."
+            "The earlier setup's recovery information is from a different version. No changes were made."
         }
         "identity" => {
-            "The setup directory was replaced after the earlier setup recorded it. Host provisioning left it untouched."
+            "The setup folder changed after the earlier attempt recorded it. No changes were made."
         }
         "unit" => {
-            "The earlier infraternal agent's service unit is enabled for an unrecognized target. Host provisioning left it untouched."
+            "The earlier infraternal agent's service is set to start a program this setup does not recognize. No changes were made."
         }
         "size" => {
-            "The earlier setup left more files, sockets or processes than host provisioning inspects. Host provisioning left it untouched."
+            "The earlier setup left more files or running programs than this check can safely inspect. No changes were made."
         }
         "aside" => {
-            "Several earlier installs are set aside beside the setup directory, so it is unclear which to put back. Host provisioning left them untouched."
+            "Several earlier installs are saved beside the setup folder, so it is unclear which to restore. No changes were made."
         }
         "id" => {
-            "The earlier setup journal has a malformed host, transaction or session id. Host provisioning left it untouched."
+            "The earlier setup's saved host or progress details are damaged. No changes were made."
         }
         "tool" => {
             "This host lacks /proc or find, or its setup path contains shell pattern characters, so the earlier setup cannot be inspected safely."
@@ -1978,7 +1978,7 @@ mod tests {
         assert!(TAKEOVER_MANAGER_FAILED.contains("No terminal was closed"));
         assert!(TAKEOVER_MANAGER_FAILED_AFTER_CLOSE.contains("those terminals stay closed"));
         for text in [TAKEOVER_MANAGER_FAILED, TAKEOVER_MANAGER_FAILED_AFTER_CLOSE] {
-            assert!(text.contains("service manager"));
+            assert!(text.contains("could not be stopped or updated"));
             assert!(!text.contains("something else"));
             assert!(!text.contains("still open"));
         }
