@@ -6,6 +6,7 @@ mod common;
 use infraternal_plugin_ssh::probe::{CHECK_SCRIPT, Check};
 use std::os::unix::fs::PermissionsExt;
 
+/// Confirm the read-only probe never asks for private service-manager state.
 #[test]
 fn manager_availability_does_not_request_its_private_environment() {
     let parent = common::scratch();
@@ -30,25 +31,24 @@ fn manager_availability_does_not_request_its_private_environment() {
     assert!(Check::parse(&output.stdout).unwrap().user_systemd);
 }
 
-/// The real Alpine probe is canonical, but unsupported init needs an actionable explanation.
+/// An unsupported host should say why SSH enrollment stopped and where to try next.
 #[test]
-fn breakit2_no_systemd_names_the_required_manager() {
+fn unsupported_init_says_what_to_try_next() {
     let alpine = b"INFRATERNAL_CHECK_V1\nLinux\nx86_64\nother\n1101\nno\nno\nno\nno\n";
     let refusal = Check::parse(alpine).unwrap_err();
     assert!(
-        refusal.message.contains("systemd"),
-        "a canonical unsupported-init record must name the required manager: {}",
+        refusal.message.contains("Add a supported Linux machine instead."),
+        "a canonical unsupported host should name the next step: {}",
         refusal.message
     );
 }
 
-/// Startup output and a shell that exits before the command must remain refused,
-/// with a useful next step instead of silently accepting banner text.
+/// Startup output and a shell that exits before the command should explain why the check stopped.
 #[test]
-fn shell_startup_refusal_names_an_interactive_only_remedy() {
+fn shell_startup_refusal_explains_the_missing_check_result() {
     for record in [b"".as_slice(), b"public startup greeting\nINFRATERNAL_CHECK_V1\nLinux\nx86_64\nsystemd\n1101\nno\nyes\nyes\nno\n".as_slice()] {
         let refused = Check::parse(record).unwrap_err();
-        assert!(refused.message.contains("interactive"));
+        assert!(refused.message.contains("SSH shell does not print messages when it starts"));
         assert!(!refused.message.contains("public startup greeting"));
     }
 }

@@ -233,6 +233,7 @@ impl Session {
     }
 }
 
+/// Resolve the destination OpenSSH will actually use without returning private configuration.
 pub(crate) async fn effective_destination(
     ssh: &std::path::Path,
     destination: &Destination,
@@ -634,6 +635,7 @@ mod tests {
         );
     }
 
+    /// Keep bounded child output only for the signed setup script allowed to provide it.
     #[test]
     fn only_trusted_setup_scripts_retain_bounded_child_stderr() {
         let marker = b"private setup output";

@@ -880,6 +880,7 @@ export class Wizard {
   }
 
   // ── Failure, host key, choose a method, install ────────────────────────────
+  /** Explain the fixed reason the host stopped without repeating the card's summary. */
   private detailsOf(job: Job): string {
     const failure = job.view.failure;
     if (failure?.join_locally === "macos") return `Step: checking the system. ${job.entry.label} runs macOS; adding over SSH works for Linux machines.`;

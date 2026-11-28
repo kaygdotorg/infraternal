@@ -229,6 +229,7 @@ fn failed_join_retains_only_the_allowlisted_host_dns_error() {
     );
 }
 
+/// Keep each failed install step tied to its next action in plain language.
 #[test]
 fn every_failed_step_names_the_step_and_a_next_action() {
     use infraternal_plugin_ssh::model::{Failure, InstallStep};
@@ -285,8 +286,14 @@ fn bootstrap_status_mapping_covers_each_step_and_approved_mode() {
                 };
                 // Only a staging refusal (71) names where it looked, in Details (#394).
                 if status == 71 && !matches!(step, InstallStep::Join) {
-                    assert_eq!(failure.log_tail, vec![setup_location(mode)]);
-                    assert!(failure.log_tail[0].ends_with(path));
+                    assert_eq!(
+                        failure.log_tail,
+                        vec![
+                            "The command on the host could not finish. Additional output was hidden.",
+                            setup_location(mode)
+                        ]
+                    );
+                    assert!(failure.log_tail[1].ends_with(path));
                 } else {
                     assert_eq!(failure.log_tail, Vec::<&str>::new());
                 }
@@ -350,6 +357,7 @@ fn status_mapping_preserves_authentication_and_missing_payload_classification() 
     );
 }
 
+/// Keep diagnostic categories stable while never exposing raw host output.
 #[test]
 fn failure_diagnostics_distinguish_auth_trust_transport_and_channel_without_raw_text() {
     use infraternal_plugin_ssh::model::{Failure, FailureKind, InstallStep};

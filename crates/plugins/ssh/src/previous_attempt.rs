@@ -1585,6 +1585,7 @@ pub fn classify(mut error: Failure) -> Failure {
     error.log_tail.clear();
     error
 }
+/// The safe fallback shown when an earlier setup record has an unknown refusal reason.
 const REFUSED_MESSAGE: &str = "An earlier setup on this host has saved information this version cannot safely read. No changes were made.";
 
 /// Map the check's fixed cause token to trusted text; the host never supplies prose (#305).
@@ -1978,10 +1979,11 @@ mod tests {
         assert!(TAKEOVER_MANAGER_FAILED.contains("No terminal was closed"));
         assert!(TAKEOVER_MANAGER_FAILED_AFTER_CLOSE.contains("those terminals stay closed"));
         for text in [TAKEOVER_MANAGER_FAILED, TAKEOVER_MANAGER_FAILED_AFTER_CLOSE] {
-            assert!(text.contains("could not be stopped or updated"));
             assert!(!text.contains("something else"));
             assert!(!text.contains("still open"));
         }
+        assert!(TAKEOVER_MANAGER_FAILED.contains("could not be stopped or updated"));
+        assert!(TAKEOVER_MANAGER_FAILED_AFTER_CLOSE.contains("could not finish updating"));
     }
 
     /// A set-aside install's record offers Put it back, and names which restore

@@ -736,6 +736,7 @@ impl Bootstrap {
         )
     }
 
+    /// Validate the selected hosts and begin one authorized setup batch.
     fn start_authority(
         &self,
         authority: Authority,
@@ -818,6 +819,7 @@ impl Bootstrap {
         Ok(batch)
     }
 
+    /// Start or retry one host after checking the batch and its one-use credential.
     fn schedule(
         &self,
         batch: Arc<BatchInner>,
@@ -833,9 +835,9 @@ impl Bootstrap {
         }
         let (target, attempt) = {
             let mut states = lock(&batch.states);
-            let state = states
-                .get_mut(id)
-                .ok_or_else(|| Failure::unsupported("This host is not part of this setup request."))?;
+            let state = states.get_mut(id).ok_or_else(|| {
+                Failure::unsupported("This host is not part of this setup request.")
+            })?;
             if state.running || state.attempt > 0 && !state.failed || state.attempt >= 8 {
                 return Err(Failure::unsupported(
                     "Only failed hosts can be retried, up to eight attempts.",

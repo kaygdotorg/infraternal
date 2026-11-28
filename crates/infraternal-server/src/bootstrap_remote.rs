@@ -89,6 +89,7 @@ impl Drop for Unpublished<'_> {
     }
 }
 impl RemoteBackend {
+    /// Recheck the signed-in owner's setup session before using its remote authority.
     async fn authorize(&self, authority: &Authority) -> Result<(), Failure> {
         let auth = self.base.auth.as_ref().ok_or_else(unavailable)?;
         if super::authorize_authority(auth, authority).await {

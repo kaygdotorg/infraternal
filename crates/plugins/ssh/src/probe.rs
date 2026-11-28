@@ -113,7 +113,7 @@ impl Check {
         match *init {
             "systemd" => Ok(check),
             "other" => Err(Failure::unsupported(
-                "This machine cannot run the infraternal agent as a background service. You can still add it for SSH access.",
+                "This machine can't keep the infraternal agent running in the background, so it can't be added over SSH. Add a supported Linux machine instead.",
             )),
             _ => Err(invalid()),
         }
@@ -128,7 +128,7 @@ impl Check {
                 "Choose a non-root SSH account to install the infraternal agent for that account.",
             )),
             InstallMode::Rootless if !self.user_systemd => Err(Failure::unsupported(
-                "This account cannot run the infraternal agent in the background.",
+                "This account can't keep the infraternal agent running after you sign out. Use another Linux account that can run background services.",
             )),
             InstallMode::Root if self.uid != 0 && !self.sudo => Err(Failure::unsupported(
                 "Use a root SSH account or allow this account to install software for all users.",

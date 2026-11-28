@@ -215,7 +215,7 @@ async fn steps_behave_like_ssh_commands() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// The server reports a missing system manager and never starts an install step.
+/// Refuse root promotion before any install step when the host service cannot run.
 #[tokio::test]
 async fn an_unavailable_guard_refuses_root_promotion_before_steps() {
     let dir = scratch("no-guard");
@@ -236,14 +236,14 @@ async fn an_unavailable_guard_refuses_root_promotion_before_steps() {
         .run(&format!("touch '{}'", marker.display()), Input::Empty)
         .await
         .is_err();
-    let systemd_refusal = armed
+    let service_refusal = armed
         .as_ref()
         .err()
-        .is_some_and(|failure| failure.to_string().contains("systemd system manager"));
+        .is_some_and(|failure| failure.to_string().contains("system service"));
 
     assert!(
-        systemd_refusal && step_failed && !marker.exists(),
-        "systemd_refusal={systemd_refusal}, step_failed={step_failed}, step_ran={}",
+        service_refusal && step_failed && !marker.exists(),
+        "service_refusal={service_refusal}, step_failed={step_failed}, step_ran={}",
         marker.exists()
     );
     session.close();
