@@ -2427,12 +2427,7 @@ mod tests {
                 .expect("table handle")
         };
         let original_handle = handle(&table_json(&nft, TABLE));
-        let template = config
-            .peers
-            .values()
-            .next()
-            .expect("template peer")
-            .clone();
+        let template = config.peers.values().next().expect("template peer").clone();
         // Add 1,600 peers (1,600 IPv4 + 1,600 IPv6 elements > 60 KiB datagram bound).
         for index in 10_u16..1_610 {
             let mut peer = template.clone();

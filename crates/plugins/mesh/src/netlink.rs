@@ -756,9 +756,14 @@ mod tests {
         // Wrong sender PID or missing sender.
         let mut pending: BTreeSet<u32> = [2].into_iter().collect();
         assert_eq!(
-            process_batch_reply(Some(NetlinkAddr::new(42, 0)), &ack(2), 64 * 1024, &mut pending)
-                .unwrap_err()
-                .kind(),
+            process_batch_reply(
+                Some(NetlinkAddr::new(42, 0)),
+                &ack(2),
+                64 * 1024,
+                &mut pending
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidData
         );
         assert_eq!(

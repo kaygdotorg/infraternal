@@ -185,10 +185,7 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         assert_eq!(
-            oversized
-                .apply()
-                .expect_err("apply past 60 KiB")
-                .kind(),
+            oversized.apply().expect_err("apply past 60 KiB").kind(),
             io::ErrorKind::InvalidInput
         );
     }
