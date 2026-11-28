@@ -2405,6 +2405,64 @@ mod tests {
         assert!(table.contains(&format!("\"{added4}\"")));
         assert!(table.contains(&format!("\"{added6}\"")));
     }
+
+    /// A peer-address delta larger than the 60 KiB netlink datagram bound falls back cleanly to a
+    /// full `nft -f -` table replacement with exact set contents (#260 J1357 P2).
+    #[test]
+    #[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN."]
+    fn oversized_guard_element_batch_falls_back_to_full_replacement() {
+        let _nft_override = crate::host_firewall::NftTestPathOverride::with_fixed_nft_fixture();
+        let nft = super::nft().expect("fixed root-owned nft path");
+        let mut firewall =
+            Firewall::for_node(Some(Backend::Nft), crate::gotatun_node::EngineKind::GotaTun);
+        let mut config = config();
+        let ingress = infraternal_mesh::proxy_ports::MeshProxyIngress::default();
+        firewall
+            .install_kernel_guard(&config, &[], &ingress)
+            .expect("initial guard install");
+        let handle = |objects: &[serde_json::Value]| {
+            objects
+                .iter()
+                .find_map(|item| item.get("table")?.get("handle")?.as_u64())
+                .expect("table handle")
+        };
+        let original_handle = handle(&table_json(&nft, TABLE));
+        let template = config
+            .peers
+            .values()
+            .next()
+            .expect("template peer")
+            .clone();
+        // Add 1,600 peers (1,600 IPv4 + 1,600 IPv6 elements > 60 KiB datagram bound).
+        for index in 10_u16..1_610 {
+            let mut peer = template.clone();
+            let [hi, lo] = index.to_be_bytes();
+            let mut key = [0_u8; 32];
+            key[0] = hi.wrapping_add(17);
+            key[1] = lo;
+            peer.peer.key = PublicKey(key);
+            peer.peer.addresses = Addresses {
+                ipv4: std::net::Ipv4Addr::new(10, 254, hi + 1, lo),
+                ipv6: std::net::Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 2, index),
+            };
+            config.peers.insert(NodeId(u64::from(index) + 100), peer);
+        }
+        config.version += 1;
+        firewall
+            .install_kernel_guard(&config, &[], &ingress)
+            .expect("oversized batch falls back to full nft replacement");
+        let replaced = table_json(&nft, TABLE);
+        assert_ne!(
+            handle(&replaced),
+            original_handle,
+            "oversized delta must replace the table via nft -f -"
+        );
+        let text = serde_json::to_string(&replaced).expect("table JSON");
+        assert!(text.contains("\"10.254.1.10\""));
+        assert!(text.contains("\"fd01::2:a\""));
+        assert!(text.contains("\"10.254.7.73\""));
+        assert!(text.contains("\"fd01::2:649\""));
+    }
     /// First adoption replaces an unmarked product-owned mesh table safely.
     #[test]
     #[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN."]

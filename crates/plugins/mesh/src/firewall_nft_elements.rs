@@ -61,9 +61,9 @@ impl Elements {
         }
     }
 
-    /// Commit these four element lists atomically. Oversized changes or uncertain replies
-    /// return an error so the caller can use the full ruleset transaction.
-    pub(super) fn apply(&self) -> io::Result<()> {
+    /// Encode the four element lists into one bounded nfnetlink batch datagram and its
+    /// operation sequence range.
+    pub(super) fn encode_batch(&self) -> io::Result<(Vec<u8>, std::ops::RangeInclusive<u32>)> {
         let mut wire = Vec::new();
         append_request(&mut wire, 16, 0, 1, &BATCH_HEADER)?;
         let mut sequence = 2;
@@ -95,8 +95,18 @@ impl Elements {
             false,
             self.remove6.iter().map(Ipv6Addr::octets),
         )?;
+        if sequence == 2 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         append_request(&mut wire, 17, 0, sequence, &BATCH_HEADER)?;
-        Socket::open(SockProtocol::NetlinkNetFilter)?.acknowledge_batch(&wire, 2..=sequence - 1)
+        Ok((wire, 2..=sequence - 1))
+    }
+
+    /// Commit these four element lists atomically. Oversized changes or uncertain replies
+    /// return an error so the caller can use the full ruleset transaction.
+    pub(super) fn apply(&self) -> io::Result<()> {
+        let (wire, operations) = self.encode_batch()?;
+        Socket::open(SockProtocol::NetlinkNetFilter)?.acknowledge_batch(&wire, operations)
     }
 }
 
@@ -137,4 +147,49 @@ fn append_elements<const WIDTH: usize>(
     append_request(wire, kind, flags, *sequence, &payload)?;
     *sequence += 1;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Batches within `DATAGRAM_BYTES` encode cleanly, while batches past 60 KiB return
+    /// `InvalidInput` before touching a netlink socket so the caller falls back to full `nft`
+    /// replacement (#260 J1357 P2).
+    #[test]
+    fn oversized_element_batch_returns_invalid_input_at_60_kib_boundary() {
+        let addr6 = |index: u16| Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 1, index);
+        // Each IPv6 element adds 28 bytes (4 list + 4 key + 4 data + 16 octets).
+        // 2,000 elements fit comfortably under 60 KiB; 2,300 exceed DATAGRAM_BYTES.
+        let within = Elements {
+            add4: Vec::new(),
+            remove4: Vec::new(),
+            add6: (1..=2_000).map(addr6).collect(),
+            remove6: Vec::new(),
+        };
+        let (wire, ops) = within.encode_batch().expect("2,000 IPv6 elements fit");
+        assert!(wire.len() <= DATAGRAM_BYTES);
+        assert_eq!(ops, 2..=2);
+
+        let oversized = Elements {
+            add4: Vec::new(),
+            remove4: Vec::new(),
+            add6: (1..=2_300).map(addr6).collect(),
+            remove6: Vec::new(),
+        };
+        assert_eq!(
+            oversized
+                .encode_batch()
+                .expect_err("batch past 60 KiB")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            oversized
+                .apply()
+                .expect_err("apply past 60 KiB")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 }
