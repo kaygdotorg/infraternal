@@ -184,8 +184,8 @@ fn is_direct_learned_endpoint(endpoint: std::net::SocketAddr) -> bool {
 #[path = "node_peer_routes.rs"]
 mod peer_routes;
 use peer_routes::{
-    RouteDelta, RouteRollback, WrittenRoute, try_write_route_delta, update_live_peer_endpoints,
-    write_snapshot_routes,
+    RouteDelta, RouteRollback, WrittenRoute, refresh_full_peer_routes, try_write_route_delta,
+    update_live_peer_endpoints, write_snapshot_routes,
 };
 
 /// The route-repair worker and its inventory check, in their own file (`node_route_repair.rs`).
@@ -205,29 +205,6 @@ fn lock_route_state(state: &Mutex<PeerRouteState>) -> MutexGuard<'_, PeerRouteSt
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Apply the full route set under the route lock, retaining relay budgets and live endpoints
-/// except where the coordinator changed or removed their route definitions.
-fn refresh_full_peer_routes(
-    state: &mut PeerRouteState,
-    peers: &[crate::dataplane::Peer],
-    clear_overrides_for: &BTreeSet<crate::policy::model::PublicKey>,
-) -> io::Result<RouteRollback> {
-    let previous = RouteRollback::Full(Box::new(state.clone()));
-    for key in clear_overrides_for {
-        state.overrides.remove(key);
-        state.live_endpoints.remove(key);
-    }
-    state.set_peers(peers);
-    match write_snapshot_routes(state, peers) {
-        Ok(current) => state.mark_current(current),
-        Err(error) => {
-            previous.restore(state);
-            return Err(error);
-        }
-    }
-    Ok(previous)
 }
 
 /// Write one peer's route from the accepted state, for a relay path change or MTU refresh.

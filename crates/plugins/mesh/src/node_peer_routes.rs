@@ -235,6 +235,29 @@ pub(super) fn try_write_route_delta(
     Ok(Some(previous))
 }
 
+/// Apply the full route set under the route lock, retaining relay budgets and live endpoints
+/// except where the coordinator changed or removed their route definitions.
+pub(super) fn refresh_full_peer_routes(
+    state: &mut PeerRouteState,
+    peers: &[Peer],
+    clear_overrides_for: &BTreeSet<PublicKey>,
+) -> io::Result<RouteRollback> {
+    let previous = RouteRollback::Full(Box::new(state.clone()));
+    for key in clear_overrides_for {
+        state.overrides.remove(key);
+        state.live_endpoints.remove(key);
+    }
+    state.set_peers(peers);
+    match write_snapshot_routes(state, peers) {
+        Ok(current) => state.mark_current(current),
+        Err(error) => {
+            previous.restore(state);
+            return Err(error);
+        }
+    }
+    Ok(previous)
+}
+
 /// Read a generation only after the monitor has counted all pending underlay changes.
 fn settled_generation(state: &PeerRouteState) -> Option<u64> {
     state
