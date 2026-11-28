@@ -9,10 +9,11 @@
 //!
 //! A root infraternal agent starts its one-shot helpers as the console user
 //! ([`DesktopComponent::for_console_user`], D203 C2): through the shim's
-//! placement entry, with a cleared environment that carries only the capture
-//! app's path and the capture-callback timeout, and with the one-time token
-//! written to the helper's standard input. Root may signal that user's
-//! process group, so retirement is unchanged.
+//! placement entry, with a cleared environment carrying the capture-callback
+//! timeout, and with the one-time token written to the helper's standard input.
+//! The helper resolves the signed capture app beside its own installed
+//! executable, so TCC always sees the installed release bundle. Root may signal
+//! that user's process group, so retirement is unchanged.
 use crate::{cross_user::Launch, manifest::DESCRIPTOR};
 use infraternal_plugin_api::{
     ComponentPlugin, PluginDescriptor, PluginOperation, PluginState, PluginStatus,
@@ -50,8 +51,6 @@ struct ConsoleLaunch {
     uid: u32,
     /// The one-time token, written to the helper's standard input.
     token: [u8; 32],
-    /// The capture app's executable inside its signed bundle.
-    companion: PathBuf,
 }
 impl DesktopComponent {
     /// A long-running component: the helper serves connections until disabled.
@@ -99,7 +98,6 @@ impl DesktopComponent {
             launch: cross.launch.clone(),
             uid,
             token,
-            companion: cross.companion.clone(),
         });
         self
     }
@@ -145,12 +143,6 @@ impl ComponentPlugin for DesktopComponent {
         let once = self.once;
         let companion_runtime = self.companion_runtime.clone();
         let console_user = self.console_user.clone();
-        #[cfg(target_os = "macos")]
-        let same_user_companion = executable.parent().map(|folder| {
-            folder
-                .join("InfraternalCaptureHelper.app")
-                .join("Contents/MacOS/InfraternalCaptureHelper")
-        });
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 #[cfg(not(target_os = "macos"))]
@@ -177,24 +169,18 @@ impl ComponentPlugin for DesktopComponent {
                                 .map_err(|_| "Desktop helper could not start.")?;
                             command
                                 .arg(&executable)
-                                .env("INFRATERNAL_DESKTOP_COMPANION", &console.companion)
                                 // Set here so the helper never re-executes
                                 // itself to add it (helper.rs main).
                                 .env("SCREENCAPTUREKIT_COMPLETION_TIMEOUT_SECS", "3");
                             command
                         }
-                        None => Command::new(&executable),
+                        None => {
+                            let mut command = Command::new(&executable);
+                            #[cfg(target_os = "macos")]
+                            command.env("SCREENCAPTUREKIT_COMPLETION_TIMEOUT_SECS", "3");
+                            command
+                        }
                     };
-                    #[cfg(target_os = "macos")]
-                    if console_user.is_none()
-                        && let Some(companion) = same_user_companion
-                    {
-                        // The same-user helper cannot infer the signed app path from its own
-                        // executable; keep its TCC identity anchored to the adjacent bundle.
-                        command
-                            .env("INFRATERNAL_DESKTOP_COMPANION", companion)
-                            .env("SCREENCAPTUREKIT_COMPLETION_TIMEOUT_SECS", "3");
-                    }
                     command.arg(runtime);
                     if once {
                         command.arg("--once");

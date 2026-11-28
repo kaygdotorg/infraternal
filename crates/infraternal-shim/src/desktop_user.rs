@@ -32,9 +32,10 @@
 //!    person's GUI login. With no GUI login (only the login window, or a
 //!    plain SSH session) it refuses: capture needs one;
 //! 6. builds the environment from a fixed list (home, names, a fixed PATH,
-//!    the per-user temporary folder) plus two values the agent sets itself:
-//!    the capture app's path and the capture-callback timeout. Nothing else
-//!    from root's environment passes, including any `DYLD_*` variable;
+//!    the per-user temporary folder) plus the capture-callback timeout the
+//!    agent sets itself. The helper finds its signed capture app beside its
+//!    own executable. Nothing else from root's environment passes, including
+//!    any `DYLD_*` variable;
 //! 7. execs the helper.
 //!
 //! **What the helper can and cannot do.** It runs with only the console
@@ -62,10 +63,7 @@ pub const VERB: &str = "__desktop-user";
 /// login window shows.
 const CONSOLE: &str = "/dev/console";
 /// The variables the agent sets for the helper; every other one is dropped.
-const PASSED: [&str; 2] = [
-    "INFRATERNAL_DESKTOP_COMPANION",
-    "SCREENCAPTUREKIT_COMPLETION_TIMEOUT_SECS",
-];
+const PASSED: [&str; 1] = ["SCREENCAPTUREKIT_COMPLETION_TIMEOUT_SECS"];
 /// The helper's argv is short and fixed: program, folder and two flags.
 const MAX_PROGRAM_ARGUMENTS: usize = 8;
 
@@ -266,10 +264,10 @@ mod tests {
         }
     }
 
-    /// Only the two values the agent sets pass; loader, shell and path
+    /// Only the timeout value the agent sets passes; loader, shell and path
     /// variables from root's environment never reach the helper.
     #[test]
-    fn only_the_agents_two_variables_are_forwarded() {
+    fn only_the_agents_capture_timeout_is_forwarded() {
         for kept in PASSED {
             assert!(forwarded(OsStr::new(kept)), "{kept}");
         }
@@ -279,6 +277,7 @@ mod tests {
             "PATH",
             "HOME",
             "TMPDIR",
+            "INFRATERNAL_DESKTOP_COMPANION",
             "INFRATERNAL_DESKTOP_MEASURE",
         ] {
             assert!(!forwarded(OsStr::new(dropped)), "{dropped}");

@@ -594,7 +594,7 @@ connection.recv(1)
         Config {
             runtime: scratch.base(),
             executable: scratch.root.join("impostor.py"),
-            cross_user: Some(CrossUser::new(launch, verify, scratch.root.join("none"))),
+            cross_user: Some(CrossUser::new(launch, verify)),
         }
     }
 

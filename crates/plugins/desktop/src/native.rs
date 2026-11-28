@@ -394,6 +394,36 @@ pub fn companion_app_bundle(executable: &Path) -> io::Result<PathBuf> {
     Ok(bundle.to_owned())
 }
 
+/// Finds the capture app shipped beside the running desktop helper.
+///
+/// The helper binary and signed app bundle are installed and refreshed as one
+/// release set. Resolving the app from the helper's own location keeps
+/// LaunchServices and TCC attached to that installed bundle instead of a build
+/// or extraction copy supplied through an environment variable.
+///
+/// # Errors
+/// Returns an error when the helper path is not the installed helper name or
+/// its adjacent capture app does not have the expected bundle layout.
+pub fn installed_companion_executable(helper: &Path) -> io::Result<PathBuf> {
+    if !helper.is_absolute()
+        || helper
+            .file_name()
+            .is_none_or(|name| name != "infraternal-desktop-helper")
+    {
+        return Err(io::Error::other(
+            "Desktop capture must use the helper installed with its signed app bundle.",
+        ));
+    }
+    let folder = helper
+        .parent()
+        .ok_or_else(|| io::Error::other("Desktop helper has no install folder."))?;
+    let executable = folder
+        .join("InfraternalCaptureHelper.app")
+        .join("Contents/MacOS/InfraternalCaptureHelper");
+    companion_app_bundle(&executable)?;
+    Ok(executable)
+}
+
 #[cfg(target_os = "macos")]
 /// Runs the companion once with `--check-permissions` and returns its JSON
 /// answer: exactly two boolean fields, `device_control` and `screen_recording`,
@@ -1219,7 +1249,10 @@ fn retire_owned(launch: CompanionLaunch) -> bool {
 mod launch_tests {
     #[cfg(target_os = "macos")]
     use super::{CompanionLaunch, Native, TrackedCompanion, accept_blocking};
-    use super::{companion_app_bundle, launch_stderr_path, parse_companion_pid};
+    use super::{
+        companion_app_bundle, installed_companion_executable, launch_stderr_path,
+        parse_companion_pid,
+    };
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -1255,6 +1288,28 @@ mod launch_tests {
         assert_eq!(companion_app_bundle(&executable).unwrap(), bundle);
         assert!(companion_app_bundle(&root.join("desktop-native")).is_err());
         assert!(companion_app_bundle(&root).is_err());
+    }
+
+    /// The helper always resolves its companion from the same installed release folder.
+    #[test]
+    fn installed_companion_is_resolved_from_the_running_helper() {
+        let root =
+            std::env::temp_dir().join(format!("desktop-installed-test-{}", std::process::id()));
+        let _cleanup = Cleanup(root.clone());
+        let folder = root.join("bin");
+        let helper = folder.join("infraternal-desktop-helper");
+        let executable =
+            folder.join("InfraternalCaptureHelper.app/Contents/MacOS/InfraternalCaptureHelper");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(
+            folder.join("InfraternalCaptureHelper.app/Contents/Info.plist"),
+            "bundle fixture",
+        )
+        .unwrap();
+
+        assert_eq!(installed_companion_executable(&helper).unwrap(), executable);
+        assert!(installed_companion_executable(&root.join("temporary-helper")).is_err());
+        assert!(installed_companion_executable(Path::new("infraternal-desktop-helper")).is_err());
     }
 
     #[test]

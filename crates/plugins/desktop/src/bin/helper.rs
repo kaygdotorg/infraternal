@@ -11,9 +11,10 @@
 //! always runs as the person at the screen.
 //!
 //! The helper binds a Unix socket in the runtime directory and serves one client
-//! at a time with `infraternal_plugin_desktop::helper::session`, using a signed
-//! native companion app (named by the `INFRATERNAL_DESKTOP_COMPANION` environment
-//! variable) for window access. With `--once` it exits after the first client.
+//! at a time with `infraternal_plugin_desktop::helper::session`, using the
+//! signed native companion app installed beside its own executable. This keeps
+//! TCC permission attached to the installed release set. With `--once` it exits
+//! after the first client.
 //! On other platforms it only prints that desktop capture is unavailable and
 //! exits with status 2.
 #[cfg(target_os = "macos")]
@@ -46,11 +47,7 @@ fn main() -> std::io::Result<()> {
         return Err(error);
     }
     if std::env::args_os().any(|arg| arg == "--check-permissions") {
-        let path = configured_companion()?.ok_or_else(|| {
-            std::io::Error::other(
-                "Set INFRATERNAL_DESKTOP_COMPANION to the executable inside the signed capture app bundle.",
-            )
-        })?;
+        let path = installed_companion()?;
         let output = infraternal_plugin_desktop::native::check_permissions(&path)?;
         std::io::stdout().write_all(&output)?;
         return Ok(());
@@ -114,11 +111,7 @@ async fn run() -> std::io::Result<()> {
     let endpoint = Endpoint::bind(&runtime)?;
     let companion_runtime = companion_runtime.as_deref().unwrap_or(&runtime);
     infraternal_plugin_desktop::socket::validate_runtime(companion_runtime)?;
-    let native_path = configured_companion()?.ok_or_else(|| {
-        io::Error::other(
-            "Set INFRATERNAL_DESKTOP_COMPANION to the executable inside the signed capture app bundle.",
-        )
-    })?;
+    let native_path = installed_companion()?;
     endpoint.listener.set_nonblocking(true)?;
     let listener = tokio::net::UnixListener::from_std(endpoint.listener.try_clone()?)?;
     let stopping = Arc::new(AtomicBool::new(false));
@@ -213,17 +206,22 @@ async fn restart_companion(
         .await
         .map_err(|_| std::io::Error::other("Desktop companion restart failed."))?
 }
-/// A locally configured signed companion keeps its installed bundle identity.
-/// Remote action bodies cannot select this path; the supervising user owns it.
+/// Resolves the installed capture app from this helper's own executable path.
 ///
-/// Reads `INFRATERNAL_DESKTOP_COMPANION`. Returns `None` when it is unset, the
-/// validated path when it is good, and an error when it is set but unsafe.
+/// The companion is part of the same installed release set as this helper.
+/// Taking its path from the helper itself prevents a caller or stale
+/// environment variable from directing TCC prompts to a temporary copy.
+///
+/// # Errors
+/// Returns an error when the helper is not installed beside a valid capture app.
 #[cfg(target_os = "macos")]
-fn configured_companion() -> std::io::Result<Option<std::path::PathBuf>> {
-    std::env::var_os("INFRATERNAL_DESKTOP_COMPANION")
-        .map(std::path::PathBuf::from)
-        .map(|path| validate_companion(&path).map(|()| path))
-        .transpose()
+fn installed_companion() -> std::io::Result<std::path::PathBuf> {
+    // Follow a launch symlink so the app path belongs to the installed bundle
+    // directory that contains the helper's real executable.
+    let helper = std::env::current_exe()?.canonicalize()?;
+    let companion = infraternal_plugin_desktop::native::installed_companion_executable(&helper)?;
+    validate_companion(&companion)?;
+    Ok(companion)
 }
 
 /// Checks that `path` is the executable inside a companion app bundle and is

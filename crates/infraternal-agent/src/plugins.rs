@@ -231,7 +231,7 @@ pub(crate) fn registry_at_with_mesh_state(
                 runtime,
                 helper,
                 infraternal_plugin_api::channel::MAX_TERMINAL_STREAMS,
-                desktop_console_user(folder),
+                desktop_console_user(),
             )
         } else {
             infraternal_plugin_desktop::source::SourceBridge::new(
@@ -754,15 +754,13 @@ pub use infraternal_plugin_remote::uninstall::decode_request as decode_uninstall
 /// How the root agent starts and admits the console user's desktop helper
 /// (D203 C2, #146): the shim's `__desktop-user` placement entry, and a peer
 /// check that requires the helper's signing identifier from this agent's own
-/// signer. The capture app is the signed bundle installed next to the agent.
+/// signer. The helper resolves its capture app from the installed helper path.
 ///
 /// An agent with no signing certificate (ad hoc or unsigned) has no signer to
 /// compare with. It still registers app windows, but every helper it starts
 /// is refused at admission, so nothing is ever trusted without a signature.
 #[cfg(all(feature = "desktop", target_os = "macos"))]
-fn desktop_console_user(
-    folder: &std::path::Path,
-) -> infraternal_plugin_desktop::cross_user::CrossUser {
+fn desktop_console_user() -> infraternal_plugin_desktop::cross_user::CrossUser {
     use infraternal_shim::code_identity::PeerRequirement;
     use std::sync::Arc;
     let verify: infraternal_plugin_desktop::cross_user::VerifyPeer =
@@ -782,7 +780,6 @@ fn desktop_console_user(
     infraternal_plugin_desktop::cross_user::CrossUser::new(
         Arc::new(infraternal_shim::desktop_user::command),
         verify,
-        folder.join("InfraternalCaptureHelper.app/Contents/MacOS/InfraternalCaptureHelper"),
     )
 }
 
