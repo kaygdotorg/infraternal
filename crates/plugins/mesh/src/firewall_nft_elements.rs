@@ -149,6 +149,7 @@ fn append_elements<const WIDTH: usize>(
     Ok(())
 }
 
+/// Unit tests for bounded nfnetlink set-element batch encoding.
 #[cfg(test)]
 mod tests {
     use super::*;

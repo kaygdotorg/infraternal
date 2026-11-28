@@ -560,6 +560,7 @@ impl Socket {
     }
 }
 
+/// Unit tests for netlink message framing, attribute parsing and batch-reply validation.
 #[cfg(test)]
 mod tests {
     use super::*;
