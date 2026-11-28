@@ -7,8 +7,10 @@ import { expect, test, type BrowserContext, type Page } from "playwright/test";
 import { startRealServer, type RealServer } from "./server";
 
 const MACHINE = "up-e2e-node";
-const SHORT_KEY = /Machine key: ([A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4})/;
-const USER_CODE = /Code: ([A-Za-z0-9_-]{16})/;
+/** Read the four public key groups from the terminal's approval panel. */
+const SHORT_KEY = /Machine key[ \t]+([A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4})/;
+/** Read the short-lived approval code from the terminal without logging it. */
+const USER_CODE = /Code[ \t]+([A-Za-z0-9_-]{16})/;
 const SERVICE_BINARY = "/var/lib/infraternal/bin/infraternal";
 
 let server: RealServer;
@@ -105,6 +107,11 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
       HOME: "/home/up",
       XDG_DATA_HOME: "/home/up/data",
       SSL_CERT_FILE: "/etc/ssl/certs/ca-certificates.crt",
+      // The compact QR needs a Unicode terminal with room to display it.
+      COLUMNS: "100",
+      LANG: "C.UTF-8",
+      TERM: "xterm",
+      NO_COLOR: "1",
     },
     // stdin stays an open pipe so the pseudo-terminal never reads end-of-file.
     stdio: ["pipe", "pipe", "pipe"],
@@ -135,7 +142,9 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   cli.stdout?.on("data", (chunk: Buffer) => { output.terminal += chunk.toString("utf8"); });
   cli.stderr?.on("data", (chunk: Buffer) => { output.terminal += chunk.toString("utf8"); });
 
-  await waitFor(() => USER_CODE.test(output.terminal) && SHORT_KEY.test(output.terminal), 45_000);
+  // Wait for the end of the prompt before checking the preceding QR, whose
+  // bytes can arrive in a later pseudo-terminal chunk than the text fields.
+  await waitFor(() => output.terminal.includes("Waiting for approval."), 45_000);
   expect((await stdout()).length, "up --json must keep pending progress off stdout").toBe(0);
   const code = output.terminal.match(USER_CODE)?.[1];
   const machineKey = output.terminal.match(SHORT_KEY)?.[1];
@@ -143,7 +152,7 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   expect(/^[A-Za-z0-9_-]{16}$/.test(code ?? "")).toBe(true);
   expect(/^[A-Za-z0-9+/]{4}( [A-Za-z0-9+/]{4}){3}$/.test(machineKey ?? "")).toBe(true);
   expect(output.terminal.includes(`${approvalOrigin}/#join=${code}`)).toBe(true);
-  expect(output.terminal.includes("##"), "the terminal approval output must include a QR").toBe(true);
+  expect(/[█▀▄]{3,}/.test(output.terminal), "the terminal approval output must include a QR").toBe(true);
   expect(!/poll_token|"token"\s*:/i.test(output.terminal)).toBe(true);
 
   // Force a new document before following the printed link: a fragment-only navigation does not rerun the page's startup.
