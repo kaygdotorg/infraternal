@@ -2,8 +2,7 @@
 /** Verifies duplicate host rows in the palette stay distinguishable without showing IDs unless needed (#628). */
 import { expect, test } from "bun:test";
 import { formatShortAgo, hostRowDetails } from "./palette-host-detail";
-import { hostEntries } from "./palette-hosts.on-demand";
-import { openShellEntries } from "./palette-rows.on-demand";
+import { hostEntries, openShellEntries } from "./palette-hosts.on-demand";
 import type { Ctx } from "../context";
 import type { HostEntry } from "../sessions/adapter";
 
