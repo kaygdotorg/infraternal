@@ -37,7 +37,9 @@ fn unsupported_init_says_what_to_try_next() {
     let alpine = b"INFRATERNAL_CHECK_V1\nLinux\nx86_64\nother\n1101\nno\nno\nno\nno\n";
     let refusal = Check::parse(alpine).unwrap_err();
     assert!(
-        refusal.message.contains("Add a supported Linux machine instead."),
+        refusal
+            .message
+            .contains("Add a supported Linux machine instead."),
         "a canonical unsupported host should name the next step: {}",
         refusal.message
     );

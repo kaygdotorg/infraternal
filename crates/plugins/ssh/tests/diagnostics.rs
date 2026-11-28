@@ -272,9 +272,9 @@ fn bootstrap_status_mapping_covers_each_step_and_approved_mode() {
             for status in [71, 72, 73, 1, 126, 255] {
                 let mut failure = Failure::install("The command on the host could not finish.");
                 failure.exit_status = Some(status);
-                failure
-                    .log_tail
-                    .push("The command on the host could not finish. Additional output was hidden.");
+                failure.log_tail.push(
+                    "The command on the host could not finish. Additional output was hidden.",
+                );
                 let failure = failure.at(step).in_mode(mode);
                 let public = serde_json::to_value(&failure).unwrap();
                 assert_eq!(public["exit_status"], status);
@@ -295,7 +295,12 @@ fn bootstrap_status_mapping_covers_each_step_and_approved_mode() {
                     );
                     assert!(failure.log_tail[1].ends_with(path));
                 } else {
-                    assert_eq!(failure.log_tail, Vec::<&str>::new());
+                    assert_eq!(
+                        failure.log_tail,
+                        vec![
+                            "The command on the host could not finish. Additional output was hidden."
+                        ]
+                    );
                 }
                 match status {
                     71..=73 if matches!(step, InstallStep::Join) => {

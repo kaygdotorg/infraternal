@@ -1598,15 +1598,9 @@ fn refusal_message(cause: &str) -> &'static str {
         "kind" => {
             "An earlier setup has a type this version does not recognize. No changes were made."
         }
-        "transaction" => {
-            "The earlier setup records do not match. No changes were made."
-        }
-        "lease" => {
-            "The earlier setup record is damaged. No changes were made."
-        }
-        "marker" => {
-            "The earlier setup records disagree about its progress. No changes were made."
-        }
+        "transaction" => "The earlier setup records do not match. No changes were made.",
+        "lease" => "The earlier setup record is damaged. No changes were made.",
+        "marker" => "The earlier setup records disagree about its progress. No changes were made.",
         "cache" => {
             "The earlier setup has downloaded files whose owner is unclear. No changes were made."
         }

@@ -894,7 +894,11 @@ impl Failure {
             FailureKind::Install if self.log_tail.contains(&"The SSH command did not finish.") => {
                 "channel"
             }
-            FailureKind::Install if self.log_tail.contains(&"The SSH connection could not be made.") => {
+            FailureKind::Install
+                if self
+                    .log_tail
+                    .contains(&"The SSH connection could not be made.") =>
+            {
                 "transport"
             }
             FailureKind::Install => "setup",

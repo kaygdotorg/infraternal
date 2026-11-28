@@ -1114,9 +1114,7 @@ impl Bootstrap {
             tokio::time::timeout(material.remaining(), resolving)
                 .await
                 .map_err(|_| {
-                    Failure::unsupported(
-                        "Sign-in details expired while waiting. Try again.",
-                    )
+                    Failure::unsupported("Sign-in details expired while waiting. Try again.")
                 })??
         } else {
             tokio::time::timeout(crate::transport::TRANSFER_IDLE, resolving)
@@ -1604,9 +1602,10 @@ impl Bootstrap {
                 let host = replacement_host.unwrap_or_else(uuid::Uuid::new_v4);
                 resources.installation =
                     Some(Installation::new_pending(session.clone(), target, host)?);
-                let transaction = resources.installation.as_ref().ok_or_else(|| {
-                    Failure::install("The installation details are unavailable.")
-                })?;
+                let transaction = resources
+                    .installation
+                    .as_ref()
+                    .ok_or_else(|| Failure::install("The installation details are unavailable."))?;
                 let digest = transaction.prepare_join_key(&binary, origin).await?;
                 staged_payload = Some((session_binary, full_binary));
                 Some(PreparedHostKey { host, digest })
@@ -1916,7 +1915,9 @@ impl Bootstrap {
                             self.backend.terminal_canary(authority, host).await?;
                         }
                         release.send(()).map_err(|()| {
-                            Failure::install("Host setup ended before the terminal could be checked.")
+                            Failure::install(
+                                "Host setup ended before the terminal could be checked.",
+                            )
                         })
                     },
                     installation.commit_after(approved, commit_timeout),
@@ -2032,7 +2033,9 @@ impl Bootstrap {
     ) -> Result<(), Failure> {
         let _activity = self.activity().map_err(Failure::install)?;
         if batch.inner.authority.owner != owner || *batch.inner.cancel.borrow() {
-            return Err(Failure::unsupported("This host setup request is unavailable."));
+            return Err(Failure::unsupported(
+                "This host setup request is unavailable.",
+            ));
         }
         let mut states = lock(&batch.inner.states);
         let state = states
@@ -2047,14 +2050,14 @@ impl Bootstrap {
                 "The earlier setup check is no longer available. Check this host again.",
             ));
         }
-        let pending = state
-            .start_fresh
-            .take()
-            .ok_or_else(|| Failure::unsupported("This host is no longer waiting for you to start fresh."))?;
+        let pending = state.start_fresh.take().ok_or_else(|| {
+            Failure::unsupported("This host is no longer waiting for you to start fresh.")
+        })?;
         let confirmed = pending.challenge == challenge;
-        pending.resume.send(confirmed).map_err(|_| {
-            Failure::unsupported("The host check expired. Check this host again.")
-        })
+        pending
+            .resume
+            .send(confirmed)
+            .map_err(|_| Failure::unsupported("The host check expired. Check this host again."))
     }
 
     async fn await_start_fresh(
@@ -2189,13 +2192,9 @@ impl Bootstrap {
                     Failure::install("Host setup stopped while waiting to start fresh.")
                 })?;
                 if held {
-                    resources.slot = Some(
-                        self.concurrency
-                            .clone()
-                            .acquire_owned()
-                            .await
-                            .map_err(|_| Failure::install("Host setup is stopping. Try again shortly."))?,
-                    );
+                    resources.slot = Some(self.concurrency.clone().acquire_owned().await.map_err(
+                        |_| Failure::install("Host setup is stopping. Try again shortly."),
+                    )?);
                 }
                 Ok::<_, Failure>(confirmed)
             })
@@ -2560,7 +2559,9 @@ impl Bootstrap {
     /// Refuses a foreign batch owner, unknown/running/successful host or excessive attempts.
     pub fn retry(&self, batch: &Batch, owner: &str, id: &str) -> Result<(), Failure> {
         if batch.inner.authority.owner != owner || *batch.inner.cancel.borrow() {
-            return Err(Failure::unsupported("This host setup request is unavailable."));
+            return Err(Failure::unsupported(
+                "This host setup request is unavailable.",
+            ));
         }
         self.retry_with_auth(batch, owner, id, None)
     }
@@ -2576,7 +2577,9 @@ impl Bootstrap {
         auth_once: Option<OneUseAuth>,
     ) -> Result<(), Failure> {
         if batch.inner.authority.owner != owner || *batch.inner.cancel.borrow() {
-            return Err(Failure::unsupported("This host setup request is unavailable."));
+            return Err(Failure::unsupported(
+                "This host setup request is unavailable.",
+            ));
         }
         self.schedule(batch.inner.clone(), id, auth_once)
     }

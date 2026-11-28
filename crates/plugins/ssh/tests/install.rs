@@ -2894,7 +2894,10 @@ async fn duplex_check_routes_macos_to_local_enrollment() {
     assert_eq!(wire["join_locally"], "macos");
     assert_eq!(wire["kind"], "unsupported");
     assert_eq!(wire["failed_step"], "connect");
-    assert_eq!(wire["message"], "Macs must be added from their own terminal.");
+    assert_eq!(
+        wire["message"],
+        "Macs must be added from their own terminal."
+    );
     assert!(!fixture.base().exists());
 }
 

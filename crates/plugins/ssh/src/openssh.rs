@@ -259,9 +259,7 @@ pub(crate) async fn effective_destination(
         ));
     }
     PublicSshConfiguration::parse(destination, &configuration.stdout).ok_or_else(|| {
-        Failure::unsupported(
-            "This SSH proxy or address cannot be used to add the host.",
-        )
+        Failure::unsupported("This SSH proxy or address cannot be used to add the host.")
     })
 }
 
