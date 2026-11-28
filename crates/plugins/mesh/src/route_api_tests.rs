@@ -525,3 +525,30 @@ async fn edge_assignments_reach_only_the_selected_node() {
     .unwrap();
     assert_eq!(audit, [MARK, UNMARK]);
 }
+
+/// Large edge inventories cross the control socket as bounded, disjoint pages.
+#[tokio::test]
+async fn edge_listing_pages_by_stable_node_number() {
+    let (service, _, pool) = mesh().await;
+    sqlx::query(
+        "WITH RECURSIVE node(id) AS (SELECT 1000 UNION ALL SELECT id+1 FROM node WHERE id<1299)          INSERT INTO mesh_nodes(id,name,public_key,edge_assigned)          SELECT id,'edge-'||id,CAST(printf('%032d',id) AS BLOB),1 FROM node",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let first = service
+        .execute_local_edge(crate::edge_api::LIST, b"{}", 1000)
+        .await
+        .unwrap();
+    assert_eq!(first["edges"].as_array().unwrap().len(), 256);
+    assert_eq!(first["next_after"], 1255);
+    let rest = service
+        .execute_local_edge(crate::edge_api::LIST, br#"{"after":1255}"#, 1000)
+        .await
+        .unwrap();
+    let edges = rest["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 44);
+    assert_eq!(edges.first().unwrap()["node_id"], 1256);
+    assert_eq!(edges.last().unwrap()["node_id"], 1299);
+    assert!(rest.get("next_after").is_none());
+}

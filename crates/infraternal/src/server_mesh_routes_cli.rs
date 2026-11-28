@@ -284,13 +284,26 @@ async fn revoke(data: &Path, route: i64) -> Answer {
 
 /// List assigned nodes, including assignments that the target has yet to receive.
 async fn edges(data: &Path) -> Answer {
-    let value = call(data, "mesh.edge.list", &json!({}))
-        .await
-        .map_err(from_edge_call)?;
-    let rows: Vec<_> = value["edges"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let mut edges = Vec::new();
+    let mut after = 0;
+    loop {
+        let mut page = call(data, "mesh.edge.list", &json!({"after": after}))
+            .await
+            .map_err(from_edge_call)?;
+        let Value::Array(mut page_edges) = page["edges"].take() else {
+            return Err(from_edge_call(CallError::Broken));
+        };
+        edges.append(&mut page_edges);
+        let Some(next) = page["next_after"].as_i64() else {
+            break;
+        };
+        if next <= after {
+            return Err(from_edge_call(CallError::Broken));
+        }
+        after = next;
+    }
+    let rows: Vec<_> = edges
+        .iter()
         .map(|edge| {
             vec![
                 edge["node_id"].to_string(),
@@ -310,7 +323,7 @@ async fn edges(data: &Path) -> Answer {
     } else {
         format!("Edge is assigned to {} mesh node(s).", rows.len())
     };
-    Ok((message, body, value))
+    Ok((message, body, json!({"edges":edges})))
 }
 
 /// Change one assignment using the same resolved node identity for reads and writes.

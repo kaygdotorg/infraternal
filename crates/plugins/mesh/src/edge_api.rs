@@ -19,10 +19,17 @@ pub const MARK: &str = "mesh.edge.mark";
 /// Remove the edge role assignment from a mesh node.
 pub const UNMARK: &str = "mesh.edge.unmark";
 
-/// The list action takes an empty object.
+/// Keep every edge page well below the private control socket's reply limit.
+const PAGE_SIZE: usize = 256;
+
+/// The first list call has no cursor. Continuations skip stable IDs already returned.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct List {}
+struct List {
+    /// Last returned node ID, carried as an exact integer by the CLI.
+    #[serde(default)]
+    after: i64,
+}
 
 /// Identify an existing node by its mesh name or decimal node number.
 #[derive(Deserialize)]
@@ -55,14 +62,8 @@ pub(crate) async fn execute_local(
         return Err(MeshApiError::InvalidInput);
     }
     if action == LIST {
-        let _: List = serde_json::from_slice(input).map_err(|_| MeshApiError::InvalidInput)?;
-        let edges: Vec<Edge> = sqlx::query_as(
-            "SELECT id AS node_id,name FROM mesh_nodes WHERE edge_assigned=1 ORDER BY name",
-        )
-        .fetch_all(pool)
-        .await
-        .map_err(storage_sql_error)?;
-        return Ok(json!({"edges": edges}));
+        let input = serde_json::from_slice(input).map_err(|_| MeshApiError::InvalidInput)?;
+        return list(pool, input).await;
     }
     let assigned = match action {
         MARK => true,
@@ -103,6 +104,28 @@ pub(crate) async fn execute_local(
     }
     tx.commit().await.map_err(storage_sql_error)?;
     Ok(reply)
+}
+
+/// Page by stable node ID so renames and retries cannot duplicate a node.
+async fn list(pool: &SqlitePool, input: List) -> Result<Value, MeshApiError> {
+    if input.after < 0 {
+        return Err(MeshApiError::InvalidInput);
+    }
+    let mut edges: Vec<Edge> = sqlx::query_as(
+        "SELECT id AS node_id,name FROM mesh_nodes WHERE edge_assigned=1 AND id>? ORDER BY id LIMIT ?",
+    )
+    .bind(input.after)
+    .bind(u32::try_from(PAGE_SIZE + 1).map_err(|_| MeshApiError::Storage)?)
+    .fetch_all(pool)
+    .await
+    .map_err(storage_sql_error)?;
+    if edges.len() > PAGE_SIZE {
+        edges.truncate(PAGE_SIZE);
+        let after = edges.last().ok_or(MeshApiError::Storage)?.node_id;
+        Ok(json!({"edges": edges, "next_after": after}))
+    } else {
+        Ok(json!({"edges": edges}))
+    }
 }
 
 /// Resolve under the writer lock so a concurrent rename or removal cannot change the target.
