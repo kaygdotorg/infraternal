@@ -539,8 +539,18 @@ fn explicit_rootless_runtime_does_not_require_ssh_installation() {
             .unwrap()
             .is_some()
     );
-    assert!(bootstrap_installation(&data, Some(&plan.sessions), &identity, &home.0, None).is_err());
-    assert!(bootstrap_installation(&plan.data, Some(&state), &identity, &home.0, None).is_err());
+    for (candidate_data, candidate_state) in [
+        (&data, Some(plan.sessions.as_path())),
+        (&plan.data, Some(state.as_path())),
+        (&plan.data, None),
+    ] {
+        let error = bootstrap_installation(candidate_data, candidate_state, &identity, &home.0, None)
+            .err()
+            .unwrap();
+        assert_eq!(Failure::of(&error), Some(Failure::ManagedPaths));
+        assert_eq!(public_error(&error), MANAGED_PATHS);
+        assert_eq!(public_recovery(&error), "");
+    }
 }
 
 /// Minimal enrollment for tests that only classify installation paths.
@@ -722,7 +732,7 @@ fn explicit_runtime_checks_path_and_exact_private_modes() {
     assert!(prepare_explicit(&state).is_err());
     assert!(!state.exists());
 
-    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o711)).unwrap();
     prepare_explicit(&state).unwrap();
     let sessions = state.join("sessions");
     for path in [&state, &sessions] {
@@ -734,6 +744,15 @@ fn explicit_runtime_checks_path_and_exact_private_modes() {
     std::fs::remove_dir(&sessions).unwrap();
     symlink(&base, &sessions).unwrap();
     assert!(prepare_explicit(&state).is_err());
+    std::fs::remove_file(&sessions).unwrap();
+    std::fs::remove_dir(&state).unwrap();
+    symlink(&base, &state).unwrap();
+    assert!(prepare_explicit(&state).is_err());
+    std::fs::remove_file(&state).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let unsafe_error = Failure::UnsafeRuntime.error(io::ErrorKind::PermissionDenied);
+    assert_eq!(public_error(&unsafe_error), UNSAFE_RUNTIME);
+    assert_eq!(public_recovery(&unsafe_error), "");
 }
 
 /// Relative paths still bind to the reserved layout when they name its directories.
