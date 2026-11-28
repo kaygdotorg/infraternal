@@ -60,6 +60,8 @@ export function createRowPill(cx: Ctx, tree: HTMLElement, menu: RowMenu, actions
   };
   const build = (row: HTMLElement, id: string): void => {
     row.querySelector(".cl-ha")?.remove();
+    // While a row shows an in-row confirmation, never paint the hover pill over its Keep/End answers (#653).
+    if (row.hasAttribute("data-asking") || row.querySelector(".ui-row-ask")) return;
     const acts = available(row, id);
     if (!acts.length) return;
     const name = (row.querySelector(".bm-label") ?? row).textContent?.trim() ?? "";
@@ -95,7 +97,8 @@ export function createRowPill(cx: Ctx, tree: HTMLElement, menu: RowMenu, actions
     const hit = rowOf(tree, event.target as Element);
     const from = (event as PointerEvent | FocusEvent).relatedTarget;
     // Pressing a pill button focuses it: remaking the pill then would remove the button between the press and the release.
-    if (!hit || (event.target as Element).closest(".cl-ha") || (from instanceof Node && hit.row.contains(from))) return;
+    // Skip rows showing an in-row confirmation so hovering Keep never rebuilds the pill over it (#653).
+    if (!hit || hit.row.hasAttribute("data-asking") || hit.row.querySelector(".ui-row-ask") || (event.target as Element).closest(".cl-ha") || (from instanceof Node && hit.row.contains(from))) return;
     build(hit.row, hit.id);
   };
   tree.addEventListener("pointerover", (e) => { if (e.pointerType === "mouse") reach(e); }, { signal, passive: true });
