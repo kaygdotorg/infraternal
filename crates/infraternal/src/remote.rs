@@ -1283,24 +1283,46 @@ fn identity_https_root(stored: &StoredIdentity) -> io::Result<Option<X509>> {
 
 /// Run the remote client from the stored identity in `data`.
 pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
-    let (stored, snapshot) = load_snapshot(data)?;
     #[cfg(target_os = "linux")]
-    let (data, state, installation) = {
+    let (data, state, installation, stored, snapshot) = {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+        let resolved_data = std::fs::canonicalize(data)?;
+        let pinned = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_PATH | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+            .open(&resolved_data)?;
+        // Classify the same directory from which we read the private identity.
+        // Someone who can redirect the original data path cannot substitute
+        // a managed identity between reading it and choosing the runtime lock.
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", pinned.as_raw_fd()));
+        let (stored, snapshot) = load_snapshot(&fd_path)?;
         let uid = nix::unistd::Uid::effective();
         if stored.execution_uid != uid.as_raw() {
             return Err(refused());
         }
         let home = account_home(uid)?;
-        let installation = bootstrap_installation(data, state.as_deref(), &stored, &home)?;
+        let installation = bootstrap_installation(
+            &resolved_data,
+            state.as_deref(),
+            &stored,
+            &home,
+            Some(&pinned.metadata()?),
+        )?;
         let (data, state) = if let Some(context) = installation.as_ref() {
             (context.data.clone(), Some(context.sessions.clone()))
         } else {
-            (data.to_owned(), state)
+            if has_bootstrap_marker(data)? || has_bootstrap_marker(&std::fs::read_link(fd_path)?)? {
+                return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
+            }
+            (resolved_data, state)
         };
-        (data, state, installation)
+        (data, state, installation, stored, snapshot)
     };
     #[cfg(target_os = "linux")]
     let data = data.as_path();
+    #[cfg(not(target_os = "linux"))]
+    let (stored, snapshot) = load_snapshot(data)?;
     let stored = migrate_identity_snapshot(data, stored, snapshot)?;
     // An enrollment without the server's direct address can only link over
     // HTTPS, so it never gets App Windows lanes. The Hello says so, and the
@@ -1429,7 +1451,11 @@ fn layout_path(path: &Path) -> io::Result<PathBuf> {
 
 /// Compare installation slots by resolved pathname and, for existing entries, by inode.
 #[cfg(target_os = "linux")]
-fn same_layout_slot(left: &Path, right: &Path) -> io::Result<bool> {
+fn same_layout_slot(
+    left: &Path,
+    pinned: Option<&std::fs::Metadata>,
+    right: &Path,
+) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     if left == right {
         return Ok(true);
@@ -1442,7 +1468,10 @@ fn same_layout_slot(left: &Path, right: &Path) -> io::Result<bool> {
             Err(error) => Err(error),
         }
     }
-    let left = inode(left)?;
+    let left = match pinned {
+        Some(metadata) => Some((metadata.dev(), metadata.ino())),
+        None => inode(left)?,
+    };
     Ok(left.is_some() && left == inode(right)?)
 }
 
@@ -1475,6 +1504,7 @@ fn bootstrap_installation(
     state: Option<&Path>,
     identity: &StoredIdentity,
     home: &Path,
+    pinned_data: Option<&std::fs::Metadata>,
 ) -> io::Result<Option<infraternal_plugin_remote::uninstall::Context>> {
     let mut managed = infraternal_plugin_remote::uninstall::installation(
         &identity.host_id.simple().to_string(),
@@ -1491,16 +1521,22 @@ fn bootstrap_installation(
     let expected_data = layout_path(&managed.data)?;
     let expected_state = layout_path(&managed.sessions)?;
     let resolved_data = layout_path(data)?;
-    let managed_data = same_layout_slot(&resolved_data, &expected_data)?;
+    let managed_data = same_layout_slot(&resolved_data, pinned_data, &expected_data)?;
     let fallback = if state.is_none() {
         infraternal_agent::sessions::state_path(None).ok()
     } else {
         None
     };
     let runtime = state.or(fallback.as_deref());
-    let resolved_state = runtime.map(layout_path).transpose()?;
+    let resolved_state = runtime.map(layout_path).transpose().map_err(|error| {
+        if state.is_some() {
+            Failure::UnsafeRuntime.error(error.kind())
+        } else {
+            error
+        }
+    })?;
     let managed_state = match &resolved_state {
-        Some(path) => same_layout_slot(path, &expected_state)?,
+        Some(path) => same_layout_slot(path, None, &expected_state)?,
         None => false,
     };
 
@@ -1519,14 +1555,14 @@ fn bootstrap_installation(
     }
     if managed_data
         || managed_state
-        || same_layout_slot(&resolved_data, &expected_state)?
+        || same_layout_slot(&resolved_data, pinned_data, &expected_state)?
         || has_bootstrap_marker(data)?
         || has_bootstrap_marker(&resolved_data)?
     {
         return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
     }
     if let Some(path) = &resolved_state
-        && same_layout_slot(path, &expected_data)?
+        && same_layout_slot(path, None, &expected_data)?
     {
         return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
     }

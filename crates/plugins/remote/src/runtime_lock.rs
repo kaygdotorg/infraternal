@@ -140,7 +140,7 @@ fn private_child(parent: &File, name: &std::ffi::OsStr, uid: u32) -> io::Result<
 /// Descriptor flags shared by each step of an explicit runtime path walk.
 fn explicit_directory_flags() -> nix::fcntl::OFlag {
     use nix::fcntl::OFlag;
-    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
+    OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
 }
 
 /// Prepare an explicit standalone runtime before any agent or shim uses its pathname.

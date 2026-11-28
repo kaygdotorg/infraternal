@@ -521,7 +521,7 @@ fn explicit_rootless_runtime_does_not_require_ssh_installation() {
     let state = base.join("state");
     let identity = bootstrap_identity(uid);
     assert!(
-        bootstrap_installation(&data, Some(&state), &identity, &home.0)
+        bootstrap_installation(&data, Some(&state), &identity, &home.0, None)
             .unwrap()
             .is_none()
     );
@@ -535,12 +535,12 @@ fn explicit_rootless_runtime_does_not_require_ssh_installation() {
         uid,
     );
     assert!(
-        bootstrap_installation(&plan.data, Some(&plan.sessions), &identity, &home.0)
+        bootstrap_installation(&plan.data, Some(&plan.sessions), &identity, &home.0, None)
             .unwrap()
             .is_some()
     );
-    assert!(bootstrap_installation(&data, Some(&plan.sessions), &identity, &home.0).is_err());
-    assert!(bootstrap_installation(&plan.data, Some(&state), &identity, &home.0).is_err());
+    assert!(bootstrap_installation(&data, Some(&plan.sessions), &identity, &home.0, None).is_err());
+    assert!(bootstrap_installation(&plan.data, Some(&state), &identity, &home.0, None).is_err());
 }
 
 /// Minimal enrollment for tests that only classify installation paths.
@@ -583,26 +583,54 @@ fn bootstrap_runtime_aliases_keep_managed_binding() {
     let via_parent = base.join("state/../sessions");
     for state in [&via_parent, &alias.join("sessions")] {
         assert!(
-            bootstrap_installation(&alias.join("state"), Some(state), &identity, &home.0)
+            bootstrap_installation(&alias.join("state"), Some(state), &identity, &home.0, None)
                 .unwrap()
                 .is_some()
         );
         let wrong_data = home.0.join("elsewhere");
         assert!(matches!(
             Failure::of(
-                &bootstrap_installation(&wrong_data, Some(state), &identity, &home.0)
+                &bootstrap_installation(&wrong_data, Some(state), &identity, &home.0, None)
                     .err()
                     .unwrap()
             ),
             Some(Failure::ManagedPaths)
         ));
     }
-    let error = bootstrap_installation(&alias.join("state"), None, &identity, &home.0)
+    let error = bootstrap_installation(&alias.join("state"), None, &identity, &home.0, None)
         .err()
         .unwrap();
     assert!(matches!(Failure::of(&error), Some(Failure::ManagedPaths)));
     assert_eq!(public_error(&error), MANAGED_PATHS);
     assert_eq!(public_recovery(&error), "");
+}
+
+/// The directory that yielded the identity controls managed classification even if a path changes.
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_uses_metadata_of_open_identity_directory() {
+    let home = Directory::new();
+    let identity = bootstrap_identity(12345);
+    let plan = infraternal_plugin_remote::uninstall::installation(
+        &identity.host_id.simple().to_string(),
+        &home.0,
+        identity.execution_uid,
+    );
+    std::fs::create_dir_all(&plan.data).unwrap();
+    let pinned = std::fs::metadata(&plan.data).unwrap();
+    let separate_data = home.0.join("standalone-data");
+    let separate_state = home.0.join("standalone-state");
+    std::fs::create_dir(&separate_data).unwrap();
+    let error = bootstrap_installation(
+        &separate_data,
+        Some(&separate_state),
+        &identity,
+        &home.0,
+        Some(&pinned),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(Failure::of(&error), Some(Failure::ManagedPaths));
 }
 
 /// The account record wins with either a blank or redirected service environment.
@@ -659,7 +687,7 @@ fn bootstrap_markers_keep_relocated_paths_out_of_standalone_mode() {
             (alias.clone(), home.0.join("standalone")),
             (home.0.join("standalone"), moved_base.join("sessions")),
         ] {
-            let error = bootstrap_installation(&data, Some(&state), &identity, &home.0)
+            let error = bootstrap_installation(&data, Some(&state), &identity, &home.0, None)
                 .err()
                 .unwrap();
             assert_eq!(Failure::of(&error), Some(Failure::ManagedPaths));
@@ -731,6 +759,7 @@ fn bootstrap_runtime_resolves_relative_arguments() {
             Some(&relative(&plan.sessions)),
             &identity,
             &home.0,
+            None,
         )
         .unwrap()
         .is_some()
