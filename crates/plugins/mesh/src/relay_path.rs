@@ -31,7 +31,7 @@
 //! link has its first sample, a link that beats the unmeasured default (the lowest
 //! index) by the margin takes over at once. A lost relay is left at once for the best
 //! remaining link. When QUIC misses its active probe, a pre-linked HTTPS standby
-//! can carry the pair immediately. The peer can follow when it receives data there.
+//! can carry the pair immediately. A switch marker on that link lets the peer follow.
 //! QUIC needs a fresh, sustained improvement to win the pair back.
 //!
 //! Probe rounds start only after the pair's own traffic, at most once per [`PROBE_INTERVAL`].
@@ -184,6 +184,8 @@ const PROBE_LOST: Duration = Duration::from_secs(2);
 const PING: u8 = 0xF0;
 /// First payload byte of the answer to a link probe; like [`PING`], never a `WireGuard` type.
 const PONG: u8 = 0xF1;
+/// Tell the peer to follow a failover on the same authenticated standby link.
+const SWITCH_TO_STANDBY: u8 = 0xF2;
 /// A link probe after the link id: kind, three zero bytes, a big-endian 64-bit token.
 const PROBE_LEN: usize = 12;
 /// Probe retransmissions after the first send (#220 design §2: 250/750 ms).
@@ -1621,15 +1623,12 @@ async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
                         .probes_answered
                         .fetch_add(1, Ordering::Relaxed);
                 }
-            } else {
+            } else if kind == PONG {
                 answered(&shared, &peer, live.index, id, token);
+            } else if let Some(primary) = shared.standby_for.get(live.index).copied().flatten() {
+                promote_tcp(&shared, &peer, primary, StandbySwitch::Peer(live.index, id));
             }
             continue;
-        }
-        // The other end already switched. Reply through the same pre-linked TCP carrier
-        // even when our own QUIC direction still has traffic and has not timed out.
-        if let Some(primary) = shared.standby_for.get(live.index).copied().flatten() {
-            promote_tcp(&shared, &peer, primary, None);
         }
         // A full loopback buffer drops the packet, as a congested path would.
         if peer.socket.try_send(payload).is_ok() {
@@ -1654,8 +1653,8 @@ fn token_seed() -> u64 {
         ^ u64::from(std::process::id())
 }
 
-/// One link probe DATAGRAM: the link id, then `kind` ([`PING`] or [`PONG`]), three zero
-/// bytes and the token, all big-endian. The relay forwards it like any other frame.
+/// One path-control frame: the link ID, the kind, three zero bytes and the token,
+/// all big-endian. The relay forwards it like any other frame.
 fn probe_frame(id: LinkId, kind: u8, token: u64) -> bytes::Bytes {
     let mut frame = BytesMut::with_capacity(wire::HEADER + PROBE_LEN);
     frame.put_u32(id.0);
@@ -1670,7 +1669,7 @@ fn probe_frame(id: LinkId, kind: u8, token: u64) -> bytes::Bytes {
 fn parse_probe(payload: &[u8]) -> Option<(u8, u64)> {
     let probe: &[u8; PROBE_LEN] = payload.try_into().ok()?;
     let kind = probe[0];
-    ((kind == PING || kind == PONG) && probe[1..4] == [0; 3]).then(|| {
+    (matches!(kind, PING | PONG | SWITCH_TO_STANDBY) && probe[1..4] == [0; 3]).then(|| {
         (
             kind,
             u64::from_be_bytes(probe[4..].try_into().unwrap_or_default()),
@@ -1787,37 +1786,50 @@ fn arm_standby_deadline(
         // sleep: one in-flight probe's deadline, cancelled by its answer.
         tokio::time::sleep(STANDBY_PROBE_TIMEOUT).await;
         if let (Some(shared), Some(peer)) = (shared.upgrade(), peer.upgrade()) {
-            promote_tcp(&shared, &peer, index, Some((id, token)));
+            promote_tcp(&shared, &peer, index, StandbySwitch::Missed(id, token));
         }
     });
     state.standby_deadline = Some((index, task.abort_handle()));
 }
 
-/// Publish the standby when the first active probe expires or the peer starts using TCP.
-fn promote_tcp(
-    shared: &Arc<Shared>,
-    peer: &Arc<Peer>,
-    primary: usize,
-    missed: Option<(LinkId, u64)>,
-) {
-    let moved = {
+/// Evidence that the currently selected QUIC link should yield to its linked TCP sibling.
+enum StandbySwitch {
+    /// The QUIC link ID and token of an unanswered local probe.
+    Missed(LinkId, u64),
+    /// The TCP slot and link ID on which the peer sent its switch marker.
+    Peer(usize, LinkId),
+}
+
+/// Publish the standby on the first missed probe or a marker from the peer. Ordinary TCP
+/// packets can be in flight during QUIC setup, so they do not imply a switch.
+fn promote_tcp(shared: &Arc<Shared>, peer: &Arc<Peer>, primary: usize, reason: StandbySwitch) {
+    let standby = {
         let mut state = lock(&peer.state);
-        if let Some((id, token)) = missed
-            && (state.links[primary] != Some(id)
-                || !state.probing[primary].is_some_and(|(pending, _)| pending == token))
-        {
+        let Some(standby) = state.tcp_link(primary) else {
+            return;
+        };
+        let current = match reason {
+            StandbySwitch::Missed(id, token) => {
+                state.links[primary] == Some(id)
+                    && state.probing[primary].is_some_and(|(pending, _)| pending == token)
+            }
+            StandbySwitch::Peer(slot, id) => standby == (slot, id),
+        };
+        if !current || !state.use_tcp(primary, shared.now()) {
             return;
         }
-        let moved = state.use_tcp(primary, shared.now());
-        if moved {
-            state.cancel_standby_deadline(primary);
-            advance_generation(peer);
-        }
-        moved
+        state.cancel_standby_deadline(primary);
+        advance_generation(peer);
+        standby
     };
-    if moved {
-        switched(shared, peer);
+    if let StandbySwitch::Missed(_, token) = reason
+        && let Some(live) = live(shared, standby.0)
+    {
+        let _ = live
+            .client
+            .send_datagram(probe_frame(standby.1, SWITCH_TO_STANDBY, token));
     }
+    switched(shared, peer);
 }
 
 /// An answer to one of this node's probes arrived on relay `index`'s link `id`: record the
@@ -2516,8 +2528,8 @@ mod tests {
     //! The relay trigger, link probes, link choice and loopback socket. The full data path runs
     //! in the namespace proof and `examples/relay_echo.rs`.
     use super::{
-        LinkId, PING, PONG, PROBE_LEN, PeerState, RelayMtuTracker, direct_failed, parse_probe,
-        probe_frame, wire,
+        LinkId, PING, PONG, PROBE_LEN, PeerState, RelayMtuTracker, SWITCH_TO_STANDBY,
+        direct_failed, parse_probe, probe_frame, wire,
     };
     use infraternal_mesh::path_choice::Path;
     use infraternal_mesh_node::peer_stats::Counters;
@@ -2572,6 +2584,11 @@ mod tests {
         assert_eq!(
             wire::split(&answer).and_then(|(_, payload)| parse_probe(payload)),
             Some((PONG, 9))
+        );
+        let switched = probe_frame(LinkId(8), SWITCH_TO_STANDBY, 9);
+        assert_eq!(
+            wire::split(&switched).and_then(|(_, payload)| parse_probe(payload)),
+            Some((SWITCH_TO_STANDBY, 9))
         );
         // WireGuard's four message types, a keepalive-sized data packet and a probe-length
         // data packet stay ciphertext.

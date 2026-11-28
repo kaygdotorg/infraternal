@@ -77,11 +77,13 @@ Revoking a host closes both carriers and withdraws all of its requests.
 
 While QUIC carries data and its TCP link is ready, pair traffic starts a probe
 at most once per second. The first unanswered probe promotes TCP after 650 ms.
-A reply cancels that deadline. A peer receiving data on the TCP standby follows
-the switch, so an outage in one direction can recover too. The pair keeps its
-shim and WireGuard session through the change. QUIC can regain the pair with
-a fresh sustained win under the existing dwell rule. Idle pairs start no
-probes or failure timers (D402 Q7).
+A reply cancels that deadline. The node sends a switch marker on the linked
+TCP standby so the peer can follow during an outage in one direction. The
+marker uses the existing 12-byte probe payload with kind `0xf2` and the missed
+probe's token. Its receiver checks that it arrived on the current standby
+link. The pair keeps its shim and WireGuard session through the change. QUIC
+can regain the pair with a fresh sustained win under the existing dwell rule.
+Idle pairs start no probes or failure timers (D402 Q7).
 
 ## Relay list and the relay role (D402 Q2–Q4)
 
