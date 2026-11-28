@@ -320,6 +320,64 @@ func theAppRecognisesTunnelReasons() async {
     report.expect(TunnelEnd(nil) == nil, "no error was taken for a reason")
 }
 
+/// A write the OS refuses for a moment is retried, and pumping goes on.
+func aRefusedWriteIsRetried() async {
+    let system = FakeSystem()
+    let endpoint = FakeEndpoint()
+    let refusals = Shared(0)
+    system.refusals.update { $0 = 2 }
+    let pump = PacketPump(system: system, endpoint: endpoint, refused: { refusals.update { $0 += 1 } })
+    endpoint.outgoing.update { $0 = [packets(0..<2), packets(2..<4)] }
+    report.expect(
+        await eventually { system.written.value == [packets(0..<2), packets(2..<4)] },
+        "the OS accepted \(system.written.value.count) of 2 batches"
+    )
+    system.deliver(packets(4..<5))
+    report.expect(await eventually { endpoint.submitted.value == packets(4..<5) }, "reading stopped")
+    report.expect(refusals.value == 0, "a passing refusal was reported")
+    pump.stop()
+}
+
+/// A write the OS keeps refusing ends the pump and is reported once, after a bounded
+/// number of attempts.
+func aLastingRefusalIsReported() async {
+    let system = FakeSystem()
+    let endpoint = FakeEndpoint()
+    let refusals = Shared(0)
+    system.refusals.update { $0 = Int.max }
+    let pump = PacketPump(system: system, endpoint: endpoint, refused: { refusals.update { $0 += 1 } })
+    endpoint.outgoing.update { $0 = [packets(0..<2), packets(2..<4)] }
+    report.expect(await eventually { refusals.value == 1 }, "the refusal was never reported")
+    report.expect(system.attempts.value == 4, "\(system.attempts.value) attempts instead of 4")
+    report.expect(system.written.value.isEmpty, "a refused batch counted as written")
+    pump.stop()
+}
+
+/// A pump stopped between retries reports nothing.
+func aStoppedPumpReportsNoRefusal() async {
+    let system = FakeSystem()
+    let endpoint = FakeEndpoint()
+    let refusals = Shared(0)
+    system.refusals.update { $0 = Int.max }
+    let pump = PacketPump(system: system, endpoint: endpoint, refused: { refusals.update { $0 += 1 } })
+    endpoint.outgoing.update { $0 = [packets(0..<1)] }
+    report.expect(await eventually { system.attempts.value >= 1 }, "no write was attempted")
+    pump.stop()
+    // sleep: longer than every retry pause together, to see that no report follows.
+    try? await Task.sleep(for: .milliseconds(600))
+    report.expect(refusals.value == 0, "a stopped pump reported a refusal")
+}
+
+/// A refusal the owner reports takes the current tunnel down with that reason.
+func aReportedRefusalCancelsTheTunnel() async {
+    let enrolment = FakeEnrolment()
+    let cancelled = Shared<[TunnelEnd]>([])
+    retireEnrolment(enrolment, because: .packetsRefused, detach: { true }, cancelTunnel: { end in
+        cancelled.update { $0.append(end) }
+    })
+    report.expect(cancelled.value == [.packetsRefused], "cancelled with \(cancelled.value)")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -329,6 +387,10 @@ let tests: [(String, () async -> Void)] = [
     ("a local failure leaves the tunnel up", aLocalFailureLeavesTheTunnelUp),
     ("a stale enrolment cannot cancel the tunnel", aStaleEnrolmentCannotCancelTheTunnel),
     ("the app recognises tunnel reasons", theAppRecognisesTunnelReasons),
+    ("a refused write is retried", aRefusedWriteIsRetried),
+    ("a lasting refusal is reported", aLastingRefusalIsReported),
+    ("a stopped pump reports no refusal", aStoppedPumpReportsNoRefusal),
+    ("a reported refusal cancels the tunnel", aReportedRefusalCancelsTheTunnel),
 ]
 
 /// How many tests failed.

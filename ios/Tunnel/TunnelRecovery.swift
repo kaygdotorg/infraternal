@@ -157,7 +157,8 @@ func retireEnrolment(
     let accessEnded = enrolment.isRetired()
     let wasCurrent = detach()
     enrolment.close()
-    if wasCurrent && accessEnded { cancelTunnel(.accessEnded) }
+    guard wasCurrent, let reason = failure ?? (accessEnded ? .accessEnded : nil) else { return }
+    cancelTunnel(reason)
 }
 
 /// The operating system's side of the packet tunnel.
@@ -178,7 +179,12 @@ protocol PacketEndpoint: AnyObject {
 }
 
 /// Pumps plaintext IP packets between the operating system and the mesh worker.
+///
+/// A refused write is retried with a short pause. If the OS still refuses, the
+/// pump stops both directions and tells its owner, which takes the tunnel down.
 final class PacketPump: @unchecked Sendable {
+    /// Pauses before each retry of a refused write. The batch is held meanwhile.
+    private static let retryPauses: [Duration] = [.milliseconds(10), .milliseconds(50), .milliseconds(250)]
     /// The OS tunnel flow scoped to the current provider.
     private let system: PacketSystem
     /// The worker's bounded endpoint for this generation.
@@ -201,7 +207,7 @@ final class PacketPump: @unchecked Sendable {
             writer = Task { [weak self, endpoint] in
                 while !Task.isCancelled {
                     let batch = await endpoint.takePackets()
-                    guard !batch.isEmpty, self?.write(batch) == true else { break }
+                    guard !batch.isEmpty, await self?.deliver(batch) == true else { break }
                 }
                 self?.stop()
             }
@@ -237,9 +243,44 @@ final class PacketPump: @unchecked Sendable {
         }
     }
 
+    /// Writes one batch, retrying a refusal. False ends the pump, after reporting a
+    /// refusal that outlasted every retry.
+    private func deliver(_ batch: [Data]) async -> Bool {
+        var pauses = Self.retryPauses.makeIterator()
+        while true {
+            switch write(batch) {
+            case .written: return true
+            case .stopped: return false
+            case .refused: break
+            }
+            guard let pause = pauses.next() else { break }
+            do { try await Task.sleep(for: pause) } catch { return false }
+        }
+        // A pump the owner already stopped has nothing left to report.
+        let report = lock.withLock {
+            defer { running = false }
+            return running
+        }
+        if report { refused() }
+        return false
+    }
+
+    /// What became of one write attempt.
+    private enum WriteResult {
+        /// The OS took the batch.
+        case written
+        /// The OS refused it this time.
+        case refused
+        /// The pump was stopped, so nothing was attempted.
+        case stopped
+    }
+
     /// Writes one batch while the pump is running.
-    private func write(_ batch: [Data]) -> Bool {
-        lock.withLock { running && system.writeBatch(batch) }
+    private func write(_ batch: [Data]) -> WriteResult {
+        lock.withLock {
+            guard running else { return .stopped }
+            return system.writeBatch(batch) ? .written : .refused
+        }
     }
 
     /// Cancels the remaining write even if the provider released the pump during a read.

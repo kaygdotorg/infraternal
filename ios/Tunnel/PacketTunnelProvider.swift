@@ -235,7 +235,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ) -> Bool {
         sessionLock.withLock {
             guard meshSession === mesh, control === connection, packetPump == nil else { return false }
-            packetPump = PacketPump(system: packetFlow, endpoint: endpoint, refused: {})
+            packetPump = PacketPump(system: packetFlow, endpoint: endpoint, refused: { [weak self, weak mesh] in
+                guard let mesh else { return }
+                self?.retireMesh(mesh, because: .packetsRefused)
+            })
             let keeper = ControlKeeper(
                 enrolment: mesh,
                 current: connection,
@@ -281,8 +284,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     /// Tear down only this enrollment so a stale attempt cannot clear a newer provider session.
-    private func retireMesh(_ mesh: DeviceMeshSession) {
-        retireEnrolment(mesh, detach: {
+    private func retireMesh(_ mesh: DeviceMeshSession, because failure: TunnelEnd? = nil) {
+        retireEnrolment(mesh, because: failure, detach: {
             sessionLock.withLock {
                 guard meshSession === mesh else { return false }
                 reconnect?.cancel()
