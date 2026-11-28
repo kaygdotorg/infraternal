@@ -217,12 +217,10 @@ test.describe("on a phone", () => {
 
     const headerPoint = await card.evaluate((root) => {
       const header = root.querySelector<HTMLElement>(".ui-window-head")!.getBoundingClientRect();
-      const y = header.top + header.height / 2;
-      for (let x = header.left + 1; x < header.right - 1; x += 1) {
-        const target = document.elementFromPoint(x, y);
-        if (!target?.closest(".ui-window-pill, .cl-port")) return { x, y };
-      }
-      return null;
+      const pill = root.querySelector<HTMLElement>(".ui-window-pill")!.getBoundingClientRect();
+      const actions = root.querySelector<HTMLElement>(".ui-window-actions")!.getBoundingClientRect();
+      const right = actions.width > 0 ? actions.left : header.right - 8;
+      return right - pill.right >= 8 ? { x: (pill.right + right) / 2, y: header.top + header.height / 2 } : null;
     });
     expect(headerPoint, "the phone header needs a reachable hold area for resize mode").not.toBeNull();
     const input = await page.context().newCDPSession(page);
@@ -232,6 +230,8 @@ test.describe("on a phone", () => {
         touchPoints: type === "touchEnd" ? [] : [{ x, y, id: 1 }],
       });
     await touch("touchStart", headerPoint!.x, headerPoint!.y);
+    // sleep: allow the shared 450 ms press-and-hold to reveal the resize grips.
+    await page.waitForTimeout(650);
     await expect(card).toHaveAttribute("data-resize", "touch");
     await touch("touchEnd");
 
