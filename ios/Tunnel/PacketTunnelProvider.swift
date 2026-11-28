@@ -2,6 +2,7 @@
 
 import Foundation
 import Darwin
+import Network
 import NetworkExtension
 
 /// Owns the Rust join key and authenticated control connection.
@@ -26,6 +27,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var packetPump: PacketFlowPump?
     /// Reconnects the device control stream after a transport loss.
     private var reconnect: Task<Void, Never>?
+    /// Watches the default network so a usable replacement need not wait for a keepalive timeout.
+    private var pathMonitor: NWPathMonitor?
+    /// Records the previous path on the same lock that protects the current control carrier.
+    private var previousPath: Underlay?
     /// The readable device label sent to the server for owner approval.
     private var hostname = "iphone-simulator"
 
@@ -62,6 +67,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             join = nil
             reconnect?.cancel()
             reconnect = nil
+            stopWatchingUnderlay()
             packetPump?.stop()
             packetPump = nil
             meshSession?.close()
@@ -211,6 +217,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard self.join === join else { return false }
             reconnect?.cancel()
             reconnect = nil
+            stopWatchingUnderlay()
             packetPump?.stop()
             packetPump = nil
             meshSession?.close()
@@ -230,11 +237,42 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         sessionLock.withLock {
             guard meshSession === mesh, control === connection, packetPump == nil else { return false }
             packetPump = PacketFlowPump(flow: packetFlow, endpoint: endpoint)
+            watchUnderlay(for: mesh)
             reconnect = Task { [weak self] in
                 await self?.keepControl(mesh, startingWith: connection)
             }
             return true
         }
+    }
+
+    /// Start watching after the interface is installed. The caller holds the session lock.
+    private func watchUnderlay(for mesh: DeviceMeshSession) {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self, weak mesh] path in
+            guard let self, let mesh else { return }
+            self.underlayChanged(Underlay(path), for: mesh)
+        }
+        pathMonitor = monitor
+        monitor.start(queue: DispatchQueue(label: "infraternal.tunnel.underlay"))
+    }
+
+    /// Ignore the first observation and changes that leave no usable path.
+    private func underlayChanged(_ path: Underlay, for mesh: DeviceMeshSession) {
+        let previous = sessionLock.withLock {
+            guard meshSession === mesh else { return nil as HTTPSDeviceControl? }
+            let old = previousPath
+            previousPath = path
+            guard path.isUsable, let old, old != path else { return nil }
+            return control
+        }
+        previous?.close()
+    }
+
+    /// Cancel the observation and drop its baseline before the provider installs a new mesh.
+    private func stopWatchingUnderlay() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        previousPath = nil
     }
 
     /// Reconnect after a dead WebSocket without reinstalling interface settings or restarting packets.
@@ -281,6 +319,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard meshSession === mesh else { return }
             reconnect?.cancel()
             reconnect = nil
+            stopWatchingUnderlay()
             packetPump?.stop()
             packetPump = nil
             control?.close()
@@ -323,6 +362,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         }
         return result == KERN_SUCCESS ? info.phys_footprint : nil
+    }
+}
+
+/// Network changes that can move the control stream to another physical interface.
+private struct Underlay: Equatable {
+    /// Whether the OS can make a new connection on this path.
+    let isUsable: Bool
+    /// The first physical interface eligible for the default path, in OS preference order.
+    let interface: NWInterface?
+
+    /// Capture only the parts relevant to replacing a TCP carrier.
+    init(_ path: Network.NWPath) {
+        isUsable = path.status == .satisfied
+        interface = path.availableInterfaces.first { interface in
+            switch interface.type {
+            case .wifi, .cellular, .wiredEthernet:
+                path.usesInterfaceType(interface.type)
+            default:
+                false
+            }
+        }
     }
 }
 
