@@ -138,10 +138,15 @@ access (#341 B19).
     `ee/` directory. D334 confirms that invites and multi-user management live
     there.
     - *Later (owner, 2026-11-21, #557):* commercial code is not an ee/ directory: it lives in kayg/infraternal-enterprise (D277).
-32. **Tiers.** Community: free, one user, all features, unlimited hosts.
-    Homelab: one-time payment, about 10 users. Team: per user per month.
-    Enterprise: contact sales. Apps: a subscription for iOS and macOS, with
-    push and sync. No prices go in the repo before launch.
+32. **Tiers.** Community: free, up to 6 users, all features, unlimited
+    hosts. Enterprise: unlimited users, contact sales. Apps: a subscription
+    for iOS and macOS, with push and sync. No prices go in the repo before
+    launch.
+    *Amended 2026-11-28 by the owner:* Community grows from one to six users;
+    Enterprise has unlimited users. Homelab and Team are dropped for a
+    competitive free tier: [Tailscale Personal](https://tailscale.com/pricing)
+    allows up to 6 users and [NetBird Free](https://netbird.io/pricing) up to
+    5.
 33. **No paid feature work before there are users.** Build only the seams: the
     `ee/` directory, the license check and the role model.
 
