@@ -1,91 +1,121 @@
-# Reserved GotaTun receive service
+# GotaTun reserved receive share grill
 
-J1359 · [#260](https://git.kayg.org/kayg/infraternal/issues/260) · D397 · Research prototype
+J1359 · D397 · **For owner approval** · [Forgejo #260](https://git.kayg.org/kayg/infraternal/issues/260)
 
-The hub should give TCP and interactive peers access to receive work when
-many enrolled peers send UDP continuously. Equal peer turns reduced loaded
-p99 in J1316 but cost about 10% ordinary throughput. J1328 recovered that
-throughput by batching, then lost 15.0% aggregate TCP goodput and 23.5% on
-the slowest TCP peer in the 90-UDP/10-TCP mix. J1268's scheduling after AEAD
-also lost TCP goodput in that mix. J1249 found that capping CoDel reduced TCP
-goodput further. These results put the prototype before AEAD and keep the
-D397 mark-first delivery policy. [Prior measurements and fixtures](https://git.kayg.org/kayg/infraternal/issues/260)
+The owner chose a reserved share for TCP and interactive traffic when many
+enrolled peers compete for receive work. This grill asks how traffic earns
+that share, when the engine uses it, and what would justify a production
+change. The deployed queue policy is D397's mark-first CoDel.
 
-## Who qualifies
+## What the measurements show
 
-Use one score per configured peer. A packet updates it only after AEAD,
-replay acceptance and inner-source authorization. Each TCP packet and each ICMP
-packet up to 128 bytes adds one point, capped at eight. Other packets debit two
-points. Six points earn the reserve for up to one second after the last
-eligible packet. The prototype reads the IPv4 protocol or IPv6 base next
-header. It does not walk IPv6 extension chains. A pure TCP peer can earn
-service at bulk rates, and a small TCP or ICMP probe stream can earn service
-irrespective of the peer's encrypted packet size. A peer sending both TCP
-and UDP earns service according to its recent mix.
+| Engine or experiment | Ordinary flows | 90 UDP peers and 10 TCP peers |
+|---|---|---|
+| J1316, equal peer turns before decryption | p99 improved from 5.80 to 2.61 ms at 1 flow and 39.6 to 3.4 ms at 8 flows. Throughput fell about 10% in both cases. | Slowest TCP peer fell from 55.9 to 36.0 Mbit/s. |
+| J1328, batched equal turns | Recovered throughput. Single-flow p99 rose from 6.31 to 11.02 ms. | TCP goodput fell 15.0%. Slowest TCP peer fell from 74.7 to 57.2 Mbit/s. |
+| J1268, fair queuing after decryption | Eight-flow throughput fell 4.5% and CPU/Gbit rose 8.3%. | TCP goodput fell 9.6% and TCP p99 rose 16.1%. |
+| J1249, capped CoDel | | At 1.0 Gbit/s offered UDP, caps of 16, 64 and 256 reduced TCP goodput by 43%, 16% and 24%. |
 
-A low-rate rule risks penalizing bulk TCP precisely when protection is
-needed. In the J1328 mix, each flood peer offered about 11 Mbit/s on
-average while even the slowest TCP peer at the pin delivered 74.7 Mbit/s.
-A low-rate cutoff between those numbers would favor the UDP peers.
-Ciphertext length can describe small UDP datagrams as readily as TCP ACKs, and sender markings would need an explicit trust and rollout
-policy. The authenticated protocol score is testable using the existing
-TCP/UDP fixture. Its thresholds are prototype settings. A lightly used
-interactive peer can miss the six-packet threshold, an authorized peer can
-send TCP-shaped traffic to earn service, and the score cannot isolate
-individual flows inside one peer. UDP-based interactive traffic has no
-general reserve signal in this prototype.
+[J1316, J1328, J1268 and J1249 reports](https://git.kayg.org/kayg/infraternal/issues/260)
 
-## How work is shared
+A J1359 exploratory branch was built and measured before the approval
+requirement arrived. It used authenticated TCP/small-ICMP history, a 50%
+borrowable class share, and bounded shedding before crypto. In mix90, TCP
+goodput rose from 1.047 to 1.164 Gbit/s, against a 4.0% A/A gap. Bulk p99
+held at 17.13 to 17.16 ms. Single-flow p99 rose from 6.01 to 11.07 ms.
+Ordinary throughput stayed within A/A noise and CPU/Gbit fell. Both
+diagnostic runs dispatched about 64.5% of their charged work to the
+reserve, including borrowed service. The result supports further study
+of early admission. The p99 result fails the keep rule for this branch.
+[J1359 measurements and raw cells](https://git.kayg.org/kayg/infraternal/issues/260#issuecomment-108230)
 
-The prototype builds on J1328's batch preparation and bounded per-peer
-queues. [Fork prototype](https://git.kayg.org/kayg/gotatun-fork/commit/323cc0c5db791a34479cf47ec9a20c18e4e04a1b)
+## 1. What earns access to the reserve?
 
-The live receiver index selects the configured peer. The last authenticated
-endpoint and fresh score decide which class its FIFO joins on activation.
-Each class uses the same per-peer deficit round robin. While both classes
-have queued work, alternate by charged bytes to give each class 50% of
-scheduled work, up to one peer turn of rounding. A lone class can spend
-every turn. A datagram costs its ciphertext length plus 256 charged bytes
-for fixed processing work.
+- **Recent authenticated protocol history.** Use one score per configured
+  peer, updated after AEAD, replay acceptance and inner-source
+  authorization. TCP or small ICMP adds credit and other traffic spends
+  it. An expiry keeps stale history from qualifying the next burst.
+  The first prototype tested six points, an eight-point cap and one-second
+  expiry. Short-lived TCP flows can miss the threshold, authorized peers
+  can send TCP-shaped traffic, and ordinary UDP covers interactive flows
+  that use UDP. The fixture exercised TCP and UDP classification together.
+- **Recent rate, packet size or ACK timing.** A rate cutoff can favor a
+  low-rate flood peer over bulk TCP. In J1328 the UDP senders averaged
+  about 11 Mbit/s offered each, while the slowest TCP peer delivered
+  74.7 Mbit/s at the pin. Small ciphertext also covers small UDP packets.
+  ACK-clock inference would need its own bidirectional state and evidence.
+- **Explicit marking.** Configured peer classes can protect interactive
+  UDP. This requires an owner-managed trust policy and can grant a mixed
+  peer priority regardless of what it sends.
 
-At the end of staging a receive batch with a reserve peer and eight or more
-ordinary peer queues, apply a 48 KiB charged-work budget before preparation.
-Ordinary work can use 24 KiB plus the reserve's unused allowance. Only
-excess confirmed ordinary datagrams are shed. Keep whole datagrams if
-dropping one would leave part of the budget unused. Staged reserve and
-roaming candidates can take the batch above the budget and remain subject
-to the original queue bounds. A single class can drain the ordinary batch
-without a pressure cap. Queue setup and servicing triggered by a full
-queue can precede this batch-end check. The budget describes work staged
-inside the engine and cannot protect against drops in the UDP socket or
-physical link.
+**Recommendation:** Start from authenticated protocol history for this
+TCP-focused experiment. Measure sparse peers, clients that mix TCP and
+UDP, and deliberately misleading authorized traffic before proposing
+production defaults. Treat the score as a scheduling hint.
 
-During rekey, live indices for the same peer share its FIFO and score.
-Peer replacement gets fresh state. Before crypto, revalidate the selected
-index against the configured peer. A new endpoint starts in the ordinary
-class and retains J1328's bounded roaming slot. A roaming packet arriving
-behind confirmed traffic in an active reserve FIFO keeps its receive
-position, with at most one such packet waiting. AEAD and replay acceptance
-still govern endpoint updates. Handshakes and cookies continue through the
-existing control paths. Original receive timestamps reach CoDel.
+## 2. How much work should the reserve get, and when?
 
-## Cost and keep rule
+- **50% while both classes have queued work.** Account by ciphertext
+  bytes plus a small fixed per-datagram charge. Let a ready class borrow
+  all unused service. Keep per-peer FIFO and deficit round robin inside
+  each class. J1359 tested 50% with a batch-end admission cap and gained
+  TCP goodput. Its mixed p99 stayed flat.
+- **A smaller reserve, such as 25%.** Gives ordinary peers a larger floor
+  while both classes have work. Measure it against 50% at the same offered
+  load. The existing run cannot establish its effect on p99.
+- **Strict priority.** Gives a qualifying peer first access to every
+  ready turn. Sustained qualifying traffic can starve ordinary peers.
 
-The classifier adds a score and optional monotonic timestamp per peer, one
-clock sample per receive batch and one per authorized completion run. Each
-authorized packet does a bounded protocol read and score update. The
-existing endpoint hint lock also reads eligibility. Scheduling adds two
-active lists and a class balance updated per turn. Pressured batches may
-walk bounded FIFO tails before AEAD. There is no new timer, worker or
-per-packet allocation in the reserve logic. The J1328 queue and staging
-costs remain part of the comparison with the dev pin.
+**Recommendation:** Use 50% as a comparison arm, with a borrowable
+ordinary share. Measure where queue time accrues before tuning the
+percentage. Keep the dev pin as the control and use 25% to test the
+goodput and latency trade-off after locating the bottleneck.
 
-Compare against `db9d51d0` on backup01 with interleaved cells and baseline
-A/A windows. For one and eight CUBIC flows collect throughput, loss-aware
-RTT p99 and CPU per delivered Gbit. For ten bulk TCP peers, one idle
-probe, and ninety UDP peers at a 1 Gbit/s offered payload rate, also collect
-slowest TCP peer, delivered UDP, socket loss and the class work counters
-in a separate diagnostic run. Keep the prototype only if ordinary
-throughput and CPU/Gbit fall within observed A/A noise and TCP goodput and
-p99 both improve in the mix. The document and prototype are research
-deliverables. Any production pin or change to D397 requires owner review.
+## 3. Where should classification and scheduling run?
+
+- **Pressure-only staging on the existing receive path.** Keep ordinary
+  batches on the pinned path and stage classified data only when
+  different traffic classes compete for bounded receive work. Measure a
+  pressure signal based on ready work and queue age. The classifier costs
+  one score and timestamp per peer, a bounded header read per authorized
+  packet, and shared clock reads per batch and completion run. Charge
+  queued work per datagram and byte. Bound the work and memory retained
+  ahead of crypto.
+- **Always stage as in J1328.** Reuses its batching and peer-local FIFO.
+  J1328 and the exploratory branch both had single-flow p99 near 11 ms,
+  against about 6 ms on their pins. The runs cannot isolate the cost of
+  always staging from other differences.
+- **Schedule after decryption.** Gives access to authenticated inner flow
+  headers. Crypto has already been spent on every admitted packet.
+  J1268 lost TCP goodput and p99 in this fixture.
+
+**Recommendation:** Compare pressure-only staging with the pinned path.
+Measure arrival-to-prepare, prepare-to-crypto and completion-to-TUN
+separately. Verify the same receive timestamps reach D397's CoDel.
+
+## 4. What happens during roaming and rekey?
+
+- **Keep one bounded peer budget across live session indices.** The live
+  receiver index selects a provisional peer. The confirmed endpoint and
+  fresh score can qualify a FIFO for the reserve. Keep a bounded ordinary
+  path for unknown endpoints and separate service for control. Revalidate
+  the peer and index at dispatch. AEAD and replay acceptance still
+  govern endpoint updates. A replacement peer starts with fresh state.
+- **Give every live index match the peer's reserve.** Saves an endpoint
+  hint and gives rebindings immediate access. Data that only carries the
+  visible index can then compete for the provisional reserve.
+
+**Recommendation:** Keep the bounded roaming path, existing control
+admission, and peer-local order. Exercise rebinding, rekey overlap,
+allowed-source rejection and peer replacement in isolated fixtures.
+
+## 5. What result would earn adoption?
+
+**Recommendation:** Require both TCP goodput and loss-aware p99 to
+improve in mix90 beyond the paired A/A spread. Also require ordinary
+1- and 8-flow throughput and CPU/Gbit within A/A noise, and check
+single-flow p99 against its own control. Report the slowest TCP peer,
+flood delivery, idle-peer p99 and socket drops. Use interleaved windows
+with matched offered UDP, plus a separate instrumentation run. Keep the
+current pin while the grill is open. Product adoption and any D397
+change come back to the owner with the receipts.
