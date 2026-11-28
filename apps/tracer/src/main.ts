@@ -754,6 +754,10 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
       onRecoveryCompleted: (message) => { if (generation === sessionGeneration) endSession(message); },
       // Nothing is constructed, and so no connection opened, for a session that has already ended (sign-out while loading).
       isCurrent: () => generation === sessionGeneration,
+      // The window canvas preview hosts this terminal in one of its windows. It takes the caret on open only while that window is
+      // still the active one: a flow already open on another window (Add hosts) keeps its autofocused field, however fast the
+      // terminal engine arrives (#651).
+      ...(canvasMode ? { shouldFocusOnOpen: () => screen?.terminalHost.closest(".ui-window")?.hasAttribute("data-active") === true } : {}),
       traceMockServer: probeMode && mockMode,
       ...(scrollbackLimit === undefined ? {} : { scrollbackLimit }),
       ...(initialSessionId ? { initialSessionId } : {}),
