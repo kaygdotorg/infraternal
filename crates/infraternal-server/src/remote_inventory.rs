@@ -21,7 +21,7 @@ pub(crate) fn host_display_name(
         .unwrap_or_else(|| fallback_machine_name(os, &id.simple().to_string()))
 }
 
-/// Public host facts and an optional server-owned cleanup status, read together.
+/// Public host facts, enrollment timestamps and an optional server-owned cleanup status, read together.
 type AdmittedHostRow = (
     [u8; 16],
     String,
@@ -29,6 +29,8 @@ type AdmittedHostRow = (
     Option<String>,
     String,
     Option<String>,
+    i64,
+    Option<i64>,
 );
 
 #[cfg(test)]
@@ -62,7 +64,7 @@ impl Source {
             // binary UUID so every admitted row has a canonical cursor.
             let after = cursor.as_ref().map(<[u8; 16]>::as_slice);
             let rows = sqlx::query(
-                "SELECT h.id,COALESCE(b.address,''),COALESCE(b.os,h.reported_os),h.hostname,h.mode,CASE WHEN EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) THEN CASE WHEN EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id AND c.revoked_at IS NULL AND c.not_after>unixepoch()) THEN 'pending' ELSE 'retired-unreachable' END END FROM remote_hosts h LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id WHERE h.owner_id=? AND h.revoked_at IS NULL AND typeof(h.id)='blob' AND length(h.id)=16 AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id) AND (? IS NULL OR h.id>?) ORDER BY h.id LIMIT 129")
+                "SELECT h.id,COALESCE(b.address,''),COALESCE(b.os,h.reported_os,h.device_os),h.hostname,h.mode,CASE WHEN EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=h.id AND q.confirmed=0) THEN CASE WHEN EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id AND c.revoked_at IS NULL AND c.not_after>unixepoch()) THEN 'pending' ELSE 'retired-unreachable' END END,h.created_at,(SELECT MAX(s.last_seen) FROM terminal_sessions s WHERE s.remote_host_id=h.id) FROM remote_hosts h LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id WHERE h.owner_id=? AND h.revoked_at IS NULL AND typeof(h.id)='blob' AND length(h.id)=16 AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id) AND (? IS NULL OR h.id>?) ORDER BY h.id LIMIT 129")
                 .bind(account).bind(after).bind(after).fetch_all(&self.pool).await
                 .map_err(|error| tracing::warn!(%error, "host inventory query failed"))?;
             let remaining = 128 - decoded.len();
@@ -288,7 +290,7 @@ impl Inventory for Source {
             let mut last = None;
             let mut hosts = Vec::with_capacity(rows.len());
             let mut bytes = 1024;
-            for (id, address, os, hostname, mode, cleanup) in rows {
+            for (id, address, os, hostname, mode, cleanup, created_at, last_seen) in rows {
                 let id = Uuid::from_bytes(id);
                 let user = address.split_once('@').map(|(user, _)| user);
                 let name = host_display_name(id, &address, hostname.as_deref(), os.as_deref());
@@ -298,9 +300,19 @@ impl Inventory for Source {
                 let online = cleanup.is_none() && self.hosts.online(id).await;
                 let mut value = json!({"id":id,"name":name,"user":if mode == "rootful" {Some("root")} else {user},"os":os,"address":if address.is_empty(){None}else{Some(&address)},"online":online});
                 // A device (a phone, #580) is listed so the owner can see and remove it, and
-                // marked so no screen offers a terminal or a login on it.
+                // marked so no screen offers a terminal or a login on it. Ordinary hosts
+                // carry their install mode (`rootless` or `rootful`) so duplicate names can
+                // be told apart in the palette (#628).
                 if mode == "device" {
                     value["device"] = true.into();
+                } else if mode == "rootless" || mode == "rootful" {
+                    value["mode"] = mode.into();
+                }
+                if created_at > 0 {
+                    value["added_at"] = created_at.into();
+                }
+                if let Some(last_seen) = last_seen.filter(|&seen| seen > 0) {
+                    value["last_seen"] = last_seen.into();
                 }
                 // `"direct": false` marks a live host whose enrollment has no
                 // direct server address: it links over HTTPS only, so the
@@ -529,6 +541,39 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// Host inventory exposes install mode, enrollment time and last session activity so
+    /// duplicate host names can be told apart in the palette (#628).
+    #[tokio::test]
+    async fn inventory_exposes_mode_added_at_and_last_seen_when_present() {
+        let (_, pool, host) = crate::enrollment::authority::tests::enrolled().await;
+        let source = Source {
+            pool: pool.clone(),
+            hosts: RemoteHosts::default(),
+            #[cfg(feature = "mesh")]
+            mesh: None,
+        };
+        let initial = source.list("owner", None).await.unwrap();
+        let entry = &initial["hosts"][0];
+        assert_eq!(entry["mode"], "rootless");
+        assert!(entry["added_at"].as_i64().is_some_and(|ts| ts > 0));
+        assert!(entry.get("last_seen").is_none());
+
+        sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen,remote_host_id) VALUES('sess-1','owner',200,450,?)")
+            .bind(host.as_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen,remote_host_id) VALUES('sess-2','owner',300,725,?)")
+            .bind(host.as_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let with_sessions = source.list("owner", None).await.unwrap();
+        assert_eq!(with_sessions["hosts"][0]["last_seen"], 725);
+        assert_eq!(with_sessions["hosts"][0]["mode"], "rootless");
     }
 }
 

@@ -11,6 +11,22 @@
 
 export type HostPlatform = "ubuntu" | "debian" | "redhat" | "proxmox" | "nixos" | "apple" | "unknown";
 
+/** Plain user-facing OS names for known host platforms; `unknown` has no display name. */
+const PLATFORM_NAMES: Record<HostPlatform, string> = {
+  ubuntu: "Ubuntu",
+  debian: "Debian",
+  redhat: "Red Hat",
+  proxmox: "Proxmox",
+  nixos: "NixOS",
+  apple: "macOS",
+  unknown: "",
+};
+
+/** Returns the human-readable operating-system name for a host platform, or `""` when unknown. */
+export function hostPlatformName(platform: HostPlatform | undefined): string {
+  return platform ? PLATFORM_NAMES[platform] : "";
+}
+
 /** Maps an operating-system label from host facts to the shared mark set. */
 export function hostPlatformFromOs(os: string): HostPlatform {
   const normalized = os.toLowerCase();
