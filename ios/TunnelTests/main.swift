@@ -378,6 +378,86 @@ func aReportedRefusalCancelsTheTunnel() async {
     report.expect(cancelled.value == [.packetsRefused], "cancelled with \(cancelled.value)")
 }
 
+/// The interfaces the path tests move between.
+let wifi = Underlay(isUsable: true, interface: "wifi")
+/// The second interface of the path tests.
+let cellular = Underlay(isUsable: true, interface: "cellular")
+
+/// A path change during a long backoff reconnects at once, there and back.
+func aPathChangeEndsTheBackoff() async {
+    let fixture = KeeperFixture { _, _ in throw URLError(.cannotConnectToHost) }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(await eventually { fixture.opens.value == 1 }, "no first attempt")
+    fixture.keeper.pathChanged(to: cellular)
+    report.expect(await eventually { fixture.opens.value == 2 }, "cellular did not reconnect at once")
+    fixture.keeper.pathChanged(to: wifi)
+    report.expect(await eventually { fixture.opens.value == 3 }, "Wi-Fi did not reconnect at once")
+    running.cancel()
+    report.expect(await running.value == false, "a cancelled keeper asked for retirement")
+}
+
+/// Losing the network and regaining the same interface also reconnects at once.
+func aRegainedPathEndsTheBackoff() async {
+    let fixture = KeeperFixture { _, _ in throw URLError(.cannotConnectToHost) }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(await eventually { fixture.opens.value == 1 }, "no first attempt")
+    fixture.keeper.pathChanged(to: Underlay(isUsable: false, interface: nil))
+    fixture.keeper.pathChanged(to: wifi)
+    report.expect(await eventually { fixture.opens.value == 2 }, "the regained path waited")
+    running.cancel()
+    _ = await running.value
+}
+
+/// Hearing the same path again leaves the backoff alone.
+func anUnchangedPathKeepsTheBackoff() async {
+    let fixture = KeeperFixture { _, _ in throw URLError(.cannotConnectToHost) }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(await eventually { fixture.opens.value == 1 }, "no first attempt")
+    fixture.keeper.pathChanged(to: wifi)
+    // sleep: an attempt that skipped the wait would start well within this.
+    try? await Task.sleep(for: .milliseconds(200))
+    report.expect(fixture.opens.value == 1, "an unchanged path skipped the backoff")
+    running.cancel()
+    _ = await running.value
+}
+
+/// A change while a connection is still coming up replaces it without a wait.
+func aPathChangeRestartsAnAttemptInFlight() async {
+    let fixture = KeeperFixture { attempt, _ in FakeConnection(ready: attempt > 1) }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(await eventually { fixture.opened.value.count == 1 }, "no first attempt")
+    fixture.keeper.pathChanged(to: cellular)
+    report.expect(await eventually { fixture.opens.value == 2 }, "the next attempt waited")
+    running.cancel()
+    _ = await running.value
+}
+
+/// A change that lands while a connection is being opened discards that connection.
+func aPathChangeDuringOpenDiscardsTheConnection() async {
+    let fixture = KeeperFixture { attempt, fixture in
+        if attempt == 1 { fixture.keeper.pathChanged(to: cellular) }
+        return FakeConnection(ready: attempt > 1)
+    }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(await eventually { fixture.opens.value == 2 }, "the old path's connection was kept")
+    report.expect(
+        await eventually { fixture.opened.value.first?.closed.value == true },
+        "the old path's connection stayed open"
+    )
+    running.cancel()
+    _ = await running.value
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -391,6 +471,11 @@ let tests: [(String, () async -> Void)] = [
     ("a lasting refusal is reported", aLastingRefusalIsReported),
     ("a stopped pump reports no refusal", aStoppedPumpReportsNoRefusal),
     ("a reported refusal cancels the tunnel", aReportedRefusalCancelsTheTunnel),
+    ("a path change ends the backoff", aPathChangeEndsTheBackoff),
+    ("a regained path ends the backoff", aRegainedPathEndsTheBackoff),
+    ("an unchanged path keeps the backoff", anUnchangedPathKeepsTheBackoff),
+    ("a path change restarts an attempt in flight", aPathChangeRestartsAnAttemptInFlight),
+    ("a path change during open discards the connection", aPathChangeDuringOpenDiscardsTheConnection),
 ]
 
 /// How many tests failed.

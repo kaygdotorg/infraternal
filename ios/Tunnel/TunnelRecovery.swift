@@ -33,25 +33,63 @@ struct Underlay: Equatable {
 }
 
 /// The wait between reconnect attempts: none after a success, then 1, 2, 4 and 8 units.
+///
+/// A network change starts the sequence over and ends a wait in progress, because
+/// failures on the previous path say nothing about the new one.
 final class ReconnectBackoff: @unchecked Sendable {
     /// Length of one step. The provider uses a second.
     private let unit: Duration
-    /// Protects the step count.
+    /// Protects everything below.
     private let lock = NSLock()
     /// How many units the next attempt waits.
     private var steps = 0
+    /// Counts network changes, so an attempt knows whether its path is still current.
+    private var path = 0
+    /// The wait in progress, which a network change ends.
+    private var sleeper: Task<Void, Never>?
 
     /// Starts with no wait.
     init(unit: Duration) { self.unit = unit }
 
-    /// Waits before the next attempt. Returns early if the calling task is cancelled.
+    /// Waits before the next attempt. Returns early on a network change or if the
+    /// calling task is cancelled.
     func pause() async {
-        let count = lock.withLock { steps }
-        if count > 0 { try? await Task.sleep(for: unit * count) }
+        let wait: Task<Void, Never>? = lock.withLock {
+            guard steps > 0 else { return nil }
+            let length = unit * steps
+            let task = Task<Void, Never> { try? await Task.sleep(for: length) }
+            sleeper = task
+            return task
+        }
+        await withTaskCancellationHandler {
+            await wait?.value
+        } onCancel: {
+            wait?.cancel()
+        }
     }
 
-    /// Lengthens the next wait after a failed attempt.
-    func failed() { lock.withLock { steps = min(8, max(1, steps * 2)) } }
+    /// Marks the start of an attempt. Pass the result to `failed` or `moved`.
+    func begin() -> Int { lock.withLock { path } }
+
+    /// Whether the network changed after the attempt began.
+    func moved(since attempt: Int) -> Bool { lock.withLock { path != attempt } }
+
+    /// Lengthens the next wait, unless the attempt ran on a path that has since changed.
+    func failed(attempt: Int) {
+        lock.withLock {
+            if path == attempt { steps = min(8, max(1, steps * 2)) }
+        }
+    }
+
+    /// Starts over for a new network path and ends any wait in progress.
+    func reset() {
+        lock.withLock {
+            path += 1
+            steps = 0
+            sleeper?.cancel()
+            sleeper = nil
+        }
+    }
 
     /// Lets the attempt after a working connection start at once.
     func succeeded() { lock.withLock { steps = 0 } }
@@ -101,14 +139,24 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
             connection.close()
             while !Task.isCancelled && !enrolment.isRetired() {
                 await backoff.pause()
-                if Task.isCancelled { break }
+                if Task.isCancelled || enrolment.isRetired() { break }
+                let attempt = backoff.begin()
                 do {
                     let replacement = try open()
                     guard adopt(replacement) else {
                         replacement.close()
                         return false
                     }
-                    lock.withLock { current = replacement }
+                    // A change during `open` closed the connection before this one,
+                    // so this one may be bound to the path that just went away.
+                    let stale = lock.withLock {
+                        current = replacement
+                        return backoff.moved(since: attempt)
+                    }
+                    if stale {
+                        replacement.close()
+                        continue
+                    }
                     do {
                         try await replacement.waitForMesh()
                     } catch {
@@ -119,7 +167,7 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
                     backoff.succeeded()
                     break
                 } catch {
-                    backoff.failed()
+                    backoff.failed(attempt: attempt)
                 }
             }
             if enrolment.isRetired() { break }
@@ -127,12 +175,14 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
         return !Task.isCancelled
     }
 
-    /// Closes the connection when the preferred interface changes or becomes usable again.
+    /// When the preferred interface changes or becomes usable again, closes the
+    /// connection and lets its replacement start at once.
     func pathChanged(to path: Underlay) {
         let stale: Connection? = lock.withLock {
             let old = previous
             previous = path
             guard path.isUsable, let old, old != path else { return nil }
+            backoff.reset()
             return current
         }
         stale?.close()
