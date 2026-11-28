@@ -14,8 +14,8 @@ D397 mark-first delivery policy. [Prior measurements and fixtures](https://git.k
 ## Who qualifies
 
 Use one score per configured peer. A packet updates it only after AEAD,
-replay acceptance and inner-source authorization. TCP and ICMP packets at
-most 128 bytes add one point, capped at eight. Other packets debit two
+replay acceptance and inner-source authorization. Each TCP packet and each ICMP
+packet up to 128 bytes adds one point, capped at eight. Other packets debit two
 points. Six points earn the reserve for up to one second after the last
 eligible packet. The prototype reads the IPv4 protocol or IPv6 base next
 header. It does not walk IPv6 extension chains. A pure TCP peer can earn
@@ -24,8 +24,10 @@ irrespective of the peer's encrypted packet size. A peer sending both TCP
 and UDP earns service according to its recent mix.
 
 A low-rate rule risks penalizing bulk TCP precisely when protection is
-needed. Ciphertext length can describe small UDP datagrams as readily as
-TCP ACKs, and sender markings would need an explicit trust and rollout
+needed. In the J1328 mix, each flood peer offered about 11 Mbit/s on
+average while even the slowest TCP peer at the pin delivered 74.7 Mbit/s.
+A low-rate cutoff between those numbers would favor the UDP peers.
+Ciphertext length can describe small UDP datagrams as readily as TCP ACKs, and sender markings would need an explicit trust and rollout
 policy. The authenticated protocol score is testable using the existing
 TCP/UDP fixture. Its thresholds are prototype settings. A lightly used
 interactive peer can miss the six-packet threshold, an authorized peer can
@@ -35,8 +37,10 @@ general reserve signal in this prototype.
 
 ## How work is shared
 
-Use J1328's batch preparation and bounded per-peer queues. The live
-receiver index selects the configured peer. The last authenticated
+The prototype builds on J1328's batch preparation and bounded per-peer
+queues. [Fork prototype](https://git.kayg.org/kayg/gotatun-fork/commit/323cc0c5db791a34479cf47ec9a20c18e4e04a1b)
+
+The live receiver index selects the configured peer. The last authenticated
 endpoint and fresh score decide which class its FIFO joins on activation.
 Each class uses the same per-peer deficit round robin. While both classes
 have queued work, alternate by charged bytes to give each class 50% of
