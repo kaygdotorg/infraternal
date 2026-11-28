@@ -36,7 +36,7 @@ import type { FloatModule } from "./windows/float.on-demand";
 import type { DetailsModule } from "./windows/details.on-demand";
 import type { InputLock } from "./windows/input-lock";
 import type { Visibility } from "./windows/visibility";
-import type { EdgeFade } from "./windows/edge-fade";
+import type { EdgeFade } from "./windows/edge-fade.on-demand";
 import type { PillModule } from "./toolbar/pill";
 import type { ViewList } from "./toolbar/viewlist";
 import type { TreeModule } from "./toolbar/tree";

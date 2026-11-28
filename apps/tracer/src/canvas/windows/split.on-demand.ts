@@ -11,7 +11,7 @@
 import type { Ctx, ViewRec, WinRec } from "../context";
 import { COLUMN_GAP } from "../layout/geometry";
 import { freshColumnId, columnEls } from "../layout/columns";
-import { setColumnWidth, pushHalf } from "../layout/column-els";
+import { setColumnWidth } from "../layout/column-els";
 import type { Col } from "../layout/grid";
 import { inGroup, loadGroups, type Groups } from "../layout/groups-handle";
 import type { WindowModel } from "../model/types";
@@ -197,7 +197,7 @@ export function createSplit(cx: Ctx): SplitModule {
         const next = cx.view.newCol({ id: freshColumnId(cx, c), w: Math.max(minimum, w - COLUMN_GAP - first), wins: [nm] });
         // The two halves share a split-pair stack: closing one gives its width back to the other and pops the pair (see `close`, #641).
         const pair = `p${++state.serial}`;
-        const stacked = pushHalf(colEl.dataset.half, pair);
+        const stacked = colEl.dataset.half ? `${colEl.dataset.half} ${pair}` : pair;
         colEl.dataset.half = stacked; next.dataset.half = stacked;
         next.append(b.card.root);
         colEl.after(next);

@@ -216,7 +216,9 @@ test("reconcile preserves runtime split-pair tags across server snapshots and dr
     visibility: { unwatch() {}, lodChanged() {} },
     store: { reset() {}, changed() {} }, tree: { render() {} }, pill: { paint() {} }, toolbar: { update() {} },
   } as unknown as Ctx;
+  const { groups: realGroups } = await import("../layout/groups.on-demand");
   registerGroups({
+    preserveHalf: realGroups.preserveHalf,
     applyCols(_cx: Ctx, _c: unknown, cols: Array<{ id: string; half?: string }>) {
       applied.length = 0;
       for (const col of cols) applied.push({ id: col.id, ...(col.half ? { half: col.half } : {}) });
@@ -230,7 +232,6 @@ test("reconcile preserves runtime split-pair tags across server snapshots and dr
     await reconcile(cx, () => ({ document: toDocument([single], metrics, 2), protectedIds: new Set(), protectedViews: new Set() }), (target) => (target.type === "session" ? { sessionId: target.id } : {}), () => true);
     expect(applied).toEqual([{ id: "c1" }]);
   } finally {
-    const { groups } = await import("../layout/groups.on-demand");
-    registerGroups(groups);
+    registerGroups(realGroups);
   }
 });
