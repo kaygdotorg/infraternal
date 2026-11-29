@@ -72,6 +72,7 @@ export interface TerminalTextOverlaySnapshot {
   cursor: { x: number; y: number; width: number; height: number } | undefined;
 }
 
+/** Paints speculative terminal text on a backing store that follows its renderer. */
 export class TerminalTextOverlay {
   private readonly canvas: HTMLCanvasElement;
   private readonly context: CanvasRenderingContext2D | null;
@@ -82,9 +83,12 @@ export class TerminalTextOverlay {
   /** The one subtle cue that a glyph is still unconfirmed; the cursor stays fully opaque. */
   private readonly textAlpha: number;
 
+  /** Mounts an empty overlay that acquires pixels on the first warm-up or draw. */
   constructor(private readonly host: HTMLElement) {
     const canvas = document.createElement("canvas");
     canvas.className = "terminal-text-overlay";
+    canvas.width = 0;
+    canvas.height = 0;
     canvas.setAttribute("aria-hidden", "true");
     canvas.style.visibility = "hidden";
     host.append(canvas);
@@ -207,6 +211,14 @@ export class TerminalTextOverlay {
       this.shown = false;
     }
     this.last = { visible: false, text: "", glyphs: [], erased: [], cursor: undefined };
+  }
+
+  /** Gives back the backing store until the next visible draw or warm-up. */
+  releaseSurface(): void {
+    this.hide();
+    this.canvas.width = 0;
+    this.canvas.height = 0;
+    this.invalidate();
   }
 
   /** What is currently drawn (CSS pixels relative to the renderer canvas). */

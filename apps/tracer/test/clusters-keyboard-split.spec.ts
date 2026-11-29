@@ -65,20 +65,24 @@ test("a key press splits at once, and holding it splits once with short frames",
   expect(Math.max(0, ...m.late), "and none of them is long").toBeLessThan(Math.max(60, idle.max * 1.5));
 });
 
-test("a pointer split still animates: the new window fades in over 150 ms", async ({ page }) => {
+test("a pointer split still animates: the new window fades in over 240 ms (and 120 ms with reduced motion)", async ({ page }) => {
   await boot(page);
-  // An opacity-only animation of the declared 150 ms, seen the moment it starts (the same probe clusters.spec.ts uses for the split fade).
-  const seen = page.evaluate(() => new Promise<number | null>((r) => {
+  const watchFade = (expected: number): Promise<number | null> => page.evaluate((want) => new Promise<number | null>((r) => {
     const mo = new MutationObserver(() => {
       for (const a of document.getAnimations()) {
         const keys = (a.effect as KeyframeEffect | null)?.getKeyframes() ?? [];
-        // Other pop-ups fade with their own durations (the 180 ms token); the split's is the declared 150 ms.
-        if (keys.length === 2 && "opacity" in keys[0]! && a.effect!.getTiming().duration === 150) { mo.disconnect(); r(150); return; }
+        if (keys.length === 2 && "opacity" in keys[0]! && a.effect!.getTiming().duration === want) { mo.disconnect(); r(want); return; }
       }
     });
     mo.observe(document.body, { subtree: true, childList: true, attributes: true });
-    setTimeout(() => r(null), 3000); // sleep: give up if no fade ever starts
-  }));
+    setTimeout(() => { mo.disconnect(); r(null); }, 3000); // sleep: give up if no fade ever starts
+  }), expected);
+  const normal = watchFade(240);
   await page.evaluate(() => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: "canvas:split:down", source: "pointer" } })));
-  expect(await seen).toBe(150);
+  expect(await normal).toBe(240);
+
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const quiet = watchFade(120);
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: "canvas:split:right", source: "pointer" } })));
+  expect(await quiet).toBe(120);
 });

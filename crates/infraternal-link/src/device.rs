@@ -32,9 +32,68 @@ use tokio::sync::Mutex;
 /// How long the server has to answer the Hello, or a Ping.
 pub const REPLY_DEADLINE: Duration = Duration::from_secs(5);
 
+/// Interval between authenticated round trips on an idle HTTPS device link.
+pub const HTTPS_KEEPALIVE: Duration = Duration::from_secs(20);
+
 /// The capability bits a slice-1 device offers in its Hello: none. A device
 /// takes no writer bindings, renewals over the link, or native lanes yet.
 pub const DEVICE_CAPS: u64 = 0;
+
+/// A device-only Hello bit for coordinator requests on the control stream.
+///
+/// This bit is interpreted only after device admission. It carries no
+/// permission to enter the host or generic plugin dispatcher.
+pub const DEVICE_MESH_CAP: u64 = 1;
+
+/// Coordinator instructions a phone may process on a device link.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceMeshAction {
+    /// Read the `WireGuard` identity and its supported public metadata.
+    Identity,
+    /// Read the locally applied configuration status.
+    Status,
+    /// Stage and apply the device's own mesh policy snapshot.
+    Configure,
+    /// Apply the offered relay list.
+    Relays,
+    /// Persist the next `WireGuard` key in this device's journal.
+    RotationPrepare,
+    /// Select the key already prepared for the same rotation operation.
+    RotationCommit,
+    /// Retire the old key after the coordinator finishes the overlap.
+    RotationFinish,
+}
+
+impl DeviceMeshAction {
+    /// The existing mesh node action, with no generic host-dispatch route.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Identity => "mesh.identity",
+            Self::Status => "mesh.status",
+            Self::Configure => "mesh.configure",
+            Self::Relays => "mesh.relays",
+            Self::RotationPrepare => "mesh.rotation.prepare",
+            Self::RotationCommit => "mesh.rotation.commit",
+            Self::RotationFinish => "mesh.rotation.finish",
+        }
+    }
+
+    /// Map the approved wire identifiers and refuse every other action.
+    #[must_use]
+    pub fn decode(name: &str) -> Option<Self> {
+        match name {
+            "mesh.identity" => Some(Self::Identity),
+            "mesh.status" => Some(Self::Status),
+            "mesh.configure" => Some(Self::Configure),
+            "mesh.relays" => Some(Self::Relays),
+            "mesh.rotation.prepare" => Some(Self::RotationPrepare),
+            "mesh.rotation.commit" => Some(Self::RotationCommit),
+            "mesh.rotation.finish" => Some(Self::RotationFinish),
+            _ => None,
+        }
+    }
+}
 
 /// The QUIC application close codes the server ends a device link with, and
 /// what each one asks of the device. [`DeviceLink::closed`] reports the code as

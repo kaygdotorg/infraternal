@@ -4,7 +4,10 @@
  * live terminal's cursor staying on its text inside a window card.
  */
 import { chromium, expect, test, type BrowserContext, type Page } from "playwright/test";
+import { paintOf } from "./glass-scenes";
+import { settled } from "./glass-settled";
 import { uiFactor } from "./ui-factor";
+import { expectKeyValueWrapping } from "./helpers/key-value-wrapping";
 
 type CanvasOffset = { x: number; y: number; minX: number; moving: boolean; transform: string };
 
@@ -193,7 +196,9 @@ test("every floating card uses the one overlay material", async ({ page }) => {
     return { popover, shared };
   });
   expect(material.popover).toEqual(material.shared);
-  expect(material.shared.filter).toContain("blur(8px)"); // the default card level, Tinted
+  // D365's opaque fallback needs no blur because the backdrop cannot show through it.
+  const paint = await paintOf(page, ".canvas-popover");
+  expect(paint.blur).toBe(paint.alpha === 1 ? 0 : 8);
 });
 
 // ---- the connection line is never a second toast ---------------------------------------
@@ -404,6 +409,10 @@ test("sidebar footer: the person and settings pills line up, press, and open Set
   await foot.locator(".ui-sidebar-settings").click();
   const about = page.locator(".ui-settings");
   await expect(about.locator(".ui-settings-nav-row[aria-current='true']")).toHaveText("About");
+  await expectKeyValueWrapping(about.locator(".ui-kv-row"), "settings About desktop");
+  await page.setViewportSize({ width: 393, height: 852 });
+  await expectKeyValueWrapping(about.locator(".ui-kv-row"), "settings About phone");
+  await page.setViewportSize({ width: 1440, height: 900 });
   const commit = about.locator(".ui-kv-row", { hasText: "Commit" }).locator(".ui-kv-value");
   await commit.click();
   await expect(commit).toHaveAttribute("data-copied", "");
@@ -622,8 +631,10 @@ test("shortcuts: ? morphs the capsule into the list, current area first, one sho
   // One shortcut per action: the palette shows Ctrl+K here, never ⌘K as well.
   const palette = await panel.locator(".ui-shortcuts-row", { hasText: "command palette" }).locator("kbd").allTextContents();
   expect(palette).toEqual(["Ctrl", "Shift", "K", "Ctrl", "Shift", "P"]); // the primary, then the alternate (dimmed) on the same row
-  const material = await panel.evaluate((node) => { const s = getComputedStyle(node); return { filter: s.backdropFilter, bg: s.backgroundColor }; });
-  expect(material.filter).toContain("blur(8px)"); // the default card level, Tinted
+  // The adaptive fill can still be cross-fading after the shortcut panel's open motion finishes.
+  await settled(page, ".ui-shortcuts");
+  const paint = await paintOf(page, ".ui-shortcuts");
+  expect(paint.blur).toBe(paint.alpha === 1 ? 0 : 8);
   // At rest nothing is left animating: no transform, no opacity on the content.
   expect(await panel.evaluate((node) => [getComputedStyle(node).transform, getComputedStyle(node.querySelector(".ui-shortcuts-body")!).opacity])).toEqual(["none", "1"]);
   await page.keyboard.press("Escape");

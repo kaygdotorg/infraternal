@@ -530,10 +530,26 @@ impl<H: NodeHost> Node<H> {
     /// # Errors
     /// Refuses unsafe state, an unreadable node key or failed utun/device startup.
     pub fn restore(state_directory: &Path, enrolment: Option<&Enrolment>) -> io::Result<Self> {
+        Self::restore_with_open(state_directory, enrolment, H::open_tunnel)
+    }
+
+    /// Restore using a tunnel owned by this particular platform provider.
+    ///
+    /// A Network Extension already owns its packet flow. Passing its opener
+    /// here keeps the flow scoped to the instance and avoids a global lookup.
+    /// The opener is called only when durable state asks for a live tunnel.
+    /// # Errors
+    /// As for [`Self::restore`], including a failed platform opener.
+    pub fn restore_with_open(
+        state_directory: &Path,
+        enrolment: Option<&Enrolment>,
+        open: impl FnOnce() -> io::Result<H::OpenTunnel>,
+    ) -> io::Result<Self> {
         H::prepare_restore(state_directory, enrolment)?;
         #[cfg(feature = "mesh-dns")]
         H::clear_dns()?;
         let path = H::public_state_path(state_directory);
+        let store = H::Store::open(state_directory)?;
         let (state, rotate) = match H::Store::load_public(&path)? {
             Some(saved) => reconcile(saved, enrolment),
             None => (
@@ -544,7 +560,6 @@ impl<H: NodeHost> Node<H> {
                 false,
             ),
         };
-        let store = H::Store::open(state_directory)?;
         if rotate {
             tracing::warn!(
                 "Mesh state is not bound to this enrolment; discarding its peers and starting with a new WireGuard key"
@@ -578,7 +593,7 @@ impl<H: NodeHost> Node<H> {
             },
         };
         if node.enabled() {
-            node.up()?;
+            node.up_with_open(open)?;
         } else {
             node.persist(false, None, BTreeSet::new(), None)?;
         }
@@ -644,6 +659,19 @@ impl<H: NodeHost> Node<H> {
     /// # Errors
     /// Refuses a non-root caller, a missing state directory or any failed utun, UDP bind or state update.
     pub fn up(&mut self) -> io::Result<crate::dataplane::Identity> {
+        self.up_with_open(H::open_tunnel)
+    }
+
+    /// Start with the given platform tunnel while preserving the durable startup transaction.
+    ///
+    /// The opener runs after the key and accepted authority have been checked.
+    /// If the node is already active it returns the current identity.
+    /// # Errors
+    /// As for [`Self::up`], including a failed platform opener.
+    pub fn up_with_open(
+        &mut self,
+        open: impl FnOnce() -> io::Result<H::OpenTunnel>,
+    ) -> io::Result<crate::dataplane::Identity> {
         if !self.state.enabled && self.state.worker.is_some() {
             self.down()?;
         }
@@ -698,7 +726,7 @@ impl<H: NodeHost> Node<H> {
                 config.local_key = Some(public_key);
             }
         }
-        let open = H::open_tunnel()?;
+        let open = open()?;
         let desired_routes = self
             .state
             .config
@@ -1073,6 +1101,108 @@ impl<H: NodeHost> Node<H> {
             .worker
             .as_ref()
             .map_or_else(|| Ok(CounterMap::new()), Worker::counters)
+    }
+
+    /// Return a relay callback that points `peer` at its relay shim and starts a handshake.
+    /// # Errors
+    /// Reports a stopped worker or a peer without a relay shim endpoint.
+    #[cfg(feature = "relay")]
+    pub fn relay_handshake_starter(
+        &self,
+        peer: &crate::dataplane::Peer,
+    ) -> io::Result<std::sync::Arc<dyn Fn() + Send + Sync>> {
+        let worker = self
+            .state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let endpoint = peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(worker.handshake_starter(crate::candidate_walks::active_peer_key(peer), endpoint))
+    }
+
+    /// Return a relay callback that preserves a live session or resets an incomplete handshake.
+    /// # Errors
+    /// Reports a stopped worker or a peer without a relay shim endpoint.
+    #[cfg(feature = "relay")]
+    pub fn relay_handshake_preparer(
+        &self,
+        peer: &crate::dataplane::Peer,
+    ) -> io::Result<std::sync::Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+        let worker = self
+            .state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let endpoint = peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(worker.handshake_preparer(crate::candidate_walks::active_peer_key(peer), endpoint))
+    }
+
+    /// Return a relay callback that restores `peer` from the latest accepted configuration.
+    /// # Errors
+    /// Reports a stopped worker.
+    #[cfg(feature = "relay")]
+    pub fn relay_endpoint_restorer(
+        &self,
+        peer: &crate::dataplane::Peer,
+    ) -> io::Result<std::sync::Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+        Ok(self
+            .state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .endpoint_restorer(crate::candidate_walks::active_peer_key(peer)))
+    }
+
+    /// Restore `peer`'s configured direct endpoint after its relay shim stops.
+    /// # Errors
+    /// Reports a stopped worker or rejected device update.
+    #[cfg(feature = "relay")]
+    pub fn restore_relay_endpoint(&self, key: crate::policy::model::PublicKey) -> io::Result<()> {
+        self.state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .restore_peer(key)
+    }
+
+    /// Return a relay callback that keeps `peer`'s host route or utun MTU on its active budget.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn relay_route_mtu_updater(
+        &self,
+        peer: &crate::dataplane::Peer,
+    ) -> std::sync::Arc<dyn Fn(Option<u16>) -> io::Result<()> + Send + Sync> {
+        match self.state.worker.as_ref() {
+            Some(worker) => worker.route_mtu_updater(crate::candidate_walks::active_peer_key(peer)),
+            None => std::sync::Arc::new(|_| Ok(())),
+        }
+    }
+
+    /// The direct-path probes of the running `GotaTun` engine's `WireGuard` port, and the
+    /// one-shot receiver of their finished answers, for `RelayPaths::with_direct_probes`.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn direct_probes(
+        &self,
+    ) -> Option<(
+        crate::direct_probe::DirectProbes,
+        Option<tokio::sync::mpsc::Receiver<crate::direct_probe::Answer>>,
+    )> {
+        self.state.worker.as_ref()?.direct_probes()
+    }
+
+    /// Return this node's saved 32-byte mesh private key for deriving relay pair tokens (D402 Q8).
+    /// # Errors
+    /// Fails when the node has no saved key yet.
+    #[cfg(feature = "relay")]
+    pub fn relay_private_key(&self) -> io::Result<Zeroizing<Vec<u8>>> {
+        let store = self.state.store.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        store.load_private()?.ok_or(io::ErrorKind::NotFound.into())
+    }
+
+    /// Forget an incomplete update from the previous authenticated control stream.
+    pub fn discard_pending_snapshot(&mut self) {
+        self.state.pending = None;
     }
 
     /// Apply only a complete, authenticated configuration revision and persist its public intent.

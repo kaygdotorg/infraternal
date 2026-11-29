@@ -224,9 +224,10 @@ async fn sockets_wait_while_the_new_release_is_on_trial() {
 #[tokio::test]
 async fn the_trial_waits_for_every_live_recorded_session() {
     use crate::embedded::SessionInventoryState;
-    let folder = std::env::temp_dir().join(format!("s4-shims-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir(&folder).unwrap();
     let (alive, exited) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let fixture =
+        infraternal_test_support::SocketTempDir::new(format!("{}.sock", alive.simple())).unwrap();
+    let folder = fixture.path().to_path_buf();
     // A live shim is a socket in the folder; the exited one left nothing behind.
     let _shim =
         std::os::unix::net::UnixListener::bind(folder.join(format!("{}.sock", alive.simple())))
@@ -254,7 +255,6 @@ async fn the_trial_waits_for_every_live_recorded_session() {
         .await
         .expect("passes once every live recorded session is listed")
         .unwrap();
-    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// J1130: with automatic apply off a staged release is never switched to by the quiet window,

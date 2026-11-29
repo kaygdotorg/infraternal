@@ -13,7 +13,7 @@
  */
 import { windowTitle } from "../model/types";
 import { createWindowCard, type WindowAction } from "../../../../../packages/ui/src/window-card";
-import { attachWindowResize, type ResizeFrame, type ResizeStart, type WindowResizeHost } from "../../../../../packages/ui/src/window-resize";
+import { attachWindowResize, type ResizeEdge, type ResizeFrame, type ResizeStart, type WindowResizeHost } from "../../../../../packages/ui/src/window-resize";
 import type { Ctx, ViewRec, WinRec } from "../context";
 import type { WindowModel } from "../model/types";
 import { ICON, SESSION_ICON, iconFor } from "../views/icons";
@@ -22,7 +22,7 @@ import { onDemand, whenIdle } from "../../on-demand";
 import { coarse } from "../dom";
 import { scrollerOf } from "../layout/columns";
 import { drawnWidthOf, setColumnWidth } from "../layout/column-els";
-import { maxColumnWidth } from "../window-sizes";
+import { resizeMaxWidth } from "./resize-limit";
 import { currentUiScale } from "../../../../../packages/ui/src/ui-scale";
 import { RecentList } from "../recency";
 
@@ -144,13 +144,16 @@ function wireWindow(cx: Ctx, rec: WinRec): void {
   }, { signal });
   // The pill moves the window, and a press that does not move opens the details popover (#127). A pointer opens on release
   // (the press is then known not to be a drag); Enter or Space on the focused pill is a click with no pointer (detail 0).
-  pill.addEventListener("click", (e) => { e.preventDefault(); if (e.detail === 0 && camera.lod !== "thumb") pillPress(cx, rec, "keyboard"); }, { signal });
+  pill.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (camera.lod !== "thumb" && (e.detail === 0 || pill.dataset.contextAction === "host")) pillPress(cx, rec, e.detail === 0 ? "keyboard" : "pointer");
+  }, { signal });
   pill.style.touchAction = "none";
   pill.dataset.grab = "";
   // `onMark`: a finger went down on the connection indicator, whose tap peeks its sentence (connection-indicator.ts) and must not also open the details.
   let press: { id: number; x: number; y: number; timer: number; touch: boolean; onMark: boolean } | undefined;
   pill.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || camera.lod === "thumb" || rec.owner.view.team) return;
+    if (e.button !== 0 || camera.lod === "thumb" || rec.owner.view.team || pill.dataset.contextAction === "host") return;
     const touch = e.pointerType !== "mouse";
     press = { id: e.pointerId, x: e.clientX, y: e.clientY, touch, timer: 0, onMark: touch && (e.target as Element).closest(".ui-conn") !== null };
     pill.setPointerCapture(e.pointerId);
@@ -218,19 +221,20 @@ export function resizeHost(cx: Ctx, rec: WinRec): WindowResizeHost {
   return {
     // The pill has its own long-press (arrows on demand), so the resize hold starts on the rest of the header.
     holdOnPill: false,
-    begin(): ResizeStart {
+    begin(edge: ResizeEdge): ResizeStart {
       const colEl = rec.card.root.parentElement as HTMLElement;
-      if (rowGroup(colEl) && rows) return rows.begin(colEl);
+      if (rowGroup(colEl) && rows) return rows.begin(colEl, edge);
       // A column in a group has no box of its own (D212): its width is the one it was given.
       const width = (drawnWidthOf(colEl) || colEl.offsetWidth) * cam.z;
       origin = { x: rec.owner.x, w: Math.round(width / cam.z) };
       const top = (parseFloat(rec.card.root.style.marginTop) || 0) * cam.z;
-      const widest = maxColumnWidth(cx.viewport.clientWidth);
-      return { width, height: rec.card.root.offsetHeight * cam.z, top, minWidth: 300 * currentUiScale() * cam.z, minHeight: 160 * currentUiScale() * cam.z, maxWidth: widest * cam.z, areaHeight: (scrollerOf(colEl).clientHeight - 28) * cam.z };
+      // D195's limit; on a phone also the screen edge on the dragged side (resize-limit.ts).
+      const maxWidth = resizeMaxWidth(cx, rec.card.root, width, edge, cam.z);
+      return { width, height: rec.card.root.offsetHeight * cam.z, top, minWidth: 300 * currentUiScale() * cam.z, minHeight: 160 * currentUiScale() * cam.z, maxWidth, areaHeight: (scrollerOf(colEl).clientHeight - 28) * cam.z };
     },
     apply(f: ResizeFrame): void {
       const colEl = rec.card.root.parentElement as HTMLElement;
-      if (rowGroup(colEl) && rows) { rows.apply(colEl, f); return; }
+      if (rowGroup(colEl) && rows) { rows.apply(f); return; }
       const w = Math.round(f.width / cam.z);
       setColumnWidth(colEl, w, cx.state.metrics);
       colEl.dataset.user = "1";

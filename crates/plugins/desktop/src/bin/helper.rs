@@ -1,19 +1,32 @@
 //! Per-user desktop helper entrypoint; no daemon or server is created [D203,D201].
 //!
 //! Usage: `infraternal-desktop-helper <private-runtime-directory> [--json]
-//! [--once] [--companion-runtime <dir>] [--daemon-peer]`, or
-//! `--check-permissions` to test the macOS privacy permissions.
+//! [--once] [--companion-runtime <dir>] (--launcher-peer | --daemon-peer)`,
+//! or `--check-permissions` to test the macOS privacy permissions.
 //!
-//! `--daemon-peer` is set only by a root infraternal agent that started this
-//! helper as the console user (D203 C2, #146). The helper then reads a 32-byte
-//! token from standard input, admits only root as its client, and sends the
-//! token before anything else. It refuses to run as root itself: capture
-//! always runs as the person at the screen.
+//! Every run names who may use it, and both forms read a 32-byte one-time
+//! token from standard input (a pipe only the starting process wrote):
+//!
+//! - `--launcher-peer`: a rootless infraternal agent started this helper in
+//!   the person's login (#615). The helper admits only a client whose code,
+//!   read by the kernel's audit token for the connection, is the infraternal
+//!   agent (`kayg.infraternal`) signed by this helper's own signer, and sends
+//!   it the token before anything else. Another program of the same login is
+//!   refused, also when it started the helper itself (J1413). An unsigned or
+//!   ad hoc helper has no signer to compare with and does not start.
+//! - `--daemon-peer`: a root infraternal agent started this helper as the
+//!   console user (D203 C2, #146). The helper admits only root as its client
+//!   and sends it the token first. It refuses to run as root itself: capture
+//!   always runs as the person at the screen.
+//!
+//! With neither, the helper does not start: the same uid alone names no
+//! particular program, so it is not a client identity.
 //!
 //! The helper binds a Unix socket in the runtime directory and serves one client
-//! at a time with `infraternal_plugin_desktop::helper::session`, using a signed
-//! native companion app (named by the `INFRATERNAL_DESKTOP_COMPANION` environment
-//! variable) for window access. With `--once` it exits after the first client.
+//! at a time with `infraternal_plugin_desktop::helper::session`, using the
+//! signed native companion app installed beside its own executable. This keeps
+//! TCC permission attached to the installed release set. With `--once` it exits
+//! after the first client.
 //! On other platforms it only prints that desktop capture is unavailable and
 //! exits with status 2.
 #[cfg(target_os = "macos")]
@@ -46,11 +59,7 @@ fn main() -> std::io::Result<()> {
         return Err(error);
     }
     if std::env::args_os().any(|arg| arg == "--check-permissions") {
-        let path = configured_companion()?.ok_or_else(|| {
-            std::io::Error::other(
-                "Set INFRATERNAL_DESKTOP_COMPANION to the executable inside the signed capture app bundle.",
-            )
-        })?;
+        let path = installed_companion()?;
         let output = infraternal_plugin_desktop::native::check_permissions(&path)?;
         std::io::stdout().write_all(&output)?;
         return Ok(());
@@ -70,11 +79,7 @@ fn main() -> std::io::Result<()> {
 #[cfg(target_os = "macos")]
 #[tokio::main]
 async fn run() -> std::io::Result<()> {
-    use infraternal_plugin_desktop::{
-        helper,
-        native::Native,
-        socket::{Endpoint, Peer},
-    };
+    use infraternal_plugin_desktop::{helper, native::Native, socket::Endpoint};
     use std::{
         io,
         path::PathBuf,
@@ -85,16 +90,28 @@ async fn run() -> std::io::Result<()> {
     };
     let json = std::env::args_os().any(|arg| arg == "--json");
     let once = std::env::args_os().any(|arg| arg == "--once");
-    let peer = if std::env::args_os().any(|arg| arg == "--daemon-peer") {
-        daemon_peer()?
-    } else {
-        Peer::SameUser
+    let launcher = std::env::args_os().any(|arg| arg == "--launcher-peer");
+    let peer = match (
+        std::env::args_os().any(|arg| arg == "--daemon-peer"),
+        launcher,
+    ) {
+        (true, false) => daemon_peer()?,
+        (false, true) => launcher_peer()?,
+        _ => {
+            return Err(io::Error::other(
+                "Start the desktop helper with exactly one of --launcher-peer or --daemon-peer.",
+            ));
+        }
     };
     let mut args = std::env::args_os().skip(1);
     let mut runtime = None;
     let mut companion_runtime = None;
     while let Some(argument) = args.next() {
-        if argument == "--json" || argument == "--once" || argument == "--daemon-peer" {
+        if argument == "--json"
+            || argument == "--once"
+            || argument == "--daemon-peer"
+            || argument == "--launcher-peer"
+        {
             continue;
         }
         if argument == "--companion-runtime" {
@@ -114,11 +131,7 @@ async fn run() -> std::io::Result<()> {
     let endpoint = Endpoint::bind(&runtime)?;
     let companion_runtime = companion_runtime.as_deref().unwrap_or(&runtime);
     infraternal_plugin_desktop::socket::validate_runtime(companion_runtime)?;
-    let native_path = configured_companion()?.ok_or_else(|| {
-        io::Error::other(
-            "Set INFRATERNAL_DESKTOP_COMPANION to the executable inside the signed capture app bundle.",
-        )
-    })?;
+    let native_path = installed_companion()?;
     endpoint.listener.set_nonblocking(true)?;
     let listener = tokio::net::UnixListener::from_std(endpoint.listener.try_clone()?)?;
     let stopping = Arc::new(AtomicBool::new(false));
@@ -132,7 +145,7 @@ async fn run() -> std::io::Result<()> {
         );
     } else {
         println!(
-            "Desktop helper\n  State   Ready\n  Socket  {}\n\nNext\n  List app windows with the local desktop client.",
+            "Desktop helper\n  State   Ready\n  Socket  {}",
             endpoint.path().display()
         );
     }
@@ -184,23 +197,60 @@ async fn run() -> std::io::Result<()> {
 /// and refuses to run as root, so capture never runs with root's rights.
 #[cfg(target_os = "macos")]
 fn daemon_peer() -> std::io::Result<infraternal_plugin_desktop::socket::Peer> {
-    use std::io::Read as _;
+    refuse_root()?;
+    Ok(infraternal_plugin_desktop::socket::Peer::Daemon(
+        read_token()?,
+    ))
+}
+
+/// The client policy for a helper a rootless infraternal agent started in the
+/// person's login (#615, J1413): reads the token from standard input and admits
+/// only the signed infraternal agent, by code signature on the connection's
+/// audit token. Being this helper's parent proves nothing, since any program
+/// can start it. Fails closed when this helper has no signing certificate.
+#[cfg(target_os = "macos")]
+fn launcher_peer() -> std::io::Result<infraternal_plugin_desktop::socket::Peer> {
+    refuse_root()?;
+    let token = read_token()?;
+    let agent = infraternal_code_identity::PeerRequirement::for_identifier("kayg.infraternal")
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "This desktop helper is not signed, so it cannot check its client.",
+            )
+        })?;
+    Ok(infraternal_plugin_desktop::socket::Peer::Launcher {
+        caller: std::sync::Arc::new(move |socket| agent.verify(&socket)),
+        token,
+    })
+}
+
+/// Capture always runs as the person at the screen, never as root.
+#[cfg(target_os = "macos")]
+fn refuse_root() -> std::io::Result<()> {
     if nix::unistd::geteuid().is_root() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "The desktop helper does not capture as root.",
         ));
     }
+    Ok(())
+}
+
+/// Reads the agent's 32-byte one-time token from standard input: exactly 32
+/// bytes, then end of input (a longer stream is not the agent's).
+#[cfg(target_os = "macos")]
+fn read_token() -> std::io::Result<[u8; 32]> {
+    use std::io::Read as _;
     let mut token = [0_u8; 32];
     let mut input = std::io::stdin().lock();
     input.read_exact(&mut token)?;
-    // Exactly 32 bytes, then end of input: a longer stream is not the agent's.
     if input.read(&mut [0_u8; 1])? != 0 {
         return Err(std::io::Error::other(
             "The desktop helper token is malformed.",
         ));
     }
-    Ok(infraternal_plugin_desktop::socket::Peer::Daemon(token))
+    Ok(token)
 }
 
 /// Starts a new native companion on a blocking thread, replacing one that
@@ -213,17 +263,22 @@ async fn restart_companion(
         .await
         .map_err(|_| std::io::Error::other("Desktop companion restart failed."))?
 }
-/// A locally configured signed companion keeps its installed bundle identity.
-/// Remote action bodies cannot select this path; the supervising user owns it.
+/// Resolves the installed capture app from this helper's own executable path.
 ///
-/// Reads `INFRATERNAL_DESKTOP_COMPANION`. Returns `None` when it is unset, the
-/// validated path when it is good, and an error when it is set but unsafe.
+/// The companion is part of the same installed release set as this helper.
+/// Taking its path from the helper itself prevents a caller or stale
+/// environment variable from directing TCC prompts to a temporary copy.
+///
+/// # Errors
+/// Returns an error when the helper is not installed beside a valid capture app.
 #[cfg(target_os = "macos")]
-fn configured_companion() -> std::io::Result<Option<std::path::PathBuf>> {
-    std::env::var_os("INFRATERNAL_DESKTOP_COMPANION")
-        .map(std::path::PathBuf::from)
-        .map(|path| validate_companion(&path).map(|()| path))
-        .transpose()
+fn installed_companion() -> std::io::Result<std::path::PathBuf> {
+    // Follow a launch symlink so the app path belongs to the installed bundle
+    // directory that contains the helper's real executable.
+    let helper = std::env::current_exe()?.canonicalize()?;
+    let companion = infraternal_plugin_desktop::native::installed_companion_executable(&helper)?;
+    validate_companion(&companion)?;
+    Ok(companion)
 }
 
 /// Checks that `path` is the executable inside a companion app bundle and is

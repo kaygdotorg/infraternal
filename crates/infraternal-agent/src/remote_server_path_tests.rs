@@ -2143,3 +2143,21 @@ async fn unadvertised_path_proof_keeps_the_existing_enrolled_connection() {
     .await;
     assert_eq!(path.path(), Path::Enrolled);
 }
+
+/// A burst of direct refusals leaves the first HTTPS error visible and names later HTTPS repeats.
+#[tokio::test(start_paused = true)]
+async fn https_link_advice_keeps_its_own_window() {
+    let direct = super::LinkNotes::new();
+    let https = super::https_link_notes();
+    let now = tokio::time::Instant::now();
+    assert!(direct.note(now, || "direct".into()).is_some());
+    assert!(direct.note(now, || "another direct".into()).is_none());
+    assert_eq!(https.note(now, || "HTTPS".into()).as_deref(), Some("HTTPS"));
+    assert!(https.note(now, || "another HTTPS".into()).is_none());
+    let line = https
+        .note(now + infraternal_link::supervisor::LINK_NOTE_WINDOW, || {
+            "HTTPS".into()
+        })
+        .unwrap();
+    assert!(line.contains("HTTPS server link: 1 more"));
+}

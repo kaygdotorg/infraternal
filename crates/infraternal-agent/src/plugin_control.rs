@@ -1153,9 +1153,8 @@ mod tests {
             Arc,
             atomic::{AtomicBool, Ordering},
         };
-        let state = crate::test_state_root()
-            .join("rl")
-            .join(&uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let fixture = crate::socket_test_dir("state/plugins.sock");
+        let state = fixture.path().join("state");
         let (release, held) = std::sync::mpsc::channel();
         let active = Arc::new(AtomicBool::new(false));
         *infraternal_plugin_remote::runtime_lock::ACQUIRE_HOLD

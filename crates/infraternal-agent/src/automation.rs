@@ -328,15 +328,17 @@ mod tests {
         if uid == 0 {
             return; // Root sessions need saved names; this checks only the clock.
         }
-        let state = crate::test_state_root()
-            .join("au")
-            .join(&uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let id = *uuid::Uuid::new_v4().as_bytes();
+        let fixture = crate::socket_test_dir(format!(
+            "state/sessions/{}.sock",
+            uuid::Uuid::from_bytes(id).simple()
+        ));
+        let state = fixture.path().join("state");
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(state.join("sessions"))
             .unwrap();
-        let id = *uuid::Uuid::new_v4().as_bytes();
         let socket = sessions::rendezvous(&state, id);
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();

@@ -182,7 +182,10 @@ pub(super) async fn run(config: Config, mut leg: Leg) -> Outcome {
                     helper.receive().await
                 }).await.map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
                 if kind != Kind::Geometry {
-                    if kind == Kind::Error { remember_closed_window(&leg.metadata, &body); }
+                    if kind == Kind::Error {
+                        remember_closed_window(&leg.metadata, &body);
+                        remember_missing_permission(&leg.metadata, &body);
+                    }
                     return Err(std::io::ErrorKind::PermissionDenied.into());
                 }
                 Ok(())
@@ -271,9 +274,13 @@ async fn pump(helper: &mut Helper, leg: &mut Leg) -> Result<(), PluginError> {
                         }
                     } else if kind == Kind::Error {
                         remember_closed_window(&leg.metadata, &body);
+                        remember_missing_permission(&leg.metadata, &body);
                         return Err(PluginError::Rejected);
                     }
                     else if pending.front().is_some_and(|response| response.expected == kind) {
+                        if kind == Kind::InputResult {
+                            note_input_result(&leg.metadata, &body);
+                        }
                         crate::measurement::control("source_control_ack", kind);
                         let response = pending.pop_front().ok_or(PluginError::Rejected)?;
                         if let Some(reply) = response.reply { let value = serde_json::from_slice(&body).map_err(|_| PluginError::Rejected); let _ = reply.send(value); }
@@ -299,6 +306,108 @@ fn remember_closed_window(metadata: &Metadata, body: &[u8]) {
         && reply["state"] == "gone"
     {
         metadata.latch_gone(EndReason::from_helper_word(reply["reason"].as_str()));
+    }
+}
+/// Records what an input result says about Accessibility (#615): a refusal is noted for the
+/// browser's status, and any other result (the input reached the Mac, or was held for local
+/// priority) clears an earlier refusal, so a grant made since is seen on the next input.
+fn note_input_result(metadata: &Metadata, body: &[u8]) {
+    remember_missing_permission(metadata, body);
+    if let Ok(reply) = serde_json::from_slice::<Value>(body)
+        && reply["reason"] != "permission_missing"
+        && reply["state"] != "permission_missing"
+    {
+        metadata.clear_input_refusal();
+    }
+}
+/// [`note_input_result`] for the bridge's tests, which have no live helper to send results.
+#[cfg(test)]
+pub(super) fn note_input_result_for_test(metadata: &Metadata, body: &[u8]) {
+    note_input_result(metadata, body);
+}
+/// Keeps an explicit helper permission refusal: a Screen Recording refusal stops lane reconnects,
+/// an Accessibility refusal is noted for status replies only ([`Metadata::latch_missing_permission`]).
+fn remember_missing_permission(metadata: &Metadata, body: &[u8]) {
+    if let Ok(reply) = serde_json::from_slice::<Value>(body)
+        && (reply["state"] == "permission_missing" || reply["reason"] == "permission_missing")
+        && let Some(permission) = reply["permission"].as_str()
+    {
+        metadata.latch_missing_permission(permission);
+    }
+}
+#[cfg(test)]
+mod permission_tests {
+    //! Verifies only explicit native permission replies become sticky source state.
+    use super::*;
+    use crate::protocol::{Size, Start, Target};
+
+    /// Latches a known permission from the helper's error reply without treating generic failures as permissions.
+    #[test]
+    fn only_known_permission_replies_are_remembered() {
+        let metadata = Metadata::new(
+            Start {
+                passive_geometry: false,
+                target: Target::Screen { display_id: 1 },
+                size: Size {
+                    width: 960,
+                    height: 600,
+                    canvas_width: 960.0,
+                    canvas_height: 600.0,
+                    backing_scale: 1.0,
+                },
+            },
+            0,
+        );
+
+        remember_missing_permission(
+            &metadata,
+            br#"{"state":"permission_missing","permission":"screen_recording"}"#,
+        );
+        assert_eq!(metadata.missing_permission(), Some("screen_recording"));
+
+        let input_result = Metadata::new(
+            Start {
+                passive_geometry: false,
+                target: Target::Screen { display_id: 1 },
+                size: Size {
+                    width: 960,
+                    height: 600,
+                    canvas_width: 960.0,
+                    canvas_height: 600.0,
+                    backing_scale: 1.0,
+                },
+            },
+            0,
+        );
+        note_input_result(
+            &input_result,
+            br#"{"accepted":false,"reason":"permission_missing","permission":"accessibility"}"#,
+        );
+        // An input refusal never becomes a capture failure (#615).
+        assert_eq!(input_result.missing_permission(), None);
+        assert!(input_result.input_refused());
+        note_input_result(&input_result, br#"{"accepted":true}"#);
+        assert!(
+            !input_result.input_refused(),
+            "an accepted input clears the refusal"
+        );
+
+        let untouched = Metadata::new(
+            Start {
+                passive_geometry: false,
+                target: Target::Screen { display_id: 1 },
+                size: Size {
+                    width: 960,
+                    height: 600,
+                    canvas_width: 960.0,
+                    canvas_height: 600.0,
+                    backing_scale: 1.0,
+                },
+            },
+            0,
+        );
+        remember_missing_permission(&untouched, br#"{"error":"temporary failure"}"#);
+        assert_eq!(untouched.missing_permission(), None);
     }
 }
 /// Turns the helper's video payload (8-byte capture time, 1-byte keyframe flag,

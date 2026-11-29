@@ -111,11 +111,14 @@ final class RemoteControl {
     }
 
     // Reading priority never acquires control, posts an event or starts a timer.
-    /// Reports `pause_remaining_ms` (0 to 2000) and `control_visible`. Only reads state; never takes
-    /// control or posts events.
+    /// Reports `pause_remaining_ms` (0 to 2000), `control_visible`, and `accessibility`: whether
+    /// remote input is allowed now (Accessibility plus event posting, read without a prompt), so a
+    /// window refused for want of it learns the grant without opening a new stream (#615). Only
+    /// reads state; never takes control or posts events.
     func status() -> [String: Any] {
         ["pause_remaining_ms": min(2000, max(0, 2-localIdleSeconds())*1000),
-         "control_visible": indicator?.isVisible == true]
+         "control_visible": indicator?.isVisible == true,
+         "accessibility": canControlDesktop()]
     }
 
     /// Maps the wire modifier bits (1 shift, 2 control, 4 option, 8 command) to event flags.
@@ -152,11 +155,22 @@ final class RemoteControl {
     ///
     /// Returns `["accepted": true]`, or `accepted: false` with a `reason`: `local_input` (the user is
     /// active; includes `pause_remaining_ms`), `letterbox` (outside the picture) or `occluded`
-    /// (another app's window is on top). Throws `HelperFailure.permission` without the needed
+    /// (another app's window is on top). The first denied request asks macOS for the missing
+    /// Accessibility or event-posting grant, then returns a named `HelperFailure.permission`.
+    /// Throws `HelperFailure.permission` without the needed
     /// permissions, `HelperFailure.invalid` for malformed input and `HelperFailure.unavailable` if
     /// the target cannot be activated within half a second.
     func inject(_ input: [String: Any], geometry: WindowGeometry?, screen: CGRect?, output: CGSize) throws -> [String: Any] {
-        guard AXIsProcessTrusted(), CGPreflightPostEventAccess(), let source else { throw HelperFailure.permission }
+        guard AXIsProcessTrusted() else {
+            requestAccessibilityPermission()
+            throw HelperFailure.permission(DesktopPermission.accessibility.rawValue)
+        }
+        guard CGPreflightPostEventAccess() || CGRequestPostEventAccess() else {
+            throw HelperFailure.permission(DesktopPermission.accessibility.rawValue)
+        }
+        guard let source else { throw HelperFailure.unavailable }
+        // A window that started before Accessibility was allowed gets its AX element now (#615).
+        geometry?.bindAccessibilityIfGranted()
         let idle = localIdleSeconds()
         guard idle >= 2 else { releaseHeld(); return ["accepted": false, "reason": "local_input", "pause_remaining_ms": (2-idle)*1000] }
         guard let type = input["type"] as? String else { throw HelperFailure.invalid }

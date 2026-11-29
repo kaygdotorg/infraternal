@@ -25,6 +25,12 @@ pub fn enable(port: u16) {
     let _ = PORT.set(port);
 }
 
+/// Whether this server expects the embedded agent to run the relay.
+#[cfg(target_os = "linux")]
+pub(crate) fn enabled() -> bool {
+    PORT.get().is_some()
+}
+
 /// The relay leaf the node is handed now, as the PEM text the node parses.
 struct Current {
     name: String,
@@ -38,6 +44,7 @@ struct Current {
 pub(crate) fn start(
     administration: &CaAdministrationConfig,
     roots: &[X509],
+    websocket: bool,
 ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
     let port = *PORT.get()?;
     let (directory, name) = administration.server_leaf()?;
@@ -62,6 +69,7 @@ pub(crate) fn start(
     }));
     let (changes, receiver) = tokio::sync::watch::channel(0_u64);
     set_serve_source(ServeSource {
+        websocket,
         identity: {
             let current = current.clone();
             Arc::new(move || {

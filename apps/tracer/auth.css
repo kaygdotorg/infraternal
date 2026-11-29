@@ -104,6 +104,8 @@
 .auth-card h1 { margin: 0 0 0.625rem; color: var(--fg); font: var(--fw-title) var(--ui-size-title)/1.25 var(--font-face); letter-spacing: -0.03em; }
 .auth-eyebrow { margin: 0 0 0.375rem; color: var(--fg-3); font: var(--fw-label) var(--ui-size-eyebrow)/1 var(--font-face); letter-spacing: 0.02em; }
 .auth-lede { margin: 0 0 1.5rem; color: var(--fg-2); }
+/* The automatic layout retry has no action below the lede. */
+#status-error:last-child { margin-bottom: 0; }
 .auth-label { display: block; margin: 0 0 0.5rem; color: var(--fg-2); font-size: var(--ui-size-label); }
 .auth-input {
   display: block;
@@ -228,7 +230,7 @@
    (--auth-pad), measured to the ink: when the last thing is a quiet text action, its own empty inset
    (--auth-tail, half the 44 px button's height minus its text) is taken off the bottom so the visible gap
    under the text equals the gap above the mark. */
-#use-recovery, #recovery-card .auth-primary, #recovery-card .auth-back, #recovery-card .icon-action { min-width: 2.75rem; min-height: 2.75rem; }
+#use-recovery, #device-approval-back, #recovery-card .auth-primary, #recovery-card .auth-back, #recovery-card .icon-action { min-width: 2.75rem; min-height: 2.75rem; }
 .auth-signin { --auth-pad: 2.25rem; --auth-tail: 0.9375rem; padding: var(--auth-pad) 2rem var(--auth-pad); }
 .auth-signin:has(.auth-text-button) { padding-bottom: calc(var(--auth-pad) - var(--auth-tail)); }
 .auth-signin .auth-lede { margin-bottom: 1.75rem; }
@@ -242,8 +244,12 @@
 .device-approval-facts dt { color: var(--fg-2); font-size: var(--ui-size-label); }
 .device-approval-facts dd { min-width: 0; margin: 0; overflow-wrap: anywhere; font-weight: var(--fw-label); }
 .device-approval-code { display: flex; align-items: center; }
+/* The match words: one field, each word whole, wrapping on a narrow card. */
+.device-approval-words { display: flex; height: auto; min-height: 3rem; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.25rem; margin: 0 0 1.25rem; padding-block: 0.875rem; list-style: none; font-weight: var(--fw-title); }
 /* "Add <name> to <server>" is a sentence, not a label: a long machine name wraps instead of widening the card. */
 .device-approval-title { overflow-wrap: anywhere; }
+/* The way back on a screen the Inbox opened: one quiet action, centred under what came before. */
+#device-approval-back { display: block; margin: 0 auto; }
 /* The facts list is the shared key/value list; the card gives it the same gap the other blocks have. */
 .device-approval-kv { margin: 0 0 0.5rem; }
 /* On the join screen the note follows the tick directly, so it needs the gap the other blocks give it. */

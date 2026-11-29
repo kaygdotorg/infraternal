@@ -51,16 +51,17 @@ async function reattach(page: Page): Promise<void> {
 
 /** The pill's size and the centre lines of its parts: none of these may change when the state opens or closes. */
 const pillBox = (page: Page) => page.evaluate(() => {
-  const box = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
-  const pill = box(".ui-window-pill");
+  const pill = document.querySelector('[data-context-action="host"]') ?? document.querySelector(".ui-window-pill")!;
+  const box = (selector: string) => pill.querySelector(selector)!.getBoundingClientRect();
+  const shell = pill.getBoundingClientRect();
   const host = box(".ui-window-host");
   const conn = box(".ui-window-conn");
-  return { pillLeft: pill.left, pillWidth: pill.width, pillTop: pill.top, pillHeight: pill.height, hostLeft: host.left, hostWidth: host.width, hostMid: host.top + host.height / 2, connMid: conn.top + conn.height / 2 };
+  return { pillLeft: shell.left, pillWidth: shell.width, pillTop: shell.top, pillHeight: shell.height, hostLeft: host.left, hostWidth: host.width, hostMid: host.top + host.height / 2, connMid: conn.top + conn.height / 2 };
 });
 
 /** Hover (desktop) or tap (phone) the indicator and wait for the shared tooltip to say the sentence. */
 async function openTooltip(page: Page, phone: boolean): Promise<void> {
-  const icon = page.locator(`.ui-window ${ICON}`).first();
+  const icon = page.locator(ICON).filter({ visible: true }).first();
   if (phone) await icon.tap(); else await icon.hover();
   await expect(page.locator(".tip")).toContainText(SENTENCE);
 }
@@ -76,7 +77,7 @@ for (const [name, viewport] of [["desktop", { width: 1440, height: 900 }], ["pho
       test.setTimeout(90_000);
       await openAttachedTerminal(page, "ink");
       await expect(stateShown(page)).toHaveCount(0);
-      const icon = page.locator(`.ui-window ${ICON}`).first();
+      const icon = page.locator(ICON).filter({ visible: true }).first();
       const before = await pillBox(page);
       await resizeWhileAway(page);
       await reattach(page);

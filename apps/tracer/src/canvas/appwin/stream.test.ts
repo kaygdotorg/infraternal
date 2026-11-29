@@ -383,6 +383,61 @@ test("local priority reads native clock and a stale reply cannot reacquire relea
   } finally { f.stream.dispose(); }
 });
 
+test("missing Accessibility keeps the picture and turns control view-only instead of ending the stream (#615)", async () => {
+  const f = await fixture();
+  try {
+    expect(await f.stream.takeControl()).toBe(true);
+    const before = f.stream.current;
+    f.stream.sendInput({ kind: "text", scalar: 97 });
+    f.reply({ state: "permission_missing", permission: "accessibility" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(f.stream.current).toEqual(before);
+    expect(f.stream.controlState).toEqual({ kind: "view-only", why: "accessibility" });
+    expect(f.controller()).toBeUndefined();
+  } finally { f.stream.dispose(); }
+});
+
+test("after Accessibility is allowed, a click past the cooldown takes control again in the same window (#615)", async () => {
+  const realNow = performance.now.bind(performance);
+  // Bun keeps now() as an own property of performance, so the original descriptor is put back afterwards.
+  const nowDescriptor = Object.getOwnPropertyDescriptor(performance, "now");
+  let skew = 0;
+  const f = await fixture();
+  try {
+    Object.defineProperty(performance, "now", { configurable: true, value: () => realNow() + skew });
+    const binding = bindingProbe(f.stream);
+    expect(await f.stream.takeControl()).toBe(true);
+    f.stream.sendInput({ kind: "text", scalar: 97 });
+    f.reply({ state: "permission_missing", permission: "accessibility" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const asked = () => f.actions.filter((action) => action === "desktop.session.control").length;
+    expect(asked()).toBe(1);
+    binding.send({ kind: "text", scalar: 98 });
+    expect(asked()).toBe(1);
+    expect(f.stream.controlState).toEqual({ kind: "view-only", why: "accessibility" });
+    skew = 16_000;
+    binding.send({ kind: "text", scalar: 99 });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(asked()).toBe(2);
+    expect(f.stream.controlState.kind).toBe("controlled");
+  } finally {
+    if (nowDescriptor) Object.defineProperty(performance, "now", nowDescriptor);
+    else Reflect.deleteProperty(performance, "now");
+    f.stream.dispose();
+  }
+});
+
+test("missing Screen Recording still ends the stream with the permission card", async () => {
+  const f = await fixture();
+  try {
+    expect(await f.stream.takeControl()).toBe(true);
+    f.stream.sendInput({ kind: "text", scalar: 97 });
+    f.reply({ state: "permission_missing", permission: "screen_recording" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(f.stream.current).toEqual({ kind: "permission", what: "Screen Recording" });
+  } finally { f.stream.dispose(); }
+});
+
 test("native local-input priority pauses control and release clears that state", async () => {
   const f = await fixture();
   try {

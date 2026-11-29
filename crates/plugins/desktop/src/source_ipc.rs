@@ -51,6 +51,11 @@ pub(super) struct Config {
     /// Set for a root agent: start each helper as the console user and admit
     /// it through the cross-user checks. `None` keeps the same-user path.
     pub cross_user: Option<CrossUser>,
+    /// Same-user path only: the helper's code-signature check, run on the
+    /// connected socket before its token is read (#615). A signed macOS agent
+    /// sets it; test fixtures, which are not signed code, leave it `None` and
+    /// rely on the launcher binding and the token alone.
+    pub verify_helper: Option<cross_user::VerifyPeer>,
 }
 /// Why [`Helper::start`] failed, and whether anything is left to clean up.
 pub(super) enum StartFailure {
@@ -147,16 +152,22 @@ impl Drop for Directory {
 struct Expected<'a> {
     /// The uid that must own the socket and be the kernel's peer.
     uid: u32,
-    /// For a cross-user helper: its code-signature check (in [`connect_ready`])
-    /// and one-time token (in [`prove`]).
-    cross: Option<(&'a CrossUser, &'a Token)>,
+    /// The helper's code-signature check (in [`connect_ready`]), when the
+    /// agent has one: always for a cross-user helper, and for a same-user
+    /// helper of a signed macOS agent.
+    verify: Option<&'a cross_user::VerifyPeer>,
+    /// The one-time token the helper must send first (in [`prove`]). Every
+    /// helper the agent starts gets one; only readiness tests leave it out.
+    token: Option<&'a Token>,
 }
 impl Expected<'_> {
-    /// The same-user expectation of a rootless agent.
+    /// The bare same-user socket expectation, for readiness tests only.
+    #[cfg(all(test, target_os = "linux"))]
     fn same_user() -> Self {
         Self {
             uid: nix::unistd::geteuid().as_raw(),
-            cross: None,
+            verify: None,
+            token: None,
         }
     }
 }
@@ -198,10 +209,9 @@ async fn connect_ready(
                 Err(error) => return Err(error),
             };
             socket::admit_uid(&stream, expected.uid)?;
-            let Some((cross, _)) = expected.cross else {
-                return UnixStream::from_std(stream).map(Some);
-            };
-            (cross.verify)(stream.as_fd())?;
+            if let Some(verify) = expected.verify {
+                verify(stream.as_fd())?;
+            }
             UnixStream::from_std(stream).map(Some)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -209,14 +219,14 @@ async fn connect_ready(
     }
 }
 
-/// How long a cross-user helper may take to send its token. It sends it once
+/// How long a helper may take to send its token. It sends it once
 /// it accepts, which is after it has launched the capture app (bounded at 5
 /// seconds in `native`), so this covers that launch plus scheduling slack.
 /// The same wait exists without a token: there it is spent on the first reply.
 const TOKEN_WAIT: Duration = Duration::from_secs(8);
 
-/// Reads the cross-user helper's first 32 bytes and accepts the connection
-/// only when they equal the one-time token. Setting `stop` aborts the wait.
+/// Reads the helper's first 32 bytes and accepts the connection only when they
+/// equal the one-time token the agent wrote to its standard input. Setting `stop` aborts the wait.
 async fn prove(
     stream: &mut UnixStream,
     token: &Token,
@@ -254,15 +264,18 @@ impl Helper {
         config: &Config,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<Self, StartFailure> {
+        // Every helper gets a one-time token on its standard input and must
+        // send it back first: the console user's (D203 C2) and, since #615,
+        // the person's own, which also admits only this process as its client.
+        let token = Token::random().map_err(|_| StartFailure::Unavailable)?;
         let cross = match &config.cross_user {
             Some(cross) => Some((
                 cross,
                 cross_user::console_user().ok_or(StartFailure::Unavailable)?,
-                Token::random().map_err(|_| StartFailure::Unavailable)?,
             )),
             None => None,
         };
-        let (directory, component, expected) = if let Some((cross, user, token)) = &cross {
+        let (directory, component, expected) = if let Some((cross, user)) = &cross {
             let directory = Directory::create_for(&config.runtime, *user)
                 .map_err(|_| StartFailure::Unavailable)?;
             // No companion runtime: the helper may own only its per-leg
@@ -272,7 +285,8 @@ impl Helper {
                     .for_console_user(cross, user.uid, *token.bytes());
             let expected = Expected {
                 uid: user.uid,
-                cross: Some((*cross, token)),
+                verify: Some(&cross.verify),
+                token: Some(&token),
             };
             (directory, component, expected)
         } else {
@@ -280,8 +294,14 @@ impl Helper {
                 Directory::create(&config.runtime).map_err(|_| StartFailure::Unavailable)?;
             let component =
                 DesktopComponent::one_shot(directory.path.clone(), config.executable.clone())
-                    .with_companion_runtime(config.runtime.clone());
-            (directory, component, Expected::same_user())
+                    .with_companion_runtime(config.runtime.clone())
+                    .for_launcher(*token.bytes());
+            let expected = Expected {
+                uid: nix::unistd::geteuid().as_raw(),
+                verify: config.verify_helper.as_ref(),
+                token: Some(&token),
+            };
+            (directory, component, expected)
         };
         component
             .set_enabled(true)
@@ -306,10 +326,8 @@ impl Helper {
             })
             .await
             .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
-        let connection = match (connection, expected.cross) {
-            (Ok(mut stream), Some((_, token))) => {
-                prove(&mut stream, token, stop).await.map(|()| stream)
-            }
+        let connection = match (connection, expected.token) {
+            (Ok(mut stream), Some(token)) => prove(&mut stream, token, stop).await.map(|()| stream),
             (connection, _) => connection,
         };
         let Ok(stream) = connection else {
@@ -330,7 +348,7 @@ impl Helper {
             write,
             component,
             directory,
-            console: cross.as_ref().map(|(_, user, _)| user.uid),
+            console: cross.as_ref().map(|(_, user)| user.uid),
         })
     }
     /// The console uid a cross-user helper runs as; `None` for same-user.
@@ -594,7 +612,8 @@ connection.recv(1)
         Config {
             runtime: scratch.base(),
             executable: scratch.root.join("impostor.py"),
-            cross_user: Some(CrossUser::new(launch, verify, scratch.root.join("none"))),
+            cross_user: Some(CrossUser::new(launch, verify)),
+            verify_helper: None,
         }
     }
 

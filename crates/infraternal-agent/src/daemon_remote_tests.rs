@@ -5,17 +5,21 @@ use crate::remote_tls::{
     self,
     tests::{leaf, root},
 };
+use infraternal_test_support::SocketTempDir;
 use std::time::Duration;
 
-struct State(PathBuf);
+/// The state directory and private socket fixture for one remote-plugin test. The fixture is
+/// removed when this value drops.
+struct State(
+    PathBuf,
+    #[expect(dead_code, reason = "owns the private socket fixture root")] SocketTempDir,
+);
 impl State {
+    /// Creates a fresh state directory under the test state root, short enough for socket paths.
     fn new() -> Self {
-        // The dispatcher binds `<state>/plugins.sock`; Linux bounds that path to
-        // 108 bytes including NUL. A full hyphenated UUID spent 43 of them and
-        // overflowed under a 52-byte INFRATERNAL_TEST_STATE_ROOT (#332).
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        let path = crate::test_state_root().join(format!("d-{}", &id[..8]));
-        Self(path)
+        let directory =
+            SocketTempDir::in_root(crate::test_state_root(), "state/plugins.sock").unwrap();
+        Self(directory.path().join("state"), directory)
     }
 }
 impl Drop for State {

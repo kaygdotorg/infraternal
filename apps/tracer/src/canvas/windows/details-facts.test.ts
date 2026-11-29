@@ -156,7 +156,7 @@ test("a reported system with no platform mark still names the header and shows n
   expect(facts.title).toBe("Alpine Linux");
 });
 
-test("the Connection tab names every missing kernel guard protection and the tool path", () => {
+test("the Connection tab reports firewall states in plain words", () => {
   const input: Parameters<typeof detailsFacts>[0] = {
     ...FULL,
     mesh: {
@@ -175,8 +175,8 @@ test("the Connection tab names every missing kernel guard protection and the too
   };
   const rows = new Map(detailsFacts(input).sections[1]!.rows.map(({ key, value }) => [key, value]));
 
-  expect(rows.get("Mesh access rules")).toBe("Userspace packet filter");
-  expect(rows.get("Kernel guard")).toBe(
-    "Missing: mesh-address anti-spoofing on non-mesh interfaces, forwarding drops, public TCP/80 and TCP/443 gate; nft at /usr/sbin/nft was not found as a root-owned executable",
-  );
+  expect(rows.get("Firewall")).toBe("On");
+  expect(rows.get("Extra firewall protection")).toBe("Off");
+  expect(rows.has("Kernel guard")).toBe(false);
+  expect([...rows.values()].some((value) => /userspace packet filter|nft at|anti-spoofing|forwarding drops/i.test(value))).toBe(false);
 });

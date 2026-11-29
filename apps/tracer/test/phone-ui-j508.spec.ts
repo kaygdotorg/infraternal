@@ -12,6 +12,7 @@
  */
 import { resolve } from "node:path";
 import { expect, test, type Page } from "playwright/test";
+import { machinePill } from "./phone-controls";
 import { decodeMuxedFrame, encodeMuxedFrame } from "../../../packages/protocol/src/codec";
 import { tracerEvidencePath } from "./evidence-path";
 
@@ -60,7 +61,7 @@ for (const theme of ["ink", "paper"] as const) {
     await page.setViewportSize({ width: PHONE.width, height: 560 });
     await page.request.post("/__mock/reset");
     await page.goto(`/?mock=1&proto=product&fresh=1&bg=none&theme=${theme}`);
-    const pill = page.locator(".ui-window .ui-window-pill").first();
+    const pill = machinePill(page, page.locator(".ui-window").first());
     await expect(pill).toBeVisible({ timeout: 30_000 });
     await pill.click();
     const scroll = page.locator(".canvas-popover-scroll");
@@ -181,7 +182,7 @@ const SURFACES: Array<{ name: string; root: string; open: (page: Page, theme: st
     await serveFacts(page);
     await page.request.post("/__mock/reset");
     await page.goto(`/?mock=1&proto=product&fresh=1&bg=none&theme=${theme}`);
-    const pill = page.locator(".ui-window .ui-window-pill").first();
+    const pill = machinePill(page, page.locator(".ui-window").first());
     await expect(pill).toBeVisible({ timeout: 30_000 });
     await pill.click();
     await expect(page.locator(".canvas-popover .ui-kv-key", { hasText: /^System$/ })).toBeVisible({ timeout: 40_000 });

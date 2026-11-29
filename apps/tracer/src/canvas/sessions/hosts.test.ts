@@ -115,3 +115,21 @@ test("a device row is kept apart and only the literal true marks one (#580)", as
     expect(g.hosts.size).toBe(0); g.stop();
   }
 });
+
+test("host mode, added_at, last_seen and unknown OS labels are preserved and validated (#628)", async () => {
+  const rich = { ...row, os: "Linux", mode: "rootless", added_at: 1_700_000_000, last_seen: 1_700_003_600 };
+  const f = fixture(rich); await settle();
+  expect(f.hosts.get(id)).toMatchObject({
+    id,
+    os: "unknown",
+    osLabel: "Linux",
+    mode: "rootless",
+    addedAt: 1_700_000_000,
+    lastSeen: 1_700_003_600,
+  });
+  f.stop();
+  for (const bad of [{ mode: "admin" }, { added_at: -1 }, { added_at: "now" }, { last_seen: 1.5 }]) {
+    const g = fixture({ ...rich, ...bad }); await settle();
+    expect(g.hosts.size).toBe(0); g.stop();
+  }
+});

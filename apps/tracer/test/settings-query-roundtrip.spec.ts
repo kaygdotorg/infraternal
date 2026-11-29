@@ -30,7 +30,8 @@ async function productProbe(page: Page): Promise<{ connected: boolean; screen: s
     const probe = window.__tracerProductTestDouble;
     return {
       connected: probe?.isConnected() ?? false,
-      screen: probe?.screenText() ?? "",
+      // The phone card changes how many blank rows fit as the camera refits the terminal.
+      screen: probe?.screenText().replace(/\n+$/, "") ?? "",
       outputSequence: probe?.rendererMetrics()?.outputSequence ?? "0",
       currentView: probe?.currentView() ?? "",
     };
@@ -76,11 +77,16 @@ async function clickPaletteAction(page: Page, label: string, action: string): Pr
   await row.click();
 }
 
+/** Opens Settings through the phone card or the desktop Hosts sidebar. */
 async function openSettings(page: Page): Promise<void> {
-  const toggle = page.locator("#sidebar-toggle");
-  if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
-  await expect(toggle).toHaveAttribute("aria-expanded", "true");
-  await page.locator(".ui-sidebar-foot .ui-sidebar-settings").click();
+  const settings = page.locator('[data-context-action="settings"]');
+  if (await settings.isVisible()) await settings.tap();
+  else {
+    const toggle = page.locator("#sidebar-toggle");
+    if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await page.locator(".ui-sidebar-foot .ui-sidebar-settings").click();
+  }
   await expect.poll(() => productProbe(page).then((probe) => probe.currentView), { timeout: 10_000 }).toBe("settings");
 }
 
@@ -130,6 +136,7 @@ for (const viewport of VIEWPORTS) {
         await clickPaletteAction(page, "About › Version", "canvas:settings:about.version");
         await clickPaletteAction(page, "Go to Console", "canvas:view:console");
         await expect.poll(() => productProbe(page).then((probe) => probe.currentView), { timeout: 10_000 }).toBe("console");
+        await expect(page.locator(".cl-world")).not.toHaveAttribute("data-moving");
         await assertNoNewInputOrScreen(page, request, baselineInput, baselineScreen);
       }
 

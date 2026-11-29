@@ -159,10 +159,11 @@ export function splitRight(cols: readonly ColIn[], id: string, next: { id: strin
   const total = c[X]!.w;
   // At the canonical weight floor a split grows the footprint enough to keep both windows.
   const w1 = Math.max(minimumWidth, Math.round((total - gap) / 2));
+  const stackedHalf = c[X]!.half ? `${c[X]!.half} ${next.pair}` : next.pair;
   c[X]!.w = w1;
-  c[X]!.half = next.pair;
+  c[X]!.half = stackedHalf;
   const N: Win = { id: next.id, span: 1, rows: W.rows, row: W.row, ...(W.h !== undefined ? { h: W.h } : {}) };
-  c.splice(X + 1, 0, { id: next.colId, w: Math.max(minimumWidth, total - gap - w1), half: next.pair, ...(c[X]!.group !== undefined ? { group: c[X]!.group } : {}), wins: [N] });
+  c.splice(X + 1, 0, { id: next.colId, w: Math.max(minimumWidth, total - gap - w1), half: stackedHalf, ...(c[X]!.group !== undefined ? { group: c[X]!.group } : {}), wins: [N] });
   return settle(c);
 }
 

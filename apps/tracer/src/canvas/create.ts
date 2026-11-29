@@ -32,6 +32,8 @@ import { createDocumentSync } from "./model/sync";
 import type { ViewModel } from "./model/types";
 import { createPill } from "./toolbar/pill";
 import { installPalette } from "./toolbar/palette";
+import type { createPhoneContextBar } from "./toolbar/phone-context-bar";
+import { PHONE_CONTEXT_QUERY } from "./toolbar/phone-context-loader";
 import { createToolbar } from "./toolbar/row";
 import { installShortcuts } from "./toolbar/shortcuts";
 import { createTree } from "./toolbar/tree";
@@ -48,8 +50,11 @@ import { setPerfProbe } from "../perf-activity";
 import { loadGroups } from "./layout/groups-handle";
 import { createVisibility } from "./windows/visibility";
 
+/** Supplies product or preview services and selects the optional Canvas surfaces. */
 export interface CanvasOptions {
   adapters: Adapters;
+  /** Mounts the optional phone card before the Canvas's first layout. */
+  phoneContext?: typeof createPhoneContextBar;
   /** The floating terminal; off until a session binding can mirror itself. */
   float?: boolean;
   /** Draw the dotted backdrop (default true). */
@@ -70,11 +75,8 @@ export interface CanvasController {
 /** Builds the canvas on the core screen: the product and the test double both mount through here; the returned controller drives views, windows and the camera. */
 export function createCanvas(core: CoreScreen, options: CanvasOptions): CanvasController {
   const { stage } = core;
-  // The grouped layout's chunk starts at mount, for every canvas (the product and the test double both come through here).
-  // A key press that splits a stacked window must act at once, and an idle callback does not come on a busy canvas (D212).
-  void loadGroups().catch(() => undefined);
   stage.dataset.canvas = "on";
-  stage.dataset.clusters = "";
+  stage.toggleAttribute("data-phone-context", Boolean(options.phoneContext) && matchMedia(PHONE_CONTEXT_QUERY).matches);
   core.panes.querySelector(".pane-card")?.remove();
   const viewport = el("div", "cl-viewport");
   viewport.setAttribute("aria-label", "Canvas of views");
@@ -109,7 +111,7 @@ export function createCanvas(core: CoreScreen, options: CanvasOptions): CanvasCo
   let terminalsFrozen = false;
   const freezeTerminals = (frozen: boolean): void => { if (frozen === terminalsFrozen) return; terminalsFrozen = frozen; options.adapters.sessions.freeze?.(frozen); };
   (cx as { camera: Camera }).camera = new Camera(viewport, world, {
-    onTransform: (t) => backdrop?.update(t),
+    onTransform: (t) => { backdrop?.update(t); cx.toolbar?.phone?.frame(t); cx.edgeFade?.update(t); },
     onLabelScale: (inv) => { for (const c of cx.views.values()) c.label.style.setProperty("--label-inv", inv); },
     onLod: () => { cx.pill.paint(); cx.visibility.lodChanged(); },
     onBand: () => cx.view.hideSummary(),
@@ -130,6 +132,8 @@ export function createCanvas(core: CoreScreen, options: CanvasOptions): CanvasCo
   cx.inputLock = createInputLock(cx);
   if (options.adapters.inventory) cx.sessionUi = createSessionHooks(cx);
   cx.visibility = createVisibility(cx);
+  // The grouped layout + edge-fade on-demand chunk starts at mount for every canvas (D212, D188), so splits act at once and edge fades attach before the first pan.
+  void loadGroups().then((g) => g.mountEdgeFade(cx)).catch(() => undefined);
   cx.pill = createPill(cx);
   cx.viewList = createViewList(cx);
   cx.tree = createTree(cx);
@@ -172,7 +176,7 @@ export function createCanvas(core: CoreScreen, options: CanvasOptions): CanvasCo
     };
     warmAppWindows();
   }
-  cx.toolbar = createToolbar(cx);
+  cx.toolbar = createToolbar(cx, options.phoneContext);
   installGestures(cx);
   const removeShortcuts = installShortcuts(cx);
   const removePalette = installPalette(cx);

@@ -18,9 +18,9 @@ export const MOTION_MAX_MS = 300;
 /**
  * Resolves once no finite animation or transition is running on the page, and fails when one of them is longer than
  * `maxMs` (default {@link MOTION_MAX_MS}; delay, duration and repeats all count). It looks after two animation frames, so a
- * transition that a style change has queued but the browser has not started yet is counted too. Endless animations (a
- * caret that blinks, a spinner) are ignored: they never settle, are not layout and are not held to the bound. A too-long
- * animation fails at the first look, without waiting for it to finish.
+ * transition that a style change has queued but the browser has not started yet is counted too. Ambient status motion,
+ * including the three slow-link pulses, is exempt under the same TASTE rule used by the motion speed gate. A too-long
+ * layout animation fails at the first look.
  */
 export async function motionSettled(page: Page, maxMs: number = MOTION_MAX_MS): Promise<void> {
   const deadline = Date.now() + SETTLE_TIMEOUT_MS;
@@ -30,6 +30,7 @@ export async function motionSettled(page: Page, maxMs: number = MOTION_MAX_MS): 
       await new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
       const times = document.getAnimations()
         .filter((a) => a.playState === "running")
+        .filter((a) => !(a instanceof CSSAnimation && /^ui-conn-pulse(-b)?$/.test(a.animationName)))
         .map((a) => Number(a.effect?.getComputedTiming().endTime ?? Number.POSITIVE_INFINITY))
         .filter((end) => Number.isFinite(end));
       return { running: times.length, longest: Math.max(0, ...times) };

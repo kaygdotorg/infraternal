@@ -112,6 +112,15 @@ pub(crate) fn test_state_root() -> std::path::PathBuf {
     root
 }
 
+/// Own a per-test directory below the per-job root, shortening it when a socket suffix would not fit.
+#[cfg(test)]
+pub(crate) fn socket_test_dir(
+    socket_suffix: impl AsRef<std::path::Path>,
+) -> infraternal_test_support::SocketTempDir {
+    infraternal_test_support::SocketTempDir::in_root(test_state_root(), socket_suffix)
+        .expect("create private socket test directory")
+}
+
 /// Run the standalone inherited-fd daemon after synchronous CLI dispatch [9][13].
 /// Its shim children exec the synchronous hidden CLI arm before they fork; the
 /// host daemon's current-thread reactor never runs inside those shim processes.

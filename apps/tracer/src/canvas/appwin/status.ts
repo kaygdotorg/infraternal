@@ -45,8 +45,11 @@ export type ControlState =
   /** Control was asked for and not yet approved. */
   | { kind: "requesting" }
   | { kind: "controlled" }
-  /** The person may watch but not control (no control right, or another viewer holds control). */
-  | { kind: "view-only"; why: "rights" | "other-viewer" }
+  /**
+   * The person may watch but not control: no control right, another viewer holds control, or the machine has not
+   * been allowed Accessibility yet (macOS lets the capture go on, so the picture stays and only input is refused).
+   */
+  | { kind: "view-only"; why: "rights" | "other-viewer" | "accessibility" }
   /** Someone is using the machine; remote input waits (D208 A3: local input wins for 2 s). */
   | { kind: "paused"; untilMs: number };
 
@@ -107,7 +110,7 @@ export function controlLine(control: ControlState, machine: string): { text: str
     case "none": return undefined;
     case "requesting": return { text: "Taking control", mark: "controlled" };
     case "controlled": return { text: "Controlled from infraternal", mark: "controlled" };
-    case "view-only": return { text: control.why === "rights" ? "View only" : "Another viewer is in control", mark: "view" };
+    case "view-only": return { text: control.why === "accessibility" ? permissionHint("Accessibility", machine) : control.why === "rights" ? "View only" : "Another viewer is in control", mark: "view" };
     case "paused": return { text: `Paused while someone uses ${machine}`, mark: "paused" };
   }
 }

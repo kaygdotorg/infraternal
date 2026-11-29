@@ -53,7 +53,7 @@ pub mod wireguard;
 #[cfg(all(feature = "relay", target_os = "linux"))]
 pub mod seam;
 
-#[cfg(all(feature = "relay", target_os = "linux"))]
+#[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
 pub mod relay_path;
 
 #[cfg(all(feature = "agent", target_os = "linux"))]

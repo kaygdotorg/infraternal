@@ -458,10 +458,50 @@ pub(crate) async fn run(
     };
     // Find both privileged programs before an approval is requested, so a
     // missing or replaceable one never wastes the owner's passkey approval.
-    let Ok(executable) = env::current_exe() else {
+    let executable = env::current_exe().map_err(|_| Failure::Permission)?;
+    #[cfg(target_os = "macos")]
+    if let Err(error) = macos::validate_desktop_source(&executable) {
+        eprintln!("{error}");
         return Err(Failure::Permission);
-    };
+    }
     let sudo = sudo_command(&executable, &origin, json_output)?;
+    #[cfg(target_os = "macos")]
+    match macos::system_install_exists() {
+        Ok(true) => {
+            let refreshed = invoke_sudo(sudo, &[], json_output, cancelled).await;
+            if cancelled.received().is_some() {
+                if refreshed.is_ok() {
+                    eprintln!("The system-mode update finished and the service remains installed.");
+                }
+                return Err(Failure::Failed);
+            }
+            refreshed?;
+            return Ok(emit(
+                CommandResult::new(
+                    "up",
+                    CommandState::Ready,
+                    "This Mac's system-mode install now runs this build; its enrollment is unchanged.",
+                    json!({
+                        "mode": "system",
+                        "refreshed": true,
+                        "service": SERVICE_NAME,
+                        "status": "active",
+                        "path": PATH_BINARY,
+                    }),
+                )
+                .with_body(format!(
+                    "System mode updated to this build.\nService: active ({SERVICE_NAME})\nCommand: {PATH_BINARY}"
+                )),
+                json_output,
+                Exit::Ok,
+            ));
+        }
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("{error}");
+            return Err(Failure::InstallConflict);
+        }
+    }
     #[cfg(target_os = "linux")]
     trusted_tool(&SYSTEMCTL_CANDIDATES, Failure::NoSystemd)?;
     install_preflight()?;
@@ -661,6 +701,18 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
     }
     let server = server_url(server_input)?;
     let origin = server.origin().ascii_serialization();
+    #[cfg(target_os = "macos")]
+    {
+        let executable = env::current_exe().map_err(|_| Failure::Permission)?;
+        match macos::refresh_existing_as_root(&executable) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("{error}");
+                return Err(Failure::Partial);
+            }
+        }
+    }
     let handoff = read_handoff(&mut io::stdin().lock())?;
     #[cfg(all(
         target_os = "linux",
@@ -759,10 +811,7 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
             #[cfg(target_os = "macos")]
             let activation = env::current_exe().and_then(|image| install.activate(&image, host));
             activation.map_err(|error| {
-                #[cfg(target_os = "macos")]
                 eprintln!("{error}");
-                #[cfg(not(target_os = "macos"))]
-                let _ = error;
                 Failure::Partial
             })
         }
@@ -1359,8 +1408,22 @@ fn install_preflight() -> Result<Preflighted, Failure> {
     let system = install::preflight(Path::new("/"), 0);
     #[cfg(target_os = "macos")]
     let system = macos::preflight();
+    finish_install_preflight(system, crate::remote::default_data)
+}
+
+/// Only macOS shares a single helper across user and system modes.
+fn finish_install_preflight(
+    system: io::Result<Preflighted>,
+    user_data: impl FnOnce() -> io::Result<std::path::PathBuf>,
+) -> Result<Preflighted, Failure> {
+    #[cfg(target_os = "linux")]
+    let result = {
+        let _ = user_data;
+        system
+    };
+    #[cfg(target_os = "macos")]
     let result = system.and_then(|accepted| {
-        if let Ok(data) = crate::remote::default_data() {
+        if let Ok(data) = user_data() {
             match fs::symlink_metadata(data.join("identity.json")) {
                 Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "An infraternal agent identity already exists for this user. Manage that installation instead of running infraternal up.")),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {},
@@ -1487,7 +1550,6 @@ fn permission_error() -> io::Error {
 /// Map remote setup errors to the operator-facing install outcomes.
 fn map_remote_failure(error: &io::Error) -> Failure {
     match crate::remote::Failure::of(error) {
-        None => Failure::LocalState,
         Some(
             crate::remote::Failure::Dns(_)
             | crate::remote::Failure::Connect
@@ -1500,6 +1562,7 @@ fn map_remote_failure(error: &io::Error) -> Failure {
             | crate::remote::Failure::IdentityMismatch
             | crate::remote::Failure::SharedFile,
         ) => Failure::Permission,
+        _ => Failure::LocalState,
     }
 }
 
@@ -1530,6 +1593,19 @@ mod tests {
         path::Path,
         sync::atomic::{AtomicU64, Ordering},
     };
+
+    /// The Linux system install is independent of an existing per-user enrollment.
+    #[test]
+    fn linux_system_preflight_keeps_the_invoking_users_identity() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let user_data = fixture.0.join("user-data");
+        fs::create_dir(&user_data).unwrap();
+        let identity = user_data.join("identity.json");
+        fs::write(&identity, b"existing user identity").unwrap();
+        let system = super::install::preflight(&fixture.0, nix::unistd::geteuid().as_raw());
+        assert!(super::finish_install_preflight(system, || Ok(user_data)).is_ok());
+        assert_eq!(fs::read(identity).unwrap(), b"existing user identity");
+    }
 
     /// Child half of `the_machine_name_comes_from_the_kernel_not_the_environment`.
     #[test]

@@ -92,6 +92,9 @@ infraternal-link = { workspace = true, optional = true }
 sha2.workspace = true
 
 [dev-dependencies]
+infraternal-test-support.workspace = true
+# A real mutual-TLS relay behind the HTTPS proxy fixture.
+infraternal-plugin-relay = { path = "../plugins/relay", version = "0.1.0", features = ["test-support"] }
 # A second P-256 implementation signs test requests, so the server's OpenSSL
 # verifier is checked against the encoding the client core produces (#580).
 ring.workspace = true
@@ -122,6 +125,10 @@ required-features = ["remote"]
 [[example]]
 name = "mesh_revocation_fixture"
 required-features = ["remote", "mesh"]
+
+[[example]]
+name = "mesh_relay_https_fixture"
+required-features = ["mesh-transport-proof"]
 
 [[example]]
 name = "layout_bench"

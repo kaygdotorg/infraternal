@@ -1,0 +1,10 @@
+# Helpers shared by tests that exercise real Unix-domain sockets.
+[package]
+name = "infraternal-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

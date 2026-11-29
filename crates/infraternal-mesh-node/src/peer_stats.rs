@@ -1,6 +1,6 @@
 //! Converts GotaTun peer snapshots into mesh counters and confirmed paths.
 
-use crate::policy::model::PublicKey;
+use crate::{dataplane::Config, policy::model::PublicKey};
 #[cfg(all(unix, feature = "engine"))]
 use gotatun::device::configure::PeerStats;
 use serde::{Deserialize, Serialize};
@@ -81,4 +81,118 @@ pub fn counters(peers: Vec<PeerStats>) -> CounterMap {
         );
     }
     counters
+}
+
+/// One installed peer as a person looking for a missing direct path reads it (#580).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerPath {
+    /// The peer's mesh IPv4 address.
+    pub address: std::net::Ipv4Addr,
+    /// Where packets are sent now: the address the engine holds, else the configured one.
+    /// None means this node waits for the peer to reach it first.
+    pub endpoint: Option<std::net::SocketAddr>,
+    /// Seconds since the last completed handshake; none before the first one.
+    pub handshake_age_secs: Option<u64>,
+    /// Bytes received from this peer.
+    pub received_bytes: u64,
+    /// Bytes sent to this peer.
+    pub sent_bytes: u64,
+}
+
+/// The paths to every peer this node installs (those its policy lets it reach), in node
+/// order. `now_secs` is the wall clock in Unix seconds, the clock handshake times use.
+#[must_use]
+pub fn peer_paths(config: &Config, counters: &CounterMap, now_secs: u64) -> Vec<PeerPath> {
+    config
+        .peers
+        .values()
+        .filter(|policy| policy.has_network_access())
+        .map(|policy| {
+            let peer = &policy.peer;
+            let seen = counters.get(&peer.key).or_else(|| {
+                peer.previous_key
+                    .as_ref()
+                    .and_then(|previous| counters.get(previous))
+            });
+            PeerPath {
+                address: peer.addresses.ipv4,
+                endpoint: seen.and_then(|seen| seen.endpoint).or(peer.endpoint),
+                handshake_age_secs: seen
+                    .map(|seen| seen.handshake_secs)
+                    .filter(|at| *at != 0)
+                    .map(|at| now_secs.saturating_sub(at)),
+                received_bytes: seen.map_or(0, |seen| seen.received_bytes),
+                sent_bytes: seen.map_or(0, |seen| seen.sent_bytes),
+            }
+        })
+        .collect()
+}
+
+/// Peer paths from a policy snapshot and the engine's counters.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod path_tests {
+    use super::*;
+
+    /// Only reachable peers are listed; each shows the engine's endpoint over the
+    /// configured one, and an age only after a handshake.
+    #[test]
+    fn paths_list_reachable_peers_with_their_last_handshake() {
+        let key = |byte: u8| PublicKey([byte; 32]);
+        let peer = |byte: u8, endpoint: Option<&str>, access: &str| {
+            serde_json::json!({
+                "peer": {
+                    "key": key(byte),
+                    "addresses": {"ipv4": format!("10.254.0.{byte}"), "ipv6": "fd00::1"},
+                    "endpoint": endpoint,
+                },
+                "inbound": access,
+                "outbound": access,
+                "access_ssh": null,
+                "networks": {},
+            })
+        };
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "node": 1,
+            "version": 1,
+            "addresses": {"ipv4": "10.254.0.1", "ipv6": "fd00::2"},
+            "default_policy": "Allow",
+            "peers": {
+                "2": peer(2, Some("192.0.2.2:10254"), "All"),
+                "3": peer(3, None, "All"),
+                "4": peer(4, Some("192.0.2.4:10254"), "None"),
+            },
+        }))
+        .unwrap();
+        let mut counters = CounterMap::new();
+        counters.insert(
+            key(2),
+            Counters {
+                handshake_secs: 1_000,
+                received_bytes: 5,
+                sent_bytes: 7,
+                endpoint: Some("203.0.113.9:4000".parse().unwrap()),
+                ..Counters::default()
+            },
+        );
+        assert_eq!(
+            peer_paths(&config, &counters, 1_012),
+            vec![
+                PeerPath {
+                    address: "10.254.0.2".parse().unwrap(),
+                    endpoint: Some("203.0.113.9:4000".parse().unwrap()),
+                    handshake_age_secs: Some(12),
+                    received_bytes: 5,
+                    sent_bytes: 7,
+                },
+                PeerPath {
+                    address: "10.254.0.3".parse().unwrap(),
+                    endpoint: None,
+                    handshake_age_secs: None,
+                    received_bytes: 0,
+                    sent_bytes: 0,
+                },
+            ]
+        );
+    }
 }

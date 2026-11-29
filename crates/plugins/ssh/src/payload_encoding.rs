@@ -139,7 +139,7 @@ async fn compress(
     let current = std::fs::metadata(path).map_err(|_| unavailable())?;
     if Identity::of(&current) != identity {
         return Err(Failure::install(
-            "The static infraternal binary changed while being read. Retry host provisioning.",
+            "The infraternal program changed while it was being read. Retry adding this host.",
         ));
     }
     if bytes.len() as u64 >= current.len() {

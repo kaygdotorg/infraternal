@@ -7,6 +7,9 @@
 # ID and executable name are fixed. The script never requests or changes a privacy
 # permission and never touches any keychain other than the one passed with --keychain.
 set -euo pipefail
+# The capture app's test build (unchecked stdin and --capture-still, #615) is never bundled:
+# drop the switch that selects it, and check the built binary below.
+unset INFRATERNAL_DESKTOP_STDIO_COMPANION
 usage() {
     printf 'Usage: scripts/desktop-helper-bundle /absolute/output/InfraternalCaptureHelper.app [--sign <identity-sha1> --keychain <absolute keychain path>]\n' >&2
     exit 2
@@ -38,6 +41,11 @@ if len(dirs) != 1: sys.exit("expected one desktop build-script output, found %d"
 print(dirs[0])')"
 native="$out_dir/infraternal-desktop-native"
 [[ -f "$native" && -x "$native" ]] || { printf 'desktop companion missing from %s\n' "$out_dir" >&2; exit 1; }
+# The test build prints this sentence at start, so it is in that binary and in no other (main.swift).
+if /usr/bin/grep -a -q -F 'INFRATERNAL CAPTURE APP TEST BUILD' "$native"; then
+    printf 'refusing to bundle the capture app test build (unchecked stdin and capture-still modes)\n' >&2
+    exit 1
+fi
 version="$(cargo metadata --locked --no-deps --format-version 1 | /usr/bin/python3 -I -c '
 import json, sys
 print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "infraternal-plugin-desktop"))')"

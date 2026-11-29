@@ -14,15 +14,19 @@ import { el } from "../dom";
 import { isInteractive, isTerminal } from "../views/body";
 import { SESSION_ICON } from "../views/icons";
 import { bindingText } from "./shortcuts";
+import type { createPhoneContextBar, PhoneContextBar } from "./phone-context-bar";
 
+/** Owns the Canvas actions in the toolbar and the phone card. */
 export interface ToolbarModule {
   /** Repaints item state (lock, selection) from the shared state. */
   update(): void;
+  /** The compact controls exist only on canvases that enable the phone layout. */
+  phone?: PhoneContextBar;
   dispose(): void;
 }
 
 /** Builds the canvas toolbar row (previous and next window, the four window actions, search, sessions and the rest) for the canvas `cx`. */
-export function createToolbar(cx: Ctx): ToolbarModule {
+export function createToolbar(cx: Ctx, phoneContext?: typeof createPhoneContextBar): ToolbarModule {
   const { stage, signal, state, core } = cx;
   const openPalette = (): void => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: isMacPlatform(), ctrlKey: !isMacPlatform(), bubbles: true })); };
 
@@ -37,22 +41,21 @@ export function createToolbar(cx: Ctx): ToolbarModule {
   // the command palette showing only the "Open shell on <host>" rows, one per admitted host (offline and locked ones too, as every list of
   // hosts shows them), so choosing where to work is the one palette the person already knows (TASTE: no second door to the same room).
   const add = stage.querySelector<HTMLButtonElement>(".tab-add");
+  /** Opens the same window picker from either the desktop or phone Add button. */
+  const addWindow = (anchor: HTMLButtonElement, source: "keyboard" | "pointer"): void => {
+    if (cx.adapters.appWindows?.available()) {
+      void cx.appWindows?.load().then((runtime) => { if (runtime && anchor.isConnected) runtime.togglePicker(anchor, source); });
+      return;
+    }
+    const hosts = cx.adapters.sessions.hosts().filter((host) => !host.state);
+    if (hosts.length === 1) { cx.win.open(hosts[0]!.name); return; }
+    if (hosts.length > 1) void onDemand(() => import("./palette-rows.on-demand")).then((m) => { if (!signal.aborted) core.showPalette(m.openShellEntries(cx)); });
+  };
   if (add) {
     add.disabled = false;
     add.setAttribute("aria-label", "New window");
     add.dataset.tip = "New window";
-    add.addEventListener("click", (e) => {
-      // With app windows on, "+" still opens the picker: the shells, screens and app windows of every machine behind one field (D208).
-      const appWindows = cx.adapters.appWindows;
-      if (appWindows?.available()) {
-        const loading = cx.appWindows?.load();
-        if (loading) { const source = e.detail === 0 ? "keyboard" : "pointer"; void loading.then((runtime) => { if (runtime && add.isConnected) runtime.togglePicker(add, source); }); }
-        return;
-      }
-      const hosts = cx.adapters.sessions.hosts().filter((host) => !host.state);
-      if (hosts.length === 1) { cx.win.open(hosts[0]!.name); return; }
-      if (hosts.length > 1) void onDemand(() => import("./palette-rows.on-demand")).then((m) => { if (!signal.aborted) core.showPalette(m.openShellEntries(cx)); });
-    }, { signal });
+    add.addEventListener("click", (e) => addWindow(add, e.detail === 0 ? "keyboard" : "pointer"), { signal });
   }
 
   const windowAction = (run: (w: WinRec) => unknown): void => { const w = state.activeWin; if (w && isTerminal(w)) void run(w); };
@@ -81,6 +84,7 @@ export function createToolbar(cx: Ctx): ToolbarModule {
   const row: ToolbarRow = core.setCanvasRow(items);
 
   const update = (): void => {
+    phone?.paint();
     const locked = Boolean(cx.inputLock.state);
     const terminal = Boolean(state.activeWin && isTerminal(state.activeWin));
     const interactive = Boolean(state.activeWin && isInteractive(state.activeWin));
@@ -100,7 +104,8 @@ export function createToolbar(cx: Ctx): ToolbarModule {
     row.update("new-window-below", { disabled: !terminal });
     if (cx.adapters.inventory) row.update("sessions", { disabled: !terminal });
   };
+  const phone = phoneContext?.(cx, addWindow);
   const offLock = cx.nav.onLockChange(update);
   update();
-  return { update, dispose() { offLock(); row.dispose(); lockBtn.remove(); if (add) { add.disabled = true; add.removeAttribute("data-tip"); } } };
+  return { update, ...(phone ? { phone } : {}), dispose() { phone?.dispose(); offLock(); row.dispose(); lockBtn.remove(); if (add) { add.disabled = true; add.removeAttribute("data-tip"); } } };
 }

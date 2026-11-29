@@ -26,6 +26,9 @@ pub mod csr;
 /// A device's held link: the Hello exchange and liveness on its QUIC connection.
 #[cfg(feature = "quic")]
 pub mod device;
+/// A device's authenticated control link inside an ordered HTTPS carrier.
+#[cfg(feature = "join")]
+pub mod device_stream;
 /// The QUIC runtime of one dial attempt, which cancels its drivers when dropped.
 #[cfg(feature = "quic")]
 pub mod dial_runtime;

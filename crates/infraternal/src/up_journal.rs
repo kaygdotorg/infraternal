@@ -329,6 +329,11 @@ impl Drop for Journal {
 }
 
 impl Journal {
+    /// Read the current transaction's ownership records through its locked file.
+    pub(super) fn current_snapshot(&mut self) -> io::Result<Snapshot> {
+        snapshot(&mut self.file, &self.root)
+    }
+
     /// Reopen and lock a committed journal without creating a placeholder on retry.
     pub(super) fn open_removal(root: &Path, owner: u32) -> io::Result<(Self, Snapshot)> {
         let path = root.join(NAME);

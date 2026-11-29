@@ -7,6 +7,8 @@
  */
 import { mkdirSync } from "node:fs";
 import { expect, test, type Page } from "playwright/test";
+import { expectKeyValueWrapping } from "./helpers/key-value-wrapping";
+import { tracerEvidencePath } from "./evidence-path";
 
 const SHOTS = process.env.SETTINGS_SHOTS;
 /** `SETTINGS_THEME=latte` writes the light captures (the default is the dark `mocha`). */
@@ -18,8 +20,36 @@ const SIZES = {
 const HALF = 0.5;
 const near = (a: number, b: number, what: string): void => { expect(Math.abs(a - b), `${what}: ${a.toFixed(2)} vs ${b.toFixed(2)}`).toBeLessThanOrEqual(HALF); };
 /** The Settings windows the docs have no page for yet: they show no "?" (a button that opens nothing is not offered). */
-const WITHOUT_DOCS = ["s-appearance-themes", "s-appearance-layout", "s-terminal-typing", "s-terminal-hosts", "s-terminal-scrollback", "s-you-profile", "s-machines-updates", "s-machines-app-windows", "s-mesh-names", "s-mesh-access", "s-mesh-connections", "s-sharing-published-services", "s-sharing-certificates", "s-about-version", "s-about-licences"];
+const WITHOUT_DOCS = ["s-appearance-themes", "s-appearance-layout", "s-terminal-typing", "s-terminal-hosts", "s-terminal-scrollback", "s-you-profile", "s-machines-updates", "s-machines-app-windows", "s-mesh-names", "s-mesh-access", "s-mesh-networks", "s-mesh-connections", "s-sharing-published-services", "s-sharing-certificates", "s-about-version", "s-about-licences"];
 const ROWS = ["appearance", "terminal", "you", "machines", "mesh", "sharing", "about"];
+/** Window counts in the admin fixture, including the Mesh Networks window when the fixture has routes. */
+const WINDOW_COUNTS = [2, 4, 5, 3, 5, 2, 2];
+/** Total windows expected in the desktop and phone versions of the same fixture. */
+const WINDOW_COUNT = WINDOW_COUNTS.reduce((total, count) => total + count, 0);
+
+for (const [name, viewport, scale, mobile] of [
+  ["desktop", { width: 1440, height: 900 }, 2, false],
+  ["phone", { width: 393, height: 852 }, 3, true],
+] as const) {
+  for (const theme of ["ink", "paper"]) {
+    test(`a short Settings fact stays together in the shared list: ${name} ${theme}`, async ({ browser }) => {
+      const context = await browser.newContext({ viewport, deviceScaleFactor: scale, ...(mobile ? { hasTouch: true, isMobile: true } : {}) });
+      const page = await context.newPage();
+      await page.goto(`/?mock=1&proto=clusters&docs=1&scene=3&theme=${theme}&bg=none&at=machines`);
+      await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
+      // sleep: the preview's opening animation has no event; the action should land after the canvas settles.
+      await page.waitForTimeout(1800);
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: "canvas:settings:machines.updates", source: "keyboard" } })));
+      const rows = page.locator('[data-window-id="s-machines-updates"] .ui-kv-row');
+      await expect(rows).toHaveCount(3, { timeout: 15_000 });
+      const behind = page.locator('[data-window-id="s-machines-updates"] .ui-kv-row', { has: page.locator(".ui-kv-key", { hasText: "Behind" }) }).locator(".ui-kv-value");
+      await expect(behind).toHaveText("1 machine");
+      await expectKeyValueWrapping(rows, `Settings Updates ${name} ${theme}`);
+      await page.screenshot({ path: tracerEvidencePath("J1416", `settings-one-machine-${name}-${theme}.png`) });
+      await context.close();
+    });
+  }
+}
 
 async function open(page: Page, extra = ""): Promise<void> {
   await page.goto(`${URL}${extra.includes("&at=") ? extra : `&at=appearance${extra}`}`);
@@ -44,6 +74,7 @@ const active = (page: Page): Promise<string | undefined> => page.evaluate(() => 
 
 /** Rows inside one window: the name, help, control and (for typed settings) range share one left edge; switch and choice rows carry no caption; the control and its Reset share a centre line. */
 async function checkRows(page: Page, windowId: string): Promise<number> {
+  await expectKeyValueWrapping(page.locator(`[data-window-id="${windowId}"] .ui-kv-row`), `settings ${windowId}`);
   const rows = await page.evaluate((id) => [...document.querySelectorAll<HTMLElement>(`[data-window-id="${id}"] .ui-setting`)].map((r) => {
     const q = (s: string): DOMRect => r.querySelector(s)!.getBoundingClientRect();
     const kind = r.dataset.kind ?? "";
@@ -178,14 +209,14 @@ test("desktop: a row of windows for each component, breadcrumb, sidebar, \"?\", 
     const r = n.getBoundingClientRect();
     return { id: n.dataset.windowId!, left: r.left, right: r.right, top: r.top, bottom: r.bottom, w: n.offsetWidth, h: n.offsetHeight, span: n.dataset.span ?? "" };
   }));
-  expect(wins.length).toBe(22);
+  expect(wins.length).toBe(WINDOW_COUNT);
   const layout = await page.evaluate(() => ({ clh: parseFloat((document.querySelector(".cl-world") as HTMLElement).style.getPropertyValue("--clh")), terminalW: document.querySelector<HTMLElement>('.cl[data-view="console"] .ui-window')?.offsetWidth ?? 0 }));
   expect(layout.terminalW, "a terminal window gives the default width").toBeGreaterThan(300);
   expect(layout.clh, "the layout's height is known").toBeGreaterThan(500);
   const byRow = new Map<string, typeof wins>();
   for (const w of wins) { const key = w.id.split("-")[1]!; byRow.set(key, [...(byRow.get(key) ?? []), w]); }
   expect([...byRow.keys()]).toEqual(ROWS);
-  expect([...byRow.values()].map((r) => r.length)).toEqual([2, 4, 5, 3, 4, 2, 2]);
+  expect([...byRow.values()].map((r) => r.length)).toEqual(WINDOW_COUNTS);
   for (const w of wins) {
     near(w.w, layout.terminalW, `${w.id} has the layout's width`);
     near(w.h, layout.clh, `${w.id} has the layout's height: it does not grow to its content`);
@@ -209,7 +240,7 @@ test("desktop: a row of windows for each component, breadcrumb, sidebar, \"?\", 
 
   // A window the docs have a page for has "?" as the first button of its action group, and the group obeys the alignment rules. A window without a page has no "?".
   const groups = await page.evaluate(measureActions, '.cl[data-view="settings"] .ui-window');
-  expect(groups.length).toBe(22);
+  expect(groups.length).toBe(WINDOW_COUNT);
   expect(groups.filter((g) => g.ids.length === 0).map((g) => g.id).sort(), "windows without a docs page offer no button").toEqual([...WITHOUT_DOCS].sort());
   const settingsInset = checkGroups(groups.filter((g) => g.ids.length > 0), "docs");
   // No window's name is ever cut short, even with five windows to a row.
@@ -300,7 +331,7 @@ test("desktop: a row of windows for each component, breadcrumb, sidebar, \"?\", 
   });
   const at = tree.labels.indexOf("Mesh");
   expect(tree.labels.slice(0, 5)).toEqual(["Appearance", "Terminal", "You", "Machines", "Mesh"]);
-  expect(tree.labels.slice(at, at + 6)).toEqual(["Mesh", "  Keys", "  Names", "  Access", "  Connections", "Sharing"]);
+  expect(tree.labels.slice(at, at + 7)).toEqual(["Mesh", "  Keys", "  Names", "  Access", "  Networks", "  Connections", "Sharing"]);
   for (const left of tree.nestedGlyphLeft) near(left, tree.meshLabelLeft!, "nested glyph under the parent's name");
   for (const [g, t] of tree.mids) near(g!, t!, "sidebar glyph/label centre");
   await page.evaluate(() => document.querySelector('#tree .bm-sec[data-id="view:settings"]')?.scrollIntoView({ block: "start" }));
@@ -431,7 +462,7 @@ test("phone: a row for each component, the breadcrumb fits, rows align, \"?\" op
   expect(field!.height).toBeGreaterThanOrEqual(43.5);
   // The "?" is the first button of the action group, the group obeys the alignment rules on a phone too, and the title still shows.
   const phoneGroups = await page.evaluate(measureActions, '.cl[data-view="settings"] .ui-window');
-  expect(phoneGroups.length).toBe(22);
+  expect(phoneGroups.length).toBe(WINDOW_COUNT);
   checkGroups(phoneGroups.filter((g) => g.ids.length > 0), "docs");
   const hit = await page.locator('[data-window-id="s-mesh-keys"] .ui-window-action[data-action="docs"]').boundingBox();
   expect(hit!.width).toBeGreaterThanOrEqual(28);
@@ -473,10 +504,12 @@ test("phone: a row for each component, the breadcrumb fits, rows align, \"?\" op
   await page.waitForTimeout(1500);
   await shot(page, "p03b-docs");
   await palette(page, "machine names");
+  // Search also returns Docs and key settings. Choose the name suffix control in the Names window.
+  const nameSuffix = page.locator('#palette-results .result[data-action="canvas:settings:mesh.names.name-suffix"]');
+  await expect(nameSuffix).toBeVisible();
   await shot(page, "p04-palette");
-  await page.keyboard.press("Enter");
-  await page.waitForTimeout(1500);
-  expect(await crumbs(page)).toEqual(["Settings", "Mesh", "Names"]);
+  await nameSuffix.click();
+  await expect.poll(() => crumbs(page)).toEqual(["Settings", "Mesh", "Names"]);
   await page.locator("#sidebar-toggle").click();
   await page.waitForTimeout(700);
   await page.evaluate(() => document.querySelector('#tree .bm-sec[data-id="view:settings"]')?.scrollIntoView({ block: "start" }));
@@ -833,7 +866,7 @@ for (const [label, size] of [["1440x900", SIZES.desktop], ["393x852", SIZES.phon
     const vw = size.viewport.width, vh = size.viewport.height;
     const problems: string[] = [];
     const ids = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>('.cl[data-view="settings"] .ui-window')].map((n) => n.dataset.windowId!));
-    expect(ids.length).toBe(22);
+    expect(ids.length).toBe(WINDOW_COUNT);
     let rings = 0;
     for (const id of ids) {
       await flyTo(page, id);
@@ -1358,7 +1391,7 @@ test("desktop: a wheel at the end of a window's content never steps to the next 
 });
 
 /** A resize drag changes only its own window (D323): the windows above, below and beside it keep their size, whichever edge is dragged. */
-test("desktop: narrowing one window leaves the rest of its column and its row as they were", async ({ browser }) => {
+test("desktop: narrowing one window keeps the gap and the other windows' sizes", async ({ browser }) => {
   test.setTimeout(240_000);
   const context = await browser.newContext({ ...SIZES.desktop, baseURL: baseURL() });
   const page = await context.newPage();
@@ -1375,10 +1408,49 @@ test("desktop: narrowing one window leaves the rest of its column and its row as
   expect(Number(after["s-appearance-themes"]!.split("x")[0]), "Themes is narrower").toBeLessThan(Number(before["s-appearance-themes"]!.split("x")[0]) - 100);
   expect(after["s-appearance-themes"]!.split("x")[1], "and as tall as it was").toBe(before["s-appearance-themes"]!.split("x")[1]);
   for (const [id, size] of Object.entries(before)) if (id !== "s-appearance-themes") expect(after[id], `${id} kept its size`).toBe(size);
-  // Layout, in the same row, did not follow Themes' edge: the column's other windows still fill the track.
+  // Layout follows the resized edge. Typing, in a different row, still fills its original track.
+  const themesRight = await page.locator('[data-window-id="s-appearance-themes"]').evaluate((n) => n.getBoundingClientRect().right);
   const fontLeft = await page.evaluate(() => document.querySelector('[data-window-id="s-appearance-layout"]')!.getBoundingClientRect().left);
   const typingRight = await page.evaluate(() => document.querySelector('[data-window-id="s-terminal-typing"]')!.getBoundingClientRect().right);
-  expect(fontLeft - typingRight, "the track is as wide as its widest window").toBeGreaterThan(0);
+  near(fontLeft - themesRight, 12, "the resized window keeps one gap to its neighbour");
+  expect(typingRight).toBeGreaterThan(themesRight);
+  await context.close();
+});
+
+/** The phone's resize handles also keep neighbouring Settings cards packed. */
+test("phone: narrowing Apps keeps one gap to Devices and both stay reachable", async ({ browser }) => {
+  const context = await browser.newContext({ ...SIZES.phone, baseURL: baseURL(), reducedMotion: "reduce" });
+  const page = await context.newPage();
+  await open(page, "&at=you.apps");
+  const apps = page.locator('[data-window-id="s-you-apps"]');
+  const devices = page.locator('[data-window-id="s-you-devices"]');
+  const first = (await apps.boundingBox())!;
+  const next = (await devices.boundingBox())!;
+  const pill = (await apps.locator(".ui-window-pill").boundingBox())!;
+  const actions = (await apps.locator(".ui-window-actions").boundingBox())!;
+  const cdp = await context.newCDPSession(page);
+  /** A finger varies only the horizontal position while the corner is dragged. */
+  const finger = (type: "touchStart" | "touchMove" | "touchEnd", x: number, y: number) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
+  await finger("touchStart", (pill.x + pill.width + actions.x) / 2, pill.y + pill.height / 2);
+  await expect(apps).toHaveAttribute("data-resize", "touch");
+  await finger("touchEnd", 0, 0);
+  const corner = (await apps.locator('.ui-window-resize[data-edge="ne"]').boundingBox())!;
+  const x = corner.x + corner.width / 2, y = corner.y + corner.height / 2;
+  await finger("touchStart", x, y);
+  await finger("touchMove", x - 40, y);
+  await finger("touchEnd", 0, 0);
+  await expect.poll(async () => (await apps.boundingBox())!.width).toBeLessThan(first.width);
+  const narrowed = (await apps.boundingBox())!;
+  const moved = (await devices.boundingBox())!;
+  near(moved.x - narrowed.x - narrowed.width, 12, "Apps and Devices are still neighbours");
+  near(moved.width, next.width, "Devices kept its width");
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: "canvas:settings:you.devices", source: "keyboard" } })));
+  await expect.poll(async () => {
+    const box = (await devices.boundingBox())!;
+    return Math.abs(box.x + box.width / 2 - 393 / 2);
+  }).toBeLessThanOrEqual(1);
+  await shot(page, "apps-gap-phone");
   await context.close();
 });
 

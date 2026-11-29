@@ -99,7 +99,7 @@ test("the bootstrap socket keeps text routing and stays outside protocol diagnos
       if (typeof data !== "string") { finish(false, false); return; }
       try {
         const message = JSON.parse(data) as { error?: { message?: string } };
-        finish(true, message.error?.message === "Start a host batch first.");
+        finish(true, message.error?.message === "Start host setup first.");
       } catch { finish(true, false); }
     };
     socket.onerror = () => finish(false, false);

@@ -8,8 +8,19 @@ use gotatun::{
     },
     x25519::StaticSecret,
 };
+#[cfg(feature = "relay")]
+use std::sync::Mutex;
 use std::{io, sync::Arc};
 use tokio::sync::RwLock;
+#[cfg(feature = "relay")]
+use tokio::sync::mpsc;
+
+/// Shared handle to the device's direct-path probes and their one-shot answer receiver.
+#[cfg(feature = "relay")]
+pub type DirectProbeHandle = (
+    crate::direct_probe::DirectProbes,
+    Arc<Mutex<Option<mpsc::Receiver<crate::direct_probe::Answer>>>>,
+);
 
 /// Holds the already-bound UDP sockets and the live handshake admission state for `GotaTun`.
 ///
@@ -24,6 +35,9 @@ pub struct BoundUdpFactory {
     port: u16,
     /// The admission table shared by the device and the worker.
     pub admission: Arc<RwLock<PeerAdmission>>,
+    /// Direct-path probes bound to this socket and their answer receiver, handed to the relay manager.
+    #[cfg(feature = "relay")]
+    pub probes: Option<DirectProbeHandle>,
 }
 
 impl BoundUdpFactory {
@@ -40,6 +54,8 @@ impl BoundUdpFactory {
             receive,
             port,
             admission,
+            #[cfg(feature = "relay")]
+            probes: None,
         }
     }
 
@@ -50,22 +66,26 @@ impl BoundUdpFactory {
     /// garbage and no ping would ever be answered: a Linux peer measuring its direct path to this
     /// Mac would see a peer that never answers. With it the guard consumes pings from known peer
     /// endpoints (at most 64 pongs a second) and sends nothing on its own, so an idle Mac gains no
-    /// wakeups (D81). The Mac has no path owner yet, so the finished answers go nowhere: the
-    /// receiver is dropped and the probes never start a round of their own.
+    /// wakeups (D81). When built with `relay`, the finished-answer receiver is retained so
+    /// `RelayPaths::with_direct_probes` can drive direct-versus-relay path selection (D402 Q7).
     async fn with_probes(
         send: GotaUdpSocket,
         receive: GotaUdpSocket,
         port: u16,
         admission: Arc<RwLock<PeerAdmission>>,
     ) -> Self {
-        let (probes, _answers) =
+        let (probes, answers) =
             crate::direct_probe::DirectProbes::new(send.clone(), crate::direct_probe::token_seed());
-        admission.write().await.set_probes(probes);
+        admission.write().await.set_probes(probes.clone());
+        #[cfg(not(feature = "relay"))]
+        drop((probes, answers));
         Self {
             send,
             receive,
             port,
             admission,
+            #[cfg(feature = "relay")]
+            probes: Some((probes, Arc::new(Mutex::new(Some(answers))))),
         }
     }
 }
