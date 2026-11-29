@@ -211,7 +211,7 @@ fn login_shell(uid: u32) -> LoginShell {
     let account_shell = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
         .ok()
         .flatten()
-        .map(|account| account.shell);
+        .map(|account| account.shell.into_os_string());
     LoginShell::detect(env::var_os("SHELL").as_deref(), account_shell.as_deref())
 }
 
