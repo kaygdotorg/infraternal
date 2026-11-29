@@ -2357,8 +2357,10 @@ access (#341 B19).
      - **Follow-up (owner, 2026-11-29, #580):** Ship the bundled CLI and use
        the signed release channel for Mac distribution. Turn automatic
        updates on by default. The owner accepted the first slice and asked
-       to settle onboarding, the first window's canvas, and the Mac packet
+       to settle onboarding and the Mac packet
        path before implementation.
+     - **Window (owner, 2026-11-29, #580):** The first Mac app is a full
+       window app with the native Metal canvas from this decision.
 239. **`infraternal up`: the CLI is a client through the canvas (owner grill, 2026-10-11; extends D235, D237):**
      - **Commands (Q31):** `infraternal up`, `down` and `status`; the
        installer also provides `infra` as a short alias.
