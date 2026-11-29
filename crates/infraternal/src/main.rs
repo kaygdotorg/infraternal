@@ -3526,9 +3526,7 @@ fn run_remote_agent(
                         remote::Failure::Tls
                         | remote::Failure::IdentityMismatch
                         | remote::Failure::ClockSkew,
-                    ) => {
-                        Exit::NotAllowed
-                    }
+                    ) => Exit::NotAllowed,
                     Some(remote::Failure::Dns(_) | remote::Failure::Connect) => Exit::Unreachable,
                     #[cfg(target_os = "linux")]
                     Some(remote::Failure::NoLocalAccount) => Exit::NotAllowed,
