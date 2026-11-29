@@ -38,10 +38,10 @@ machine can use a local control path.
 
 ```text
 Visitor ── HTTPS ──► Publish node ── authenticated Mesh ──► Service machine
-                     Traefik        narrow grant   infraternal agent
-                                                        │
-                                                        ▼
-                                                  127.0.0.1:3000
+                     Traefik          narrow grant          infraternal agent
+                                                                  │
+                                                                  ▼
+                                                            127.0.0.1:3000
 ```
 
 Only a process on the service machine can connect to its loopback listener.
@@ -185,14 +185,14 @@ certificate. [ACME](https://www.rfc-editor.org/rfc/rfc8555.html#section-8) · [C
 
 ### Health checks and removal
 
-1. Prepare the certificate and apply the approved routes before adding an
-   publish node's addresses. Check the real hostname and certificate directly on
-   each address from outside the publish node. Check that the route is active,
+1. Prepare the certificate and apply the approved routes before adding a
+   publish node's addresses. Check the real hostname and certificate on
+   each address from outside the node. Check that the route is active,
    the app path works, and sign-in can enforce the current policy where
    required. The server's origin also needs upgrade checks for the browser
    WebSocket and `/remote/agent`.
-2. Use a health checker that can still remove a failed publish node when that publish node
-   or the infraternal server is down. After repeated failures, remove only
+2. Use a health checker that can remove a failed publish node while that
+   node or the infraternal server is down. After repeated failures, remove only
    the affected addresses. Wait for repeated healthy checks before adding
    an address again. At the publish node, enforce the local cutoff even if a DNS
    update fails or a client still has the old address.
@@ -327,20 +327,36 @@ claiming that open connections survive a path change.
 
 ### What does the forwarding hop cost?
 
-Measure direct Traefik against the same Traefik build behind the publish node.
-Report fresh and reused HTTP/3 request latency, large response throughput,
-CPU per request and memory per active connection. Repeat with WireGuard
-and the QUIC relay active. Test reconnect, a short control outage, the
-public route lease, and TCP fallback when UDP is unavailable. Compare
-the actual publish node dispatcher with both direct Traefik and the isolated
-forwarding hop.
+| HTTP/3 request | Direct Traefik p50 / p99 | With forwarding p50 / p99 | Paired change p50 / p99 |
+| --- | ---: | ---: | ---: |
+| Fresh connection | 1,627 / 2,000 µs | 1,837 / 2,100 µs | +210 / +174 µs |
+| Reused connection | 195 / 333 µs | 325 / 554 µs | +114 / +189 µs |
+
+The fixture used Traefik 3.7.17 on dev-02 in a loopback-only network
+namespace. It compared direct requests with a forwarder that used a
+separate local socket for each client path. The fixture held the listener
+address and port fixed and alternated which path ran first.
+Each path had 160 fresh requests and
+4,000 measured requests on reused connections across eight rounds.
+The columns show the median of the round results. Paired change is the
+median of the differences within each round. The fresh p99 difference
+ranged from −544 to +1,203 µs. The fixture forwarder used 0.47 CPU s
+across 4,320 forwarded requests including warm-up, and peaked at
+15.4 MiB while it kept its flow map until exit.
+[Raw results and fixture on #640](https://git.kayg.org/kayg/infraternal/issues/640#issuecomment-110090)
+
+This measures one route and one request at a time. Compare the actual
+publish node dispatcher with direct Traefik and this forwarding hop.
+Measure large response throughput, CPU per request and memory per
+active connection. Repeat with WireGuard and the QUIC relay active.
+Test reconnect, a short control outage, the public route lease, and TCP
+fallback when UDP is unavailable.
 
 ## E6. Where does Publish fit?
 
 **Approved decision (D406, owner, 2026-11-29, #640).** Publish is its own
-canvas section alongside Mesh and Console. The flow opens in that
-section and stays on the canvas. Console contains terminals and app
-windows.
+canvas section alongside Mesh and Console. Keep the publishing form and
+results in that section. Console contains terminals and app windows.
 
 The infraternal agent lists the machine's listening TCP ports and their
 processes. Show the recognized service name when the process is known.
