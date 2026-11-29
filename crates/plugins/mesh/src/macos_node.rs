@@ -568,6 +568,13 @@ impl HostNet for MacHostNet {
         probe_paths(config)
     }
 
+    fn user_mode_mtu_bounds() -> Option<(u16, u16)> {
+        crate::macos_helper::user_mode().then_some((
+            crate::macos_user_mode::MIN_MTU,
+            crate::macos_user_mode::MAX_MTU,
+        ))
+    }
+
     #[cfg(feature = "mesh-dns")]
     fn bind_dns(config: &Config) -> io::Result<crate::dns::Resolver> {
         crate::dns::Resolver::bind(config)
@@ -689,11 +696,22 @@ pub fn forget(state: &Path) -> io::Result<()> {
     }
     crate::node_state::Store::open_for_macos(state)?.discard_rotation_state()?;
     <crate::node_state::Store as NodeStore>::retire_private(state)?;
+    let mut removed = false;
     match fs::remove_file(state.join(PUBLIC_STATE)) {
-        Ok(()) => File::open(state)?.sync_all(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        Ok(()) => removed = true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
+    #[cfg(feature = "relay")]
+    match fs::remove_file(state.join(crate::relay_list::FILE)) {
+        Ok(()) => removed = true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if removed {
+        File::open(state)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// How this node enforces D164 access rules, as `mesh status` reports it.
