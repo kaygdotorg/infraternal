@@ -27,6 +27,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Replaces the installed machine service with a validated release set.
+#[path = "up_macos_refresh.rs"]
+mod refresh;
+
+/// Whether the fixed machine install path exists, for routing `up --system` to refresh.
+pub(super) fn system_install_exists() -> io::Result<bool> {
+    refresh::system_install_exists()
+}
+
+/// Refresh an existing root install from a signed release, or report that it is absent.
+pub(super) fn refresh_existing_as_root(source: &Path) -> io::Result<bool> {
+    refresh::refresh_existing_as_root(source)
+}
+
 /// The launchd job `up` installs; also reported by `up --json` as `service`.
 pub(super) const SERVICE_NAME: &str = macos_service::LABEL;
 /// The launchd property list `macos_service` writes for that job.
@@ -35,10 +49,88 @@ const PLIST: &str = macos_service::PLIST;
 const START_WAIT: Duration = Duration::from_secs(15);
 /// The desktop helper's file name, in the release folder and beside the service.
 #[cfg(feature = "desktop")]
-const DESKTOP_HELPER: &str = "infraternal-desktop-helper";
+pub(super) const DESKTOP_HELPER: &str = "infraternal-desktop-helper";
 /// The signed capture app's folder name, in the release folder and beside the service.
 #[cfg(feature = "desktop")]
-const CAPTURE_APP: &str = "InfraternalCaptureHelper.app";
+pub(super) const CAPTURE_APP: &str = "InfraternalCaptureHelper.app";
+
+/// The verified helper and capture app shipped beside one signed CLI image.
+#[cfg(feature = "desktop")]
+pub(super) struct DesktopArtifacts {
+    /// Signed one-shot helper, identified by the agent's peer requirement.
+    pub(super) helper: PathBuf,
+    /// Signed capture app bundle, with the same signer as the CLI.
+    pub(super) app: PathBuf,
+    /// The signer the root service will require from its peer helper.
+    pub(super) signer: infraternal_shim::code_identity::Signer,
+}
+
+/// Validate the three signed macOS release pieces before enrollment or publication.
+///
+/// An unsigned development image keeps the existing terminal-only install path.
+/// Once the running CLI has a certificate, both companions are required and must
+/// satisfy the same strict signature checks used by the root service.
+#[cfg(feature = "desktop")]
+pub(super) fn desktop_artifacts(source: &Path) -> io::Result<Option<DesktopArtifacts>> {
+    use infraternal_shim::code_identity;
+
+    let Ok(signer) = code_identity::own_signer() else {
+        return Ok(None);
+    };
+    verify_signature(source, &code_identity::signed_by(&signer))?;
+
+    let release = source.parent().unwrap_or_else(|| Path::new("/"));
+    let helper = release.join(DESKTOP_HELPER);
+    let app = release.join(CAPTURE_APP);
+    if !existing(&helper)?
+        .is_some_and(|metadata| metadata.is_file() && metadata.mode() & 0o100 != 0)
+    {
+        return Err(io::Error::new(
+            ErrorKind::NotFound,
+            format!("A signed Mac build needs an executable {DESKTOP_HELPER} beside infraternal."),
+        ));
+    }
+    if !existing(&app)?.is_some_and(|metadata| metadata.is_dir()) {
+        return Err(io::Error::new(
+            ErrorKind::NotFound,
+            format!("A signed Mac build needs {CAPTURE_APP} beside infraternal."),
+        ));
+    }
+    let app_executable = app.join("Contents/MacOS/InfraternalCaptureHelper");
+    if !existing(&app_executable)?
+        .is_some_and(|metadata| metadata.is_file() && metadata.mode() & 0o100 != 0)
+    {
+        return Err(io::Error::new(
+            ErrorKind::NotFound,
+            format!("{CAPTURE_APP} is missing its executable."),
+        ));
+    }
+    verify_signature(
+        &helper,
+        &code_identity::requirement(DESKTOP_HELPER, &signer)?,
+    )?;
+    verify_signature(
+        &app,
+        &code_identity::requirement("com.infraternal.desktop.helper", &signer)?,
+    )?;
+    Ok(Some(DesktopArtifacts {
+        helper,
+        app,
+        signer,
+    }))
+}
+
+/// Check signed release inputs before `up` asks for approval or writes anything.
+#[cfg(feature = "desktop")]
+pub(super) fn validate_desktop_source(source: &Path) -> io::Result<()> {
+    desktop_artifacts(source).map(|_| ())
+}
+
+/// Keep the terminal-only path available in builds compiled without the desktop feature.
+#[cfg(not(feature = "desktop"))]
+pub(super) fn validate_desktop_source(_source: &Path) -> io::Result<()> {
+    Ok(())
+}
 
 /// Explain a local refusal in words a person can act on, with no private input.
 fn refused(message: String) -> io::Error {
@@ -220,46 +312,35 @@ impl Install {
         self.record(destination, false)
     }
 
-    /// Publish the desktop helper and the signed capture app beside the
-    /// service binary, when the release folder `up` runs from has both.
-    /// Without them the Mac still enrolls, with terminals only, and `up` says so.
+    /// Publish both signed app-window companions beside the service binary.
+    /// Unsigned development builds remain terminal-only.
     #[cfg(feature = "desktop")]
-    fn desktop(&mut self, source: &Path) -> io::Result<()> {
+    fn desktop(&mut self, artifacts: Option<DesktopArtifacts>) -> io::Result<()> {
         let bin = Path::new(MACHINE_BINARY)
             .parent()
             .ok_or_else(|| io::Error::other("missing service folder"))?;
-        let release = source.parent().unwrap_or_else(|| Path::new("/"));
-        let helper = release.join(DESKTOP_HELPER);
-        let app = release.join(CAPTURE_APP);
-        if !existing(&helper)?.is_some_and(|metadata| metadata.is_file())
-            || !existing(&app)?.is_some_and(|metadata| metadata.is_dir())
-        {
-            eprintln!(
-                "infraternal: app windows skipped; {DESKTOP_HELPER} and {CAPTURE_APP} were not next to this binary."
-            );
-            return Ok(());
-        }
-        // The root agent admits only a helper from its own signer, so a
-        // build without a certificate would install a helper it then refuses.
-        let Ok(signer) = infraternal_shim::code_identity::own_signer() else {
+        let Some(artifacts) = artifacts else {
             eprintln!(
                 "infraternal: app windows skipped; this infraternal build is not signed with a certificate."
             );
             return Ok(());
         };
         let destination = bin.join(DESKTOP_HELPER);
-        self.publish(&helper, &destination)?;
+        self.publish(&artifacts.helper, &destination)?;
         // Checked on the root-owned copy, which nobody else can change; a
         // failure rolls the published file back with the rest of the install.
         verify_signature(
             &destination,
-            &infraternal_shim::code_identity::requirement(DESKTOP_HELPER, &signer)?,
+            &infraternal_shim::code_identity::requirement(DESKTOP_HELPER, &artifacts.signer)?,
         )?;
         self.check_interruption()?;
         self.capture_app(
-            &app,
+            &artifacts.app,
             &bin.join(CAPTURE_APP),
-            &infraternal_shim::code_identity::signed_by(&signer),
+            &infraternal_shim::code_identity::requirement(
+                "com.infraternal.desktop.helper",
+                &artifacts.signer,
+            )?,
         )
     }
 
@@ -275,49 +356,7 @@ impl Install {
         destination: &Path,
         requirement: &str,
     ) -> io::Result<()> {
-        if existing(destination)?.is_some() {
-            return Err(refused(format!(
-                "{} already exists.",
-                destination.display()
-            )));
-        }
-        // The staging name keeps the `.app` extension so codesign reads it as
-        // a bundle, and a leading dot so nothing lists it as an app.
-        let staging =
-            destination.with_file_name(format!(".capture-{}.app", uuid::Uuid::new_v4().simple()));
-        let result = (|| {
-            // ditto copies the bundle with its extended attributes and
-            // signature; chown and chmod then take it away from the person.
-            // Access-control lists are not copied: an entry granting the
-            // person write access would outlive the chown, and the signature
-            // seal does not cover it.
-            run_tool(
-                "/usr/bin/ditto",
-                &["--noacl".as_ref(), source.as_os_str(), staging.as_os_str()],
-            )?;
-            run_tool(
-                "/usr/sbin/chown",
-                &[
-                    "-R".as_ref(),
-                    "-h".as_ref(),
-                    "root:wheel".as_ref(),
-                    staging.as_os_str(),
-                ],
-            )?;
-            // Root's chown keeps set-id bits, and the signature seal does not
-            // cover file modes: a set-uid bit planted in the release folder
-            // would otherwise become a set-uid root program here.
-            run_tool(
-                "/bin/chmod",
-                &["-R".as_ref(), "go-w,ug-s".as_ref(), staging.as_os_str()],
-            )?;
-            verify_signature(&staging, requirement)?;
-            fs::rename(&staging, destination)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&staging);
-        }
-        result?;
+        copy_capture_app(source, destination, requirement, true)?;
         self.record(destination, true)
     }
 
@@ -352,11 +391,20 @@ impl Install {
 
     /// Publish the binary and links, start the `LaunchDaemon`, and commit once launchd runs it.
     pub(super) fn activate(mut self, source: &Path, host: uuid::Uuid) -> io::Result<()> {
+        #[cfg(feature = "desktop")]
+        let artifacts = desktop_artifacts(source)?;
         self.check_interruption()?;
         self.binary(source)?;
+        #[cfg(feature = "desktop")]
+        if let Some(artifacts) = &artifacts {
+            verify_signature(
+                Path::new(MACHINE_BINARY),
+                &infraternal_shim::code_identity::signed_by(&artifacts.signer),
+            )?;
+        }
         self.check_interruption()?;
         #[cfg(feature = "desktop")]
-        self.desktop(source)?;
+        self.desktop(artifacts)?;
         self.check_interruption()?;
         self.command_links()?;
         self.check_interruption()?;
@@ -452,7 +500,7 @@ impl Install {
 /// Check that the code at `path` has a valid, strict signature that meets
 /// `requirement` (code requirement language), through `codesign`.
 #[cfg(feature = "desktop")]
-fn verify_signature(path: &Path, requirement: &str) -> io::Result<()> {
+pub(super) fn verify_signature(path: &Path, requirement: &str) -> io::Result<()> {
     run_tool(
         "/usr/bin/codesign",
         &[
@@ -463,6 +511,56 @@ fn verify_signature(path: &Path, requirement: &str) -> io::Result<()> {
             path.as_os_str(),
         ],
     )
+}
+
+/// Copy a signed capture bundle without ACLs, then verify it before publication.
+///
+/// System installs become root-owned so the logged-in person cannot replace the
+/// app; user installs keep their owner and live under the private user-mode bin.
+#[cfg(feature = "desktop")]
+pub(super) fn copy_capture_app(
+    source: &Path,
+    destination: &Path,
+    requirement: &str,
+    root_owned: bool,
+) -> io::Result<()> {
+    if existing(destination)?.is_some() {
+        return Err(refused(format!(
+            "{} already exists.",
+            destination.display()
+        )));
+    }
+    let staging =
+        destination.with_file_name(format!(".capture-{}.app", uuid::Uuid::new_v4().simple()));
+    let result = (|| {
+        run_tool(
+            "/usr/bin/ditto",
+            &["--noacl".as_ref(), source.as_os_str(), staging.as_os_str()],
+        )?;
+        if root_owned {
+            run_tool(
+                "/usr/sbin/chown",
+                &[
+                    "-R".as_ref(),
+                    "-h".as_ref(),
+                    "root:wheel".as_ref(),
+                    staging.as_os_str(),
+                ],
+            )?;
+        }
+        // Signatures do not seal file modes. Neither install may publish a
+        // bundle with a set-id bit or group/other write access.
+        run_tool(
+            "/bin/chmod",
+            &["-R".as_ref(), "go-w,ug-s".as_ref(), staging.as_os_str()],
+        )?;
+        verify_signature(&staging, requirement)?;
+        fs::rename(&staging, destination)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result
 }
 
 /// Run a system tool by absolute path with an empty environment and no

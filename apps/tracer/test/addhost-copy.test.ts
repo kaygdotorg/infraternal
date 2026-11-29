@@ -186,7 +186,7 @@ test("a locked authority offers the card's own Unlock, not a dead end or a plain
 
 test("the progress row's line for every install step is one short phrase, never the server's paragraph", () => {
   for (const failed_step of ["connect", "upload", "install", "join", "start", "readiness"] as const) {
-    const line = failureLine({ kind: "install", failed_step, message: "A long server sentence. Check things, then try again.", log_tail: ["The remote setup command returned a failure status."] });
+    const line = failureLine({ kind: "install", failed_step, message: "A long server sentence. Check things, then try again.", log_tail: ["The command on the host could not finish."] });
     expect(line.length).toBeLessThan(48);
     expect(line).not.toContain("server sentence");
     expect(line).not.toContain("failure status");
@@ -235,8 +235,8 @@ test("Mac join-locally, host-key, and fallback copy follow COPY.md", () => {
   const mac = guideFor("studio-mac", { kind: "install", message: "m", log_tail: [], join_locally: "macos" });
   expect(mac).toMatchObject({
     title: "Add studio-mac from the Mac",
-    happened: "SSH sign-in worked, but Macs join from their own terminal.",
-    next: "Run infraternal up on studio-mac to add it.",
+    happened: "Macs join from their own terminal.",
+    next: "On studio-mac, run:",
     fix: "join-command",
     tone: "info",
   });

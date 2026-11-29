@@ -271,18 +271,18 @@ absolute and end in `.png`. It neither requests permissions nor injects input;
 it is not exposed as a server action. This keeps diagnostic stills under the
 installed identity instead of attributing them to a remote shell.
 
-A local supervisor sets `INFRATERNAL_DESKTOP_COMPANION` to the absolute
-executable path inside the installed signed bundle. It must be an owned regular
-executable without shared write permissions; symlinks are refused. Remote action
-bodies cannot set it. This path identifies the bundle and is never executed
-directly: the Rust helper starts the bundle through LaunchServices with
-`open -n -W -g`, passing a fresh mode-0600 Unix socket and PID-file path in its
-mode-0700 private runtime directory. The bundle writes its PID before connecting
-to that socket. The helper tracks the companion separately from the `open -W`
-waiter and verifies the private launch arguments before signaling it during
-bounded cleanup. Normal operation and `--check-permissions` both use this same
-signed LaunchServices path; there is no loose-executable or embedded-companion
-fallback. The bundle identifier remains `com.infraternal.desktop.helper`.
+A helper resolves `InfraternalCaptureHelper.app` beside its own executable and
+refuses a missing or unsafe bundle. No environment variable or remote action
+can select a different TCC identity. The executable path identifies the
+installed signed bundle and is never run directly: the Rust helper starts the
+bundle through LaunchServices with `open -n -W -g`, passing a fresh mode-0600
+Unix socket and PID-file path in its mode-0700 private runtime directory. The
+bundle writes its PID before connecting to that socket. The helper tracks the
+companion separately from the `open -W` waiter and verifies the private launch
+arguments before signaling it during bounded cleanup. Normal operation and
+`--check-permissions` both use this same signed LaunchServices path; there is no
+loose-executable or embedded-companion fallback. The bundle identifier remains
+`com.infraternal.desktop.helper`.
 Signing and permission approval remain installation prerequisites, never
 automated privacy or trust changes.
 

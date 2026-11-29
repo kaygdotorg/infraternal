@@ -75,6 +75,7 @@ test("the control line is quiet text only when there is something to say", () =>
   expect(controlLine({ kind: "none" }, "m")).toBeUndefined();
   expect(controlLine({ kind: "controlled" }, "m")?.text).toBe("Controlled from infraternal");
   expect(controlLine({ kind: "view-only", why: "rights" }, "m")?.text).toBe("View only");
+  expect(controlLine({ kind: "view-only", why: "accessibility" }, "studio-mac")).toEqual({ text: permissionHint("Accessibility", "studio-mac"), mark: "view" });
   expect(controlLine({ kind: "paused", untilMs: 1 }, "studio-mac")?.text).toBe("Paused while someone uses studio-mac");
 });
 

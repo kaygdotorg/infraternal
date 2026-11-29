@@ -306,8 +306,10 @@ export class AppBinding implements SessionBinding {
   private send(input: VideoInput): void {
     if (this.stream.sendInput(input)) return;
     const c = this.stream.controlState;
-    if (c.kind === "view-only" || c.kind === "paused") return;
-    if (c.kind === "none") void this.stream.takeControl();
+    // View-only for want of Accessibility is the one view-only a click may lift: once the person has allowed it on the
+    // machine, their next click (past the refusal cooldown) asks again without leaving the window first (#615).
+    if (c.kind === "paused" || (c.kind === "view-only" && c.why !== "accessibility")) return;
+    if (c.kind === "none" || c.kind === "view-only") void this.stream.takeControl();
     // A cooldown or detached stream can decline before announcing requesting.
     // Such input must not survive for an unrelated later lease.
     if (this.stream.controlState.kind === "requesting" && this.queued.length < 32) this.queued.push(input);

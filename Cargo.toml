@@ -16,6 +16,7 @@ members = [
     "crates/infraternal-db",
     "crates/infraternal-agent",
     "crates/infraternal-shim",
+    "crates/infraternal-code-identity",
     "crates/infraternal-session",
     "crates/infraternal-status",
     "crates/infraternal-test-support",
@@ -98,6 +99,7 @@ vte = "0.15"
 alacritty_terminal = "0.26"
 nix = { version = "0.32", features = ["fs", "term", "process", "signal", "user", "socket", "poll", "hostname"] }
 infraternal-shim = { version = "0.1.0", path = "crates/infraternal-shim" }
+infraternal-code-identity = { version = "0.1.0", path = "crates/infraternal-code-identity" }
 infraternal-protocol = { version = "0.1.0", path = "crates/infraternal-protocol" }
 infraternal-server = { version = "0.1.0", path = "crates/infraternal-server" }
 infraternal-test-support = { version = "0.1.0", path = "crates/infraternal-test-support" }

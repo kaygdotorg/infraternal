@@ -357,7 +357,7 @@ impl AuthProvider for ServerAuthentication {
             };
             let authorized = if let Some(session) = &self.session {
                 let token = std::str::from_utf8(session.expose())
-                    .map_err(|_| Failure::unsupported("The bootstrap session is unavailable."))?;
+                    .map_err(|_| Failure::unsupported("The host setup session is unavailable."))?;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .ok()
@@ -377,7 +377,7 @@ impl AuthProvider for ServerAuthentication {
                 // Revoked authority stops all fallback, rather than admitting a
                 // later browser key/password after a permission failure.
                 return Err(Failure::unsupported(
-                    "The bootstrap session is no longer authorized.",
+                    "This host setup session is no longer authorized.",
                 ));
             }
             self.key

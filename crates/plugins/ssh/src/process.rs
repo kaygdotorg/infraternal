@@ -363,7 +363,7 @@ async fn write_input(
         }
         Input::Signal(release) => {
             release.await.map_err(|_| {
-                Failure::install("Host provisioning stopped before terminal proof.")
+                Failure::install("Host setup stopped before the terminal could be checked.")
             })?;
             stdin
                 .write_all(b"\n")
