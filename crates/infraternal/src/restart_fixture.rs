@@ -43,8 +43,7 @@ impl Directory {
         use std::os::unix::fs::PermissionsExt;
         let images = nix::unistd::mkdtemp(&image_root().join("r-XXXXXX")).unwrap();
         let requested = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let sockets = SocketTempDir::in_root(requested, "restart/control.sock").unwrap();
         let directory = Self(images, sockets);
         // Cargo images can inherit a group-writable umask; this job owns its test image.
