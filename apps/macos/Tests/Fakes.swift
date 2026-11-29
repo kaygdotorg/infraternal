@@ -7,6 +7,7 @@ import Foundation
 final class FakeMac: MacPlatform {
     /// A temporary home folder.
     let home: URL
+    /// The fake Mac's own name.
     var computerName = "Test Mac"
     /// What the app did, in order.
     private(set) var calls: [String] = []
@@ -19,21 +20,29 @@ final class FakeMac: MacPlatform {
     /// The PATH the fake login shell reports.
     var path: String?
 
+    /// A fake Mac whose account lives in `home`.
     init(home: URL) { self.home = home }
 
+    /// Records the administrator step, and refuses it when a test set an error.
     func installHelper(command: URL) throws {
         calls.append("install-helper")
         onInstallHelper()
         if let helperError { throw helperError }
     }
+    /// Records the address instead of opening it.
     func open(_ url: URL) { calls.append("open \(url.absoluteString)") }
+    /// Records that the approval page was shown.
     func openApprovalPage(_ url: URL) -> Bool {
         calls.append("approval-page")
         return true
     }
+    /// There is no page to close.
     func closeApprovalPage() {}
+    /// Records the copy; secret text is not kept.
     func copy(_ text: String, secret: Bool) { calls.append(secret ? "copy-secret" : "copy \(text)") }
+    /// The PATH the test set, or no answer.
     func loginShellFacts() async -> ShellFacts? { path.map { ShellFacts(path: $0) } }
+    /// The fake Mac's window is always visible.
     func waitUntilVisible() async {}
 }
 

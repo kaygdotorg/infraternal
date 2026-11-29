@@ -169,6 +169,7 @@ mod tests {
         json!({"node": number, "counters": {"handshake_secs": handshake_secs}, "path": "Unproven"})
     }
 
+    /// Reaching the server is not reaching a peer.
     #[test]
     fn a_server_link_alone_is_signed_in_with_no_peer_answering() {
         let status = json!({
@@ -190,6 +191,7 @@ mod tests {
         );
     }
 
+    /// A peer answers only while its handshake is fresh, on every page of peers.
     #[test]
     fn only_a_recent_handshake_answers_across_every_page() {
         let now = 100_000;
@@ -201,6 +203,7 @@ mod tests {
         assert_eq!((mesh.peers, mesh.answering), (4, 2));
     }
 
+    /// Only a server link the app knows counts as signed in.
     #[test]
     fn a_disconnected_or_unknown_link_is_not_signed_in() {
         for link in [
@@ -213,6 +216,7 @@ mod tests {
         }
     }
 
+    /// A pair is relayed only while a relay carries it and its peer answers.
     #[test]
     fn only_a_relayed_pair_that_answers_counts_as_relayed() {
         // Peers 2 and 3 are carried by a relay; only 2 has answered. Peer 4 was put on the
@@ -235,6 +239,7 @@ mod tests {
         }
     }
 
+    /// An older app never offers to replace a newer install.
     #[test]
     fn a_newer_installed_build_is_never_called_an_update() {
         let ours = build("0.2.0", Some(200));
@@ -273,6 +278,7 @@ mod tests {
         );
     }
 
+    /// Release stamps order builds of one channel; commit time orders the rest.
     #[test]
     fn release_stamps_order_by_channel_rules_and_then_by_commit_time() {
         let ours = build("edge-20261129T100000Z", Some(50));
@@ -292,6 +298,7 @@ mod tests {
         );
     }
 
+    /// Only the capture app's exact two-boolean answer becomes an event.
     #[test]
     fn the_capture_apps_answer_becomes_the_permission_event() {
         assert_eq!(
@@ -307,6 +314,7 @@ mod tests {
         }
     }
 
+    /// Fields of an unexpected shape count for nothing.
     #[test]
     fn bad_shapes_add_nothing() {
         let status = json!({"relay": {"relayed": [{"node": 2}]}, "state": 4});

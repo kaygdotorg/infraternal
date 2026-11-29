@@ -743,6 +743,7 @@ mod tests {
     use super::{Failure, Stop, acceptable_name, saved_server, stops_with_input};
     use std::{fs, os::unix::fs::PermissionsExt};
 
+    /// Closing the input cancels setup and repair, which can roll back; a read goes on.
     #[test]
     fn a_closed_input_stops_every_verb_that_changes_the_install_step_by_step() {
         assert!(stops_with_input("join"));
@@ -750,6 +751,7 @@ mod tests {
         assert!(!stops_with_input("status"));
     }
 
+    /// A name the server would refuse is refused before the join starts.
     #[test]
     fn host_names_follow_the_servers_character_set() {
         for name in ["mbp", "Work-MacBook.local", "a_1", &"a".repeat(128)] {
@@ -760,6 +762,7 @@ mod tests {
         }
     }
 
+    /// The app matches on these codes, so they must not drift.
     #[test]
     fn join_failures_keep_stable_codes() {
         assert_eq!(Stop::from(Failure::Expired).code, "expired");
@@ -767,6 +770,7 @@ mod tests {
         assert_eq!(Stop::from(Failure::Runtime).code, "failed");
     }
 
+    /// An identity file others can read, or another account owns, is not trusted.
     #[test]
     fn the_saved_server_is_read_only_from_a_private_file() {
         let directory =

@@ -8,10 +8,14 @@ import Foundation
 
 /// Counts checks and names each failure.
 final class Checks {
+    /// How many checks held.
     private(set) var passed = 0
+    /// How many checks or tests did not.
     private(set) var failed = 0
+    /// The test being run, named in each failure.
     private var current = ""
 
+    /// Runs one test; an error it throws is a failure.
     func test(_ name: String, _ body: () throws -> Void) {
         current = name
         do {
@@ -22,6 +26,7 @@ final class Checks {
         }
     }
 
+    /// Counts one check and prints it when it does not hold.
     func expect(_ condition: Bool, _ what: String = "", line: Int = #line) {
         if condition {
             passed += 1
@@ -43,20 +48,25 @@ final class Checks {
         }
     }
 
+    /// Checks that two values are equal, and shows both when not.
     func equal<T: Equatable>(_ left: T, _ right: T, line: Int = #line) {
         expect(left == right, "\(left) != \(right)", line: line)
     }
 }
 
+/// The one counter of this run.
 let checks = Checks()
 
 /// Events gathered by a task and read after it signalled.
 final class Collected: @unchecked Sendable {
+    /// The events, in the order they arrived.
     var events: [BridgeEvent?] = []
 }
 
+/// The event one line of command output stands for.
 func event(_ json: String) -> BridgeEvent? { BridgeEvent(line: Data(json.utf8)) }
 
+/// The status in a line, or `nil` for any other event.
 func status(_ json: String) -> MacStatus? {
     if case let .status(status)? = event(json) { return status }
     return nil
@@ -71,6 +81,7 @@ func joined(running: Bool = true, mesh: String) -> MacStatus {
     """)!
 }
 
+/// The mesh part of a status line with these counts.
 func mesh(signedIn: Bool, peers: Int, answering: Int, relayed: Int = 0, state: String = "On") -> String {
     """
     {"state":"\(state)","address":"100.64.0.2","signed_in":\(signedIn),"peers":\(peers),
@@ -92,6 +103,7 @@ func run(_ path: String, _ arguments: [String]) throws -> (Int32, String) {
     return (process.terminationStatus, String(decoding: data, as: UTF8.self))
 }
 
+/// A new, empty folder under the temporary directory.
 func temporaryFolder() throws -> URL {
     let folder = FileManager.default.temporaryDirectory
         .appendingPathComponent("infraternal-app-test-\(UUID().uuidString)", isDirectory: true)
