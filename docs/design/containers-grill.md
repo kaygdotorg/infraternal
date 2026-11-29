@@ -21,13 +21,13 @@ Open for owner answers on [#674](https://git.kayg.org/kayg/infraternal/issues/67
   containers are available.
 - D282 sets zero-config discovery of VMs and LXC on Proxmox nodes.
   LXC opens as a terminal window. This grill covers Docker and Podman.
-- D406 on the Publish branch gives Publish its own canvas section and
+- The Publish work in #640 gives Publish its own canvas section and
   lists listening TCP ports in the service picker. The owner asked
   for container names and published ports in that picker. Existing
   Publish decisions are recorded in #640.
 
 [Decisions](../../DECISIONS.md) · [Architecture](../ARCHITECTURE.md) ·
-[D406 and the Publish picker](https://git.kayg.org/kayg/infraternal/commit/a0adc056ce4dd2bae8c0746333c3c521d07bf6d5) ·
+[Publish picker design](https://git.kayg.org/kayg/infraternal/commit/a0adc056ce4dd2bae8c0746333c3c521d07bf6d5) ·
 [Tracer canvas](../../apps/tracer/src/canvas/README.md)
 
 ## 1. Build containers in parallel with observability
