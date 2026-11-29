@@ -24,6 +24,17 @@ use serde::Serialize;
 use tokio::runtime::Runtime;
 use uuid::Uuid;
 
+/// Ordered encrypted bytes exchanged with the platform-owned WebSocket.
+pub mod https_carrier;
+
+/// Flow packets and complete Network Extension updates across the Swift boundary.
+#[cfg(target_vendor = "apple")]
+pub mod packet_flow;
+
+/// Active node and its settings scoped to one authenticated device control session.
+#[cfg(target_vendor = "apple")]
+mod mobile_mesh;
+
 uniffi::setup_scaffolding!();
 
 /// Shared Apple mesh engine and node state machine available to the Packet Tunnel adapter.
@@ -135,7 +146,7 @@ struct JoinState {
     /// Invitation and zeroized request body while its HTTPS reply is pending.
     prepared: Option<PreparedJoin>,
     /// Certificate-checked device identity used for the QUIC link.
-    joined: Option<infraternal_link::join::Joined>,
+    joined: Option<Arc<infraternal_link::join::Joined>>,
     /// Quinn endpoint kept alive with its active device connection.
     endpoint: Option<quinn::Endpoint>,
     /// Open control stream for the device Hello and liveness ping.
@@ -154,6 +165,8 @@ pub struct DeviceJoin {
     runtime: Runtime,
     /// Enrollment and connection state, serialized across FFI calls.
     state: Mutex<JoinState>,
+    /// Shared server-leaf floor across control transports for this enrollment.
+    leaf_floor: Mutex<Arc<ServerLeafFloor>>,
 }
 
 #[uniffi::export]
@@ -174,6 +187,7 @@ impl DeviceJoin {
             signer,
             runtime,
             state: Mutex::new(JoinState::default()),
+            leaf_floor: Mutex::new(Arc::default()),
         }))
     }
 
@@ -229,6 +243,7 @@ impl DeviceJoin {
         state.joined = None;
         state.endpoint = None;
         state.link = None;
+        *self.leaf_floor.lock().map_err(|_| TunnelError::Runtime)? = Arc::default();
         Ok(request)
     }
 
@@ -244,8 +259,24 @@ impl DeviceJoin {
         let mut state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
         let prepared = state.prepared.take().ok_or(TunnelError::Join)?;
         let joined = prepared.finish(&response).map_err(|_| TunnelError::Join)?;
-        state.joined = Some(joined);
+        state.joined = Some(Arc::new(joined));
         Ok(())
+    }
+
+    /// Start the inner TLS worker for the platform's public-root WebSocket.
+    /// # Errors
+    /// Reports missing enrollment or unavailable worker state.
+    pub fn start_https_carrier(
+        &self,
+    ) -> Result<Arc<https_carrier::DeviceHttpsCarrier>, TunnelError> {
+        let state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
+        let joined = state.joined.clone().ok_or(TunnelError::Join)?;
+        let floor = self
+            .leaf_floor
+            .lock()
+            .map_err(|_| TunnelError::Runtime)?
+            .clone();
+        https_carrier::DeviceHttpsCarrier::start(joined, floor)
     }
 
     /// Dial the enrolled server over QUIC and complete the device Hello exchange.
@@ -281,7 +312,11 @@ impl DeviceJoin {
             .block_on(async { quinn::Endpoint::client(bind_address) })
             .map_err(|_| TunnelError::Network)?;
         endpoint.set_default_client_config(config);
-        let floor = ServerLeafFloor::default();
+        let floor = self
+            .leaf_floor
+            .lock()
+            .map_err(|_| TunnelError::Runtime)?
+            .clone();
         let connection = self
             .runtime
             .block_on(quic::connect(
@@ -321,6 +356,33 @@ impl DeviceJoin {
             .block_on(link.ping())
             .map_err(|_| TunnelError::Network)?;
         u64::try_from(duration.as_millis()).map_err(|_| TunnelError::Runtime)
+    }
+}
+
+/// Apple-only provider startup uses the same authenticated identity as the diagnostic link.
+#[cfg(target_vendor = "apple")]
+#[uniffi::export]
+impl DeviceJoin {
+    /// Create one provider-scoped mesh session to hold across authenticated carriers.
+    /// # Errors
+    /// Reports missing enrollment, an invalid state directory, or worker startup failure.
+    pub fn mesh_session(
+        &self,
+        directory: String,
+        settings: Arc<dyn packet_flow::DevicePacketSettingsOwner>,
+    ) -> Result<Arc<mobile_mesh::DeviceMeshSession>, TunnelError> {
+        let directory = std::path::PathBuf::from(directory);
+        if !directory.is_absolute() {
+            return Err(TunnelError::Runtime);
+        }
+        let state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
+        let joined = state.joined.clone().ok_or(TunnelError::Join)?;
+        let floor = self
+            .leaf_floor
+            .lock()
+            .map_err(|_| TunnelError::Runtime)?
+            .clone();
+        mobile_mesh::DeviceMeshSession::new(directory, settings, joined, floor)
     }
 }
 

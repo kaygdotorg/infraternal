@@ -41,7 +41,7 @@ pub mod login_handoff;
 /// Code-signing identity of this process and of a local socket peer, for the
 /// root agent's desktop helper admission (D203 C2, #146).
 #[cfg(all(feature = "desktop-user", target_os = "macos"))]
-pub mod code_identity;
+pub use infraternal_code_identity as code_identity;
 /// Private macOS entry that starts the desktop helper as the console user (D203 C2, #146).
 #[cfg(all(feature = "desktop-user", target_os = "macos"))]
 pub mod desktop_user;

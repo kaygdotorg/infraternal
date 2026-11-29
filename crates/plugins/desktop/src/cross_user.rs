@@ -60,7 +60,7 @@ use std::{
         fd::BorrowedFd,
         unix::fs::{DirBuilderExt, MetadataExt},
     },
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
     sync::Arc,
     time::Duration,
@@ -83,26 +83,21 @@ pub type VerifyPeer = Arc<dyn Fn(BorrowedFd<'_>) -> io::Result<()> + Send + Sync
 
 /// How a root agent starts and admits the console user's helper. The agent
 /// builds it from the shim's entry and code-identity check, so this crate
-/// needs no platform code of its own.
+/// needs no platform code of its own. The helper resolves its signed capture
+/// app beside its own installed executable, keeping TCC on the installed app.
 #[derive(Clone)]
 pub struct CrossUser {
     /// Starts the placement command for a uid.
     pub launch: Launch,
     /// Checks a connected helper's code signature.
     pub verify: VerifyPeer,
-    /// The capture app's executable, passed to the helper.
-    pub companion: PathBuf,
 }
 
 impl CrossUser {
-    /// Bundles the launcher, the peer check and the capture app path.
+    /// Bundles the launcher and peer check for the console user's helper.
     #[must_use]
-    pub fn new(launch: Launch, verify: VerifyPeer, companion: PathBuf) -> Self {
-        Self {
-            launch,
-            verify,
-            companion,
-        }
+    pub fn new(launch: Launch, verify: VerifyPeer) -> Self {
+        Self { launch, verify }
     }
 }
 

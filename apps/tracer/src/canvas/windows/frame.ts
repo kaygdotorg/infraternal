@@ -13,7 +13,7 @@
  */
 import { windowTitle } from "../model/types";
 import { createWindowCard, type WindowAction } from "../../../../../packages/ui/src/window-card";
-import { attachWindowResize, type ResizeFrame, type ResizeStart, type WindowResizeHost } from "../../../../../packages/ui/src/window-resize";
+import { attachWindowResize, type ResizeEdge, type ResizeFrame, type ResizeStart, type WindowResizeHost } from "../../../../../packages/ui/src/window-resize";
 import type { Ctx, ViewRec, WinRec } from "../context";
 import type { WindowModel } from "../model/types";
 import { ICON, SESSION_ICON, iconFor } from "../views/icons";
@@ -22,7 +22,7 @@ import { onDemand, whenIdle } from "../../on-demand";
 import { coarse } from "../dom";
 import { scrollerOf } from "../layout/columns";
 import { drawnWidthOf, setColumnWidth } from "../layout/column-els";
-import { maxColumnWidth } from "../window-sizes";
+import { resizeMaxWidth } from "./resize-limit";
 import { currentUiScale } from "../../../../../packages/ui/src/ui-scale";
 import { RecentList } from "../recency";
 
@@ -221,15 +221,16 @@ export function resizeHost(cx: Ctx, rec: WinRec): WindowResizeHost {
   return {
     // The pill has its own long-press (arrows on demand), so the resize hold starts on the rest of the header.
     holdOnPill: false,
-    begin(): ResizeStart {
+    begin(edge: ResizeEdge): ResizeStart {
       const colEl = rec.card.root.parentElement as HTMLElement;
-      if (rowGroup(colEl) && rows) return rows.begin(colEl);
+      if (rowGroup(colEl) && rows) return rows.begin(colEl, edge);
       // A column in a group has no box of its own (D212): its width is the one it was given.
       const width = (drawnWidthOf(colEl) || colEl.offsetWidth) * cam.z;
       origin = { x: rec.owner.x, w: Math.round(width / cam.z) };
       const top = (parseFloat(rec.card.root.style.marginTop) || 0) * cam.z;
-      const widest = maxColumnWidth(cx.viewport.clientWidth);
-      return { width, height: rec.card.root.offsetHeight * cam.z, top, minWidth: 300 * currentUiScale() * cam.z, minHeight: 160 * currentUiScale() * cam.z, maxWidth: widest * cam.z, areaHeight: (scrollerOf(colEl).clientHeight - 28) * cam.z };
+      // D195's limit; on a phone also the screen edge on the dragged side (resize-limit.ts).
+      const maxWidth = resizeMaxWidth(cx, rec.card.root, width, edge, cam.z);
+      return { width, height: rec.card.root.offsetHeight * cam.z, top, minWidth: 300 * currentUiScale() * cam.z, minHeight: 160 * currentUiScale() * cam.z, maxWidth, areaHeight: (scrollerOf(colEl).clientHeight - 28) * cam.z };
     },
     apply(f: ResizeFrame): void {
       const colEl = rec.card.root.parentElement as HTMLElement;

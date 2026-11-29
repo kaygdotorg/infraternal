@@ -48,6 +48,21 @@ func axFrame(_ element: AXUIElement) -> CGRect? {
     return CGRect(origin: point, size: size)
 }
 
+/// The one Accessibility window of `app` whose frame matches `frame` within 2 points, with its
+/// messaging timeout set, or `nil`. Public AX has no guaranteed CG window-ID attribute, so an
+/// ambiguous match is refused rather than risk resizing another window with the same position.
+private func matchingWindow(in app: AXUIElement, frame: CGRect) -> AXUIElement? {
+    let candidates = axValue(app, kAXWindowsAttribute as CFString) as? [AXUIElement] ?? []
+    let matches = candidates.filter { candidate in
+        guard let f = axFrame(candidate) else { return false }
+        return abs(f.minX - frame.minX) < 2 && abs(f.minY - frame.minY) < 2
+            && abs(f.width - frame.width) < 2 && abs(f.height - frame.height) < 2
+    }
+    guard matches.count == 1, let window = matches.first else { return nil }
+    AXUIElementSetMessagingTimeout(window, 0.025)
+    return window
+}
+
 /// Follows one application window and keeps the capture area, output size and resizing in step.
 ///
 /// The infraternal agent may resize the real window so its shape matches the viewer, but it gives
@@ -59,9 +74,10 @@ final class WindowGeometry {
     let pid: Int32
     /// Window server ID of the window.
     let id: UInt32
-    /// The matching Accessibility element, or `nil` when no single window matched; then the window can
-    /// be followed but never resized.
-    let window: AXUIElement?
+    /// The matching Accessibility element, or `nil` when no single window matched or Accessibility was
+    /// not allowed yet; then the window can be followed but never resized. Bound later by
+    /// `bindAccessibilityIfGranted` once Accessibility is allowed (#615).
+    private(set) var window: AXUIElement?
     /// The window's frame when we first saw it; `restore` puts it back.
     let original: CGRect
     /// The window's current frame in points.
@@ -91,6 +107,10 @@ final class WindowGeometry {
     private(set) var closed = false
     /// A rebuilt source follows native geometry until a fresh viewer Size grants ownership.
     private var resizeEnabled: Bool
+    /// Whether this source started passive (no resizing until a fresh viewer Size).
+    private let passive: Bool
+    /// Monotonic seconds of the last check for a late Accessibility grant; checks are once a second.
+    private var accessibilityCheckedAt = -Double.infinity
     /// Frames where clicks may go: the window and its overlapping popups. Gaps between them are excluded.
     private var interactive: [CGRect] = []
     /// Monotonic seconds when `follow` last read the window to the end; `-infinity` until it has.
@@ -101,31 +121,25 @@ final class WindowGeometry {
 
     /// Starts following a window.
     ///
-    /// Refuses missing Accessibility access, a missing window, or an invalid `size`.
+    /// Uses WindowServer geometry for view-only capture when Accessibility is not granted; in that
+    /// mode it does not observe or resize the app. Refuses a missing window or invalid `size`.
     /// Only a live WindowServer list can confirm that this window and process are gone.
     init(id: UInt32, pid: Int32, size: [String: Any], passive: Bool) throws {
-        guard AXIsProcessTrusted() else { throw HelperFailure.permission }
+        let hasAccessibility = AXIsProcessTrusted()
+        if !hasAccessibility { requestAccessibilityPermission() }
         guard let entry = windowSnapshot(applicationMetadata: false).first(where: {
             ($0["window_id"] as? UInt32) == id && ($0["owner_pid"] as? Int32) == pid
         }), let frame = entry["frame"] as? [String: Any] else {
             throw windowIsGone(id:id,pid:pid) ? HelperFailure.gone : HelperFailure.unavailable
         }
         self.pid = pid; self.id = id; original = try rect(frame); actual = original
-        desired = .zero; output = .zero; resizeEnabled = !passive
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.25)
-        let candidates = axValue(app, kAXWindowsAttribute as CFString) as? [AXUIElement] ?? []
-        // Public AX has no guaranteed CG window-ID attribute. Refuse ambiguous matches
-        // rather than resizing another window with the same title or position.
-        let originalFrame = original
-        let matches = candidates.filter { candidate in
-            guard let f = axFrame(candidate) else { return false }
-            return abs(f.minX - originalFrame.minX) < 2 && abs(f.minY - originalFrame.minY) < 2
-                && abs(f.width - originalFrame.width) < 2 && abs(f.height - originalFrame.height) < 2
-        }
-        window = matches.count == 1 ? matches.first : nil
-        if let window { AXUIElementSetMessagingTimeout(window,0.025) }
+        desired = .zero; output = .zero; resizeEnabled = !passive && hasAccessibility
+        self.passive = passive
+        let app = hasAccessibility ? AXUIElementCreateApplication(pid) : nil
+        if let app { AXUIElementSetMessagingTimeout(app, 0.25) }
+        window = app.flatMap { matchingWindow(in: $0, frame: original) }
         try setOutput(size)
+        guard let app else { return }
         var created: AXObserver?
         if AXObserverCreate(pid, { _, _, notification, context in
             guard let context else { return }
@@ -147,6 +161,28 @@ final class WindowGeometry {
                 }
             }
             CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
+        }
+    }
+
+    /// Binds the Accessibility window element when Accessibility was allowed after this window
+    /// started without it (#615): the same unambiguous frame match as at start, against the
+    /// window's current frame, then resizing follows the usual rules (a passive source still waits
+    /// for a fresh viewer Size). Checks at most once a second, and only while no element is bound;
+    /// the existing app observer, if any, is told about the window's moves and closure.
+    func bindAccessibilityIfGranted(now: Double = ProcessInfo.processInfo.systemUptime) {
+        guard window == nil, !closed, now - accessibilityCheckedAt >= 1 else { return }
+        accessibilityCheckedAt = now
+        guard AXIsProcessTrusted() else { return }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        guard let match = matchingWindow(in: app, frame: actual) else { return }
+        window = match
+        if !passive { resizeEnabled = true }
+        if let observer {
+            let context = Unmanaged.passUnretained(self).toOpaque()
+            for name in [kAXMovedNotification, kAXResizedNotification, kAXUIElementDestroyedNotification] {
+                _ = AXObserverAddNotification(observer, match, name as CFString, context)
+            }
         }
     }
 
@@ -172,7 +208,7 @@ final class WindowGeometry {
               [cw,ch,scale,w,h].allSatisfy({ $0.isFinite && $0 > 0 }) else { throw HelperFailure.invalid }
         // The request describes output pixels (canvas × requested scale). AX takes
         // host points: divide by the actual display density, never an untrusted hint.
-        if activateResize { resizeEnabled = true }
+        if activateResize && window != nil { resizeEnabled = true }
         let hostScale = backingScale(actual)
         desired = CGSize(width: w / hostScale, height: h / hostScale)
         output = CGSize(width: w, height: h)

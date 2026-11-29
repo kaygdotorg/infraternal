@@ -2,10 +2,7 @@
 
 #[cfg(feature = "relay")]
 use super::udp::DirectProbeHandle;
-use super::{
-    udp::{BoundUdpFactory, bind_udp},
-    utun::{UtunRx, UtunTx},
-};
+use super::udp::{BoundUdpFactory, bind_udp};
 #[cfg(feature = "relay")]
 use crate::policy::model::PublicKey;
 use crate::{
@@ -18,6 +15,7 @@ use crate::{
 };
 use gotatun::{
     device::{Device as WireGuardDevice, DeviceBuilder, Peer as WireGuardPeer},
+    tun::{IpRecv, IpSend},
     udp::socket::UdpSocket as GotaUdpSocket,
     x25519::{PublicKey as X25519PublicKey, StaticSecret},
 };
@@ -41,8 +39,12 @@ use tokio::{
     time::Instant,
 };
 
-/// The userspace `WireGuard` device using an Apple utun as its packet path.
-pub type GotaDevice = WireGuardDevice<(BoundUdpFactory, UtunTx, UtunRx)>;
+/// The userspace `WireGuard` device using the packet pair supplied by its host.
+pub type GotaDevice<H> = WireGuardDevice<(
+    BoundUdpFactory,
+    <H as HostNet>::PacketTx,
+    <H as HostNet>::PacketRx,
+)>;
 
 /// Collect peer counters and authenticated endpoint observations.
 mod peer_stats;
@@ -66,11 +68,22 @@ pub trait HostNet: Send + Sync + Sized + 'static {
     /// Name of the host's registered tunnel.
     fn tunnel_name(utun: &Self::Tunnel) -> &str;
 
-    /// Build the packet sender for the device.
-    fn sender(utun: &Self::Tunnel) -> UtunTx;
+    /// Deliver decrypted IP packets to the operating system.
+    type PacketTx: IpSend;
 
-    /// Build the packet receiver for the device.
-    fn receiver(utun: &Self::Tunnel) -> UtunRx;
+    /// Read outbound IP packets from the operating system.
+    type PacketRx: IpRecv;
+
+    /// Hand the device the sender and its single packet reader.
+    /// # Errors
+    /// Reports an unavailable platform packet adapter.
+    fn packet_pair(utun: &Self::Tunnel) -> io::Result<(Self::PacketTx, Self::PacketRx)>;
+
+    /// Clear settings owned by a platform provider before dropping the packet adapters.
+    /// Descriptor-owned interfaces release their settings when the descriptor closes.
+    fn clear_interface(_utun: &Self::Tunnel) -> impl Future<Output = io::Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
 
     /// Publish the accepted MTU to the packet adapters.
     fn set_packet_mtu(utun: &Self::Tunnel, mtu: u16);
@@ -132,11 +145,11 @@ pub trait HostNet: Send + Sync + Sized + 'static {
     /// Configure the owned tunnel and its optional mesh addresses.
     /// # Errors
     /// Reports a rejected platform networking operation.
-    fn configure_interface(
-        utun: &Self::Tunnel,
-        config: Option<&Config>,
+    fn configure_interface<'a>(
+        utun: &'a Self::Tunnel,
+        config: Option<&'a Config>,
         mtu: u16,
-    ) -> io::Result<()>;
+    ) -> impl Future<Output = io::Result<()>> + Send + 'a;
 
     /// Set the MTU after route metrics have been reconciled.
     /// # Errors
@@ -519,7 +532,7 @@ impl<H: HostNet> PendingWorker<H> {
                 }
                 let device = runtime.block_on(async {
                     let mtu = interface_mtu;
-                    H::configure_interface(&utun, config.as_ref(), mtu)?;
+                    H::configure_interface(&utun, config.as_ref(), mtu).await?;
                     H::set_packet_mtu(&utun, mtu);
                     #[cfg(feature = "mesh-dns")]
                     let mut dns_integration = H::DnsIntegration::default();
@@ -549,12 +562,13 @@ impl<H: HostNet> PendingWorker<H> {
                     // The guard knows the first peers before the device receives anything.
                     let keys = installed_keys(&peers);
                     admission.write().await.install(keys, &peers);
+                    let (tx, rx) = H::packet_pair(&utun)?;
                     let device = DeviceBuilder::new()
                         .with_udp(factory)
                         .with_private_key(private_key)
                         .with_listen_port(info.port)
                         .with_side_socket(H::side_socket())
-                        .with_ip_pair(H::sender(&utun), H::receiver(&utun))
+                        .with_ip_pair(tx, rx)
                         .with_peers(peers)
                         .build()
                         .await
@@ -584,6 +598,7 @@ impl<H: HostNet> PendingWorker<H> {
                 let device = match device {
                     Ok(device) => device,
                     Err(error) => {
+                        let _ = runtime.block_on(H::clear_interface(&utun));
                         let _ = ready_tx.send(Err(error));
                         return;
                     }
@@ -592,6 +607,7 @@ impl<H: HostNet> PendingWorker<H> {
                 let (device, dns_resolver, dns_integration) = device;
                 if ready_tx.send(Ok(())).is_err() {
                     runtime.block_on(device.stop());
+                    let _ = runtime.block_on(H::clear_interface(&utun));
                     return;
                 }
                 let state = RuntimeState::<H> {
@@ -905,7 +921,7 @@ pub struct RuntimeState<H: HostNet> {
     /// Registered tunnel kept alive until shutdown is complete.
     pub utun: Option<H::Tunnel>,
     /// Live device, shared with handshake tasks until they stop.
-    pub device: Option<Arc<GotaDevice>>,
+    pub device: Option<Arc<GotaDevice<H>>>,
     /// Tasks sending handshakes without blocking the command loop.
     pub handshakes: tokio::task::JoinSet<()>,
     /// Per-peer candidate walks driven by the worker's event loop.
@@ -1126,7 +1142,7 @@ impl<H: HostNet> RuntimeState<H> {
         let old_route_mtus = self.route_mtus.clone();
         let old_mtu = self.interface_mtu;
         let staging_mtu = old_mtu.max(new_mtu).max(crate::mesh_mtu::IPV6_MINIMUM_MTU);
-        if let Err(error) = H::configure_interface(utun, Some(&config), staging_mtu) {
+        if let Err(error) = H::configure_interface(utun, Some(&config), staging_mtu).await {
             if rollback_on_failure {
                 rollback_device::<H>(device, old_config.as_ref(), old_mtu, utun).await;
             }
@@ -1179,7 +1195,7 @@ impl<H: HostNet> RuntimeState<H> {
             )
             .await
         } else {
-            replace_peers(device, peers).await
+            replace_peers::<H>(device, peers).await
         };
         if let Err(error) = peers_applied {
             if rollback_on_failure {
@@ -1321,6 +1337,10 @@ impl<H: HostNet> RuntimeState<H> {
         if let Some(device) = self.device.take().and_then(Arc::into_inner) {
             device.stop().await;
         }
+        let interface_result = match &self.utun {
+            Some(utun) => H::clear_interface(utun).await,
+            None => Ok(()),
+        };
         self.utun.take();
         self.routes.clear();
         self.route_mtus.clear();
@@ -1330,7 +1350,7 @@ impl<H: HostNet> RuntimeState<H> {
             self.relay_mtus.clear();
         }
         self.config = None;
-        dns_result.and(route_result)
+        dns_result.and(route_result).and(interface_result)
     }
 
     /// Overlay active per-peer relay MTU overrides onto `base` direct-path budgets.
@@ -1510,7 +1530,10 @@ impl<H: HostNet> RuntimeState<H> {
 pub static J472_REBUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Replace the complete peer inventory, discarding its previous session state.
-async fn replace_peers(device: &GotaDevice, peers: Vec<WireGuardPeer>) -> io::Result<()> {
+async fn replace_peers<H: HostNet>(
+    device: &GotaDevice<H>,
+    peers: Vec<WireGuardPeer>,
+) -> io::Result<()> {
     #[cfg(any(test, feature = "test-support"))]
     J472_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     device.suspend().await;
@@ -1541,17 +1564,18 @@ async fn replace_peers(device: &GotaDevice, peers: Vec<WireGuardPeer>) -> io::Re
 /// `mtu` is the MTU recorded for `config` when it was applied, so rollback starts no probes
 /// on the packet runtime.
 async fn rollback_device<H: HostNet>(
-    device: &GotaDevice,
+    device: &GotaDevice<H>,
     config: Option<&Config>,
     mtu: u16,
     utun: &H::Tunnel,
 ) {
     if let Some(config) = config {
-        let _ = H::configure_interface(utun, Some(config), mtu);
+        let _ = H::configure_interface(utun, Some(config), mtu).await;
         if let Ok(peers) = peers_for_config(config, H::side_socket()) {
-            let _ = replace_peers(device, peers).await;
+            let _ = replace_peers::<H>(device, peers).await;
         }
     } else {
+        let _ = H::clear_interface(utun).await;
         let _ = H::set_interface_mtu(utun, mtu);
     }
     H::set_packet_mtu(utun, mtu);
@@ -1764,6 +1788,7 @@ mod relay_tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
+    use crate::engine::utun::{UtunRx, UtunTx};
     use crate::{
         dataplane::{Config, DefaultPolicy, Peer, PeerNetworks, PeerPolicy},
         policy::{
@@ -1822,32 +1847,29 @@ mod relay_tests {
             "utun99"
         }
 
-        fn sender(utun: &Self::Tunnel) -> UtunTx {
-            UtunTx::new(
+        type PacketTx = UtunTx;
+        type PacketRx = UtunRx;
+
+        fn packet_pair(utun: &Self::Tunnel) -> io::Result<(UtunTx, UtunRx)> {
+            let tx = UtunTx::new(
                 Arc::clone(&utun.fd),
                 utun.mtu.subscribe().into(),
                 Arc::clone(&utun.filter),
-            )
-        }
-
-        fn receiver(utun: &Self::Tunnel) -> UtunRx {
+            );
             #[cfg(feature = "mesh-dns")]
-            {
-                UtunRx::new(
-                    Arc::clone(&utun.fd),
-                    utun.mtu.subscribe().into(),
-                    Arc::clone(&utun.filter),
-                    Arc::default(),
-                )
-            }
+            let rx = UtunRx::new(
+                Arc::clone(&utun.fd),
+                utun.mtu.subscribe().into(),
+                Arc::clone(&utun.filter),
+                Arc::default(),
+            );
             #[cfg(not(feature = "mesh-dns"))]
-            {
-                UtunRx::new(
-                    Arc::clone(&utun.fd),
-                    utun.mtu.subscribe().into(),
-                    Arc::clone(&utun.filter),
-                )
-            }
+            let rx = UtunRx::new(
+                Arc::clone(&utun.fd),
+                utun.mtu.subscribe().into(),
+                Arc::clone(&utun.filter),
+            );
+            Ok((tx, rx))
         }
 
         fn set_packet_mtu(utun: &Self::Tunnel, mtu: u16) {
@@ -1902,12 +1924,12 @@ mod relay_tests {
             Ok(())
         }
 
-        fn configure_interface(
-            _utun: &Self::Tunnel,
-            _config: Option<&Config>,
+        fn configure_interface<'a>(
+            _utun: &'a Self::Tunnel,
+            _config: Option<&'a Config>,
             _mtu: u16,
-        ) -> io::Result<()> {
-            Ok(())
+        ) -> impl Future<Output = io::Result<()>> + Send + 'a {
+            std::future::ready(Ok(()))
         }
 
         fn set_interface_mtu(_utun: &Self::Tunnel, _mtu: u16) -> io::Result<()> {
@@ -2027,12 +2049,13 @@ mod relay_tests {
         let peers = peers_for_config(&config, false).unwrap();
         let keys = installed_keys(&peers);
         admission.write().await.install(keys, &peers);
+        let (tx, rx) = TestHost::packet_pair(&utun).expect("packet pair");
         let device = DeviceBuilder::new()
             .with_udp(factory)
             .with_private_key(secret)
             .with_listen_port(port)
             .with_side_socket(false)
-            .with_ip_pair(TestHost::sender(&utun), TestHost::receiver(&utun))
+            .with_ip_pair(tx, rx)
             .with_peers(peers)
             .build()
             .await

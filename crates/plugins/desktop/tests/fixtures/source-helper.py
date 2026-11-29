@@ -12,12 +12,18 @@ import time
 runtime = sys.argv[1]
 assert "--once" in sys.argv
 companion = sys.argv[sys.argv.index("--companion-runtime") + 1]
+# Launcher-bound like the real helper (#615): the agent's one-time token comes
+# on stdin and goes back first, so the agent admits this fixture.
+assert "--launcher-peer" in sys.argv
+launcher_token = sys.stdin.buffer.read(32)
+assert len(launcher_token) == 32 and sys.stdin.buffer.read(1) == b""
 os.umask(0o077)
 listener = socket.socket(socket.AF_UNIX)
 listener.bind(os.path.join(runtime, "desktop.sock"))
 listener.listen(1)
 connection, _ = listener.accept()
 listener.close()
+connection.sendall(launcher_token)
 source = connection.makefile("rb", buffering=0)
 capture_ns = 123456789
 clip_path = os.environ.get("INFRATERNAL_BENCH_REPLAY_CLIP")

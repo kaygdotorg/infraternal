@@ -128,6 +128,44 @@ test("the ceiling (99% of the canvas) holds at every size, for a window widened 
   }
 });
 
+/**
+ * D195 on a desktop: a hand resize stops at the ceiling (the widest Window Sizes option), not at the visible edge of the
+ * browser, because the canvas pans. A window whose right edge is 44 px from the browser edge still grows when its east
+ * edge is dragged outward past the edge (#615: a phone-only screen clamp had leaked onto desktops and stopped it there).
+ */
+test("a desktop window 44 px from the browser edge still grows past it when dragged outward (D195)", async ({ page }) => {
+  await open(page);
+  await enter(page);
+  const edge = (): Promise<{ x: number; y: number }> => page.evaluate((sel) => {
+    const r = document.querySelectorAll<HTMLElement>(sel)[1]!.querySelector<HTMLElement>('.ui-window-resize[data-edge="e"]')!.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  }, COLS);
+  const right = (): Promise<number> => page.evaluate((sel) => document.querySelectorAll<HTMLElement>(sel)[1]!.querySelector<HTMLElement>(".ui-window")!.getBoundingClientRect().right, COLS);
+  const drag = async (dx: number): Promise<void> => {
+    const spot = await edge();
+    await page.mouse.move(spot.x, spot.y);
+    // sleep: the resize grip reveals on hover before a press can take it.
+    await page.waitForTimeout(300);
+    await page.mouse.down();
+    await page.mouse.move(spot.x + dx, spot.y, { steps: 12 });
+    await page.mouse.up();
+    // sleep: let the column settle and the camera finish following it.
+    await page.waitForTimeout(700);
+  };
+  const browserWidth = await page.evaluate(() => document.documentElement.clientWidth);
+  // The second window starts well inside the screen, so it has room under the ceiling. Bring its right edge to 44 px from
+  // the browser edge, inside the page.
+  await drag(browserWidth - 44 - (await right()));
+  expect(Math.abs((await right()) - (browserWidth - 44)), "the right edge sits 44 px from the browser edge").toBeLessThan(4);
+  const near = (await drawn(page))[1]!;
+  const ceiling = Math.round((await canvasWidth(page)) * 0.99);
+  expect(near + 120, "the test window has room under the D195 ceiling").toBeLessThan(ceiling);
+  // Then 120 px outward: the pointer leaves the page while the drag holds it.
+  await drag(120);
+  const grown = (await drawn(page))[1]!;
+  expect(grown, `grew from ${near} past the 44 px left to the browser edge`).toBeGreaterThan(near + 100);
+});
+
 test("the camera keeps framing the active window after the size changes", async ({ page }) => {
   await open(page);
   await enter(page);
