@@ -1,10 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** D365 is a gate: every text colour in every scheme passes, and palette repair only moves lightness. */
 import { expect, test } from "bun:test";
-import { hexToOklab } from "./color";
+import { hexToOklab, oklabToHex } from "./color";
+import { docsThemeCss } from "./docs-theme";
+import { glassFills, glassFor, glassRoles, themedBackdrop } from "./glass-rules.on-demand";
+import { hexToRgb, worstRatio } from "./glass-contrast";
+import { DEFAULT_CARD, glassTint } from "./themes";
 import { auditTheme, cardSurface, contrast, luminance, repair, rolesOf } from "./theme-audit";
 import { THEMES } from "./themes";
 import { gradientsFor, sampleGradientBackdrop, toned } from "../../../apps/tracer/src/canvas/themes/gradients";
+
+/** The rounded Oklab blend the shared secondary-text token asks the browser to paint. */
+const oklabMix = (foreground: string, background: string, foregroundWeight: number): string => {
+  const fg = hexToOklab(foreground), bg = hexToOklab(background);
+  return oklabToHex(fg.map((value, index) => value * foregroundWeight + bg[index]! * (1 - foregroundWeight)) as [number, number, number]);
+};
+
+/** The sRGB result of a translucent foreground fill painted over one theme surface. */
+const compositeHex = (foreground: string, background: string, alpha: number): string => {
+  const channels = [1, 3, 5].map((index) => Math.round(parseInt(foreground.slice(index, index + 2), 16) * alpha + parseInt(background.slice(index, index + 2), 16) * (1 - alpha)));
+  return `#${channels.map((channel) => channel.toString(16).padStart(2, "0")).join("")}`;
+};
 
 test("every colour scheme passes the D365 contrast audit", () => {
   for (const [id, theme] of Object.entries(THEMES)) {
@@ -66,6 +82,71 @@ test("every text token reaches 4.5:1 on its theme surface, and primary text keep
     }
   }
   expect(failures).toEqual([]);
+});
+
+test("shared secondary and disabled text tokens pass on page, card, and default glass surfaces", () => {
+  const report: string[] = [];
+  const addRatio = (theme: string, surface: string, role: string, ratio: number): void => {
+    report.push(`${theme} | ${surface} | ${role} | ${ratio.toFixed(2)}:1`);
+  };
+  for (const [id, theme] of Object.entries(THEMES)) {
+    const surfaces = [["page", theme.bg], ["card", cardSurface(theme)]] as const;
+    const secondary = oklabMix(theme.fg, theme.bg, 0.8);
+    const disabledFill = oklabMix(theme.fg, theme.bg, 0.12);
+    for (const [surfaceName, surface] of surfaces) {
+      const secondaryRatio = contrast(secondary, surface);
+      expect(secondaryRatio, `${id}: --ui-text-secondary on ${surface}`).toBeGreaterThanOrEqual(4.5);
+      if (id === "ink" || id === "paper") addRatio(id, `${surfaceName} ${surface}`, "secondary token", secondaryRatio);
+      for (const { role, colour, need } of rolesOf(theme)) {
+        const ratio = contrast(colour, surface);
+        expect(ratio, `${id}: ${role} on ${surface}`).toBeGreaterThanOrEqual(need);
+        if (id === "ink" || id === "paper") addRatio(id, `${surfaceName} ${surface}`, role, ratio);
+      }
+      const secondaryFill = compositeHex(theme.fg, surface, 0.06);
+      const secondaryButtonRatio = contrast(theme.fg2, secondaryFill);
+      expect(secondaryButtonRatio, `${id}: secondary button text on its 6% fill over ${surface}`).toBeGreaterThanOrEqual(4.5);
+      if (id === "ink" || id === "paper") addRatio(id, `${surfaceName} button fill ${secondaryFill}`, "secondary button label", secondaryButtonRatio);
+    }
+    const disabledRatio = contrast(theme.fg, disabledFill);
+    expect(disabledRatio, `${id}: disabled text on its shared 12% fill`).toBeGreaterThanOrEqual(4.5);
+    if (id === "ink" || id === "paper") addRatio(id, `disabled fill ${disabledFill}`, "disabled label", disabledRatio);
+  }
+  for (const id of ["ink", "paper"] as const) {
+    const theme = THEMES[id]!;
+    const glass = glassFor(theme, DEFAULT_CARD);
+    const backdrop = themedBackdrop(theme);
+    const disabledFill = oklabMix(glass.colours.fg!, theme.bg, 0.12);
+    const disabledRatio = contrast(glass.colours.fg!, disabledFill);
+    expect(disabledRatio, `${id}: disabled text on glass`).toBeGreaterThanOrEqual(4.5);
+    addRatio(id, "disabled button fill over glass", "disabled label", disabledRatio);
+    for (const { role, need = 4.5 } of glassRoles(theme)) {
+      // The disabled button's 11% foreground wash is the same fill state as `chip` in glassFills.
+      const colour = glass.colours[role]!;
+      const ratio = worstRatio(colour, hexToRgb(glassTint(theme)), glass.alpha, backdrop, glassFills(theme));
+      expect(ratio, `${id}: ${role} glass token`).toBeGreaterThanOrEqual(need);
+      addRatio(id, "glass over themed backdrop and control fills", role, ratio);
+    }
+    expect(glass.solid, `${id}: the default docs header stays translucent`).toBe(false);
+    expect(backdrop.dark).toBeDefined();
+  }
+  console.log(`J1434 WCAG contrast ratios\nTheme | surface | text role | ratio\n${report.join("\n")}`);
+});
+
+test("the standalone docs sheet carries the shared Ink and Paper text and glass tokens", () => {
+  const css = docsThemeCss();
+  for (const id of ["ink", "paper"] as const) {
+    const theme = THEMES[id]!;
+    const glass = glassFor(theme, DEFAULT_CARD);
+    expect(css).toContain(`--bg: ${theme.bg}`);
+    expect(css).toContain(`--fg: ${theme.fg}`);
+    expect(css).toContain(`--fg-2: ${theme.fg2}`);
+    expect(css).toContain(`--fg-3: ${theme.fg3}`);
+    expect(css).toContain(`--docs-glass-fg-2: ${glass.colours.fg2}`);
+    expect(css).toContain(`--docs-glass-secondary: ${glass.colours.secondary}`);
+    expect(css).toContain("--ui-text-secondary: color-mix(in oklab, var(--fg) 80%, var(--bg))");
+    expect(glass.solid, `${id}: docs keeps its default header glass`).toBe(false);
+    expect(glass.alpha).toBeGreaterThan(0.5);
+  }
 });
 
 test("every scheme has the eight ANSI colours twice, #rrggbb everywhere, and a name that is its own", () => {

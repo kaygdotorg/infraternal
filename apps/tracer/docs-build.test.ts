@@ -180,6 +180,9 @@ test("the real tree builds from the real folder, in the sections of D317", async
     // The front page has its own text and the list of sections, so it has contents like every other page.
     expect(index.find((entry) => entry.slug === INDEX_SLUG)!.headings.map((heading) => heading.id)).toEqual(["finding-your-way", "sections"]);
     expect(await readFile(resolve(out, "docs", "index.html"), "utf8")).toContain('<nav class="toc"');
+    const themeCss = await readFile(resolve(out, "docs", "docs-theme.css"), "utf8");
+    expect(themeCss).toContain("--docs-glass-secondary:");
+    expect(themeCss).toContain("--ui-text-secondary: color-mix(in oklab, var(--fg) 80%, var(--bg))");
     // The page script is a file of its own: small, and referenced (deferred) by every standalone page.
     const script = await readFile(resolve(out, "docs", "doc.js"), "utf8");
     expect(script.length, "doc.js stays small").toBeLessThan(12_000);
