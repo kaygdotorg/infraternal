@@ -155,6 +155,40 @@ for (const theme of ["ink", "paper"]) {
   });
 }
 
+/** Each selected view keeps its full label beside the icons at phone widths. */
+test("active phone view labels fit at 393 px and 320 px", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: SIZE, isMobile: true, hasTouch: true });
+  try {
+    const page = await context.newPage();
+    await page.request.post("/__mock/reset", { maxRetries: 1 });
+    await page.goto("/?mock=1&proto=product&fresh=1&theme=paper&bg=none");
+    const nav = page.locator(".phone-context-nav");
+    await expect(nav).toBeVisible();
+    const names = await nav.locator("button").evaluateAll((buttons) => buttons.map((button) => (button as HTMLButtonElement).ariaLabel));
+    expect(names).toContain("Console");
+    expect(names).toContain("Settings");
+    expect(names).toContain("Search and actions");
+
+    for (const width of [393, 320]) {
+      await page.setViewportSize({ width, height: SIZE.height });
+      for (const id of ["console", "mesh", "settings"] as const) {
+        const tab = action(page, id);
+        if (!(await tab.isVisible())) continue;
+        await tab.tap();
+        await expect(tab).toHaveAttribute("aria-current", "page");
+        const label = await tab.locator(".phone-context-text").evaluate((element) => {
+          const text = element as HTMLElement;
+          return { value: text.textContent, visibleWidth: text.clientWidth, fullWidth: text.scrollWidth };
+        });
+        expect(label.value, `${id} label`).toBe(id[0]!.toUpperCase() + id.slice(1));
+        expect(label.fullWidth, `${id} label at ${width}px`).toBeLessThanOrEqual(label.visibleWidth + 0.5);
+      }
+    }
+  } finally {
+    await context.close();
+  }
+});
+
 test("an offered Mesh view opens from the phone card in one tap", async ({ browser }) => {
   const context = await browser.newContext({ viewport: SIZE, isMobile: true, hasTouch: true });
   try {
