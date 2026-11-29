@@ -636,7 +636,7 @@ mod tests {
         for s in 0_u128..20_000 {
             let sid = Uuid::from_u128(100_000 + s);
             let hid = host_ids[(s as usize) % host_ids.len()];
-            let seen = 1_000 + s as i64;
+            let seen = 1_000 + i64::try_from(s).unwrap();
             let closed = if s % 5 == 0 { None } else { Some(seen) };
             sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen,closed_at,remote_host_id) VALUES(?,'owner',1000,?,?,?)")
                 .bind(sid.as_bytes().as_slice())
@@ -688,7 +688,7 @@ mod tests {
                 assert_eq!(res["hosts"].as_array().unwrap().len(), 50);
                 times_ms.push(elapsed);
             }
-            times_ms.sort_by(|a, b| a.total_cmp(b));
+            times_ms.sort_by(f64::total_cmp);
             println!(
                 "TIMING {label}: median={:.3} ms min={:.3} ms max={:.3} ms all={:?}",
                 times_ms[2], times_ms[0], times_ms[4], times_ms
