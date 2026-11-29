@@ -1364,7 +1364,7 @@ test("desktop: a wheel at the end of a window's content never steps to the next 
 });
 
 /** A resize drag changes only its own window (D323): the windows above, below and beside it keep their size, whichever edge is dragged. */
-test("desktop: narrowing one window leaves the rest of its column and its row as they were", async ({ browser }) => {
+test("desktop: narrowing one window keeps the gap and the other windows' sizes", async ({ browser }) => {
   test.setTimeout(240_000);
   const context = await browser.newContext({ ...SIZES.desktop, baseURL: baseURL() });
   const page = await context.newPage();
@@ -1381,10 +1381,49 @@ test("desktop: narrowing one window leaves the rest of its column and its row as
   expect(Number(after["s-appearance-themes"]!.split("x")[0]), "Themes is narrower").toBeLessThan(Number(before["s-appearance-themes"]!.split("x")[0]) - 100);
   expect(after["s-appearance-themes"]!.split("x")[1], "and as tall as it was").toBe(before["s-appearance-themes"]!.split("x")[1]);
   for (const [id, size] of Object.entries(before)) if (id !== "s-appearance-themes") expect(after[id], `${id} kept its size`).toBe(size);
-  // Layout, in the same row, did not follow Themes' edge: the column's other windows still fill the track.
+  // Layout follows the resized edge. Typing, in a different row, still fills its original track.
+  const themesRight = await page.locator('[data-window-id="s-appearance-themes"]').evaluate((n) => n.getBoundingClientRect().right);
   const fontLeft = await page.evaluate(() => document.querySelector('[data-window-id="s-appearance-layout"]')!.getBoundingClientRect().left);
   const typingRight = await page.evaluate(() => document.querySelector('[data-window-id="s-terminal-typing"]')!.getBoundingClientRect().right);
-  expect(fontLeft - typingRight, "the track is as wide as its widest window").toBeGreaterThan(0);
+  near(fontLeft - themesRight, 12, "the resized window keeps one gap to its neighbour");
+  expect(typingRight).toBeGreaterThan(themesRight);
+  await context.close();
+});
+
+/** The phone's resize handles also keep neighbouring Settings cards packed. */
+test("phone: narrowing Apps keeps one gap to Devices and both stay reachable", async ({ browser }) => {
+  const context = await browser.newContext({ ...SIZES.phone, baseURL: baseURL(), reducedMotion: "reduce" });
+  const page = await context.newPage();
+  await open(page, "&at=you.apps");
+  const apps = page.locator('[data-window-id="s-you-apps"]');
+  const devices = page.locator('[data-window-id="s-you-devices"]');
+  const first = (await apps.boundingBox())!;
+  const next = (await devices.boundingBox())!;
+  const pill = (await apps.locator(".ui-window-pill").boundingBox())!;
+  const actions = (await apps.locator(".ui-window-actions").boundingBox())!;
+  const cdp = await context.newCDPSession(page);
+  /** A finger varies only the horizontal position while the corner is dragged. */
+  const finger = (type: "touchStart" | "touchMove" | "touchEnd", x: number, y: number) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
+  await finger("touchStart", (pill.x + pill.width + actions.x) / 2, pill.y + pill.height / 2);
+  await expect(apps).toHaveAttribute("data-resize", "touch");
+  await finger("touchEnd", 0, 0);
+  const corner = (await apps.locator('.ui-window-resize[data-edge="ne"]').boundingBox())!;
+  const x = corner.x + corner.width / 2, y = corner.y + corner.height / 2;
+  await finger("touchStart", x, y);
+  await finger("touchMove", x - 40, y);
+  await finger("touchEnd", 0, 0);
+  await expect.poll(async () => (await apps.boundingBox())!.width).toBeLessThan(first.width);
+  const narrowed = (await apps.boundingBox())!;
+  const moved = (await devices.boundingBox())!;
+  near(moved.x - narrowed.x - narrowed.width, 12, "Apps and Devices are still neighbours");
+  near(moved.width, next.width, "Devices kept its width");
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: "canvas:settings:you.devices", source: "keyboard" } })));
+  await expect.poll(async () => {
+    const box = (await devices.boundingBox())!;
+    return Math.abs(box.x + box.width / 2 - 393 / 2);
+  }).toBeLessThanOrEqual(1);
+  await shot(page, "apps-gap-phone");
   await context.close();
 });
 

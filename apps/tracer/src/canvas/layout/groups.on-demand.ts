@@ -54,7 +54,7 @@ function heightStyle(h: number | undefined): string {
  * Writes a style or attribute only when it differs. `arrange` runs on every drag and resize frame, and a write of the same
  * value still costs the browser a style pass for the element; at 57 windows that is most of the frame.
  */
-function put(el: HTMLElement, key: "gridColumn" | "gridRow" | "height" | "flex" | "width" | "gridTemplateColumns" | "gridTemplateRows" | "justifySelf" | "alignSelf" | "marginLeft", value: string): void {
+function put(el: HTMLElement, key: "gridColumn" | "gridRow" | "height" | "flex" | "width" | "maxWidth" | "gridTemplateColumns" | "gridTemplateRows" | "justifySelf" | "alignSelf" | "left", value: string): void {
   if (el.style[key] !== value) el.style[key] = value;
 }
 function data(el: HTMLElement, key: "span" | "rows" | "row", value: string | undefined): void {
@@ -85,12 +85,6 @@ export function readColumns(cx: Ctx, c: ViewRec): ColumnModel[] {
       // its band's height stays in the model.
       if (n.style.height.endsWith("px")) m.h = Math.round(parseFloat(n.style.height));
       else if (!n.style.height.includes("calc") && !colEl.parentElement?.classList.contains("cl-group")) delete m.h;
-      // A window of a row group has its own width and free space on its left: read back like its height.
-      if (colEl.dataset.group !== undefined && colEl.parentElement?.classList.contains("cl-group")) {
-        if (n.style.width.endsWith("px")) m.w = Math.round(parseFloat(n.style.width)); else delete m.w;
-        const left = Math.round(parseFloat(n.style.marginLeft) || 0);
-        if (left > 0) m.ml = left; else delete m.ml;
-      }
       if (n.dataset.span) m.span = Number(n.dataset.span); else delete m.span;
       if (n.dataset.rows) m.rows = Number(n.dataset.rows); else delete m.rows;
       if (n.dataset.row !== undefined) m.row = Number(n.dataset.row); else delete m.row;
@@ -144,26 +138,38 @@ export function arrange(cx: Ctx, c: ViewRec, cols: ColumnModel[]): void {
       const root = c.wins.get(w.id)?.card.root;
       if (!m || !root) continue;
       delete m.span; delete m.rows; delete m.row;
+      delete m.rowX;
       put(root, "gridColumn", ""); put(root, "gridRow", "");
+      put(root, "left", ""); put(root, "width", ""); put(root, "maxWidth", "");
       put(root, "height", heightStyle(m.h)); put(root, "flex", m.h === undefined ? "" : "none");
       markWin(root, m, false);
     }
   }
-  // Groups: one grid per run, tracks from the widths and bands, every window placed by its span and band.
+  // Groups without fixed row names keep a rectangular grid. Named rows share vertical bands,
+  // but each row measures its own horizontal positions so a shorter window leaves one gap.
+  let stripWidth = 0;
+  let resized: Set<number> | undefined;
   for (const run of runs) {
-    if (run.to === run.from) continue;
+    if (run.to === run.from) {
+      stripWidth += drawnWidth(settled[run.from]!.w, cx.state.metrics) + COLUMN_GAP;
+      continue;
+    }
     const g = wrappers.get(run)!;
     const cols = settled.slice(run.from, run.to + 1);
     // The tracks are drawn widths: a touch screen's floor widens them, the saved widths (`col.w`) stay as they are.
     const drawn = cols.map((col) => drawnWidth(col.w, cx.state.metrics));
     const total = drawn.reduce((sum, w) => sum + w, 0) + COLUMN_GAP * (cols.length - 1);
-    put(g, "width", `${total + SIDE}px`);
     put(g, "gridTemplateColumns", drawn.map((w) => `${w}px`).join(" "));
-    // A row group (every column names the same group): each window has its own size, and a track or band is as large as its largest.
+    // A row group (every column names the same group) keeps each window's own size.
     const own = cols.every((col) => col.group !== undefined && col.group === cols[0]!.group);
+    // A moved or closed window can make a grid item span bands or columns. Its grid must keep aligned tracks.
+    const flat = own && cols.every((col) => col.wins.every((w) => w.rows === 1 && w.span === 1));
+    const rowEnds = flat ? new Map<number, number>() : undefined;
+    if (flat) resized ??= new Set();
     const bands = bandHeights(settled, run);
     const bandOf = (r: number): string => !own ? bandTrack(bands[r]) : ownBandTrack(cols.flatMap((col) => col.wins.filter((w) => w.row === r && w.rows === 1).map((w) => w.h)));
     put(g, "gridTemplateRows", Array.from({ length: run.rows }, (_, r) => bandOf(r)).join(" "));
+    let trackLeft = 0;
     cols.forEach((col, j) => {
       for (const w of col.wins) {
         const rec = c.wins.get(w.id);
@@ -175,16 +181,32 @@ export function arrange(cx: Ctx, c: ViewRec, cols: ColumnModel[]): void {
         const root = rec.card.root;
         put(root, "gridColumn", `${j + 1} / span ${w.span}`);
         put(root, "gridRow", `${w.row + 1} / span ${w.rows}`);
-        // In a row group the window keeps its own height and width, start-aligned in its cell; elsewhere it fills the cell.
+        // Shift the card within its grid row. Grid columns still give every default card its width.
+        let shift = own ? (m.rowInset ?? 0) : 0;
+        if (rowEnds) {
+          const end = rowEnds.get(w.row);
+          const left = end === undefined ? shift : end + COLUMN_GAP;
+          rowEnds.set(w.row, left + (m.w ?? drawn[j]!));
+          m.rowX = stripWidth + left;
+          shift = left - trackLeft;
+          if (m.w !== undefined || m.rowInset !== undefined) resized!.add(w.row);
+        } else delete m.rowX;
         put(root, "height", own ? heightStyle(m.h) : ""); put(root, "flex", "");
         put(root, "alignSelf", own ? "start" : "");
         put(root, "justifySelf", own && m.w !== undefined ? "start" : "");
         put(root, "width", own && m.w !== undefined ? `${m.w}px` : "");
-        put(root, "marginLeft", own && m.ml ? `${m.ml}px` : "");
+        // A custom width from a packed row may exceed the card's cell after a move creates spans.
+        put(root, "maxWidth", own && !flat ? `calc(100% - ${shift}px)` : "");
+        put(root, "left", shift ? `${shift}px` : "");
         markWin(root, m, true);
       }
+      trackLeft += drawn[j]! + COLUMN_GAP;
     });
+    const width = rowEnds?.size ? Math.max(...rowEnds.values()) : total;
+    put(g, "width", `${width + SIDE}px`);
+    stripWidth += width + COLUMN_GAP;
   }
+  if (resized) c.view.packedRows = { width: stripWidth - COLUMN_GAP, resized }; else delete c.view.packedRows;
 }
 
 /**

@@ -81,6 +81,10 @@ export function createEdgeFade(cx: Ctx): EdgeFade {
         for (const wm of col.wins) {
           const rec = c.wins.get(wm.id);
           if (!rec) continue;
+          if (wm.rowX !== undefined) {
+            list.push({ el: rec.card.root, rx: MARGIN.l + wm.rowX, w: wm.w ?? widths[j]! });
+            continue;
+          }
           const span = Math.max(1, Math.min(wm.span ?? 1, widths.length - j));
           let w = 0;
           for (let k = 0; k < span; k++) w += widths[j + k]!;
