@@ -2163,6 +2163,10 @@ mod uninstall_tests {
             home: root.clone(),
             base: root.clone(),
             binary: root.join("bin/infraternal"),
+            #[cfg(feature = "desktop")]
+            desktop_helper: root.join("bin/infraternal-desktop-helper"),
+            #[cfg(feature = "desktop")]
+            capture_app: root.join("bin/InfraternalCaptureHelper.app"),
             data: root.join("agent"),
             state: root.join("state"),
             logs: root.join("logs"),
