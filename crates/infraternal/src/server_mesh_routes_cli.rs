@@ -362,7 +362,7 @@ fn from_publish_node_call(error: CallError) -> (String, &'static str, Exit) {
         CallError::Refused(reason) => match reason.as_str() {
             "invalid input" => (
                 "The server did not accept the node selector.".into(),
-                HELP,
+                "Use a mesh name or node number that identifies exactly one node.",
                 Exit::Usage,
             ),
             "not found" => (

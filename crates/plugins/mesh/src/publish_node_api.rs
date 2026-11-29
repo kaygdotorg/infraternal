@@ -133,18 +133,16 @@ async fn resolve(
     tx: &mut Transaction<'_, Sqlite>,
     node: &str,
 ) -> Result<PublishNode, MeshApiError> {
-    let number = node.parse::<i64>().ok();
-    let node = if let Some(number) = number {
-        sqlx::query_as("SELECT id AS node_id,name FROM mesh_nodes WHERE id=?")
-            .bind(number)
-            .fetch_optional(&mut **tx)
-            .await
-    } else {
-        sqlx::query_as("SELECT id AS node_id,name FROM mesh_nodes WHERE name=?")
+    let mut matches =
+        sqlx::query_as("SELECT id AS node_id,name FROM mesh_nodes WHERE name=? OR id=? LIMIT 2")
             .bind(node)
-            .fetch_optional(&mut **tx)
+            .bind(node.parse::<i64>().ok())
+            .fetch_all(&mut **tx)
             .await
-    };
-    node.map_err(storage_sql_error)?
-        .ok_or(MeshApiError::NotFound)
+            .map_err(storage_sql_error)?;
+    match matches.len() {
+        0 => Err(MeshApiError::NotFound),
+        1 => matches.pop().ok_or(MeshApiError::NotFound),
+        _ => Err(MeshApiError::InvalidInput),
+    }
 }

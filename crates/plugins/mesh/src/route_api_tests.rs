@@ -551,3 +551,38 @@ async fn publish_node_listing_pages_by_stable_node_number() {
     assert_eq!(publish_nodes.last().unwrap()["node_id"], 1299);
     assert!(rest.get("next_after").is_none());
 }
+
+/// A numeric name and a different node with that number must not select either one.
+#[tokio::test]
+async fn publish_node_refuses_an_ambiguous_numeric_selector() {
+    use crate::publish_node_api::{LIST, MARK, UNMARK};
+
+    let (service, [_, numbered, named], pool) = mesh().await;
+    let selector = numbered.0.to_string();
+    owner(
+        &service,
+        "mesh.node.rename",
+        json!({"node_id": named.0, "name": selector}),
+    )
+    .await;
+    let input = serde_json::to_vec(&json!({"node": selector})).unwrap();
+    for action in [MARK, UNMARK] {
+        assert_eq!(
+            service
+                .execute_local_publish_node(action, &input, 1000)
+                .await,
+            Err(MeshApiError::InvalidInput)
+        );
+    }
+    let listed = service
+        .execute_local_publish_node(LIST, b"{}", 1001)
+        .await
+        .unwrap();
+    assert_eq!(listed["publish_nodes"], json!([]));
+    let audit: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mesh_audit WHERE action LIKE 'publish.node.%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audit, 0);
+}
