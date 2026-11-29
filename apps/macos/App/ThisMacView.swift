@@ -180,7 +180,7 @@ struct ThisMacView: View {
                 identifier: "remove-command",
                 action: model.removeCommandLink
             )
-            if model.linkReach == .notOnPath { pathRow }
+            pathRow
         case .foreign:
             FactRow(label: "Terminal", value: "~/.local/bin/infraternal isn't from this app")
         }
@@ -196,24 +196,25 @@ struct ThisMacView: View {
         }
     }
 
-    /// Add the PATH line for the login shell, or say what to do.
+    /// Add the PATH line for the login shell, or say that it is there.
     @ViewBuilder private var pathRow: some View {
-        if let edit = model.pathEdit {
-            if edit.isPresent {
-                FactRow(label: "PATH", value: "Added. Open a new Terminal window.")
-            } else {
-                ActionRow(
-                    title: "Add ~/.local/bin to your PATH",
-                    detail: "Adds one line to \(edit.file.path.abbreviatedHome).",
-                    symbol: "text.append",
-                    identifier: "add-path"
-                ) {
-                    model.addToPath()
-                    Task { await model.readLinkReach() }
-                }
+        switch model.pathOffer {
+        case let .add(edit):
+            ActionRow(
+                title: "Add ~/.local/bin to your PATH",
+                detail: "Adds one line to \(edit.file.path.abbreviatedHome).",
+                symbol: "text.append",
+                identifier: "add-path"
+            ) {
+                model.addToPath()
+                Task { await model.readLinkReach() }
             }
-        } else {
-            ValueRow(label: "Add to your shell", value: "export PATH=\"$HOME/.local/bin:$PATH\"")
+        case .added:
+            FactRow(label: "PATH", value: "Added. Open a new Terminal window.")
+        case let .copy(line):
+            ValueRow(label: "Add to your shell", value: line)
+        case nil:
+            EmptyView()
         }
     }
 

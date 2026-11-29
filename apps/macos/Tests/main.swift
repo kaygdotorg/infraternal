@@ -483,6 +483,23 @@ await checks.asyncTest("a shell that never answers is stopped at the limit") {
     checks.expect(Date().timeIntervalSince(started) < 8, "took \(Date().timeIntervalSince(started)) s")
 }
 
+await checks.asyncTest("a shell the app does not edit gets the PATH line to copy") {
+    let command = try FakeCommand("echo '\(statusLine())'")
+    let mac = FakeMac(home: command.folder)
+    mac.loginShell = "/opt/homebrew/bin/nu"
+    let app = model(command, mac)
+    checks.equal(app.pathOffer, nil)
+    await app.addCommandLink()
+    checks.equal(app.pathOffer, .copy("export PATH=\"$HOME/.local/bin:$PATH\""))
+    app.addToPath()
+    checks.equal(app.addedPathFile, nil)
+    for file in [".zshrc", ".bash_profile", ".profile", ".config"] {
+        checks.expect(!command.has(file), "the app wrote \(file)")
+    }
+    app.removeCommandLink()
+    checks.equal(app.pathOffer, nil)
+}
+
 await checks.asyncTest("an uninstall shows everything the command says stays") {
     let answer = #"""
     {"ok":true,"message":"Removed infraternal from this machine.",

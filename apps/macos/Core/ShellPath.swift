@@ -14,10 +14,16 @@ enum ShellPath {
     /// The most output read from a shell.
     private static let longest = 256 * 1024
 
-    /// Asks `shell`, the person's own login shell. `nil` when it is not zsh, bash
-    /// or fish, or does not answer within `limit`.
+    /// Whether the app can ask this shell and edit its startup file: zsh, bash
+    /// or fish.
+    static func knows(_ shell: String) -> Bool {
+        ["zsh", "bash", "fish"].contains(URL(fileURLWithPath: shell).lastPathComponent)
+    }
+
+    /// Asks `shell`, the person's own login shell. `nil` when the app doesn't know
+    /// it, or it does not answer within `limit`.
     static func read(shell: String, limit: Duration = .seconds(5)) async -> ShellFacts? {
-        guard ["zsh", "bash", "fish"].contains(URL(fileURLWithPath: shell).lastPathComponent) else { return nil }
+        guard knows(shell) else { return nil }
         let seconds = Double(limit.components.seconds) + Double(limit.components.attoseconds) / 1e18
         // The three values are separated by the unit separator, which no path holds.
         let question = "printf '\\n\(marker)%s\\037%s\\037%s\\n' \"$PATH\" \"$ZDOTDIR\" \"$XDG_CONFIG_HOME\""

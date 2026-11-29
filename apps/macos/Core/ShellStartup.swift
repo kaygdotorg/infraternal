@@ -99,3 +99,13 @@ struct PathEdit: Equatable {
         data.split(separator: 0x0A, omittingEmptySubsequences: false)
     }
 }
+
+/// What This Mac offers about the PATH, under the command link.
+enum PathOffer: Equatable {
+    /// Add this line to the shell's startup file.
+    case add(PathEdit)
+    /// The line is in the file; a new terminal window will see it.
+    case added
+    /// A shell the app does not edit: a line for the person to copy.
+    case copy(String)
+}

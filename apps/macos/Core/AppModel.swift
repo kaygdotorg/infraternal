@@ -539,6 +539,18 @@ final class AppModel: ObservableObject {
         return permissions?.has(permission) == true
     }
 
+    /// What This Mac offers about the PATH under the command link, if anything.
+    var pathOffer: PathOffer? {
+        guard case .ours = linkState else { return nil }
+        // A shell the app doesn't know can't be asked for its PATH either, so the
+        // line is always there to copy. No file of such a shell is edited.
+        guard ShellPath.knows(platform.loginShell) else {
+            return .copy("export PATH=\"$HOME/.local/bin:$PATH\"")
+        }
+        guard linkReach == .notOnPath, let edit = pathEdit else { return nil }
+        return edit.isPresent ? .added : .add(edit)
+    }
+
     /// Asks the person's login shell for its PATH and checks it reaches the link.
     func readLinkReach() async {
         guard case .ours = linkState else { return }
