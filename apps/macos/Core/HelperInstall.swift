@@ -30,6 +30,10 @@ enum HelperInstall {
             "set -e",
             "d=$(/usr/bin/mktemp -d /private/var/tmp/infraternal-app.XXXXXX)",
             "trap '/bin/rm -rf -- \"$d\"' EXIT",
+            // Only an ordinary file is copied: root never follows a link to
+            // something that never ends, such as a device.
+            "[ -f \(quoted(command)) ]",
+            "[ ! -L \(quoted(command)) ]",
             "/bin/cp \(quoted(command)) \"$d/infraternal\"",
             "/usr/bin/codesign --verify --strict -R \(quoted("=" + requirement)) \"$d/infraternal\"",
             "\"$d/infraternal\" __mesh-helper-install \(uid)",

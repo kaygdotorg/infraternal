@@ -221,6 +221,18 @@ checks.test("a copy that fails the signature check is never run") {
     checks.expect(!FileManager.default.fileExists(atPath: marker.path), "unsigned copy ran")
 }
 
+checks.test("the root step copies nothing through a link") {
+    let folder = try temporaryFolder()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let command = folder.appendingPathComponent("infraternal")
+    try FileManager.default.createSymbolicLink(atPath: command.path, withDestinationPath: "/dev/zero")
+    let requirement = HelperInstall.requirement(team: "ABCDE12345")!
+    let started = Date()
+    let (status, _) = try run("/bin/sh", ["-c", HelperInstall.shell(command: command.path, uid: 501, requirement: requirement)])
+    checks.expect(status != 0, "a link must be refused")
+    checks.expect(Date().timeIntervalSince(started) < 10, "the link was followed")
+}
+
 checks.test("the command link is created, repointed and removed only when it is ours") {
     let home = try temporaryFolder()
     defer { try? FileManager.default.removeItem(at: home) }
