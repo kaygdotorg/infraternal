@@ -8,7 +8,7 @@ use infraternal_plugin_api::Operation;
 use std::{
     fs::OpenOptions,
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -16,6 +16,7 @@ use std::{
     },
 };
 
+/// Creates a `release-check-<suffix>` folder holding one file of the exact `mode`.
 fn private_stage(state: &Path, suffix: &str, file_name: &str, mode: u32) -> PathBuf {
     let path = state.join(format!("release-check-{suffix}"));
     std::fs::DirBuilder::new()
@@ -27,6 +28,10 @@ fn private_stage(state: &Path, suffix: &str, file_name: &str, mode: u32) -> Path
         .create_new(true)
         .mode(mode)
         .open(path.join(file_name))
+        .unwrap();
+    // OpenOptions::mode is filtered by the process umask, so a 0644 fixture would become 0600
+    // under umask 077. Set the exact mode so the test checks the same bits on every runner.
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
         .unwrap();
     file.write_all(b"partial metadata").unwrap();
     file.sync_all().unwrap();

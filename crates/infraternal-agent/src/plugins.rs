@@ -321,7 +321,12 @@ fn darwin_mesh_plugin(
         "Infraternal Mesh daemon restore complete active={}",
         node.active()
     );
-    Ok(infraternal_plugin_mesh::node_actions::MeshNodePlugin::from_node(node))
+    Ok(match state {
+        Some(state) => {
+            infraternal_plugin_mesh::node_actions::MeshNodePlugin::from_node_at(node, state)
+        }
+        None => infraternal_plugin_mesh::node_actions::MeshNodePlugin::from_node(node),
+    })
 }
 
 /// Node-state-backed proxy plugin, or the stateless one used by registry tests.

@@ -1498,7 +1498,6 @@ fn permission_error() -> io::Error {
 /// Map remote setup errors to the operator-facing install outcomes.
 fn map_remote_failure(error: &io::Error) -> Failure {
     match crate::remote::Failure::of(error) {
-        None => Failure::LocalState,
         Some(
             crate::remote::Failure::Dns(_)
             | crate::remote::Failure::Connect
@@ -1511,6 +1510,7 @@ fn map_remote_failure(error: &io::Error) -> Failure {
             | crate::remote::Failure::IdentityMismatch
             | crate::remote::Failure::SharedFile,
         ) => Failure::Permission,
+        _ => Failure::LocalState,
     }
 }
 

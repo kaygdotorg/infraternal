@@ -49,6 +49,9 @@ export const anchorOn = (rect: Rect, from: Rect | Pt, lane = 0): Pt => {
   return anchors(r, rect, lane).p1;
 };
 
+/** One end of an arrow: its `tail` (who may open connections) or its `head` (who they reach). */
+export type ArrowEnd = "tail" | "head";
+
 /** How an arrow looks: dashed (via a relay), its tone, and whether it can be edited. */
 export interface ArrowStyle { dashed?: boolean; tone?: "accent" | "quiet"; /** Adds a wide invisible hit line and a grab handle on each end (the Mesh edits grants with them). */ editable?: boolean }
 
@@ -128,6 +131,16 @@ export class Arrow {
     this.g.append(this.tailGrab, this.headGrab, this.tailHandle, this.headHandle);
     if (this.ends) this.placeHandles(this.ends.p0, this.ends.p1, this.ends.r);
   }
+  /** The grab area of one end, made now if the pointer never came near. Undefined for an arrow that cannot be edited. */
+  grab(end: ArrowEnd): SVGCircleElement | undefined {
+    this.ensureHandles();
+    return end === "tail" ? this.tailGrab : this.headGrab;
+  }
+  /** How far `at` is from one end of the curve last drawn, in the arrow's own coordinates; infinite if it cannot be edited. */
+  endDistance(end: ArrowEnd, at: Pt): number {
+    const p = end === "tail" ? this.ends?.p0 : this.ends?.p1;
+    return p ? Math.hypot(at.x - p.x, at.y - p.y) : Infinity;
+  }
   /** Puts both rings and both grab areas on the ends last drawn; `r` is the rings' radius in world pixels. */
   private placeHandles(p0: Pt, p1: Pt, r: string): void {
     if (!this.tailHandle || !this.headHandle) return;
@@ -188,6 +201,24 @@ export class Arrow {
   /** Hides or shows the arrow without removing it. */
   set hidden(value: boolean) { this.g.toggleAttribute("hidden", value); }
   remove(): void { this.g.remove(); }
+}
+
+/**
+ * The arrow end a press at `at` means, when the browser gave the press to the end `pressed`.
+ *
+ * Ends of different arrows can sit a few pixels apart (two grants in opposite directions between the same two cards),
+ * and the browser hands the press to the arrow that is hovered or selected, even through its invisible grab area. So the
+ * end whose centre is nearest to `at` wins. Another end must be more than `slack` nearer than `pressed` to take over:
+ * ends drawn on the same spot stay with the arrow the browser chose. `slack` and `at` are in the arrows' coordinates.
+ * One pass over the mounted arrows, run once per press, never while the pointer moves.
+ */
+export function nearestEnd<T extends { arrow: Arrow }>(arrows: readonly T[], pressed: { entry: T; end: ArrowEnd }, at: Pt, slack: number): { entry: T; end: ArrowEnd } {
+  let best = pressed, limit = pressed.entry.arrow.endDistance(pressed.end, at) - slack;
+  for (const entry of arrows) for (const end of ["tail", "head"] as const) {
+    const d = entry.arrow.endDistance(end, at);
+    if (d < limit) { best = { entry, end }; limit = d; }
+  }
+  return best;
 }
 
 /** Ease-out cubic: fast at first, settling without overshoot. */

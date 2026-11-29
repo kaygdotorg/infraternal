@@ -1,5 +1,6 @@
 //! Measure local relay metadata at 200 simultaneous streams without allocating PTYs or attributing shell memory to transport [D214], #151.
 use super::*;
+use infraternal_test_support::SocketTempDir;
 use tokio::sync::mpsc;
 
 fn private_kib() -> u64 {
@@ -25,7 +26,10 @@ async fn terminal_stream_memory_at_200() {
     let root = PathBuf::from(
         std::env::var_os("INFRATERNAL_TEST_STATE_ROOT").unwrap_or_else(|| "../../target".into()),
     );
-    let state = sessions::state(Some(root.join(format!("s{}", std::process::id())))).unwrap();
+    let directory =
+        SocketTempDir::in_root(root, "state/sessions/00000000000000000000000000000000.sock")
+            .unwrap();
+    let state = sessions::state(Some(directory.path().join("state"))).unwrap();
     let (ready, mut readiness) = mpsc::channel(201);
     let (output, mut receive) = mpsc::channel(201);
     let mut servers = JoinSet::new();

@@ -268,8 +268,22 @@ test("mesh: hover names a grant, dragging a head or tail unsnaps it, snaps to an
   await page.waitForTimeout(500);
   expect((await grantsOf()).find((g) => g.id === "g7")).toMatchObject({ from: "tag:ci", to: "nix-cache" });
   await expect(page.locator(".cl-arrow[data-live]")).toHaveCount(0);
-  // Dropped on empty canvas: offers to remove the grant.
+  // g3 now runs the other way between the same two cards as g4 (edge-arm -> nix-cache), a few pixels away, and their
+  // middles cross, so hovering there lights g4, the one on top (#648). A press on g4's own ring still takes g4.
   const n0 = (await grantsOf()).length;
+  const shared = await centre('.cl-arrow[data-grant="g3"] .cl-arrow-hit');
+  await page.mouse.move(shared.x, shared.y);
+  await expect.poll(() => page.locator('.cl-arrow[data-grant="g4"]').evaluate((n) => n.matches(":hover"))).toBe(true);
+  const other = await centre('.cl-arrow[data-grant="g4"] .cl-arrow-handle[data-end="tail"]');
+  await page.mouse.move(other.x, other.y);
+  await page.mouse.down();
+  await page.mouse.move(other.x + 200, other.y - 40, { steps: 10 }); // open canvas: this end starts nearer its card's edge
+  await page.mouse.up();
+  await expect(page.locator(".ui-confirm-tip")).toContainText("Stop edge-arm reaching nix-cache?");
+  await page.locator(".ui-confirm-no").click();
+  await expect(page.locator(".cl-arrow[data-live]")).toHaveCount(0);
+  await expect(page.locator(".ui-confirm-tip")).toHaveCount(0);
+  // Dropped on empty canvas: offers to remove the grant. The press is on g3's head while g4 is the hovered arrow.
   const mid = await centre('.cl-arrow[data-grant="g3"] .cl-arrow-hit');
   await page.mouse.move(mid.x, mid.y);
   const head2 = await centre('.cl-arrow[data-grant="g3"] .cl-arrow-handle[data-end="head"]');
@@ -281,6 +295,8 @@ test("mesh: hover names a grant, dragging a head or tail unsnaps it, snaps to an
   await page.locator(".ui-confirm-yes").click();
   await expect.poll(async () => (await grantsOf()).length).toBe(n0 - 1);
   await expect(page.locator('.cl-arrow[data-grant="g3"]')).toHaveCount(0);
+  // The server removed that grant and no other: the reverse one still stands.
+  expect((await grantsOf()).find((g) => g.id === "g4")).toMatchObject({ from: "edge-arm", to: "nix-cache" });
 });
 
 test("mesh: dragging an arrow's end shows the real arrow, snaps within the radius onto the node's edge, and lets go beyond it", async ({ page }) => {
@@ -813,7 +829,7 @@ test("toolbar: the row stack follows the finger one to one (a swipe down moves i
   } finally { await t.close(); }
 });
 
-test("a pointer split fades the new window in over 150 ms and draws no liquid layer; the other windows only snap or glide", async ({ page }) => {
+test("a pointer split fades the new window in over 240 ms and draws no liquid layer; the other windows only snap or glide", async ({ page }) => {
   await open(page, 3);
   await page.evaluate(() => {
     const w = window as unknown as { __splitFade: number[]; __splitGoo: number };
@@ -827,7 +843,7 @@ test("a pointer split fades the new window in over 150 ms and draws no liquid la
     }).observe(document.body, { subtree: true, childList: true, attributes: true });
   });
   await page.locator('.ui-window[data-window-id="w-studio-mac"] [data-action="split-down"]').evaluate((b) => (b as HTMLElement).click()); // off screen at the 1.1 default: three windows no longer fit side by side
-  await expect.poll(() => page.evaluate(() => (window as unknown as { __splitFade: number[] }).__splitFade), { timeout: 3000 }).toContain(150); // declared duration, not a measured one
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __splitFade: number[] }).__splitFade), { timeout: 3000 }).toContain(240); // declared duration, not a measured one
   expect(await page.evaluate(() => (window as unknown as { __splitGoo: number }).__splitGoo)).toBe(0);
   // Every animation shorter than 2 s has ended (named in the failure, so a straggler is easy to find); loops that run while a state lasts (the caret blink, the connection pulse) last far longer than any transition and are not the split.
   await expect.poll(() => page.evaluate(() => document.getAnimations().filter((a) => a.playState === "running" && Number(a.effect?.getComputedTiming().endTime) < 2000).map((a) => `${(a as CSSAnimation).animationName ?? (a as CSSTransition).transitionProperty ?? "web-animation"} on ${(a.effect as KeyframeEffect | null)?.target instanceof Element ? ((a.effect as KeyframeEffect).target as Element).className : "?"}`)), { timeout: 3000 }).toEqual([]);

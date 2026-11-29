@@ -1232,7 +1232,120 @@ struct SourceAdmission {
     trusted_proxies: Vec<ProxyNetwork>,
     buckets: Arc<Mutex<HashMap<(IpAddr, bool), SourceBucket>>>,
     sessions: Arc<Mutex<HashMap<(String, BrowserSessionLane), SourceBucket>>>,
-    session_reads: Arc<Semaphore>,
+    session_reads: Arc<SessionReadLimiter>,
+}
+
+/// Total concurrent indexed session-admission reads across all callers.
+const GLOBAL_SESSION_READS: usize = 128;
+
+/// Maximum concurrent session-admission reads from one canonical source
+/// (IPv4 `/32` or IPv6 `/64`), so one unauthenticated caller cannot exhaust
+/// the shared read pool (#630).
+const PER_SOURCE_SESSION_READS: usize = 8;
+
+/// Maximum concurrent session-admission reads from one enclosing network
+/// (IPv4 `/24` or IPv6 `/48`), so rotating addresses inside one allocation
+/// cannot exhaust the shared read pool (#630).
+const PER_NETWORK_SESSION_READS: usize = 16;
+
+/// Active in-flight session-admission reads per source and enclosing network.
+///
+/// Every entry is removed when its count reaches zero, so neither map can
+/// hold more than [`GLOBAL_SESSION_READS`] keys at once.
+#[derive(Default)]
+struct SessionReadCounts {
+    sources: HashMap<IpAddr, usize>,
+    networks: HashMap<IpAddr, usize>,
+}
+
+/// Bounds concurrent session-admission database reads globally, per source,
+/// and per enclosing network so fake-cookie contention from one source or
+/// network cannot starve signed-in browsers elsewhere (#630).
+struct SessionReadLimiter {
+    global: Arc<Semaphore>,
+    counts: std::sync::Mutex<SessionReadCounts>,
+}
+
+/// RAII guard for one in-flight session-admission database read.
+///
+/// Dropping this guard decrements the per-source and per-network counts first
+/// and then releases the global semaphore permit.
+struct SessionReadPermit {
+    limiter: Arc<SessionReadLimiter>,
+    source_key: IpAddr,
+    network_key: IpAddr,
+    _global: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl SessionReadLimiter {
+    /// Create a fresh session-read limiter with [`GLOBAL_SESSION_READS`] permits.
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            global: Arc::new(Semaphore::new(GLOBAL_SESSION_READS)),
+            counts: std::sync::Mutex::default(),
+        })
+    }
+
+    /// Acquire one session-read permit for `source` without waiting.
+    ///
+    /// Returns `None` if `source`, its enclosing network, or the global pool
+    /// is already at its concurrency cap.
+    fn try_acquire(self: &Arc<Self>, source: IpAddr) -> Option<SessionReadPermit> {
+        let source_key = device_source(source);
+        let network_key = browser_network(source);
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let source_active = counts.sources.get(&source_key).copied().unwrap_or(0);
+        let network_active = counts.networks.get(&network_key).copied().unwrap_or(0);
+        if source_active >= PER_SOURCE_SESSION_READS || network_active >= PER_NETWORK_SESSION_READS
+        {
+            return None;
+        }
+        let global = self.global.clone().try_acquire_owned().ok()?;
+        *counts.sources.entry(source_key).or_default() += 1;
+        *counts.networks.entry(network_key).or_default() += 1;
+        Some(SessionReadPermit {
+            limiter: Arc::clone(self),
+            source_key,
+            network_key,
+            _global: global,
+        })
+    }
+
+    /// Return the number of tracked active source and network keys (tests only).
+    #[cfg(test)]
+    fn active_counts(&self) -> (usize, usize) {
+        let counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (counts.sources.len(), counts.networks.len())
+    }
+}
+
+impl Drop for SessionReadPermit {
+    fn drop(&mut self) {
+        let mut counts = self
+            .limiter
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        decrement_active(&mut counts.sources, self.source_key);
+        decrement_active(&mut counts.networks, self.network_key);
+    }
+}
+
+/// Decrement an in-flight read counter and remove the entry once it reaches zero.
+fn decrement_active(map: &mut HashMap<IpAddr, usize>, key: IpAddr) {
+    if let Some(count) = map.get_mut(&key) {
+        if *count <= 1 {
+            map.remove(&key);
+        } else {
+            *count -= 1;
+        }
+    }
 }
 
 /// Machine and device approvals have their own capacity, independent of layout traffic.
@@ -1253,7 +1366,7 @@ impl SourceAdmission {
             trusted_proxies,
             buckets: Arc::default(),
             sessions: Arc::default(),
-            session_reads: Arc::new(Semaphore::new(128)),
+            session_reads: SessionReadLimiter::new(),
         }
     }
 }
@@ -1312,13 +1425,14 @@ async fn source_admission(
         path.trim_start_matches("/auth/"),
         "device-start" | "device-redeem"
     );
-    let Ok(now) = unix_seconds() else {
+    let Ok(now) = admission_time(&policy.auth) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     if let Some((token, lane)) = browser_admission_token(&policy.auth, &request) {
         // Cookie syntax grants no capacity. Bound concurrent indexed reads
-        // even when the caller sends a new invalid cookie on every request.
-        let Ok(permit) = policy.session_reads.clone().try_acquire_owned() else {
+        // per source, per enclosing network, and globally so unauthenticated
+        // fake-cookie floods cannot starve signed-in browsers (#630).
+        let Some(permit) = policy.session_reads.try_acquire(source) else {
             return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "1")]).into_response();
         };
         match policy.auth.admission_session(token, now, permit).await {
@@ -1356,6 +1470,22 @@ async fn source_admission(
     }
     drop(buckets);
     next.run(request).await
+}
+
+/// Return the current Unix timestamp for auth admission.
+///
+/// Production builds always read the system clock. Tests that opt into
+/// [`Auth::set_test_http_time`] share that deterministic clock between
+/// runtime admission and the auth HTTP adapter so fixtures cannot drift
+/// against wall-clock time (#632).
+fn admission_time(auth: &Auth) -> Result<i64, ServerError> {
+    #[cfg(test)]
+    if let Some(now) = auth.test_http_time() {
+        return Ok(now);
+    }
+    #[cfg(not(test))]
+    let _ = auth;
+    unix_seconds()
 }
 
 /// Two startup reads per reload, plus headroom for foreground checks and several open tabs.
@@ -1571,6 +1701,7 @@ mod tests {
     };
     use crate::embedded::EmbeddedAgent;
     use axum::{body::Body, http::Request};
+    use infraternal_test_support::SocketTempDir;
     use std::{
         ffi::OsString,
         net::SocketAddr,
@@ -1584,8 +1715,9 @@ mod tests {
     };
     use tower::ServiceExt;
 
-    fn temp_dir() -> PathBuf {
-        std::env::temp_dir().join(format!("infraternal-server-{}", uuid::Uuid::new_v4()))
+    /// A private socket fixture directory for one server test, removed when the value drops.
+    fn temp_dir() -> SocketTempDir {
+        SocketTempDir::new("setup-token.sock").expect("create private server test directory")
     }
 
     /// Build a local server configuration that uses `data_dir` for test state.
@@ -3042,9 +3174,11 @@ mod tests {
         std::fs::remove_dir_all(data_dir).expect("remove temporary data directory");
     }
 
+    /// Proxy mode refuses to start until an explicit allowlist of peers is configured.
     #[tokio::test]
     async fn proxy_mode_requires_an_explicit_peer_allowlist() {
-        let mut config = config(temp_dir());
+        let directory = temp_dir();
+        let mut config = config(directory.path().to_path_buf());
         config.tls = None;
         config.behind_proxy = true;
         assert!(validate_config(&config).is_err());
@@ -3356,7 +3490,7 @@ mod device_code_admission_tests {
                 .await
                 .unwrap();
         }
-        let app = app_with_auth(auth);
+        let app = app_with_auth(auth.clone());
         let source = "203.0.113.7";
         for _ in 0..30 {
             assert_eq!(
@@ -3383,9 +3517,247 @@ mod device_code_admission_tests {
         assert_eq!(limited.headers()[header::RETRY_AFTER], "60");
         let independent = browser_with_cookie(&app, "session", source, Some(&second)).await;
         assert_eq!(independent.status(), StatusCode::OK);
+        // Revoking a live session immediately returns it to the spent public source bucket (J1353 Nit-1).
+        auth.logout(&second).await.unwrap();
+        let revoked = browser_with_cookie(&app, "status", source, Some(&second)).await;
+        assert_eq!(revoked.status(), StatusCode::TOO_MANY_REQUESTS);
         println!(
-            "20 reload pairs + 20 foreground checks returned 200; session charged 240, refused the next request across an address change, and left a second session at the original address admitted"
+            "20 reload pairs + 20 foreground checks returned 200; session charged 240, refused the next request across an address change, left a second session at the original address admitted, and fell back to 429 once revoked"
         );
+    }
+
+    /// Validation contention from other sources cannot starve signed-in browsers,
+    /// global read capacity stays bounded, and valid sessions sharing one address
+    /// keep independent budgets (#630).
+    #[tokio::test]
+    async fn session_read_contention_preserves_signed_in_progress_and_shared_address_budgets() {
+        let auth = auth().await;
+        let now = 1_800_000_000_i64;
+        auth.set_test_http_time(now);
+        let first = "A".repeat(43);
+        let second = "B".repeat(43);
+        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('owner','owner',1,'unused','owner','Owner')")
+            .execute(auth.pool())
+            .await
+            .unwrap();
+        for token in [&first, &second] {
+            sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,'owner','test',?,?,1)")
+                .bind(auth::hash(token))
+                .bind(now + 30 * 86_400)
+                .bind(now)
+                .execute(auth.pool())
+                .await
+                .unwrap();
+        }
+        let admission =
+            SourceAdmission::new(auth.clone(), true, vec!["192.0.2.0/24".parse().unwrap()]);
+        let app = auth::router(auth).layer(from_fn_with_state(admission.clone(), source_admission));
+
+        // One unauthenticated source fills its per-source concurrency cap.
+        let mut held = Vec::new();
+        let attacker_a: IpAddr = "198.51.100.10".parse().unwrap();
+        for _ in 0..PER_SOURCE_SESSION_READS {
+            held.push(
+                admission
+                    .session_reads
+                    .try_acquire(attacker_a)
+                    .expect("per-source slot must be available"),
+            );
+        }
+        let capped_source =
+            browser_with_cookie(&app, "status", "198.51.100.10", Some(&"F".repeat(43))).await;
+        assert_eq!(capped_source.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(capped_source.headers()[header::RETRY_AFTER], "1");
+
+        // A second address in the same /24 fills the enclosing-network cap.
+        let attacker_b: IpAddr = "198.51.100.11".parse().unwrap();
+        for _ in PER_SOURCE_SESSION_READS..PER_NETWORK_SESSION_READS {
+            held.push(
+                admission
+                    .session_reads
+                    .try_acquire(attacker_b)
+                    .expect("per-network slot must be available"),
+            );
+        }
+        let capped_network =
+            browser_with_cookie(&app, "status", "198.51.100.12", Some(&"F".repeat(43))).await;
+        assert_eq!(capped_network.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(capped_network.headers()[header::RETRY_AFTER], "1");
+
+        // An IPv6 /48 rotating /64s is bounded the same way.
+        for subnet in 0..2_u16 {
+            let addr: IpAddr = format!("2001:db8:9:{subnet:x}::1").parse().unwrap();
+            for _ in 0..PER_SOURCE_SESSION_READS {
+                held.push(
+                    admission
+                        .session_reads
+                        .try_acquire(addr)
+                        .expect("ipv6 per-network slot must be available"),
+                );
+            }
+        }
+        let capped_v6 =
+            browser_with_cookie(&app, "status", "2001:db8:9:ff::1", Some(&"F".repeat(43))).await;
+        assert_eq!(capped_v6.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(capped_v6.headers()[header::RETRY_AFTER], "1");
+
+        // Signed-in sessions from another address still make progress while those
+        // reads are held in flight, and two sessions sharing that address keep
+        // independent budgets even after its public budget is exhausted.
+        let shared = "203.0.113.20";
+        for _ in 0..30 {
+            assert_eq!(browser(&app, "status", shared).await, StatusCode::OK);
+        }
+        assert_eq!(
+            browser(&app, "status", shared).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        for _ in 0..BROWSER_SESSION_PER_MINUTE {
+            assert_eq!(
+                browser_with_cookie(&app, "status", shared, Some(&first))
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            browser_with_cookie(&app, "status", shared, Some(&first))
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            browser_with_cookie(&app, "status", shared, Some(&second))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        // Global validation capacity remains bounded across distinct networks.
+        let mut net_index = 10_u32;
+        while held.len() < GLOBAL_SESSION_READS {
+            let addr: IpAddr = format!("2001:db8:{net_index:x}:1::1").parse().unwrap();
+            if let Some(permit) = admission.session_reads.try_acquire(addr) {
+                held.push(permit);
+            } else {
+                net_index += 1;
+            }
+        }
+        let global_full = browser_with_cookie(&app, "status", "203.0.113.99", Some(&second)).await;
+        assert_eq!(global_full.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(global_full.headers()[header::RETRY_AFTER], "1");
+
+        // Releasing all in-flight permits clears every tracked map entry and restores progress.
+        drop(held);
+        assert_eq!(admission.session_reads.active_counts(), (0, 0));
+        assert_eq!(
+            browser_with_cookie(&app, "status", shared, Some(&second))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    /// Public setup, sign-in, unlock, recovery, and device-code actions stay on
+    /// their tight per-source 30/min or 10/min budgets even when carrying a live
+    /// unlocked browser session cookie (#631).
+    #[tokio::test]
+    async fn public_auth_actions_keep_tight_source_budgets_with_unlocked_session() {
+        const PUBLIC_CASES: [(&str, usize); 13] = [
+            ("setup-check", 30),
+            ("setup-start", 30),
+            ("registration-finish", 30),
+            ("login-start", 30),
+            ("login-finish", 30),
+            ("unlock-session", 30),
+            ("unlock-finish", 30),
+            ("recovery-start", 30),
+            ("recovery-resume", 30),
+            ("recovery-status", 30),
+            ("recovery-ready", 30),
+            ("device-start", 10),
+            ("device-redeem", 10),
+        ];
+
+        let auth = auth().await;
+        let now = 1_800_000_000_i64;
+        auth.set_test_http_time(now);
+        let session = "S".repeat(43);
+        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('owner','owner',1,'unused','owner','Owner')")
+            .execute(auth.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,'owner','test',?,?,1)")
+            .bind(auth::hash(&session))
+            .bind(now + 30 * 86_400)
+            .bind(now)
+            .execute(auth.pool())
+            .await
+            .unwrap();
+        let app = app_with_auth(auth);
+
+        for (index, &(action, limit)) in PUBLIC_CASES.iter().enumerate() {
+            // Give each table row its own IPv6 /48 so neither runtime buckets
+            // nor inner enclosing-network caps interfere across rows.
+            let source = format!("2001:db8:{:x}:1::1", 0x100 + index);
+            for attempt in 0..limit {
+                let response = browser_with_cookie(&app, action, &source, Some(&session)).await;
+                assert_ne!(
+                    response.status(),
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "{action}: request {attempt} of {limit} must be admitted"
+                );
+            }
+            let refused = browser_with_cookie(&app, action, &source, Some(&session)).await;
+            assert_eq!(
+                refused.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "{action}: request past {limit}/min must be throttled even with an unlocked session"
+            );
+            assert_eq!(refused.headers()[header::RETRY_AFTER], "60");
+            // Prove the cookie is still live and unlocked on an allow-listed session route.
+            assert_eq!(
+                browser_with_cookie(&app, "status", &source, Some(&session))
+                    .await
+                    .status(),
+                StatusCode::OK,
+                "{action}: allow-listed session route must remain admitted"
+            );
+        }
+
+        // Spending the public 30/min bucket anonymously immediately throttles all 30/min
+        // public routes even when the caller presents the live unlocked session cookie.
+        let spent_public = "203.0.113.41";
+        for _ in 0..30 {
+            assert_eq!(browser(&app, "status", spent_public).await, StatusCode::OK);
+        }
+        for &(action, limit) in &PUBLIC_CASES {
+            if limit == 30 {
+                let refused = browser_with_cookie(&app, action, spent_public, Some(&session)).await;
+                assert_eq!(
+                    refused.status(),
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "{action}: spent public source bucket must throttle unlocked session"
+                );
+            }
+        }
+        // Spending the 10/min device-code bucket anonymously throttles both device actions
+        // even with the live unlocked session cookie.
+        let spent_device = "203.0.113.42";
+        for _ in 0..10 {
+            assert_ne!(
+                browser(&app, "device-redeem", spent_device).await,
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+        for action in ["device-start", "device-redeem"] {
+            let refused = browser_with_cookie(&app, action, spent_device, Some(&session)).await;
+            assert_eq!(
+                refused.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "{action}: spent device source bucket must throttle unlocked session"
+            );
+        }
     }
 
     /// Missing or fabricated cookies share the original 30-request source budget.
@@ -3404,6 +3776,56 @@ mod device_code_admission_tests {
         assert_eq!(refused.headers()[header::RETRY_AFTER], "60");
         println!(
             "30 public requests admitted, including rotating fake cookies; request 31 returned 429 with Retry-After 60"
+        );
+    }
+
+    /// Runtime admission shares [`Auth::set_test_http_time`] so session expiry and
+    /// rate-limit windows do not drift against the system clock (#632).
+    #[tokio::test]
+    async fn runtime_admission_follows_shared_test_clock_regardless_of_wall_time() {
+        let auth = auth().await;
+        // Year 2001 timestamp: long expired relative to wall-clock time.
+        let past_now = 1_000_000_000_i64;
+        let expiry = past_now + 30 * 86_400;
+        let token = "T".repeat(43);
+        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('owner','owner',1,'unused','owner','Owner')")
+            .execute(auth.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,'owner','test',?,?,1)")
+            .bind(auth::hash(&token))
+            .bind(expiry)
+            .bind(past_now)
+            .execute(auth.pool())
+            .await
+            .unwrap();
+        auth.set_test_http_time(past_now);
+        let app = app_with_auth(auth.clone());
+        let source = "203.0.113.17";
+        for _ in 0..30 {
+            assert_eq!(browser(&app, "status", source).await, StatusCode::OK);
+        }
+        assert_eq!(
+            browser(&app, "status", source).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Under the shared test clock the past-dated session is still live and enters its own lane.
+        assert_eq!(
+            browser_with_cookie(&app, "status", source, Some(&token))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        // Once the test clock reaches expiry, admission treats the session as expired and falls back to the spent source bucket.
+        auth.set_test_http_time(expiry);
+        for _ in 0..30 {
+            assert_eq!(browser(&app, "status", source).await, StatusCode::OK);
+        }
+        assert_eq!(
+            browser_with_cookie(&app, "status", source, Some(&token))
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
         );
     }
 

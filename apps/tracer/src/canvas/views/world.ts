@@ -79,6 +79,8 @@ export function createViews(cx: Ctx): ViewsModule {
   const newCol = (col: ColumnModel): HTMLElement => {
     const colEl = el("div", "cl-col");
     colEl.dataset.id = col.id;
+    if (col.half) colEl.dataset.half = col.half;
+    if (col.group) colEl.dataset.group = col.group;
     setColumnWidth(colEl, col.w, state.metrics);
     return colEl;
   };
@@ -153,7 +155,7 @@ export function createViews(cx: Ctx): ViewsModule {
       wins: new Map(), x: view.x, y: view.y,
       sx: undefined as unknown as Spring, sy: undefined as unknown as Spring,
     };
-    const place = (): void => { root.style.transform = `translate(${c.x}px, ${c.y}px)`; cx.invalidate(); cx.memory?.cull(); };
+    const place = (): void => { root.style.transform = `translate(${c.x}px, ${c.y}px)`; cx.invalidate(); cx.memory?.cull(); cx.edgeFade?.update({ tx: camera.tx, ty: camera.ty, z: camera.cam.z, vw: camera.vw, vh: camera.vh }); };
     const POS = { visualDuration: 0.28 } as const;
     c.sx = restPx(new Spring(view.x, (v) => { c.x = v; place(); }, POS));
     c.sy = restPx(new Spring(view.y, (v) => { c.y = v; place(); }, POS));
@@ -225,6 +227,8 @@ export function createViews(cx: Ctx): ViewsModule {
       c.view.cols = [...c.colsEl.querySelectorAll<HTMLElement>(":scope > .cl-col")].map((colEl) => ({
         id: colEl.dataset.id ?? `c${++state.serial}`,
         w: Number(colEl.dataset.w) || state.metrics.colW,
+        ...(colEl.dataset.half ? { half: colEl.dataset.half } : {}),
+        ...(colEl.dataset.group ? { group: colEl.dataset.group } : {}),
         wins: [...colEl.querySelectorAll<HTMLElement>(":scope > .ui-window")].map((n) => c.wins.get(n.dataset.windowId ?? "")?.model).filter((m): m is WindowModel => !!m),
       })).filter((col) => col.wins.length > 0 || c.colsEl.querySelector(".cl-slot"));
     }
@@ -242,6 +246,8 @@ export function createViews(cx: Ctx): ViewsModule {
     const aria = `${c.view.name}, ${count}. Fly to this view`;
     if (c.label.getAttribute("aria-label") !== aria) c.label.setAttribute("aria-label", aria);
     if (c.view.published) cx.sharing?.schedulePublish(c);
+    cx.edgeFade?.syncView(c);
+    cx.edgeFade?.update({ tx: camera.tx, ty: camera.ty, z: camera.cam.z, vw: camera.vw, vh: camera.vh });
   }
 
   /**
@@ -369,9 +375,10 @@ export function createViews(cx: Ctx): ViewsModule {
       cx.tree.render();
       return rec;
     },
-    remove(c) { disposeRec(c); views.delete(c.view.id); },
+    remove(c) { cx.edgeFade?.dropView(c); disposeRec(c); views.delete(c.view.id); },
     clear() {
       pointer?.hideSummary();
+      cx.edgeFade?.clear();
       for (const c of views.values()) disposeRec(c);
       views.clear();
       state.activeWin = undefined;

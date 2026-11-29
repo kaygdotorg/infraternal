@@ -562,7 +562,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   // Start every signed-in module, the terminal engine and the deferred canvas styles in parallel instead of chaining them (#573).
   const coreScreenPromise = import("./core-screen");
   const productCanvasPromise = useCanvas ? import("./canvas/product") : undefined;
-  const phoneContextPromise = useCanvas ? loadPhoneContext() : undefined;
+  const phoneContextPromise = useCanvas || (clustersMode && query.get("contextbar") === "1") ? loadPhoneContext() : undefined;
   const terminalPromise = import("./terminal");
   void terminalPromise.then(({ TerminalClient }) => TerminalClient.warmEngine()).catch(() => undefined);
   const font = initialFont(activeUserId);
@@ -579,7 +579,8 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
     document.documentElement.dataset.uiFont = uiFont;
     screen = mountCoreScreen(app, { hostName, mockMode, probeMode,
       ...(activeUserId ? { accountId: activeUserId } : {}),
-      canvas: canvasMode || clustersMode || useCanvas,
+      ...(clustersMode || useCanvas ? { canvas: "clusters" as const } : canvasMode ? { canvas: "strip" as const } : {}),
+      ...(phoneContextPromise ? { phoneContext: true } : {}),
       // The clusters canvas and the product canvas register their own "Add hosts" row with the wizard (canvas/addhost).
       addHostEntry: canvasMode,
       ...(clustersMode || useCanvas ? { settingsView: true } : {}),
@@ -608,6 +609,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
     let clusters: Awaited<ReturnType<typeof mountMockup>>;
     try {
       clusters = await mountMockup(screen, {
+      ...(phoneContextPromise ? { phoneContext: phoneContextPromise } : {}),
       ...(scene ? { scene } : {}),
       ...(roleParam === "viewer" || roleParam === "operator" || roleParam === "new" || roleParam === "asha" ? { role: roleParam } : {}),
     });

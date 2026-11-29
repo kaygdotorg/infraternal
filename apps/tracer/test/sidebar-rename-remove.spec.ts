@@ -180,6 +180,33 @@ test.describe("desktop 1440×900", () => {
     await expect(caption(page, "edge-arm")).toHaveCount(1);
   });
 
+  test("End session hides the hover pill so Keep is never overlapped (#653)", async ({ page }) => {
+    const row = page.locator('#tree .bm-row:has(.bm-leaf[data-id="s:build-01/deploy"])');
+    const before = await boxes(page);
+    const label = await textBox(page, '#tree .bm-leaf[data-id="s:build-01/deploy"] .bm-label');
+    const rowBox = (await row.boundingBox())!;
+    await page.mouse.move(rowBox.x + 40, rowBox.y + rowBox.height / 2);
+    const pill = row.locator(".cl-ha");
+    await expect(pill).toHaveCSS("opacity", "1");
+    await row.locator('[data-act="remove"]').click();
+    const ask = row.locator(".ui-row-ask");
+    await expect(ask).toBeVisible();
+    await expect(pill).toBeHidden();
+    const keep = ask.locator(".ui-row-ask-no");
+    const keepBox = (await keep.boundingBox())!;
+    await page.mouse.move(keepBox.x + keepBox.width / 2, keepBox.y + keepBox.height / 2);
+    await expect(pill).toBeHidden();
+    expect(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.className ?? "", { x: keepBox.x + keepBox.width / 2, y: keepBox.y + keepBox.height / 2 })).toContain("ui-row-ask-no");
+    const askQ = await textBox(page, '#tree .bm-row[data-asking] .ui-row-ask-q');
+    expect(Math.abs(askQ.left - label.left), "question starts at the label's left edge").toBeLessThanOrEqual(0.5);
+    expect(Math.abs(askQ.cy - label.cy), "question sits on the label's centre line").toBeLessThanOrEqual(0.5);
+    expect(keepBox.x + keepBox.width, "Keep fits inside the row").toBeLessThanOrEqual(rowBox.x + rowBox.width + 0.5);
+    expect(await boxes(page)).toEqual(before);
+    await keep.click();
+    await expect(ask).toHaveCount(0);
+    expect(await boxes(page)).toEqual(before);
+  });
+
   test("Tab shows the ring on a session row; the mouse, F2 and Escape never do", async ({ page }) => {
     await page.locator("#sidebar-toggle").focus();
     let seen = false;
@@ -226,5 +253,34 @@ test.describe("phone 393×852", () => {
     await page.locator(".ui-window-menu-item", { hasText: "Rename" }).tap();
     await expect(field(page)).toHaveValue("deploy");
     await page.keyboard.press("Escape");
+  });
+
+  test("End session asks in its row at the label's x without hover controls or clipping (#653)", async ({ page }) => {
+    const row = page.locator('#tree .bm-row:has(.bm-leaf[data-id="s:build-01/deploy"])');
+    const before = await boxes(page);
+    const label = await textBox(page, '#tree .bm-leaf[data-id="s:build-01/deploy"] .bm-label');
+    const rowBox = (await row.boundingBox())!;
+    const b = (await leaf(page, "deploy").boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    const y = b.y + b.height / 2;
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: b.x + 60, y }] });
+    // sleep: hold past the 500 ms long-press threshold so the touch row menu opens
+    await page.waitForTimeout(700);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await expect(page.locator(".ui-window-menu")).toBeVisible();
+    await page.locator(".ui-window-menu-item", { hasText: "End session" }).tap();
+    const ask = row.locator(".ui-row-ask");
+    await expect(ask).toBeVisible();
+    await expect(row.locator(".cl-ha")).toBeHidden();
+    const askQ = await textBox(page, '#tree .bm-row[data-asking] .ui-row-ask-q');
+    expect(Math.abs(askQ.left - label.left), "phone question starts at the label's left edge").toBeLessThanOrEqual(0.5);
+    expect(Math.abs(askQ.cy - label.cy), "phone question sits on the label's centre line").toBeLessThanOrEqual(0.5);
+    const keep = ask.locator(".ui-row-ask-no");
+    const keepBox = (await keep.boundingBox())!;
+    expect(keepBox.x + keepBox.width, "phone Keep fits inside the row").toBeLessThanOrEqual(rowBox.x + rowBox.width + 0.5);
+    expect(await boxes(page)).toEqual(before);
+    await keep.tap();
+    await expect(ask).toHaveCount(0);
+    expect(await boxes(page)).toEqual(before);
   });
 });

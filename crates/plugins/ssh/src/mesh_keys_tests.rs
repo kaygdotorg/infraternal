@@ -1,6 +1,7 @@
 //! Checks the key socket's message handling, its refusals and a stock OpenSSH client against it.
 use super::*;
 use crate::mesh_issue::{self, PersonRequest};
+use infraternal_test_support::SocketTempDir;
 use russh::keys::{Algorithm, HashAlg, PublicKey};
 use std::sync::Arc;
 
@@ -266,10 +267,8 @@ async fn stock_ssh_add_lists_the_certificate() {
         return;
     }
     let identity = Arc::new(identity());
-    let directory = std::env::temp_dir().join(format!("j175-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let path = directory.join("agent.sock");
-    let _ = std::fs::remove_file(&path);
+    let directory = SocketTempDir::new("agent.sock").unwrap();
+    let path = directory.path().join("agent.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let shared = Arc::clone(&identity);
     let server = tokio::spawn(async move {
@@ -304,7 +303,6 @@ async fn stock_ssh_add_lists_the_certificate() {
             .public_key()
             .fingerprint(HashAlg::Sha256)
     );
-    std::fs::remove_dir_all(&directory).unwrap();
 }
 
 /// An undeclared connection never signs.

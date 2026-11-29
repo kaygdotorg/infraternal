@@ -216,19 +216,24 @@ export function createWindows(cx: Ctx): WindowsModule {
       else if (colEl) {
         const rest = [...colEl.querySelectorAll<HTMLElement>(":scope > .ui-window")];
         if (!rest.length) {
-          // A split half that empties gives its width back to the other half, so the layout returns to what it was.
-          const partner = colEl.dataset.half ? columnEls(c.colsEl).find((x) => x.dataset.half === colEl.dataset.half && x !== colEl) ?? null : null;
-          if (partner) {
-            const w = (Number(partner.dataset.w) || state.metrics.colW) + COLUMN_GAP + (Number(colEl.dataset.w) || state.metrics.colW);
-            setColumnWidth(partner, w, state.metrics); delete partner.dataset.half;
-          }
+          // A split half that empties gives its width back to the other half, so the layout returns to what it was (#641).
+          groupsLoaded()?.reclaimHalf(cx, c, colEl);
           colEl.remove();
         }
-        else if (rest.length === 1) { rest[0]!.style.height = ""; rest[0]!.style.flex = ""; }
+        else if (rest.length === 1) {
+          rest[0]!.style.height = ""; rest[0]!.style.flex = "";
+          const only = c.wins.get(rest[0]!.dataset.windowId ?? "")?.model;
+          if (only) delete only.h;
+        }
         else {
           const total = rest.reduce((sum, w) => sum + w.offsetHeight, 0) + (rest.length - 1) * COLUMN_GAP;
           const k = (total + freed) / total;
-          for (const w of rest) { w.style.height = `${Math.round(w.offsetHeight * k)}px`; w.style.flex = "none"; }
+          for (const w of rest) {
+            const h = Math.round(w.offsetHeight * k);
+            w.style.height = `${h}px`; w.style.flex = "none";
+            const model = c.wins.get(w.dataset.windowId ?? "")?.model;
+            if (model) model.h = h;
+          }
         }
       }
       cx.view.geometry(c);

@@ -5,6 +5,7 @@
  * the DOM and heap counters. Numbers are printed as `MEM ...`.
  */
 import { expect, test, devices, type Page } from "playwright/test";
+import { tracerEvidencePath } from "./evidence-path";
 
 type LayerInfo = { layerId: string; width: number; height: number; drawsContent: boolean; backendNodeId?: number; offsetX?: number; offsetY?: number; transform?: number[]; reasons?: string[]; node?: string };
 
@@ -64,23 +65,33 @@ test("memory: a hidden page releases its surfaces and a shown page draws them ag
   await page.goto("/?mock=1&proto=clusters&scene=1&theme=ink&fps=0");
   await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
   await page.keyboard.press("Escape");
-  await page.waitForTimeout(1500);
   const canvasPixels = (): Promise<number> => page.evaluate(() => [...document.querySelectorAll("canvas")].reduce((a, c) => a + c.width * c.height, 0));
+  const predictionPixels = (): Promise<number> => page.evaluate(() => {
+    const canvas = document.querySelector<HTMLCanvasElement>(".terminal-text-overlay");
+    return canvas ? canvas.width * canvas.height : 0;
+  });
   const shown = async (): Promise<number> => (await page.evaluate(() => [...document.querySelectorAll(".ui-canvas-backdrop-layer")].filter((l) => !(l as HTMLElement).hidden).length));
-  await expect.poll(canvasPixels, { timeout: 10_000 }).toBeGreaterThan(0); // the terminal draws once the page has settled; a loaded host takes longer than 1.5 s
-  const before = { canvas: await canvasPixels(), layers: await shown() };
-  expect(before.canvas).toBeGreaterThan(0);
+  await expect.poll(async () => await canvasPixels() - await predictionPixels(), { timeout: 20_000 }).toBeGreaterThan(0);
+  // The standard latency proxy warrants prediction. Wait for the overlay to warm so this also tests a full backing store.
+  if (Number(process.env.INFRATERNAL_TEST_RTT ?? 300) >= 100) {
+    await expect.poll(predictionPixels, { timeout: 20_000 }).toBeGreaterThan(45_000);
+  }
+  const before = { canvas: await canvasPixels(), prediction: await predictionPixels(), layers: await shown() };
   expect(before.layers).toBeGreaterThan(0);
+  await page.screenshot({ path: tracerEvidencePath("hidden-surfaces-before.png") });
   await page.evaluate(() => { Object.defineProperty(document, "hidden", { configurable: true, get: () => true }); document.dispatchEvent(new Event("visibilitychange")); });
-  await page.waitForTimeout(300);
+  // Keep the page hidden across frames so a queued render or warm-up has a chance to run.
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  console.log("MEM visibility " + JSON.stringify({ before, hidden: { canvas: await canvasPixels(), prediction: await predictionPixels(), layers: await shown() } }));
+  await page.screenshot({ path: tracerEvidencePath("hidden-surfaces-hidden.png") });
   expect(await canvasPixels()).toBe(0);
   expect(await shown()).toBe(0);
   expect(await page.evaluate(() => document.querySelector<HTMLElement>(".cl-world")!.style.willChange)).toBe("");
   const heldHidden = await memory(page);
   console.log("MEM hidden " + JSON.stringify({ nearMB: heldHidden.nearMB, layerMB: heldHidden.layerMB, layers: heldHidden.layers, canvases: heldHidden.canvases }));
   await page.evaluate(() => { Object.defineProperty(document, "hidden", { configurable: true, get: () => false }); document.dispatchEvent(new Event("visibilitychange")); });
-  await page.waitForTimeout(500);
-  expect(await canvasPixels()).toBe(before.canvas);
+  await expect.poll(canvasPixels).toBe(before.canvas);
   expect(await shown()).toBe(before.layers);
+  await page.screenshot({ path: tracerEvidencePath("hidden-surfaces-restored.png") });
   await context.close();
 });

@@ -455,11 +455,13 @@ impl Auth {
 
     /// Return a session's budget key only while its cookie has live authority.
     /// This indexed read leaves expiry, pending login state and recovery untouched.
+    /// `hold` stays alive until the read finishes so cancelled requests cannot
+    /// outlive their concurrency permits (#630).
     pub(crate) async fn admission_session(
         &self,
         token: &str,
         now: i64,
-        hold: tokio::sync::OwnedSemaphorePermit,
+        hold: impl Send + 'static,
     ) -> Result<Option<String>> {
         let token_hash = hash(token);
         let live: Option<i64> = if let Some(db) = &self.db {

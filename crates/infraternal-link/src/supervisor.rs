@@ -29,6 +29,8 @@ struct NoteWindow {
     start: Option<tokio::time::Instant>,
     suppressed: u64,
     armed: bool,
+    label: &'static str,
+    events: &'static str,
 }
 
 /// Length of one rate-limit window for repeated link-close lines (60 seconds).
@@ -45,7 +47,8 @@ impl NoteWindow {
         }
         let repeats = std::mem::take(&mut self.suppressed);
         Some(format!(
-            "Infraternal agent server link: {repeats} more closes or refusals since the previous line"
+            "{}: {repeats} more {} since the previous line",
+            self.label, self.events,
         ))
     }
 }
@@ -61,10 +64,18 @@ impl LinkNotes {
     /// Creates an empty rate limiter; the first event prints immediately.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_summary("Infraternal agent server link", "closes or refusals")
+    }
+
+    /// Describe the events this limiter counts, using fixed text safe to print in logs.
+    #[must_use]
+    pub fn with_summary(label: &'static str, events: &'static str) -> Self {
         Self(std::sync::Arc::new(std::sync::Mutex::new(NoteWindow {
             start: None,
             suppressed: 0,
             armed: false,
+            label,
+            events,
         })))
     }
 

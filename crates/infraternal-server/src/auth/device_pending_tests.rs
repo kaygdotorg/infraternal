@@ -256,7 +256,7 @@ async fn first_machine_review_after_restart_has_its_own_admission() {
         .await
         .unwrap();
     auth.set_test_http_time(NOW);
-    let app = crate::runtime::test_auth_admission_router(auth);
+    let app = crate::runtime::test_auth_admission_router(auth.clone());
     let response = browser(&app, "device-start", None, &join()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let new = json!({"code": json_body(response).await["user_code"]});
@@ -299,6 +299,15 @@ async fn first_machine_review_after_restart_has_its_own_admission() {
             .await
             .status(),
         StatusCode::UNAUTHORIZED
+    );
+    // Advancing the shared test clock resets the spent layout admission window
+    // without wall-clock sleeps, proving runtime admission and auth share one clock (#632).
+    auth.set_test_http_time(NOW + 60);
+    assert_eq!(
+        browser(&app, "status", Some(&session), &json!({}))
+            .await
+            .status(),
+        StatusCode::OK
     );
     println!(
         "first new join after restart returned 200 for inspection and passkey start, with the public and layout windows spent; old code retained its 401"

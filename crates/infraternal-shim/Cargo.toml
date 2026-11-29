@@ -71,6 +71,7 @@ optional = true
 # The carry parser follows the engine itself (src/carry.rs); this generic parser is
 # only the independent oracle that tests compare against.
 [dev-dependencies]
+infraternal-test-support.workspace = true
 vte.workspace = true
 
 # The old engines are retained only for reproducible comparison measurements.

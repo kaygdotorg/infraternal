@@ -78,7 +78,16 @@ export function createNav(cx: Ctx): Nav {
     state.snapIdx = idx;
     return { cx: left + st.view / 2, cy: st.cy, z: st.z };
   };
-  const applyCanvasLock = (on: boolean): void => { state.canvasLock = on; paintLock(); };
+  /**
+   * Sets the canvas lock and redraws everything that shows it: the lock controls and the top pill, which reads "All views"
+   * while the canvas is free. The pill cannot wait for the camera: a view with one stop that is already framed (a large
+   * Mesh) locks without any change of detail that would repaint it (#649).
+   */
+  const applyCanvasLock = (on: boolean): void => {
+    state.canvasLock = on;
+    paintLock();
+    cx.pill.paint();
+  };
   const goStop = (c: ViewRec, i: number, instant = false, band?: number): void => { camera.flyTo(() => snapCam(c, i, band), instant); };
   const overviewCam = (): Cam => {
     const frames = [...views.values()].map(cx.view.frameOf);
@@ -93,7 +102,6 @@ export function createNav(cx: Ctx): Nav {
     state.currentView = id;
     // A graph too big to snap node by node opens fitted whole and free: zoom into a cluster from there.
     applyCanvasLock(!isFreeView(c.view));
-    cx.pill.paint();
     goStop(c, 0, instant);
   };
   let settleTimer = 0;
@@ -117,7 +125,7 @@ export function createNav(cx: Ctx): Nav {
         return;
       }
       if (c.view.layout !== "tiled") { flyView(c.view.id, instant); return; }
-      state.currentView = c.view.id; applyCanvasLock(true); cx.pill.paint();
+      state.currentView = c.view.id; applyCanvasLock(true);
       const colEl = rec.card.root.parentElement as HTMLElement;
       const cols = columnEls(c.colsEl);
       let left = 0;
