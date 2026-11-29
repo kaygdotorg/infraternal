@@ -931,9 +931,10 @@ impl PeerState {
                 let Some(id) = links[index] else {
                     return false;
                 };
-                if self.failed_quic == Some(index) {
-                    self.failed_quic = None;
-                }
+                // The pair left its TCP standby by the measured rule: the failure mark only
+                // ever meant "this standby carries for a failed QUIC link". Kept, it would hold
+                // probe rounds at one per second on the new path for good (J1419 P2-1).
+                self.failed_quic = None;
                 *active = Some((index, id));
                 if let Some(direct) = direct.as_mut() {
                     direct.on = false;
@@ -941,6 +942,8 @@ impl PeerState {
                 true
             }
             Some(Path::Direct) => {
+                // As above: on the direct path no QUIC link is failed over (J1419 P2-1).
+                self.failed_quic = None;
                 *active = None;
                 if let Some(direct) = direct.as_mut() {
                     direct.on = true;
@@ -2975,6 +2978,30 @@ mod tests {
                 "a cut at {cut:?} took {took:?}"
             );
         }
+    }
+
+    /// A failed-over pair that the measured rule moves to the direct path drops its QUIC
+    /// failure mark, so its probe rounds return to the settled interval (J1419 P2-1).
+    #[test]
+    fn leaving_the_standby_for_direct_clears_the_quic_failure_mark() {
+        let mut state = failed_over_at(Duration::from_secs(5))
+            .with_direct("127.0.0.1:51820".parse().unwrap(), false);
+        state.failed_quic = Some(0);
+        let mut moved = None;
+        for second in 6..=40 {
+            let now = Duration::from_secs(second);
+            // QUIC still loses every probe, so only the direct path can win.
+            state.rtt[0].record(now, PROBE_LOST);
+            state.rtt[1].record(now, Duration::from_millis(40));
+            state.record_direct(now, Duration::from_millis(10), false);
+            if state.choose(now) {
+                moved = Some(second);
+                break;
+            }
+        }
+        assert!(moved.is_some(), "the much faster direct path never won");
+        assert!(state.on_direct());
+        assert_eq!(state.failed_quic, None);
     }
 
     /// A QUIC slot whose TCP standby is up backs off to a minute, not five seconds, so a
