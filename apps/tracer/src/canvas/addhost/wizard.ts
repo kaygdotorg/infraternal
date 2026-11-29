@@ -40,6 +40,7 @@ import { ServiceError } from "./service";
 import { runUnlock } from "./authority-run.on-demand";
 import type { AddHostSink, DiscoveredHost, EnrolledHost, InstallCommand, ProvisioningService, SavedKey, ServerKey } from "./service";
 import { EASE_OUT } from "../../../../../packages/ui/src/motion";
+import { updatesSource } from "../updates/source";
 
 /** Trusted bootstrap boundaries use plain labels in the existing details disclosure. */
 const FAILED_STEP_LABELS: Record<NonNullable<FailureDetail["failed_step"]>, string> = {
@@ -388,10 +389,11 @@ export class Wizard {
     return `<div class="auth-command ah-local-command" role="group" aria-label="Join command"><code data-join-command></code><button class="icon-action" type="button" data-ah="copy-join-command" aria-label="Copy command">${swapIcon(CLIPBOARD)}</button></div>`;
   }
 
-  /** Copy only the public origin as a single literal shell argument. */
+  /** Use the server's channel and pass only its public origin as a literal argument. */
   private setMacJoinCommand(page: HTMLElement): void {
     const origin = location.origin.replaceAll("'", "'\\''");
-    const command = `curl -qfsSL --proto-redir =https https://infraternal.com/install | sh -s -- --channel edge --join '${origin}'`;
+    const channel = updatesSource()?.facts().channel === "edge" ? "edge" : "stable";
+    const command = `curl -qfsSL --proto-redir =https https://infraternal.com/install | sh -s -- --channel ${channel} --join '${origin}'`;
     page.querySelector<HTMLElement>("[data-join-command]")!.textContent = command;
     page.querySelector<HTMLButtonElement>("[data-ah='copy-join-command']")!.dataset.command = command;
   }
