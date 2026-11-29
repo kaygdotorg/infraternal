@@ -946,5 +946,26 @@ await checks.asyncTest("a capture app that does not answer is said so, and the w
     checks.equal(app.row(for: .screenRecording), .off)
 }
 
+await checks.asyncTest("after a repair that finished, a quit has nothing to undo") {
+    let command = try FakeCommand("""
+    case "$2" in
+    status) echo '\(statusLine(install: "user", helper: "stale", server: "https://w.example", agentRunning: true))' ;;
+    repair) echo '{"event":"helper_needed"}'; read answer
+      if [ -e "$here/fails" ]; then echo '{"event":"failed","code":"local_state","detail":null}'
+      else echo '{"event":"done","result":"repaired"}'; fi ;;
+    esac
+    """)
+    let mac = FakeMac(home: command.folder)
+    let app = model(command, mac)
+    await app.start()
+    await app.repair()
+    checks.equal(mac.calls, ["install-helper"])
+    checks.equal(app.hasQuitWork, false)
+    // A repair that stopped after the helper step keeps the cleanup for the quit.
+    try Data().write(to: command.folder.appendingPathComponent("fails"))
+    await app.repair()
+    checks.equal(app.hasQuitWork, true)
+}
+
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
 exit(checks.failed == 0 ? 0 : 1)

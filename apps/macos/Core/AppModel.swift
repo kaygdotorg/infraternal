@@ -375,6 +375,9 @@ final class AppModel: ObservableObject {
                 progress = "Repairing…"
             case let .failed(code, detail):
                 report(code, detail)
+            case .done:
+                // The helper now belongs to the install: a quit has nothing to undo.
+                installedHelper = false
             default:
                 break
             }
