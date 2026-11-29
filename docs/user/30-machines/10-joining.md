@@ -87,7 +87,7 @@ A phone or tablet that asks to join shows three **match words**. Approve it in a
 
 The approval page shows the device's name, its type, the account it joins and the match words. Approve only if the device shows the same words, then confirm with your passkey. A request lasts 10 minutes and can be approved once. A link without your passkey approves nothing. The server records every approval with who approved it, how the request was reached and which passkey signed it.
 
-After the approval the phone keeps its join, also across restarts. **Disconnect** and **Connect** turn the VPN off and on without a new approval. **Forget this device** erases the phone's key; joining again adds a new device, so remove the old one on the web. The phone says **Connected** only when another device has answered recently; otherwise it shows **Signed in · no peer path yet** and lists the address and last handshake of each device. The phone's certificate lasts 7 days. Automatic renewal is planned (#670).
+After the approval the phone keeps its join, also across restarts. **Disconnect** and **Connect** turn the VPN off and on without a new approval. **Forget this device** erases the phone's key; joining again adds a new device, so remove the old one on the web. The phone says **Connected** only when another device has answered recently; otherwise it shows **Signed in · no peer path yet** and lists the address and last handshake of each device. The phone's certificate lasts 7 days. After that, join again.
 
 ## Uninstall from this machine
 
