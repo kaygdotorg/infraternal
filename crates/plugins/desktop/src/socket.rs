@@ -13,13 +13,15 @@
 //! another process of the same user cannot connect first and learn the token.
 //!
 //! A helper that a rootless infraternal agent started in the person's own
-//! login ([`Peer::Launcher`], #615) admits only the process that launched it:
-//! the kernel's peer pid (the audit token's on macOS, `SO_PEERCRED`'s on
-//! Linux) must be the helper's parent, with the same uid. The same uid alone
-//! is not enough: any other program of that login could then drive a helper
-//! whose capture app the person granted Screen Recording and Accessibility.
-//! It too sends the agent's one-time token first, so the agent knows the
-//! socket it reached is the helper it started.
+//! login ([`Peer::Launcher`], #615) admits only the infraternal agent: the
+//! same uid, and then the client's code, read by the kernel's audit token for
+//! this connection, must be the infraternal agent signed by the helper's own
+//! signer ([`CallerCheck`]). The same uid alone is not enough (any other
+//! program of that login could drive a helper whose capture app the person
+//! granted Screen Recording and Accessibility), and neither is being the
+//! helper's parent: any program can start the helper (J1413). It too sends the
+//! agent's one-time token first, so the agent knows the socket it reached is
+//! the helper it started.
 use std::{
     fs, io,
     os::unix::{
@@ -133,13 +135,13 @@ pub enum Peer {
     /// production helper never runs with it, because the same uid does not
     /// name one program (#615).
     SameUser,
-    /// The rootless infraternal agent that launched this helper in the
-    /// person's login: the peer must be the process with pid `launcher` (the
-    /// helper's parent) and this helper's uid, and it receives the token
-    /// bytes first.
+    /// The rootless infraternal agent that started this helper in the
+    /// person's login: the peer must have this helper's uid and pass
+    /// `caller` (the agent's code signature, on macOS), and it receives the
+    /// token bytes first.
     Launcher {
-        /// The parent's pid, read once at startup.
-        launcher: u32,
+        /// Checks the connected client's code identity.
+        caller: CallerCheck,
         /// The one-time token the agent wrote to the helper's standard input.
         token: [u8; 32],
     },
@@ -158,14 +160,14 @@ impl Peer {
     pub fn admit(&self, stream: &UnixStream) -> io::Result<()> {
         match self {
             Self::SameUser => admit(stream),
-            Self::Launcher { launcher, token } => {
+            Self::Launcher { caller, token } => {
                 admit(stream)?;
-                if peer_pid(stream)? != *launcher {
-                    return Err(io::Error::new(
+                caller(std::os::fd::AsFd::as_fd(stream)).map_err(|_| {
+                    io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "Only the infraternal agent that started the desktop helper may use it.",
-                    ));
-                }
+                        "Only the infraternal agent may use the desktop helper.",
+                    )
+                })?;
                 io::Write::write_all(&mut &*stream, token)
             }
             Self::Daemon(token) => {
@@ -175,6 +177,12 @@ impl Peer {
         }
     }
 }
+
+/// Checks the code identity of the client on a connected socket (for a
+/// launcher-bound helper: the infraternal agent's signature, read by audit
+/// token). `Err` refuses the client.
+pub type CallerCheck =
+    std::sync::Arc<dyn Fn(std::os::fd::BorrowedFd<'_>) -> io::Result<()> + Send + Sync>;
 
 /// The pid of the process on the other end of `stream`, as the kernel
 /// recorded it when the connection was made: the audit token's pid on macOS
@@ -261,19 +269,27 @@ mod tests {
             assert!(received.is_empty(), "the token reached a refused client");
         }
     }
-    /// A launcher-bound helper admits only the process that started it and
-    /// sends the token to it; any other process of the same user, here a
-    /// separate child that connects, is refused and reads nothing (#615).
+    /// A launcher-bound helper admits a client only when its caller check
+    /// passes, and only then sends the token; a refused client, here a
+    /// separate same-user process the check does not accept, reads nothing
+    /// (#615, J1413). The check stands in for the code-signature check a
+    /// macOS helper makes: it accepts only this test process, by peer pid.
     #[test]
-    fn launcher_peer_refuses_another_process_of_the_same_user() {
+    fn launcher_peer_refuses_a_client_its_caller_check_rejects() {
         use std::io::Read;
         let dir = nix::unistd::mkdtemp("/tmp/desktop-launcher-XXXXXX").unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.join("s");
         let listener = UnixListener::bind(&path).unwrap();
-        // The launcher is this test process: the expected parent pid.
+        let me = std::process::id();
         let peer = Peer::Launcher {
-            launcher: std::process::id(),
+            caller: std::sync::Arc::new(move |socket| {
+                if peer_pid(&socket)? == me {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                }
+            }),
             token: [9; 32],
         };
         // Another program of the same login connects and waits for bytes.
@@ -295,7 +311,7 @@ mod tests {
             .read_to_end(&mut leaked)
             .unwrap();
         other.wait().unwrap();
-        // The launcher itself is admitted and receives the token.
+        // A client the check accepts is admitted and receives the token.
         let mut own = UnixStream::connect(&path).unwrap();
         let (accepted, _) = listener.accept().unwrap();
         let admitted = peer.admit(&accepted);

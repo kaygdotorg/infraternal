@@ -8,9 +8,12 @@
 //! token from standard input (a pipe only the starting process wrote):
 //!
 //! - `--launcher-peer`: a rootless infraternal agent started this helper in
-//!   the person's login (#615). The helper admits only its parent process,
-//!   by the kernel's peer pid, and sends it the token before anything else.
-//!   Another program of the same login is refused.
+//!   the person's login (#615). The helper admits only a client whose code,
+//!   read by the kernel's audit token for the connection, is the infraternal
+//!   agent (`kayg.infraternal`) signed by this helper's own signer, and sends
+//!   it the token before anything else. Another program of the same login is
+//!   refused, also when it started the helper itself (J1413). An unsigned or
+//!   ad hoc helper has no signer to compare with and does not start.
 //! - `--daemon-peer`: a root infraternal agent started this helper as the
 //!   console user (D203 C2, #146). The helper admits only root as its client
 //!   and sends it the token first. It refuses to run as root itself: capture
@@ -201,22 +204,25 @@ fn daemon_peer() -> std::io::Result<infraternal_plugin_desktop::socket::Peer> {
 }
 
 /// The client policy for a helper a rootless infraternal agent started in the
-/// person's login (#615): reads the token from standard input and binds
-/// admission to the parent process, read before anything else can run. A
-/// helper whose parent already exited (adopted by launchd, pid 1) has no
-/// launcher left to serve and does not start.
+/// person's login (#615, J1413): reads the token from standard input and admits
+/// only the signed infraternal agent, by code signature on the connection's
+/// audit token. Being this helper's parent proves nothing, since any program
+/// can start it. Fails closed when this helper has no signing certificate.
 #[cfg(target_os = "macos")]
 fn launcher_peer() -> std::io::Result<infraternal_plugin_desktop::socket::Peer> {
     refuse_root()?;
-    let launcher = nix::unistd::getppid().as_raw().cast_unsigned();
     let token = read_token()?;
-    if launcher <= 1 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "The infraternal agent that started the desktop helper has exited.",
-        ));
-    }
-    Ok(infraternal_plugin_desktop::socket::Peer::Launcher { launcher, token })
+    let agent = infraternal_code_identity::PeerRequirement::for_identifier("kayg.infraternal")
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "This desktop helper is not signed, so it cannot check its client.",
+            )
+        })?;
+    Ok(infraternal_plugin_desktop::socket::Peer::Launcher {
+        caller: std::sync::Arc::new(move |socket| agent.verify(&socket)),
+        token,
+    })
 }
 
 /// Capture always runs as the person at the screen, never as root.
