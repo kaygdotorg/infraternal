@@ -31,8 +31,7 @@ ignored `ios/Generated` and `ios/Frameworks` directories.
 The app records `J1312_MEMORY` log entries from the extension's
 `TASK_VM_INFO.phys_footprint` at idle and through each join stage. Capture the
 Simulator log and run `scripts/ios/check-memory <log>`; the gate requires every
-phase and enforces the 20 MiB Q3 ceiling. A successful link screen includes
-the measured idle footprint, join peak, and control ping.
+phase and enforces the 20 MiB Q3 ceiling. These values appear only in the log.
 
 This is a Simulator spike. Device signing still needs the owner's Apple team
 identifier, a provisioning profile, and the Network Extension packet-tunnel

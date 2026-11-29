@@ -36,7 +36,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Watches the default network so a usable replacement need not wait for a keepalive timeout.
     private var pathMonitor: NWPathMonitor?
     /// The readable device label sent to the server for owner approval.
-    private var hostname = "iphone-simulator"
+    private var hostname = "iPhone"
 
     /// Starts a route-free tunnel fixture and creates the Simulator identity.
     override func startTunnel(

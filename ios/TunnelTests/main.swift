@@ -774,6 +774,22 @@ func aStartThatFallsBackHasFailed() async {
     report.expect(seen == [.waiting, .waiting, .failed], "verdicts \(seen)")
 }
 
+/// The suggested name is the device's own, in the characters the server accepts.
+func theDeviceSuggestsItsOwnName() async {
+    for (name, expected) in [
+        ("Ada\u{2019}s iPhone", "Adas-iPhone"),
+        ("Zo\u{00EB}'s  phone (work)", "Zoes-phone-work"),
+        ("iPhone", "iPhone"),
+        ("lab_phone-2.local", "lab_phone-2.local"),
+        ("\u{1F4F1}", "iPhone"),
+        ("", "iPhone"),
+    ] {
+        let suggested = DeviceName.suggested(from: name)
+        report.expect(suggested == expected, "\(name) became \(suggested), not \(expected)")
+    }
+    report.expect(DeviceName.suggested(from: String(repeating: "a", count: 300)).count == 128, "too long")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -792,6 +808,7 @@ let tests: [(String, () async -> Void)] = [
     ("a half-open socket is cut off", aHalfOpenSocketIsCutOff),
     ("a start not yet begun is not a failure", aStartNotYetBegunIsNotAFailure),
     ("a start that falls back has failed", aStartThatFallsBackHasFailed),
+    ("the device suggests its own name", theDeviceSuggestsItsOwnName),
     ("an unanswered clear asks for a reset", anUnansweredClearAsksForAReset),
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
     ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),
