@@ -454,5 +454,29 @@ await checks.asyncTest("a shell that never answers is stopped at the limit") {
     checks.expect(Date().timeIntervalSince(started) < 8, "took \(Date().timeIntervalSince(started)) s")
 }
 
+await checks.asyncTest("an uninstall shows everything the command says stays") {
+    let answer = #"""
+    {"ok":true,"message":"Removed infraternal from this machine.",
+     "next":["The server may still list this host. Select Remove."],
+     "data":{"server_retired":false,"remaining":["Left a file."],
+     "notes":["If your shell configuration includes this PATH line, remove it.\n  export PATH='/x':\"$PATH\"",
+              "macOS keeps permissions.\n  tccutil reset ScreenCapture com.infraternal.desktop.helper"]}}
+    """#.replacingOccurrences(of: "\n", with: " ")
+    let command = try FakeCommand("""
+    if [ "$1" = uninstall ]; then cat "$here/answer"; else echo '\(statusLine())'; fi
+    """)
+    try Data(answer.utf8).write(to: command.folder.appendingPathComponent("answer"))
+    let app = model(command, FakeMac(home: command.folder))
+    await app.uninstall()
+    checks.equal(command.calls.first, "uninstall --yes --json")
+    let shown = app.afterUninstall.joined(separator: "\n")
+    for part in [
+        "The server may still list this host.", "Left a file.", "export PATH='/x'",
+        "tccutil reset ScreenCapture com.infraternal.desktop.helper",
+    ] {
+        checks.expect(shown.contains(part), "missing: \(part)\n\(shown)")
+    }
+}
+
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
 exit(checks.failed == 0 ? 0 : 1)

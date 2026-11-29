@@ -112,11 +112,10 @@ final class BridgeRun: @unchecked Sendable {
 struct CommandAnswer: Decodable, Equatable {
     /// The part of `uninstall`'s data the app uses.
     struct Details: Decodable, Equatable {
-        /// Whether the server retired this host.
-        let serverRetired: Bool?
-
-        /// The command's own spelling of the field.
-        enum CodingKeys: String, CodingKey { case serverRetired = "server_retired" }
+        /// What the removal could not delete, as sentences.
+        let remaining: [String]?
+        /// What stays for the person to act on, as the command words it.
+        let notes: [String]?
     }
 
     /// Whether the command succeeded.

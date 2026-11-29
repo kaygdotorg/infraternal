@@ -351,15 +351,12 @@ final class AppModel: ObservableObject {
         try? link.removeIfOurs()
         if let host { defaults.removeObject(forKey: Key.name(host)) }
         defaults.set(false, forKey: Key.skipped)
-        var facts = ["infraternal was removed from this Mac."]
-        if answer.data?.serverRetired == false {
-            facts.append("The server may still list this Mac. Remove it in the server's machine list.")
-        }
-        facts.append(
-            "macOS keeps any Screen Recording and Accessibility permission for InfraternalCaptureHelper. "
-                + "Turn them off in System Settings > Privacy & Security."
-        )
-        afterUninstall = facts
+        // Every follow-up and note is shown as the command wrote it, so a command
+        // to run or a line to remove is never lost.
+        afterUninstall = ["infraternal was removed from this Mac."]
+            + (answer.next ?? [])
+            + (answer.data?.remaining ?? [])
+            + (answer.data?.notes ?? [])
         await refresh()
         screen = .server
     }

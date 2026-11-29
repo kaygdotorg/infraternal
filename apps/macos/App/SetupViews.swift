@@ -21,6 +21,8 @@ struct ServerStep: View {
                         .font(TypeRole.label)
                         .foregroundStyle(Ink.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                        // The commands in these notes can be selected and copied.
+                        .textSelection(.enabled)
                 }
                 FlowField(
                     label: "Server address",
