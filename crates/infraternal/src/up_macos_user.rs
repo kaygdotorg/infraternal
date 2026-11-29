@@ -465,9 +465,11 @@ fn installer_already_joined(
         }
         #[cfg(feature = "desktop")]
         if let Some(artifacts) = super::macos::desktop_artifacts(executable)? {
-            return Ok(install_check::installed_executable(&paths.desktop_helper, uid)
-                && install_check::same_bytes(&paths.desktop_helper, &artifacts.helper)
-                && install_check::same_tree(&paths.capture_app, &artifacts.app, uid));
+            return Ok(
+                install_check::installed_executable(&paths.desktop_helper, uid)
+                    && install_check::same_bytes(&paths.desktop_helper, &artifacts.helper)
+                    && install_check::same_tree(&paths.capture_app, &artifacts.app, uid),
+            );
         }
         Ok(false)
     };
