@@ -73,6 +73,20 @@ infraternal up --system https://infra.example.org
 
 Root mode asks for `sudo` once and installs a system `LaunchDaemon` instead of a per-user `LaunchAgent`.
 
+## Approving a phone or tablet
+
+> [!NOTE] What works today
+> **Works:** test builds of the iPhone app join the mesh after the owner approves them.
+> **Planned:** the same match words in `infraternal up` on a machine and on a Mac; approval by administrators.
+
+A phone or tablet that asks to join shows three **match words**. Approve it in any of these ways, signed in as the server's owner:
+
+- tap **Approve on this device** if your passkey is on it;
+- send it with **Share approval link**, or scan its **QR code**, and open the link on a device that has your passkey;
+- open its line in your **Inbox** on the web and choose **Review**.
+
+The approval page shows the device's name, its type, the account it joins and the match words. Approve only if the device shows the same words, then confirm with your passkey. A request lasts 10 minutes and can be approved once. A link without your passkey approves nothing. The server records every approval with who approved it, how the request was reached and which passkey signed it.
+
 ## Uninstall from this machine
 
 ```sh

@@ -90,3 +90,40 @@ test("a malformed code is refused before any request", async () => {
 test("the short fingerprint is the first sixteen characters in groups of four", () => {
   expect(shortFingerprint(FINGERPRINT)).toBe("AbCd EfGh IjKl MnOp");
 });
+
+const phone = { kind: "join_machine", hostname: "iphone", mode: "device", key_fingerprint: FINGERPRINT, match_words: ["unit", "shock", "unhappy"], account: "Fixture owner" };
+const ENTRY = "E".repeat(43);
+
+test("a phone is read with its words and account, by its code or by its waiting-list entry", async () => {
+  const expected = { kind: "join_machine", hostname: "iphone", mode: "device", keyFingerprint: FINGERPRINT, matchWords: ["unit", "shock", "unhappy"], account: "Fixture owner" } as const;
+  let seen = server(phone);
+  expect(await inspectDeviceApproval(CODE, "join_machine")).toEqual({ ...expected, matchWords: [...expected.matchWords] });
+  expect(seen).toEqual([{ url: "/auth/device-inspect", body: { code: CODE } }]);
+  seen = server(phone);
+  expect(await inspectDeviceApproval(ENTRY, "join_machine", true)).toEqual({ ...expected, matchWords: [...expected.matchWords] });
+  expect(seen).toEqual([{ url: "/auth/device-inspect", body: { request: ENTRY } }]);
+});
+
+test("a phone answer without its words or account, and a machine behind a waiting-list entry, are refused", async () => {
+  for (const bad of [
+    { ...phone, match_words: ["unit", "shock"] },
+    { ...phone, match_words: ["unit", "shock", "Unhappy"] },
+    { ...phone, match_words: ["unit", "shock", "two words"] },
+    { ...phone, match_words: undefined },
+    { ...phone, account: "" },
+    { ...phone, account: "evil\u202ename" },
+  ]) {
+    server(bad);
+    await expect(inspectDeviceApproval(CODE, "join_machine")).rejects.toBeInstanceOf(AuthError);
+  }
+  server(join);
+  await expect(inspectDeviceApproval(ENTRY, "join_machine", true)).rejects.toBeInstanceOf(AuthError);
+});
+
+test("a code is never taken for an entry, nor an entry for a code, and neither reaches the server", async () => {
+  const seen = server(phone);
+  await expect(inspectDeviceApproval(CODE, "join_machine", true)).rejects.toBeInstanceOf(AuthError);
+  await expect(inspectDeviceApproval(ENTRY, "join_machine")).rejects.toBeInstanceOf(AuthError);
+  await expect(approveDeviceApproval(ENTRY, "join_machine")).rejects.toBeInstanceOf(AuthError);
+  expect(seen).toEqual([]);
+});
