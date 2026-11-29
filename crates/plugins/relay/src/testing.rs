@@ -9,7 +9,9 @@ use crate::{tls::Credentials, wire::HostId};
 use openssl::{
     asn1::Asn1Time,
     bn::BigNum,
+    ec::{EcGroup, EcKey},
     hash::MessageDigest,
+    nid::Nid,
     pkey::{PKey, Private},
     x509::{
         X509, X509NameBuilder,
@@ -30,6 +32,8 @@ pub struct Authority {
 pub enum Purpose<'a> {
     /// An enrolled host: client purpose, one host URI.
     Host(HostId),
+    /// An enrolled device: the same host URI and client purpose with a P-256 key.
+    Device(HostId),
     /// A relay: server purpose, this DNS name and a relay URI (D402 Q3).
     Relay(&'a str),
     /// A plain server leaf (the leg-B kind): server purpose, this DNS name, no relay URI.
@@ -95,10 +99,15 @@ impl Authority {
         )
     }
 
-    /// Sign one leaf for `purpose` with a fresh Ed25519 key.
+    /// Sign one leaf for `purpose` with a fresh key of the right type.
     fn leaf(&mut self, purpose: Purpose<'_>) -> (X509, PKey<Private>) {
         self.serial += 1;
-        let key = PKey::generate_ed25519().unwrap();
+        let key = if matches!(purpose, Purpose::Device(_)) {
+            let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+            PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+        } else {
+            PKey::generate_ed25519().unwrap()
+        };
         let mut name = X509NameBuilder::new().unwrap();
         name.append_entry_by_text("CN", "relay test leaf").unwrap();
         let mut cert = X509::builder().unwrap();
@@ -130,7 +139,7 @@ impl Authority {
         .unwrap();
         let context = cert.x509v3_context(Some(&self.certificate), None);
         let (usage, san) = match purpose {
-            Purpose::Host(host) => (
+            Purpose::Host(host) | Purpose::Device(host) => (
                 ExtendedKeyUsage::new().client_auth().build().unwrap(),
                 SubjectAlternativeName::new()
                     .uri(&format!("urn:infraternal:host:{host}"))
