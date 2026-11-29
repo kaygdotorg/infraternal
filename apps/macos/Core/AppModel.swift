@@ -45,7 +45,12 @@ final class AppModel: ObservableObject {
     /// The latest status read.
     @Published private(set) var status: MacStatus?
     /// What went wrong, shown above the primary button.
-    @Published var message: String?
+    @Published var message: String? {
+        didSet { statusFailed = false }
+    }
+    /// Set while `message` reports a status read that failed, which the next good
+    /// read answers. Any other message clears it.
+    private var statusFailed = false
     /// Words for the work in progress; `nil` when idle.
     @Published private(set) var progress: String?
     /// The approval being waited for.
@@ -128,8 +133,11 @@ final class AppModel: ObservableObject {
         if let read {
             status = read
             if let joined = read.server { server = joined }
-        } else {
+            if statusFailed { message = nil }
+        } else if message == nil || statusFailed {
+            // An action's own error is not replaced by a failed read.
             message = failure ?? Words.failure(code: "bundle", detail: nil, server: server)
+            statusFailed = true
         }
         linkState = link.state()
     }

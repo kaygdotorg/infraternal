@@ -30,6 +30,18 @@ final class Checks {
         }
     }
 
+    /// A test that awaits the app model.
+    @MainActor
+    func asyncTest(_ name: String, _ body: @MainActor () async throws -> Void) async {
+        current = name
+        do {
+            try await body()
+        } catch {
+            failed += 1
+            print("FAIL \(name): \(error)")
+        }
+    }
+
     func equal<T: Equatable>(_ left: T, _ right: T, line: Int = #line) {
         expect(left == right, "\(left) != \(right)", line: line)
     }
@@ -284,6 +296,26 @@ checks.test("the PATH check finds the link, its absence and an earlier command")
     checks.equal(link.reach(path: "/usr/bin:\(link.directory.path)"), .found)
     checks.equal(link.reach(path: "/usr/bin:/bin"), .notOnPath)
     checks.equal(link.reach(path: "\(other.path):\(link.directory.path)"), .shadowed(command.path))
+}
+
+await checks.asyncTest("a status read that works again clears its own error") {
+    let command = try FakeCommand("""
+    if [ -e "$here/ok" ]; then echo '\(statusLine())'
+    else : > "$here/ok"; echo '{"event":"failed","code":"local_state","detail":null}'; fi
+    """)
+    let app = model(command, FakeMac(home: command.folder))
+    await app.refresh()
+    checks.expect(app.message != nil, "the failed read is shown")
+    await app.refresh()
+    checks.equal(app.message, nil)
+}
+
+await checks.asyncTest("a good status read keeps the error of an action") {
+    let command = try FakeCommand("echo '\(statusLine())'")
+    let app = model(command, FakeMac(home: command.folder))
+    app.message = "An action failed."
+    await app.refresh()
+    checks.equal(app.message, "An action failed.")
 }
 
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")

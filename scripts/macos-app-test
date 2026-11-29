@@ -13,7 +13,7 @@ out="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-app-test.XXXXXX")"
 trap 'rm -rf -- "$out"' EXIT
 core=("$repo"/apps/macos/Core/*.swift "$repo/ios/Shared/DeviceName.swift")
 /usr/bin/xcrun --sdk macosx swiftc -swift-version 5 -o "$out/app-tests" \
-    "${core[@]}" "$repo/apps/macos/Tests/main.swift"
+    "${core[@]}" "$repo"/apps/macos/Tests/*.swift
 "$out/app-tests"
 /usr/bin/xcrun --sdk macosx swiftc -swift-version 5 -typecheck -parse-as-library \
     -target arm64-apple-macos14.0 "${core[@]}" "$repo"/apps/macos/Shared/*.swift "$repo"/apps/macos/App/*.swift
