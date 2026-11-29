@@ -75,9 +75,30 @@ fn a_dumb_terminal_gets_neither_colour_nor_marks() {
         "TERM=dumb got ANSI escapes: {text:?}"
     );
     assert!(
-        !text.contains(['●', '○', '✕']),
+        !text.contains(['✓', '✗', '●', '…']),
         "TERM=dumb got marks: {text:?}"
     );
+}
+
+/// A non-empty `NO_COLOR` uses plain ASCII on a real UTF-8 terminal.
+#[test]
+fn no_color_disables_state_marks_and_unicode_frames() {
+    let home = home("no-color-style");
+    let Some(text) = on_terminal(
+        &home,
+        &[
+            ("TERM", "xterm-256color"),
+            ("LC_ALL", "C.UTF-8"),
+            ("NO_COLOR", "1"),
+            ("COLUMNS", "80"),
+        ],
+        &["status"],
+    ) else {
+        return;
+    };
+    assert!(!text.contains('\u{1b}'), "NO_COLOR got ANSI: {text:?}");
+    assert!(!text.contains(['✓', '✗', '●', '…', '→']), "NO_COLOR got glyphs: {text:?}");
+    assert!(!text.contains(['┌', '│', '└', '─']), "NO_COLOR got a frame: {text:?}");
 }
 
 #[test]

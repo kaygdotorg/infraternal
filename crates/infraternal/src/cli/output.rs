@@ -12,6 +12,12 @@
 use std::{
     io::{self, IsTerminal, Write},
     process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use infraternal_plugin_api::present;
@@ -213,22 +219,24 @@ impl CommandState {
         )
     }
 
-    /// One mark per state, shown only on a terminal and always beside a word.
-    const fn mark(self) -> &'static str {
+    /// Select the shared mark for this state.
+    const fn glyph(self) -> present::Glyph {
         match self {
-            Self::Ready | Self::Running => "●",
-            Self::Stopped => "○",
-            Self::Pending | Self::Unavailable | Self::Unknown => "!",
-            Self::Refused | Self::Failed | Self::Restarting => "✕",
+            Self::Ready => present::Glyph::Done,
+            Self::Running | Self::Stopped | Self::Unavailable | Self::Unknown => {
+                present::Glyph::State
+            }
+            Self::Pending => present::Glyph::Waiting,
+            Self::Refused | Self::Failed | Self::Restarting => present::Glyph::Failed,
         }
     }
 
-    const fn color(self) -> &'static str {
+    const fn tone(self) -> present::Tone {
         match self {
-            Self::Ready | Self::Running => "\u{1b}[32m",
-            Self::Stopped | Self::Unknown => "\u{1b}[36m",
-            Self::Pending | Self::Unavailable => "\u{1b}[33m",
-            Self::Refused | Self::Failed | Self::Restarting => "\u{1b}[31m",
+            Self::Ready | Self::Running => present::Tone::Good,
+            Self::Stopped | Self::Unknown => present::Tone::Idle,
+            Self::Pending | Self::Unavailable => present::Tone::Attention,
+            Self::Refused | Self::Failed | Self::Restarting => present::Tone::Failure,
         }
     }
 }
@@ -334,20 +342,20 @@ pub struct RenderOptions {
     pub terminal: bool,
     /// Whether ANSI color is allowed.
     pub color: bool,
+    /// Whether semantic state marks use truecolor accents.
+    pub truecolor: bool,
+    /// Whether visible HTTP URLs can use OSC 8 links.
+    pub hyperlinks: bool,
     /// Maximum rendered line width in terminal columns.
     pub width: usize,
 }
 
 impl RenderOptions {
-    /// Width comes from the terminal, then `$COLUMNS`, then 80.
-    ///
-    /// A dumb terminal (`TERM=dumb`, as in an editor's shell buffer) cannot show escapes or the
-    /// state marks, so it is treated like a pipe. Colour is also off when `NO_COLOR` is set to a
-    /// non-empty value; an empty one is ignored, which is what the convention says and what the
-    /// parser's own messages already do, so the two halves of the binary agree.
+    /// Width comes from the terminal, then `$COLUMNS`, then 80. The shared output style turns off
+    /// Unicode and color for pipes, dumb terminals, non-UTF-8 locales, and non-empty `NO_COLOR`.
     #[must_use]
     pub fn detect(terminal: bool) -> Self {
-        let interactive = present::interactive(terminal);
+        let style = present::OutputStyle::detect(terminal);
         let width = infraternal_shim::stdout_columns()
             .map(usize::from)
             .or_else(|| {
@@ -357,8 +365,10 @@ impl RenderOptions {
             })
             .unwrap_or(80);
         Self {
-            terminal: present::supports_unicode(terminal),
-            color: interactive && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
+            terminal: style.unicode,
+            color: style.color,
+            truecolor: style.truecolor,
+            hyperlinks: style.hyperlinks,
             width,
         }
     }
@@ -367,6 +377,72 @@ impl RenderOptions {
     #[must_use]
     pub fn usable_width(self) -> usize {
         self.width.clamp(MIN_WIDTH, MAX_WIDTH)
+    }
+}
+
+/// A delayed progress line for a long command. It writes only to terminal stderr.
+pub struct Progress {
+    /// Signals the renderer thread to stop and clear its line.
+    stop: Arc<AtomicBool>,
+    /// The optional renderer thread; absent when this output mode has no progress display.
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Progress {
+    /// Start the shared spinner after a short step has had time to finish.
+    #[must_use]
+    pub fn start(
+        label: impl Into<String>,
+        style: present::OutputStyle,
+        tone: present::Tone,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        if !style.progress {
+            return Self { stop, worker: None };
+        }
+        let displayed = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread_displayed = Arc::clone(&displayed);
+        let label = label.into();
+        let worker = thread::Builder::new()
+            .name("cli-progress".to_owned())
+            .spawn(move || {
+                // Drop can wake this park, so a short step does not wait for the display delay.
+                thread::park_timeout(Duration::from_millis(300));
+                let mut frame = 0;
+                loop {
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread_displayed.store(true, Ordering::Release);
+                    let mark = present::spinner_frame(frame);
+                    let color = present::color_prefix(tone, style.truecolor);
+                    let mut stderr = io::stderr().lock();
+                    let _ = write!(stderr, "\r\u{1b}[2K{color}{mark}\u{1b}[0m {label}");
+                    let _ = stderr.flush();
+                    drop(stderr);
+                    frame += 1;
+                    thread::park_timeout(Duration::from_millis(100));
+                }
+                if thread_displayed.load(Ordering::Acquire) {
+                    let mut stderr = io::stderr().lock();
+                    let _ = write!(stderr, "\r\u{1b}[2K\n");
+                    let _ = stderr.flush();
+                }
+            })
+            .ok();
+        Self { stop, worker }
+    }
+}
+
+impl Drop for Progress {
+    /// Stop and join the spinner before the command prints its final result.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
     }
 }
 
@@ -395,27 +471,24 @@ pub fn render_pretty<T: Serialize>(
     let mut sections: Vec<String> = Vec::new();
 
     let message = result.text_message.as_deref().unwrap_or(&result.message);
-    let headline = if options.terminal || options.color {
-        let mark = if options.terminal {
-            result.state.mark()
-        } else {
-            "*"
-        };
-        let mark = if options.color {
-            format!("{}{mark}\u{1b}[0m", result.state.color())
-        } else {
-            mark.to_owned()
-        };
-        // The mark and its space take two columns.
-        let mut lines = present::wrap(message, width.saturating_sub(2));
-        lines[0] = format!("{mark} {}", lines[0]);
-        for line in lines.iter_mut().skip(1) {
+    let mark = present::glyph(result.state.glyph(), options.terminal);
+    let mark = if options.color && !mark.is_empty() {
+        format!(
+            "{}{mark}\u{1b}[0m",
+            present::color_prefix(result.state.tone(), options.truecolor)
+        )
+    } else {
+        mark.to_owned()
+    };
+    let indent = if mark.is_empty() { 0 } else { 2 };
+    let mut headline_lines = present::wrap(message, width.saturating_sub(indent));
+    if !mark.is_empty() {
+        headline_lines[0] = format!("{mark} {}", headline_lines[0]);
+        for line in headline_lines.iter_mut().skip(1) {
             line.insert_str(0, "  ");
         }
-        lines.join("\n") + "\n"
-    } else {
-        present::wrap(message, width).join("\n") + "\n"
-    };
+    }
+    let headline = headline_lines.join("\n") + "\n";
     sections.push(headline);
 
     if let Some(body) = &result.body {
@@ -446,14 +519,15 @@ pub fn render_pretty<T: Serialize>(
                 }
             })
             .collect();
-        sections.push(present::bullets(&items, 0, width, options.terminal));
+        sections.push(present::next_steps(&items, 0, width, options.terminal));
     }
-    Ok(sections
+    let output = sections
         .iter()
         .map(|section| section.trim_end_matches('\n'))
         .collect::<Vec<_>>()
         .join("\n\n")
-        + "\n")
+        + "\n";
+    Ok(present::hyperlink_urls(&output, options.hyperlinks))
 }
 
 /// Text for results that have no hand-made body: values in `data`, shown as short aligned blocks.
@@ -509,7 +583,12 @@ fn render_data(data: &serde_json::Value, options: RenderOptions) -> Vec<String> 
                     .filter(|item| !is_empty_value(item))
                     .map(scalar_text)
                     .collect();
-                block.push_str(&present::bullets(&items, indent, width, options.terminal));
+                block.push_str(&present::next_steps(
+                    &items,
+                    indent,
+                    width,
+                    options.terminal,
+                ));
             }
         } else if let Some(nested) = value.as_object() {
             let rows: Vec<(String, String)> = nested
@@ -720,6 +799,8 @@ mod tests {
     const PLAIN: RenderOptions = RenderOptions {
         terminal: false,
         color: false,
+        truecolor: false,
+        hyperlinks: false,
         width: 80,
     };
 
@@ -752,7 +833,7 @@ mod tests {
                 "  NAME    STATE\n",
                 "  server  running\n",
                 "  mesh    stopped\n\n",
-                "- Run infraternal mesh up\n"
+                "-> Run infraternal mesh up\n"
             )
         );
     }
@@ -769,30 +850,105 @@ mod tests {
             RenderOptions {
                 terminal: true,
                 color: true,
+                truecolor: false,
+                hyperlinks: false,
                 width: 52,
             },
         )
         .expect("render status");
         assert!(
             output.starts_with(
-                "\u{1b}[32m●\u{1b}[0m This sentence is deliberately long enough to wrap\n  across"
+                "\u{1b}[32m✓\u{1b}[0m This sentence is deliberately long enough to wrap\n  across"
             ),
             "{output:?}"
         );
         assert!(output.contains("│ server  running │"), "{output:?}");
-        // The mark stays with NO_COLOR; plain output has neither mark nor colour.
-        let marked = render_pretty(
+        // NO_COLOR uses the approved ASCII fallback and keeps the state word.
+        let unstyled = render_pretty(
             &result,
             RenderOptions {
-                terminal: true,
+                terminal: false,
                 color: false,
+                truecolor: false,
+                hyperlinks: false,
                 width: 80,
             },
         )
         .expect("render status");
-        assert!(marked.starts_with("● This sentence"), "{marked:?}");
-        assert!(!marked.contains('\u{1b}'), "{marked:?}");
-        assert!(!render_pretty(&result, PLAIN).expect("plain").contains('●'));
+        assert!(unstyled.starts_with("This sentence"), "{unstyled:?}");
+        assert!(
+            !unstyled.contains(['✓', '✗', '●', '…', '→', '\u{1b}']),
+            "{unstyled:?}"
+        );
+    }
+
+    /// Failed and waiting results use the two other shared state marks.
+    #[test]
+    fn failure_and_waiting_states_use_the_shared_marks() {
+        let failed = CommandResult::new(
+            "mesh peers",
+            CommandState::Failed,
+            "The peer list could not be read.",
+            json!({}),
+        );
+        let pending = CommandResult::new(
+            "up",
+            CommandState::Pending,
+            "Waiting for device approval.",
+            json!({}),
+        );
+        let terminal = RenderOptions {
+            terminal: true,
+            color: false,
+            truecolor: false,
+            hyperlinks: false,
+            width: 80,
+        };
+        assert!(
+            render_pretty(&failed, terminal)
+                .expect("render failure")
+                .starts_with("✗ The peer list")
+        );
+        assert!(
+            render_pretty(&pending, terminal)
+                .expect("render waiting")
+                .starts_with("… Waiting for device approval.")
+        );
+    }
+
+    /// A capable terminal gets OSC 8 links and truecolor without changing visible text.
+    #[test]
+    fn terminal_output_links_urls_and_uses_truecolor_accents() {
+        let result = CommandResult::new(
+            "up",
+            CommandState::Ready,
+            "Open https://test.ssh.kayg.org/join to continue.",
+            serde_json::Value::Null,
+        );
+        let output = render_pretty(
+            &result,
+            RenderOptions {
+                terminal: true,
+                color: true,
+                truecolor: true,
+                hyperlinks: true,
+                width: 80,
+            },
+        )
+        .expect("render linked result");
+        assert!(
+            output.starts_with("\u{1b}[38;2;74;222;128m✓\u{1b}[0m"),
+            "{output:?}"
+        );
+        assert!(
+            output.contains(
+                "\u{1b}]8;;https://test.ssh.kayg.org/join\u{1b}\\https://test.ssh.kayg.org/join\u{1b}]8;;\u{1b}\\"
+            ),
+            "{output:?}"
+        );
+        assert!(output.contains("Open "));
+        assert!(output.contains("https://test.ssh.kayg.org/join"));
+        assert!(output.contains(" to continue."));
     }
 
     /// A refusal includes its reason and a way to recover.
@@ -811,7 +967,7 @@ mod tests {
             concat!(
                 "The infraternal agent on this machine is not answering.\n\n",
                 "Details  No socket in the runtime directory.\n\n",
-                "- Run infraternal agent run\n"
+                "-> Run infraternal agent run\n"
             )
         );
     }

@@ -216,6 +216,8 @@ mod tests {
             RenderOptions {
                 terminal: false,
                 color: false,
+                truecolor: false,
+                hyperlinks: false,
                 width: 100,
             },
         )
@@ -243,6 +245,8 @@ mod tests {
             RenderOptions {
                 terminal: false,
                 color: false,
+                truecolor: false,
+                hyperlinks: false,
                 width: 120,
             },
         )

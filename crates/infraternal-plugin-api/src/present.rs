@@ -8,6 +8,7 @@
 //! Raw values (byte counts, epoch times) belong in `--json`; people get the units here.
 
 use serde_json::Value;
+use std::ffi::{OsStr, OsString};
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr};
 
 /// How the answer reads at a glance; the CLI maps it to a state word and a mark.
@@ -19,6 +20,8 @@ pub enum Tone {
     Idle,
     /// Needs a person to do something.
     Attention,
+    /// The request failed or was refused.
+    Failure,
 }
 
 /// What a plugin hands the CLI for one reply: the one-line answer, the aligned detail,
@@ -46,6 +49,264 @@ const RESET: &str = "\u{1b}[0m";
 const MIN_COLUMN: usize = 6;
 /// Blank columns between two table columns, and between a label and its value in `pairs`.
 const GAP: usize = 2;
+
+/// The five marks shared by every human-readable CLI result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Glyph {
+    /// A requested action finished.
+    Done,
+    /// An action failed or was refused.
+    Failed,
+    /// A service or component has a state to report.
+    State,
+    /// A person or another step must complete work.
+    Waiting,
+    /// An action the person can take next.
+    Next,
+}
+
+/// Terminal environment values used to decide which output features are safe.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TerminalEnvironment {
+    /// `TERM` identifies the terminal family and disables styling when absent or dumb.
+    pub(crate) term: Option<OsString>,
+    /// A non-empty value disables color and all optional terminal features.
+    pub(crate) no_color: Option<OsString>,
+    /// The effective locale controls whether Unicode glyphs are safe.
+    pub(crate) locale: Option<OsString>,
+    /// `COLORTERM` advertises truecolor support in some terminals.
+    pub(crate) color_term: Option<OsString>,
+    /// CI output omits progress, links, and truecolor accents.
+    pub(crate) ci: Option<OsString>,
+    /// The terminal program name can advertise OSC 8 support.
+    pub(crate) term_program: Option<OsString>,
+    /// VTE terminals support OSC 8 from version 0.50.
+    pub(crate) vte_version: Option<OsString>,
+    /// Windows Terminal identifies itself with `WT_SESSION`.
+    pub(crate) wt_session: Option<OsString>,
+    /// DomTerm identifies its own hyperlink support.
+    pub(crate) domterm: Option<OsString>,
+    /// Konsole identifies its version in the shell environment.
+    pub(crate) konsole_version: Option<OsString>,
+    /// Whether a terminal multiplexer is active around the terminal.
+    pub(crate) multiplexer: bool,
+}
+
+impl TerminalEnvironment {
+    /// Read the process environment once for one output stream.
+    fn detect() -> Self {
+        let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .find(|value| !value.is_empty());
+        let term = std::env::var_os("TERM");
+        let terminal_name = term.as_deref().map(OsStr::to_string_lossy);
+        let multiplexer = ["TMUX", "STY", "ZELLIJ"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .any(|value| !value.is_empty())
+            || terminal_name
+                .is_some_and(|value| value.starts_with("screen") || value.starts_with("tmux"));
+        Self {
+            term,
+            no_color: std::env::var_os("NO_COLOR"),
+            locale,
+            color_term: std::env::var_os("COLORTERM"),
+            ci: std::env::var_os("CI"),
+            term_program: std::env::var_os("TERM_PROGRAM"),
+            vte_version: std::env::var_os("VTE_VERSION"),
+            wt_session: std::env::var_os("WT_SESSION"),
+            domterm: std::env::var_os("DOMTERM"),
+            konsole_version: std::env::var_os("KONSOLE_VERSION"),
+            multiplexer,
+        }
+    }
+}
+
+/// Terminal styling allowed by the output destination and its environment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutputStyle {
+    /// Whether the approved UTF-8 symbols and table frames can be shown.
+    pub unicode: bool,
+    /// Whether semantic ANSI color can be shown on state symbols.
+    pub color: bool,
+    /// Whether truecolor accents are supported outside CI.
+    pub truecolor: bool,
+    /// Whether the terminal is known to support OSC 8 hyperlinks.
+    pub hyperlinks: bool,
+    /// Whether a live progress display may run on terminal stderr.
+    pub progress: bool,
+}
+
+impl OutputStyle {
+    /// Detect styling from this output stream, `TERM`, `NO_COLOR`, and the effective locale.
+    #[must_use]
+    pub fn detect(is_terminal: bool) -> Self {
+        Self::from_environment(is_terminal, &TerminalEnvironment::detect())
+    }
+
+    /// Detect every feature from one environment snapshot and one output stream.
+    #[must_use]
+    pub(crate) fn from_environment(is_terminal: bool, environment: &TerminalEnvironment) -> Self {
+        let usable_term = environment
+            .term
+            .as_deref()
+            .is_some_and(|term| !term.is_empty() && term != "dumb");
+        let no_color = environment
+            .no_color
+            .as_deref()
+            .is_some_and(|value| !value.is_empty());
+        let utf8_locale = environment.locale.as_deref().is_some_and(|value| {
+            let locale = value.to_string_lossy().to_ascii_lowercase();
+            locale.contains("utf-8") || locale.contains("utf8")
+        });
+        let enabled = is_terminal && usable_term && utf8_locale && !no_color;
+        let ci = environment
+            .ci
+            .as_deref()
+            .is_some_and(|value| !value.is_empty());
+        let truecolor = enabled
+            && !ci
+            && environment.color_term.as_deref().is_some_and(|value| {
+                let value = value.to_string_lossy();
+                value.eq_ignore_ascii_case("truecolor") || value.eq_ignore_ascii_case("24bit")
+            });
+        let hyperlinks = enabled && !ci && supports_hyperlinks(environment);
+        Self {
+            unicode: enabled,
+            color: enabled,
+            truecolor,
+            hyperlinks,
+            progress: enabled && !ci,
+        }
+    }
+}
+
+/// Return whether known terminal markers identify OSC 8 support.
+fn supports_hyperlinks(environment: &TerminalEnvironment) -> bool {
+    if environment.multiplexer {
+        return false;
+    }
+    let program = environment
+        .term_program
+        .as_deref()
+        .map(OsStr::to_string_lossy);
+    let program_supports_links = program.is_some_and(|program| {
+        matches!(
+            program.as_ref(),
+            "Hyper" | "iTerm.app" | "terminology" | "WezTerm" | "vscode" | "Ghostty"
+        )
+    });
+    let term_supports_links = environment
+        .term
+        .as_deref()
+        .and_then(OsStr::to_str)
+        .is_some_and(|term| matches!(term, "xterm-kitty" | "xterm-ghostty" | "xterm-wezterm"));
+    let vte_supports_links = environment
+        .vte_version
+        .as_deref()
+        .and_then(|version| version.to_string_lossy().parse::<u32>().ok())
+        .is_some_and(|version| version >= 5000);
+    program_supports_links
+        || term_supports_links
+        || vte_supports_links
+        || environment
+            .wt_session
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        || environment
+            .domterm
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        || environment
+            .konsole_version
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+}
+
+/// Return one approved mark or its ASCII fallback.
+#[must_use]
+pub const fn glyph(mark: Glyph, unicode: bool) -> &'static str {
+    match (mark, unicode) {
+        (Glyph::Done, true) => "✓",
+        (Glyph::Failed, true) => "✗",
+        (Glyph::State, true) => "●",
+        (Glyph::Waiting, true) => "…",
+        (Glyph::Next, true) => "→",
+        (Glyph::Next, false) => "->",
+        (_, false) => "",
+    }
+}
+
+/// Return the ANSI color for a semantic accent, with a 16-color fallback.
+#[must_use]
+pub const fn color_prefix(tone: Tone, truecolor: bool) -> &'static str {
+    match (tone, truecolor) {
+        (Tone::Good, true) => "\u{1b}[38;2;74;222;128m",
+        (Tone::Idle, true) => "\u{1b}[38;2;56;189;248m",
+        (Tone::Attention, true) => "\u{1b}[38;2;251;191;36m",
+        (Tone::Failure, true) => "\u{1b}[38;2;251;113;133m",
+        (Tone::Good, false) => "\u{1b}[32m",
+        (Tone::Idle, false) => "\u{1b}[36m",
+        (Tone::Attention, false) => "\u{1b}[33m",
+        (Tone::Failure, false) => "\u{1b}[31m",
+    }
+}
+
+/// Return one frame from the shared Braille spinner sequence.
+#[must_use]
+pub const fn spinner_frame(frame: usize) -> &'static str {
+    match frame % 10 {
+        0 => "⠋",
+        1 => "⠙",
+        2 => "⠹",
+        3 => "⠸",
+        4 => "⠼",
+        5 => "⠴",
+        6 => "⠦",
+        7 => "⠧",
+        8 => "⠇",
+        _ => "⠏",
+    }
+}
+
+/// Add OSC 8 links to visible HTTP URLs without changing their visible text.
+#[must_use]
+pub fn hyperlink_urls(text: &str, enabled: bool) -> String {
+    if !enabled {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut start = 0;
+    for (index, character) in text.char_indices() {
+        if character.is_whitespace() {
+            output.push_str(&hyperlink_token(&text[start..index]));
+            output.push(character);
+            start = index + character.len_utf8();
+        }
+    }
+    output.push_str(&hyperlink_token(&text[start..]));
+    output
+}
+
+/// Link one safe URL token and leave sentence punctuation outside the link.
+fn hyperlink_token(token: &str) -> String {
+    let end = token.trim_end_matches(['.', ',', ';', ':', '!', '?']).len();
+    let (url, suffix) = token.split_at(end);
+    let safe = (url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() <= 2048
+        && url
+            .as_bytes()
+            .iter()
+            .all(|byte| (0x21..=0x7e).contains(byte))
+        && url
+            .split_once("://")
+            .is_some_and(|(_, authority)| !authority.is_empty());
+    if !safe {
+        return token.to_owned();
+    }
+    format!("\u{1b}]8;;{url}\u{1b}\\{url}\u{1b}]8;;\u{1b}\\{suffix}")
+}
 
 /// Render rows as an aligned table indented by `indent` columns and fitted to `width`.
 ///
@@ -258,32 +519,29 @@ pub fn interactive(is_terminal: bool) -> bool {
 /// Use terminal glyphs only when the effective locale declares UTF-8.
 #[must_use]
 pub fn supports_unicode(is_terminal: bool) -> bool {
-    interactive(is_terminal)
-        && ["LC_ALL", "LC_CTYPE", "LANG"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .find(|locale| !locale.is_empty())
-            .is_some_and(|locale| {
-                let locale = locale.to_string_lossy().to_ascii_lowercase();
-                locale.contains("utf-8") || locale.contains("utf8")
-            })
+    OutputStyle::detect(is_terminal).unicode
 }
 
-/// Put a list marker on each item's first line and align its continuations.
+/// Put a next-action arrow on each item's first line and align its continuations.
 #[must_use]
-pub fn bullets(items: &[String], indent: usize, width: usize, unicode: bool) -> String {
+pub fn next_steps(items: &[String], indent: usize, width: usize, unicode: bool) -> String {
     use std::fmt::Write as _;
 
-    let marker = if unicode { "•" } else { "-" };
+    let marker = glyph(Glyph::Next, unicode);
+    let marker_width = marker.width();
+    let prefix_width = marker_width + 1;
     let margin = " ".repeat(indent);
     let mut out = String::new();
     for item in items {
-        for (index, line) in wrap(item, width.saturating_sub(indent + 2))
+        for (index, line) in wrap(item, width.saturating_sub(indent + prefix_width))
             .iter()
             .enumerate()
         {
-            let prefix = if index == 0 { marker } else { " " };
-            let _ = writeln!(out, "{margin}{prefix} {line}");
+            if index == 0 {
+                let _ = writeln!(out, "{margin}{marker} {line}");
+            } else {
+                let _ = writeln!(out, "{margin}{}{line}", " ".repeat(prefix_width));
+            }
         }
     }
     out
@@ -394,7 +652,10 @@ pub fn age(seconds: u64) -> String {
 mod tests {
     //! Pins the output shared by the CLI and plugin presenters.
 
-    use super::{age, bullets, bytes, pairs, table, terminal_table, truncate, wrap};
+    use super::{
+        Glyph, OutputStyle, TerminalEnvironment, Tone, age, bytes, color_prefix, glyph,
+        hyperlink_urls, next_steps, pairs, spinner_frame, table, terminal_table, truncate, wrap,
+    };
 
     fn rows(items: &[&[&str]]) -> Vec<Vec<String>> {
         items
@@ -484,8 +745,144 @@ mod tests {
         let url = "https://server.example.org/#join=fake-code";
         assert_eq!(wrap(&format!("Open {url}"), 20), ["Open", url]);
         assert_eq!(
-            bullets(&["Run this command again".to_owned()], 0, 16, false),
-            "- Run this\n  command again\n"
+            next_steps(&["Run this command again".to_owned()], 0, 16, false),
+            "-> Run this\n   command again\n"
+        );
+        assert_eq!(
+            next_steps(&["Run this command again".to_owned()], 0, 16, true),
+            "→ Run this\n  command again\n"
+        );
+    }
+
+    /// One symbol table supplies every state and next-action mark, with a useful ASCII fallback.
+    #[test]
+    fn glyphs_have_one_utf8_set_and_one_ascii_fallback() {
+        assert_eq!(glyph(Glyph::Done, true), "✓");
+        assert_eq!(glyph(Glyph::Failed, true), "✗");
+        assert_eq!(glyph(Glyph::State, true), "●");
+        assert_eq!(glyph(Glyph::Waiting, true), "…");
+        assert_eq!(glyph(Glyph::Next, true), "→");
+        assert_eq!(glyph(Glyph::Done, false), "");
+        assert_eq!(glyph(Glyph::Failed, false), "");
+        assert_eq!(glyph(Glyph::State, false), "");
+        assert_eq!(glyph(Glyph::Waiting, false), "");
+        assert_eq!(glyph(Glyph::Next, false), "->");
+        assert_eq!(spinner_frame(0), "⠋");
+        assert_eq!(spinner_frame(10), "⠋");
+    }
+
+    /// The approved fallback applies to color and Unicode together.
+    #[test]
+    fn terminal_style_uses_utf8_only_for_a_suitable_tty() {
+        let terminal = TerminalEnvironment {
+            term: Some("xterm-256color".into()),
+            locale: Some("en_US.UTF-8".into()),
+            ..TerminalEnvironment::default()
+        };
+        let styled = OutputStyle::from_environment(true, &terminal);
+        assert_eq!(
+            styled,
+            OutputStyle {
+                unicode: true,
+                color: true,
+                truecolor: false,
+                hyperlinks: false,
+                progress: true,
+            }
+        );
+
+        let mut no_color_env = terminal.clone();
+        no_color_env.no_color = Some("1".into());
+        assert_eq!(
+            OutputStyle::from_environment(true, &no_color_env),
+            OutputStyle {
+                unicode: false,
+                color: false,
+                truecolor: false,
+                hyperlinks: false,
+                progress: false,
+            }
+        );
+
+        let mut ascii_env = terminal.clone();
+        ascii_env.locale = Some("C".into());
+        assert!(!OutputStyle::from_environment(true, &ascii_env).unicode);
+        assert!(!OutputStyle::from_environment(true, &ascii_env).color);
+
+        let pipe = OutputStyle::from_environment(false, &terminal);
+        assert!(!pipe.unicode && !pipe.color && !pipe.progress);
+    }
+
+    /// CI keeps the 16-color fallback but omits progress, links, and truecolor.
+    #[test]
+    fn ci_uses_plain_progress_rules_and_sixteen_color_accents() {
+        let environment = TerminalEnvironment {
+            term: Some("xterm-256color".into()),
+            locale: Some("en_US.UTF-8".into()),
+            color_term: Some("truecolor".into()),
+            term_program: Some("iTerm.app".into()),
+            ci: Some("true".into()),
+            ..TerminalEnvironment::default()
+        };
+        assert_eq!(
+            OutputStyle::from_environment(true, &environment),
+            OutputStyle {
+                unicode: true,
+                color: true,
+                truecolor: false,
+                hyperlinks: false,
+                progress: false,
+            }
+        );
+    }
+
+    /// Truecolor is enabled only when the terminal advertises it outside CI.
+    #[test]
+    fn terminal_color_depth_uses_colorterm_when_available() {
+        let environment = TerminalEnvironment {
+            term: Some("xterm-256color".into()),
+            locale: Some("en_US.UTF-8".into()),
+            color_term: Some("24bit".into()),
+            ..TerminalEnvironment::default()
+        };
+        assert!(OutputStyle::from_environment(true, &environment).truecolor);
+    }
+
+    /// Known terminals can use links; multiplexers stay plain without a feature query.
+    #[test]
+    fn hyperlink_detection_is_conservative_and_respects_multiplexers() {
+        let environment = TerminalEnvironment {
+            term: Some("xterm-256color".into()),
+            locale: Some("en_US.UTF-8".into()),
+            term_program: Some("WezTerm".into()),
+            ..TerminalEnvironment::default()
+        };
+        assert!(OutputStyle::from_environment(true, &environment).hyperlinks);
+        let mut mux = environment;
+        mux.multiplexer = true;
+        assert!(!OutputStyle::from_environment(true, &mux).hyperlinks);
+    }
+
+    /// Truecolor accents have a stable 16-color fallback.
+    #[test]
+    fn semantic_colors_use_truecolor_only_when_supported() {
+        assert_eq!(color_prefix(Tone::Good, false), "\u{1b}[32m");
+        assert_eq!(color_prefix(Tone::Good, true), "\u{1b}[38;2;74;222;128m");
+        assert_eq!(color_prefix(Tone::Failure, false), "\u{1b}[31m");
+    }
+
+    /// OSC 8 links preserve visible URLs and leave unsafe or plain output unchanged.
+    #[test]
+    fn hyperlinks_keep_the_url_visible_and_have_a_plain_fallback() {
+        let text = "Open https://example.org/join?code=sample.";
+        assert_eq!(
+            hyperlink_urls(text, true),
+            "Open \u{1b}]8;;https://example.org/join?code=sample\u{1b}\\https://example.org/join?code=sample\u{1b}]8;;\u{1b}\\."
+        );
+        assert_eq!(hyperlink_urls(text, false), text);
+        assert_eq!(
+            hyperlink_urls("Open https://bad\u{1b}host", true),
+            "Open https://bad\u{1b}host"
         );
     }
 
