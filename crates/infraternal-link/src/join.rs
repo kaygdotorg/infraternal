@@ -18,6 +18,11 @@
 //!   the two halves here: [`PreparedJoin::new`] checks the invitation and
 //!   builds the body, and [`PreparedJoin::finish`] checks the reply.
 //!
+//! A device that must come back after a restart keeps its enrollment with
+//! [`Joined::to_stored`] and rebuilds it with [`Joined::restore`], which holds
+//! the record and its key to the same checks as the join reply. The record has
+//! no private key and no token.
+//!
 //! Every refusal is one of a few [`JoinError`] values that carry no server
 //! text, certificate bytes or token, so nothing secret reaches a log line.
 //! The invitation's token is a one-time capability: the request body that
@@ -38,6 +43,10 @@ use zeroize::Zeroizing;
 pub const MAX_RESPONSE: usize = 8192;
 /// Largest certificate the client accepts from the reply, in DER bytes.
 const MAX_CERTIFICATE: usize = 4096;
+/// Largest stored enrollment the client reads, in bytes.
+pub const MAX_STORED: usize = 16 * 1024;
+/// The version of the stored enrollment record this client writes and reads.
+const STORED_VERSION: u8 = 1;
 /// The whole HTTPS join (connect, handshake, request, reply) must finish in this.
 pub const JOIN_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -65,6 +74,11 @@ pub enum JoinError {
     Reply,
     /// The identity key could not build or sign the request.
     Key,
+    /// A stored enrollment is malformed, was written for another key, or no
+    /// longer passes the checks of a join reply.
+    Stored,
+    /// A stored enrollment's certificate has reached the end of its validity.
+    Expired,
 }
 
 impl fmt::Display for JoinError {
@@ -77,6 +91,8 @@ impl fmt::Display for JoinError {
             Self::Refused(reason) => reason.plain_message(),
             Self::Reply => "the server's join reply could not be verified",
             Self::Key => "the identity key could not sign the join request",
+            Self::Stored => "the saved enrollment could not be verified",
+            Self::Expired => "the saved enrollment's certificate has expired",
         })
     }
 }
@@ -146,6 +162,122 @@ pub enum HttpsTrust {
     Pinned(CertificateDer<'static>),
     /// Ordinary public roots; the platform makes the request.
     SystemRoots,
+}
+
+/// A device enrollment in the form a node keeps between starts.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredEnrolment {
+    /// The record's layout, so a later one is never misread.
+    version: u8,
+    /// The device id the invitation bound.
+    host_id: uuid::Uuid,
+    /// The issued leaf certificate.
+    certificate_der: String,
+    /// The CA the invitation pinned.
+    ca_der: String,
+    /// The name the server's leg-B leaf is verified against.
+    server_name: String,
+    /// The server's public HTTPS origin.
+    public_origin: String,
+    /// The server's direct QUIC listener, when it has one.
+    endpoint: Option<SocketAddr>,
+}
+
+impl Joined {
+    /// Serialize a device enrollment for [`Joined::restore`].
+    ///
+    /// The caller keeps the private key itself: only certificates, ids and the
+    /// server's names are written.
+    /// # Errors
+    /// [`JoinError::Stored`] for a host enrollment or an identity with no leaf.
+    pub fn to_stored(&self) -> Result<Vec<u8>, JoinError> {
+        if self.mode != Mode::Device {
+            return Err(JoinError::Stored);
+        }
+        let leaf = self.identity.chain.first().ok_or(JoinError::Stored)?;
+        serde_json::to_vec(&StoredEnrolment {
+            version: STORED_VERSION,
+            host_id: self.host_id,
+            certificate_der: B64.encode(leaf),
+            ca_der: B64.encode(&self.ca),
+            server_name: self.server_name.clone(),
+            public_origin: self.public_origin.clone(),
+            endpoint: self.endpoint,
+        })
+        .map_err(|_| JoinError::Stored)
+    }
+
+    /// Rebuild a device enrollment from [`Joined::to_stored`] with `signer`, the
+    /// key its certificate was issued to.
+    ///
+    /// The certificate must still be valid now, chain to the stored CA as a
+    /// client certificate and certify exactly this key, as the join reply had to.
+    /// # Errors
+    /// [`JoinError::Expired`] once the certificate's validity has ended, so the
+    /// caller can say that a new join is due; [`JoinError::Stored`] for every
+    /// other failed check.
+    pub fn restore(stored: &[u8], signer: Arc<dyn IdentitySigner>) -> Result<Self, JoinError> {
+        if stored.len() > MAX_STORED || signer.algorithm() != KeyAlgorithm::EcdsaP256Sha256 {
+            return Err(JoinError::Stored);
+        }
+        let record: StoredEnrolment =
+            serde_json::from_slice(stored).map_err(|_| JoinError::Stored)?;
+        let decode = |text: &str| {
+            B64.decode(text)
+                .ok()
+                .filter(|der| !der.is_empty() && der.len() <= MAX_CERTIFICATE)
+                .map(CertificateDer::from)
+                .ok_or(JoinError::Stored)
+        };
+        let leaf = decode(&record.certificate_der)?;
+        let ca = decode(&record.ca_der)?;
+        if record.version != STORED_VERSION
+            || record.server_name.is_empty()
+            || canonical_origin(&record.public_origin).ok().as_ref() != Some(&record.public_origin)
+        {
+            return Err(JoinError::Stored);
+        }
+        let (_, not_after) =
+            crate::server_leaf_floor::validity_seconds(&leaf).map_err(|_| JoinError::Stored)?;
+        let now = i64::try_from(UnixTime::now().as_secs()).map_err(|_| JoinError::Stored)?;
+        if now >= not_after {
+            return Err(JoinError::Expired);
+        }
+        let identity = checked_identity(leaf, &ca, signer).map_err(|_| JoinError::Stored)?;
+        Ok(Self {
+            host_id: record.host_id,
+            mode: Mode::Device,
+            identity,
+            ca,
+            server_name: record.server_name,
+            public_origin: record.public_origin,
+            endpoint: record.endpoint,
+        })
+    }
+}
+
+/// Accept `leaf` as this node's identity only if it chains to `ca` as a client
+/// certificate and certifies `signer`'s key.
+fn checked_identity(
+    leaf: CertificateDer<'static>,
+    ca: &CertificateDer<'static>,
+    signer: Arc<dyn IdentitySigner>,
+) -> Result<ClientIdentity, JoinError> {
+    chains_to(&leaf, ca)?;
+    let identity = ClientIdentity {
+        chain: vec![leaf],
+        signer,
+    };
+    // The key check must be definite: an identity whose key rustls cannot
+    // compare with the certificate is refused here, unlike a TLS config.
+    rustls::sign::CertifiedKey::new(
+        identity.chain.clone(),
+        Arc::new(crate::identity::signing_key(&identity.signer)),
+    )
+    .keys_match()
+    .map_err(|_| JoinError::Reply)?;
+    Ok(identity)
 }
 
 /// A checked invitation and the request body for it, waiting for the reply.
@@ -259,19 +391,7 @@ impl PreparedJoin {
             .filter(|der| !der.is_empty() && der.len() <= MAX_CERTIFICATE)
             .map(CertificateDer::from)
             .ok_or(JoinError::Reply)?;
-        chains_to(&leaf, &self.ca)?;
-        let identity = ClientIdentity {
-            chain: vec![leaf],
-            signer: self.signer,
-        };
-        // The key check must be definite: an identity whose key rustls cannot
-        // compare with the certificate is refused here, unlike a TLS config.
-        rustls::sign::CertifiedKey::new(
-            identity.chain.clone(),
-            Arc::new(crate::identity::signing_key(&identity.signer)),
-        )
-        .keys_match()
-        .map_err(|_| JoinError::Reply)?;
+        let identity = checked_identity(leaf, &self.ca, self.signer)?;
         Ok(Joined {
             host_id: self.host_id,
             mode: self.mode,

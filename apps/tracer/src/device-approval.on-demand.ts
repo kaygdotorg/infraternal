@@ -5,16 +5,19 @@
  * - `join_machine`: a machine asks to be added to this server (`infraternal up`), shown as "Add <name> to <server>"
  *   with how it will run and the fingerprint of its key.
  *
- * Nothing approves by itself. The person matches the code with their terminal, ticks that they did, and taps their
- * passkey; each machine needs its own tap. On the join screen Escape returns to the app, and the browser's Back leaves
- * the page; neither decides anything, so the request simply expires.
+ * A phone or tablet (#580) has its own review, "Approve <name>?": its type, the account it joins and the three match
+ * words its screen shows. It is reached by its link or from the Inbox's waiting entry, which adds a way back.
+ *
+ * Nothing approves by itself. The person matches the code with their terminal (or the words with the device's screen),
+ * ticks that they did, and taps their passkey; each machine needs its own tap. On the join screen Escape returns to the
+ * app, and the browser's Back leaves the page; neither decides anything, so the request simply expires.
  */
 import {
   AuthError,
   approveDeviceApproval,
   countDownToRetry,
   inspectDeviceApproval,
-  isDeviceUserCode,
+  isApprovalName,
   keyLifetimeLabel,
   type DeviceApprovalReview,
   type JoinApprovalReview,
@@ -27,9 +30,19 @@ import { createKeyValueList } from "../../../packages/ui/src/kv-list";
 import { springCheckbox } from "../../../packages/ui/src/tick";
 import { BRAND_MARK, KEY_MARK } from "./auth-marks";
 
+/** What was approved, kept so the success screen can be drawn again when the page resumes. */
+export interface Approved {
+  kind: ApprovalKind;
+  /** The name of an approved phone or tablet. */
+  device?: string;
+  /** Set when the Inbox opened the request, so the screen offers the way back. */
+  back?: () => void;
+}
+
+/** What the page does once the person has decided, or left without deciding. */
 export interface ApprovalHooks {
   /** The server accepted the approval. */
-  onApproved: () => void;
+  onApproved: (approved: Approved) => void;
   /** The person left without deciding (Escape). The request stays pending until it expires. */
   onCancel: () => void;
 }
@@ -41,15 +54,16 @@ export async function mountDeviceApproval(
   code: string | null,
   linkError: string | undefined,
   hooks: ApprovalHooks,
+  listed = false,
 ): Promise<void> {
   const join = kind === "join_machine";
   if (linkError) {
     renderError(host, join, linkError);
     return;
   }
-  if (!code || !isDeviceUserCode(code)) {
+  if (!code || !isApprovalName(code, listed)) {
     renderError(host, join, join
-      ? "This link is incomplete. Run infraternal up again on the machine you want to add."
+      ? "This link is incomplete. Run infraternal up again on the machine, or tap Join device again on the phone."
       : "This sign-in link is incomplete. Ask the person who started it to run infraternal sign-in again.");
     return;
   }
@@ -57,8 +71,9 @@ export async function mountDeviceApproval(
   const checking = renderChecking(host, join);
   try {
     if (join) {
-      const review = await inspectDeviceApproval(code, "join_machine");
-      renderJoinReview(host, code, review, hooks);
+      const review = await inspectDeviceApproval(code, "join_machine", listed);
+      if (review.mode === "device") renderDeviceReview(host, code, review, hooks, listed);
+      else renderJoinReview(host, code, review, hooks);
     } else {
       const review = await inspectDeviceApproval(code, "sign_in");
       renderReview(host, code, review, hooks);
@@ -68,26 +83,36 @@ export async function mountDeviceApproval(
       checking.setAttribute("role", "timer");
       checking.removeAttribute("aria-live");
       countDownToRetry(checking, error.retryAt, () => {
-        void mountDeviceApproval(host, kind, code, undefined, hooks);
+        void mountDeviceApproval(host, kind, code, undefined, hooks, listed);
       });
       return;
     }
-    renderError(host, join, safeAuthMessage(error));
+    renderError(host, join, safeAuthMessage(error), listed ? hooks.onCancel : undefined);
   }
 }
 
+/** The way back to the app, offered on screens the Inbox opened. */
+const BACK = `<button class="auth-text-button" id="device-approval-back" type="button">Back to infraternal</button>`;
+
 /** Keeps the approved link on its success screen if the page resumes from the background. */
-export function mountDeviceApprovalSuccess(host: HTMLElement, kind: ApprovalKind = "sign_in"): void {
-  const join = kind === "join_machine";
-  host.innerHTML = `<section class="auth-screen" aria-label="${join ? "Machine approved" : "Device sign-in approved"}">
+export function mountDeviceApprovalSuccess(host: HTMLElement, approved: Approved = { kind: "sign_in" }): void {
+  const join = approved.kind === "join_machine";
+  const phone = approved.device !== undefined;
+  const title = !join || phone ? "Device approved" : "Machine approved";
+  host.innerHTML = `<section class="auth-screen" aria-label="${phone ? "Device approved" : join ? "Machine approved" : "Device sign-in approved"}">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
-      <h1 id="device-approval-title">${join ? "Machine approved" : "Device approved"}</h1>
-      <p class="auth-lede">${join
-        ? "Return to the terminal. It will finish adding this machine."
-        : "Return to the terminal. It will finish saving this device's credential."}</p>
+      <h1 id="device-approval-title">${title}</h1>
+      <p class="auth-lede device-approval-title"></p>
+      ${approved.back ? BACK : ""}
     </section>
   </section>`;
+  host.querySelector<HTMLElement>(".auth-lede")!.textContent = phone
+    ? `${approved.device} connects by itself now.`
+    : join
+      ? "Return to the terminal. It will finish adding this machine."
+      : "Return to the terminal. It will finish saving this device's credential.";
+  host.querySelector<HTMLButtonElement>("#device-approval-back")?.addEventListener("click", () => approved.back?.());
 }
 
 /** Show the pending request lookup and return the status text for a cooldown. */
@@ -111,6 +136,7 @@ const ACTION_BLOCK = `<div class="auth-note"><div><p class="auth-message" id="de
       <button class="auth-primary auth-login" id="device-approval-approve" type="button">${KEY_MARK}<span>Approve with passkey</span><span class="busy-count" hidden></span></button>
       <div class="auth-note"><div><p class="auth-loading" id="device-approval-status" role="status" aria-live="polite"></p></div></div>`;
 
+/** "Approve device sign-in": the computer, how long its key lasts and exactly what it may do. */
 function renderReview(
   host: HTMLElement,
   code: string,
@@ -146,7 +172,7 @@ function renderReview(
     item.textContent = scope;
     scopes.append(item);
   }
-  wireApproval(host, code, "sign_in", hooks);
+  wireApproval(host, code, { kind: "sign_in" }, hooks);
 }
 
 /**
@@ -175,7 +201,42 @@ function renderJoinReview(host: HTMLElement, code: string, review: JoinApprovalR
     { key: "Machine key", value: shortFingerprint(review.keyFingerprint), copy: review.keyFingerprint },
   ]);
   host.querySelector<HTMLElement>("#device-approval-facts")!.append(facts.root);
-  wireApproval(host, code, "join_machine", hooks, facts.dispose);
+  wireApproval(host, code, { kind: "join_machine" }, hooks, facts.dispose);
+}
+
+/**
+ * "Approve <name>?": a phone or tablet that asked to join. The words are what the person compares with its screen, so
+ * they stand on their own above the facts. `listed` is the screen the Inbox opened.
+ */
+function renderDeviceReview(host: HTMLElement, code: string, review: JoinApprovalReview, hooks: ApprovalHooks, listed: boolean): void {
+  host.innerHTML = `<section class="auth-screen" aria-label="Device approval">
+    <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
+      <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
+      <h1 id="device-approval-title" class="device-approval-title"></h1>
+      <p class="auth-lede">A device asked to join. Approve it only if its screen shows these words.</p>
+      <span class="auth-label" id="device-approval-words-label">Match words</span>
+      <ol class="auth-input auth-mono device-approval-words" aria-labelledby="device-approval-words-label"></ol>
+      <div class="device-approval-kv" id="device-approval-facts"></div>
+      <label class="auth-check"><input id="device-approval-code-match" type="checkbox" /><span>The device shows the same words</span></label>
+      <p class="device-approval-note">Did you not expect this request? Close this page. The request ends after 10 minutes.</p>
+      ${ACTION_BLOCK}
+      ${listed ? BACK : ""}
+    </section>
+  </section>`;
+  host.querySelector<HTMLElement>("#device-approval-title")!.textContent = `Approve ${review.hostname}?`;
+  const words = host.querySelector<HTMLOListElement>(".device-approval-words")!;
+  for (const word of review.matchWords ?? []) {
+    const item = document.createElement("li");
+    item.textContent = word;
+    words.append(item);
+  }
+  const facts = createKeyValueList("Device to approve");
+  facts.set([
+    { key: "Type", value: "Phone or tablet" },
+    { key: "Account", value: review.account ?? "" },
+  ]);
+  host.querySelector<HTMLElement>("#device-approval-facts")!.append(facts.root);
+  wireApproval(host, code, { kind: "join_machine", device: review.hostname, ...(listed ? { back: hooks.onCancel } : {}) }, hooks, facts.dispose, listed);
 }
 
 /**
@@ -183,7 +244,8 @@ function renderJoinReview(host: HTMLElement, code: string, review: JoinApprovalR
  * and only then approves. A passkey given for one request is never reused for the next. `leave` frees what the screen
  * holds; Escape is ignored while the passkey prompt is open because the system prompt owns that key.
  */
-function wireApproval(host: HTMLElement, code: string, kind: ApprovalKind, hooks: ApprovalHooks, dispose?: () => void): void {
+function wireApproval(host: HTMLElement, code: string, approved: Approved, hooks: ApprovalHooks, dispose?: () => void, listed = false): void {
+  const { kind } = approved;
   const button = host.querySelector<HTMLButtonElement>("#device-approval-approve")!;
   const codeMatch = host.querySelector<HTMLInputElement>("#device-approval-code-match")!;
   const error = host.querySelector<HTMLElement>("#device-approval-error")!;
@@ -201,6 +263,11 @@ function wireApproval(host: HTMLElement, code: string, kind: ApprovalKind, hooks
   };
   // The CLI sign-in screen keeps its old behaviour; only the new join screen answers Escape.
   if (kind === "join_machine") document.addEventListener("keydown", escape);
+  host.querySelector<HTMLButtonElement>("#device-approval-back")?.addEventListener("click", () => {
+    if (approving) return;
+    leave();
+    hooks.onCancel();
+  });
   springCheckbox(codeMatch);
   button.disabled = true;
   codeMatch.addEventListener("change", () => {
@@ -217,10 +284,10 @@ function wireApproval(host: HTMLElement, code: string, kind: ApprovalKind, hooks
     void (async () => {
       try {
         // The approval is its own passkey tap, bound to this code.
-        await approveDeviceApproval(code, kind);
+        await approveDeviceApproval(code, kind, listed);
         leave();
-        hooks.onApproved();
-        mountDeviceApprovalSuccess(host, kind);
+        hooks.onApproved(approved);
+        mountDeviceApprovalSuccess(host, approved);
       } catch (failure: unknown) {
         approving = false;
         codeMatch.disabled = false;
@@ -234,14 +301,17 @@ function wireApproval(host: HTMLElement, code: string, kind: ApprovalKind, hooks
   });
 }
 
-function renderError(host: HTMLElement, join: boolean, message: string): void {
+/** A request that cannot be approved: what happened and what to do, with the way back when the Inbox opened it. */
+function renderError(host: HTMLElement, join: boolean, message: string, back?: () => void): void {
   const title = join ? "Can't add this machine" : "Device sign-in unavailable";
   host.innerHTML = `<section class="auth-screen" aria-label="${title}">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
       <h1 id="device-approval-title">${title}</h1>
       <p class="auth-lede" id="device-approval-error" role="alert"></p>
+      ${back ? BACK : ""}
     </section>
   </section>`;
   host.querySelector<HTMLElement>("#device-approval-error")!.textContent = message;
+  host.querySelector<HTMLButtonElement>("#device-approval-back")?.addEventListener("click", () => back?.());
 }

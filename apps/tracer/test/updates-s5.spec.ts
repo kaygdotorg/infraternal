@@ -10,6 +10,7 @@
 import { resolve } from "node:path";
 import { expect, test, type BrowserContext, type Locator, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
+import { expectKeyValueWrapping } from "./helpers/key-value-wrapping";
 
 /** Where the captures are written (outside the checkout). */
 const OUT = tracerEvidencePath("updates-s5");
@@ -38,6 +39,7 @@ async function open(context: BrowserContext, theme: string, phone: boolean): Pro
 async function scenario(page: Page, id: string): Promise<void> {
   await page.evaluate((action) => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action, source: "keyboard" } })), `proto:upd:${id}`);
   await expect(page.locator(`${WINDOW} .cl-up`)).toBeVisible({ timeout: 10_000 });
+  await expectKeyValueWrapping(page.locator(`${WINDOW} .ui-kv-row`), `updates ${id}`);
   // sleep: the window's fly-in and the retained-state fade have no event; the capture waits for them to finish.
   await page.waitForTimeout(900);
 }

@@ -2514,6 +2514,7 @@ dependencies = [
  "ring",
  "rustls",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -2615,6 +2616,7 @@ dependencies = [
  "infraternal-plugin-canvas",
  "infraternal-plugin-desktop",
  "infraternal-plugin-mesh",
+ "infraternal-plugin-relay",
  "infraternal-plugin-release",
  "infraternal-plugin-remote",
  "infraternal-plugin-ssh",
@@ -2677,8 +2679,10 @@ name = "infraternal-sign-in"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "bip39",
  "serde",
  "serde_json",
+ "sha2",
  "url",
  "uuid",
  "zeroize",

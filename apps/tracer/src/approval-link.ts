@@ -1,11 +1,13 @@
 /**
  * Reads a device-approval link out of the address bar, once, before the first request (D311, #263).
  *
- * Two link forms exist and they are kept apart on purpose:
+ * Three link forms exist and they are kept apart on purpose:
  * - `?device_code=<code>` is the CLI sign-in link (unchanged);
  * - `#join=<code>` is the "add this machine" link that `infraternal up` shows as a QR code. The code sits in the
  *   fragment because a browser never sends the fragment to the server: it cannot reach an access log, a proxy or a
- *   Referer header. The page reads it, takes it out of the address bar, and keeps it in memory only.
+ *   Referer header. The page reads it, takes it out of the address bar, and keeps it in memory only;
+ * - `#waiting=<entry>` names an entry of the list of waiting devices (#580); the Inbox opens it. It names the same
+ *   kind of request as a join link and, like one, approves nothing without the passkey.
  *
  * The caller replaces the URL with `cleaned` before it issues any request; a link that cannot be cleared is refused.
  */
@@ -13,7 +15,11 @@
 export type ApprovalKind = "sign_in" | "join_machine";
 
 /** An error still names the kind of link it came from, so the failure screen speaks about the right thing. */
-export type ApprovalLink = { code: string; kind: ApprovalKind } | { error: string; kind: ApprovalKind } | undefined;
+export type ApprovalLink =
+  /** `listed` marks `code` as an entry of the waiting list rather than a user code. */
+  | { code: string; kind: ApprovalKind; listed?: true }
+  | { error: string; kind: ApprovalKind }
+  | undefined;
 
 export interface ApprovalLinkRead {
   link: ApprovalLink;
@@ -24,19 +30,26 @@ export interface ApprovalLinkRead {
 const MORE_THAN_ONE_SIGN_IN = "This sign-in link has more than one code. Ask the person who started it to run infraternal sign-in again.";
 const MORE_THAN_ONE_JOIN = "This link has more than one code. Run infraternal up again on the machine you want to add.";
 
+/** Read the approval link in `location`, if any, and say what the address must be changed to. */
 export function readApprovalLink(location: Pick<URL, "pathname" | "search" | "hash">): ApprovalLinkRead {
   const query = new URLSearchParams(location.search);
   const fragment = new URLSearchParams(location.hash.startsWith("#") ? location.hash.slice(1) : location.hash);
   const signIn = query.getAll("device_code");
   const join = fragment.getAll("join");
-  if (signIn.length === 0 && join.length === 0) return { link: undefined, cleaned: undefined };
+  const waiting = fragment.getAll("waiting");
+  if (signIn.length === 0 && join.length === 0 && waiting.length === 0) return { link: undefined, cleaned: undefined };
 
   query.delete("device_code");
   fragment.delete("join");
+  fragment.delete("waiting");
   const search = query.size > 0 ? `?${query}` : "";
   const hash = fragment.size > 0 ? `#${fragment}` : "";
   const cleaned = `${location.pathname}${search}${hash}`;
 
+  if (waiting.length > 0) {
+    if (waiting.length > 1 || join.length > 0 || signIn.length > 0) return { link: { error: MORE_THAN_ONE_JOIN, kind: "join_machine" }, cleaned };
+    return { link: { code: waiting[0] ?? "", kind: "join_machine", listed: true }, cleaned };
+  }
   if (join.length > 1) return { link: { error: MORE_THAN_ONE_JOIN, kind: "join_machine" }, cleaned };
   if (signIn.length > 1) return { link: { error: MORE_THAN_ONE_SIGN_IN, kind: "sign_in" }, cleaned };
   if (join.length === 1 && signIn.length === 1) return { link: { error: MORE_THAN_ONE_JOIN, kind: "join_machine" }, cleaned };

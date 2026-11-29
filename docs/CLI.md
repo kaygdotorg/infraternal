@@ -98,7 +98,10 @@ lists `server init` as the first server-setup command. The legacy
 migration guidance; it does not create or change a service.
 
 `--relay-port` enables the server node's IPv4 UDP relay socket and requires
-`--remote-listen`. `infraternal server init --system --relay-port` writes the
+`--remote-listen`. With the relay enabled on Linux, nodes that cannot reach
+its UDP socket can connect through `/remote/mesh-relay` on the server's
+existing public HTTPS origin. Use UDP 443 for the public relay port.
+`infraternal server init --system --relay-port` writes the
 persistent host-firewall rule for that socket. A direct `infraternal server
 run` binds the socket but does not change firewall state.
 

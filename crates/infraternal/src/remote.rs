@@ -1337,11 +1337,60 @@ fn relay_host_leaf(
     let key_der = decode_candidate_key(&stored.key_der)?;
     // The key file holds PKCS#8; re-encode through OpenSSL so a malformed one is refused here.
     let key = PKey::private_key_from_pkcs8(&key_der).map_err(|_| refused())?;
+    let https_root = identity_https_root(&stored)?;
+    let system_roots = stored.https_system_roots;
+    let websocket = stored
+        .public_origin
+        .map(|origin| relay_websocket(origin, https_root, system_roots));
     Ok(infraternal_plugin_mesh::node_actions::RelayHostLeaf {
         certificate: B64.decode(&stored.certificate_der).map_err(|_| refused())?,
         key: Zeroizing::new(key.private_key_to_pkcs8().map_err(|_| refused())?),
         roots: vec![B64.decode(&stored.ca_der).map_err(|_| refused())?],
+        websocket,
     })
+}
+
+/// Open the configured public origin with the same TLS trust as the leg-B HTTPS dial.
+#[cfg(all(feature = "plugin-mesh", any(target_os = "linux", target_os = "macos")))]
+fn relay_websocket(
+    origin: String,
+    root: Option<X509>,
+    system_roots: bool,
+) -> infraternal_plugin_mesh::node_actions::RelayOpenCarrier {
+    use infraternal_plugin_mesh::node_actions::RelayCarrier;
+    std::sync::Arc::new(move || {
+        let origin = origin.clone();
+        let root = root.clone();
+        Box::pin(async move {
+            let stream = infraternal_agent::remote_websocket::open_carrier(
+                &origin,
+                infraternal_plugin_mesh::relay_list::STREAM_PATH,
+                root.as_ref(),
+                system_roots,
+            )
+            .await?;
+            Ok(Box::new(stream) as Box<dyn RelayCarrier>)
+        })
+    })
+}
+
+/// Give an unenrolled node in the NAT matrix a disposable HTTPS origin and host leaf.
+#[cfg(all(feature = "mesh-transport-proof", target_os = "linux"))]
+pub(crate) fn enable_fixture_relay_websocket() {
+    use infraternal_plugin_mesh::node_actions::{set_relay_credentials, test_relay_credentials};
+    let (Ok(origin), Some(ca)) = (
+        std::env::var("INFRATERNAL_TEST_RELAY_HTTPS_ORIGIN"),
+        std::env::var_os("INFRATERNAL_TEST_RELAY_CA"),
+    ) else {
+        return;
+    };
+    if let Ok(pem) = std::fs::read(ca)
+        && let Ok(root) = X509::from_pem(&pem)
+        && let Some(source) =
+            test_relay_credentials(Some(relay_websocket(origin, Some(root), false)))
+    {
+        set_relay_credentials(source);
+    }
 }
 
 /// Send a bounded, host-signed retirement request before stopping the local service.

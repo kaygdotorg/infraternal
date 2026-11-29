@@ -2,7 +2,10 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use crate::{DeviceSigner, ForeignSigner, packet_flow::DevicePacketSettingsCompletion};
+use crate::{
+    DeviceJoin, DeviceSigner, ForeignSigner, ServerLeafMemory,
+    packet_flow::DevicePacketSettingsCompletion,
+};
 use infraternal_link::{
     device::DEVICE_MESH_CAP,
     enrollment::Mode,
@@ -712,6 +715,67 @@ async fn a_cancelled_attach_does_not_replace_the_live_connection() {
     session.close();
     drop((live, cancelled));
     live_worker.await.unwrap();
+}
+
+/// Hands an enrolled signer back across the Swift boundary, as a restored key handle does.
+struct SameKey(Arc<dyn infraternal_link::identity::IdentitySigner>);
+
+impl DeviceSigner for SameKey {
+    /// The enrolled public key.
+    fn public_key_spki(&self) -> Vec<u8> {
+        self.0.public_key_spki()
+    }
+
+    /// Sign with the enrolled key.
+    fn sign(&self, message: Vec<u8>) -> Result<Vec<u8>, TunnelError> {
+        self.0.sign(&message).map_err(|_| TunnelError::Runtime)
+    }
+}
+
+/// Keeps the last server-leaf time reported to it.
+#[derive(Default)]
+struct LeafMemory(Mutex<Option<i64>>);
+
+impl ServerLeafMemory for LeafMemory {
+    /// Record the raised value.
+    fn remember_server_leaf(&self, not_before: i64) {
+        *self.0.lock().unwrap() = Some(not_before);
+    }
+}
+
+/// A restored enrollment starts its mesh node and authenticates without a new join,
+/// and reports the server leaf it accepts.
+#[tokio::test]
+async fn a_restored_enrollment_connects_without_a_new_join() {
+    let directory = FixtureDirectory::new();
+    let (joined, acceptor) = identities();
+    let record = joined.to_stored().unwrap();
+    let memory = Arc::new(LeafMemory::default());
+    let join = DeviceJoin::restore(
+        Arc::new(SameKey(Arc::clone(&joined.identity.signer))),
+        record.clone(),
+        None,
+        memory.clone(),
+    )
+    .unwrap();
+    assert_eq!(join.stored_enrolment().unwrap(), record);
+    let session = join
+        .mesh_session(
+            directory.0.to_str().unwrap().to_owned(),
+            Arc::new(Settings::default()),
+        )
+        .unwrap();
+    let (control, worker) = Control::open(Arc::clone(&session), &acceptor).await;
+    control.call(DeviceMeshAction::Identity, b"{}").await;
+    assert!(join.server_leaf().is_some());
+    assert_eq!(*memory.0.lock().unwrap(), join.server_leaf());
+    session.close();
+    drop(control);
+    worker.await.unwrap();
+    // The join owns its own runtime, which cannot be dropped inside this one.
+    tokio::task::spawn_blocking(move || drop(join))
+        .await
+        .unwrap();
 }
 
 /// An existing TCP flow survives EOF and an authenticated replacement with a new server epoch.

@@ -16,9 +16,9 @@ use infraternal_link::{
     device::DeviceLink,
     enrollment::{JoinInvitation, Mode},
     identity::{IdentitySigner, KeyAlgorithm, SignError},
-    join::{HttpsTrust, PreparedJoin},
+    join::{HttpsTrust, Joined, PreparedJoin},
     quic::{self, client_config_with_liveness},
-    server_leaf_floor::ServerLeafFloor,
+    server_leaf_floor::{ServerLeafFloor, ServerLeafStore},
 };
 use serde::Serialize;
 use tokio::runtime::Runtime;
@@ -84,6 +84,38 @@ impl IdentitySigner for ForeignSigner {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
         self.0.sign(message.to_vec()).map_err(|_| SignError)
     }
+}
+
+/// Keeps the newest accepted server certificate time between tunnel starts, so that
+/// an older server certificate stays refused after a restart.
+#[uniffi::export(with_foreign)]
+pub trait ServerLeafMemory: Send + Sync {
+    /// Save `not_before`, in Unix seconds. Called only when the value rises.
+    fn remember_server_leaf(&self, not_before: i64);
+}
+
+/// Adapts Swift's memory to the link crate's server-leaf store.
+struct ForeignLeafMemory(Arc<dyn ServerLeafMemory>);
+
+impl ServerLeafStore for ForeignLeafMemory {
+    /// Hand the raised value to the platform, which reports its own failures.
+    fn remember(&self, not_before: i64) -> std::io::Result<()> {
+        self.0.remember_server_leaf(not_before);
+        Ok(())
+    }
+}
+
+/// A server-leaf floor that starts at `newest` and reports each rise to `memory`.
+fn leaf_floor(
+    newest: Option<i64>,
+    memory: Option<&Arc<dyn ServerLeafMemory>>,
+) -> Arc<ServerLeafFloor> {
+    Arc::new(match memory {
+        Some(memory) => {
+            ServerLeafFloor::new(newest, Arc::new(ForeignLeafMemory(Arc::clone(memory))))
+        }
+        None => ServerLeafFloor::default(),
+    })
 }
 
 /// A coarse link state safe to show in the extension's status view.
@@ -167,6 +199,8 @@ pub struct DeviceJoin {
     state: Mutex<JoinState>,
     /// Shared server-leaf floor across control transports for this enrollment.
     leaf_floor: Mutex<Arc<ServerLeafFloor>>,
+    /// Where the platform keeps the floor, when it keeps this enrollment.
+    leaf_memory: Mutex<Option<Arc<dyn ServerLeafMemory>>>,
 }
 
 #[uniffi::export]
@@ -188,7 +222,65 @@ impl DeviceJoin {
             runtime,
             state: Mutex::new(JoinState::default()),
             leaf_floor: Mutex::new(Arc::default()),
+            leaf_memory: Mutex::new(None),
         }))
+    }
+
+    /// Rebuild a saved enrollment around the same Swift key handle, so a tunnel
+    /// start needs no new approval.
+    ///
+    /// `record` is what [`DeviceJoin::stored_enrolment`] returned and
+    /// `server_leaf` the newest value saved for it.
+    ///
+    /// # Errors
+    /// Returns `Join` when the record is expired, altered or belongs to another
+    /// key, so it must be discarded, and `Runtime` when the signer or runtime is
+    /// unavailable.
+    #[uniffi::constructor]
+    pub fn restore(
+        signer: Arc<dyn DeviceSigner>,
+        record: Vec<u8>,
+        server_leaf: Option<i64>,
+        memory: Arc<dyn ServerLeafMemory>,
+    ) -> Result<Arc<Self>, TunnelError> {
+        let join = Self::new(signer)?;
+        let joined =
+            Joined::restore(&record, Arc::clone(&join.signer)).map_err(|_| TunnelError::Join)?;
+        join.state.lock().map_err(|_| TunnelError::Runtime)?.joined = Some(Arc::new(joined));
+        *join.leaf_floor.lock().map_err(|_| TunnelError::Runtime)? =
+            leaf_floor(server_leaf, Some(&memory));
+        *join.leaf_memory.lock().map_err(|_| TunnelError::Runtime)? = Some(memory);
+        Ok(join)
+    }
+
+    /// Report later rises of the server-leaf floor to `memory`. Call it before
+    /// [`DeviceJoin::prepare_join`] for an enrollment the platform will keep.
+    ///
+    /// # Errors
+    /// Returns `Runtime` when the join state is unavailable.
+    pub fn remember_server_leaves(
+        &self,
+        memory: Arc<dyn ServerLeafMemory>,
+    ) -> Result<(), TunnelError> {
+        *self.leaf_memory.lock().map_err(|_| TunnelError::Runtime)? = Some(memory);
+        Ok(())
+    }
+
+    /// The finished enrollment in storable form: certificates and names, with no
+    /// private key or token.
+    ///
+    /// # Errors
+    /// Returns `Join` before the join has finished.
+    pub fn stored_enrolment(&self) -> Result<Vec<u8>, TunnelError> {
+        let state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
+        let joined = state.joined.as_ref().ok_or(TunnelError::Join)?;
+        joined.to_stored().map_err(|_| TunnelError::Join)
+    }
+
+    /// The newest server certificate time this enrollment has accepted.
+    #[must_use]
+    pub fn server_leaf(&self) -> Option<i64> {
+        self.leaf_floor.lock().ok().and_then(|floor| floor.newest())
     }
 
     /// Return the host id and exact P-256 fingerprint the owner approves.
@@ -243,7 +335,9 @@ impl DeviceJoin {
         state.joined = None;
         state.endpoint = None;
         state.link = None;
-        *self.leaf_floor.lock().map_err(|_| TunnelError::Runtime)? = Arc::default();
+        let memory = self.leaf_memory.lock().map_err(|_| TunnelError::Runtime)?;
+        *self.leaf_floor.lock().map_err(|_| TunnelError::Runtime)? =
+            leaf_floor(None, memory.as_ref());
         Ok(request)
     }
 
@@ -428,6 +522,31 @@ mod tests {
         spki.extend([1; 64]);
         DeviceJoin::new(Arc::new(TestSigner { spki }))
             .expect("the current-thread runtime should start")
+    }
+
+    /// A memory that keeps nothing.
+    struct Forgetful;
+
+    impl ServerLeafMemory for Forgetful {
+        /// This fixture has nowhere to keep the value.
+        fn remember_server_leaf(&self, _not_before: i64) {}
+    }
+
+    /// A record that is not a saved enrollment is refused, so the platform discards it.
+    #[test]
+    fn restore_refuses_an_unreadable_record() {
+        let mut spki = infraternal_link::csr::P256_SPKI_PREFIX.to_vec();
+        spki.push(0x04);
+        spki.extend([1; 64]);
+        let signer = Arc::new(TestSigner { spki });
+        assert!(matches!(
+            DeviceJoin::restore(signer, b"{}".to_vec(), None, Arc::new(Forgetful)),
+            Err(TunnelError::Join)
+        ));
+        assert!(matches!(
+            test_join().stored_enrolment(),
+            Err(TunnelError::Join)
+        ));
     }
 
     /// Enrollment exposes only a fresh host id, label and raw-key fingerprint.
