@@ -8,6 +8,7 @@ import json
 import urllib.parse
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import threading
 import tempfile
@@ -618,6 +619,34 @@ class InstallerEnvironmentTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn(b'used caller tool', result.stderr)
 
+    def test_only_accepts_an_origin_without_url_extras(self):
+        """Paths, credentials, queries, fragments and bad ports fail before a download."""
+        for origin in (
+            'https://127.0.0.1:1/path', 'https://fixture@127.0.0.1:1',
+            'https://127.0.0.1:1/?fixture=yes', 'https://127.0.0.1:1/#fixture',
+            'https://127.0.0.1:99999',
+        ):
+            with self.subTest(origin=origin):
+                result = subprocess.run(
+                    ['sh', str(ROOT / 'scripts/release/install.sh')],
+                    env={'PATH': '/usr/bin:/bin', 'INFRATERNAL_RELEASE_ORIGIN': origin},
+                    capture_output=True,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b'invalid release origin', result.stderr)
+
+    def test_names_a_non_default_release_origin(self):
+        """The operator can see the selected mirror before the first request."""
+        with socket.socket() as reserved:
+            reserved.bind(('127.0.0.1', 0))
+            origin = f'http://127.0.0.1:{reserved.getsockname()[1]}'
+            result = subprocess.run(
+                ['sh', str(ROOT / 'scripts/release/install.sh')],
+                env={'PATH': '/usr/bin:/bin', 'INFRATERNAL_RELEASE_ORIGIN': origin},
+                capture_output=True,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'Using release origin: ' + origin.encode(), result.stderr)
 
 
 if __name__ == '__main__':

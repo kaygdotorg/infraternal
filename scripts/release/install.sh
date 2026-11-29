@@ -28,7 +28,8 @@ main() {
   output=""
   server=""
   join=0
-  origin="${INFRATERNAL_RELEASE_ORIGIN:-https://infraternal.com}"
+  default_origin="https://infraternal.com"
+  origin="${INFRATERNAL_RELEASE_ORIGIN:-$default_origin}"
 
   usage() {
     printf 'usage: install.sh [--channel stable|edge] [--output PATH | --join HTTPS_ORIGIN]\n' >&2
@@ -90,25 +91,51 @@ main() {
       exit 1
     done
   }
-  require_tools awk cat cmp curl mktemp rm sed ssh-keygen tr uname wc
+  require_tools awk cat cmp curl mktemp rm ssh-keygen tr uname wc
 
-  # Strip trailing slashes and refuse non-HTTPS origins except loopback test fixtures.
-  origin="$(printf '%s' "$origin" | sed 's:/*$::')"
+  # Only a bare host and optional port may reach curl, the CLI or terminal output.
+  # HTTP is only for the installer test mirror on IPv4 loopback.
+  valid_origin() {
+    printf '%s\n' "$1" | awk -v allow_loopback="$2" '
+      NR == 1 {
+        if ($0 ~ /^https:\/\//) {
+          host = substr($0, 9)
+        } else if (allow_loopback && $0 ~ /^http:\/\/127\.0\.0\.1:[0-9]+\/?$/) {
+          host = substr($0, 8)
+        } else {
+          next
+        }
+        sub(/\/$/, "", host)
+        if (host !~ /^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\])(:[0-9]+)?$/) next
+        if (match(host, /:[0-9]+$/)) {
+          port = substr(host, RSTART + 1)
+          if (length(port) > 5 || port + 0 < 1 || port + 0 > 65535) next
+          host = substr(host, 1, RSTART - 1)
+        }
+        if (host !~ /^\[/) {
+          sub(/\.$/, "", host)
+          if (length(host) > 253) next
+          count = split(host, labels, /\./)
+          if (count == 0) next
+          for (i = 1; i <= count; i++) {
+            if (length(labels[i]) > 63 || labels[i] !~ /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$/) next
+          }
+        }
+        valid = 1
+      }
+      END { exit(NR != 1 || !valid) }
+    '
+  }
+
+  valid_origin "$origin" 1 || { printf 'invalid release origin\n' >&2; exit 2; }
+  origin="${origin%/}"
   curl_proto="=https"
   case "$origin" in
-    https://*) ;;
-    http://127.0.0.1:*)
-      printf '%s\n' "$origin" | awk '/^http:\/\/127\.0\.0\.1:[0-9]+$/ { ok = 1 } END { exit(ok ? 0 : 1) }' || {
-        printf 'invalid release origin\n' >&2
-        exit 2
-      }
-      curl_proto="=http"
-      ;;
-    *)
-      printf 'release origin must use https://\n' >&2
-      exit 2
-      ;;
+    http://127.0.0.1:*) curl_proto="=http" ;;
   esac
+  if [ "$origin" != "$default_origin" ]; then
+    printf 'Using release origin: %s\n' "$origin" >&2
+  fi
 
   os="$(uname -s)"
   arch="$(uname -m)"
@@ -122,12 +149,7 @@ main() {
     fi
     require_tools id shasum /usr/bin/ditto /usr/bin/codesign /usr/sbin/spctl
     [ "$(id -u)" != 0 ] || { printf 'Run this command as your Mac account without sudo.\n' >&2; exit 1; }
-    # Only an HTTPS origin reaches terminal output and the CLI. The CLI parses
-    # the URL again before it opens a connection.
-    printf '%s\n' "$server" | awk '
-      NR != 1 || $0 !~ /^https:\/\/([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]+)?\/?$/ { bad = 1 }
-      END { exit(bad || NR != 1) }
-    ' || { printf 'Use an HTTPS server address without a path.\n' >&2; exit 2; }
+    valid_origin "$server" 0 || { printf 'Use an HTTPS server address without a path.\n' >&2; exit 2; }
     server="${server%/}"
     payload=infraternal-macos-arm64.zip
     hash_tool=shasum
