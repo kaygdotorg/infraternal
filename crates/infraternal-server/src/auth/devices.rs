@@ -684,8 +684,8 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
-        let (kind, mode): (String, Option<String>) = sqlx::query_as(
-            "SELECT kind,json_extract(request_json,'$.mode') FROM approvals WHERE code_hash=? AND expires>? AND user_id IS NULL \
+        let mode: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(request_json,'$.mode') FROM approvals WHERE code_hash=? AND expires>? AND user_id IS NULL \
              AND kind=? AND (kind='sign_in' OR inspect_attempts>0)",
         )
         .bind(code_hash)
