@@ -4,6 +4,7 @@
 /// packet flow, the Rust mesh session and the control carrier.
 
 import Foundation
+import Security
 
 /// How long a test waits for something that should happen at once.
 let patience = Duration.seconds(5)
@@ -790,6 +791,88 @@ func theDeviceSuggestsItsOwnName() async {
     report.expect(DeviceName.suggested(from: String(repeating: "a", count: 300)).count == 128, "too long")
 }
 
+/// A secret store in memory that can be made unreadable.
+final class MemoryStore: SecretStore, @unchecked Sendable {
+    /// The record.
+    let record = Shared<Data?>(nil)
+    /// Whether reads fail, as before the first unlock.
+    let locked = Shared(false)
+
+    /// Returns the record unless locked.
+    func read() throws -> Data? {
+        if locked.value { throw KeychainError(status: -25308) }
+        return record.value
+    }
+
+    /// Replaces the record.
+    func write(_ data: Data) throws { record.update { $0 = data } }
+
+    /// Removes the record.
+    func erase() throws { record.update { $0 = nil } }
+}
+
+/// A saved enrollment for profile "a" under key "k".
+let savedA = SavedEnrolment(profile: "a", keyHandle: Data([1]), enrolment: Data([2]), serverLeaf: 10)
+
+/// A saved enrollment comes back for its own profile.
+func aSavedEnrolmentComesBack() async {
+    let vault = EnrolmentVault(store: MemoryStore())
+    report.expect((try? vault.load(profile: "a")) == .some(nil), "an empty store returned something")
+    try? vault.save(savedA)
+    report.expect((try? vault.load(profile: "a")) == savedA, "the saved enrollment was lost")
+}
+
+/// A removed profile, a reinstall or a damaged record leaves nothing to resume.
+func anEnrolmentOfAnotherProfileIsErased() async {
+    let store = MemoryStore()
+    let vault = EnrolmentVault(store: store)
+    try? vault.save(savedA)
+    report.expect((try? vault.load(profile: "b")) == .some(nil), "another profile resumed it")
+    report.expect(store.record.value == nil, "the other profile's record stayed")
+    try? store.write(Data([0xff]))
+    report.expect((try? vault.load(profile: "a")) == .some(nil), "a damaged record was used")
+    report.expect(store.record.value == nil, "the damaged record stayed")
+}
+
+/// A store that cannot be read yet keeps its record.
+func anUnreadableStoreKeepsItsRecord() async {
+    let store = MemoryStore()
+    let vault = EnrolmentVault(store: store)
+    try? vault.save(savedA)
+    store.locked.update { $0 = true }
+    report.expect((try? vault.load(profile: "a")) == nil, "a locked store did not report it")
+    report.expect(store.record.value != nil, "a locked store lost its record")
+}
+
+/// Only the enrollment that owns the record can erase or raise it.
+func onlyTheSavedKeyChangesItsRecord() async {
+    let store = MemoryStore()
+    let vault = EnrolmentVault(store: store)
+    try? vault.save(savedA)
+    vault.forget(keyHandle: Data([9]))
+    vault.raiseServerLeaf(99, for: Data([9]))
+    report.expect((try? vault.load(profile: "a")) == savedA, "another key changed the record")
+    vault.raiseServerLeaf(5, for: Data([1]))
+    report.expect((try? vault.load(profile: "a"))??.serverLeaf == 10, "the floor went down")
+    vault.raiseServerLeaf(11, for: Data([1]))
+    report.expect((try? vault.load(profile: "a"))??.serverLeaf == 11, "the floor did not rise")
+    vault.forget(keyHandle: Data([1]))
+    report.expect(store.record.value == nil, "the owner could not erase its record")
+}
+
+/// The keychain item stays on this device, is never synced, names no shared access
+/// group and opens after the first unlock.
+func theKeychainItemIsPrivateToThisDevice() async {
+    let item = KeychainStore.selector.merging(KeychainStore.contents(Data([1]))) { _, new in new }
+    report.expect(
+        (item[kSecAttrAccessible as String] as? String)
+            == (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String),
+        "wrong accessibility"
+    )
+    report.expect((item[kSecAttrSynchronizable as String] as? Bool) == false, "the item syncs")
+    report.expect(item[kSecAttrAccessGroup as String] == nil, "a shared access group is named")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -813,6 +896,11 @@ let tests: [(String, () async -> Void)] = [
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
     ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),
     ("a refused send still delivers the last message", aRefusedSendStillDeliversTheLastMessage),
+    ("a saved enrollment comes back", aSavedEnrolmentComesBack),
+    ("an enrollment of another profile is erased", anEnrolmentOfAnotherProfileIsErased),
+    ("an unreadable store keeps its record", anUnreadableStoreKeepsItsRecord),
+    ("only the saved key changes its record", onlyTheSavedKeyChangesItsRecord),
+    ("the keychain item is private to this device", theKeychainItemIsPrivateToThisDevice),
     ("a refused write is retried", aRefusedWriteIsRetried),
     ("a lasting refusal is reported", aLastingRefusalIsReported),
     ("a stopped pump reports no refusal", aStoppedPumpReportsNoRefusal),

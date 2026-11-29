@@ -17,5 +17,7 @@ xcrun --sdk macosx swiftc -swift-version 5 -o "$out/tunnel-tests" \
     "$repo/ios/Shared/TunnelStart.swift" \
     "$repo/ios/Shared/DeviceName.swift" \
     "$repo/ios/Tunnel/TunnelRecovery.swift" \
+    "$repo/ios/Tunnel/EnrolmentVault.swift" \
+    "$repo/ios/Tunnel/KeychainStore.swift" \
     "$repo/ios/TunnelTests/main.swift"
 "$out/tunnel-tests"
