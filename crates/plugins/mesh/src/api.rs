@@ -637,7 +637,7 @@ impl MeshService {
         Ok(value)
     }
 
-    /// Run an Publish role command from the private server control socket and notify readers after commit.
+    /// Run a Publish role command from the private server control socket and notify readers after commit.
     ///
     /// # Errors
     /// Refuses invalid inputs, unknown nodes, missing owner authority or failed storage.

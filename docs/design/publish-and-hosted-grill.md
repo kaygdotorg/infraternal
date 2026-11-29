@@ -88,7 +88,7 @@ The existing node-local CLI uses `proxy.publish`. Its current registry entry has
 The local CLI already lists, publishes and unpublishes. The new choice is where people start the browser flow and how a remote operation uses the same authorization. The Machine pill already has a Machine and a Connection tab. D324 defers the full machine-card grid. The wireframe below uses the existing palette and an anchored confirmation, with setup and credentials in Settings. [Design taste](TASTE.md) · [CLI reference](../CLI.md)
 
 1. **Recommended — Publish from a machine context and the palette.** Pick a discovered service or type a port in one field. Show the audience and actual URL before publishing. Keep the CLI verbs, add an explicit remote target only if A3 is approved, and give CLI and UI the same results for pending, ready and blocked. Return existing D303 exit codes and support `--json`.
-2. Start with a single Sharing view and an Publish action there, with the machine selected in the form. It offers a deployment-wide list first and adds a step when the person is already on a machine.
+2. Start with a single Sharing view and a Publish action there, with the machine selected in the form. It offers a deployment-wide list first and adds a step when the person is already on a machine.
 3. Keep creation in the local CLI for the first slice and show status and removal in the browser. This trims remote mutation work and leaves new users switching surfaces.
 
 Text wireframe for the recommended flow, using an example machine already selected from the palette.
