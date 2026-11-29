@@ -273,6 +273,7 @@ where
             }
             _ => return Err(io::ErrorKind::InvalidData.into()),
         };
+        let busy_since = Instant::now();
         let result = tokio::time::timeout(REPLY_DEADLINE, handle(action, input))
             .await
             .map_err(|_| io::ErrorKind::TimedOut)?
@@ -288,6 +289,9 @@ where
                 },
             )
             .await?;
+        // Nothing was read while the call ran, so that time counts against
+        // neither the idle interval nor a pending Pong. The reply may be buffered.
+        wake += busy_since.elapsed();
     }
 }
 
@@ -326,6 +330,75 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Channel for OrderedControl<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reply buffered behind a call that takes almost its whole deadline still
+    /// counts, so the healthy link stays up (J1400 P2-1).
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_call_does_not_time_out_a_buffered_pong() -> io::Result<()> {
+        let (device, server) = tokio::io::duplex(4096);
+        let channel = |stream| {
+            let (reader, writer) = tokio::io::split(stream);
+            OrderedControl {
+                reader: Mutex::new(reader),
+                writer: Mutex::new(writer),
+            }
+        };
+        let (device, server) = (channel(device), channel(server));
+        let mut reader = Receive::default();
+        let mut writer = Transmit::default();
+        let mut nonce = 0;
+        let client = drive_mesh(
+            &device,
+            &mut reader,
+            &mut writer,
+            &mut nonce,
+            |_, _| async {
+                // sleep: virtual time standing in for a slow policy install.
+                tokio::time::sleep(Duration::from_millis(4950)).await;
+                Some(b"true".to_vec())
+            },
+        );
+        let coordinator = async {
+            let mut read = Receive::default();
+            let mut write = Transmit::default();
+            let Frame::Ping { nonce, sent_us } = read.next(&server).await?.frame else {
+                return Err(io::ErrorKind::InvalidData.into());
+            };
+            // sleep: virtual time before the call and the reply both arrive.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            write
+                .send(
+                    &server,
+                    0,
+                    &Frame::Call {
+                        call_id: 1,
+                        action_id: "mesh.configure",
+                        input_json: b"{}",
+                    },
+                )
+                .await?;
+            write
+                .send(&server, 0, &Frame::Pong { nonce, sent_us })
+                .await?;
+            assert!(matches!(
+                read.next(&server).await?.frame,
+                Frame::Result { call_id: 1, .. }
+            ));
+            write
+                .send(
+                    &server,
+                    0,
+                    &Frame::Close {
+                        code: 17,
+                        reason: "",
+                    },
+                )
+                .await
+        };
+        let (device_result, coordinator_result) = tokio::join!(client, coordinator);
+        assert_eq!(device_result?, 17);
+        coordinator_result
+    }
 
     /// A policy call remains usable while the client's idle probe is outstanding.
     #[tokio::test(start_paused = true)]
