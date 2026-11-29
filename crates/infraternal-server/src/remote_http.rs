@@ -632,7 +632,7 @@ async fn issue_approved_machine_join(
     sqlx::query(
         "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,hostname) \
          SELECT ?,?,?,?,?,1,? WHERE EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
-             WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL) \
+             WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL AND (? OR u.owner=1 OR u.admin=1)) \
          ON CONFLICT(id) DO NOTHING",
     )
     .bind(request.host_id.as_bytes().as_slice())
@@ -646,6 +646,7 @@ async fn issue_approved_machine_join(
     .bind(&approval.session_hash)
     .bind(&approval.user_id)
     .bind(now)
+    .bind(mode != Mode::Device)
     .execute(&mut *transaction)
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;

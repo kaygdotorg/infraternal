@@ -338,6 +338,7 @@ impl Auth {
                         | "terminal:connect"
                         | "actions:dry-run"
                         | "people:read"
+                        | "people:write"
                 )
             })
         {
@@ -456,7 +457,7 @@ impl Auth {
     /// recent login is never enough. D311 ("approval always needs the
     /// passkey") and D333 (approving a key *is* its tap) want a tap for
     /// *this* approval, so a script in the page cannot approve other pending
-    /// requests after any login (#263, J134 P3-2, J145 P3-3). A person can approve a machine join for their own account.
+    /// requests after any login (#263, J134 P3-2, J145 P3-3).
     pub(crate) async fn device_approve_start(
         &self,
         session_token: &str,
@@ -464,17 +465,19 @@ impl Auth {
         now: i64,
     ) -> Result<Value> {
         let session = self.session(session_token, now).await?;
-        let kind: String = sqlx::query_scalar(
-            "SELECT kind FROM approvals WHERE code_hash=? AND expires>? AND user_id IS NULL \
-             AND (kind='sign_in' OR (kind='join_machine' AND inspect_attempts>0 \
-             AND EXISTS(SELECT 1 FROM users WHERE id=? AND removed_at IS NULL)))",
+        let (kind, mode): (String, Option<String>) = sqlx::query_as(
+            "SELECT kind,json_extract(request_json,'$.mode') FROM approvals
+             WHERE code_hash=? AND expires>? AND user_id IS NULL
+             AND (kind='sign_in' OR (kind='join_machine' AND inspect_attempts>0))",
         )
         .bind(hash(code))
         .bind(now)
-        .bind(&session.user_id)
         .fetch_optional(&self.pool)
         .await?
         .ok_or(Error::Denied)?;
+        if kind == "join_machine" {
+            require_join_approver(&self.pool, &session.user_id, mode.as_deref()).await?;
+        }
         let mut ceremonies = self.approval_ceremonies.lock().await;
         ceremonies.0.retain(|_, ceremony| ceremony.expires > now);
         // One person holds at most a few; their own oldest makes room, and
@@ -604,8 +607,8 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
-        sqlx::query_scalar::<_, String>(
-            "SELECT kind FROM approvals WHERE code_hash=? AND expires>? AND user_id IS NULL \
+        let (kind, mode): (String, Option<String>) = sqlx::query_as(
+            "SELECT kind,json_extract(request_json,'$.mode') FROM approvals WHERE code_hash=? AND expires>? AND user_id IS NULL \
              AND kind=? AND (kind='sign_in' OR inspect_attempts>0)",
         )
         .bind(hash(code))
@@ -614,13 +617,8 @@ impl Auth {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::Denied)?;
-        if kind == "join_machine"
-            && !sqlx::query_scalar::<_, bool>("SELECT removed_at IS NULL FROM users WHERE id=?")
-                .bind(user)
-                .fetch_one(&mut *tx)
-                .await?
-        {
-            return Err(Error::Denied);
+        if kind == "join_machine" {
+            require_join_approver(&mut *tx, user, mode.as_deref()).await?;
         }
         let poll_hash: Option<String> = sqlx::query_scalar(
             "UPDATE approvals SET user_id=?,approved_session_hash=? \
@@ -1027,4 +1025,27 @@ mod device_mode_tests {
             host.receipt_token(&poll).unwrap()
         );
     }
+}
+
+/// Only the owner or an Admin can approve a device. Any active person can approve
+/// a machine that runs an infraternal agent under their own account.
+pub(super) async fn require_join_approver<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
+    person: &str,
+    mode: Option<&str>,
+) -> Result<()> {
+    let mode = mode.ok_or(Error::Denied)?;
+    let permitted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND removed_at IS NULL
+        AND (? IN ('system','user') OR (?='device' AND (owner=1 OR admin=1))))",
+    )
+    .bind(person)
+    .bind(mode)
+    .bind(mode)
+    .fetch_one(executor)
+    .await?;
+    if !permitted {
+        return Err(Error::Denied);
+    }
+    Ok(())
 }
