@@ -1097,6 +1097,16 @@ func onlyAnsweringPeersCountAsConnected() async {
     report.expect(peer(nil).summary == "10.0.0.1:20254 · no handshake yet · sent 148 B, received 0 B", peer(nil).summary)
 }
 
+/// Only a connected tunnel shows a mesh report; reconnecting says so instead.
+func aReconnectingTunnelShowsNoOldReport() async {
+    let old = MeshReport(keepsJoin: true, signedIn: true, peers: [])
+    for status in [TunnelStart.Status.connecting, .reasserting, .disconnecting, .disconnected, .invalid] {
+        report.expect(MeshReport.current(old, at: status) == nil, "\(status) kept an old report")
+    }
+    report.expect(MeshReport.current(old, at: .connected) == old, "a current report was dropped")
+    report.expect(MeshReport.words(at: .reasserting)?.title == "Reconnecting", "no words")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -1126,6 +1136,7 @@ let tests: [(String, () async -> Void)] = [
     ("only an erased join allows a new one", onlyAnErasedJoinAllowsANewOne),
     ("the kept join belongs to its profile", theKeptJoinBelongsToItsProfile),
     ("only answering peers count as connected", onlyAnsweringPeersCountAsConnected),
+    ("a reconnecting tunnel shows no old report", aReconnectingTunnelShowsNoOldReport),
     ("an unanswered clear asks for a reset", anUnansweredClearAsksForAReset),
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
     ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),

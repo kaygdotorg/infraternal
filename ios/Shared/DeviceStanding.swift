@@ -40,6 +40,26 @@ enum DeviceStanding: Equatable {
     }
 }
 
+/// How the app reads the extension's report beside the tunnel's status.
+extension MeshReport {
+    /// The report still true at `status`: only a connected tunnel has one. While
+    /// it connects again, an earlier "Connected" would be a claim about the past.
+    static func current(_ report: MeshReport?, at status: TunnelStart.Status) -> MeshReport? {
+        status == .connected ? report : nil
+    }
+
+    /// What the screen says at `status` until the extension reports, or nil when
+    /// the status says nothing new.
+    static func words(at status: TunnelStart.Status) -> (title: String, detail: String)? {
+        switch status {
+        case .connected: ("VPN on", "Asking the VPN for its state.")
+        case .connecting: ("Connecting", "Starting the VPN.")
+        case .reasserting: ("Reconnecting", "The VPN is coming back.")
+        case .disconnected, .disconnecting, .invalid: nil
+        }
+    }
+}
+
 /// The join this app knows the extension keeps. It holds no secret: the key and
 /// certificate stay in the extension's keychain item.
 struct KeptJoin: Codable, Equatable {

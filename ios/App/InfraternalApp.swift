@@ -199,7 +199,12 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             guard let connection = change.object as? NEVPNConnection,
                   connection === manager?.connection else { continue }
             tunnelUp = Self.isUp(connection.status)
-            if connection.status == .disconnected { report = nil }
+            let status = TunnelStart.Status(connection.status)
+            report = MeshReport.current(report, at: status)
+            if kept != nil, !busy, let words = MeshReport.words(at: status) {
+                self.status = words.title
+                detail = words.detail
+            }
             showTunnelEnd(of: connection)
         }
     }
