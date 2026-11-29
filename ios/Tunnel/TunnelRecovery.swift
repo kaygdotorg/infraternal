@@ -268,27 +268,32 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
     private let open: () throws -> Connection
     /// Publishes a replacement to the owner, which refuses it after moving on.
     private let adopt: (Connection) -> Bool
+    /// Told about each replacement once it carries the mesh policy.
+    private let connected: (Connection) -> Void
     /// Spaces out attempts while the server cannot be reached.
     private let backoff: ReconnectBackoff
     /// Protects the live connection and the last observed path.
     private let lock = NSLock()
-    /// The connection a path change must close.
-    private var current: Connection
+    /// The connection a path change must close, if one has been opened.
+    private var current: Connection?
     /// The previous path observation. The first one is only a baseline.
     private var previous: Underlay?
 
-    /// Takes over a connection that is already carrying the mesh policy.
+    /// Takes over a connection that is already carrying the mesh policy, or, with
+    /// none, makes the first one itself, retrying like any replacement.
     init(
         enrolment: TunnelEnrolment,
-        current: Connection,
+        current: Connection?,
         retryUnit: Duration = .seconds(1),
         open: @escaping () throws -> Connection,
-        adopt: @escaping (Connection) -> Bool
+        adopt: @escaping (Connection) -> Bool,
+        connected: @escaping (Connection) -> Void = { _ in }
     ) {
         self.enrolment = enrolment
         self.current = current
         self.open = open
         self.adopt = adopt
+        self.connected = connected
         backoff = ReconnectBackoff(unit: retryUnit)
     }
 
@@ -298,8 +303,11 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
     func run() async -> Bool {
         var connection = lock.withLock { current }
         while !Task.isCancelled {
-            await connection.waitForEnd()
-            connection.close()
+            if let live = connection {
+                await live.waitForEnd()
+                live.close()
+                connection = nil
+            }
             while !Task.isCancelled && !enrolment.isRetired() {
                 await backoff.pause()
                 if Task.isCancelled || enrolment.isRetired() { break }
@@ -329,6 +337,7 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
                     }
                     connection = replacement
                     backoff.succeeded()
+                    connected(replacement)
                     break
                 } catch {
                     backoff.failed(attempt: attempt)
@@ -423,7 +432,8 @@ final class SettingsClears: @unchecked Sendable {
 }
 
 /// Releases one enrolment's tunnel state, and takes the tunnel down when the server
-/// ended its access, so the system stops showing a VPN that carries nothing.
+/// ended its access, so the system stops showing a VPN that carries nothing. An
+/// ended enrolment is also forgotten, so the next start does not try it again.
 ///
 /// `detach` removes the provider's references and reports whether this enrolment
 /// was still the current one, so a stale attempt cannot touch a newer session.
@@ -435,6 +445,7 @@ func retireEnrolment(
     because failure: TunnelEnd? = nil,
     teardowns: Teardowns,
     detach: () -> Bool,
+    forget: () -> Void = {},
     cancelTunnel: (TunnelEnd) -> Void
 ) {
     // Read this first: closing the enrolment below retires it too.
@@ -442,7 +453,9 @@ func retireEnrolment(
     // Tracked before the provider forgets it, so a stop in between still waits.
     teardowns.begin(enrolment)
     let wasCurrent = detach()
-    guard wasCurrent, let reason = failure ?? (accessEnded ? .accessEnded : nil) else { return }
+    guard wasCurrent else { return }
+    if accessEnded { forget() }
+    guard let reason = failure ?? (accessEnded ? .accessEnded : nil) else { return }
     cancelTunnel(reason)
 }
 

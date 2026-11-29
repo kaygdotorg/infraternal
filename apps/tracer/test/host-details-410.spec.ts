@@ -36,7 +36,7 @@ const MESH_STATUS = {
 /** What the server's own agent reports: the machine the panel must show only for the server's own windows. */
 const SERVER_FACTS = { os: "AlmaLinux", version: "10.2", kernel: "6.12.0-124", architecture: "x86_64", cpuModel: "Intel N100", logicalCpus: 4, executionUid: 0, mode: "embedded", engines: [] };
 /** What the added host's agent reports: different in system, CPU, architecture and kind from the server's. */
-const WORKER_FACTS = { os: "Debian GNU/Linux", version: "13", kernel: "6.12.57", architecture: "aarch64", cpuModel: "Neoverse N1", logicalCpus: 8, executionUid: 1000, mode: "remote", engines: ["Podman"] };
+const WORKER_FACTS = { os: "Debian GNU/Linux", version: "13", kernel: "6.12.57", architecture: "aarch64", cpuModel: "Neoverse N1", logicalCpus: 8, executionUid: 1000, mode: "remote", engines: ["Podman"], shell: "/home/operator/.local/share/infraternal/shells/bash" };
 /** The two review sizes: a desktop and a phone (name, viewport, pixel ratio). */
 const SIZES = [["desktop", { width: 1440, height: 900 }, 1], ["phone", { width: 393, height: 852 }, 2]] as const;
 
@@ -57,7 +57,7 @@ async function serve(page: Page, worker: { online: boolean }): Promise<{ asked: 
         return;
       }
       if (frame.type === "Call" && frame.actionId === "remote.host.list") {
-        send(frame.callId, true, { hosts: [{ id: WORKER_ID, name: "worker", user: "operator", os: "Debian GNU/Linux", address: "operator@worker.lan", online: worker.online }], next: null });
+        send(frame.callId, true, { hosts: [{ id: WORKER_ID, name: "worker", user: "operator", os: "Debian GNU/Linux", address: "ssh.kayg.org", online: worker.online }], next: null });
         return;
       }
       // The test double closes the socket on a session open for a host it does not know, which would hide every later read.
@@ -91,6 +91,32 @@ async function checkAlignment(page: Page): Promise<void> {
   expect(Math.max(...labels) - Math.min(...labels)).toBeLessThanOrEqual(0.5);
 }
 
+/** Keeps every value whole within words and keeps short values on one line. */
+async function checkValueWrapping(page: Page): Promise<void> {
+  const problems = await page.locator(".canvas-popover .ui-kv-row").evaluateAll((rows) => rows.flatMap((row) => {
+    const key = row.querySelector(".ui-kv-key")?.textContent?.trim() ?? "";
+    const value = row.querySelector<HTMLElement>(".ui-kv-value");
+    const run = value?.querySelector<HTMLElement>(".ui-kv-text");
+    if (!run) return [];
+    const text = run.textContent?.trim() ?? "";
+    const found: string[] = [];
+    const walker = document.createTreeWalker(run, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode as Text;
+      for (const token of node.data.matchAll(/[^\s/\\]+/gu)) {
+        const range = document.createRange();
+        const start = token.index ?? 0;
+        range.setStart(node, start);
+        range.setEnd(node, start + token[0].length);
+        if (range.getClientRects().length > 1) found.push(`${key}: split “${token[0]}”`);
+      }
+    }
+    if (text.length <= 16 && run.getClientRects().length > 1) found.push(`${key}: short value wraps “${text}”`);
+    return found;
+  }));
+  expect(problems, "Details values must stay whole within words; short values must stay on one line").toEqual([]);
+}
+
 /** Opens a shell on the added host through the palette, so its window exists next to the server's. */
 async function openWorker(page: Page): Promise<void> {
   await page.keyboard.press("Control+Shift+K");
@@ -109,6 +135,7 @@ for (const [name, viewport, scale] of SIZES) {
       const page = await context.newPage();
       const worker = { online: true };
       const { asked } = await serve(page, worker);
+      await page.addInitScript(() => localStorage.setItem("tracer.extended-info", "1"));
       await page.request.post("/__mock/reset");
       await page.goto(`/?mock=1&proto=product&fresh=1&bg=none&theme=${theme}`);
       const first = machinePill(page, page.locator(".ui-window").first());
@@ -120,6 +147,7 @@ for (const [name, viewport, scale] of SIZES) {
       await expect(value(page, "System")).toHaveText("AlmaLinux 10.2", slow);
       await expect(value(page, "CPU")).toHaveText("4 logical cores · Intel N100");
       await expect(value(page, "Infraternal agent")).toHaveText("Embedded · root");
+      await checkValueWrapping(page);
       await settle(page);
       await page.screenshot({ path: resolve(OUT, `server-host-${name}-${theme}.png`) });
       await first.click();
@@ -130,19 +158,29 @@ for (const [name, viewport, scale] of SIZES) {
       const added = name === "phone" ? page.locator('[data-context-action="host"]').filter({ hasText: "worker" }) : windowOf(page, "worker").locator(".ui-window-pill");
       await added.click();
       await expect(value(page, "System")).toHaveText("Debian GNU/Linux 13", slow);
-      await expect(value(page, "CPU")).toHaveText("8 logical cores · Neoverse N1");
-      await expect(value(page, "Infraternal agent")).toHaveText("Remote · user");
+      await expect(value(page, "CPU")).toHaveText("8 logical cores · Neoverse N1", slow);
+      await expect(value(page, "Infraternal agent")).toHaveText("Remote · user", slow);
+      await expect(value(page, "Shell")).toHaveText(WORKER_FACTS.shell, slow);
+      await expect(value(page, "Shell")).toHaveAttribute("data-copy", WORKER_FACTS.shell);
       await expect(page.locator(".canvas-popover")).not.toContainText("AlmaLinux");
       await expect(page.locator(".canvas-popover")).not.toContainText("Intel N100");
       await checkAlignment(page);
+      await checkValueWrapping(page);
       await settle(page);
       await page.screenshot({ path: resolve(OUT, `added-host-${name}-${theme}.png`) });
+      await value(page, "Shell").scrollIntoViewIfNeeded();
+      await expect(value(page, "Shell")).toBeInViewport();
+      await settle(page);
+      await page.screenshot({ path: resolve(OUT, `added-host-shell-${name}-${theme}.png`) });
       // D385 puts the host's address in Connection; machine facts remain scoped to the same host across tabs.
       await page.locator(".canvas-popover").getByRole("tab", { name: "Connection" }).click();
-      await expect(value(page, "Address")).toHaveText("operator@worker.lan");
+      await expect(value(page, "Address")).toHaveText("ssh.kayg.org");
       await expect(page.locator(".canvas-popover").getByRole("tab")).toHaveCount(2);
+      await checkValueWrapping(page);
+      await settle(page);
+      await page.screenshot({ path: resolve(OUT, `added-host-connection-${name}-${theme}.png`) });
       await page.locator(".canvas-popover").getByRole("tab", { name: "Machine" }).click();
-      await expect(value(page, "CPU")).toHaveText("8 logical cores · Neoverse N1");
+      await expect(value(page, "CPU")).toHaveText("8 logical cores · Neoverse N1", slow);
       expect(asked).toContain("host.facts.read");
       expect(asked).toContain(`remote.host.facts ${WORKER_ID}`);
       expect(serverHost).not.toBe("worker");
@@ -156,6 +194,7 @@ for (const [name, viewport, scale] of SIZES) {
       await expect(page.locator(".canvas-popover")).not.toContainText("AlmaLinux");
       await expect(page.locator(".canvas-popover")).not.toContainText("Intel N100");
       await checkAlignment(page);
+      await checkValueWrapping(page);
       await settle(page);
       await page.screenshot({ path: resolve(OUT, `added-host-offline-${name}-${theme}.png`) });
       await context.close();
@@ -177,12 +216,12 @@ for (const [name, viewport, scale] of SIZES) {
       await first.click();
       await page.locator(".canvas-popover").getByRole("tab", { name: "Connection" }).click();
 
-      await expect(value(page, "Mesh access rules")).toHaveText("Userspace packet filter", slow);
-      await expect(value(page, "Kernel guard")).toHaveText(
-        "Missing: mesh-address anti-spoofing on non-mesh interfaces, forwarding drops, public TCP/80 and TCP/443 gate; nft at /nix/store/j480-test-nft/bin/nft is not installed",
-      );
+      await expect(value(page, "Firewall")).toHaveText("On", slow);
+      await expect(value(page, "Extra firewall protection")).toHaveText("Off");
+      await expect(page.locator(".canvas-popover")).not.toContainText(/userspace packet filter|kernel guard|nft at|anti-spoofing|forwarding drops/i);
       expect(asked).toContain("mesh.status");
       await checkAlignment(page);
+      await checkValueWrapping(page);
       await settle(page);
       await page.screenshot({ path: resolve(OUT, `server-mesh-protection-${name}-${theme}.png`) });
       await context.close();

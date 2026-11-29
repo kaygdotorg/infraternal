@@ -7,6 +7,7 @@ import { chromium, expect, test, type BrowserContext, type Page } from "playwrig
 import { paintOf } from "./glass-scenes";
 import { settled } from "./glass-settled";
 import { uiFactor } from "./ui-factor";
+import { expectKeyValueWrapping } from "./helpers/key-value-wrapping";
 
 type CanvasOffset = { x: number; y: number; minX: number; moving: boolean; transform: string };
 
@@ -408,6 +409,10 @@ test("sidebar footer: the person and settings pills line up, press, and open Set
   await foot.locator(".ui-sidebar-settings").click();
   const about = page.locator(".ui-settings");
   await expect(about.locator(".ui-settings-nav-row[aria-current='true']")).toHaveText("About");
+  await expectKeyValueWrapping(about.locator(".ui-kv-row"), "settings About desktop");
+  await page.setViewportSize({ width: 393, height: 852 });
+  await expectKeyValueWrapping(about.locator(".ui-kv-row"), "settings About phone");
+  await page.setViewportSize({ width: 1440, height: 900 });
   const commit = about.locator(".ui-kv-row", { hasText: "Commit" }).locator(".ui-kv-value");
   await commit.click();
   await expect(commit).toHaveAttribute("data-copied", "");

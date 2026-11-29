@@ -23,8 +23,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The wire contract and bounds that the coordinator and portable node share.
 pub use infraternal_mesh_node::relay_list::{
-    ACTION, MAX_ADDRESSES, MAX_RELAYS, MAX_REVOKED, RelayEntry, RelayList, RelaysReply, ServeRelay,
-    valid_name,
+    ACTION, MAX_ADDRESSES, MAX_RELAYS, MAX_REVOKED, RelayEntry, RelayList, RelaysReply,
+    STREAM_BRIDGE_ADMITTED, STREAM_BRIDGE_CHUNK_MAX, STREAM_BRIDGE_DATA, STREAM_PATH,
+    STREAM_SOCKET, ServeRelay, valid_name,
 };
 
 #[cfg(test)]
@@ -145,6 +146,8 @@ pub(crate) struct Pushed {
     /// The node refused the action (an older node): stop until the worker reads the node's
     /// identity again.
     unsupported: bool,
+    /// This node accepted a QUIC-only list after refusing the extended format.
+    legacy: bool,
 }
 
 #[cfg(feature = "server")]
@@ -167,6 +170,8 @@ pub struct ServeSource {
     pub changes: tokio::sync::watch::Receiver<u64>,
     /// The UDP port the relay role tries first.
     pub port: u16,
+    /// The server has an HTTP route for the role's stream entrance.
+    pub websocket: bool,
 }
 
 /// One relay leaf as the server hands it to its node.
@@ -222,6 +227,7 @@ pub(crate) async fn push(
         RelayList {
             relays: Vec::new(),
             serve: Some(ServeRelay {
+                websocket: source.websocket,
                 name: identity.name,
                 port: source.port,
                 leaf: identity.leaf,
@@ -231,7 +237,14 @@ pub(crate) async fn push(
         }
     } else {
         RelayList {
-            relays: service.server_relay().into_iter().collect(),
+            relays: service
+                .server_relay()
+                .into_iter()
+                .map(|mut relay| {
+                    relay.websocket &= !pushed.legacy;
+                    relay
+                })
+                .collect(),
             serve: None,
         }
     };
@@ -241,7 +254,25 @@ pub(crate) async fn push(
     let Some(input) = action_input(&mut list) else {
         return;
     };
-    match channel.call(ACTION, input).await {
+    let mut result = channel.call(ACTION, input).await;
+    if !channel.is_server()
+        && list.relays.iter().any(|relay| relay.websocket)
+        && result
+            .as_ref()
+            .is_err_and(|error| *error == infraternal_plugin_api::node_channel::CALL_REFUSED)
+    {
+        // Slice-1 nodes reject unknown fields. Retry their original format on the
+        // same link and remember the choice until this node next identifies itself.
+        for relay in &mut list.relays {
+            relay.websocket = false;
+        }
+        let Some(input) = action_input(&mut list) else {
+            return;
+        };
+        result = channel.call(ACTION, input).await;
+        pushed.legacy = result.is_ok();
+    }
+    match result {
         Ok(reply) => {
             let Ok(reply) = serde_json::from_slice::<RelaysReply>(&reply) else {
                 return;
@@ -254,6 +285,7 @@ pub(crate) async fn push(
                     name: serve.name.clone(),
                     port,
                     addresses: Vec::new(),
+                    websocket: reply.websocket,
                 }));
             }
             pushed.sent = Some(list);
@@ -293,6 +325,7 @@ mod tests {
     /// A valid relay role with a recognisable fake key.
     fn serve() -> ServeRelay {
         ServeRelay {
+            websocket: false,
             name: "relay.example.org".into(),
             port: 443,
             leaf: "-----BEGIN PRIVATE KEY-----secret".into(),
@@ -323,6 +356,7 @@ mod tests {
             name: "relay.example.org".into(),
             port,
             addresses: Vec::new(),
+            websocket: false,
         };
         assert!(
             RelayList {
@@ -371,6 +405,7 @@ mod tests {
         let oversized = RelayList {
             relays: Vec::new(),
             serve: Some(ServeRelay {
+                websocket: false,
                 name: "relay.example.org".into(),
                 port: 443,
                 leaf: "l".repeat(MAX_PEM),
@@ -400,6 +435,7 @@ mod tests {
                 name: "relay.example.org".into(),
                 port: 443,
                 addresses: vec!["198.51.100.7".parse().unwrap()],
+                websocket: false,
             }],
             serve: None,
         };
@@ -476,6 +512,7 @@ mod tests {
                 name: "relay.example.org".into(),
                 port: 3478,
                 addresses: vec!["8.8.8.8".parse().unwrap()],
+                websocket: false,
             }],
             serve: None,
         };
@@ -502,6 +539,7 @@ mod tests {
                 name: "relay.example.org".into(),
                 port: 3478,
                 addresses: vec!["8.8.8.8".parse().unwrap()],
+                websocket: false,
             }],
             serve: None,
         };
@@ -538,6 +576,8 @@ mod push_tests {
         server: bool,
         reply: Result<&'static str, &'static str>,
         sent: Mutex<Vec<serde_json::Value>>,
+        /// Simulate a slice-1 node that refuses the optional WebSocket field.
+        legacy: bool,
         changes: tokio::sync::watch::Sender<()>,
     }
 
@@ -548,6 +588,7 @@ mod push_tests {
                 server,
                 reply,
                 sent: Mutex::new(Vec::new()),
+                legacy: false,
                 changes: tokio::sync::watch::Sender::new(()),
             }
         }
@@ -572,11 +613,14 @@ mod push_tests {
         }
         fn call(&self, action: &str, input: Vec<u8>) -> PluginOperation<'_, Vec<u8>> {
             assert_eq!(action, ACTION);
-            self.sent
-                .lock()
-                .unwrap()
-                .push(serde_json::from_slice(&input).unwrap());
-            let reply = self.reply.map(|reply| reply.as_bytes().to_vec());
+            let body: serde_json::Value = serde_json::from_slice(&input).unwrap();
+            let refuses = self.legacy && body["relays"][0].get("websocket").is_some();
+            self.sent.lock().unwrap().push(body);
+            let reply = if refuses {
+                Err(infraternal_plugin_api::node_channel::CALL_REFUSED)
+            } else {
+                self.reply.map(|reply| reply.as_bytes().to_vec())
+            };
             Box::pin(async move { reply })
         }
     }
@@ -602,6 +646,7 @@ mod push_tests {
         let store = service.dataplane();
         let (_changes, receiver) = tokio::sync::watch::channel(0);
         set_serve_source(ServeSource {
+            websocket: false,
             identity: Arc::new(|| {
                 Some(ServeIdentity {
                     name: "relay.example.org".into(),
@@ -631,6 +676,7 @@ mod push_tests {
                 name: "relay.example.org".into(),
                 port: 3478,
                 addresses: Vec::new(),
+                websocket: false,
             })
         );
 
@@ -656,6 +702,34 @@ mod push_tests {
         assert_eq!(older.sent().len(), 2);
     }
 
+    /// Older nodes keep a QUIC path when they refuse a list with transport metadata.
+    #[tokio::test]
+    async fn a_legacy_node_gets_the_original_list_after_refusing_websocket_metadata() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let service = crate::api::MeshService::new(pool);
+        service.set_server_relay(Some(RelayEntry {
+            name: "relay.example.org".into(),
+            port: 443,
+            addresses: Vec::new(),
+            websocket: true,
+        }));
+        let node = Recorder {
+            legacy: true,
+            ..Recorder::new(false, Ok(r#"{"accepted":true}"#))
+        };
+        let mut pushed = Pushed::default();
+        push(&service.dataplane(), &service, &node, &mut pushed).await;
+        push(&service.dataplane(), &service, &node, &mut pushed).await;
+        let sent = node.sent();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["relays"][0]["websocket"], true);
+        assert!(sent[1]["relays"][0].get("websocket").is_none());
+        assert_eq!(sent[1]["relays"][0]["port"], 443);
+    }
+
     /// The server keeps newest revocations while trimming the oldest to fit an 8 KiB action.
     #[test]
     fn large_relay_certificates_trim_old_revocations_to_fit() {
@@ -665,6 +739,7 @@ mod push_tests {
         let mut list = RelayList {
             relays: Vec::new(),
             serve: Some(ServeRelay {
+                websocket: false,
                 name: "relay.example.org".into(),
                 port: 443,
                 leaf: "l".repeat(1_800),

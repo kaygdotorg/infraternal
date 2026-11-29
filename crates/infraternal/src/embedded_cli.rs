@@ -66,6 +66,9 @@ pub(crate) fn run_if_requested() -> Option<ExitCode> {
     let Some(fd) = options.fd else {
         return Some(ExitCode::from(2));
     };
+    // The namespace matrix takes this inherited-fd path instead of the public parser.
+    #[cfg(all(feature = "mesh-transport-proof", target_os = "linux"))]
+    crate::remote::enable_fixture_relay_websocket();
     Some(
         match infraternal_agent::run_embedded_with_mesh_state(fd, options.state, options.mesh_state)
         {

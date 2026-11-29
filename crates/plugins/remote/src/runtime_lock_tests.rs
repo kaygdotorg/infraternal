@@ -25,9 +25,11 @@ impl Fixture {
     /// longer than the shared fixture's `AF_UNIX` budget allows for, so these
     /// tests take a private directory directly under /tmp.
     fn short() -> Self {
-        let socket_directory =
-            SocketTempDir::new("base/sessions/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sock")
-                .unwrap();
+        let socket_directory = SocketTempDir::in_root(
+            "/tmp",
+            "base/sessions/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sock",
+        )
+        .unwrap();
         Self::prepare(
             socket_directory.path().to_path_buf(),
             None,

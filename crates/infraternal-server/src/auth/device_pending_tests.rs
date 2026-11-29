@@ -217,6 +217,56 @@ async fn browser(
         .unwrap()
 }
 
+/// The owner's page asks for waiting devices every few seconds. That poll counts
+/// against the session, so it neither spends the address's anonymous budget nor
+/// stops when anonymous callers behind the same address spend it (J1427 P1).
+#[tokio::test]
+async fn the_waiting_list_poll_is_counted_against_its_session() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    f.auth.set_test_http_time(NOW);
+    let owner = Some(f.session.as_str());
+
+    // More polls than one address may spend anonymously, and the address keeps its budget.
+    let app = crate::runtime::test_auth_admission_router(f.auth.clone());
+    for poll in 0..40 {
+        assert_eq!(
+            browser(&app, "device-waiting", owner, &json!({}))
+                .await
+                .status(),
+            StatusCode::OK,
+            "poll {poll}"
+        );
+    }
+    for _ in 0..30 {
+        assert_eq!(
+            browser(&app, "status", None, &json!({})).await.status(),
+            StatusCode::OK,
+            "the polls spent anonymous capacity"
+        );
+    }
+
+    // The address's anonymous budget is gone now, and the owner still polls.
+    assert_eq!(
+        browser(&app, "status", None, &json!({})).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        browser(&app, "device-waiting", owner, &json!({}))
+            .await
+            .status(),
+        StatusCode::OK,
+        "anonymous callers starved the owner's list"
+    );
+    // Without a live session the poll is an anonymous request like any other.
+    assert_eq!(
+        browser(&app, "device-waiting", None, &json!({}))
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
 /// Old attempts stay with their code and a restarted runtime can start a fresh machine's passkey.
 #[tokio::test]
 async fn first_machine_review_after_restart_has_its_own_admission() {
