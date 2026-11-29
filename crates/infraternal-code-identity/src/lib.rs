@@ -1,25 +1,36 @@
-//! Code-signing identity of this process and of a local socket peer (D203 C2, #146).
+//! Code-signing identity of this process and of a local socket peer (D203 C2, #146, #615).
 //!
-//! A root infraternal agent on macOS starts the desktop helper as the console
-//! user (`desktop_user`). Before it reads a byte from that helper, it asks the
-//! kernel which code is on the other end of the socket and checks it with
-//! [`PeerRequirement::verify`]:
+//! The app-window path on macOS has three local hops, and at each one the side
+//! that holds something worth taking checks who is on the other end of the
+//! socket before it reads or sends a byte, with [`PeerRequirement::verify`]:
+//!
+//! - the infraternal agent checks the desktop helper it started
+//!   (`infraternal-desktop-helper`), for a root agent and a rootless one;
+//! - the desktop helper checks that its client is the infraternal agent
+//!   (`kayg.infraternal`), never just a process of the same login (#615);
+//! - the desktop helper checks the capture app it launched
+//!   (`com.infraternal.desktop.helper`), which holds the person's Screen
+//!   Recording and Accessibility grants (#615). The capture app makes the
+//!   mirror check of the helper in Swift (`PeerIdentity.swift`).
+//!
+//! Each check works the same way:
 //!
 //! - The peer is named by its **audit token** (`LOCAL_PEERTOKEN`), never by
 //!   pid, so a recycled pid cannot stand in for it.
 //! - The running code must satisfy a code requirement: the fixed signing
-//!   identifier `infraternal-desktop-helper`, signed by **the same signer as
-//!   this daemon**. The signer is the daemon's Team ID when it has one (a
+//!   identifier of the expected program, signed by **the same signer as
+//!   this process**. The signer is the Team ID when there is one (a
 //!   Developer ID release). A development signature has no Team ID, so its
 //!   leaf certificate's SHA-1 is used instead; that is the form the code
 //!   requirement language takes for a certificate hash.
-//! - A daemon with no certificate at all (ad hoc or unsigned) has no signer
+//! - A process with no certificate at all (ad hoc or unsigned) has no signer
 //!   to compare against, so [`PeerRequirement::for_identifier`] fails and the
-//!   caller refuses cross-user capture rather than trust any peer.
+//!   caller refuses the hop rather than trust any peer.
 //!
 //! Only the requirement string is kept. It is parsed again for each check, a
 //! few times per app-window session, so no Security object is shared between
 //! threads.
+#![cfg(target_os = "macos")]
 #![allow(unsafe_code)]
 
 use core_foundation::{
@@ -243,7 +254,7 @@ impl PeerRequirement {
         code.check_validity(Flags::NONE, &requirement).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "the desktop helper is not signed by this infraternal agent's signer",
+                "the process on the other end is not the expected infraternal code from this signer",
             )
         })
     }
@@ -312,8 +323,8 @@ mod tests {
             assert!(signer_from_team(team).is_err(), "{team:?}");
         }
         assert_eq!(
-            signer_from_team("VP77RTCF3K").unwrap(),
-            Signer::Team("VP77RTCF3K".into())
+            signer_from_team("ZYXWV98765").unwrap(),
+            Signer::Team("ZYXWV98765".into())
         );
     }
 
@@ -327,9 +338,20 @@ mod tests {
     }
 
     /// A test binary is only linker-signed (ad hoc): there is no signer to
-    /// match, so cross-user admission must be refused, not opened to anyone.
+    /// match, so every hop must be refused, not opened to anyone: the agent's
+    /// check of its helper, the helper's check of its client (#615, J1413) and
+    /// the helper's check of the capture app (#615, J1413).
     #[test]
     fn an_ad_hoc_process_has_no_signer_to_trust() {
-        assert!(PeerRequirement::for_identifier("infraternal-desktop-helper").is_err());
+        for identifier in [
+            "infraternal-desktop-helper",
+            "kayg.infraternal",
+            "com.infraternal.desktop.helper",
+        ] {
+            assert!(
+                PeerRequirement::for_identifier(identifier).is_err(),
+                "{identifier}"
+            );
+        }
     }
 }

@@ -13,6 +13,7 @@
 import { resolve } from "node:path";
 import { expect, test, type BrowserContext, type Locator, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
+import { expectKeyValueWrapping } from "./helpers/key-value-wrapping";
 
 /** Where the captures are written (outside the checkout). */
 const OUT = tracerEvidencePath("mesh-routes");
@@ -101,6 +102,7 @@ async function windowOf(page: Page): Promise<Locator> {
   await expect(win.locator(".cl-nets")).toBeVisible({ timeout: 15_000 });
   // sleep: the window's fly-in has no event; the capture waits for it to finish.
   await page.waitForTimeout(1000);
+  await expectKeyValueWrapping(win.locator(".ui-kv-row"), "mesh networks");
   return win;
 }
 
@@ -150,6 +152,21 @@ for (const [name, viewport, scale] of SIZES) {
         await shoot(page, `routes-none-${tag}`);
         await context.close();
       });
+    });
+  }
+}
+
+for (const [name, viewport, scale] of SIZES) {
+  for (const theme of ["ink", "paper"]) {
+    test(`the shared subnet facts stay readable: ${name} ${theme}`, async ({ browser }) => {
+      const context = await browser.newContext({ viewport, deviceScaleFactor: scale, ...(name === "phone" ? { hasTouch: true, isMobile: true } : {}) });
+      const page = await open(context, theme);
+      await scenario(page, "window");
+      const win = await windowOf(page);
+      await expect(win.locator('.cl-net[data-state="pending"] .ui-kv-row')).toHaveCount(2);
+      await expect(win.locator('.cl-net[data-state="pending"] .ui-kv-value').first()).toHaveText("Waiting for approval");
+      await page.screenshot({ path: resolve(OUT, `shared-subnets-${name}-${theme}.png`) });
+      await context.close();
     });
   }
 }

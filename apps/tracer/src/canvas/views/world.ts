@@ -222,6 +222,7 @@ export function createViews(cx: Ctx): ViewsModule {
       c.view.cols = grouped.readColumns(cx, c);
       grouped.arrange(cx, c, c.view.cols);
     } else if (c.view.layout === "tiled") {
+      delete c.view.packedRows;
       // No group in the view: the plain read the product always did, with no style reads (plain columns pay nothing for
       // the grid, D212). A group that a change has just dissolved was already taken apart by `arrange` in that change.
       c.view.cols = [...c.colsEl.querySelectorAll<HTMLElement>(":scope > .cl-col")].map((colEl) => ({

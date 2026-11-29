@@ -11,14 +11,22 @@
  *   less than half on screen hands over to the window in view (D323).
  */
 import type { Ctx, ViewRec } from "../context";
+import { clamp } from "./camera";
+import { drawnWidth } from "../layout/geometry";
 import { nearestStop, type Stops } from "../layout/stops";
 
+/** Finds the visible row and keeps the camera within its window edges. */
 export interface Rows {
+  /** The band nearest the screen centre. */
+  bandInView(c: ViewRec): number | undefined;
+  /** Stops for a resized row, using the cards' packed edges. */
+  resizedStops(c: ViewRec, st: Stops, band: number | undefined): Stops | undefined;
   limit(c: ViewRec, st: Stops, band?: number): number | undefined;
   windowInView(c: ViewRec): string | undefined;
   follow(): void;
 }
 
+/** Builds navigation for views whose windows sit in separate rows. */
 export function createRows(cx: Ctx, stopsFor: (c: ViewRec) => Stops, goStop: (c: ViewRec, i: number) => void): Rows {
   const { camera, state, views } = cx;
   const grouped = (c: ViewRec): boolean => c.view.layout === "tiled" && c.view.cols.some((col) => col.group !== undefined);
@@ -34,6 +42,29 @@ export function createRows(cx: Ctx, stopsFor: (c: ViewRec) => Stops, goStop: (c:
       if (d < bestD) { best = w.row; bestD = d; }
     }
     return best;
+  };
+  /** A resized row needs its own snap points. The default layout still uses its aligned tracks. */
+  const resizedStops = (c: ViewRec, st: Stops, band: number | undefined): Stops | undefined => {
+    if (band === undefined || !c.view.packedRows?.resized.has(band)) return undefined;
+    const { metrics } = state;
+    const start = cx.view.contentRect(c).x;
+    const cards = c.view.cols.flatMap((col, owner) => {
+      const win = col.wins.find((w) => w.row === band && w.rowX !== undefined);
+      return win ? [{ owner, x: start + win.rowX!, w: win.w ?? drawnWidth(col.w, metrics) }] : [];
+    });
+    const last = cards.at(-1);
+    if (!last) return undefined;
+    const end = Math.max(start, last.x + last.w - st.view);
+    const lefts: number[] = [], owners: number[] = [];
+    for (const { owner, x, w } of cards) {
+      const centre = x - Math.max(0, (st.view - w) / 2);
+      const left = Math.round(metrics.narrow ? centre : clamp(centre, start, end));
+      // When several cards fit, the last stop belongs to the last card at that edge.
+      if (left !== lefts.at(-1)) { lefts.push(left); owners.push(owner); }
+      else if (end > start && left === Math.round(end)) owners[owners.length - 1] = owner;
+    }
+    if (!metrics.narrow && Math.round(end) > lefts.at(-1)!) { lefts.push(Math.round(end)); owners.push(last.owner); }
+    return { ...st, lefts, owners };
   };
   const limit = (c: ViewRec, st: Stops, given?: number): number | undefined => {
     const band = given ?? bandInView(c);
@@ -57,10 +88,12 @@ export function createRows(cx: Ctx, stopsFor: (c: ViewRec) => Stops, goStop: (c:
     return right === -Infinity ? undefined : Math.max(st.lefts[0]!, right + (content.x + content.w - widest) - st.view);
   };
   const windowInView = (c: ViewRec): string | undefined => {
-    const st = stopsFor(c), band = bandInView(c);
+    const base = stopsFor(c), band = bandInView(c);
+    const resized = resizedStops(c, base, band);
+    const st = resized ?? base;
     // At the end of the row the window in view is the row's last one: the stop's own column can be the one before it, with the last
     // window beside it, and the breadcrumb would name a window that is not the one the camera went to.
-    const end = limit(c, st, band);
+    const end = resized ? undefined : limit(c, st, band);
     // A row that fits on one screen has no end to scroll to: its end is its start, and its first window is the one in view.
     const atEnd = end !== undefined && end > st.lefts[0]! + 2 && camera.cam.cx - st.view / 2 >= end - 2;
     const owner = atEnd ? c.view.cols.length : st.owners[nearestStop(st, camera.cam.cx)] ?? -1;
@@ -81,10 +114,12 @@ export function createRows(cx: Ctx, stopsFor: (c: ViewRec) => Stops, goStop: (c:
   const follow = (): void => {
     const c = views.get(state.currentView);
     if (!c || !state.canvasLock || !grouped(c) || camera.isMoving) return;
-    const st = stopsFor(c), end = limit(c, st);
+    const st = stopsFor(c), band = bandInView(c);
+    const resized = resizedStops(c, st, band);
+    const end = resized ? resized.lefts.at(-1) : limit(c, st, band);
     if (end !== undefined && camera.cam.cx - st.view / 2 > end + 1) goStop(c, state.snapIdx);
     const active = state.activeWin, id = windowInView(c), next = id ? c.wins.get(id) : undefined;
     if (active && active.owner === c && next && next !== active && visibleShare(active.card.root) < 0.5) cx.win.setActive(next);
   };
-  return { limit, windowInView, follow };
+  return { bandInView, resizedStops, limit, windowInView, follow };
 }

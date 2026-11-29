@@ -12,6 +12,23 @@ from pathlib import Path
 from agent_fixture import exact, integer, varint
 
 
+def thread_switches(pid: int) -> dict[int, int]:
+    """Voluntary plus involuntary context switches of each thread of one process, by thread id."""
+    counts = {}
+    for task in Path(f"/proc/{pid}/task").iterdir():
+        try:
+            counts[int(task.name)] = sum(int(line.split()[1]) for line in (task / "status").read_text().splitlines()
+                                         if "ctxt_switches:" in line)
+        except (OSError, ValueError):
+            pass
+    return counts
+
+
+def switch_growth(before: dict[int, int], after: dict[int, int]) -> int:
+    """Switches between two samples: growth of threads alive in both, plus all of new ones."""
+    return sum(count - before.get(tid, 0) for tid, count in after.items() if count >= before.get(tid, 0))
+
+
 class BinaryNode:
     """Own one daemon, its private runtime directory and a trusted inherited leg-B socket."""
     def __init__(self, binary, scratch, namespace_pid=None, state_path=None):

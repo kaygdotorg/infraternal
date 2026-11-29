@@ -940,16 +940,35 @@ fn run(
     result
 }
 
-/// Checks for permanent window closure before tearing down a failed surface.
+/// Tells the client why a surface failed before tearing it down: the capture
+/// companion's own named refusal when it sent one ([`forward_refusal`], #615),
+/// otherwise a permanent window closure if the control companion reports one.
 fn surface_failure(
     socket: &mut UnixStream,
     native: &mut Native,
     error: io::Error,
 ) -> io::Result<()> {
+    if forward_refusal(socket, &error)? {
+        return Err(error);
+    }
     if let Ok((Kind::Error, body)) = native.call(Kind::Status, br#"{"check_window":true}"#) {
         protocol::write(socket, Kind::Error, &body)?;
     }
     Err(error)
+}
+
+/// Writes the capture companion's named refusal carried by `error`, if any, as
+/// the client's Error reply, so the source learns "Screen Recording is missing"
+/// rather than a dropped lane. Returns whether one was written.
+fn forward_refusal(socket: &mut UnixStream, error: &io::Error) -> io::Result<bool> {
+    let Some(refusal) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<crate::native::TypedRefusal>())
+    else {
+        return Ok(false);
+    };
+    protocol::write(socket, Kind::Error, &refusal.0)?;
+    Ok(true)
 }
 
 /// Answers a keyframe or congestion request by setting the matching flag on the
@@ -1023,5 +1042,32 @@ impl Wake {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+/// The client hears the capture companion's own refusal (#615, J1405).
+mod refusal_forwarding_tests {
+    use super::*;
+
+    /// A carried Screen Recording refusal is written as the client's Error reply with its exact
+    /// body; a generic failure writes nothing, leaving the existing closure check to run.
+    #[test]
+    fn a_named_surface_refusal_reaches_the_client_and_generic_loss_does_not() {
+        let refusal = br#"{"state":"permission_missing","permission":"screen_recording"}"#.to_vec();
+        let (mut helper, mut client) = UnixStream::pair().unwrap();
+        let typed = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            crate::native::TypedRefusal(refusal.clone()),
+        );
+        assert!(forward_refusal(&mut helper, &typed).unwrap());
+        let (kind, body) = protocol::read(&mut client).unwrap();
+        assert_eq!((kind, body), (Kind::Error, refusal));
+        let generic = io::Error::other("Desktop surface capture unavailable.");
+        assert!(!forward_refusal(&mut helper, &generic).unwrap());
+        drop(helper);
+        let mut rest = Vec::new();
+        std::io::Read::read_to_end(&mut client, &mut rest).unwrap();
+        assert!(rest.is_empty(), "a generic loss wrote a reply");
     }
 }

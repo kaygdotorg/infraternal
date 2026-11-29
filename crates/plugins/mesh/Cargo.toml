@@ -55,12 +55,9 @@ uuid = { workspace = true, optional = true }
 hickory-proto = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
-# The Linux device worker uses the multi-thread runtime. Apple nodes use a
+# The Linux and macOS host daemons use the multi-thread runtime (see below). iOS uses a
 # current-thread runtime so the extension can share the engine.
-[target.'cfg(target_os = "linux")'.dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread"] }
-
-[target.'cfg(not(target_os = "linux"))'.dependencies]
+[target.'cfg(not(any(target_os = "linux", target_os = "macos")))'.dependencies]
 tokio.workspace = true
 
 # Unix node builds use the same pinned engine source (D352).
@@ -126,6 +123,7 @@ tokio.workspace = true
 gotatun = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 ipnetwork = { version = "0.21.1", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -134,6 +132,7 @@ security-framework = { version = "3.7.0", optional = true }
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
+infraternal-test-support.workspace = true
 infraternal-mesh-node = { version = "0.1.0", path = "../../infraternal-mesh-node", features = ["test-support"] }
 # Both underlay coalescing suites test the schedule with a paused clock.
 tokio = { workspace = true, features = ["test-util"] }

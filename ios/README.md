@@ -2,17 +2,36 @@
 
 `Infraternal.xcodeproj` contains a small SwiftUI app and a Packet Tunnel
 extension for slice 1. The app sends device-start and redeem requests through
-`URLSession`, opens the server's approval page with
-`ASWebAuthenticationSession`, and passes the resulting invitation to the
-extension. The extension creates a P-256 key with CryptoKit in Simulator or
-the Secure Enclave on a device. Rust builds the CSR, checks the returned
-certificate, opens the QUIC device link, and reports a ping and memory samples.
+`URLSession` and waits for approval. While it waits it shows the request's three
+match words and offers the approval link three ways: "Approve on this device"
+(the server's page in `ASWebAuthenticationSession`), "Share approval link" (the
+share sheet) and a QR code for another device's camera. The wait survives the app
+leaving the screen (`Shared/ApprovalWait.swift`). After approval the app passes
+the resulting invitation to the extension. The extension creates a P-256 key with
+CryptoKit in Simulator or the Secure Enclave on a device. Once the server has
+accepted a join, the extension keeps the key's handle and the certificates in its
+own keychain item and resumes them at the next tunnel start, until the 7-day
+device certificate ends or the server removes the device. While a join is kept,
+the app offers Connect, Disconnect and "Forget this device", never a second
+join. Forgetting stops the tunnel, starts the extension only to erase its keychain
+item and mesh directory, and removes the VPN profile once the extension confirms.
+"Connected" means a peer answered a handshake recently; otherwise the app says
+"Signed in · no peer path yet" and lists each peer's path. Rust builds the CSR, checks the returned
+certificate, and opens the authenticated device link over HTTPS. On iPhone,
+the extension starts the shared GotaTun node and enables Apple’s packet flow
+after the server's authenticated policy has been applied. The device and
+Simulator report extension memory samples where the extension is available.
 
 Build on `kayg@std` while holding `/tmp/infraternal-std-sim.lock`:
 
 ```sh
 scripts/ios/build-xcframework "$HOME/.cache/codex-scratch/j1312/xcframework"
 ```
+
+It first runs `scripts/ios/test-tunnel`, which tests the extension's reconnect,
+packet pump and retirement logic on the Mac without the Rust libraries. That
+logic lives in `Tunnel/TunnelRecovery.swift`, apart from NetworkExtension, so
+those tests can reach it. Run the script alone while changing that file.
 
 The script takes that lock itself, enters the repository's pinned Nix shell,
 sets private `TMPDIR` directories inside Nix, creates the device and Simulator
@@ -23,8 +42,7 @@ ignored `ios/Generated` and `ios/Frameworks` directories.
 The app records `J1312_MEMORY` log entries from the extension's
 `TASK_VM_INFO.phys_footprint` at idle and through each join stage. Capture the
 Simulator log and run `scripts/ios/check-memory <log>`; the gate requires every
-phase and enforces the 20 MiB Q3 ceiling. A successful link screen includes
-the measured idle footprint, join peak, and QUIC ping.
+phase and enforces the 20 MiB Q3 ceiling. These values appear only in the log.
 
 This is a Simulator spike. Device signing still needs the owner's Apple team
 identifier, a provisioning profile, and the Network Extension packet-tunnel

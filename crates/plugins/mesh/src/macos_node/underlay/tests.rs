@@ -698,6 +698,15 @@ fn mac_underlay_announce_device() {
             device: Some(Arc::new(device)),
             handshakes: tokio::task::JoinSet::new(),
             walks: crate::candidate_walks::Walks::default(),
+            #[cfg(feature = "relay")]
+            relayed: std::collections::BTreeMap::new(),
+            #[cfg(feature = "relay")]
+            relay_mtus: std::collections::BTreeMap::new(),
+            #[cfg(feature = "relay")]
+            base_budgets: crate::macos_node::PathBudgets {
+                route_mtus: std::collections::BTreeMap::default(),
+                interface_mtu: 1280,
+            },
             config: Some(snapshot),
             // The harness's point-to-point address installs the route with the utun.
             routes: std::collections::BTreeSet::default(),

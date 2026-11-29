@@ -210,6 +210,8 @@ fn dynamic_public_trust_is_retained_without_becoming_file_only_admission() {
     ).is_none());
 }
 
+/// A join that cannot look up the server's name keeps only the allow-listed DNS
+/// line, shown as plain text. The private remote bytes around it never reach the failure.
 #[test]
 fn failed_join_retains_only_the_allowlisted_host_dns_error() {
     let failure = classify(
@@ -217,10 +219,13 @@ fn failed_join_retains_only_the_allowlisted_host_dns_error() {
         false,
         MeshEvidence::default(),
     );
+    assert!(failure.log_tail.contains(
+        &"The host couldn't find the server's address. Check that the host can look up the server's name, then try again."
+    ));
     assert!(
-        failure
-            .log_tail
-            .contains(&"Join DNS lookup failed: Temporary failure in name resolution.")
+        !serde_json::to_string(&failure)
+            .unwrap()
+            .contains("Temporary failure in name resolution")
     );
     assert!(
         !serde_json::to_string(&failure)
@@ -229,6 +234,7 @@ fn failed_join_retains_only_the_allowlisted_host_dns_error() {
     );
 }
 
+/// Keep each failed install step tied to its next action in plain language.
 #[test]
 fn every_failed_step_names_the_step_and_a_next_action() {
     use infraternal_plugin_ssh::model::{Failure, InstallStep};
@@ -239,7 +245,7 @@ fn every_failed_step_names_the_step_and_a_next_action() {
         InstallStep::Join,
         InstallStep::Start,
     ] {
-        let failure = Failure::install("The remote bootstrap command failed.").at(step);
+        let failure = Failure::install("The command on the host could not finish.").at(step);
         assert!(
             failure.message.contains("Check") || failure.message.contains("Try"),
             "{}",
@@ -269,11 +275,11 @@ fn bootstrap_status_mapping_covers_each_step_and_approved_mode() {
             InstallStep::Start,
         ] {
             for status in [71, 72, 73, 1, 126, 255] {
-                let mut failure = Failure::install("The remote bootstrap command failed.");
+                let mut failure = Failure::install("The command on the host could not finish.");
                 failure.exit_status = Some(status);
-                failure
-                    .log_tail
-                    .push("Remote command returned a failure status; raw output was withheld.");
+                failure.log_tail.push(
+                    "The command on the host could not finish. Additional output was hidden.",
+                );
                 let failure = failure.at(step).in_mode(mode);
                 let public = serde_json::to_value(&failure).unwrap();
                 assert_eq!(public["exit_status"], status);
@@ -285,10 +291,21 @@ fn bootstrap_status_mapping_covers_each_step_and_approved_mode() {
                 };
                 // Only a staging refusal (71) names where it looked, in Details (#394).
                 if status == 71 && !matches!(step, InstallStep::Join) {
-                    assert_eq!(failure.log_tail, vec![setup_location(mode)]);
-                    assert!(failure.log_tail[0].ends_with(path));
+                    assert_eq!(
+                        failure.log_tail,
+                        vec![
+                            "The command on the host could not finish. Additional output was hidden.",
+                            setup_location(mode)
+                        ]
+                    );
+                    assert!(failure.log_tail[1].ends_with(path));
                 } else {
-                    assert_eq!(failure.log_tail, Vec::<&str>::new());
+                    assert_eq!(
+                        failure.log_tail,
+                        vec![
+                            "The command on the host could not finish. Additional output was hidden."
+                        ]
+                    );
                 }
                 match status {
                     71..=73 if matches!(step, InstallStep::Join) => {
@@ -350,6 +367,7 @@ fn status_mapping_preserves_authentication_and_missing_payload_classification() 
     );
 }
 
+/// Keep diagnostic categories stable while never exposing raw host output.
 #[test]
 fn failure_diagnostics_distinguish_auth_trust_transport_and_channel_without_raw_text() {
     use infraternal_plugin_ssh::model::{Failure, FailureKind, InstallStep};
@@ -372,7 +390,7 @@ fn failure_diagnostics_distinguish_auth_trust_transport_and_channel_without_raw_
     assert!(
         !command
             .log_tail
-            .contains(&"The SSH command channel failed.")
+            .contains(&"The SSH command did not finish.")
     );
     assert!(
         !serde_json::to_string(&command)
@@ -410,7 +428,7 @@ fn script_status_diagnostics_are_honest_for_all_nonzero_codes() {
         assert!(
             !failure
                 .log_tail
-                .contains(&"The SSH command channel failed.")
+                .contains(&"The SSH command did not finish.")
         );
         assert_eq!(failure.exit_status, Some(status));
     }

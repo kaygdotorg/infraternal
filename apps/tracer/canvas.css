@@ -88,7 +88,7 @@
 .canvas-popover-ask-actions .ui-button:disabled { opacity: 0.6; cursor: default; }
 .canvas-popover-ask-actions { display: flex; justify-content: flex-end; gap: 0.375rem; padding-top: 0.5rem; }
 .canvas-popover-ask-actions .ui-button { --ui-button-height: var(--ui-control-h); }
-.canvas-popover-ask-actions .canvas-popover-ask-yes { --ui-button-background: var(--danger); --ui-button-color: #fff; }
+.canvas-popover-ask-actions .canvas-popover-ask-yes { --ui-button-background: var(--danger-fill); --ui-button-color: #fff; }
 @media (pointer: coarse) {
   .canvas-popover { border-radius: var(--r-lg); }
   .canvas-popover-head { padding: 1rem 1rem 0; }

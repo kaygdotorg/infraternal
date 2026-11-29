@@ -25,14 +25,17 @@ async fn silent_inventory_helper_releases_control_admission_after_deadline() {
         concat!(
             "#!/usr/bin/env python3\n",
             include_str!("fixtures/atomic_marker.py"),
+            include_str!("fixtures/launcher_peer.py"),
             r#"# Role: acknowledges receipt out of band and keeps the response direction silent.
 import os, socket, sys
+launcher_token = read_launcher_token()
 os.umask(0o077)
 listener = socket.socket(socket.AF_UNIX)
 listener.bind(os.path.join(sys.argv[1], "desktop.sock"))
 listener.listen(1)
 connection, _ = listener.accept()
 listener.close()
+connection.sendall(launcher_token)
 request = connection.recv(65536)
 base = sys.argv[sys.argv.index("--companion-runtime") + 1]
 publish_marker(os.path.join(base, "received"), str(request[5]).encode())

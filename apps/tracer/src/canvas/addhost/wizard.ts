@@ -26,6 +26,7 @@
  */
 import { createSpinner, hostIconMarkup, hostSourceIconMarkup, installFocusRing, mountChipInput, mountStepStatus, PaneStepper, Spring, springCheckbox, createKeyValueList } from "../../../../../packages/ui/src/index";
 import { triggeredByKeyboard } from "../../../../../packages/ui/src/input-source";
+import { copyFeedback, CLIPBOARD, swapIcon } from "../../../../../packages/ui/src/copy-feedback";
 import type { Chip, ChipInputController, HostPlatform, HostSource, StepStatusController, Tick, ToastController } from "../../../../../packages/ui/src/index";
 import { awaitingFresh, awaitingKey, foldEvent, pendingTarget, ProvisioningRun, targetIdFor } from "../../provisioning-client";
 import type { BootstrapEvent, FailureDetail, StartTarget, TargetView } from "../../provisioning-client";
@@ -42,11 +43,11 @@ import { EASE_OUT } from "../../../../../packages/ui/src/motion";
 
 /** Trusted bootstrap boundaries use plain labels in the existing details disclosure. */
 const FAILED_STEP_LABELS: Record<NonNullable<FailureDetail["failed_step"]>, string> = {
-  connect: "Connect to the host",
+  connect: "connecting to the host",
   // Plain names first; the processor architecture stays as quiet secondary text, where it helps to pick the right file.
-  "get-arm64-binary": "Download infraternal (arm64)", "get-x86-64-binary": "Download infraternal (x86_64)",
-  upload: "Copy infraternal to the host", install: "Install infraternal on the host",
-  join: "Connect the host to this server", start: "Start infraternal on the host", readiness: "Check that the terminal opens",
+  "get-arm64-binary": "downloading infraternal (arm64)", "get-x86-64-binary": "downloading infraternal (x86_64)",
+  upload: "copying infraternal to the host", install: "installing infraternal on the host",
+  join: "connecting the host to this server", start: "starting infraternal on the host", readiness: "checking that the terminal opens",
 };
 const SOURCE_LABELS: Record<HostSource, string> = { netbird: "NetBird", tailscale: "Tailscale", "known-hosts": "Known hosts", "ssh-config": "SSH config", "already-added": "Added" };
 const reducedMotion = (): boolean => matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -879,9 +880,11 @@ export class Wizard {
   }
 
   // ── Failure, host key, choose a method, install ────────────────────────────
+  /** Explain the fixed reason the host stopped without repeating the card's summary. */
   private detailsOf(job: Job): string {
     const failure = job.view.failure;
-    const lines = [...(job.view.leftovers?.findings ?? []), failure?.failed_step ? `Failed step: ${FAILED_STEP_LABELS[failure.failed_step]}` : "", ...failureDiagnostics(failure, guideFor(job.entry.label, failure)).map((line) => line === failure?.message ? `The server said: ${line}` : line)].filter(Boolean);
+    if (failure?.join_locally === "macos") return `Step: checking the system. ${job.entry.label} runs macOS; adding over SSH works for Linux machines.`;
+    const lines = [...(job.view.leftovers?.findings ?? []), failure?.failed_step ? `Step: ${FAILED_STEP_LABELS[failure.failed_step]}.` : "", ...failureDiagnostics(failure, guideFor(job.entry.label, failure))].filter(Boolean);
     return lines.join("\n");
   }
 
@@ -898,6 +901,7 @@ export class Wizard {
     const hostId = job.view.failure?.already_added ? job.view.failure.host_id : undefined;
     const openId = hostId && this.deps.sink.hasHost?.(hostId) !== false ? hostId : undefined;
     const guide: Guide = guideFor(job.entry.label, job.view.failure, openId !== undefined, job.entry.user);
+    const localJoin = job.view.failure?.join_locally === "macos";
     const replaceStuck = guide.fix === "replace-stuck-install";
     if (replaceStuck) guide.fix = "start-fresh";
     // Leftovers and a running setup are news to act on, not errors: a neutral icon, no red. Only a running
@@ -908,9 +912,15 @@ export class Wizard {
     const retirement = guide.fix === "retire-install" ? job.view.failure?.retirement : undefined;
     page.innerHTML = `${this.hero(icon, guide.tone === "danger" ? "danger" : "")}<h1 class="ah-title">${escapeHtml(guide.title)}</h1>
       <p class="ah-lede">${escapeHtml(guide.happened)}</p>${guide.next ? `
-      <p class="ah-text">${escapeHtml(guide.next)}</p>` : ""}${closing.length ? `
+      <p class="ah-text">${escapeHtml(guide.next)}</p>` : ""}${localJoin ? `
+      <div class="auth-command ah-local-command" role="group" aria-label="Join command"><code data-join-command></code><button class="icon-action" type="button" data-ah="copy-join-command" aria-label="Copy command">${swapIcon(CLIPBOARD)}</button></div>` : ""}${closing.length ? `
       <p class="ah-text" data-terminal-summary>${closing.length === 1 ? "1 open terminal. Start fresh closes it." : `${closing.length} open terminals. Start fresh closes them.`}</p>
       <div class="ah-keyblock" data-kv></div>` : ""}${retirement?.install ? `<div class="ah-keyblock" data-retirement></div>` : ""}${this.detailsBlock(job)}`;
+    if (localJoin) {
+      const command = `infraternal up ${location.origin}`;
+      page.querySelector<HTMLElement>("[data-join-command]")!.textContent = command;
+      page.querySelector<HTMLButtonElement>("[data-ah='copy-join-command']")!.dataset.command = command;
+    }
     if (closing.length) {
       const list = createKeyValueList("The terminals Start fresh closes");
       list.set(closing.map((terminal, index) => ({ key: `Terminal ${index + 1}`, value: takeoverTerminalLabel(terminal) })));
@@ -923,7 +933,7 @@ export class Wizard {
     }
     const open = openId ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="open-terminal" data-host-id="${escapeHtml(openId)}">${svg(ICON.terminal)}<span>Open a terminal</span></button>` : "";
     const install = guide.fix === "install-command" ? `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="install">Install from the host</button>` : "";
-    const join = guide.fix === "join-command" ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="install"><span>Use infraternal up</span></button>` : "";
+    const join = guide.fix === "join-command" && !localJoin ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="install"><span>Use infraternal up</span></button>` : "";
     const unlock = guide.fix === "unlock" ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="unlock-retry">${svg(ICON.shieldCheck)}<span>Unlock</span></button>` : "";
     const takeOver = guide.fix === "take-over" ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="review-take-over"><span>Take over</span></button>` : "";
     const retire = retirement ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="retire-install"><span>${retirement.install ? "Retire and continue" : "Check installation"}</span></button>` : "";
@@ -1291,6 +1301,7 @@ export class Wizard {
     else if (action === "take-over") { if (this.fixing) this.takeOver(this.fixing); }
     else if (action === "back-failure") this.go("failure", -1);
     else if (action === "install") { this.installFrom = this.page === "choose" ? "choose" : "failure"; this.go("install"); }
+    else if (action === "copy-join-command") { const command = target.dataset.command; if (command) void copyFeedback(target, command, event.detail === 0); }
     else if (action === "back-install") this.go(this.installFrom, -1);
     else if (action === "trust-key") void this.trustKey();
     else if (action === "submit-method") void this.submitMethod();

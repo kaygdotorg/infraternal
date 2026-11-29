@@ -19,14 +19,27 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 /// The node's relay manager: the relay role and the relay paths (D402).
-#[cfg(all(feature = "relay", target_os = "linux"))]
+#[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
 #[path = "node_relays.rs"]
 mod relays;
-#[cfg(all(feature = "relay", target_os = "linux"))]
+/// Enrolled-origin carrier used by the relay client's TLS fallback.
+#[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+pub use infraternal_plugin_relay::stream::{
+    Carrier as RelayCarrier, OpenCarrier as RelayOpenCarrier,
+};
+#[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
 pub use relays::{
     CredentialSource as RelayCredentialSource, HostLeaf as RelayHostLeaf,
     set_credentials as set_relay_credentials,
 };
+
+/// Read disposable proof credentials, with the proof's public WebSocket opener.
+#[cfg(all(
+    feature = "test-support",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use relays::test_credentials as test_relay_credentials;
 
 /// The process retains kernel state across a remote-channel reconnect. A socket loss
 /// never drops this owner; only explicit down retires the component [166].
@@ -113,8 +126,8 @@ pub struct MeshNodePlugin {
     server_link: infraternal_plugin_api::server_path::ServerLink,
     configuration_observer: Option<ConfigurationObserver>,
     proxy_containment: Option<ProxyContainmentProbe>,
-    /// The relay role and relay paths (D402); only on a Linux node built with relays.
-    #[cfg(all(feature = "relay", target_os = "linux"))]
+    /// The relay role and relay paths (D402); enabled on Linux and macOS nodes built with relays.
+    #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
     relays: Option<relays::RelayManager>,
     // The kernel dump behind the first `mesh.peers` page, reused by the pages that follow it (see `peer_page`).
     dump: Option<(std::time::Instant, Counters)>,
@@ -185,7 +198,7 @@ impl MeshNodePlugin {
         Self {
             // The relay paths start from the list saved last, so a restart with the server
             // down still knows its relays (D285, D402 Q2).
-            #[cfg(all(feature = "relay", target_os = "linux"))]
+            #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays: Some(relays::RelayManager::new(
                 owner.clone(),
                 &crate::relay_list::load(path),
@@ -216,8 +229,49 @@ impl MeshNodePlugin {
             server_link: infraternal_plugin_api::server_path::ServerLink::default(),
             configuration_observer: None,
             proxy_containment: None,
-            #[cfg(all(feature = "relay", target_os = "linux"))]
+            #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays: None,
+            dump: None,
+        }
+    }
+
+    /// Bind an already restored node with its state directory so it persists and loads the
+    /// pushed relay list and runs the relay manager across restarts (D285, D402 Q2).
+    #[must_use]
+    pub fn from_node_at(node: Node, path: &std::path::Path) -> Self {
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+        let restored = node
+            .active()
+            .then(|| (node.config().cloned(), node.counters().ok()));
+        let owner = Arc::new(Mutex::new(Owner {
+            node: Some(node),
+            path: Some(path.to_owned()),
+            restore_failed: false,
+        }));
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+        let relays = {
+            let manager = relays::RelayManager::new(owner.clone(), &crate::relay_list::load(path));
+            if let Some((config, counters)) = restored
+                && manager.has_relays()
+            {
+                manager.configured(
+                    config.as_ref(),
+                    std::time::SystemTime::now(),
+                    counters.as_ref(),
+                );
+            }
+            Some(manager)
+        };
+        Self {
+            owner,
+            changed: AtomicBool::new(false),
+            ensure_failed: false,
+            configure_failed: false,
+            server_link: infraternal_plugin_api::server_path::ServerLink::default(),
+            configuration_observer: None,
+            proxy_containment: None,
+            #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+            relays,
             dump: None,
         }
     }
@@ -269,7 +323,7 @@ impl Default for MeshNodePlugin {
             server_link: infraternal_plugin_api::server_path::ServerLink::default(),
             configuration_observer: None,
             proxy_containment: None,
-            #[cfg(all(feature = "relay", target_os = "linux"))]
+            #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays: None,
             dump: None,
         }
@@ -445,13 +499,13 @@ impl AgentPlugin for MeshNodePlugin {
     fn call(&mut self, action: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         // Taken before a configuration chunk is applied: a handshake that completes while
         // the snapshot is applied is then newer than the time its peers were installed.
-        #[cfg(all(feature = "relay", target_os = "linux"))]
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         let started = std::time::SystemTime::now();
         // The engine's counters as the configuration was applied, for the relay deadlines.
-        #[cfg(all(feature = "relay", target_os = "linux"))]
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         let mut relay_counters = None;
         let request = parse_action(action, input)?;
-        #[cfg(all(feature = "relay", target_os = "linux"))]
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         let mut relay_identity_changed = false;
         // Proxy callbacks update this node's firewall, so release the Mesh owner lock before
         // notifying the sibling component to preserve one-way lock ordering.
@@ -556,7 +610,10 @@ impl AgentPlugin for MeshNodePlugin {
                     let (value, key_changed) = rotation_response(node, request)?;
                     if key_changed {
                         self.changed.store(true, Ordering::Release);
-                        #[cfg(all(feature = "relay", target_os = "linux"))]
+                        #[cfg(all(
+                            feature = "relay",
+                            any(target_os = "linux", target_os = "macos")
+                        ))]
                         {
                             relay_identity_changed = true;
                         }
@@ -595,7 +652,7 @@ impl AgentPlugin for MeshNodePlugin {
                         "enforcement": access_enforcement(node),
                         "kernel_guard": kernel_guard_status(node),
                     });
-                    #[cfg(all(feature = "relay", target_os = "linux"))]
+                    #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
                     if let Some(relays) = &self.relays {
                         let mut relay = relays.status();
                         // Name each relayed peer the way `mesh peers` does.
@@ -647,16 +704,31 @@ impl AgentPlugin for MeshNodePlugin {
                     {
                         tracing::warn!(%error, "mesh: could not save the relay list");
                     }
-                    #[cfg(all(feature = "relay", target_os = "linux"))]
-                    let (accepted, serving) = self
-                        .relays
-                        .as_ref()
-                        .map_or((true, None), |relays| relays.set_list(&list));
-                    #[cfg(not(all(feature = "relay", target_os = "linux")))]
+                    #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+                    let (accepted, serving, websocket) =
+                        self.relays.as_ref().map_or((true, None, false), |relays| {
+                            relays.set_list(&list, owner_path.as_deref())
+                        });
+                    #[cfg(not(all(
+                        feature = "relay",
+                        any(target_os = "linux", target_os = "macos")
+                    )))]
                     let accepted = true;
-                    #[cfg(not(all(feature = "relay", target_os = "linux")))]
+                    #[cfg(not(all(
+                        feature = "relay",
+                        any(target_os = "linux", target_os = "macos")
+                    )))]
                     let serving: Option<u16> = None;
-                    json!(crate::relay_list::RelaysReply { accepted, serving })
+                    #[cfg(not(all(
+                        feature = "relay",
+                        any(target_os = "linux", target_os = "macos")
+                    )))]
+                    let websocket = false;
+                    json!(crate::relay_list::RelaysReply {
+                        accepted,
+                        serving,
+                        websocket
+                    })
                 }
                 Request::Peers(page) => {
                     if page.cursor.as_ref().is_some_and(|cursor| {
@@ -684,7 +756,7 @@ impl AgentPlugin for MeshNodePlugin {
                     peer_page(node.config(), counters, page.cursor.as_ref(), page.presence)?
                 }
             };
-            #[cfg(all(feature = "relay", target_os = "linux"))]
+            #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             if action == "mesh.configure"
                 && self
                     .relays
@@ -705,13 +777,13 @@ impl AgentPlugin for MeshNodePlugin {
             });
             (result, observed_config)
         };
-        #[cfg(all(feature = "relay", target_os = "linux"))]
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         if action == "mesh.down"
             && let Some(relays) = &self.relays
         {
             relays.mesh_down();
         }
-        #[cfg(all(feature = "relay", target_os = "linux"))]
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         if relay_identity_changed && let Some(relays) = &self.relays {
             relays.identity_changed();
         }
@@ -722,7 +794,7 @@ impl AgentPlugin for MeshNodePlugin {
             self.changed.store(true, Ordering::Release);
         }
         // A complete configuration gives every new or changed peer its relay deadline.
-        #[cfg(all(feature = "relay", target_os = "linux"))]
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         if action == "mesh.configure"
             && let (Some(relays), Some((config, _))) = (&self.relays, &observed_config)
         {
@@ -1142,7 +1214,11 @@ mod tests {
     }
 
     /// A rejected renewed relay leaf is reported so the coordinator retries it.
-    #[cfg(all(feature = "test-support", feature = "relay", target_os = "linux"))]
+    #[cfg(all(
+        feature = "test-support",
+        feature = "relay",
+        any(target_os = "linux", target_os = "macos")
+    ))]
     #[test]
     fn a_failed_relay_leaf_update_is_not_acknowledged() {
         use crate::relay_list::{RelayList, ServeRelay};
@@ -1154,6 +1230,7 @@ mod tests {
         let mut ca = Authority::new();
         let (leaf, key) = ca.issue_pem(Purpose::Relay(NAME));
         let role = ServeRelay {
+            websocket: false,
             name: NAME.into(),
             port: 0,
             leaf: format!("{leaf}{key}"),

@@ -33,6 +33,7 @@ import type { ViewModel } from "./model/types";
 import { createPill } from "./toolbar/pill";
 import { installPalette } from "./toolbar/palette";
 import type { createPhoneContextBar } from "./toolbar/phone-context-bar";
+import { PHONE_CONTEXT_QUERY } from "./toolbar/phone-context-loader";
 import { createToolbar } from "./toolbar/row";
 import { installShortcuts } from "./toolbar/shortcuts";
 import { createTree } from "./toolbar/tree";
@@ -75,7 +76,7 @@ export interface CanvasController {
 export function createCanvas(core: CoreScreen, options: CanvasOptions): CanvasController {
   const { stage } = core;
   stage.dataset.canvas = "on";
-  stage.dataset.clusters = "";
+  stage.toggleAttribute("data-phone-context", Boolean(options.phoneContext) && matchMedia(PHONE_CONTEXT_QUERY).matches);
   core.panes.querySelector(".pane-card")?.remove();
   const viewport = el("div", "cl-viewport");
   viewport.setAttribute("aria-label", "Canvas of views");

@@ -179,7 +179,7 @@ const fingerprintOf = (name: string): string => `SHA256:${createHash("sha256").u
 function failureOf(target: Target): Failure | undefined {
   const host = target.fixture;
   const name = target.name;
-  if (/^unsupported/.test(name)) return { phase: 0, beforeLogin: false, kind: "unsupported", message: "This host does not run systemd as a user service.", evidence: "init: openrc\nuser systemd: unavailable" };
+  if (/^unsupported/.test(name)) return { phase: 0, beforeLogin: false, kind: "unsupported", message: "This machine cannot keep the infraternal agent running as a background service.", evidence: "init: openrc\nuser service: unavailable" };
   if (/^(newkey|changedkey)/.test(name) && !trusted.has(name)) {
     return { phase: 0, beforeLogin: true, kind: "host-key", message: "The SSH host key is not trusted.", evidence: "Checking SSH and host support.", fingerprints: [fingerprintOf(name)], ...(name.startsWith("changedkey") ? { keyChanged: true } : {}) };
   }
@@ -196,9 +196,9 @@ function failureOf(target: Target): Failure | undefined {
   if (/^running/.test(name)) return { phase: 0, beforeLogin: false, kind: "setup_running", message: "Another setup is still running on this host.", evidence: "A setup holds the lock on this host." };
   if (/^added/.test(name)) return { phase: 0, beforeLogin: true, kind: "install", message: "This host is already added. Open its terminal from Console.", evidence: "", alreadyAdded: true };
   if (/^nodetail/.test(name)) return { phase: 0, beforeLogin: true, kind: "install", message: "Setup stopped before this host was ready.", evidence: "Setup stopped before this host was ready." };
-  if (/^connectfail/.test(name)) return { failed_step: "connect", phase: 0, beforeLogin: true, kind: "install", message: "Connecting to the host failed. Check SSH access and the host service, then try again.", evidence: "The SSH connection setup failed." };
+  if (/^connectfail/.test(name)) return { failed_step: "connect", phase: 0, beforeLogin: true, kind: "install", message: "Connecting to the host failed. Check SSH access and the host service, then try again.", evidence: "The SSH connection could not be made." };
   if (/^netbird-ssh/.test(name)) return { failed_step: "connect", phase: 0, beforeLogin: true, kind: "auth", choose: true, sshServer: "netbird", message: "The SSH server rejected sign-in.", evidence: "The SSH server offered sign-in with a password.\nTried signing in without a key or password." };
-  if (/^mac-ssh/.test(name)) return { failed_step: "connect", phase: 0, beforeLogin: false, kind: "unsupported", joinLocally: "macos", message: "The SSH system check found macOS. Installing over SSH requires Linux with systemd.", evidence: "" };
+  if (/^mac-ssh/.test(name)) return { failed_step: "connect", phase: 0, beforeLogin: false, kind: "unsupported", joinLocally: "macos", message: "Macs must be added from their own terminal.", evidence: "" };
   if (/^(installed|takeover)/.test(name)) return { failed_step: "connect", phase: 0, beforeLogin: false, kind: "unrecognized_install", message: "This machine already has an infraternal agent from an earlier setup, so nothing was changed. If an infraternal server still lists it, remove it there to uninstall it, then add it here again.", evidence: "Setup location: /var/lib/infraternal" };
   for (const refusal of ["cache", "prepared", "foreign"] as const) {
     if (name.startsWith(`unproven-${refusal}`)) return { failed_step: "upload", phase: 1, beforeLogin: false, kind: "unproven_files", refusal, message: "Setup changed nothing.", evidence: "Setup location: /var/lib/infraternal" };
@@ -446,16 +446,16 @@ export function serveProvisioning(socket: WebSocket, _request: IncomingMessage, 
   }
 
   function start(command: Record<string, unknown>): void {
-    if (started) return refuse("A host batch is already running on this connection.");
+    if (started) return refuse("Host setup is already running.");
     const list = command.targets;
-    if (!Array.isArray(list) || list.length === 0 || list.length > MAX_TARGETS) return send({ error: "invalid bootstrap request" });
+    if (!Array.isArray(list) || list.length === 0 || list.length > MAX_TARGETS) return send({ error: "invalid host setup request" });
     const parsed: Target[] = [];
     for (const [index, item] of list.entries()) {
       const entry = item as Record<string, unknown> | null;
       const address = entry?.address as Record<string, unknown> | undefined;
       if (!entry || typeof entry.id !== "string" || !IDENTIFIER.test(entry.id) || parsed.some((target) => target.id === entry.id)
         || !address || (address.kind !== "manual" && address.kind !== "discovered") || typeof address.value !== "string" || !address.value) {
-        return send({ error: "invalid bootstrap request" });
+        return send({ error: "invalid host setup request" });
       }
       const mode = entry.mode === "root" ? "root" : "rootless";
       const auth = Array.isArray(command.auth_once) ? command.auth_once.find((item) => item?.target === entry.id)?.auth : undefined;
@@ -472,9 +472,9 @@ export function serveProvisioning(socket: WebSocket, _request: IncomingMessage, 
   }
 
   function retry(command: Record<string, unknown>): void {
-    if (!started) return refuse("Start a host batch first.");
+    if (!started) return refuse("Start host setup first.");
     const target = typeof command.target === "string" ? targets.get(command.target) : undefined;
-    if (!target) return refuse("That host is not in this batch.");
+    if (!target) return refuse("That host is not part of this setup request.");
     if (target.state !== "failed") return refuse("Only a failed host can be retried.");
     if (target.attempt >= MAX_ATTEMPTS) return refuse("This host has used all its attempts.");
     target.attempt += 1;
@@ -487,10 +487,10 @@ export function serveProvisioning(socket: WebSocket, _request: IncomingMessage, 
 
   /** `start-fresh`: valid only for a target paused on leftovers, with that pause's single-use challenge. */
   function startFresh(command: Record<string, unknown>): void {
-    if (!started) return refuse("Start a host batch first.");
+    if (!started) return refuse("Start host setup first.");
     const target = typeof command.target === "string" ? targets.get(command.target) : undefined;
-    if (!target) return refuse("That host is not in this batch.");
-    if (!target.challenge || !target.resume || (command.challenge !== target.challenge && command.challenge !== target.skipChallenge)) return refuse("This earlier setup observation is no longer available. Retry the host check.");
+    if (!target) return refuse("That host is not part of this setup request.");
+    if (!target.challenge || !target.resume || (command.challenge !== target.challenge && command.challenge !== target.skipChallenge)) return refuse("The earlier setup check is no longer available. Check this host again.");
     const resume = target.resume;
     target.challenge = undefined;
     delete target.skipChallenge;
@@ -502,9 +502,9 @@ export function serveProvisioning(socket: WebSocket, _request: IncomingMessage, 
   }
 
   function replay(command: Record<string, unknown>): void {
-    if (!started) return refuse("Start a host batch first.");
+    if (!started) return refuse("Start host setup first.");
     const after = command.after;
-    if (typeof after !== "number" || !Number.isInteger(after) || after < 0) return send({ error: "invalid bootstrap request" });
+    if (typeof after !== "number" || !Number.isInteger(after) || after < 0) return send({ error: "invalid host setup request" });
     const oldest = events[0]?.sequence ?? sequence + 1;
     if (oldest > after + 1) send({ resync: true, oldest });
     for (const event of events) if (event.sequence > after) send(event);
@@ -512,7 +512,7 @@ export function serveProvisioning(socket: WebSocket, _request: IncomingMessage, 
 
   socket.on("message", (raw, binary) => {
     const text = raw.toString();
-    if (binary || Buffer.byteLength(text) > MAX_COMMAND_BYTES) return send({ error: "invalid bootstrap request" });
+    if (binary || Buffer.byteLength(text) > MAX_COMMAND_BYTES) return send({ error: "invalid host setup request" });
     let command: Record<string, unknown>;
     try {
       const value: unknown = JSON.parse(text);

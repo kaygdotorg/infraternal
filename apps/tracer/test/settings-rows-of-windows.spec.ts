@@ -7,6 +7,8 @@
  */
 import { mkdirSync } from "node:fs";
 import { expect, test, type Page } from "playwright/test";
+import { expectKeyValueWrapping } from "./helpers/key-value-wrapping";
+import { tracerEvidencePath } from "./evidence-path";
 
 const SHOTS = process.env.SETTINGS_SHOTS;
 /** `SETTINGS_THEME=latte` writes the light captures (the default is the dark `mocha`). */
@@ -24,6 +26,30 @@ const ROWS = ["appearance", "terminal", "you", "machines", "mesh", "sharing", "a
 const WINDOW_COUNTS = [2, 4, 5, 3, 5, 2, 2];
 /** Total windows expected in the desktop and phone versions of the same fixture. */
 const WINDOW_COUNT = WINDOW_COUNTS.reduce((total, count) => total + count, 0);
+
+for (const [name, viewport, scale, mobile] of [
+  ["desktop", { width: 1440, height: 900 }, 2, false],
+  ["phone", { width: 393, height: 852 }, 3, true],
+] as const) {
+  for (const theme of ["ink", "paper"]) {
+    test(`a short Settings fact stays together in the shared list: ${name} ${theme}`, async ({ browser }) => {
+      const context = await browser.newContext({ viewport, deviceScaleFactor: scale, ...(mobile ? { hasTouch: true, isMobile: true } : {}) });
+      const page = await context.newPage();
+      await page.goto(`/?mock=1&proto=clusters&docs=1&scene=3&theme=${theme}&bg=none&at=machines`);
+      await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
+      // sleep: the preview's opening animation has no event; the action should land after the canvas settles.
+      await page.waitForTimeout(1800);
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: "canvas:settings:machines.updates", source: "keyboard" } })));
+      const rows = page.locator('[data-window-id="s-machines-updates"] .ui-kv-row');
+      await expect(rows).toHaveCount(3, { timeout: 15_000 });
+      const behind = page.locator('[data-window-id="s-machines-updates"] .ui-kv-row', { has: page.locator(".ui-kv-key", { hasText: "Behind" }) }).locator(".ui-kv-value");
+      await expect(behind).toHaveText("1 machine");
+      await expectKeyValueWrapping(rows, `Settings Updates ${name} ${theme}`);
+      await page.screenshot({ path: tracerEvidencePath("J1416", `settings-one-machine-${name}-${theme}.png`) });
+      await context.close();
+    });
+  }
+}
 
 async function open(page: Page, extra = ""): Promise<void> {
   await page.goto(`${URL}${extra.includes("&at=") ? extra : `&at=appearance${extra}`}`);
@@ -48,6 +74,7 @@ const active = (page: Page): Promise<string | undefined> => page.evaluate(() => 
 
 /** Rows inside one window: the name, help, control and (for typed settings) range share one left edge; switch and choice rows carry no caption; the control and its Reset share a centre line. */
 async function checkRows(page: Page, windowId: string): Promise<number> {
+  await expectKeyValueWrapping(page.locator(`[data-window-id="${windowId}"] .ui-kv-row`), `settings ${windowId}`);
   const rows = await page.evaluate((id) => [...document.querySelectorAll<HTMLElement>(`[data-window-id="${id}"] .ui-setting`)].map((r) => {
     const q = (s: string): DOMRect => r.querySelector(s)!.getBoundingClientRect();
     const kind = r.dataset.kind ?? "";
@@ -1364,7 +1391,7 @@ test("desktop: a wheel at the end of a window's content never steps to the next 
 });
 
 /** A resize drag changes only its own window (D323): the windows above, below and beside it keep their size, whichever edge is dragged. */
-test("desktop: narrowing one window leaves the rest of its column and its row as they were", async ({ browser }) => {
+test("desktop: narrowing one window keeps the gap and the other windows' sizes", async ({ browser }) => {
   test.setTimeout(240_000);
   const context = await browser.newContext({ ...SIZES.desktop, baseURL: baseURL() });
   const page = await context.newPage();
@@ -1381,10 +1408,49 @@ test("desktop: narrowing one window leaves the rest of its column and its row as
   expect(Number(after["s-appearance-themes"]!.split("x")[0]), "Themes is narrower").toBeLessThan(Number(before["s-appearance-themes"]!.split("x")[0]) - 100);
   expect(after["s-appearance-themes"]!.split("x")[1], "and as tall as it was").toBe(before["s-appearance-themes"]!.split("x")[1]);
   for (const [id, size] of Object.entries(before)) if (id !== "s-appearance-themes") expect(after[id], `${id} kept its size`).toBe(size);
-  // Layout, in the same row, did not follow Themes' edge: the column's other windows still fill the track.
+  // Layout follows the resized edge. Typing, in a different row, still fills its original track.
+  const themesRight = await page.locator('[data-window-id="s-appearance-themes"]').evaluate((n) => n.getBoundingClientRect().right);
   const fontLeft = await page.evaluate(() => document.querySelector('[data-window-id="s-appearance-layout"]')!.getBoundingClientRect().left);
   const typingRight = await page.evaluate(() => document.querySelector('[data-window-id="s-terminal-typing"]')!.getBoundingClientRect().right);
-  expect(fontLeft - typingRight, "the track is as wide as its widest window").toBeGreaterThan(0);
+  near(fontLeft - themesRight, 12, "the resized window keeps one gap to its neighbour");
+  expect(typingRight).toBeGreaterThan(themesRight);
+  await context.close();
+});
+
+/** The phone's resize handles also keep neighbouring Settings cards packed. */
+test("phone: narrowing Apps keeps one gap to Devices and both stay reachable", async ({ browser }) => {
+  const context = await browser.newContext({ ...SIZES.phone, baseURL: baseURL(), reducedMotion: "reduce" });
+  const page = await context.newPage();
+  await open(page, "&at=you.apps");
+  const apps = page.locator('[data-window-id="s-you-apps"]');
+  const devices = page.locator('[data-window-id="s-you-devices"]');
+  const first = (await apps.boundingBox())!;
+  const next = (await devices.boundingBox())!;
+  const pill = (await apps.locator(".ui-window-pill").boundingBox())!;
+  const actions = (await apps.locator(".ui-window-actions").boundingBox())!;
+  const cdp = await context.newCDPSession(page);
+  /** A finger varies only the horizontal position while the corner is dragged. */
+  const finger = (type: "touchStart" | "touchMove" | "touchEnd", x: number, y: number) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
+  await finger("touchStart", (pill.x + pill.width + actions.x) / 2, pill.y + pill.height / 2);
+  await expect(apps).toHaveAttribute("data-resize", "touch");
+  await finger("touchEnd", 0, 0);
+  const corner = (await apps.locator('.ui-window-resize[data-edge="ne"]').boundingBox())!;
+  const x = corner.x + corner.width / 2, y = corner.y + corner.height / 2;
+  await finger("touchStart", x, y);
+  await finger("touchMove", x - 40, y);
+  await finger("touchEnd", 0, 0);
+  await expect.poll(async () => (await apps.boundingBox())!.width).toBeLessThan(first.width);
+  const narrowed = (await apps.boundingBox())!;
+  const moved = (await devices.boundingBox())!;
+  near(moved.x - narrowed.x - narrowed.width, 12, "Apps and Devices are still neighbours");
+  near(moved.width, next.width, "Devices kept its width");
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: "canvas:settings:you.devices", source: "keyboard" } })));
+  await expect.poll(async () => {
+    const box = (await devices.boundingBox())!;
+    return Math.abs(box.x + box.width / 2 - 393 / 2);
+  }).toBeLessThanOrEqual(1);
+  await shot(page, "apps-gap-phone");
   await context.close();
 });
 

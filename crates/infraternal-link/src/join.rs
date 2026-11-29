@@ -18,13 +18,20 @@
 //!   the two halves here: [`PreparedJoin::new`] checks the invitation and
 //!   builds the body, and [`PreparedJoin::finish`] checks the reply.
 //!
+//! A device that must come back after a restart keeps its enrollment with
+//! [`Joined::to_stored`] and rebuilds it with [`Joined::restore`], which holds
+//! the record and its key to the same checks as the join reply. The record has
+//! no private key and no token.
+//!
 //! Every refusal is one of a few [`JoinError`] values that carry no server
 //! text, certificate bytes or token, so nothing secret reaches a log line.
 //! The invitation's token is a one-time capability: the request body that
 //! carries it is zeroed when it is dropped.
 
 use crate::{
-    enrollment::{JoinInvitation, JoinRequest, JoinResponse, Mode},
+    enrollment::{
+        JOIN_REASON_HEADER, JoinInvitation, JoinRefusalReason, JoinRequest, JoinResponse, Mode,
+    },
     identity::{ClientIdentity, IdentitySigner, KeyAlgorithm},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -36,6 +43,10 @@ use zeroize::Zeroizing;
 pub const MAX_RESPONSE: usize = 8192;
 /// Largest certificate the client accepts from the reply, in DER bytes.
 const MAX_CERTIFICATE: usize = 4096;
+/// Largest stored enrollment the client reads, in bytes.
+pub const MAX_STORED: usize = 16 * 1024;
+/// The version of the stored enrollment record this client writes and reads.
+const STORED_VERSION: u8 = 1;
 /// The whole HTTPS join (connect, handshake, request, reply) must finish in this.
 pub const JOIN_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -53,13 +64,21 @@ pub enum JoinError {
     /// deadline passed. The kind is the underlying I/O kind.
     Network(io::ErrorKind),
     /// The server answered with this non-200 status (403: the invitation was
-    /// refused, spent or expired).
+    /// refused, spent or expired) and no known `infraternal-join-reason` header.
     Status(u16),
+    /// A join refusal carrying a stable, content-free reason code from either
+    /// `infraternal-join-reason` or local certificate clock checks (#669, J1449 P2-7).
+    Refused(JoinRefusalReason),
     /// The reply is malformed, or its certificate does not chain to the
     /// invited CA as a client certificate, or does not certify this key.
     Reply,
     /// The identity key could not build or sign the request.
     Key,
+    /// A stored enrollment is malformed, was written for another key, or no
+    /// longer passes the checks of a join reply.
+    Stored,
+    /// A stored enrollment's certificate has reached the end of its validity.
+    Expired,
 }
 
 impl fmt::Display for JoinError {
@@ -69,8 +88,11 @@ impl fmt::Display for JoinError {
             Self::SystemRoots => "this server's HTTPS needs the platform's public roots",
             Self::Network(_) => "the server could not be reached over HTTPS",
             Self::Status(_) => "the server refused the join",
+            Self::Refused(reason) => reason.plain_message(),
             Self::Reply => "the server's join reply could not be verified",
             Self::Key => "the identity key could not sign the join request",
+            Self::Stored => "the saved enrollment could not be verified",
+            Self::Expired => "the saved enrollment's certificate has expired",
         })
     }
 }
@@ -140,6 +162,122 @@ pub enum HttpsTrust {
     Pinned(CertificateDer<'static>),
     /// Ordinary public roots; the platform makes the request.
     SystemRoots,
+}
+
+/// A device enrollment in the form a node keeps between starts.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredEnrolment {
+    /// The record's layout, so a later one is never misread.
+    version: u8,
+    /// The device id the invitation bound.
+    host_id: uuid::Uuid,
+    /// The issued leaf certificate.
+    certificate_der: String,
+    /// The CA the invitation pinned.
+    ca_der: String,
+    /// The name the server's leg-B leaf is verified against.
+    server_name: String,
+    /// The server's public HTTPS origin.
+    public_origin: String,
+    /// The server's direct QUIC listener, when it has one.
+    endpoint: Option<SocketAddr>,
+}
+
+impl Joined {
+    /// Serialize a device enrollment for [`Joined::restore`].
+    ///
+    /// The caller keeps the private key itself: only certificates, ids and the
+    /// server's names are written.
+    /// # Errors
+    /// [`JoinError::Stored`] for a host enrollment or an identity with no leaf.
+    pub fn to_stored(&self) -> Result<Vec<u8>, JoinError> {
+        if self.mode != Mode::Device {
+            return Err(JoinError::Stored);
+        }
+        let leaf = self.identity.chain.first().ok_or(JoinError::Stored)?;
+        serde_json::to_vec(&StoredEnrolment {
+            version: STORED_VERSION,
+            host_id: self.host_id,
+            certificate_der: B64.encode(leaf),
+            ca_der: B64.encode(&self.ca),
+            server_name: self.server_name.clone(),
+            public_origin: self.public_origin.clone(),
+            endpoint: self.endpoint,
+        })
+        .map_err(|_| JoinError::Stored)
+    }
+
+    /// Rebuild a device enrollment from [`Joined::to_stored`] with `signer`, the
+    /// key its certificate was issued to.
+    ///
+    /// The certificate must still be valid now, chain to the stored CA as a
+    /// client certificate and certify exactly this key, as the join reply had to.
+    /// # Errors
+    /// [`JoinError::Expired`] once the certificate's validity has ended, so the
+    /// caller can say that a new join is due; [`JoinError::Stored`] for every
+    /// other failed check.
+    pub fn restore(stored: &[u8], signer: Arc<dyn IdentitySigner>) -> Result<Self, JoinError> {
+        if stored.len() > MAX_STORED || signer.algorithm() != KeyAlgorithm::EcdsaP256Sha256 {
+            return Err(JoinError::Stored);
+        }
+        let record: StoredEnrolment =
+            serde_json::from_slice(stored).map_err(|_| JoinError::Stored)?;
+        let decode = |text: &str| {
+            B64.decode(text)
+                .ok()
+                .filter(|der| !der.is_empty() && der.len() <= MAX_CERTIFICATE)
+                .map(CertificateDer::from)
+                .ok_or(JoinError::Stored)
+        };
+        let leaf = decode(&record.certificate_der)?;
+        let ca = decode(&record.ca_der)?;
+        if record.version != STORED_VERSION
+            || record.server_name.is_empty()
+            || canonical_origin(&record.public_origin).ok().as_ref() != Some(&record.public_origin)
+        {
+            return Err(JoinError::Stored);
+        }
+        let (_, not_after) =
+            crate::server_leaf_floor::validity_seconds(&leaf).map_err(|_| JoinError::Stored)?;
+        let now = i64::try_from(UnixTime::now().as_secs()).map_err(|_| JoinError::Stored)?;
+        if now >= not_after {
+            return Err(JoinError::Expired);
+        }
+        let identity = checked_identity(leaf, &ca, signer).map_err(|_| JoinError::Stored)?;
+        Ok(Self {
+            host_id: record.host_id,
+            mode: Mode::Device,
+            identity,
+            ca,
+            server_name: record.server_name,
+            public_origin: record.public_origin,
+            endpoint: record.endpoint,
+        })
+    }
+}
+
+/// Accept `leaf` as this node's identity only if it chains to `ca` as a client
+/// certificate and certifies `signer`'s key.
+fn checked_identity(
+    leaf: CertificateDer<'static>,
+    ca: &CertificateDer<'static>,
+    signer: Arc<dyn IdentitySigner>,
+) -> Result<ClientIdentity, JoinError> {
+    chains_to(&leaf, ca)?;
+    let identity = ClientIdentity {
+        chain: vec![leaf],
+        signer,
+    };
+    // The key check must be definite: an identity whose key rustls cannot
+    // compare with the certificate is refused here, unlike a TLS config.
+    rustls::sign::CertifiedKey::new(
+        identity.chain.clone(),
+        Arc::new(crate::identity::signing_key(&identity.signer)),
+    )
+    .keys_match()
+    .map_err(|_| JoinError::Reply)?;
+    Ok(identity)
 }
 
 /// A checked invitation and the request body for it, waiting for the reply.
@@ -253,19 +391,7 @@ impl PreparedJoin {
             .filter(|der| !der.is_empty() && der.len() <= MAX_CERTIFICATE)
             .map(CertificateDer::from)
             .ok_or(JoinError::Reply)?;
-        chains_to(&leaf, &self.ca)?;
-        let identity = ClientIdentity {
-            chain: vec![leaf],
-            signer: self.signer,
-        };
-        // The key check must be definite: an identity whose key rustls cannot
-        // compare with the certificate is refused here, unlike a TLS config.
-        rustls::sign::CertifiedKey::new(
-            identity.chain.clone(),
-            Arc::new(crate::identity::signing_key(&identity.signer)),
-        )
-        .keys_match()
-        .map_err(|_| JoinError::Reply)?;
+        let identity = checked_identity(leaf, &self.ca, self.signer)?;
         Ok(Joined {
             host_id: self.host_id,
             mode: self.mode,
@@ -305,6 +431,16 @@ pub async fn join(
 /// current time. The server's leg-B listener admits a client with this same
 /// verifier, so the check matches what the server will accept.
 fn chains_to(leaf: &CertificateDer<'_>, ca: &CertificateDer<'static>) -> Result<(), JoinError> {
+    chains_to_at(leaf, ca, UnixTime::now())
+}
+
+/// Verify `leaf` as a client certificate issued under `ca` at an explicit Unix
+/// timestamp, classifying `NotValidYet` and `Expired` as clock-skew refusals (#669, J1449 P2-7).
+fn chains_to_at(
+    leaf: &CertificateDer<'_>,
+    ca: &CertificateDer<'static>,
+    now: UnixTime,
+) -> Result<(), JoinError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.clone()).map_err(|_| JoinError::Reply)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -313,9 +449,34 @@ fn chains_to(leaf: &CertificateDer<'_>, ca: &CertificateDer<'static>) -> Result<
             .build()
             .map_err(|_| JoinError::Reply)?;
     verifier
-        .verify_client_cert(leaf, &[], UnixTime::now())
+        .verify_client_cert(leaf, &[], now)
         .map(|_| ())
-        .map_err(|_| JoinError::Reply)
+        .map_err(|error| match error {
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidYet
+                | rustls::CertificateError::NotValidYetContext { .. },
+            ) => JoinError::Refused(JoinRefusalReason::CertificateNotYetValid),
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Expired | rustls::CertificateError::ExpiredContext { .. },
+            ) => JoinError::Refused(JoinRefusalReason::CertificateExpired),
+            _ => JoinError::Reply,
+        })
+}
+
+/// Verify a DER client certificate against a DER CA at an explicit Unix second
+/// using the exact rustls verifier used by the iPhone join client (#669, J1449 P2-6).
+///
+/// # Errors
+/// Returns [`JoinError::Refused`] for `NotValidYet` or `Expired`, and [`JoinError::Reply`]
+/// for any other chain failure.
+pub fn verify_leaf_at(leaf_der: &[u8], ca_der: &[u8], unix_seconds: u64) -> Result<(), JoinError> {
+    let leaf = CertificateDer::from(leaf_der);
+    let ca = CertificateDer::from(ca_der.to_vec());
+    chains_to_at(
+        &leaf,
+        &ca,
+        UnixTime::since_unix_epoch(Duration::from_secs(unix_seconds)),
+    )
 }
 
 /// POST `body` to `<origin>/remote/join` over TLS 1.3 trusting only `root`,
@@ -376,6 +537,14 @@ async fn post_pinned(
             .map_err(|_| network(io::ErrorKind::ConnectionAborted))?;
         let status = response.status();
         if status != hyper::StatusCode::OK {
+            if let Some(reason) = response
+                .headers()
+                .get(JOIN_REASON_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(JoinRefusalReason::parse)
+            {
+                return Err(JoinError::Refused(reason));
+            }
             return Err(JoinError::Status(status.as_u16()));
         }
         let bytes = http_body_util::Limited::new(response.into_body(), MAX_RESPONSE)
@@ -651,5 +820,15 @@ mod tests {
             prepared.finish(&serde_json::to_vec(&reply).unwrap()).err(),
             Some(JoinError::Reply)
         );
+    }
+
+    /// #669 (J1449 P2-7): `JoinError::Refused` surfaces stable refusal reasons in plain words.
+    #[test]
+    fn join_error_refused_formats_plain_words() {
+        let skew = JoinError::Refused(JoinRefusalReason::CertificateNotYetValid);
+        assert!(skew.to_string().contains("certificate_not_yet_valid"));
+        assert!(skew.to_string().contains("clock"));
+        let locked = JoinError::Refused(JoinRefusalReason::CaLocked);
+        assert!(locked.to_string().contains("ca_locked"));
     }
 }

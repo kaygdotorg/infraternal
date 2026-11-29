@@ -45,13 +45,15 @@
 
 use crate::{
     enrollment::{DeviceAuthority, EnrollmentError, EnrollmentStore},
+    remote_device_mesh::DeviceMeshContext,
     remote_guard::Revocation,
 };
 use infraternal_agent::{
     remote_native::NativeChannel,
     transport::{Receive, Transmit},
 };
-use infraternal_link::device::close;
+use infraternal_link::device::{DEVICE_MESH_CAP, close};
+use infraternal_plugin_api::channel::Channel;
 use infraternal_protocol::Frame;
 use std::{
     collections::HashMap,
@@ -92,16 +94,45 @@ pub(crate) const DEVICE_EPOCH_UID: u32 = u32::MAX;
 /// The device links currently held, one per device.
 #[derive(Default)]
 pub(crate) struct DeviceLinks {
-    /// Each device's live link: its generation and its connection.
-    live: Mutex<HashMap<Uuid, (u64, quinn::Connection)>>,
+    /// Each device's live link and the operation that closes its carrier.
+    live: Mutex<HashMap<Uuid, HeldDeviceLink>>,
     /// The next generation; tells a link apart from its replacement.
     next: AtomicU64,
 }
 
+/// The live link's identity and one-shot replacement notification.
+struct HeldDeviceLink {
+    /// Only this generation may remove its entry.
+    generation: u64,
+    /// Tell the carrier it has been replaced after releasing the registry lock.
+    replace: Box<dyn FnOnce(u32) + Send>,
+}
+
+/// Removes the registration even if a carrier task is cancelled.
+struct DeviceLease<'a> {
+    /// Registry that granted the lease.
+    links: &'a DeviceLinks,
+    /// Admitted device whose link this lease holds.
+    device: Uuid,
+    /// Separates the lease from later links for the same device.
+    generation: u64,
+}
+
+impl Drop for DeviceLease<'_> {
+    /// Remove this connection's registration if it is still current.
+    fn drop(&mut self) {
+        self.links.remove(self.device, self.generation);
+    }
+}
+
 impl DeviceLinks {
-    /// Hold `connection` as `device`'s link, closing the one it replaces.
-    /// Returns the new link's generation, or `None` at the global cap.
-    fn insert(&self, device: Uuid, connection: &quinn::Connection) -> Option<u64> {
+    /// Hold an admitted device link and notify the previous carrier on replacement.
+    /// Returns a lease for the new link, or `None` at the global cap.
+    fn register(
+        &self,
+        device: Uuid,
+        replace: impl FnOnce(u32) + Send + 'static,
+    ) -> Option<DeviceLease<'_>> {
         let generation = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut live = self
             .live
@@ -110,10 +141,22 @@ impl DeviceLinks {
         if live.len() >= MAX_DEVICE_LINKS && !live.contains_key(&device) {
             return None;
         }
-        if let Some((_, older)) = live.insert(device, (generation, connection.clone())) {
-            older.close(close::REPLACED.into(), b"");
+        let older = live.insert(
+            device,
+            HeldDeviceLink {
+                generation,
+                replace: Box::new(replace),
+            },
+        );
+        drop(live);
+        if let Some(older) = older {
+            (older.replace)(close::REPLACED);
         }
-        Some(generation)
+        Some(DeviceLease {
+            links: self,
+            device,
+            generation,
+        })
     }
 
     /// Forget `device`'s link if it is still generation `generation`.
@@ -124,7 +167,7 @@ impl DeviceLinks {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if live
             .get(&device)
-            .is_some_and(|(held, _)| *held == generation)
+            .is_some_and(|held| held.generation == generation)
         {
             live.remove(&device);
         }
@@ -149,6 +192,38 @@ impl DeviceLinks {
     }
 }
 
+/// Exercises transport replacement independently of the carrier's framing.
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    /// Replacing a carrier closes that carrier, and its teardown leaves the replacement live.
+    #[test]
+    fn replacing_a_carrier_preserves_the_new_device_lease() {
+        let links = DeviceLinks::default();
+        let device = Uuid::new_v4();
+        let (close_first, mut first_closed) = tokio::sync::oneshot::channel();
+        let first = links.register(device, move |code| {
+            let _ = close_first.send(code);
+        });
+        assert!(first.is_some());
+        let (close_second, mut second_closed) = tokio::sync::oneshot::channel();
+        let second = links.register(device, move |code| {
+            let _ = close_second.send(code);
+        });
+        assert!(second.is_some());
+        assert_eq!(first_closed.try_recv(), Ok(close::REPLACED));
+        drop(first);
+        assert!(links.holds(device));
+        assert_eq!(
+            second_closed.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        drop(second);
+        assert!(!links.holds(device));
+    }
+}
+
 /// Unix seconds now.
 fn unix_now() -> io::Result<i64> {
     let elapsed = SystemTime::now()
@@ -170,11 +245,20 @@ pub(crate) enum NotAdmitted {
 
 impl NotAdmitted {
     /// The close code that tells the device why its link ends.
-    fn close_code(self) -> u32 {
+    pub(crate) fn close_code(self) -> u32 {
         match self {
             Self::Refused => close::REVOKED,
             Self::Unavailable => close::UNAVAILABLE,
         }
+    }
+
+    /// Report native QUIC admission failure after sending its application close.
+    fn io_error(self) -> io::Error {
+        match self {
+            Self::Refused => io::ErrorKind::PermissionDenied,
+            Self::Unavailable => io::ErrorKind::WouldBlock,
+        }
+        .into()
     }
 }
 
@@ -200,7 +284,7 @@ pub(crate) async fn admit(
 /// [`NotAdmitted::Unavailable`], so a stuck store never holds a link open.
 /// # Errors
 /// As [`admit`].
-async fn admit_within(
+pub(crate) async fn admit_within(
     store: &EnrollmentStore,
     fingerprint: &[u8; 32],
 ) -> Result<DeviceAuthority, NotAdmitted> {
@@ -256,11 +340,7 @@ pub(crate) async fn serve<H: Send>(
         Ok(watched) => watched,
         Err(reason) => {
             connection.close(reason.close_code().into(), b"");
-            return Err(match reason {
-                NotAdmitted::Refused => io::ErrorKind::PermissionDenied,
-                NotAdmitted::Unavailable => io::ErrorKind::WouldBlock,
-            }
-            .into());
+            return Err(reason.io_error());
         }
     };
     let (control, mut receive) = match hello(&connection).await {
@@ -270,7 +350,10 @@ pub(crate) async fn serve<H: Send>(
             return Err(error);
         }
     };
-    let Some(generation) = links.insert(authority.host, &connection) else {
+    let old_carrier = connection.clone();
+    let Some(lease) = links.register(authority.host, move |code| {
+        old_carrier.close(code.into(), b"");
+    }) else {
         connection.close(close::REFUSED.into(), b"");
         return Err(io::ErrorKind::WouldBlock.into());
     };
@@ -288,9 +371,112 @@ pub(crate) async fn serve<H: Send>(
     if let Some(code) = code {
         connection.close(code.into(), b"");
     }
-    links.remove(authority.host, generation);
+    drop(lease);
     drop(signal);
     Ok(())
+}
+
+/// Serve a device over authenticated TLS inside an ordered WebSocket carrier.
+/// The caller supplies the already verified certificate fingerprint and device
+/// authority. This uses the same cut signal and lease as the native link.
+/// # Errors
+/// Reports a refused admission, failed Hello, or full device registry.
+pub(crate) async fn serve_stream<H: Send>(
+    control: &impl Channel,
+    authority: DeviceAuthority,
+    fingerprint: [u8; 32],
+    store: EnrollmentStore,
+    links: Arc<DeviceLinks>,
+    handshake: H,
+    mesh: Option<DeviceMeshContext>,
+) -> io::Result<()> {
+    let (_signal, mut cut) = match watch_admitted(&store, &authority, &fingerprint).await {
+        Ok(admission) => admission,
+        Err(reason) => {
+            send_stream_close(control, reason.close_code()).await;
+            return Ok(());
+        }
+    };
+    let available = if mesh.is_some() { DEVICE_MESH_CAP } else { 0 };
+    let (mut receive, capabilities) =
+        tokio::time::timeout(HELLO_DEADLINE, hello_frames(control, available))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    let mesh = mesh.filter(|_| capabilities & DEVICE_MESH_CAP != 0);
+    let (replaced, wait_replaced) = tokio::sync::oneshot::channel();
+    let lease = links
+        .register(authority.host, move |code| {
+            let _ = replaced.send(code);
+        })
+        .ok_or(io::ErrorKind::WouldBlock)?;
+    drop(handshake);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let work = async {
+        match mesh {
+            Some(mesh) => {
+                mesh.run(authority.host, control, &mut receive, stopped)
+                    .await
+            }
+            None => answer_stream_pings(control, &mut receive, stopped).await,
+        }
+    };
+    let ends = async {
+        tokio::select! {
+            biased;
+            code = authority_ends(&mut cut, &authority, &fingerprint, &store) => code,
+            code = wait_replaced => code.unwrap_or(close::UNAVAILABLE),
+        }
+    };
+    let code = close_between_frames(work, ends, stop).await;
+    drop(lease);
+    send_stream_close(control, code).await;
+    Ok(())
+}
+
+/// Run a link's frame loop until it ends by itself or `ends` names why it must stop,
+/// and return the close code.
+///
+/// Abandoning a TLS write halfway retires the whole channel, and the close code
+/// could never follow. So the loop is asked to stop and given the time to finish
+/// the frame it is writing. It starts no further frame.
+pub(crate) async fn close_between_frames(
+    work: impl Future<Output = u32>,
+    ends: impl Future<Output = u32>,
+    stop: tokio::sync::watch::Sender<bool>,
+) -> u32 {
+    tokio::pin!(work);
+    let code = tokio::select! {
+        biased;
+        code = ends => code,
+        code = &mut work => return code,
+    };
+    stop.send_replace(true);
+    // A write that outlasts this has already lost the channel to its own deadline.
+    let _ = tokio::time::timeout(HELLO_DEADLINE, work).await;
+    code
+}
+
+/// Resolve once a frame loop has been told to stop. A loop nobody can stop never is.
+pub(crate) async fn asked_to_stop(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    if stop.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Deliver a terminal status inside the already authenticated stream, even before Hello.
+pub(crate) async fn send_stream_close(control: &impl Channel, code: u32) {
+    let _ = tokio::time::timeout(
+        HELLO_DEADLINE,
+        Transmit::default().send(
+            control,
+            0,
+            &Frame::Close {
+                code: u16::try_from(code).unwrap_or_default(),
+                reason: "",
+            },
+        ),
+    )
+    .await;
 }
 
 /// Accept control stream 0 and read the device's version-1 Hello, then send
@@ -299,26 +485,43 @@ async fn hello(connection: &quinn::Connection) -> io::Result<(NativeChannel, Rec
     tokio::time::timeout(HELLO_DEADLINE, async {
         let (send, receive) = connection.accept_bi().await.map_err(io::Error::other)?;
         let control = NativeChannel::control(send, receive)?;
-        let mut receive = Receive::default();
-        let first = receive.next(&control).await?;
-        if first.stream_id != 0 || !matches!(first.frame, Frame::Hello { version: 1, .. }) {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
-        }
-        Transmit::default()
-            .send(
-                &control,
-                0,
-                &Frame::Hello {
-                    version: 1,
-                    caps: 0,
-                    client_info: "infraternal-server",
-                },
-            )
-            .await?;
+        let (receive, _) = hello_frames(&control, 0).await?;
         Ok((control, receive))
     })
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+/// Exchange only protocol-version-1 Hellos on the one device control stream.
+async fn hello_frames(control: &impl Channel, available: u64) -> io::Result<(Receive, u64)> {
+    let mut receive = Receive::default();
+    let first = receive.next(control).await?;
+    let Frame::Hello {
+        version: 1, caps, ..
+    } = first.frame
+    else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    if first.stream_id != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let agreed = caps & available;
+    Transmit::default()
+        .send(
+            control,
+            0,
+            &Frame::Hello {
+                version: 1,
+                caps: agreed,
+                client_info: "infraternal-server",
+            },
+        )
+        .await?;
+    if caps & DEVICE_MESH_CAP != 0 && agreed & DEVICE_MESH_CAP == 0 {
+        // An unsupported probe has no right to replace the working carrier.
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok((receive, agreed))
 }
 
 /// Hold the link until it ends. Returns the close code, or `None` when the
@@ -397,27 +600,47 @@ async fn answer_pings(
     control: &NativeChannel,
     receive: &mut Receive,
 ) -> Option<u32> {
+    // The native link closes through QUIC itself, so its loop is never asked to stop.
+    let (_never, stop) = tokio::sync::watch::channel(false);
+    tokio::select! {
+        biased;
+        _ = connection.closed() => None,
+        _ = connection.accept_bi() => Some(close::REFUSED),
+        _ = connection.accept_uni() => Some(close::REFUSED),
+        _ = connection.read_datagram() => Some(close::REFUSED),
+        code = answer_stream_pings(control, receive, stop) => Some(code),
+    }
+}
+
+/// Refuse every frame except liveness on stream zero, including muxed host lanes.
+/// `stop` ends the loop between frames.
+async fn answer_stream_pings(
+    control: &impl Channel,
+    receive: &mut Receive,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> u32 {
     let mut transmit = Transmit::default();
     loop {
-        tokio::select! {
+        let frame = tokio::select! {
             biased;
-            _ = connection.closed() => return None,
-            _ = connection.accept_bi() => return Some(close::REFUSED),
-            _ = connection.accept_uni() => return Some(close::REFUSED),
-            _ = connection.read_datagram() => return Some(close::REFUSED),
-            frame = receive.next(control) => {
-                let Ok(frame) = frame else { return Some(close::REFUSED) };
-                let Frame::Ping { nonce, sent_us } = frame.frame else {
-                    return Some(close::REFUSED);
-                };
-                if transmit
-                    .send(control, 0, &Frame::Pong { nonce, sent_us })
-                    .await
-                    .is_err()
-                {
-                    return Some(close::REFUSED);
-                }
-            }
+            () = asked_to_stop(&mut stop) => return close::UNAVAILABLE,
+            frame = receive.next(control) => frame,
+        };
+        let Ok(frame) = frame else {
+            return close::REFUSED;
+        };
+        if frame.stream_id != 0 {
+            return close::REFUSED;
+        }
+        let Frame::Ping { nonce, sent_us } = frame.frame else {
+            return close::REFUSED;
+        };
+        if transmit
+            .send(control, 0, &Frame::Pong { nonce, sent_us })
+            .await
+            .is_err()
+        {
+            return close::REFUSED;
         }
     }
 }

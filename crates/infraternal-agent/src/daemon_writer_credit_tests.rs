@@ -16,6 +16,7 @@ use super::key_repaint_tests::{EVENT_GUARD, greet_relay, read_shim, shim_rendezv
 use super::*;
 use crate::sessions::Reader;
 use infraternal_protocol::Frame;
+use infraternal_test_support::SocketTempDir;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     net::UnixStream,
@@ -93,7 +94,7 @@ enum Seen {
 /// One relay whose messages go through the real writer to a [`HeldSocket`], plus its fake shim.
 struct Fixture {
     /// The test's private state root, removed by [`stop`].
-    root: PathBuf,
+    root: SocketTempDir,
     /// The session's rendezvous socket, beside which a test may save an exit record.
     path: PathBuf,
     /// The fake session's id.
@@ -210,7 +211,7 @@ async fn rewind(fixture: &mut Fixture, cursor: u64) {
 /// A relay wired to the real writer whose fake shim has not answered yet (see [`launch`]).
 struct Wiring {
     /// The test's private state root.
-    root: PathBuf,
+    root: SocketTempDir,
     /// The session's rendezvous socket.
     path: PathBuf,
     /// The fake session's id.

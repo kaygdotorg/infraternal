@@ -25,6 +25,7 @@ async function open(page: Page, theme = "ink"): Promise<void> {
   await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
 }
 
+/** Opens the sidebar and waits for its layout to settle. */
 async function openSidebar(page: Page): Promise<void> {
   await page.locator("#sidebar-toggle").click();
   await expect(page.locator("#sidebar")).toBeVisible();

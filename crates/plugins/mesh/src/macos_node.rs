@@ -452,6 +452,10 @@ impl HostNet for MacHostNet {
     type OpenTunnel = OpenUtun;
     type Tunnel = MacUtun;
     type NetworkStatus = subnet::NetworkStatus;
+    /// Delivers incoming packets through the macOS utun.
+    type PacketTx = MacUtunTx;
+    /// Reads outgoing packets from the macOS utun.
+    type PacketRx = MacUtunRx;
 
     fn register(open: OpenUtun, filter: Arc<PacketFilter>) -> io::Result<MacUtun> {
         MacUtun::from_open(open, filter)
@@ -461,12 +465,8 @@ impl HostNet for MacHostNet {
         utun.name()
     }
 
-    fn sender(utun: &MacUtun) -> MacUtunTx {
-        utun.sender()
-    }
-
-    fn receiver(utun: &MacUtun) -> MacUtunRx {
-        utun.receiver()
+    fn packet_pair(utun: &MacUtun) -> io::Result<(MacUtunTx, MacUtunRx)> {
+        Ok((utun.sender(), utun.receiver()))
     }
 
     fn set_packet_mtu(utun: &MacUtun, mtu: u16) {
@@ -543,8 +543,13 @@ impl HostNet for MacHostNet {
         Ok(())
     }
 
-    fn configure_interface(utun: &MacUtun, config: Option<&Config>, mtu: u16) -> io::Result<()> {
-        configure_interface(utun, config, mtu)
+    /// Complete the existing synchronous macOS settings update on the worker.
+    fn configure_interface<'a>(
+        utun: &'a MacUtun,
+        config: Option<&'a Config>,
+        mtu: u16,
+    ) -> impl std::future::Future<Output = io::Result<()>> + Send + 'a {
+        std::future::ready(configure_interface(utun, config, mtu))
     }
 
     fn set_interface_mtu(utun: &MacUtun, mtu: u16) -> io::Result<()> {
@@ -566,6 +571,13 @@ impl HostNet for MacHostNet {
 
     fn probe_paths(config: Option<&Config>) -> PathBudgets {
         probe_paths(config)
+    }
+
+    fn user_mode_mtu_bounds() -> Option<(u16, u16)> {
+        crate::macos_helper::user_mode().then_some((
+            crate::macos_user_mode::MIN_MTU,
+            crate::macos_user_mode::MAX_MTU,
+        ))
     }
 
     #[cfg(feature = "mesh-dns")]
@@ -689,11 +701,22 @@ pub fn forget(state: &Path) -> io::Result<()> {
     }
     crate::node_state::Store::open_for_macos(state)?.discard_rotation_state()?;
     <crate::node_state::Store as NodeStore>::retire_private(state)?;
+    let mut removed = false;
     match fs::remove_file(state.join(PUBLIC_STATE)) {
-        Ok(()) => File::open(state)?.sync_all(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        Ok(()) => removed = true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
+    #[cfg(feature = "relay")]
+    match fs::remove_file(state.join(crate::relay_list::FILE)) {
+        Ok(()) => removed = true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if removed {
+        File::open(state)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// How this node enforces D164 access rules, as `mesh status` reports it.

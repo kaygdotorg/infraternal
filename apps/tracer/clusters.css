@@ -14,7 +14,9 @@
    Frosted window's `backdrop-filter` can sample the canvas behind it (#256). `overflow: clip` does not make a backdrop root, cannot be scrolled (the first rule above), and
    needs no `overflow-clip-margin`. Nothing between a window and the canvas backdrop may take a clip-path, filter, mask,
    opacity or blend mode, or the blur goes blind again. */
-.terminal-screen[data-clusters][data-canvas="on"] .panes { overflow: clip; margin-top: -0.75rem; padding-top: 0.75rem; }
+.terminal-screen[data-clusters] .panes { overflow: clip; margin-top: -0.75rem; padding-top: 0.75rem; }
+/* The startup pane paints immediately. Session and keyboard controls become visible when their canvas owns them. */
+.terminal-screen[data-clusters]:not([data-canvas="on"]) :is(.capsule, .keybar, .keyblur) { visibility: hidden; }
 .cl-viewport { position: absolute; inset: 0.75rem 0 0 0; overflow: visible; touch-action: none; -webkit-user-select: none; user-select: none; }
 .cl-viewport[data-panning] { cursor: grabbing; }
 /* Soft viewport-edge fade for half-visible canvas windows (#641): applied on the overhanging `.ui-window` itself rather
@@ -342,9 +344,11 @@
 /* Where the canvas lock sits beside "+", the top bar keeps room for both (--side, style.css) so the pill, centred on
    the screen, ends before them. Below 600 px the pill would be left under ~300 px, so the buttons give way instead (the
    bottom toolbar has both actions) and the pill keeps the room; no text is cut. */
-.terminal-screen[data-canvas="on"] .top { --side: calc(2 * var(--pill-h) + 0.375rem); }
-@media (max-width: 600px) { .cl-snap { display: none; } .terminal-screen[data-canvas="on"] .top { --side: var(--pill-h); } }
-@media (pointer: coarse) { .terminal-screen[data-canvas="on"] .top { --side: var(--pill-h); } }
+.terminal-screen:is([data-clusters], [data-canvas="on"]) .top { --side: calc(2 * var(--pill-h) + 0.375rem); }
+/* The add button is already at the right edge when the canvas lock appears beside it. */
+.terminal-screen[data-clusters] .top > .tabs { min-width: var(--side); justify-content: flex-end; }
+@media (max-width: 600px) { .cl-snap { display: none; } .terminal-screen:is([data-clusters], [data-canvas="on"]) .top { --side: var(--pill-h); } }
+@media (pointer: coarse) { .terminal-screen:is([data-clusters], [data-canvas="on"]) .top { --side: var(--pill-h); } }
 @media (pointer: coarse) { .cl-snap { display: none; } .terminal-screen[data-clusters] .ui-window-lock { display: none; } }
 .cl-snap[aria-pressed="true"] { color: var(--accent); }
 .cl-snap svg { width: var(--ui-icon, 1rem); height: var(--ui-icon, 1rem); }
@@ -614,7 +618,7 @@
   translate: 0 var(--phone-visible-offset, 0px);
 }
 .terminal-screen[data-phone-context] .top,
-.terminal-screen[data-phone-context]:not([data-sidebar-open]) #sidebar-toggle,
+.terminal-screen[data-phone-context][data-canvas="on"]:not([data-sidebar-open]) #sidebar-toggle,
 .terminal-screen[data-phone-context] .keyblur { display: none; }
 /* Reserve the card's space explicitly. The compact row is flush with the visual viewport, above the keyboard. */
 .terminal-screen[data-phone-context][data-phone-typing] {

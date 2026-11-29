@@ -2,6 +2,14 @@
 
 /// Stage and check incoming configuration chunks.
 pub mod config;
+/// Transfer packets through bounded platform-facing queues.
+pub mod packet_flow;
+/// Present the iOS provider's packet flow as a GotaTun host.
+#[cfg(target_vendor = "apple")]
+pub mod packet_flow_host;
+/// Keep the provider's WireGuard identity and snapshot in its private container.
+#[cfg(target_vendor = "apple")]
+mod provider_store;
 /// Bind the Apple userspace device socket.
 #[cfg(target_vendor = "apple")]
 pub mod udp;
