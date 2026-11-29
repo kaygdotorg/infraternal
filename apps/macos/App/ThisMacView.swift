@@ -38,7 +38,7 @@ struct ThisMacView: View {
         .background(Ink.background)
         .task {
             while !Task.isCancelled {
-                await Visibility.waitUntilVisible()
+                await model.waitUntilVisible()
                 if model.progress == nil { await model.refresh() }
                 try? await Task.sleep(for: Self.refreshEvery)
             }
@@ -88,9 +88,7 @@ struct ThisMacView: View {
                     symbol: "network.slash",
                     identifier: "local-network"
                 ) {
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork") {
-                        NSWorkspace.shared.open(url)
-                    }
+                    model.openSettings(.localNetwork)
                 }
             }
             ValueRow(label: "Version", value: status.version)
@@ -224,173 +222,6 @@ struct ThisMacView: View {
             .background(Ink.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Ink.line))
             .disabled(model.progress != nil)
-    }
-}
-
-/// A label and a value that is not copied.
-private struct FactRow: View {
-    /// What the value is.
-    let label: String
-    /// The value shown.
-    let value: String
-
-    /// The label and value on one line.
-    var body: some View {
-        HStack(spacing: 16) {
-            Text(label).font(TypeRole.label).foregroundStyle(Ink.secondary)
-            Spacer()
-            Text(value).font(TypeRole.body).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
-        }
-        .padding(.horizontal, 16)
-        .frame(minHeight: 32)
-        .accessibilityElement(children: .combine)
-    }
-}
-
-/// A value that copies when clicked and says so in place.
-private struct ValueRow: View {
-    /// What the value is.
-    let label: String
-    /// The value shown and copied.
-    let value: String
-    /// Set briefly after a copy.
-    @State private var copied = false
-
-    /// The row, answering a click in place.
-    var body: some View {
-        Button {
-            Pasteboard.copy(value)
-            copied = true
-            Task {
-                try? await Task.sleep(for: .seconds(1.5))
-                copied = false
-            }
-        } label: {
-            HStack(spacing: 16) {
-                Text(label).font(TypeRole.label).foregroundStyle(Ink.secondary)
-                Spacer()
-                ZStack(alignment: .trailing) {
-                    Text(value).lineLimit(1).truncationMode(.middle).opacity(copied ? 0 : 1)
-                    Label("Copied", systemImage: "doc.on.clipboard").opacity(copied ? 1 : 0)
-                }
-                .font(TypeRole.body)
-                .foregroundStyle(Ink.text)
-                .animation(.easeOut(duration: 0.15), value: copied)
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 32)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .linkPointer()
-        .help("Copy")
-        .accessibilityLabel("\(label), \(value)")
-    }
-}
-
-/// An action as a settings row: its icon, name and one line about it.
-private struct ActionRow: View {
-    /// The action's name.
-    let title: String
-    /// One line about what it does.
-    let detail: String
-    /// The system symbol before the name.
-    let symbol: String
-    /// The accessibility identifier.
-    let identifier: String
-    /// The colour of the icon and name.
-    var colour: Color = Ink.text
-    /// What a click does.
-    let action: () -> Void
-    /// Whether the pointer is over the row.
-    @State private var hovered = false
-
-    /// The row with a faint fill under the pointer.
-    var body: some View {
-        Button(action: action) {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Image(systemName: symbol).frame(width: 18).foregroundStyle(colour)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(TypeRole.button).foregroundStyle(colour)
-                    Text(detail)
-                        .font(TypeRole.label)
-                        .foregroundStyle(Ink.secondary)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .background(hovered ? Ink.text.opacity(0.05) : .clear)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .accessibilityIdentifier(identifier)
-    }
-}
-
-/// A short question with a cancel and a confirm icon.
-private struct Confirmation: View {
-    /// What is about to happen.
-    let question: String
-    /// What changes for the person.
-    let detail: String
-    /// Keeps things as they are.
-    let cancel: () -> Void
-    /// Does the destructive action.
-    let confirm: () -> Void
-
-    /// The question above its two icons.
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(question).font(TypeRole.button)
-            Text(detail)
-                .font(TypeRole.label)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
-                Spacer()
-                Button(action: cancel) { icon("xmark", Ink.secondary) }
-                    .help("Keep")
-                    .keyboardShortcut(.cancelAction)
-                    .accessibilityLabel("Keep")
-                    .accessibilityIdentifier("keep")
-                Button(action: confirm) { icon("checkmark", Ink.danger) }
-                    .help("Remove")
-                    .accessibilityLabel("Remove")
-                    .accessibilityIdentifier("confirm-remove")
-            }
-            // Plain and not focusable: the popover must not ring a button nobody
-            // chose. Escape still keeps, and nothing removes by Return.
-            .buttonStyle(.plain)
-            .focusable(false)
-        }
-        .padding(16)
-        .frame(width: 300)
-        // Solid: the rows behind a translucent card made its text hard to read.
-        .presentationBackground(Ink.card)
-    }
-
-    /// A 28 point icon target.
-    private func icon(_ name: String, _ colour: Color) -> some View {
-        Image(systemName: name)
-            .foregroundStyle(colour)
-            .frame(width: 28, height: 28)
-            .contentShape(Rectangle())
-    }
-}
-
-/// Small view helpers for these rows.
-private extension View {
-    /// The pointing hand over something that acts when clicked, where macOS offers it.
-    @ViewBuilder func linkPointer() -> some View {
-        if #available(macOS 15.0, *) {
-            pointerStyle(.link)
-        } else {
-            self
-        }
     }
 }
 

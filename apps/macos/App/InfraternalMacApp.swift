@@ -6,7 +6,11 @@ import SwiftUI
 @main
 struct InfraternalMacApp: App {
     /// The app's one source of truth.
-    @StateObject private var model = AppModel()
+    @StateObject private var model = AppModel(
+        platform: MacSystem(),
+        command: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/infraternal"),
+        defaults: .standard
+    )
 
     /// The single window and its menu command.
     var body: some Scene {

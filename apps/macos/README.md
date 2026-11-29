@@ -36,8 +36,11 @@ shows "Signed in · no peer path yet", as on the iPhone.
 
 ## Layout
 
-- `Core/`: Foundation-only logic with tests in `Tests/main.swift`.
-- `App/`: SwiftUI views and the macOS system calls.
+- `Core/`: the app model and logic, without a UI framework, tested in
+  `Tests/main.swift` with a fake Mac behind `MacPlatform`.
+- `Shared/`: SwiftUI the iPhone can use too. `Platform.swift` is the only file
+  there that names a platform framework; `scripts/macos-app-portability` checks it.
+- `App/`: the Mac's views, and `MacSystem.swift` for its system calls.
 - `../../ios/Shared/DeviceName.swift`: the host-name rule shared with the iPhone app.
 
 ## Build and test on a Mac

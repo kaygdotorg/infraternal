@@ -1,7 +1,7 @@
 /// The app's one source of truth: which step is on screen and what this Mac reports (#580).
 
-import AppKit
-import SwiftUI
+import Combine
+import Foundation
 
 /// Drives setup, status, repair, the command link and uninstall through the
 /// command bundled in the app. The app keeps no host record of its own: the
@@ -58,7 +58,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var linkReach: CommandLink.Reach?
 
     /// The command inside this app, the one binary the app and Terminal share.
-    let command = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/infraternal")
+    let command: URL
+
+    /// The Mac the app runs on.
+    private let platform: MacPlatform
 
     /// Remembers the address, whether setup was skipped, and names given here.
     private let defaults: UserDefaults
@@ -66,9 +69,6 @@ final class AppModel: ObservableObject {
     private var join: BridgeRun?
     /// Set once this run of the app installed the mesh helper.
     private var installedHelper = false
-    /// The server's approval page.
-    private let approvalWindow = ApprovalWindow()
-
     /// Preference keys.
     private enum Key {
         /// The last checked server origin.
@@ -79,14 +79,17 @@ final class AppModel: ObservableObject {
         static func name(_ host: String) -> String { "name." + host }
     }
 
-    /// A model that keeps its few preferences in `defaults`.
-    init(defaults: UserDefaults = .standard) {
+    /// A model that drives `command` on `platform` and keeps its few preferences
+    /// in `defaults`.
+    init(platform: MacPlatform, command: URL, defaults: UserDefaults) {
+        self.platform = platform
+        self.command = command
         self.defaults = defaults
     }
 
     /// The command link for this account.
     private var link: CommandLink {
-        CommandLink(home: FileManager.default.homeDirectoryForCurrentUser, bundled: command)
+        CommandLink(home: platform.home, bundled: command)
     }
 
     /// The name this app joined with, if this app did the current join. It is
@@ -166,7 +169,7 @@ final class AppModel: ObservableObject {
         serverField = origin
         defaults.set(origin, forKey: Key.server)
         if name.isEmpty {
-            name = DeviceName.suggested(from: Host.current().localizedName ?? "", fallback: "Mac")
+            name = DeviceName.suggested(from: platform.computerName, fallback: "Mac")
         }
         screen = .setup
     }
@@ -206,7 +209,7 @@ final class AppModel: ObservableObject {
                 screen = .approving
                 openApproval()
             case .step("joining"):
-                approvalWindow.close()
+                platform.closeApprovalPage()
                 screen = .joining
                 progress = "Joining…"
             case let .done(result, _):
@@ -218,7 +221,7 @@ final class AppModel: ObservableObject {
                 break
             }
         }
-        approvalWindow.close()
+        platform.closeApprovalPage()
         if finished {
             await refresh()
             if joinedNow, let host = status?.host { defaults.set(name, forKey: Key.name(host)) }
@@ -232,21 +235,21 @@ final class AppModel: ObservableObject {
     /// Opens, or reopens, the server's approval page.
     func openApproval() {
         guard let approval else { return }
-        if !approvalWindow.open(approval.link) {
+        if !platform.openApprovalPage(approval.link) {
             // Without the sheet, the default browser reaches the same page.
-            NSWorkspace.shared.open(approval.link)
+            platform.open(approval.link)
         }
     }
 
     /// Puts the approval link on the pasteboard, to approve from another device.
     func copyApprovalLink() {
         guard let approval else { return }
-        Pasteboard.copy(approval.link.absoluteString, secret: true)
+        platform.copy(approval.link.absoluteString, secret: true)
     }
 
     /// Stops a join; it rolls back before it ends.
     func cancelSetup() {
-        approvalWindow.close()
+        platform.closeApprovalPage()
         join?.cancel()
     }
 
@@ -277,7 +280,7 @@ final class AppModel: ObservableObject {
     /// removed. The command refuses to remove a helper that an install or another
     /// running setup uses.
     func quitting() {
-        approvalWindow.close()
+        platform.closeApprovalPage()
         join?.cancel()
         join?.waitUntilExit()
         guard installedHelper else { return }
@@ -287,8 +290,16 @@ final class AppModel: ObservableObject {
     /// Opens the server's web app, where terminals and app windows live today.
     func openInBrowser() {
         guard let url = URL(string: server), url.scheme == "https" else { return }
-        NSWorkspace.shared.open(url)
+        platform.open(url)
     }
+
+    /// Opens a System Settings pane.
+    func openSettings(_ pane: SettingsPane) {
+        if let url = pane.url { platform.open(url) }
+    }
+
+    /// Returns once a window of the app can be seen.
+    func waitUntilVisible() async { await platform.waitUntilVisible() }
 
     /// Brings the install to this app's build and restarts the agent.
     func repair() async {
@@ -370,7 +381,7 @@ final class AppModel: ObservableObject {
     /// Asks the person's login shell for its PATH and checks it reaches the link.
     func readLinkReach() async {
         guard case .ours = linkState else { return }
-        if let path = await ShellPath.read() { linkReach = link.reach(path: path) }
+        if let path = await platform.loginShellPath() { linkReach = link.reach(path: path) }
     }
 
     /// Runs the administrator step unless the mesh helper is already this build.
@@ -391,7 +402,7 @@ final class AppModel: ObservableObject {
         // drop the last error and draw the progress line first.
         try? await Task.sleep(for: .milliseconds(100))
         do {
-            try Administrator.installHelper(command: command)
+            try platform.installHelper(command: command)
             installedHelper = true
             return true
         } catch {

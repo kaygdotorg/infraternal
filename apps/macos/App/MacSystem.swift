@@ -1,5 +1,5 @@
-/// The app's few conversations with macOS: administrator approval, the passkey
-/// window, the pasteboard, the shell's PATH and window visibility (#580).
+/// The app's conversations with macOS: administrator approval, the passkey window,
+/// the shell's PATH and window visibility, behind `MacPlatform` (#580).
 
 import AppKit
 import AuthenticationServices
@@ -91,20 +91,6 @@ final class ApprovalWindow: NSObject, ASWebAuthenticationPresentationContextProv
     }
 }
 
-/// Copies text for the person to paste.
-enum Pasteboard {
-    /// The conventional marker that asks clipboard managers to keep no history.
-    private static let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
-
-    /// Puts `text` on the pasteboard. Pass `secret` for a live capability such as
-    /// an approval link.
-    static func copy(_ text: String, secret: Bool = false) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        if secret { NSPasteboard.general.setString("", forType: concealed) }
-    }
-}
-
 /// The PATH a new terminal window would have.
 enum ShellPath {
     /// How long the shell may take to start.
@@ -153,4 +139,38 @@ enum Visibility {
             return
         }
     }
+}
+
+/// The running Mac, as the app model sees it.
+@MainActor
+final class MacSystem: MacPlatform {
+    /// The server's approval page.
+    private let approvalWindow = ApprovalWindow()
+
+    /// The account's home folder.
+    let home = FileManager.default.homeDirectoryForCurrentUser
+
+    /// The name this Mac shows other devices.
+    var computerName: String { Host.current().localizedName ?? "" }
+
+    /// Asks for administrator approval and installs the mesh helper.
+    func installHelper(command: URL) throws { try Administrator.installHelper(command: command) }
+
+    /// Opens a web page or a System Settings pane.
+    func open(_ url: URL) { NSWorkspace.shared.open(url) }
+
+    /// Shows the server's approval page in the system sign-in window.
+    func openApprovalPage(_ url: URL) -> Bool { approvalWindow.open(url) }
+
+    /// Closes the sign-in window.
+    func closeApprovalPage() { approvalWindow.close() }
+
+    /// Copies text for the person.
+    func copy(_ text: String, secret: Bool) { Platform.copy(text, secret: secret) }
+
+    /// The PATH of a new terminal window, when the login shell can be asked.
+    func loginShellPath() async -> String? { await ShellPath.read() }
+
+    /// Waits until a window of the app can be seen.
+    func waitUntilVisible() async { await Visibility.waitUntilVisible() }
 }

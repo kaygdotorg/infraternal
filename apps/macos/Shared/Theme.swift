@@ -1,10 +1,9 @@
 /// The product's Ink and Paper look for the native chrome (#580).
 ///
 /// The colours are the web app's Ink (dark) and Paper (light) themes, chosen by
-/// the Mac's appearance. Text is monospaced like the sign-in card. Controls are
+/// the device's appearance. Text is monospaced like the sign-in card. Controls are
 /// 32 points high, spacing sits on a 4 point grid, and nothing overshoots.
 
-import AppKit
 import SwiftUI
 
 /// The theme's colours.
@@ -30,15 +29,7 @@ enum Ink {
 
     /// A colour that follows the light or dark appearance.
     private static func dynamic(light: UInt32, dark: UInt32) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let value = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
-            return NSColor(
-                srgbRed: CGFloat((value >> 16) & 0xFF) / 255,
-                green: CGFloat((value >> 8) & 0xFF) / 255,
-                blue: CGFloat(value & 0xFF) / 255,
-                alpha: 1
-            )
-        })
+        Platform.colour(light: light, dark: dark)
     }
 }
 

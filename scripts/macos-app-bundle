@@ -38,7 +38,8 @@ mkdir -p -- "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Content
     -file-prefix-map "$root=/infraternal" \
     -module-name Infraternal \
     -o "$bundle/Contents/MacOS/Infraternal" \
-    "$root"/apps/macos/Core/*.swift "$root/ios/Shared/DeviceName.swift" "$root"/apps/macos/App/*.swift
+    "$root"/apps/macos/Core/*.swift "$root/ios/Shared/DeviceName.swift" \
+    "$root"/apps/macos/Shared/*.swift "$root"/apps/macos/App/*.swift
 /usr/bin/strip -Sx "$bundle/Contents/MacOS/Infraternal"
 
 # The icon is the web app's dark app icon in the sizes macOS asks for.
