@@ -29,6 +29,7 @@ test("every table cell carries its column heading for the stacked layout", () =>
   expect(html).toContain("<th>Key</th>");
 });
 
+/** A small docs index that checks how sections and pages appear in the Docs palette. */
 const pages: DocsIndexPage[] = [
   { slug: "terminal", title: "Console", summary: "Sessions and windows.", section: true, headings: [{ id: "sessions", text: "Sessions" }] },
   { slug: "terminal/multiplexer", title: "The Infraternal Multiplexer", summary: "Sessions that survive disconnects.", parent: "terminal", headings: [{ id: "what-it-does-for-you", text: "What it does for you" }] },
