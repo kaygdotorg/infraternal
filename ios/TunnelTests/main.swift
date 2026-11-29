@@ -1318,8 +1318,54 @@ func forgettingOwnsTheScreen() async {
     report.expect(standing == .forgetting && !standing.mayJoin, "\(standing)")
 }
 
+/// Count only the wakeups during a quiet window and copy no provider identifier.
+func diagnosticsReportsTheIdleInterval() async {
+    let id = UUID()
+    let start = ExtensionDiagnostics(
+        instance: id, clockNanoseconds: 10_000_000_000,
+        footprint: 10_485_760, peakFootprint: 11_534_336,
+        interruptWakeups: 90, platformIdleWakeups: 30
+    )
+    let end = ExtensionDiagnostics(
+        instance: id, clockNanoseconds: 310_500_000_000,
+        footprint: 12_582_912, peakFootprint: 14_680_064,
+        interruptWakeups: 96, platformIdleWakeups: 30
+    )
+    let idle = end.idleSample(since: start)
+    report.expect(idle == ExtensionIdleSample(seconds: 300, interruptWakeups: 6, platformIdleWakeups: 0),
+                  "only count wakeups between the two readings")
+    let text = end.copyableReport(idle: idle)
+    report.expect(text.contains("Current memory: 12.00 MiB") && text.contains("Peak memory: 14.00 MiB")
+                  && text.contains("Platform idle wakeups: 0") && !text.contains(id.uuidString),
+                  "copy the measurements and units without the local instance id")
+}
+
+/// Never subtract counters from a restarted provider or report a missing counter as zero.
+func diagnosticsRejectsStaleCounters() async {
+    let start = ExtensionDiagnostics(
+        instance: UUID(), clockNanoseconds: 20_000_000_000,
+        footprint: nil, peakFootprint: nil, interruptWakeups: 98, platformIdleWakeups: nil
+    )
+    let replacement = ExtensionDiagnostics(
+        instance: UUID(), clockNanoseconds: 30_000_000_000,
+        footprint: nil, peakFootprint: nil, interruptWakeups: 1, platformIdleWakeups: 0
+    )
+    report.expect(replacement.idleSample(since: start) == nil, "a different provider must start a new interval")
+    let end = ExtensionDiagnostics(
+        instance: start.instance, clockNanoseconds: 30_000_000_000,
+        footprint: nil, peakFootprint: nil, interruptWakeups: 1, platformIdleWakeups: 0
+    )
+    let idle = end.idleSample(since: start)
+    report.expect(idle == ExtensionIdleSample(seconds: 10, interruptWakeups: nil, platformIdleWakeups: nil),
+                  "a reset or unavailable kernel counter stays unavailable")
+    report.expect(end.copyableReport(idle: idle).contains("Interrupt wakeups: Unavailable"),
+                  "copy the unavailable state rather than zero")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
+    ("diagnostics reports the idle interval", diagnosticsReportsTheIdleInterval),
+    ("diagnostics rejects stale counters", diagnosticsRejectsStaleCounters),
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
     ("packets move both ways", packetsMoveBothWays),
     ("a long read batch is kept whole", aLongReadBatchIsKeptWhole),

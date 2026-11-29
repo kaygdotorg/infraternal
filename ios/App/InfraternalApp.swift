@@ -55,6 +55,18 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     @Published var report: MeshReport?
     /// Whether the join is being erased.
     @Published var forgetting = false
+#if INFRATERNAL_RELAY_DIAGNOSTICS
+    /// The last reading from the extension, refreshed by a diagnostics action.
+    @Published private(set) var diagnostics: ExtensionDiagnostics?
+    /// The first reading of a quiet interval, while the tester leaves the phone alone.
+    @Published private(set) var idleStart: ExtensionDiagnostics?
+    /// Wakeup counts from the last finished quiet interval.
+    @Published private(set) var idleSample: ExtensionIdleSample?
+    /// Brief feedback for a failed reading or a copied report.
+    @Published private(set) var diagnosticsFeedback: String?
+    /// Only one provider request may update the diagnostics at a time.
+    @Published private(set) var diagnosticsBusy = false
+#endif
 
     /// Where this phone stands, which decides what the screen offers.
     var standing: DeviceStanding {
@@ -136,7 +148,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// Asks the extension about its link and peers while the tunnel is up.
     func watchMesh() async {
         while !Task.isCancelled {
-            if !busy, let session = manager?.connection as? NETunnelProviderSession, session.status == .connected,
+            if mayPollMesh,
+               let session = manager?.connection as? NETunnelProviderSession, session.status == .connected,
                let bytes = try? await sendProviderMessage(session, command: "report"),
                let latest = try? JSONDecoder().decode(MeshReport.self, from: bytes),
                DeviceStanding.takesReport(
@@ -157,6 +170,63 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         }
     }
 
+    /// The normal status polls pause during an explicit idle sample.
+    private var mayPollMesh: Bool {
+#if INFRATERNAL_RELAY_DIAGNOSTICS
+        !busy && idleStart == nil
+#else
+        !busy
+#endif
+    }
+
+#if INFRATERNAL_RELAY_DIAGNOSTICS
+    /// The actions that read the same measurements from the extension.
+    enum DiagnosticsAction {
+        /// Read the current memory and peak.
+        case refresh
+        /// Mark the beginning or end of an idle interval.
+        case sample
+        /// Copy the current memory and last finished idle sample.
+        case copy
+    }
+
+    /// Read or copy the current measurements, or take one end of the idle interval.
+    func measure(_ action: DiagnosticsAction) async {
+        guard !diagnosticsBusy else { return }
+        diagnosticsBusy = true
+        diagnosticsFeedback = nil
+        defer { diagnosticsBusy = false }
+        guard let session = manager?.connection as? NETunnelProviderSession,
+              session.status == .connected,
+              let data = try? await sendProviderMessage(session, command: "diagnostics"),
+              let latest = try? JSONDecoder().decode(ExtensionDiagnostics.self, from: data),
+              session === manager?.connection, session.status == .connected else {
+            diagnosticsFeedback = "The VPN could not send measurements. Check the connection and try again."
+            return
+        }
+        if diagnostics?.instance != latest.instance { idleSample = nil }
+        diagnostics = latest
+        switch action {
+        case .refresh:
+            break
+        case .sample:
+            if let start = idleStart {
+                idleSample = latest.idleSample(since: start)
+                idleStart = nil
+                if idleSample == nil {
+                    diagnosticsFeedback = "The VPN restarted. Start a new idle sample."
+                }
+            } else {
+                idleSample = nil
+                idleStart = latest
+            }
+        case .copy:
+            UIPasteboard.general.string = latest.copyableReport(idle: idleSample)
+            diagnosticsFeedback = "Report copied"
+        }
+    }
+#endif
+
     /// Records that the extension keeps a join under the current VPN profile.
     private func rememberJoin() {
         guard let profile = Self.profileID(of: manager),
@@ -176,6 +246,12 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         KeptJoin.clear(from: .standard)
         kept = nil
         report = nil
+#if INFRATERNAL_RELAY_DIAGNOSTICS
+        diagnostics = nil
+        idleStart = nil
+        idleSample = nil
+        diagnosticsFeedback = nil
+#endif
     }
 
     /// The id the extension ties its saved join to.
@@ -687,6 +763,15 @@ private struct ContentView: View {
                     )
                     Text(model.linkDetail).font(.footnote).foregroundStyle(.secondary)
                 }
+#if INFRATERNAL_RELAY_DIAGNOSTICS
+                if model.standing == .on {
+                    Section {
+                        DisclosureGroup("Diagnostics") {
+                            diagnosticsRows
+                        }
+                    }
+                }
+#endif
                 if let kept = model.kept {
                     Section("This device") {
                         LabeledContent("Name", value: kept.deviceName)
@@ -743,6 +828,46 @@ private struct ContentView: View {
             if scenePhase == .active { await model.watchMesh() }
         }
     }
+
+#if INFRATERNAL_RELAY_DIAGNOSTICS
+    /// Reuse the VPN form's native rows for the temporary measurements.
+    private var diagnosticsRows: some View {
+        Group {
+            if let reading = model.diagnostics {
+                LabeledContent("Current memory", value: ExtensionDiagnostics.memoryLabel(reading.footprint))
+                LabeledContent("Peak memory", value: ExtensionDiagnostics.memoryLabel(reading.peakFootprint))
+            }
+            if let sample = model.idleSample {
+                LabeledContent("Idle sample", value: "\(sample.seconds) s")
+                LabeledContent("Interrupt wakeups", value: ExtensionIdleSample.countLabel(sample.interruptWakeups))
+                LabeledContent("Platform idle wakeups", value: ExtensionIdleSample.countLabel(sample.platformIdleWakeups))
+            }
+            if model.idleStart == nil {
+                Button("Read measurements") { Task { await model.measure(.refresh) } }
+            } else {
+                Text("Leave the VPN connected and the phone idle. Return here to finish the sample.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button(model.idleStart == nil ? "Start idle sample" : "Finish idle sample") {
+                Task { await model.measure(.sample) }
+            }
+            if model.idleStart == nil {
+                Button {
+                    Task { await model.measure(.copy) }
+                } label: {
+                    Label(model.diagnosticsFeedback == "Report copied" ? "Report copied" : "Copy report",
+                          systemImage: model.diagnosticsFeedback == "Report copied" ? "checkmark" : "doc.on.doc")
+                }
+            }
+            if let feedback = model.diagnosticsFeedback, feedback != "Report copied" {
+                Text(feedback).font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .disabled(model.diagnosticsBusy)
+    }
+#endif
 }
 
 /// The match words of a waiting request and the three ways to approve it: on
