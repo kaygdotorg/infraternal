@@ -993,6 +993,12 @@ mod tests {
         /// The node's side-socket report (#260, J1211): `None` is an older node that does not report,
         /// `Some(true)` a node that takes marked datagrams on its second socket.
         side_port: Mutex<Option<bool>>,
+        /// Assignment payloads observed separately from the policy snapshots.
+        publish_actions: Mutex<Vec<bool>>,
+        /// Wake a test after the next independent assignment action.
+        publish_received: tokio::sync::Semaphore,
+        /// Enforce the strict pre-Publish exposure shape.
+        strict_before_publish: bool,
     }
     impl Channel {
         fn new() -> Arc<Self> {
@@ -1034,6 +1040,9 @@ mod tests {
                 legacy_hides_rotation: AtomicBool::new(false),
                 ipv4_only: Mutex::new(None),
                 side_port: Mutex::new(None),
+                publish_actions: Mutex::new(Vec::new()),
+                publish_received: tokio::sync::Semaphore::new(0),
+                strict_before_publish: false,
             })
         }
         /// A test channel that presents the candidate key and advertises rotation support.
@@ -1242,6 +1251,17 @@ mod tests {
                         .map(|name| format!(r#"{{"hostname":"{name}"}}"#).into_bytes())
                         .ok_or("host facts disabled");
                 }
+                if action == infraternal_plugin_api::mesh_publish::ACTION {
+                    let parsed: infraternal_plugin_api::mesh_publish::Assignment =
+                        serde_json::from_slice(&input).unwrap();
+                    assert!(!self.frames.lock().unwrap().is_empty());
+                    self.publish_actions.lock().unwrap().push(parsed.assigned);
+                    self.publish_received.add_permits(1);
+                    if self.strict_before_publish {
+                        return Err(infraternal_plugin_api::node_channel::CALL_REFUSED);
+                    }
+                    return Ok(br#"{"accepted":true}"#.to_vec());
+                }
                 if action == crate::relay_list::ACTION {
                     // This modelled node predates relay lists (D402): it refuses the action,
                     // and the worker stops asking until it reads the identity again.
@@ -1263,6 +1283,22 @@ mod tests {
                             .get("server")
                             .is_none()
                     );
+                }
+                if self.strict_before_publish {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    #[allow(dead_code)]
+                    struct LegacyExposure {
+                        machine_name: String,
+                        dns_suffix: String,
+                    }
+                    let wire: serde_json::Value = serde_json::from_slice(&input).unwrap();
+                    if let Some(exposure) = wire.get("exposure")
+                        && serde_json::from_value::<Option<LegacyExposure>>(exposure.clone())
+                            .is_err()
+                    {
+                        return Err(infraternal_plugin_api::node_channel::CALL_REFUSED);
+                    }
                 }
                 let chunk: crate::dataplane::Chunk = serde_json::from_slice(&input).unwrap();
                 self.configure_attempts
@@ -1359,6 +1395,128 @@ mod tests {
         worker.abort();
         let _ = worker.await;
     }
+    /// A previous release refuses the role action while continuing to accept ordinary policy.
+    #[tokio::test]
+    async fn publish_node_role_refusal_does_not_block_old_node_configuration() {
+        let service = service().await;
+        let store = service.dataplane();
+        let mut channel = Channel::new();
+        Arc::get_mut(&mut channel).unwrap().strict_before_publish = true;
+        let (node, _) = store
+            .attach(channel.id(), PublicKey([2; 32]), None, false)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE mesh_nodes SET publish_assigned=1 WHERE id=?")
+            .bind(i64::try_from(node.0).unwrap())
+            .execute(&service.pool_for_tests())
+            .await
+            .unwrap();
+        service.invalidate_dataplane().await;
+        let worker = tokio::spawn(run(
+            store.clone(),
+            service.clone(),
+            channel.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        channel.wait().await;
+        let role_refusal = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            channel.publish_received.acquire(),
+        )
+        .await
+        .expect("the coordinator should send a separate Publish action")
+        .unwrap();
+        role_refusal.forget();
+        assert_eq!(*channel.publish_actions.lock().unwrap(), [true]);
+        let before = store.config(node).await.unwrap();
+        let next = if before.default_policy == crate::dataplane::DefaultPolicy::Allow {
+            crate::dataplane::DefaultPolicy::Deny
+        } else {
+            crate::dataplane::DefaultPolicy::Allow
+        };
+        service
+            .execute(
+                "owner",
+                "mesh.default.set",
+                &serde_json::to_vec(
+                    &serde_json::json!({"default_policy":next,"expected_revision":before.version}),
+                )
+                .unwrap(),
+                1_800_000_000,
+            )
+            .await
+            .unwrap();
+        let after = store.config(node).await.unwrap();
+        assert_ne!(after.default_policy, before.default_policy);
+        channel.wait_for_config_version(after.version, false).await;
+        assert_eq!(*channel.publish_actions.lock().unwrap(), [true]);
+        assert!(
+            channel
+                .identity_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| {
+                    let probe: serde_json::Value = serde_json::from_slice(request).unwrap();
+                    probe.get("publish_role").is_none()
+                })
+        );
+        worker.abort();
+        let _ = worker.await;
+    }
+
+    /// A current node sees mark and unmark without receiving a new packet policy snapshot.
+    #[tokio::test]
+    async fn publish_node_role_changes_leave_the_installed_packet_policy_alone() {
+        use crate::publish_node_api::{MARK, UNMARK};
+
+        let service = service().await;
+        let store = service.dataplane();
+        sqlx::query("UPDATE remote_hosts SET reported_os='Linux'")
+            .execute(&service.pool_for_tests())
+            .await
+            .unwrap();
+        let channel = Channel::new();
+        let worker = tokio::spawn(run(
+            store.clone(),
+            service.clone(),
+            channel.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        let next_role = || async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                channel.publish_received.acquire(),
+            )
+            .await
+            .expect("role update received")
+            .unwrap()
+            .forget();
+        };
+        next_role().await;
+        let node = store.node_for_host(channel.id()).await.unwrap();
+        let baseline = channel.frames.lock().unwrap().len();
+        for action in [MARK, UNMARK] {
+            let input =
+                serde_json::to_vec(&serde_json::json!({"node":node.0.to_string()})).unwrap();
+            assert_eq!(
+                service
+                    .execute_local_publish_node(action, &input, 1000)
+                    .await
+                    .unwrap()["changed"],
+                true
+            );
+            next_role().await;
+        }
+        assert_eq!(
+            *channel.publish_actions.lock().unwrap(),
+            [false, true, false]
+        );
+        assert_eq!(channel.frames.lock().unwrap().len(), baseline);
+        worker.abort();
+        let _ = worker.await;
+    }
+
     /// Owner report 2026-10-17 (#236): minipc01 appeared as "mesh-<host id>" and the server as "server".
     #[tokio::test]
     async fn placeholder_names_become_the_machines_names() {

@@ -652,3 +652,40 @@ async fn publish_node_mark_requires_a_rootful_linux_host() {
         .unwrap();
     assert_eq!(cleared["assigned"], false);
 }
+/// Publish operator actions reject non-objects, extra fields and selectors outside their bound.
+#[tokio::test]
+async fn publish_node_validates_operator_input_before_writing() {
+    use crate::publish_node_api::{LIST, MARK};
+    let (service, _, pool) = mesh().await;
+    for input in [
+        br#"["server"]"#.as_slice(),
+        br#"{"node":"server","unexpected":true}"#,
+        br#"{"node":"server","node":"server"}"#,
+        br#"{"node":" server"}"#,
+        br#"{"node":""}"#,
+    ] {
+        assert_eq!(
+            service.execute_local_publish_node(MARK, input, 1000).await,
+            Err(MeshApiError::InvalidInput)
+        );
+    }
+    let oversized = serde_json::to_vec(&json!({"node": "a".repeat(254)})).unwrap();
+    assert_eq!(
+        service
+            .execute_local_publish_node(MARK, &oversized, 1000)
+            .await,
+        Err(MeshApiError::InvalidInput)
+    );
+    assert_eq!(
+        service
+            .execute_local_publish_node(LIST, br#"{"after":-1}"#, 1000)
+            .await,
+        Err(MeshApiError::InvalidInput)
+    );
+    let audit: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mesh_audit WHERE action LIKE 'publish.node.%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audit, 0);
+}

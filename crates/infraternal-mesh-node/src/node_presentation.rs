@@ -603,6 +603,21 @@ mod tests {
         status_with(value, width, |_, _| Ok(None))
     }
 
+    /// Human mesh status distinguishes a publish node assignment from an ordinary node.
+    #[test]
+    fn publish_node_assignment_appears_in_human_mesh_status() {
+        let assigned = status(
+            serde_json::json!({"state":"On","peer_count":0,"publish_assigned":true}),
+            100,
+        )
+        .expect("assigned status");
+        assert!(assigned.body.contains("Publish node"));
+        assert!(assigned.body.contains("assigned"));
+        let ordinary =
+            status(serde_json::json!({"state":"On","peer_count":0}), 100).expect("ordinary status");
+        assert!(!ordinary.body.contains("Publish node"));
+    }
+
     /// A refused node tells the person to wait for a usable server snapshot.
     #[test]
     fn refused_node_says_waiting_for_server() {
