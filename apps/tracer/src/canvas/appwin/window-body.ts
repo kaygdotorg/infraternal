@@ -399,7 +399,8 @@ export class AppBinding implements SessionBinding {
     // A right click is the machine's, not the browser's, while the window is in use.
     on("contextmenu", (e) => { if (this.armed()) e.preventDefault(); });
     on("wheel", (e) => {
-      // The wheel reaches the machine only under the input lock; elsewhere it belongs to the canvas (D177).
+      // This adapter sends wheel input only under the input lock. In the unlocked case the canvas router gives active
+      // terminal scrollback or program input to the terminal and swallows unused input over the window (D118, D177).
       if (this.cx.inputLock.state?.win !== this.rec || !this.armed() || e.ctrlKey) return;
       const p = this.point(e);
       if (!p.inside) return;

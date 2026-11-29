@@ -30,24 +30,41 @@ async function touchContext(context: BrowserContext): Promise<Page> {
   return page;
 }
 
-test("desktop: horizontal trackpad scrolling pans the canvas over a terminal and rests on whole pixels", async ({ page }) => {
+test("desktop: horizontal trackpad scrolling over a terminal or header never pans the canvas", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await openCanvas(page);
-  const terminal = await page.locator(".ui-window").first().locator(".terminal-host").boundingBox();
+  const window = page.locator(".ui-window").first();
+  const terminal = await window.locator(".terminal-host").boundingBox();
+  const before = (await offset(page)).x;
   await page.mouse.move(terminal!.x + 200, terminal!.y + 200);
   for (let index = 0; index < 10; index++) await page.mouse.wheel(48, 0);
   await expect.poll(async () => (await offset(page)).moving).toBe(false);
+  expect((await offset(page)).x, "the trackpad did not pan from the terminal").toBe(before);
+  // Vertical scrolling over the terminal stays with the terminal, not the canvas.
+  await page.mouse.wheel(0, 120);
+  const pill = (await window.locator(".ui-window-pill").boundingBox())!;
+  await page.mouse.move(pill.x + pill.width / 2, pill.y + pill.height / 2);
+  await page.mouse.wheel(48, 0);
+  expect((await offset(page)).x, "the header did not pan the canvas").toBe(before);
+
+  const bare = await page.evaluate(() => {
+    for (let y = 60; y < 880; y += 16) for (let x = 16; x < 1424; x += 16) {
+      const hit = document.elementFromPoint(x, y);
+      if (hit?.closest(".canvas-viewport") && !hit.closest(".ui-window, button, .cl-label, .cl-edge, .cl-port, .cl-chip, [role=toolbar]")) return { x, y };
+    }
+    return undefined;
+  });
+  expect(bare, "a point of empty canvas exists").toBeDefined();
+  await page.mouse.move(bare!.x, bare!.y);
+  await page.mouse.wheel(48, 0);
+  await expect.poll(async () => (await offset(page)).moving).toBe(false);
   const rest = await offset(page);
-  expect(rest.x).toBeLessThan(-200);
+  expect(rest.x).toBeLessThan(before - 20);
   expect(rest.x).toBeGreaterThanOrEqual(rest.minX);
   // Whole device pixels at rest: crisp text (TASTE §5).
   const dpr = await page.evaluate(() => devicePixelRatio);
   expect(Math.abs(rest.x * dpr - Math.round(rest.x * dpr))).toBeLessThan(1e-6);
   expect(rest.transform).toMatch(/^translate3d\(-?\d+(\.\d+)?px, 0px, 0px\)$/);
-  // Vertical scrolling over the terminal stays with the terminal, not the canvas.
-  const before = (await offset(page)).x;
-  await page.mouse.wheel(0, 120);
-  expect((await offset(page)).x).toBe(before);
 });
 
 test("desktop: a click on an inactive window activates it without moving focus into it", async ({ page }) => {
@@ -63,13 +80,21 @@ test("desktop: a click on an inactive window activates it without moving focus i
   expect(await page.evaluate(() => document.documentElement.dataset.focusRing ?? "off")).toBe("off");
 });
 
-test("touch: a tap activates without the keyboard, two fingers pan the canvas", async ({ browser }) => {
+test("touch: one finger stays with a window; two fingers pan the canvas", async ({ browser }) => {
   const context = await browser.newContext({ hasTouch: true, isMobile: true, deviceScaleFactor: 3, viewport: { width: 393, height: 852 } });
   const page = await touchContext(context);
   await openCanvas(page);
   const cdp = await context.newCDPSession(page);
   const touch = (type: "touchStart" | "touchMove" | "touchEnd", points: Array<{ x: number; y: number; id: number }>) =>
     cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points });
+  const terminal = (await page.locator(".ui-window").first().locator(".terminal-host").boundingBox())!;
+  const oneFinger = { x: terminal.x + terminal.width / 2, y: terminal.y + terminal.height / 2 };
+  const before = (await offset(page)).x;
+  await touch("touchStart", [{ ...oneFinger, id: 1 }]);
+  for (let step = 1; step <= 8; step++) await touch("touchMove", [{ x: oneFinger.x, y: oneFinger.y - step * 18, id: 1 }]);
+  await touch("touchEnd", []);
+  await expect.poll(async () => (await offset(page)).moving, { timeout: 4_000 }).toBe(false);
+  expect((await offset(page)).x, "one finger over a window did not pan the canvas").toBe(before);
   const box = (await page.locator(".canvas-viewport").boundingBox())!;
   const y = box.y + box.height / 2;
   // Two-finger pan to the left by 240 px.
@@ -487,7 +512,7 @@ test("lock: the icon appears near a window's top edge, locks with a click, stays
   await expect(lock.locator(".ui-lock-shackle")).toHaveCSS("transform", /matrix/);
 });
 
-test("lock: wheel and canvas gestures inside the locked window never pan; outside it still does; other windows are ignored", async ({ page }) => {
+test("lock: wheel over either window never pans; canvas gestures that start inside the locked window stay ignored", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await openCanvas(page);
   const window0 = page.locator(".ui-window").first();
@@ -504,11 +529,11 @@ test("lock: wheel and canvas gestures inside the locked window never pan; outsid
   await page.mouse.move(box.x + 20, box.y + 300, { steps: 6 });
   await page.mouse.up({ button: "middle" });
   expect((await offset(page)).x).toBe(0);
-  // Over another window the canvas still pans.
+  // Every window owns wheel input, including an unlocked neighbour.
   const second = (await page.locator(".ui-window").nth(1).boundingBox())!;
   await page.mouse.move(second.x + 200, second.y + 300);
   for (let index = 0; index < 8; index++) await page.mouse.wheel(60, 0);
-  await expect.poll(async () => (await offset(page)).x).toBeLessThan(-100);
+  expect((await offset(page)).x, "a wheel over another window did not pan the canvas").toBe(0);
   // A click on another window does not take the input: the locked window stays the active one.
   const other = page.locator(".ui-window").nth(1);
   const otherBox = (await other.boundingBox())!;

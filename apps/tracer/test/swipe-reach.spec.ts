@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * A swipe on a window's chrome moves the canvas (D377, #444). With a window filling the view there is little bare canvas, so
- * a trackpad or Magic Mouse swipe that starts on the window's own chrome (its header and pill, a band along its left and right
- * edges, a neighbour peeking in at the screen edge) counts as bare canvas; one that starts on its content scrolls the
- * content. Also: a vertical wheel at the end of a page on a window that has neighbours stays with the page, which a last
- * window (nowhere to step) could not show. Production build, 1440×900, window in the middle of the Docs view.
+ * A trackpad swipe over any window, including its header and edge, never moves the canvas (D118 as amended 2026-11-29).
+ * A swipe over empty canvas background still reaches a neighbouring window. Also, a vertical wheel at the end of a page
+ * stays with that page even when it has neighbours. Production build, 1440×900, window in the middle of the Docs view.
  *
  * The behaviour checks run on the live Docs catalog. The grid count is a measurement of one layout, so it runs on a pinned
  * catalog (owner, 2026-11-29, #652): pages added to `docs/user/` change what lies under the grid's points, and must not
@@ -112,7 +110,7 @@ async function reaches(page: Page, x: number, y: number): Promise<boolean> {
   return (await stopIndex(page)) !== before;
 }
 
-test("a sideways swipe on a window's chrome moves the canvas, on its content scrolls it", async ({ page }) => {
+test("a sideways swipe on the whole window stays with it", async ({ page }) => {
   test.setTimeout(240_000);
   mkdirSync(OUT, { recursive: true });
   await open(page);
@@ -120,11 +118,11 @@ test("a sideways swipe on a window's chrome moves the canvas, on its content scr
   const pill = (await page.locator(`${MIDDLE} .ui-window-pill`).boundingBox())!;
   const head = (await page.locator(`${MIDDLE} .ui-window-head`).boundingBox())!;
   const mid = win.y + win.height / 2;
-  expect(await reaches(page, pill.x + pill.width / 2, pill.y + pill.height / 2), "the pill").toBe(true);
-  expect(await reaches(page, head.x + head.width - 4, head.y + head.height / 2), "the header's far end").toBe(true);
-  expect(await reaches(page, win.x + 6, mid), "the band along the window's left edge").toBe(true);
-  expect(await reaches(page, win.x + win.width - 6, mid), "the band along the window's right edge").toBe(true);
-  expect(await reaches(page, win.x + win.width / 2, mid), "the page's content: it scrolls, the canvas stays").toBe(false);
+  expect(await reaches(page, pill.x + pill.width / 2, pill.y + pill.height / 2), "the pill does not pan").toBe(false);
+  expect(await reaches(page, head.x + head.width - 4, head.y + head.height / 2), "the header's far end does not pan").toBe(false);
+  expect(await reaches(page, win.x + 6, mid), "the band along the window's left edge does not pan").toBe(false);
+  expect(await reaches(page, win.x + win.width - 6, mid), "the band along the window's right edge does not pan").toBe(false);
+  expect(await reaches(page, win.x + win.width / 2, mid), "the page's content does not pan").toBe(false);
   await page.screenshot({ path: `${OUT}/reach-middle.png` });
 });
 
@@ -132,27 +130,43 @@ test("a sideways swipe on a window's chrome moves the canvas, on its content scr
 test.describe("on the pinned Docs catalog", () => {
   test.use({ serviceWorkers: "block" });
 
-  test("grid of 25 pointer positions: how many reach another window by a sideways swipe", async ({ page }) => {
+  test("grid of 25 pointer positions: only empty canvas background pans", async ({ page }) => {
     test.setTimeout(360_000);
     await pinCatalog(page);
     await open(page);
     // One window per pinned page: proof that the numbers below are measured on the pinned catalog and not on the server's.
     expect(((await api(page, "canvasLock")) as { stops: number }).stops, "the Docs view holds the pinned catalog").toBe(PINNED.index.pages.length);
-    let reached = 0;
+    let background = 0, windowHits = 0, pans = 0;
     const rows: string[] = [];
     for (let r = 0; r < 5; r++) {
       let line = "";
       for (let c = 0; c < 5; c++) {
-        const ok = await reaches(page, 72 + c * 324, 72 + r * 189);
-        reached += ok ? 1 : 0;
-        line += ok ? "X" : ".";
+        const x = 72 + c * 324, y = 72 + r * 189;
+        await fly(page);
+        const kind = await page.evaluate(([px, py]) => {
+          const hit = document.elementFromPoint(px, py);
+          if (!hit?.closest(".cl-viewport")) return "outside";
+          if (hit.closest(".ui-window")) return "window";
+          if (hit.closest("button, [role=button], [role=toolbar], .cl-label, .cl-edge, .cl-port, .cl-chip")) return "control";
+          return "background";
+        }, [x, y] as const);
+        if (kind === "window") windowHits++;
+        if (kind === "background") background++;
+        const before = await stopIndex(page);
+        await page.mouse.move(x, y);
+        await swipe(page, 60);
+        const moved = (await stopIndex(page)) !== before;
+        if (moved) pans++;
+        if (kind === "window" || kind === "control" || kind === "outside") expect(moved, `grid point ${x},${y} over ${kind} did not pan`).toBe(false);
+        if (kind === "background") expect(moved, `grid point ${x},${y} on empty background panned`).toBe(true);
+        line += moved ? "X" : ".";
       }
       rows.push(line);
     }
-    console.log(`REACH ${reached}/25\n${rows.join("\n")}`);
-    // The grid has no point inside the 16 px edge bands and few on the header, so it cannot show the chrome change; the first test pins
-    // those. The grid is a measurement: it must not fall below the 12 of 25 measured before chrome counted (the top row and the right).
-    expect(reached, "no fewer of the screen's grid points reach another window than the 12 of 25 measured before chrome counted").toBeGreaterThanOrEqual(12);
+    console.log(`PAN ${pans}/25; windows=${windowHits}; background=${background}\n${rows.join("\n")}`);
+    expect(windowHits, "the grid hit some windows").toBeGreaterThan(0);
+    expect(background, "the grid hit some empty canvas").toBeGreaterThan(0);
+    expect(pans).toBe(background);
   });
 });
 

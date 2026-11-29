@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The wheel scrolls what is under it (D275, #308), on a production build: a docs window scrolls its page without the input lock
- * and the canvas does not move by a pixel; a horizontal gesture over the same page still moves between windows; with the canvas
- * free, a vertical wheel over the page scrolls the page and one over the bare canvas pans it; when the page is at its end the rest
- * of that gesture is swallowed (momentum never carries over) and the page stays put. A sideways gesture over the page is the
- * page's (D374) and one over the window's pill moves between windows. On a phone, one finger drags the page and the
- * canvas stays. Captures: 1440×900 at DPR 2 and 393×852 at DPR 3, to the external evidence directory.
+ * A window owns every wheel and trackpad gesture over it (D118 as amended 2026-11-29), including momentum across its scroll end,
+ * fresh gestures at the end, and its header. A window with no scroll range also leaves the canvas still. With the canvas free,
+ * the page under the pointer scrolls and empty canvas pans. On a phone, one finger scrolls a window but never pans it; two fingers
+ * and the canvas row still pan. Captures: 1440×900 at DPR 2 and 393×852 at DPR 3, outside the checkout.
  *
  * Terminal scrollback is in `real/wheel-routing.spec.ts` (it needs a real terminal). Nothing here asserts wall-clock speed.
  */
@@ -25,11 +23,11 @@ type Api = Record<string, (...args: unknown[]) => unknown>;
 const api = (page: Page, fn: string, ...args: unknown[]): Promise<unknown> =>
   page.evaluate(([f, a]) => ((window as unknown as { __tracerClusters: Api }).__tracerClusters[f as string] as (...x: unknown[]) => unknown)(...(a as unknown[])), [fn, args] as const);
 
-/** Everything the canvas could have moved: the camera and the column strip of the Docs view. */
+/** The camera and every canvas-owned scroll offset, across all views. */
 const canvasState = (page: Page): Promise<string> =>
   page.evaluate(() => {
-    const col = document.querySelector<HTMLElement>('.cl[data-view="docs"] .cl-col');
-    return `${document.querySelector<HTMLElement>(".cl-world")?.style.transform ?? ""}|${col?.scrollTop}|${col?.scrollLeft}`;
+    const strips = [...document.querySelectorAll<HTMLElement>(".cl-col, .cl-group")].map((el) => `${el.scrollTop}/${el.scrollLeft}`).join(",");
+    return `${document.querySelector<HTMLElement>(".cl-world")?.style.transform ?? ""}|${strips}`;
   });
 const pageTop = (page: Page): Promise<number> => page.evaluate((sel) => document.querySelector<HTMLElement>(`${sel} .dr-scroll`)!.scrollTop, PAGE);
 const stopIndex = async (page: Page): Promise<number> => ((await api(page, "canvasLock")) as { index: number }).index;
@@ -54,7 +52,7 @@ async function open(context: BrowserContext, size: (typeof SIZES)[number]): Prom
 }
 
 for (const size of SIZES) {
-  test(`${size.name}: a vertical wheel scrolls the docs page and not the canvas; a sideways one still moves between windows`, async ({ browser }) => {
+  test(`${size.name}: a wheel scrolls the docs page and never moves the canvas at or past its end`, async ({ browser }) => {
     test.setTimeout(90_000);
     mkdirSync(OUT, { recursive: true });
     const context = await browser.newContext({ viewport: { width: size.width, height: size.height }, deviceScaleFactor: size.scale, hasTouch: size.touch, isMobile: size.touch, colorScheme: "dark" });
@@ -87,27 +85,42 @@ for (const size of SIZES) {
       await expect.poll(() => pageTop(page)).toBeLessThan(down);
       expect(await canvasState(page)).toBe(before);
 
-      // ---- to the end in one gesture and beyond: the page stops, the rest of the gesture is swallowed ---------------------------
-      for (let i = 0; i < 80; i++) { await page.mouse.wheel(0, 400); await page.waitForTimeout(8); }
+      // ---- a decaying trackpad tail crosses the page end and stays with the page -----------------------------------------------
+      await page.evaluate(([sel, room]) => { document.querySelector<HTMLElement>(`${sel} .dr-scroll`)!.scrollTop = room - 55; }, [PAGE, room] as const);
+      const tail = [30, 24, 18, 14, 10, 7, 4, 2];
+      // sleep: one decaying wheel event per frame, like a trackpad's momentum tail
+      for (const delta of tail) { await page.mouse.wheel(0, delta); await page.waitForTimeout(16); }
+      // sleep: allow the native scroll and any wrongly started canvas spring to settle
       await page.waitForTimeout(400);
       expect(await pageTop(page), "the page reached its end").toBeGreaterThanOrEqual(room - 2);
-      expect(await canvasState(page), "momentum past the end did not reach the canvas").toBe(before);
+      expect(await canvasState(page), "the trackpad tail crossing the end did not move the canvas").toBe(before);
       expect(await stopIndex(page)).toBe(index);
       await page.screenshot({ path: `${OUT}/${size.name}-docs-end.png` });
 
-      // ---- a sideways gesture over the same page is the content's (D374): the canvas stays; over the window's pill it moves ------
+      // ---- after the gesture ends, a fresh wheel at the edge still does not move the canvas -------------------------------
+      // sleep: wait beyond the router's 150 ms gesture boundary so this is a new gesture at the end
+      await page.waitForTimeout(200);
+      await page.mouse.wheel(0, 120);
+      // sleep: allow any wrongly started canvas spring to show itself; no event marks a missing movement
       await page.waitForTimeout(400);
-      // Observed on the nightly (#443): the keys page's stop is index 12 of the Docs view's 13 pages, the last one, so a gesture to the
-      // right has no neighbour to go to. The gesture goes the other way when the right one stays put, and either must move the canvas.
+      expect(await pageTop(page), "the page stayed at its end after a fresh gesture").toBeGreaterThanOrEqual(room - 2);
+      expect(await canvasState(page), "a fresh gesture at the end did not move the canvas").toBe(before);
+      expect(await stopIndex(page)).toBe(index);
+      console.log(`SCROLL_END ${size.name} ${JSON.stringify({ canvasBefore: before, canvasAfter: await canvasState(page), pageTop: await pageTop(page), pageEnd: room })}`);
+
+      // ---- sideways gestures over both the body and the header belong to the window --------------------------------------
+      await page.waitForTimeout(400);
       await page.mouse.wheel(300, 0);
       // sleep: let any wrongly started canvas move show itself; no event marks that something did not happen
       await page.waitForTimeout(500);
       expect(await stopIndex(page), "a sideways swipe over content does not move the canvas").toBe(index);
       const pill = (await page.locator(`${PAGE} .ui-window-pill`).boundingBox())!;
       await page.mouse.move(pill.x + pill.width / 2, pill.y + pill.height / 2);
-      await page.mouse.wheel(-300, 0); // the page is the view's last window, so the canvas can only move back
-      await expect.poll(() => stopIndex(page)).not.toBe(index);
-      await page.waitForTimeout(600);
+      await page.mouse.wheel(-300, 0);
+      // sleep: allow any wrongly started canvas spring to show itself; no event marks a missing movement
+      await page.waitForTimeout(500);
+      expect(await stopIndex(page), "a sideways swipe over the window header does not move the canvas").toBe(index);
+      expect(await canvasState(page)).toBe(before);
       // The router's cost per wheel event over page content (logged for the record, not asserted: speed is measured in the
       // performance harness, not in a functional test).
       const cost = await page.evaluate((sel) => {
@@ -170,11 +183,77 @@ test("desktop: with the canvas free, the page under the pointer scrolls and the 
     await page.mouse.wheel(0, 160);
     await page.waitForTimeout(500);
     expect(await page.evaluate(() => document.querySelector<HTMLElement>(".cl-world")!.style.transform), "free canvas: the wheel over bare canvas pans").not.toBe(before);
+      const beforeModifier = await page.evaluate(() => document.querySelector<HTMLElement>(".cl-world")!.style.transform);
+      await page.keyboard.down("Alt");
+      await page.mouse.wheel(0, 160);
+      await page.keyboard.up("Alt");
+      await page.waitForTimeout(500);
+      expect(await page.evaluate(() => document.querySelector<HTMLElement>(".cl-world")!.style.transform), "free canvas: Alt+wheel over bare canvas pans sideways").not.toBe(beforeModifier);
     await page.screenshot({ path: `${OUT}/desktop-free-pan.png` });
   } finally {
     await context.close();
   }
 });
+
+for (const size of SIZES) {
+  test(`${size.name}: a wheel over a non-scrolling Settings window never moves the canvas`, async ({ browser }) => {
+    test.setTimeout(90_000);
+    mkdirSync(OUT, { recursive: true });
+    const context = await browser.newContext({ viewport: { width: size.width, height: size.height }, deviceScaleFactor: size.scale, hasTouch: size.touch, isMobile: size.touch, colorScheme: "dark" });
+    try {
+      const page = await context.newPage();
+      await page.goto("/?mock=1&proto=clusters&docs=1&scene=3&theme=ink&bg=none&at=about.version");
+      const window = page.locator('.cl[data-view="settings"] .ui-window[data-window-id="s-about-version"]');
+      await expect(window).toBeVisible({ timeout: 20_000 });
+      // sleep: the Settings mock finishes its first layout; no event marks the final layout
+      await page.waitForTimeout(1200);
+      const rangeCount = await window.evaluate((root) => [...root.querySelectorAll<HTMLElement>("*")].filter((el) => {
+        const style = getComputedStyle(el);
+        return (el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(style.overflowY)) || (el.scrollWidth > el.clientWidth + 1 && /auto|scroll/.test(style.overflowX));
+      }).length);
+      expect(rangeCount, "the Settings window has no scrollable body").toBe(0);
+      for (const mode of ["locked", "free"] as const) {
+        if (mode === "free") {
+          await api(page, "setCanvasLock", false);
+          await expect.poll(async () => ((await api(page, "canvasLock")) as { on: boolean }).on).toBe(false);
+        }
+        const before = await canvasState(page);
+        const index = await stopIndex(page);
+        const body = (await window.locator(".ui-window-body").boundingBox())!;
+        const at = { x: body.x + body.width / 2, y: body.y + body.height / 2 };
+        await page.mouse.move(at.x, at.y);
+        await page.mouse.wheel(0, 260);
+        await page.mouse.wheel(260, 0);
+        const pill = (await window.locator(".ui-window-pill").boundingBox())!;
+        await page.mouse.move(pill.x + pill.width / 2, pill.y + pill.height / 2);
+        await page.mouse.wheel(0, -260);
+        // sleep: allow any wrongly started canvas spring to show itself; no event marks a missing movement
+        await page.waitForTimeout(500);
+        expect(await canvasState(page), `wheel over Settings body and header did not move the ${mode} canvas`).toBe(before);
+        expect(await stopIndex(page)).toBe(index);
+        console.log(`STATIC_WINDOW ${size.name} ${mode} ${JSON.stringify({ canvasBefore: before, canvasAfter: await canvasState(page) })}`);
+        if (size.touch) {
+          const cdp = await context.newCDPSession(page);
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [at] });
+          // sleep: one touch move per frame, like a finger; there is no event to wait for
+          for (let step = 1; step <= 8; step++) {
+            await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: at.x, y: at.y - step * 18 }] });
+            await page.waitForTimeout(16);
+          }
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          // sleep: allow native scroll handling and any wrongly started camera spring to settle
+          await page.waitForTimeout(500);
+          expect(await canvasState(page), `one-finger touch over Settings did not move the ${mode} canvas`).toBe(before);
+          expect(await stopIndex(page)).toBe(index);
+          await cdp.detach();
+        }
+      }
+      await page.screenshot({ path: `${OUT}/${size.name}-settings-wheel.png` });
+    } finally {
+      await context.close();
+    }
+  });
+}
 
 test("phone: one finger drags the docs page and the canvas stays", async ({ browser }) => {
   test.setTimeout(90_000);

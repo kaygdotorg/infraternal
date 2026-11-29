@@ -920,8 +920,16 @@ test("the \"?\" preview keeps its place against its button while the canvas pans
   }
   expect(Math.abs(there.at(-1)!.ax - there[0]!.ax), "the pan really moved the button").toBeGreaterThan(250);
 
-  // A wheel pan, the way a trackpad does it: the offset holds on every frame.
-  await page.mouse.move(420, 600);
+  // A wheel pan starts on empty canvas background; the preview stays attached to its button.
+  const bare = await page.evaluate(() => {
+    for (let y = 60; y < 880; y += 16) for (let x = 16; x < 1424; x += 16) {
+      const hit = document.elementFromPoint(x, y);
+      if (hit?.closest(".cl-viewport") && !hit.closest(".ui-window, button, .cl-label, .cl-edge, .cl-port, .cl-chip, [role=toolbar], #capsule")) return { x, y };
+    }
+    return undefined;
+  });
+  expect(bare, "an empty canvas point exists").toBeDefined();
+  await page.mouse.move(bare!.x, bare!.y);
   const seen: Array<{ dx: number; dy: number; ax: number }> = [];
   await page.evaluate(() => {
     const w = window as unknown as { __frames: Array<{ dx: number; dy: number; ax: number }>; __stop: boolean };
@@ -1023,10 +1031,8 @@ function movedTogether(before: Boxes, after: Boxes, what: string): number {
   return dy;
 }
 
-/** Settings rows move as a whole; windows scroll their own content (TASTE, D212, D275). One wheel over content that can scroll scrolls only that window's content, and no
- *  window moves. A wheel over something that cannot (a window's pill, or content at its end) moves the canvas: the whole view by one offset, onto the next row, with
- *  the snap. Sideways it moves to the next window of the row. */
-test("desktop: a wheel over content scrolls that window, a wheel over nothing to scroll moves the canvas a row at a time", async ({ browser }) => {
+/** Settings rows move as a whole; windows scroll their own content (TASTE, D212, D118). A wheel over any part of a window stays there, including at an edge or over its header. */
+test("desktop: wheel input over a Settings window never moves the canvas", async ({ browser }) => {
   test.setTimeout(240_000);
   const context = await browser.newContext({ ...SIZES.desktop, baseURL: baseURL() });
   const page = await context.newPage();
@@ -1048,38 +1054,28 @@ test("desktop: a wheel over content scrolls that window, a wheel over nothing to
   for (const [k, w] of scrolled.entries()) near(w.top, first[k]!.top, `${w.id} did not move: the wheel was the content's`);
   for (const w of scrolled.filter((x) => x.id !== "s-terminal-typing")) expect(w.paneTop, `${w.id} did not scroll`).toBe(0);
 
-  // Over the window's pill (nothing there scrolls): the canvas moves one row, every window of the view by the same offset, the next row lands where this one was.
+  // Over the window's pill, a fresh wheel gesture has no canvas effect.
   const pill = await centreOf("s-terminal-typing", ".ui-window-pill");
   await page.mouse.move(pill.x, pill.y);
   await page.mouse.wheel(0, 200);
-  await page.waitForTimeout(1000);
+  await page.waitForTimeout(500);
   const next = await page.evaluate(windowBoxes);
-  const dy = movedTogether(scrolled, next, "a row down");
-  expect(dy, "the canvas moved up by a row").toBeLessThan(-clh * 0.8);
-  near(topOf(next, "s-you-profile"), topOf(scrolled, "s-terminal-typing"), "the next row (You) lands where Terminal was: row to row with the snap");
-  near(topOf(next, "s-you-passkeys"), topOf(next, "s-you-profile"), "and its windows are level");
-  if (SHOTS) { mkdirSync(SHOTS, { recursive: true }); await page.screenshot({ path: `${SHOTS}/rows-d2-next-row.png` }); }
+  expect(movedTogether(scrolled, next, "a wheel over the header"), "the windows stayed in place").toBe(0);
 
-  // And back: up one row, the same way.
-  const pill2 = await centreOf("s-you-profile", ".ui-window-pill");
-  await page.mouse.move(pill2.x, pill2.y);
-  await page.mouse.wheel(0, -200);
-  await page.waitForTimeout(1000);
-  const back = await page.evaluate(windowBoxes);
-  expect(movedTogether(next, back, "a row up"), "the canvas moved down by a row").toBeGreaterThan(clh * 0.8);
-  near(topOf(back, "s-terminal-typing"), topOf(scrolled, "s-terminal-typing"), "back on the first row");
-
-  // Sideways: one window of the row, the canvas lock's stop for the next column, and again nothing shifts on its own.
-  const idx = () => page.evaluate(() => (window as unknown as { __tracerClusters: { canvasLock(): { index: number } } }).__tracerClusters.canvasLock().index);
-  const i0 = await idx(), l0 = await page.evaluate(windowBoxes);
-  await page.mouse.move(pill.x, pill.y);
-  await page.mouse.wheel(300, 0);
-  await page.waitForTimeout(1000);
-  expect(await idx(), "a sideways wheel moved to the next window of the row").toBe(i0 + 1);
-  const l1 = await page.evaluate(windowBoxes);
-  const dx = l1[0]!.left - l0[0]!.left;
-  expect(dx, "the canvas moved sideways, to the next stop").toBeLessThan(-30);
-  for (const [k, w] of l1.entries()) { near(w.left - l0[k]!.left, dx, `${w.id} moved sideways with the rest`); near(w.top, l0[k]!.top, `${w.id} did not move vertically`); }
+  // At the pane's own end, the rest of a trackpad gesture and a fresh one both stay out of the canvas.
+  await page.evaluate(() => { const pane = document.querySelector<HTMLElement>('[data-window-id="s-terminal-typing"] .ui-window-body > .ui-settings-pane')!; pane.scrollTop = pane.scrollHeight; });
+  const atEndBefore = await page.evaluate(windowBoxes);
+  const contentEnd = await centreOf("s-terminal-typing", ".ui-window-body > .ui-settings-pane");
+  await page.mouse.move(contentEnd.x, contentEnd.y);
+  // sleep: wheel steps arrive at trackpad cadence; there is no event for the end of the native scroll
+  for (const delta of [80, 50, 30, 15, 8]) { await page.mouse.wheel(0, delta); await page.waitForTimeout(16); }
+  // sleep: wait beyond the router's gesture boundary so the next event starts a fresh gesture at the edge
+  await page.waitForTimeout(200);
+  await page.mouse.wheel(0, 120);
+  await page.waitForTimeout(500);
+  const end = await page.evaluate(windowBoxes);
+  expect(movedTogether(atEndBefore, end, "scrolling at the pane's end"), "the canvas stayed still at the edge").toBe(0);
+  expect(end.find((w) => w.id === "s-terminal-typing")!.paneTop, "the pane stayed at its end").toBeGreaterThan(100);
   await context.close();
 });
 

@@ -8,8 +8,9 @@
  * row, every track the layout's default width (`defaultWidth`, Settings -> Window Sizes: what a terminal window gets), one band for each component,
  * every window at its track and its band, the layout's height (`h: 1`: one screen). No window spans columns: a row with fewer windows than the longest one
  * simply ends early. A row's further windows are reached by scrolling sideways (the canvas's stop for each column); scrolling down moves to the next
- * component's row as a group (a step for each band), the whole row together. A window keeps its size and scrolls its own content (one finger, or a wheel over
- * content that can scroll, D275; two fingers, or the wheel at the content's end, move the canvas): it never grows to fit what is in it.
+ * component's row as a group (a step for each band), the whole row together. A window keeps its size and scrolls its own content. A wheel, trackpad or
+ * one-finger touch gesture over a window never moves the canvas, including at an edge or when the window cannot scroll (D118 as amended 2026-11-29).
+ * Two fingers move the canvas on touch; the wheel moves it only over empty canvas background; explicit pan gestures remain available. A window never grows to fit what is in it.
  *
  * The breadcrumb and the sidebar read the same table, so they say Settings > Component > Window.
  */

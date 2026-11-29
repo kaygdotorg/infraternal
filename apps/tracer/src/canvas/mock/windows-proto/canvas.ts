@@ -6,11 +6,11 @@
  * the other windows show static previews from the test double.
  *
  * Panning is one GPU transform on the canvas layer, never scrollLeft:
- * - trackpad: horizontal swipes pan anywhere, even over a terminal; vertical swipes scroll
- *   a terminal they are over and pan the canvas over gaps and headers; Shift+wheel pans
- *   horizontally; Space+drag and middle-drag pan with momentum;
- * - touch: one finger scrolls the terminal it is on (and pans over gaps), two fingers pan
- *   the canvas, a pinch changes the font size of the window under it.
+ * - wheel and trackpad input over any window belongs to that window, including its header and scroll edges. It never pans
+ *   the canvas when the window cannot scroll; wheel input over the empty background may pan it. Space+drag and middle-drag
+ *   are explicit pan gestures;
+ * - touch: one finger scrolls the window under it and never pans the canvas, even when that window cannot scroll. One finger
+ *   on empty canvas pans; two fingers pan anywhere; a pinch changes the font size of the window under it.
  * At rest the offset snaps to whole device pixels, so text renders exactly as it does
  * outside the canvas (TASTE §5, crisp text).
  *
@@ -752,9 +752,22 @@ export function mountCanvas(core: CoreScreen, hostName: string): CanvasControlle
   // the terminal take focus as usual.
 
   // ---- trackpad and wheel -------------------------------------------------------------
-  const inScrollableBody = (target: EventTarget | null): HTMLElement | undefined => {
+  /** Whether a wheel over a window can scroll one of its own bodies in the requested direction. */
+  const windowCanScroll = (target: EventTarget | null, dx: number, dy: number): boolean => {
     const element = target as Element | null;
-    return element?.closest?.<HTMLElement>(".terminal-host, .canvas-preview, [data-canvas-scroll]") ?? undefined;
+    const win = element?.closest?.(".ui-window");
+    for (let body = element; body && body !== win; body = body.parentElement) {
+      // The terminal routes its own wheel input, including mouse reports and scrollback.
+      if (body.classList.contains("terminal-host")) return true;
+      const style = getComputedStyle(body);
+      if (dy && body.scrollHeight > body.clientHeight + 1 && /auto|scroll/.test(style.overflowY)) {
+        if (dy < 0 ? body.scrollTop > 0 : body.scrollTop + body.clientHeight < body.scrollHeight - 1) return true;
+      }
+      if (dx && body.scrollWidth > body.clientWidth + 1 && /auto|scroll/.test(style.overflowX)) {
+        if (dx < 0 ? body.scrollLeft > 0 : body.scrollLeft + body.clientWidth < body.scrollWidth - 1) return true;
+      }
+    }
+    return false;
   };
   viewport.addEventListener("wheel", (event) => {
     if (event.ctrlKey) return; // browser zoom / trackpad pinch stays with the browser
@@ -762,14 +775,20 @@ export function mountCanvas(core: CoreScreen, hostName: string): CanvasControlle
     if (insideLocked(event.target)) return;
     const horizontal = event.shiftKey ? event.deltaY || event.deltaX : event.deltaX;
     const vertical = event.shiftKey ? 0 : event.deltaY;
-    const overBody = inScrollableBody(event.target);
+    if (windowOf(event.target)) {
+      // Let a window use scroll input while it has room. At an edge, or over a fixed-height body or its chrome, swallow it
+      // here so no later handler can turn it into canvas movement.
+      if (!windowCanScroll(event.target, horizontal, vertical)) event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     if (Math.abs(horizontal) > Math.abs(vertical)) {
       panBy(-horizontal, 0, false);
       restSoon();
       event.preventDefault();
       event.stopPropagation();
-    } else if (!overBody && vertical) {
-      // Over gaps and headers a vertical swipe moves along the canvas.
+    } else if (vertical) {
+      // Over empty canvas in a column, a vertical swipe moves along the canvas.
       panBy(minY < 0 ? 0 : -vertical, minY < 0 ? -vertical : 0, false);
       restSoon();
       event.preventDefault();
@@ -860,8 +879,11 @@ export function mountCanvas(core: CoreScreen, hostName: string): CanvasControlle
       const { cx, cy, spread } = midpoint(event.touches);
       const target = windowOf(event.target);
       touchPan = { mode: "undecided", cx, cy, spread, startCx: cx, startCy: cy, samples: [{ t: event.timeStamp, x: cx, y: cy }], baseFont: target?.fontSize ?? 14, originX: x, ...(target ? { window: target } : {}) };
-    } else if (event.touches.length === 1 && !inScrollableBody(event.target) && !(event.target as Element).closest("button, .ui-window-resize")) {
+    } else if (event.touches.length === 1 && !(event.target as Element).closest("button, .ui-window-resize")) {
       const touch = event.touches[0]!;
+      // A one-finger drag pans only when it starts on the empty background. Window content and chrome own every such
+      // gesture, even if there is no scroll range; use coordinates because mobile hit testing can snap a gap to a window.
+      if (inAnyWindow(touch.clientX, touch.clientY)) return;
       touchPan = { mode: "single", cx: touch.clientX, cy: touch.clientY, spread: 0, startCx: touch.clientX, startCy: touch.clientY, samples: [{ t: event.timeStamp, x: touch.clientX, y: touch.clientY }], baseFont: 14, originX: x };
     }
   }, { capture: true, passive: true, signal });
