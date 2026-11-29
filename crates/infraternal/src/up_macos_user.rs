@@ -29,6 +29,10 @@
 //! the install folders, the enrollment and the mesh key keep their paths, so the node keeps its
 //! identity.
 
+/// The macOS app's join, status, repair and cleanup entries (D238, #580).
+#[path = "up_macos_app.rs"]
+pub(crate) mod app;
+
 use super::{
     Cancellation, Failure, JoinMode, SUDO_CANDIDATES, approval_display_is_terminal,
     join_approval_link, joined_message, local_hostname, machine_key_short, machine_start_body,
