@@ -600,5 +600,25 @@ class InstallerStreamTests(unittest.TestCase):
         self.assertIn(b'usage: install.sh', complete.stderr)
 
 
+class InstallerEnvironmentTests(unittest.TestCase):
+    """Check that installer tools and download origins follow explicit trust rules."""
+
+    def test_ignores_tools_from_the_callers_path(self):
+        """A caller's executable search path does not run a replacement tool."""
+        with tempfile.TemporaryDirectory() as folder:
+            for tool in ('awk', 'sed'):
+                shim = Path(folder) / tool
+                shim.write_text(f'#!/bin/sh\nprintf "%s\\n" "used caller tool" >&2\nexec /usr/bin/{tool} "$@"\n')
+                shim.chmod(0o700)
+            result = subprocess.run(
+                ['sh', str(ROOT / 'scripts/release/install.sh')],
+                env={'PATH': folder + ':/usr/bin:/bin', 'INFRATERNAL_RELEASE_ORIGIN': 'http://127.0.0.1:invalid'},
+                capture_output=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn(b'used caller tool', result.stderr)
+
+
+
 if __name__ == '__main__':
     unittest.main()

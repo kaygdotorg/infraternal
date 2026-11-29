@@ -11,7 +11,7 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -47,31 +47,15 @@ async function createFixture(dir: string): Promise<{
   };
 }
 
-/** Creates a fake `uname` shim reporting Linux x86_64 so installer tests run on both x86_64 and arm64 build hosts. */
-async function writeUnameShim(dir: string, os = "Linux", arch = "x86_64"): Promise<string> {
-  const binDir = join(dir, "shim-bin");
-  await chmod(dir, 0o700);
-  execFileSync("mkdir", ["-p", binDir]);
-  const shim = join(binDir, "uname");
-  await writeFile(
-    shim,
-    `#!/bin/sh\ncase "$1" in\n  -s) printf '%s\\n' "${os}" ;;\n  -m) printf '%s\\n' "${arch}" ;;\n  *) /usr/bin/uname "$@" ;;\nesac\n`,
-    { mode: 0o755 },
-  );
-  return binDir;
-}
-
 /** Runs `scriptPath` with `args` against `origin`, returning exit code, stdout, and stderr. */
 async function runInstall(
   scriptPath: string,
   args: string[],
   origin: string,
-  shimBinDir: string,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn(["sh", scriptPath, ...args], {
     env: {
       ...process.env,
-      PATH: `${shimBinDir}:${process.env.PATH ?? ""}`,
       INFRATERNAL_RELEASE_ORIGIN: origin,
     },
     stdout: "pipe",
@@ -101,10 +85,14 @@ test("install.sh resolves stable/edge pointers, verifies signatures and checksum
   const dir = await mkdtemp(join(tmpdir(), "install-sh-"));
   try {
     const fixture = await createFixture(dir);
-    const shimBin = await writeUnameShim(dir);
 
     // Prepare a test copy of install.sh with the ephemeral test key substituted for the production keys.
-    const rawScript = await readFile(INSTALL_SCRIPT, "utf8");
+    // Run the Linux download branch on either supported build architecture.
+    const rawScript = (await readFile(INSTALL_SCRIPT, "utf8"))
+      .replace('os="$(uname -s)"', "os=Linux")
+      .replace('arch="$(uname -m)"', "arch=x86_64");
+    const untrustedScript = join(dir, "production-keys.sh");
+    await writeFile(untrustedScript, rawScript);
     const testScript = join(dir, "install.sh");
     const replaced = rawScript.replace(
       /cat <<'EOF' > "\$staging\/allowed_signers"[\s\S]*?\nEOF/,
@@ -153,14 +141,14 @@ test("install.sh resolves stable/edge pointers, verifies signatures and checksum
       files = await makeRelease(edgeVersion, "edge");
       requested.length = 0;
       const outEmpty = join(dir, "out-empty");
-      const emptyRes = await runInstall(testScript, ["--output", outEmpty], origin, shimBin);
+      const emptyRes = await runInstall(testScript, ["--output", outEmpty], origin);
       expect(emptyRes.code).not.toBe(0);
       expect(emptyRes.stderr).toContain("no stable release yet");
       expect(requested).toEqual(["/releases/channels/stable.json"]);
 
       // 2. Explicit --channel edge succeeds and installs executable binary.
       const outEdge = join(dir, "out-edge");
-      const edgeRes = await runInstall(testScript, ["--channel", "edge", "--output", outEdge], origin, shimBin);
+      const edgeRes = await runInstall(testScript, ["--channel", "edge", "--output", outEdge], origin);
       expect(edgeRes.code).toBe(0);
       expect(edgeRes.stdout).toContain(edgeVersion);
       expect(await readFile(outEdge, "utf8")).toBe(binaryPayload);
@@ -169,14 +157,14 @@ test("install.sh resolves stable/edge pointers, verifies signatures and checksum
       // 3. Default (stable) succeeds when stable is published.
       files = await makeRelease(stableVersion, "stable");
       const outStable = join(dir, "out-stable");
-      const stableRes = await runInstall(testScript, ["--output", outStable], origin, shimBin);
+      const stableRes = await runInstall(testScript, ["--output", outStable], origin);
       expect(stableRes.code).toBe(0);
       expect(stableRes.stdout).toContain(stableVersion);
       expect(await readFile(outStable, "utf8")).toBe(binaryPayload);
 
       // 4. Shipping install.sh (production keys) refuses a release signed by the ephemeral test key.
       const outUntrusted = join(dir, "out-untrusted");
-      const untrustedRes = await runInstall(INSTALL_SCRIPT, ["--output", outUntrusted], origin, shimBin);
+      const untrustedRes = await runInstall(untrustedScript, ["--output", outUntrusted], origin);
       expect(untrustedRes.code).not.toBe(0);
       expect(untrustedRes.stderr).toContain("signature could not be verified");
       await expect(stat(outUntrusted)).rejects.toThrow();
@@ -186,7 +174,7 @@ test("install.sh resolves stable/edge pointers, verifies signatures and checksum
       tamperedBinFiles.set(`/releases/${stableVersion}/infraternal`, "tampered-payload");
       files = tamperedBinFiles;
       const outTamperedBin = join(dir, "out-tampered-bin");
-      const tamperedBinRes = await runInstall(testScript, ["--output", outTamperedBin], origin, shimBin);
+      const tamperedBinRes = await runInstall(testScript, ["--output", outTamperedBin], origin);
       expect(tamperedBinRes.code).not.toBe(0);
       expect(tamperedBinRes.stderr).toContain("checksum mismatch");
       await expect(stat(outTamperedBin)).rejects.toThrow();
@@ -196,7 +184,7 @@ test("install.sh resolves stable/edge pointers, verifies signatures and checksum
       crossFiles.set("/releases/channels/stable.json", JSON.stringify({ version: edgeVersion, channel: "stable" }));
       files = crossFiles;
       const outCross = join(dir, "out-cross");
-      const crossRes = await runInstall(testScript, ["--output", outCross], origin, shimBin);
+      const crossRes = await runInstall(testScript, ["--output", outCross], origin);
       expect(crossRes.code).not.toBe(0);
       expect(crossRes.stderr).toContain("another channel");
       await expect(stat(outCross)).rejects.toThrow();
@@ -205,7 +193,7 @@ test("install.sh resolves stable/edge pointers, verifies signatures and checksum
       files = await makeRelease(stableVersion, "stable");
       const outDir = join(dir, "existing-dir");
       await mkdir(outDir);
-      const dirRes = await runInstall(testScript, ["--output", outDir], origin, shimBin);
+      const dirRes = await runInstall(testScript, ["--output", outDir], origin);
       expect(dirRes.code).not.toBe(0);
       expect(dirRes.stderr).toContain("is a directory");
       expect(await readdir(outDir)).toEqual([]);
@@ -215,7 +203,7 @@ test("install.sh resolves stable/edge pointers, verifies signatures and checksum
       await mkdir(atomicDir);
       const atomicOut = join(atomicDir, "infraternal");
       await writeFile(atomicOut, "old-binary");
-      const atomicRes = await runInstall(testScript, ["--output", atomicOut], origin, shimBin);
+      const atomicRes = await runInstall(testScript, ["--output", atomicOut], origin);
       expect(atomicRes.code).toBe(0);
       expect(await readFile(atomicOut, "utf8")).toBe(binaryPayload);
       expect(await readdir(atomicDir)).toEqual(["infraternal"]);

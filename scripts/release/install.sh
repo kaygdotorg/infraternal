@@ -17,8 +17,12 @@
 (
 main() {
   set -eu
+  PATH=/usr/bin:/bin:/usr/sbin:/sbin
+  if ! command -v uname >/dev/null 2>&1 && [ -x /run/current-system/sw/bin/uname ]; then
+    PATH="$PATH:/run/current-system/sw/bin"
+  fi
   LC_ALL=C
-  export LC_ALL
+  export PATH LC_ALL
 
   channel="stable"
   output=""
@@ -75,6 +79,19 @@ main() {
       ;;
   esac
 
+  # Check the system tools before using them. A shell function is not a tool.
+  require_tools() {
+    for tool do
+      tool_path="$(command -v "$tool" 2>/dev/null || true)"
+      case "$tool_path" in
+        /*) [ -x "$tool_path" ] && continue ;;
+      esac
+      printf 'missing required tool: %s\n' "$tool" >&2
+      exit 1
+    done
+  }
+  require_tools awk cat cmp curl mktemp rm sed ssh-keygen tr uname wc
+
   # Strip trailing slashes and refuse non-HTTPS origins except loopback test fixtures.
   origin="$(printf '%s' "$origin" | sed 's:/*$::')"
   curl_proto="=https"
@@ -103,6 +120,7 @@ main() {
       printf 'Adding a Mac with this command requires Apple silicon.\n' >&2
       exit 1
     fi
+    require_tools id shasum /usr/bin/ditto /usr/bin/codesign /usr/sbin/spctl
     [ "$(id -u)" != 0 ] || { printf 'Run this command as your Mac account without sudo.\n' >&2; exit 1; }
     # Only an HTTPS origin reaches terminal output and the CLI. The CLI parses
     # the URL again before it opens a connection.
@@ -118,6 +136,7 @@ main() {
       printf 'The Infraternal server binary requires Linux x86-64.\n' >&2
       exit 1
     fi
+    require_tools chmod dirname mv sha256sum
     output="${output:-./infraternal}"
     if [ -d "$output" ]; then
       printf 'output path is a directory: %s\n' "$output" >&2
@@ -131,13 +150,6 @@ main() {
     payload=infraternal
     hash_tool=sha256sum
   fi
-  for tool in curl ssh-keygen "$hash_tool" awk cmp mktemp; do
-    command -v "$tool" >/dev/null 2>&1 || {
-      printf 'missing required tool: %s\n' "$tool" >&2
-      exit 1
-    }
-  done
-
   umask 077
   staging="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-install.XXXXXX")"
   dest_tmp=""
