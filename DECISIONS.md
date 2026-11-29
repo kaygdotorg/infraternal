@@ -5308,6 +5308,21 @@ access (#341 B19).
        failed A or AAAA addresses based on health checks. It can restore
        approved addresses when they recover. The infraternal server holds
        no DNS credential.
-     - **Open:** the owner has yet to choose how long a public route can
-       stay open after the edge loses contact with the server.
+     - **Route expiry.** D404 sets the public route lease.
        [Managed edge grill](docs/design/managed-edge-grill.md)
+
+404. **A public route has a 30 s lease (owner, 2026-11-29, #640, follows
+     D403):**
+     - **Renewal.** The edge requests a policy renewal every 5 s. The
+       public route can serve traffic for up to 30 s from the last
+       accepted renewal. At expiry the edge refuses new requests and
+       closes open streams. A known revocation takes effect immediately.
+     - **Loss detection.** The edge treats a closed connection or a
+       missed authenticated renewal deadline as loss of contact and
+       closes sign-in routes. The public lease continues to run from the
+       last accepted renewal. Recovery requires fresh approved policy.
+     - **Verification.** When the edge slice is built, test renewal, loss
+       detection, expiry, and recovery through Traefik. Include a 10 s
+       packet drop and a drop that lasts beyond the lease. Check new
+       requests and open streams for both access settings.
+       [Managed edge grill](docs/design/managed-edge-grill.md#e2-what-should-happen-when-the-edge-loses-contact-with-the-server)

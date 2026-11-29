@@ -1,8 +1,8 @@
 # Managed edge follow-up grill
 
 On 2026-11-29, the owner approved the split outage policy in E2, the
-active-active design in E3, and the DNS authority in E4. The public lease
-length is still open.
+active-active design in E3, and the DNS authority in E4. The public route
+lease is 30 s and renews every 5 s.
 [Owner discussion on #640](https://git.kayg.org/kayg/infraternal/issues/640) · [Earlier grill](proxy-and-hosted-grill.md)
 
 ## E1. How does the edge reach a service on localhost?
@@ -98,22 +98,30 @@ policy applies to all of them.
 | Keep Public and close Sign-in required | Continue new and open public traffic. Stop new signed-in requests and close signed-in streams on disconnect. | Public services can stay up while visitor sign-in needs current authority. | An unlimited public window can leave a withdrawn service open for the full outage. Some public apps still accept sensitive or state-changing requests. | Use this split with a short, explicit public lease. Close public traffic at expiry. |
 | Keep existing streams only | Block new requests and streams on both audiences, including on reused HTTP connections. Keep open responses and WebSockets until their deadlines. | Saves work already in flight and stops new access. | A WebSocket can accept new actions while open. Without a hard cutoff, a stream can survive a long outage or a grant change the edge has yet to see. | Consider it only as a public drain option with a hard deadline. Use the sign-in cutoff above for private streams. |
 
-**Approved policy.** Close sign-in routes once the disconnect is
-detected. Keep public routes for a short lease that starts at the last
-confirmed policy renewal. Continue new public requests and existing public
-streams during that lease, then close both. Give the service endpoint its
-own deadline for remote routes. Use the earlier effective cutoff. A known
-revocation or local operator shutdown overrides every lease. A reconnect
-can reopen a route only after the edge applies a fresh policy snapshot.
+**Approved policy (D404, owner, 2026-11-29, #640).** The edge requests a
+policy renewal every 5 s. The edge treats a closed connection or a missed
+authenticated renewal deadline as loss of contact and closes sign-in routes.
+Public routes have a 30 s lease from the last accepted policy renewal.
+Continue new public requests and existing public streams during that
+lease, then close both. Give the service endpoint its own deadline for
+remote routes. Use the earlier effective cutoff. A known revocation or
+local operator shutdown overrides every lease. The edge can reopen a route
+after it applies fresh approved policy.
 
 A lease needs a hard upper bound, a clock that continues across suspend,
 and a safe rule for restart. A cold start should require fresh authority.
 A cached policy, an open TCP socket, and a partial update cannot renew a
 lease. Show the operator the time left and whether the edge has stopped
-serving. Set the lease and disconnect detection limits only after measuring
-the cost of reconnects and agreeing how long stale public access is
-acceptable. Confirm whether an explicit strict cutoff per public route is
-needed. The owner has yet to choose a lease length.
+serving. The exact renewal response deadline still needs a value.
+
+**Verification for the edge slice.** Run the real control connection and
+visitor routes through Traefik. Drop control packets for 10 s, then try a
+drop that outlasts the 30 s lease. Check when sign-in routes close and
+whether public routes keep serving during the short drop. Check refusal
+of new public requests and closure of open streams at expiry. After
+restore, check that an accepted renewal updates the lease and that a
+closed route opens only after it applies fresh approved policy.
+[HTTPS carrier measurements on #640](https://git.kayg.org/kayg/infraternal/issues/640#issuecomment-109892)
 
 ### How does the edge tell the routes apart?
 
@@ -242,6 +250,5 @@ accept the remaining credential scope, use manual DNS removal. Keep local
 route cutoff and grant revocation even after a DNS edit. Clients can still
 use cached addresses. [Stale DNS](https://www.rfc-editor.org/rfc/rfc8767.html) · [Client retry](https://www.rfc-editor.org/rfc/rfc8305.html)
 
-**Open.** The maximum public lease still needs an owner decision. Whether
-a public route can require immediate cutoff is also open. Measure reconnect
-time, cached DNS behavior, false removals, and open-stream cutoff in a fixture.
+**Open.** Confirm whether an individual public route can require immediate
+cutoff. Measure cached DNS behavior and false removals in a fixture.
