@@ -31,7 +31,7 @@ impl RemoteEnrollmentError {
     }
 }
 
-/// Log the refused join phase and check at `warn` level without including the invitation, CSR, key, or storage error (#669).
+/// Log a post-auth join refusal at `warn` level without including the invitation, CSR, key, or storage error (#669).
 fn join_refused(
     host: Uuid,
     reason: JoinRefusalReason,
@@ -43,6 +43,27 @@ fn join_refused(
         reason = reason.as_str(),
         check,
         "Machine join refused"
+    );
+    RemoteEnrollmentError {
+        reason: Some(reason),
+    }
+}
+
+/// Return a pre-auth invitation refusal without logging an unthrottled `warn` (#669 P1-1).
+///
+/// The HTTP layer rate-limits `warn` logs for unauthenticated refusals so a flood of
+/// bogus tokens cannot spam the journal.
+fn join_refused_pre_auth(
+    host: Uuid,
+    reason: JoinRefusalReason,
+    check: &'static str,
+) -> RemoteEnrollmentError {
+    tracing::debug!(
+        event = "remote_join_refused",
+        host_id = %host,
+        reason = reason.as_str(),
+        check,
+        "Machine join refused (pre-auth)"
     );
     RemoteEnrollmentError {
         reason: Some(reason),
@@ -95,7 +116,7 @@ impl<S: CaKeySource + ?Sized + 'static> RemoteEnrollment<S> {
                             .preflight_successor(token, host, now)
                             .await
                             .map_err(|_| {
-                                join_refused(
+                                join_refused_pre_auth(
                                     host,
                                     JoinRefusalReason::InvitationInvalid,
                                     "preflight_invitation_or_promotion",
@@ -106,7 +127,7 @@ impl<S: CaKeySource + ?Sized + 'static> RemoteEnrollment<S> {
                     true,
                 ),
                 Err(_) => {
-                    return Err(join_refused(
+                    return Err(join_refused_pre_auth(
                         host,
                         JoinRefusalReason::InvitationInvalid,
                         "preflight_invitation",

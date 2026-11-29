@@ -98,6 +98,63 @@ async fn join_refusal_logs_a_safe_reason() {
     assert!(!text.contains(&encoded_csr));
 }
 
+/// #669 P1-1: an unauthenticated flood of bad `POST /remote/join` requests is
+/// capped at `PRE_AUTH_WARN_BURST` warn lines per window so it cannot flood `journald`.
+#[tokio::test]
+async fn pre_auth_join_refusal_warn_logs_are_rate_limited() {
+    let (_, pool, host) = crate::enrollment::authority::tests::enrolled().await;
+    let auth = Auth::new(
+        pool.clone(),
+        "auth.example.test",
+        "https://auth.example.test",
+    )
+    .await
+    .unwrap();
+    let material = crate::ca::tests::test_material();
+    let app = router(
+        auth,
+        pool,
+        Arc::new(Signer(material.clone())),
+        EnrollmentEndpoint {
+            ca_der: material.issuer().to_der().unwrap(),
+            endpoint: "127.0.0.1:4443".parse().unwrap(),
+            server_name: "localhost".into(),
+        },
+    );
+    let capture = JoinLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .json()
+        .with_writer(capture.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let capability = "x".repeat(43);
+    let encoded_csr = B64.encode(csr(&PKey::generate_ed25519().unwrap()));
+    for _ in 0..20 {
+        let response = request(
+            &app,
+            "/remote/join",
+            json!({
+                "host_id": host, "mode": "rootless", "token": capability, "csr_der": encoded_csr,
+            }),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let warn_lines = text
+        .lines()
+        .filter(|line| line.contains("\"level\":\"WARN\"") && line.contains("remote_join_refused"))
+        .count();
+    assert_eq!(
+        warn_lines,
+        usize::try_from(PRE_AUTH_WARN_BURST).unwrap(),
+        "pre-auth warn logs must be capped at PRE_AUTH_WARN_BURST:\n{text}"
+    );
+}
+
 /// #669: a join against a cold-locked CA logs `ca_locked` at warn level and
 /// returns `infraternal-join-reason: ca_locked` so the operator knows to unlock the CA.
 #[tokio::test]
