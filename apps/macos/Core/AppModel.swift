@@ -258,6 +258,8 @@ final class AppModel: ObservableObject {
         }
         platform.closeApprovalPage()
         if finished {
+            // The helper now serves an install, so a quit has nothing to remove.
+            installedHelper = false
             await refresh()
             if joinedNow, let host = status?.host { defaults.set(name, forKey: Key.name(host)) }
             finishSetup(server: server)

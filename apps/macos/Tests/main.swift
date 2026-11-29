@@ -795,5 +795,24 @@ await checks.asyncTest("Local Network is confirmed by the agent's own answer") {
     checks.equal(app.granted, .localNetwork)
 }
 
+await checks.asyncTest("after a setup that finished, a quit has nothing to undo") {
+    let joinedLine = statusLine(install: "user", server: "https://w.example", host: "abc", agentRunning: true)
+    let command = try FakeCommand("""
+    case "$2" in
+    status) if [ -e "$here/joined" ]; then echo '\(joinedLine)'; else echo '\(statusLine())'; fi ;;
+    check) echo '{"event":"done","result":"reachable","server":"https://w.example"}' ;;
+    join) echo '{"event":"helper_needed"}'; read answer; : > "$here/joined"
+      echo '{"event":"done","result":"joined"}' ;;
+    esac
+    """)
+    let app = model(command, FakeMac(home: command.folder))
+    await app.start()
+    app.serverField = "w.example"
+    await app.continueFromServer()
+    await app.setUp()
+    checks.equal(app.screen, .main)
+    checks.equal(app.hasQuitWork, false)
+}
+
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
 exit(checks.failed == 0 ? 0 : 1)
