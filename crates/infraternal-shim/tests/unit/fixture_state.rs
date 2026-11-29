@@ -58,6 +58,7 @@ fn fixture_state_in(root: &std::path::Path) -> FixtureState {
     }
 }
 
+/// A deep root still yields private, short socket paths, and dropping the fixture removes them.
 #[test]
 fn deep_root_keeps_real_sockets_private_and_cleans_up_on_drop() {
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};

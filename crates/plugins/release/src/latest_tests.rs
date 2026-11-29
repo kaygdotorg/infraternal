@@ -16,6 +16,7 @@ use std::{
     },
 };
 
+/// Creates a `release-check-<suffix>` folder holding one file of the exact `mode`.
 fn private_stage(state: &Path, suffix: &str, file_name: &str, mode: u32) -> PathBuf {
     let path = state.join(format!("release-check-{suffix}"));
     std::fs::DirBuilder::new()

@@ -15,6 +15,7 @@ struct Fixture(
     #[expect(dead_code, reason = "owns the extra-short socket fixture root")] Option<SocketTempDir>,
 );
 impl Fixture {
+    /// Creates the fixture for one test, with its state root taken from the shared test state.
     fn new() -> Self {
         let state = fixture_state::fixture_state();
         Self::prepare(state.to_path_buf(), Some(state), None)
@@ -34,6 +35,7 @@ impl Fixture {
         )
     }
 
+    /// Prepares the fixture's directories under `root` for one test.
     fn prepare(
         root: PathBuf,
         state: Option<fixture_state::FixtureState>,

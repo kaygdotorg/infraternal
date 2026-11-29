@@ -57,6 +57,7 @@ pub fn recovery_scratch() -> ScratchRoot {
     scratch_root(requested, default_root)
 }
 
+/// Chooses the requested scratch root, or the default, and gives it a private socket directory.
 fn scratch_root(requested: Option<PathBuf>, default_root: PathBuf) -> ScratchRoot {
     let requested = requested.unwrap_or(default_root);
     // Reserve the same 80-byte relative pathname used by the limit regression
@@ -67,6 +68,7 @@ fn scratch_root(requested: Option<PathBuf>, default_root: PathBuf) -> ScratchRoo
     ScratchRoot { directory }
 }
 
+/// A deep scratch root falls back to a private, short socket directory that is removed on drop.
 #[test]
 #[allow(clippy::unwrap_used)]
 fn deep_scratch_fallback_is_private_short_and_owned() {

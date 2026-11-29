@@ -52,6 +52,7 @@ fn setup_output_keeps_legacy_and_versioned_readers() {
     );
 }
 
+/// With no flags, setup-token finds the data directory from the installed system service.
 #[test]
 fn setup_token_finds_the_data_dir_from_a_system_service_without_flags() {
     let root =
@@ -105,6 +106,7 @@ fn setup_token_finds_the_data_dir_from_a_system_service_without_flags() {
     assert!(String::from_utf8_lossy(&output.stdout).contains(&reply));
 }
 
+/// Unreadable service data prints exactly one line naming the sudo command to run.
 #[test]
 fn unreadable_system_service_data_prints_one_sudo_command_line() {
     // The setup socket lives at `server-state/setup-token.sock`, and that path must fit the Unix
@@ -149,6 +151,7 @@ fn unreadable_system_service_data_prints_one_sudo_command_line() {
         "The server data directory is not readable. Run: sudo infraternal server setup-token"
     );
 }
+/// A traversable but unlistable data directory still yields the setup token.
 #[test]
 fn setup_token_reads_a_traversable_directory_without_listing_access() {
     let requested = std::path::PathBuf::from(std::env::var_os("HOME").expect("fixture home"))
@@ -193,6 +196,7 @@ fn setup_token_reads_a_traversable_directory_without_listing_access() {
         "a reachable private socket must remain usable without directory listing access"
     );
 }
+/// The permission hint covers a private socket inside a readable data directory.
 #[test]
 fn setup_token_permission_hint_covers_a_private_socket_in_a_readable_directory() {
     let requested = std::path::PathBuf::from(std::env::var_os("HOME").expect("fixture home"))

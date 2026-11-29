@@ -1215,6 +1215,7 @@ fn retire_owned(launch: CompanionLaunch) -> bool {
     retire_child(launch.launcher)
 }
 
+/// Checks how the desktop companion is launched and how its listener behaves on macOS.
 #[cfg(test)]
 mod launch_tests {
     #[cfg(target_os = "macos")]
@@ -1286,6 +1287,7 @@ mod launch_tests {
         );
     }
 
+    /// LaunchServices accept must reset a non-blocking listener to blocking mode.
     #[cfg(target_os = "macos")]
     #[test]
     fn launch_services_accept_resets_nonblocking_listener_mode() {
@@ -1310,6 +1312,7 @@ mod launch_tests {
         );
     }
 
+    /// Dropping the stream retires a stopped companion only after its waiter has exited.
     #[cfg(target_os = "macos")]
     #[test]
     fn dropping_stream_retires_stopped_companion_after_waiter_exit() {
