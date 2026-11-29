@@ -513,6 +513,84 @@ func anOfflineDeviceStillNoticesThatItsAccessEnded() async {
     report.expect(await running.value, "the keeper did not ask for retirement")
 }
 
+/// A WebSocket whose sends fail while a last message is still on its way in.
+final class FailingSocket: MessageSocket, @unchecked Sendable {
+    /// Whether `shut` has run.
+    let isShut = Shared(false)
+    /// The message still to be received.
+    private let last = Shared<Data?>(Data([9]))
+
+    /// Delivers the last message a little late, then fails.
+    func receiveData() async throws -> Data? {
+        // sleep: the final message arrives after the send has already failed.
+        try await Task.sleep(for: .milliseconds(100))
+        if isShut.value { throw URLError(.networkConnectionLost) }
+        let message: Data? = last.update { pending in
+            defer { pending = nil }
+            return pending
+        }
+        guard let message else { throw URLError(.networkConnectionLost) }
+        return message
+    }
+
+    /// Refuses every send.
+    func sendData(_ data: Data) async throws { throw URLError(.networkConnectionLost) }
+
+    /// Records the release.
+    func shut() { isShut.update { $0 = true } }
+}
+
+/// A TLS worker that reads its input to the end and then stops.
+final class FakeWorker: CiphertextCarrier, @unchecked Sendable {
+    /// Bytes the worker read before it was stopped.
+    let read = Shared<[Data]>([])
+    /// Whether the worker ended by itself.
+    let ended = Shared(false)
+    /// Whether it was stopped.
+    let stopped = Shared(false)
+    /// The one message it wants to send.
+    private let pending = Shared<Data?>(Data([1]))
+
+    /// Records input unless already stopped.
+    func receiveCiphertext(bytes: Data) async throws {
+        if stopped.value { throw URLError(.networkConnectionLost) }
+        read.update { $0.append(bytes) }
+    }
+
+    /// Hands out one message, then waits until the worker ends.
+    func takeCiphertext() async throws -> Data {
+        let next: Data? = pending.update { value in
+            defer { value = nil }
+            return value
+        }
+        if let next { return next }
+        while !ended.value && !stopped.value && !Task.isCancelled {
+            // sleep: polling step for the fixture worker to end.
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        return Data()
+    }
+
+    /// The input is complete, so the worker finishes.
+    func endInput() async { if !stopped.value { ended.update { $0 = true } } }
+
+    /// Stops the worker.
+    func close() { stopped.update { $0 = true } }
+}
+
+/// A send that fails does not stop the worker before it has read the server's last
+/// message (J1400 P2-4).
+func aRefusedSendStillDeliversTheLastMessage() async {
+    let socket = FailingSocket()
+    let worker = FakeWorker()
+    let bridge = CiphertextBridge(socket: socket, carrier: worker)
+    report.expect(await eventually { worker.stopped.value }, "the bridge never released the worker")
+    report.expect(worker.read.value == [Data([9])], "the last message was lost")
+    report.expect(worker.ended.value, "the worker was stopped before it had ended")
+    report.expect(socket.isShut.value, "the socket stayed open")
+    bridge.close()
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -525,6 +603,7 @@ let tests: [(String, () async -> Void)] = [
     ("a stale reason is not shown", aStaleReasonIsNotShown),
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
     ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),
+    ("a refused send still delivers the last message", aRefusedSendStillDeliversTheLastMessage),
     ("a refused write is retried", aRefusedWriteIsRetried),
     ("a lasting refusal is reported", aLastingRefusalIsReported),
     ("a stopped pump reports no refusal", aStoppedPumpReportsNoRefusal),

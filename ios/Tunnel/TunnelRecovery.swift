@@ -32,6 +32,98 @@ struct Underlay: Equatable {
     let interface: String?
 }
 
+/// One binary message transport, as the ciphertext bridge sees it.
+protocol MessageSocket: AnyObject {
+    /// The next binary message, or nil for a message of any other kind.
+    func receiveData() async throws -> Data?
+    /// Sends one binary message.
+    func sendData(_ data: Data) async throws
+    /// Releases the transport. Safe to call more than once.
+    func shut()
+}
+
+/// The inner TLS worker's byte stream.
+protocol CiphertextCarrier: AnyObject {
+    /// Hands received bytes to the worker.
+    func receiveCiphertext(bytes: Data) async throws
+    /// Waits for bytes to send. Empty means the worker has ended.
+    func takeCiphertext() async throws -> Data
+    /// Tells the worker that no more bytes will arrive.
+    func endInput() async
+    /// Stops the worker at once.
+    func close()
+}
+
+/// Moves inner TLS ciphertext between the WebSocket and the worker until either ends.
+///
+/// The server's last message can say why it ended the link, for example that the
+/// device was removed. So a refused send does not stop the worker: it gets what is
+/// still arriving, and is stopped only if it does not end by itself in time.
+final class CiphertextBridge: @unchecked Sendable {
+    /// How long a worker may take to read the last messages after a refused send.
+    static let drain = Duration.seconds(2)
+
+    /// The system transport.
+    private let socket: MessageSocket
+    /// The Rust worker.
+    private let carrier: CiphertextCarrier
+    /// Reads WebSocket ciphertext without waiting on the outgoing pump.
+    private let incoming: Task<Void, Never>
+    /// Sends ciphertext emitted by the Rust TLS session.
+    private let outgoing: Task<Void, Never>
+
+    /// Starts both directions.
+    init(socket: MessageSocket, carrier: CiphertextCarrier) {
+        self.socket = socket
+        self.carrier = carrier
+        incoming = Task {
+            do {
+                while !Task.isCancelled {
+                    guard let bytes = try await socket.receiveData() else { break }
+                    try await carrier.receiveCiphertext(bytes: bytes)
+                }
+            } catch {}
+            await carrier.endInput()
+        }
+        outgoing = Task {
+            var deadline: Task<Void, Never>?
+            defer {
+                deadline?.cancel()
+                carrier.close()
+                socket.shut()
+            }
+            do {
+                while !Task.isCancelled {
+                    let bytes = try await carrier.takeCiphertext()
+                    guard !bytes.isEmpty else { break }
+                    // After a refused send the worker's output is only drained.
+                    if deadline != nil { continue }
+                    do {
+                        try await socket.sendData(bytes)
+                    } catch {
+                        deadline = Task {
+                            do { try await Task.sleep(for: Self.drain) } catch { return }
+                            carrier.close()
+                            socket.shut()
+                        }
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    /// Stops the worker, releases the transport and cancels both pumps.
+    func close() {
+        carrier.close()
+        socket.shut()
+        incoming.cancel()
+        outgoing.cancel()
+    }
+
+    /// Retires the pumps with their owner.
+    deinit { close() }
+}
+
 /// The wait between reconnect attempts: none after a success, then 1, 2, 4 and 8 units.
 ///
 /// A network change starts the sequence over and ends a wait in progress, because

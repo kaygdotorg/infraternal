@@ -432,47 +432,21 @@ final class PacketFlowSettings: DevicePacketSettingsOwner, @unchecked Sendable {
     }
 }
 
-/// Pumps only inner TLS ciphertext across the system-validated public WebSocket.
+/// One control connection: inner TLS ciphertext over the system-validated public WebSocket.
 private final class HTTPSDeviceControl: ControlConnection {
     /// Rust's bounded inner TLS carrier.
     private let carrier: DeviceHttpsCarrier
-    /// Platform WebSocket validates the invitation's HTTPS origin.
-    private let socket: URLSessionWebSocketTask
-    /// Reads WebSocket ciphertext without waiting on the outgoing pump.
-    private let incoming: Task<Void, Never>
-    /// Sends ciphertext emitted by the Rust TLS session.
-    private let outgoing: Task<Void, Never>
+    /// Moves ciphertext both ways.
+    private let bridge: CiphertextBridge
     /// Whether the device has seen an authenticated Pong and the worker is still live.
     var isReady: Bool { carrier.isReady() }
 
-    /// Start both directions and release the worker if either direction stops.
+    /// Start both directions. The platform WebSocket validates the invitation's HTTPS origin.
     init(socket: URLSessionWebSocketTask, carrier: DeviceHttpsCarrier) {
-        self.socket = socket
         self.carrier = carrier
         socket.maximumMessageSize = 64 * 1024
         socket.resume()
-        incoming = Task {
-            do {
-                while !Task.isCancelled {
-                    guard case .data(let bytes) = try await socket.receive() else { break }
-                    try await carrier.receiveCiphertext(bytes: bytes)
-                }
-            } catch {}
-            await carrier.endInput()
-        }
-        outgoing = Task {
-            defer {
-                carrier.close()
-                socket.cancel(with: .goingAway, reason: nil)
-            }
-            do {
-                while !Task.isCancelled {
-                    let bytes = try await carrier.takeCiphertext()
-                    guard !bytes.isEmpty else { break }
-                    try await socket.send(.data(bytes))
-                }
-            } catch {}
-        }
+        bridge = CiphertextBridge(socket: socket, carrier: carrier)
     }
 
     /// Wait until the control worker has processed any final authenticated message.
@@ -482,16 +456,26 @@ private final class HTTPSDeviceControl: ControlConnection {
     func waitForMesh() async throws { try await carrier.waitForMesh() }
 
     /// Cancel both ciphertext pumps and close their transports.
-    func close() {
-        carrier.close()
-        socket.cancel(with: .goingAway, reason: nil)
-        incoming.cancel()
-        outgoing.cancel()
+    func close() { bridge.close() }
+}
+
+/// The platform WebSocket is the bridge's transport.
+extension URLSessionWebSocketTask: MessageSocket {
+    /// The next binary message. The device route sends no other kind.
+    func receiveData() async throws -> Data? {
+        guard case .data(let bytes) = try await receive() else { return nil }
+        return bytes
     }
 
-    /// Retire the pumps with the owning tunnel.
-    deinit { close() }
+    /// Sends one binary message.
+    func sendData(_ data: Data) async throws { try await send(.data(data)) }
+
+    /// Closes the WebSocket.
+    func shut() { cancel(with: .goingAway, reason: nil) }
 }
+
+/// The Rust TLS worker is the bridge's other side.
+extension DeviceHttpsCarrier: CiphertextCarrier {}
 
 /// Gives the UniFFI link state a stable string for the app's status line.
 private extension LinkStatus {
