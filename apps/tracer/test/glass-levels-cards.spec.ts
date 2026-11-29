@@ -1,8 +1,8 @@
 /**
  * Every floating card follows the glass level the person picked (D338, D380; #490). The three built-in looks set the cards' fill
  * through `--look-tint` (Solid 100%, Tinted 75%, Frosted 50%), so the confirmation card's fill opacity must equal it, in both
- * themes and on desktop and phone sizes. At Solid that means opaque: the card paints no see-through fill. (The palette is thicker
- * than the other cards by design, so it is not held to the tint.)
+ * themes and on desktop and phone sizes. At Solid that means opaque: the card paints no see-through fill. The palette uses the
+ * same shared fill token, with its own adaptive answer when the terminal below it needs more contrast.
  * This reads computed styles, so it holds whatever the terminal behind shows; the pixel checks for the removal card are in
  * `host-removal-confirm.spec.ts`. The level is chosen the way a person chooses it (see `openDenseConsole`), never by writing
  * `data-card` by hand, which does not select a level.
