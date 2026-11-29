@@ -349,6 +349,7 @@ export class Wizard {
     </label>`;
   }
 
+  /** Offer SSH discovery and the local Mac join from the first card. */
   private renderDiscovery(page: HTMLElement): void {
     page.innerHTML = `<h1 class="ah-title">Add hosts</h1>
       <p class="ah-lede">Pick a host, type <span class="ah-code">user@host</span>, or paste your SSH config. We won't sign in to anything until you continue.</p>

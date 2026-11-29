@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+/** Pages entry point for the official installer URL. */
+
 /** Serve /install as a shell entry point for curl and keep the browser's install page. */
 export function onRequestGet({ request, next }) {
   const url = new URL(request.url);
