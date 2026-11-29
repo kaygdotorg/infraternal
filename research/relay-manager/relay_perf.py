@@ -63,23 +63,6 @@ def cpu_seconds(pid: int) -> float:
     return (int(fields[11]) + int(fields[12])) / CLOCK
 
 
-def switches(pid: int) -> dict[int, int]:
-    """Voluntary plus involuntary context switches of each thread of one process, by thread id."""
-    counts = {}
-    for task in Path(f"/proc/{pid}/task").iterdir():
-        try:
-            counts[int(task.name)] = sum(int(line.split()[1]) for line in (task / "status").read_text().splitlines()
-                                         if "ctxt_switches:" in line)
-        except (OSError, ValueError):
-            pass
-    return counts
-
-
-def woken(before: dict[int, int], after: dict[int, int]) -> int:
-    """Switches between two samples: growth of threads alive in both, plus all of new ones."""
-    return sum(count - before.get(tid, 0) for tid, count in after.items() if count >= before.get(tid, 0))
-
-
 def agent_pid(node) -> int:
     """The agent process behind a fixture node (the fixture execs bash into it)."""
     return node.child.pid
@@ -129,7 +112,7 @@ def restart_relay(m, args, scratch, topology, target, relay, nodes, serve, serve
 
 def measure(m, scenario_name: str, args) -> dict:
     """Build one profile with a relay node, connect the pair and run every measurement."""
-    from mesh_agent_fixture import BinaryNode, CoordinatorFixture
+    from mesh_agent_fixture import BinaryNode, CoordinatorFixture, switch_growth, thread_switches
 
     scenario = m.scenario_named(scenario_name)
     scratch = Path(args.scratch) / scenario_name
@@ -201,11 +184,11 @@ def measure(m, scenario_name: str, args) -> dict:
             row[f"tcp_{flows}_flow"] = result
         # sleep: quiet before the idle window, so the transfers' tail is not counted.
         time.sleep(5)
-        before = {name: switches(pid) for name, pid in pids.items()}
+        before = {name: thread_switches(pid) for name, pid in pids.items()}
         # sleep: the idle window itself (D81: count every wakeup of every agent thread).
         time.sleep(30)
-        after = {name: switches(pid) for name, pid in pids.items()}
-        row["idle_wakeups_per_s"] = {name: round(woken(before[name], after[name]) / 30, 2) for name in pids}
+        after = {name: thread_switches(pid) for name, pid in pids.items()}
+        row["idle_wakeups_per_s"] = {name: round(switch_growth(before[name], after[name]) / 30, 2) for name in pids}
         row["relay_node"] = m.relay_status(relay)
         if row["relayed"]:
             try:

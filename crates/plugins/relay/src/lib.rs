@@ -12,6 +12,9 @@ pub mod client;
 pub mod probe;
 #[cfg(feature = "runtime")]
 pub mod relay;
+/// The same relay protocol carried inside mutual TLS on a byte stream.
+#[cfg(feature = "runtime")]
+pub mod stream;
 #[cfg(feature = "test-support")]
 pub mod testing;
 #[cfg(feature = "runtime")]

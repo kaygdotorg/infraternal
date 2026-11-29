@@ -20,23 +20,27 @@
 
 use crate::{
     probe::{self, ProbeKey},
+    stream::{self, Frame},
     tls,
     wire::{self, HostId, LinkId, Notice, Request, Token},
 };
 use quinn::{AsyncUdpSocket, UdpPoller, udp};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt, io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
         Arc, Mutex, RwLock, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, ready},
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{mpsc, watch},
+};
 
 const QUEUE_ACCOUNTING_UNIT_BYTES: usize = 1024;
 const QUEUE_ENTRY_OVERHEAD_BYTES: usize = 128;
@@ -57,11 +61,11 @@ pub struct Limits {
     pub hosts: usize,
     /// Outstanding link requests per host.
     pub requests_per_host: usize,
-    /// In-flight QUIC handshakes and control hellos across the relay.
+    /// In-flight TLS handshakes and control hellos across the relay.
     pub handshakes: usize,
-    /// In-flight QUIC handshakes and control hellos from one source IP.
+    /// In-flight TLS handshakes and control hellos from one source IP.
     pub handshakes_per_ip: usize,
-    /// Time allowed for the QUIC handshake and the control hello.
+    /// Time allowed for authentication and the control hello.
     pub handshake: Duration,
 }
 
@@ -175,13 +179,85 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// One connected, admitted host: its connection, notice queue, the tokens it asked for and
-/// its share of the forwarding budget.
-struct Host {
-    connection: quinn::Connection,
+/// Distinguish QUIC's connection identity from locally assigned stream IDs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectionId {
+    /// Quinn's stable connection ID.
+    Quic(usize),
+    /// A stream registered by this process.
+    Stream(u64),
+}
+
+/// The send side of a connected host. Both transports share the same link table.
+#[derive(Clone)]
+enum Connection {
+    /// Send through the existing QUIC datagram queue.
+    Quic(quinn::Connection),
+    /// Queue packets for a bounded TLS stream writer.
+    Stream {
+        id: u64,
+        datagrams: mpsc::Sender<bytes::Bytes>,
+        close: watch::Sender<bool>,
+    },
+}
+
+impl Connection {
+    /// Identify a connection across reconnects and both transports.
+    fn stable_id(&self) -> ConnectionId {
+        match self {
+            Self::Quic(connection) => ConnectionId::Quic(connection.stable_id()),
+            Self::Stream { id, .. } => ConnectionId::Stream(*id),
+        }
+    }
+
+    /// The per-host slot for this carrier. A second connection replaces only its own kind.
+    fn slot(&self) -> usize {
+        usize::from(matches!(self, Self::Stream { .. }))
+    }
+
+    /// Close the transport and cause its registration to be released.
+    fn close(&self, code: u32, reason: &[u8]) {
+        match self {
+            Self::Quic(connection) => connection.close(code.into(), reason),
+            Self::Stream { close, .. } => {
+                close.send_replace(true);
+            }
+        }
+    }
+
+    /// Send without waiting for a slow receiver. The frame owns its budget until sent or dropped.
+    fn send_datagram(&self, datagram: bytes::Bytes) -> bool {
+        match self {
+            Self::Quic(connection) => connection.send_datagram(datagram).is_ok(),
+            Self::Stream { datagrams, .. } => datagrams.try_send(datagram).is_ok(),
+        }
+    }
+}
+
+/// One authenticated carrier and its bounded control queue.
+struct Leg {
+    connection: Connection,
     notices: mpsc::Sender<Notice>,
-    wants: HashSet<Token>,
+}
+
+/// A host can hold QUIC and TCP together. Both charge the same request and forwarding budgets.
+struct Host {
+    legs: [Option<Leg>; 2],
+    wants: HashMap<Token, u8>,
     datagrams: Arc<QueueBudget>,
+}
+
+impl Host {
+    /// The carriers that requested this pair, in QUIC then TCP order.
+    fn legs_for(&self, token: Token) -> [Option<Connection>; 2] {
+        let mask = self.wants.get(&token).copied().unwrap_or_default();
+        std::array::from_fn(|slot| {
+            self.legs[slot]
+                .as_ref()
+                .filter(|_| mask & (1 << slot) != 0)
+                .map(|leg| leg.connection.clone())
+        })
+    }
 }
 
 /// A nonblocking byte budget. Reservations travel with queued `Bytes` owners,
@@ -282,34 +358,40 @@ fn queue_forward_datagram(
     }))
 }
 
-/// A formed link: the two hosts (and the connections they had when it formed) and the pair's
-/// forwarding budget. `Table::pairs` maps the pair's token to it.
+/// The two authenticated carrier registrations joined by one link.
+type LinkEnds = [(HostId, Connection); 2];
+
+/// A formed link and its share of the pair's forwarding budget.
 struct Link {
-    ends: [(HostId, quinn::Connection); 2],
+    ends: LinkEnds,
     datagrams: Arc<QueueBudget>,
 }
 
 /// Every table of the relay, behind one lock.
 ///
-/// Invariants: `requesters[t]` holds one or two different hosts, each of which has `t` in its
-/// `wants`; `pairs[t]` exists exactly while `links` holds a link for `t`, and that link's two
-/// ends are `requesters[t]`.
+/// Invariants: `requesters[t]` holds one or two different hosts that request the token on
+/// at least one carrier. `pairs[t]` maps the token to one or two links between those hosts.
+/// The links share one pair budget and never overlap on the same carrier.
 #[derive(Default)]
 struct Table {
     hosts: HashMap<HostId, Host>,
     links: HashMap<LinkId, Link>,
     requesters: HashMap<Token, Vec<HostId>>,
-    pairs: HashMap<Token, LinkId>,
+    pairs: HashMap<Token, [Option<LinkId>; 2]>,
     retired_datagrams: HashMap<Token, Weak<QueueBudget>>,
     retired_host_datagrams: HashMap<HostId, Weak<QueueBudget>>,
     next: u32,
 }
 
 impl Table {
-    fn current(&self, host: HostId, connection: usize) -> Option<&Host> {
+    /// Look up a host only when this connection still owns its registration.
+    fn current(&self, host: HostId, connection: ConnectionId) -> Option<&Leg> {
         self.hosts
-            .get(&host)
-            .filter(|entry| entry.connection.stable_id() == connection)
+            .get(&host)?
+            .legs
+            .iter()
+            .flatten()
+            .find(|entry| entry.connection.stable_id() == connection)
     }
 
     fn allocate(&mut self) -> LinkId {
@@ -375,74 +457,164 @@ impl Table {
         true
     }
 
-    /// Withdraw `host`'s request for `token` and end the token's link, telling each end that
-    /// is still current. The other requester stays waiting for a new partner request.
-    fn unlink(&mut self, host: HostId, token: Token) {
+    /// Withdraw one carrier's request. The logical requester leaves only with its last leg.
+    fn withdraw(&mut self, host: HostId, slot: usize, token: Token) {
+        let Some(entry) = self.hosts.get_mut(&host) else {
+            return;
+        };
+        let Some(mask) = entry
+            .wants
+            .get_mut(&token)
+            .filter(|mask| **mask & (1 << slot) != 0)
+        else {
+            return;
+        };
+        *mask &= !(1 << slot);
+        if *mask == 0 {
+            entry.wants.remove(&token);
+            self.remove_requester(host, token);
+        }
+        self.reconcile(token);
+    }
+
+    /// Forget one logical request, regardless of the number of carriers that held it.
+    fn remove_requester(&mut self, host: HostId, token: Token) {
         if let Some(requesters) = self.requesters.get_mut(&token) {
             requesters.retain(|requester| *requester != host);
             if requesters.is_empty() {
                 self.requesters.remove(&token);
             }
         }
-        let Some(id) = self.pairs.remove(&token) else {
-            return;
+    }
+
+    /// Revoke the whole identity under one lock so neither carrier can be promoted.
+    fn revoke(&mut self, host: HostId) {
+        if let Some(entry) = self.hosts.remove(&host) {
+            for leg in entry.legs.iter().flatten() {
+                leg.connection.close(1, b"not admitted");
+            }
+            self.retire_host_datagrams(host, &entry.datagrams);
+            for token in entry.wants.into_keys() {
+                self.remove_requester(host, token);
+                self.reconcile(token);
+            }
+        }
+    }
+
+    /// Form disjoint QUIC and TCP links when both ends have them. A mixed link serves
+    /// pairs with no common carrier. Each carrier sees at most one link per token.
+    fn desired(&self, token: Token) -> [Option<LinkEnds>; 2] {
+        let Some(&[a, b]) = self.requesters.get(&token).map(Vec::as_slice) else {
+            return [None, None];
         };
-        if let Some(link) = self.links.remove(&id) {
-            self.retire_datagrams(token, &link.datagrams);
-            for (host, connection) in &link.ends {
-                if let Some(entry) = self.current(*host, connection.stable_id()) {
-                    notify(entry, Notice::Unlinked { token });
+        let first = self.hosts[&a].legs_for(token);
+        let second = self.hosts[&b].legs_for(token);
+        let mut same = std::array::from_fn(|slot| {
+            Some([(a, first[slot].clone()?), (b, second[slot].clone()?)])
+        });
+        if same.iter().all(Option::is_none)
+            && let (Some(first), Some(second)) = (
+                first.into_iter().flatten().next(),
+                second.into_iter().flatten().next(),
+            )
+        {
+            same[0] = Some([(a, first), (b, second)]);
+        }
+        same
+    }
+
+    /// Keep unchanged links and their IDs when a standby arrives or its sibling dies.
+    /// Withdraw replaced links before announcing new ones on the same carrier.
+    fn reconcile(&mut self, token: Token) {
+        let desired = self.desired(token);
+        let mut ids = self.pairs.remove(&token).unwrap_or_default();
+        let budget = ids
+            .iter()
+            .flatten()
+            .find_map(|id| self.links.get(id))
+            .map(|link| link.datagrams.clone());
+        for (id, desired) in ids.iter_mut().zip(&desired) {
+            let Some(old_id) = *id else { continue };
+            let Some(old) = self.links.get(&old_id) else {
+                continue;
+            };
+            if desired.as_ref().is_some_and(|new| {
+                old.ends
+                    .iter()
+                    .zip(new)
+                    .all(|((host, connection), (next_host, next))| {
+                        host == next_host && connection.stable_id() == next.stable_id()
+                    })
+            }) {
+                continue;
+            }
+            for (host, connection) in &old.ends {
+                if let Some(leg) = self.current(*host, connection.stable_id()) {
+                    notify(leg, Notice::Unlinked { token });
                 }
             }
+            self.links.remove(&old_id);
+            *id = None;
         }
-    }
-
-    /// Form the link for `token` when two different connected hosts asked for it.
-    fn try_link(&mut self, token: Token) {
-        if self.pairs.contains_key(&token) {
+        if desired.iter().all(Option::is_none) {
+            if let Some(budget) = budget {
+                self.retire_datagrams(token, &budget);
+            }
             return;
         }
-        let Some(&[a, b]) = self.requesters.get(&token).map(Vec::as_slice) else {
-            return;
-        };
-        let (Some(first), Some(second)) = (self.hosts.get(&a), self.hosts.get(&b)) else {
-            return;
-        };
-        let ends = [
-            (a, first.connection.clone()),
-            (b, second.connection.clone()),
-        ];
-        let datagrams = self.datagrams_for_pair(token);
-        let id = self.allocate();
-        self.pairs.insert(token, id);
-        self.links.insert(id, Link { ends, datagrams });
-        for host in [a, b] {
-            if let Some(entry) = self.hosts.get(&host) {
-                notify(entry, Notice::Linked { token, id });
+        let budget = budget.unwrap_or_else(|| self.datagrams_for_pair(token));
+        for (id, ends) in ids.iter_mut().zip(desired) {
+            if let (None, Some(ends)) = (*id, ends) {
+                let linked = self.allocate();
+                for (host, connection) in &ends {
+                    if let Some(leg) = self.current(*host, connection.stable_id()) {
+                        notify(leg, Notice::Linked { token, id: linked });
+                    }
+                }
+                self.links.insert(
+                    linked,
+                    Link {
+                        ends,
+                        datagrams: budget.clone(),
+                    },
+                );
+                *id = Some(linked);
             }
         }
+        self.pairs.insert(token, ids);
     }
 
-    /// Forget a host: retire its budget and end every link its tokens formed.
-    fn remove_host(&mut self, host: HostId) {
-        if let Some(entry) = self.hosts.remove(&host) {
+    /// Remove one carrier and reconcile only the pairs it asked for.
+    fn remove_leg(&mut self, host: HostId, slot: usize) {
+        let Some(entry) = self.hosts.get_mut(&host) else {
+            return;
+        };
+        entry.legs[slot] = None;
+        let tokens: Vec<_> = entry
+            .wants
+            .iter()
+            .filter_map(|(token, mask)| (mask & (1 << slot) != 0).then_some(*token))
+            .collect();
+        for token in tokens {
+            self.withdraw(host, slot, token);
+        }
+        if self.hosts[&host].legs.iter().all(Option::is_none)
+            && let Some(entry) = self.hosts.remove(&host)
+        {
             self.retire_host_datagrams(host, &entry.datagrams);
-            for token in entry.wants {
-                self.unlink(host, token);
-            }
         }
     }
 }
 
 /// A host whose notice queue is full is not reading its control stream;
 /// closing it is the only bounded choice.
-fn notify(host: &Host, notice: Notice) {
+fn notify(host: &Leg, notice: Notice) {
     if host.notices.try_send(notice).is_err() {
-        host.connection
-            .close(quinn::VarInt::from_u32(2), b"control queue full");
+        host.connection.close(2, b"control queue full");
     }
 }
 
+/// Relay state seen by both transports and the authenticated UDP address probes.
 struct Shared {
     table: RwLock<Table>,
     probes: RwLock<HashMap<u64, ProbeKey>>,
@@ -451,6 +623,12 @@ struct Shared {
     pre_auth: Arc<PreAuthLimiter>,
     limits: Limits,
     admission: Admission,
+    /// Current mutual TLS configuration for new stream handshakes.
+    stream_tls: RwLock<Arc<rustls::ServerConfig>>,
+    /// Monotonic IDs for connections without a Quinn identity.
+    stream_ids: AtomicU64,
+    /// Once set, reject registrations that race relay shutdown.
+    stopping: AtomicBool,
 }
 
 impl fmt::Debug for Shared {
@@ -479,81 +657,92 @@ impl Shared {
     fn register(
         &self,
         host: HostId,
-        connection: &quinn::Connection,
+        connection: &Connection,
         notices: mpsc::Sender<Notice>,
     ) -> bool {
         let mut table = self.write();
         // The TLS admission check happens before the client sends its control hello. Recheck
         // under the table lock so `recheck()` cannot miss a host that is still opening that
         // stream and then have `register()` admit it after revocation.
-        if !(self.admission)(host) {
+        if self.stopping.load(Ordering::Acquire) || !(self.admission)(host) {
             return false;
         }
+        let slot = connection.slot();
         if let Some(previous) = table.hosts.get(&host) {
-            previous.connection.close(
-                quinn::VarInt::from_u32(3),
-                b"replaced by a newer connection",
-            );
-            table.remove_host(host);
+            if let Some(previous) = &previous.legs[slot] {
+                previous
+                    .connection
+                    .close(3, b"replaced by a newer connection");
+                table.remove_leg(host, slot);
+            }
         } else if table.hosts.len() >= self.limits.hosts {
             return false;
         }
-        let datagrams = table.datagrams_for_host(host);
-        table.hosts.insert(
-            host,
-            Host {
+        if !table.hosts.contains_key(&host) {
+            let datagrams = table.datagrams_for_host(host);
+            table.hosts.insert(
+                host,
+                Host {
+                    legs: [None, None],
+                    wants: HashMap::new(),
+                    datagrams,
+                },
+            );
+        }
+        if let Some(entry) = table.hosts.get_mut(&host) {
+            entry.legs[slot] = Some(Leg {
                 connection: connection.clone(),
                 notices,
-                wants: HashSet::new(),
-                datagrams,
-            },
-        );
+            });
+        }
         true
     }
 
-    /// Apply one control request from `host`'s current connection; false ends that connection.
-    fn request(&self, host: HostId, connection: usize, request: Request) -> bool {
+    /// Apply an opaque pair request to the carrier that sent it.
+    fn request(&self, host: HostId, connection: ConnectionId, request: Request) -> bool {
         let mut table = self.write();
-        let Some(entry) = table.hosts.get_mut(&host) else {
+        let Some(slot) = table
+            .current(host, connection)
+            .map(|leg| leg.connection.slot())
+        else {
             return false;
         };
-        if entry.connection.stable_id() != connection {
-            return false;
-        }
         match request {
             Request::Link(token) => {
-                if entry.wants.contains(&token) {
+                let entry = &table.hosts[&host];
+                let mask = entry.wants.get(&token).copied().unwrap_or_default();
+                if mask & (1 << slot) != 0 {
                     return true;
                 }
-                if entry.wants.len() >= self.limits.requests_per_host {
+                if mask == 0 && entry.wants.len() >= self.limits.requests_per_host {
                     return false;
                 }
-                // A token two other hosts already hold is not this host's pair: the request
-                // is ignored (not an error, so a stray token cannot end the connection).
+                // Two identities own a token, regardless of the number of carriers.
                 if table.add_requester(host, token) {
                     if let Some(entry) = table.hosts.get_mut(&host) {
-                        entry.wants.insert(token);
+                        entry.wants.insert(token, mask | (1 << slot));
                     }
-                    table.try_link(token);
+                    table.reconcile(token);
                 }
             }
-            Request::Unlink(token) => {
-                if entry.wants.remove(&token) {
-                    table.unlink(host, token);
-                }
-            }
+            Request::Unlink(token) => table.withdraw(host, slot, token),
         }
         true
     }
 
-    fn unregister(&self, host: HostId, connection: usize) {
+    /// Retire an ended connection without touching its replacement or sibling.
+    fn unregister(&self, host: HostId, connection: ConnectionId) {
         let mut table = self.write();
-        if table.current(host, connection).is_some() {
-            table.remove_host(host);
+        if let Some(slot) = table
+            .current(host, connection)
+            .map(|leg| leg.connection.slot())
+        {
+            table.remove_leg(host, slot);
         }
     }
 
-    fn forward(&self, connection: usize, datagram: bytes::Bytes) {
+    /// Forward a budgeted frame only to the other end of one of this connection's links.
+    fn forward(&self, connection: ConnectionId, datagram: bytes::Bytes) {
         let Some((id, _)) = wire::split(&datagram) else {
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -574,7 +763,7 @@ impl Shared {
         let forwarded = target.is_some_and(|(source, target, pair_budget)| {
             table.hosts.get(&source).is_some_and(|host| {
                 queue_forward_datagram(&self.datagrams, &host.datagrams, pair_budget, datagram)
-                    .is_some_and(|datagram| target.send_datagram(datagram).is_ok())
+                    .is_some_and(|datagram| target.send_datagram(datagram))
             })
         });
         let counter = if forwarded {
@@ -683,7 +872,8 @@ impl Relay {
         limits: Limits,
         admission: Admission,
     ) -> io::Result<Self> {
-        let config = tls::server_config(credentials)?;
+        let stream_tls = Arc::new(tls::stream_server_config(credentials)?);
+        let config = tls::quic_server_config((*stream_tls).clone())?;
         let shared = Arc::new(Shared {
             table: RwLock::new(Table::default()),
             probes: RwLock::new(HashMap::new()),
@@ -692,6 +882,9 @@ impl Relay {
             pre_auth: PreAuthLimiter::new(limits.handshakes, limits.handshakes_per_ip),
             limits,
             admission,
+            stream_tls: RwLock::new(stream_tls),
+            stream_ids: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
         });
         let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
         let socket = Arc::new(ProbeSocket {
@@ -712,6 +905,22 @@ impl Relay {
         })
     }
 
+    /// Expose the stream entrance to the same relay table as the UDP listener.
+    #[must_use]
+    pub fn stream_acceptor(&self) -> StreamAcceptor {
+        StreamAcceptor(self.shared.clone())
+    }
+
+    /// Signal every stream to terminate when the relay role stops.
+    fn close_streams(&self) {
+        self.shared.stopping.store(true, Ordering::Release);
+        for host in self.shared.read().hosts.values() {
+            if let Some(stream) = &host.legs[1] {
+                stream.connection.close(0, b"relay stopped");
+            }
+        }
+    }
+
     /// The bound UDP address.
     /// # Errors
     /// Fails if the socket address cannot be read.
@@ -724,8 +933,14 @@ impl Relay {
     /// # Errors
     /// Refuses credentials the TLS stack cannot use; the old leaf keeps serving.
     pub fn set_credentials(&self, credentials: tls::Credentials) -> io::Result<()> {
-        self.endpoint
-            .set_server_config(Some(tls::server_config(credentials)?));
+        let stream_tls = Arc::new(tls::stream_server_config(credentials)?);
+        let quic = tls::quic_server_config((*stream_tls).clone())?;
+        self.endpoint.set_server_config(Some(quic));
+        *self
+            .shared
+            .stream_tls
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = stream_tls;
         Ok(())
     }
 
@@ -733,17 +948,15 @@ impl Relay {
     /// now refuses, ending its links (D402 Q3: a leaf checked at its handshake can be
     /// revoked later). Call it whenever what admission reads has changed.
     pub fn recheck(&self) {
-        let refused: Vec<(HostId, quinn::Connection)> = self
-            .shared
-            .read()
+        let mut table = self.shared.write();
+        let refused: Vec<_> = table
             .hosts
-            .iter()
-            .filter(|(host, _)| !(self.shared.admission)(**host))
-            .map(|(host, entry)| (*host, entry.connection.clone()))
+            .keys()
+            .copied()
+            .filter(|host| !(self.shared.admission)(*host))
             .collect();
-        for (host, connection) in refused {
-            connection.close(quinn::VarInt::from_u32(1), b"not admitted");
-            self.shared.unregister(host, connection.stable_id());
+        for host in refused {
+            table.revoke(host);
         }
     }
 
@@ -754,7 +967,7 @@ impl Relay {
         let counters = &self.shared.counters;
         Stats {
             hosts: table.hosts.len(),
-            links: table.links.len(),
+            links: table.pairs.len(),
             forwarded: counters.forwarded.load(Ordering::Relaxed),
             dropped: counters.dropped.load(Ordering::Relaxed),
             probes_answered: counters.probes_answered.load(Ordering::Relaxed),
@@ -764,6 +977,7 @@ impl Relay {
 
     /// Stop accepting, close every connection and wait briefly for the close to send.
     pub async fn close(self) {
+        self.close_streams();
         self.accept.abort();
         self.endpoint
             .close(quinn::VarInt::from_u32(0), b"relay stopped");
@@ -773,6 +987,7 @@ impl Relay {
 
 impl Drop for Relay {
     fn drop(&mut self) {
+        self.close_streams();
         self.accept.abort();
         self.endpoint
             .close(quinn::VarInt::from_u32(0), b"relay stopped");
@@ -815,7 +1030,7 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
         return;
     };
     let (notices, mut queue) = mpsc::channel::<Notice>(64);
-    if !shared.register(host, &connection, notices) {
+    if !shared.register(host, &Connection::Quic(connection.clone()), notices) {
         connection.close(quinn::VarInt::from_u32(4), b"relay full");
         return;
     }
@@ -834,7 +1049,7 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
         }
         std::collections::hash_map::Entry::Occupied(_) => false,
     };
-    let id = connection.stable_id();
+    let id = ConnectionId::Quic(connection.stable_id());
     let writer = async {
         while let Some(notice) = queue.recv().await {
             let (bytes, len) = notice.encode();
@@ -871,16 +1086,7 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
     };
     // A host's leaf stops admitting it when it expires, even mid-connection (D402 Q3). One
     // timer per connection, armed once: an idle relay still has no periodic wakeup.
-    let expiry = async {
-        let left = tls::peer_not_after(&connection).and_then(|not_after| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_secs();
-            u64::try_from(not_after).ok()?.checked_sub(now)
-        });
-        tokio::time::sleep(Duration::from_secs(left.unwrap_or(0))).await;
-    };
+    let expiry = expire(tls::peer_not_after(&connection));
     tokio::select! {
         () = writer => {}
         () = control => {}
@@ -896,6 +1102,176 @@ async fn serve(incoming: quinn::Incoming, shared: Arc<Shared>, pre_auth: PreAuth
             .remove(&session);
     }
     connection.close(quinn::VarInt::from_u32(0), b"control ended");
+}
+
+/// Close a live session when the authenticated host leaf expires.
+async fn expire(not_after: Option<i64>) {
+    let left = not_after.and_then(|not_after| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        u64::try_from(not_after).ok()?.checked_sub(now)
+    });
+    tokio::time::sleep(Duration::from_secs(left.unwrap_or(0))).await;
+}
+
+/// Retire an authenticated stream even if its carrier owner cancels the task.
+struct StreamRegistration<'a> {
+    relay: &'a Shared,
+    host: HostId,
+    id: ConnectionId,
+}
+
+impl Drop for StreamRegistration<'_> {
+    /// Remove only this registration. A reconnect may already have replaced it.
+    fn drop(&mut self) {
+        self.relay.unregister(self.host, self.id);
+    }
+}
+
+/// Accept mutual TLS over an upgraded connection, using the relay's existing admission,
+/// revocations, link tokens, forwarding budgets and counters.
+#[derive(Clone)]
+pub struct StreamAcceptor(Arc<Shared>);
+
+impl StreamAcceptor {
+    /// Run one stream until the connection ends. The source is the address of the local
+    /// bridge unless it can authoritatively pass through the client's source address.
+    pub async fn serve(&self, carrier: impl AsyncRead + AsyncWrite + Unpin, source: IpAddr) {
+        self.serve_admitting(carrier, source, None).await;
+    }
+
+    /// Run one stream from the app's HTTPS entrance (see [`crate::stream::bridge`]): bytes
+    /// toward the entrance are framed until the host is registered, then a marker tells the
+    /// entrance to release that client's proof capacity.
+    pub async fn serve_bridged(
+        &self,
+        carrier: impl AsyncRead + AsyncWrite + Unpin,
+        source: IpAddr,
+    ) {
+        let (framed, admit) = crate::stream::bridge::AdmissionFramed::new(carrier);
+        self.serve_admitting(framed, source, Some(admit)).await;
+    }
+
+    /// The shared stream path. `admit` is signalled right after registration succeeds, and
+    /// before the HELLO reply, so the marker always precedes the first authenticated byte.
+    async fn serve_admitting(
+        &self,
+        carrier: impl AsyncRead + AsyncWrite + Unpin,
+        source: IpAddr,
+        admit: Option<crate::stream::bridge::Admit>,
+    ) {
+        let shared = &self.0;
+        let Some(permit) = shared.pre_auth.try_acquire(source) else {
+            return;
+        };
+        let config = shared
+            .stream_tls
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let handshake = async {
+            let mut stream = tokio_rustls::TlsAcceptor::from(config)
+                .accept(carrier)
+                .await
+                .ok()?;
+            let peer = stream.get_ref().1;
+            if peer.alpn_protocol() != Some(tls::ALPN) {
+                return None;
+            }
+            let leaf = peer.peer_certificates()?.first()?.as_ref();
+            let host = tls::leaf_host(leaf).filter(|host| (shared.admission)(*host))?;
+            let expires = tls::leaf_not_after(leaf)?;
+            let mut hello = [0; tls::HELLO.len()];
+            stream.read_exact(&mut hello).await.ok()?;
+            (hello == tls::HELLO).then_some((stream, host, expires))
+        };
+        let Ok(Some((mut stream, host, expires))) =
+            tokio::time::timeout(shared.limits.handshake, handshake).await
+        else {
+            return;
+        };
+        let (notices, queue) = mpsc::channel(stream::CONTROL_QUEUE);
+        let (datagrams, outgoing) = mpsc::channel(stream::DATAGRAM_QUEUE);
+        let (close, mut closing) = watch::channel(false);
+        let id = shared.stream_ids.fetch_add(1, Ordering::Relaxed);
+        let connection = Connection::Stream {
+            id,
+            datagrams,
+            close,
+        };
+        if !shared.register(host, &connection, notices) {
+            return;
+        }
+        drop(permit);
+        if let Some(admit) = admit {
+            admit.admit();
+        }
+        let id = connection.stable_id();
+        let _registration = StreamRegistration {
+            relay: shared,
+            host,
+            id,
+        };
+        // Registration is the only point that can acknowledge a host, and every exit below
+        // unregisters it. The close signal also interrupts a backed-up handshake reply.
+        let io = async {
+            stream.write_all(&tls::HELLO).await?;
+            stream.flush().await?;
+            let (mut reader, writer) = tokio::io::split(stream);
+            let read = async {
+                while let Ok(frame) = Frame::read(&mut reader).await {
+                    match frame {
+                        Frame::Control(bytes) => {
+                            let Some(request) = Request::decode(bytes[0], &bytes[1..]) else {
+                                break;
+                            };
+                            if !shared.request(host, id, request) {
+                                break;
+                            }
+                        }
+                        Frame::Datagram(bytes) => shared.forward(id, bytes),
+                    }
+                }
+            };
+            tokio::select! {
+                () = read => {},
+                () = write_stream(writer, queue, outgoing) => {},
+            }
+            io::Result::Ok(())
+        };
+        tokio::select! {
+            _ = io => {}
+            _ = closing.changed() => {}
+            () = expire(Some(expires)) => {}
+        }
+    }
+}
+
+/// Write notices ahead of datagrams, bounding how much packet traffic can delay control.
+async fn write_stream(
+    mut writer: impl AsyncWrite + Unpin,
+    mut notices: mpsc::Receiver<Notice>,
+    mut datagrams: mpsc::Receiver<bytes::Bytes>,
+) {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            notice = notices.recv() => {
+                let Some(notice) = notice else { break };
+                let (bytes, len) = notice.encode();
+                Frame::Control(bytes::Bytes::copy_from_slice(&bytes[..len]))
+            }
+            packet = datagrams.recv() => {
+                let Some(packet) = packet else { break };
+                Frame::Datagram(packet)
+            }
+        };
+        if frame.write(&mut writer).await.is_err() {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]

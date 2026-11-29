@@ -3,8 +3,8 @@
 //! Only pairs that cannot go direct come here. For each relayed peer the shim
 //! binds one loopback UDP socket; once a relay link is active, it points the
 //! selected data plane's endpoint at it. The engine sends peer ciphertext to
-//! that socket; the shim prefixes the relay link id and sends it as one QUIC
-//! DATAGRAM. Ciphertext arriving from the relay is sent from the same socket to
+//! that socket; the shim prefixes the relay link id and sends it as one frame
+//! over QUIC or HTTPS. Ciphertext arriving from the relay is sent from the same socket to
 //! the engine's UDP port, so the engine authenticates it. The shim never sees
 //! plaintext and never holds a mesh key.
 //!
@@ -16,12 +16,12 @@
 //! before a link exists would send initiations into a shim that drops them.
 //!
 //! Relay choice (#201, D185, D313 Q5): every node gets the same relay list and keeps
-//! one connection to each. A relayed pair asks every live relay for a link and keeps
-//! every link it gets, so a second relay is always ready for a make-before-break
-//! move. The first link that comes up carries the pair at once; nothing waits for a
-//! measurement. While a pair has two or more links, it measures each one end to end
-//! with a 12-byte probe DATAGRAM on the link itself (see [`probe_frame`]): the peer's
-//! shim answers it on the same link, so the round trip covers both legs and the
+//! bounded connections to them. A relayed pair asks every live carrier for a link
+//! and keeps every link it gets. The first usable link carries the pair at once.
+//! When the relay offers both carriers, the HTTPS link can stand by for QUIC
+//! within the connection budget (D402 Q7). While a pair has two or more links, it
+//! measures them end to end with 12-byte probes (see [`probe_frame`]). The peer's
+//! shim answers on the same link, so the round trip covers both legs and the
 //! relay's own queueing, exactly what the pair's packets see. Both ends measure the
 //! same quantity, so they settle on the same relay without a new relay message; for
 //! the moment they disagree, either relay delivers, because a node accepts its peer's
@@ -30,12 +30,13 @@
 //! at most once per 10 s. The one exception is the first measured choice: when every
 //! link has its first sample, a link that beats the unmeasured default (the lowest
 //! index) by the margin takes over at once. A lost relay is left at once for the best
-//! remaining link.
+//! remaining link. When QUIC misses its active probe, a pre-linked HTTPS standby
+//! can carry the pair immediately. A switch marker on that link lets the peer follow.
+//! QUIC needs a fresh, sustained improvement to win the pair back.
 //!
-//! Probing never runs on a timer. A probe round goes out only from the send path,
-//! after a packet of the pair's own traffic, at most once per [`PROBE_INTERVAL`], and
-//! only when there is a choice (two links or more). An idle pair, or one with a
-//! single relay, sends nothing extra and is never woken by this module (D81).
+//! Probe rounds start only after the pair's own traffic, at most once per [`PROBE_INTERVAL`].
+//! An active QUIC probe with a ready TCP sibling gets a one-shot failure deadline.
+//! Its reply cancels the deadline. A settled idle pair has no probe wakeups (D81).
 //!
 //! The direct path is a candidate too (#220, [`crate::direct_probe`]). A pair that knows its
 //! peer's direct endpoint probes it from the `WireGuard` port alongside its relay links and
@@ -77,12 +78,14 @@ use crate::{
 };
 use bytes::{BufMut, BytesMut};
 use gotatun::x25519::{PublicKey as X25519PublicKey, StaticSecret};
-use infraternal_mesh::path_choice::{Path, Samples, Selector, band, first_choice};
+use infraternal_mesh::path_choice::{
+    Path, Samples, Selector, band, beats, first_choice, inside_band,
+};
 #[cfg(target_os = "linux")]
 use infraternal_plugin_relay::probe::{self, ProbeKey};
 use infraternal_plugin_relay::{
     client::{Client, Notices},
-    quinn,
+    quinn, stream,
     tls::Credentials,
     wire::{self, HostId, LinkId, Notice, Token},
 };
@@ -101,7 +104,7 @@ use std::{
 use tokio::{
     io::{Interest, unix::AsyncFd},
     sync::mpsc,
-    task::JoinHandle,
+    task::{AbortHandle, JoinHandle},
 };
 
 /// A loopback datagram socket whose only reactor interest is readability. Relay injection
@@ -155,8 +158,24 @@ const PACKET: usize = 1_500;
 const BACKOFF: Duration = Duration::from_millis(250);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
 const BACKOFF_RECENT_MAX: Duration = Duration::from_millis(250);
+/// Longest wait between QUIC attempts while this relay's TCP standby is up. On a network that
+/// blocks UDP the standby carries every pair, so retrying QUIC every few seconds would only
+/// cost wakeups (a 5 s handshake attempt plus a 5 s pause, forever). Once UDP comes back the
+/// pair returns to QUIC within this bound (J1399 P2-2).
+const BACKOFF_WITH_STANDBY_MAX: Duration = Duration::from_secs(60);
 const RECENT_HEALTH: Duration = Duration::from_secs(60);
 const CONNECT: Duration = Duration::from_secs(5);
+/// Give QUIC one short reachability window before trying HTTPS on a dual-transport relay.
+const CONNECT_BEFORE_TCP: Duration = Duration::from_millis(1250);
+/// An active QUIC pair has one second between rounds and this long to receive an answer.
+/// Together they leave time to publish a pre-linked standby within D402's two seconds.
+const STANDBY_PROBE_TIMEOUT: Duration = Duration::from_millis(650);
+/// Most probes in a row a QUIC link may leave unanswered while data still arrives, before the
+/// next miss counts after all (J1419 nit). One dropped probe under load is spared, as the
+/// owner decided (2026-11-29, #580). A peer that keeps sending data but never answers any
+/// probe (a broken probe path, or a link that only works one way) fails over within about
+/// four deadlines instead of hiding the problem for good.
+const MAX_SPARED_PROBES: u8 = 3;
 /// Avoid letting a failed handshake wait through QUIC's longer idle timeout during quick recovery.
 const CONNECT_RECENT: Duration = Duration::from_millis(750);
 /// Recheck Quinn's live application-payload limit for path-MTU changes.
@@ -178,6 +197,8 @@ const PROBE_LOST: Duration = Duration::from_secs(2);
 const PING: u8 = 0xF0;
 /// First payload byte of the answer to a link probe; like [`PING`], never a `WireGuard` type.
 const PONG: u8 = 0xF1;
+/// Tell the peer to follow a failover on the same authenticated standby link.
+const SWITCH_TO_STANDBY: u8 = 0xF2;
 /// A link probe after the link id: kind, three zero bytes, a big-endian 64-bit token.
 const PROBE_LEN: usize = 12;
 /// Probe retransmissions after the first send (#220 design §2: 250/750 ms).
@@ -268,7 +289,10 @@ impl std::fmt::Debug for PairSecret {
 /// One relay in the shared, ordered list.
 #[derive(Clone, Debug)]
 pub struct RelaySpec {
-    pub address: SocketAddr,
+    /// The relay's QUIC endpoint, when this node can resolve a usable address.
+    pub address: Option<SocketAddr>,
+    /// The relay entrance on the enrolled HTTPS origin is available.
+    pub websocket: bool,
     /// The DNS name in the relay's server-purpose certificate.
     pub name: String,
 }
@@ -379,11 +403,106 @@ struct Counters {
     receive_errors: AtomicU64,
 }
 
+/// One node's transport to a relay. The relay table and pair tokens are independent of it.
+enum Session {
+    /// QUIC with unreliable datagrams and streamed control.
+    Quic(Box<Client>),
+    /// TLS/WebSocket with bounded frame queues.
+    Tcp(stream::Client),
+}
+
+impl Session {
+    /// Request the same link token on either carrier.
+    async fn link(&self, token: Token) -> io::Result<()> {
+        match self {
+            Self::Quic(client) => client.link(token).await,
+            Self::Tcp(client) => client.send(wire::Request::Link(token)),
+        }
+    }
+
+    /// Withdraw a link request.
+    async fn unlink(&self, token: Token) -> io::Result<()> {
+        match self {
+            Self::Quic(client) => client.unlink(token).await,
+            Self::Tcp(client) => client.send(wire::Request::Unlink(token)),
+        }
+    }
+
+    /// Queue an encrypted datagram without blocking the mesh socket.
+    fn send_datagram(&self, packet: bytes::Bytes) -> Result<(), quinn::SendDatagramError> {
+        match self {
+            Self::Quic(client) => client.connection().send_datagram(packet),
+            Self::Tcp(client) => client.send_datagram(packet),
+        }
+    }
+
+    /// Read the next relayed datagram.
+    async fn read_datagram(&self) -> io::Result<bytes::Bytes> {
+        match self {
+            Self::Quic(client) => client
+                .connection()
+                .read_datagram()
+                .await
+                .map_err(io::Error::other),
+            Self::Tcp(client) => client.read_datagram().await,
+        }
+    }
+
+    /// Largest ciphertext frame this session can send, including the link header.
+    fn max_datagram_size(&self) -> Option<usize> {
+        match self {
+            Self::Quic(client) => client.connection().max_datagram_size(),
+            Self::Tcp(_) => Some(stream::SEND_DATAGRAM_MAX),
+        }
+    }
+
+    /// Measured relay-leg RTT for QUIC, where it can bound a candidate path.
+    fn rtt(&self) -> Option<Duration> {
+        match self {
+            Self::Quic(client) => Some(client.connection().rtt()),
+            Self::Tcp(_) => None,
+        }
+    }
+
+    /// Keys for reflecting a UDP socket's public address exist only on QUIC.
+    #[cfg(target_os = "linux")]
+    fn probe_key(&self) -> Option<&infraternal_plugin_relay::probe::ProbeKey> {
+        match self {
+            Self::Quic(client) => Some(client.probe_key()),
+            Self::Tcp(_) => None,
+        }
+    }
+
+    /// Close the active relay transport.
+    fn close(&self) {
+        match self {
+            Self::Quic(client) => client.close(),
+            Self::Tcp(client) => client.close(),
+        }
+    }
+}
+
+/// Receive relay control notices in wire order on either transport.
+enum SessionNotices {
+    Quic(Notices),
+    Tcp(mpsc::Receiver<Notice>),
+}
+
+impl SessionNotices {
+    /// Return the next notice or signal that the carrier closed.
+    async fn next(&mut self) -> Option<Notice> {
+        match self {
+            Self::Quic(notices) => notices.next().await,
+            Self::Tcp(notices) => notices.recv().await,
+        }
+    }
+}
+
 /// Holds a connected relay session and the peer links that use it.
 struct Live {
     /// Relay slot that owns this connection.
     index: usize,
-    client: Client,
+    client: Session,
     links: RwLock<HashMap<LinkId, HostId>>,
 }
 
@@ -419,8 +538,44 @@ struct Peer {
     /// Milliseconds since [`Shared::epoch`] before which no probe round starts. Read on every
     /// sent packet without taking `state`, so the send path stays lock-free between rounds.
     next_round_ms: AtomicU64,
+    /// Per relay slot: when this pair last received anything there, in microseconds since
+    /// [`Shared::epoch`] plus one (zero means never). Written on every received datagram
+    /// without taking `state`, so the receive path stays lock-free. A missed probe does not
+    /// count while this shows the link still delivering (owner, 2026-11-29, #580).
+    received_us: Box<[AtomicU64]>,
     /// Serializes publication of `state.active` to `active` and the route (see [`publish`]).
     publishing: tokio::sync::Mutex<()>,
+}
+
+impl Peer {
+    /// Record that relay slot `index` delivered a datagram for this pair at `now`.
+    fn record_received(&self, index: usize, now: Duration) {
+        if let Some(slot) = self.received_us.get(index) {
+            let micros = u64::try_from(now.as_micros()).unwrap_or(u64::MAX - 1);
+            slot.store(micros.saturating_add(1), Ordering::Relaxed);
+        }
+    }
+
+    /// When relay slot `index` last delivered a datagram for this pair, if ever.
+    fn last_received(&self, index: usize) -> Option<Duration> {
+        let stored = self.received_us.get(index)?.load(Ordering::Relaxed);
+        stored
+            .checked_sub(1)
+            .filter(|_| stored != 0)
+            .map(Duration::from_micros)
+    }
+}
+
+/// What a fired standby deadline should do (see [`PeerState::standby_deadline_fired`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeadlineVerdict {
+    /// The probe went unanswered and nothing arrived on the link since: fail over.
+    Switch,
+    /// The probe went unanswered, but the link delivered data after it was sent. The probe is
+    /// forgotten and the next round probes again at once.
+    Spared,
+    /// The deadline belongs to a probe or link that is no longer current.
+    Stale,
 }
 
 /// One relayed pair's links, requests, measurements and choice, behind `Peer::state`.
@@ -431,6 +586,12 @@ struct PeerState {
     /// Per relay index: the link there, and whether a request is outstanding.
     links: Vec<Option<LinkId>>,
     requested: Vec<bool>,
+    /// TCP slots mapped to their preferred QUIC sibling.
+    standby_for: Arc<[Option<usize>]>,
+    /// QUIC that missed an answer. Its TCP sibling carries the pair until QUIC wins it back
+    /// (see [`PeerState::reclaim_quic`]) or the QUIC link is replaced (see
+    /// [`PeerState::link_changed`]).
+    failed_quic: Option<usize>,
     /// The relay index and link id the data path uses.
     active: Option<(usize, LinkId)>,
     /// Per relay index: this pair's end-to-end round trips through the link there. Cleared
@@ -438,6 +599,11 @@ struct PeerState {
     rtt: Vec<Samples>,
     /// Per relay index: the outstanding probe's token and send time.
     probing: Vec<Option<(u64, Duration)>>,
+    /// Per relay index: probes spared in a row because data kept arriving (see
+    /// [`PeerState::standby_deadline_fired`]). An answered probe or a new link resets it.
+    spared: Vec<u8>,
+    /// One failure deadline, armed by active traffic and cancelled by the matching reply.
+    standby_deadline: Option<(usize, AbortHandle)>,
     /// The measured rule's view of `active` and its dwell clock.
     selector: Selector,
     /// Whether the first measured choice was made since the pair last had nothing measured
@@ -470,9 +636,13 @@ impl PeerState {
         Self {
             links: vec![None; relays],
             requested: vec![false; relays],
+            standby_for: Arc::from([]),
+            failed_quic: None,
             active: None,
             rtt: vec![Samples::default(); relays],
             probing: vec![None; relays],
+            spared: vec![0; relays],
+            standby_deadline: None,
             selector: Selector::default(),
             decided: false,
             direct: None,
@@ -550,6 +720,44 @@ impl PeerState {
         self.rtt.iter().any(|samples| !samples.is_empty())
     }
 
+    /// Prefer a live QUIC path over its warm TCP sibling when choosing without measurements.
+    /// A failed QUIC path cannot regain priority from an unmeasured link or late reply.
+    fn eligible(&self, index: usize) -> bool {
+        if let Some(primary) = self.standby_for.get(index).copied().flatten() {
+            return self.links[primary].is_none() || self.failed_quic == Some(primary);
+        }
+        self.failed_quic != Some(index) || self.tcp_link(index).is_none()
+    }
+
+    /// Find the pre-linked TCP sibling of this QUIC link.
+    fn tcp_link(&self, index: usize) -> Option<(usize, LinkId)> {
+        self.standby_for
+            .iter()
+            .zip(&self.links)
+            .enumerate()
+            .find_map(|(slot, (primary, link))| {
+                link.filter(|_| *primary == Some(index))
+                    .map(|id| (slot, id))
+            })
+    }
+
+    /// Change carriers without withdrawing the pair's token or rebuilding its shim.
+    fn use_tcp(&mut self, primary: usize, now: Duration) -> bool {
+        let Some(standby) = self.tcp_link(primary) else {
+            return false;
+        };
+        if self.active.is_none_or(|(index, _)| index != primary) {
+            return false;
+        }
+        self.failed_quic = Some(primary);
+        self.probing[primary] = None;
+        self.rtt[primary].clear();
+        self.decided = true;
+        self.active = Some(standby);
+        self.selector.install(Some(Path::Relay(standby.0)), now);
+        true
+    }
+
     /// Once every link has its first sample, make the first measured choice: leave the
     /// unmeasured default (the lowest index) at once for a link that beats it by the margin
     /// ([`first_choice`]). Returns `true` when `active` moved; the caller publishes.
@@ -566,11 +774,19 @@ impl PeerState {
             .links
             .iter()
             .enumerate()
+            .filter(|(index, _)| self.eligible(*index))
             .filter_map(|(index, link)| link.map(|id| (index, id)))
             .map(|(index, id)| (index, id, self.rtt[index].median()))
             .map_while(|(index, id, rtt)| rtt.map(|rtt| (index, id, rtt)))
             .collect();
-        if linked.len() != self.links.iter().flatten().count() {
+        if linked.len()
+            != self
+                .links
+                .iter()
+                .enumerate()
+                .filter(|(index, link)| link.is_some() && self.eligible(*index))
+                .count()
+        {
             return false;
         }
         self.decided = true;
@@ -596,8 +812,34 @@ impl PeerState {
 
     /// Record that relay `index`'s link changed: its samples and probe described the old one.
     fn link_changed(&mut self, index: usize) {
+        // A replaced or lost QUIC link is not the one that missed a probe. Its successor
+        // starts fresh, so the transport order (QUIC before TCP) applies again (J1399 P1-3).
+        if self.failed_quic == Some(index) {
+            self.failed_quic = None;
+        }
+        if let Some(spared) = self.spared.get_mut(index) {
+            *spared = 0;
+        }
+        self.cancel_standby_deadline(index);
+        if let Some(primary) = self.standby_for.get(index).copied().flatten() {
+            // The QUIC probe was sent with a different standby state.
+            self.cancel_standby_deadline(primary);
+            self.probing[primary] = None;
+        }
         self.rtt[index].clear();
         self.probing[index] = None;
+    }
+
+    /// Cancel the pending failure timer as soon as this QUIC link answers or is replaced.
+    fn cancel_standby_deadline(&mut self, index: usize) {
+        if self
+            .standby_deadline
+            .as_ref()
+            .is_some_and(|(slot, _)| *slot == index)
+            && let Some((_, timer)) = self.standby_deadline.take()
+        {
+            timer.abort();
+        }
     }
 
     /// The link a pair without a usable active link should take: the lowest measured median,
@@ -606,28 +848,122 @@ impl PeerState {
         self.links
             .iter()
             .enumerate()
+            .filter(|(index, _)| self.eligible(*index))
             .filter_map(|(index, link)| link.map(|id| (index, id)))
             .min_by_key(|&(index, _)| (self.rtt[index].median().unwrap_or(Duration::MAX), index))
+    }
+
+    /// Decide what the standby deadline of probe `token` on QUIC slot `primary` (link `id`)
+    /// means, given when that slot last delivered anything for the pair.
+    ///
+    /// D402 Q7 switches on the first unanswered probe. The owner amended how that probe counts
+    /// (2026-11-29, #580): a probe missed while data is still arriving on the link is not a
+    /// failure. Under load a probe DATAGRAM can be dropped like any other packet, and that
+    /// moved working pairs to TCP. So when the link delivered after the probe was sent, the
+    /// probe is dropped from `probing` (no loss sample) and the caller asks for the next round
+    /// at once; the deadline of that probe then decides. A real outage stops delivery, so the
+    /// next probe's deadline still switches: within one deadline plus one deadline of the cut.
+    /// At most [`MAX_SPARED_PROBES`] misses in a row are spared; the next one switches even
+    /// while data arrives, so a probe path that is dead for good cannot hide behind traffic.
+    fn standby_deadline_fired(
+        &mut self,
+        primary: usize,
+        id: LinkId,
+        token: u64,
+        last_received: Option<Duration>,
+    ) -> DeadlineVerdict {
+        let Some((pending, sent)) = self.probing[primary] else {
+            return DeadlineVerdict::Stale;
+        };
+        if self.links[primary] != Some(id) || pending != token {
+            return DeadlineVerdict::Stale;
+        }
+        let spared = self
+            .spared
+            .get(primary)
+            .copied()
+            .unwrap_or(MAX_SPARED_PROBES);
+        if last_received.is_some_and(|received| received > sent) && spared < MAX_SPARED_PROBES {
+            self.spared[primary] = spared + 1;
+            self.probing[primary] = None;
+            self.cancel_standby_deadline(primary);
+            return DeadlineVerdict::Spared;
+        }
+        DeadlineVerdict::Switch
+    }
+
+    /// Move a pair back from the TCP standby to the QUIC link that failed over to it, once
+    /// QUIC answers steadily again. The rule is the one the direct path gets against a relay
+    /// ([`inside_band`]): after [`DWELL`](infraternal_mesh::path_choice::DWELL), a sustained
+    /// QUIC window no slower than TCP's by more than the band wins. Without this, the usual
+    /// "faster by the margin" rule kept equal-RTT pairs on TCP for good after one missed probe
+    /// (J1399 P1-3). Lost probes are recorded as [`PROBE_LOST`] samples, so a QUIC link that
+    /// is still broken never qualifies. Returns `true` when `active` moved.
+    fn reclaim_quic(&mut self, now: Duration) -> bool {
+        let Some(quic) = self.failed_quic else {
+            return false;
+        };
+        let Some((standby, _)) = self.active else {
+            return false;
+        };
+        if self.standby_for.get(standby).copied().flatten() != Some(quic)
+            || !self.selector.dwell_over(now)
+            || !inside_band(&self.rtt[quic], &self.rtt[standby], now)
+        {
+            return false;
+        }
+        // When the direct path would take over from the standby anyway, go there in one move
+        // through the measured rule, not via QUIC and a second dwell (J1419 nit).
+        let direct_wins = self
+            .direct
+            .as_ref()
+            .filter(|direct| direct.answered)
+            .is_some_and(|direct| {
+                beats(
+                    Path::Direct,
+                    &direct.samples,
+                    Path::Relay(standby),
+                    &self.rtt[standby],
+                    now,
+                )
+            });
+        if direct_wins {
+            return false;
+        }
+        let Some(id) = self.links[quic] else {
+            return false;
+        };
+        self.failed_quic = None;
+        self.active = Some((quic, id));
+        self.selector.install(Some(Path::Relay(quic)), now);
+        true
     }
 
     /// Ask the measured rule whether a faster link should carry the pair, and move `active`
     /// there if so. The caller holds the state lock and publishes when this returns `true`.
     fn choose(&mut self, now: Duration) -> bool {
+        if self.reclaim_quic(now) {
+            return true;
+        }
+        let mut candidates: Vec<(Path, &Samples)> = self
+            .rtt
+            .iter()
+            .enumerate()
+            // After failover, the original path may challenge TCP under the same dwell and
+            // sustained RTT rule as any other recovery. Its pre-failure samples are gone.
+            .filter(|(index, _)| {
+                self.links[*index].is_some()
+                    && (self.eligible(*index) || self.failed_quic == Some(*index))
+            })
+            .map(|(index, samples)| (Path::Relay(index), samples))
+            .collect();
         let Self {
             links,
-            rtt,
             selector,
             active,
             direct,
             ..
         } = self;
-        let mut candidates: Vec<(Path, &Samples)> = links
-            .iter()
-            .zip(rtt.iter())
-            .enumerate()
-            .filter(|(_, (link, _))| link.is_some())
-            .map(|(index, (_, samples))| (Path::Relay(index), samples))
-            .collect();
         if let Some(direct) = direct.as_ref().filter(|direct| direct.answered) {
             candidates.push((Path::Direct, &direct.samples));
         }
@@ -636,6 +972,10 @@ impl PeerState {
                 let Some(id) = links[index] else {
                     return false;
                 };
+                // The pair left its TCP standby by the measured rule: the failure mark only
+                // ever meant "this standby carries for a failed QUIC link". Kept, it would hold
+                // probe rounds at one per second on the new path for good (J1419 P2-1).
+                self.failed_quic = None;
                 *active = Some((index, id));
                 if let Some(direct) = direct.as_mut() {
                     direct.on = false;
@@ -643,6 +983,8 @@ impl PeerState {
                 true
             }
             Some(Path::Direct) => {
+                // As above: on the direct path no QUIC link is failed over (J1419 P2-1).
+                self.failed_quic = None;
                 *active = None;
                 if let Some(direct) = direct.as_mut() {
                     direct.on = true;
@@ -666,7 +1008,10 @@ struct Shared {
     wg_port: u16,
     endpoint: quinn::Endpoint,
     config: ClientConfigSource,
+    fallback: Option<TcpFallback>,
     relays: Vec<RelaySpec>,
+    /// For an extra TCP slot, the index of its QUIC sibling among the listed relays.
+    standby_for: Arc<[Option<usize>]>,
     live: Vec<RwLock<Option<Arc<Live>>>>,
     peers: RwLock<HashMap<HostId, Arc<Peer>>>,
     events: mpsc::Sender<Event>,
@@ -682,6 +1027,14 @@ struct Shared {
 
 /// Builds a fresh client identity for each relay connection attempt.
 type ClientConfigSource = Arc<dyn Fn() -> io::Result<quinn::ClientConfig> + Send + Sync>;
+
+/// The HTTPS fallback uses the enrolled origin and reads the current host leaf on every dial.
+pub(crate) struct TcpFallback {
+    /// Open the WebSocket on the enrolled server.
+    pub open: stream::OpenCarrier,
+    /// Load a fresh leaf and its deployment roots for the inner handshake.
+    pub credentials: Arc<dyn Fn() -> io::Result<Credentials> + Send + Sync>,
+}
 
 impl Shared {
     /// Monotonic time since this node's relay paths started.
@@ -798,6 +1151,36 @@ impl RelayPaths {
         config: impl Fn() -> io::Result<quinn::ClientConfig> + Send + Sync + 'static,
         events: mpsc::Sender<Event>,
     ) -> io::Result<Self> {
+        Self::start_with_fallback(secret, wg_port, relays, config, None, events)
+    }
+
+    /// Start relay paths with the enrolled HTTPS transport available for opted-in relays.
+    pub(crate) fn start_with_fallback(
+        secret: PairSecret,
+        wg_port: u16,
+        relays: Vec<RelaySpec>,
+        config: impl Fn() -> io::Result<quinn::ClientConfig> + Send + Sync + 'static,
+        fallback: Option<TcpFallback>,
+        events: mpsc::Sender<Event>,
+    ) -> io::Result<Self> {
+        let mut relays = relays;
+        let mut standby_for = vec![None; relays.len()];
+        if fallback.is_some() {
+            for index in 0..relays.len() {
+                if relays.len() == 4 {
+                    break;
+                }
+                if relays[index].websocket && relays[index].address.is_some() {
+                    relays[index].websocket = false;
+                    relays.push(RelaySpec {
+                        address: None,
+                        websocket: true,
+                        name: relays[index].name.clone(),
+                    });
+                    standby_for.push(Some(index));
+                }
+            }
+        }
         let config: ClientConfigSource = Arc::new(config);
         // Catch a bad current leaf before installing paths; later calls refresh it after renewal.
         let _ = config()?;
@@ -809,6 +1192,8 @@ impl RelayPaths {
             wg_port,
             endpoint,
             config,
+            fallback,
+            standby_for: standby_for.into(),
             live: relays.iter().map(|_| RwLock::new(None)).collect(),
             relays,
             peers: RwLock::new(HashMap::new()),
@@ -921,6 +1306,7 @@ impl RelayPaths {
         let use_direct = kernel.endpoint.map(|_| restore.clone());
         let relays = self.shared.relays.len();
         let mut state = PeerState::new(relays);
+        state.standby_for = self.shared.standby_for.clone();
         if let Some(endpoint) = kernel.endpoint {
             state = state.with_direct(endpoint, standby);
         }
@@ -940,6 +1326,7 @@ impl RelayPaths {
             active: RwLock::new(None),
             refreshing_route_mtu: std::sync::atomic::AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
+            received_us: (0..relays).map(|_| AtomicU64::new(0)).collect(),
             publishing: tokio::sync::Mutex::new(()),
         });
         write(&self.shared.by_token).extend(tokens.into_iter().map(|token| (token, peer)));
@@ -1080,10 +1467,58 @@ impl RelayPaths {
             .get(index)
             .and_then(|slot| read(slot).clone())
             .ok_or(io::ErrorKind::NotConnected)?;
-        let SocketAddr::V4(address) = self.shared.relays[index].address else {
+        let Some(SocketAddr::V4(address)) = self.shared.relays[index].address else {
             return Err(io::ErrorKind::Unsupported.into());
         };
-        observer.observe(live.client.probe_key(), address).await
+        let key = live.client.probe_key().ok_or(io::ErrorKind::Unsupported)?;
+        observer.observe(key, address).await
+    }
+
+    /// Map a carrier slot back to the relay that advertised it.
+    pub(crate) fn relay_index(&self, index: usize) -> usize {
+        self.shared
+            .standby_for
+            .get(index)
+            .copied()
+            .flatten()
+            .unwrap_or(index)
+    }
+
+    /// The transport connected at this slot.
+    pub(crate) fn carrier(&self, index: usize) -> Option<&'static str> {
+        match &live(&self.shared, index)?.client {
+            Session::Quic(_) => Some("quic"),
+            Session::Tcp(_) => Some("websocket"),
+        }
+    }
+
+    /// The relay's live transport, preferring the carrier currently serving a pair.
+    pub(crate) fn transport(&self, index: usize) -> Option<&'static str> {
+        let active = read(&self.shared.peers).values().find_map(|peer| {
+            let (selected, _) = lock(&peer.state).active?;
+            (self.relay_index(selected) == index).then_some(selected)
+        });
+        let standby = self
+            .shared
+            .standby_for
+            .iter()
+            .position(|primary| *primary == Some(index));
+        active
+            .and_then(|slot| self.carrier(slot))
+            .or_else(|| self.carrier(index))
+            .or_else(|| self.carrier(standby?))
+    }
+
+    /// Whether this pair already has both carrier links ready.
+    pub(crate) fn warm_standby(&self, host: HostId) -> bool {
+        let peers = read(&self.shared.peers);
+        let Some(peer) = peers.get(&host) else {
+            return false;
+        };
+        let state = lock(&peer.state);
+        state
+            .active
+            .is_some_and(|(index, _)| state.tcp_link(index).is_some())
     }
 
     /// Data-path counters so far.
@@ -1190,8 +1625,7 @@ impl Drop for RelayPaths {
 
 /// The live connection of relay `index`, with no lock held afterwards.
 fn live(shared: &Shared, index: usize) -> Option<Arc<Live>> {
-    let slot = read(&shared.live[index]);
-    slot.clone()
+    read(shared.live.get(index)?).clone()
 }
 
 /// Advance the generation when relay state and the published data path select `expected`.
@@ -1242,7 +1676,7 @@ async fn outbound(shared: Arc<Shared>, peer: Arc<Peer>) {
         buffer[..wire::HEADER].copy_from_slice(&id.0.to_be_bytes());
         // Whether this packet is data worth a probe round, decided before the buffer is sent.
         let carries_data = direct_probe::is_traffic(&buffer[wire::HEADER..]);
-        match live.client.connection().send_datagram(buffer.freeze()) {
+        match live.client.send_datagram(buffer.freeze()) {
             Ok(()) => {
                 shared.counters.sent.fetch_add(1, Ordering::Relaxed);
                 // Only the pair's data starts a round: an idle pair's engine keepalives, which
@@ -1256,9 +1690,8 @@ async fn outbound(shared: Arc<Shared>, peer: Arc<Peer>) {
                 if !peer.refreshing_route_mtu.swap(true, Ordering::AcqRel) {
                     if let Some(generation) = route_generation_for_live(&shared, &peer, &live) {
                         let refresh = peer.clone();
-                        let mtu = crate::mesh_mtu::for_relay_datagram(
-                            live.client.connection().max_datagram_size(),
-                        );
+                        let mtu =
+                            crate::mesh_mtu::for_relay_datagram(live.client.max_datagram_size());
                         tokio::spawn(async move {
                             if !update_peer_route_mtu(&refresh, generation, Some(mtu)).await {
                                 tracing::warn!(
@@ -1296,7 +1729,7 @@ fn standby_link(shared: &Shared, peer: &Peer) -> Option<(Arc<Live>, LinkId)> {
 /// Relayed ciphertext from one relay connection, into the kernel.
 async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
     loop {
-        let Ok(datagram) = live.client.connection().read_datagram().await else {
+        let Ok(datagram) = live.client.read_datagram().await else {
             #[cfg(feature = "test-support")]
             shared
                 .counters
@@ -1333,12 +1766,13 @@ async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
                 .fetch_add(1, Ordering::Relaxed);
             continue;
         };
+        // Any datagram for this pair proves the link still delivers, probes included.
+        peer.record_received(live.index, shared.now());
         if let Some((kind, token)) = parse_probe(payload) {
             if kind == PING {
                 // Answer on the same link, so the round trip is this relay's both ways.
                 if live
                     .client
-                    .connection()
                     .send_datagram(probe_frame(id, PONG, token))
                     .is_ok()
                 {
@@ -1347,8 +1781,10 @@ async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
                         .probes_answered
                         .fetch_add(1, Ordering::Relaxed);
                 }
-            } else {
+            } else if kind == PONG {
                 answered(&shared, &peer, live.index, id, token);
+            } else if let Some(primary) = shared.standby_for.get(live.index).copied().flatten() {
+                promote_tcp(&shared, &peer, primary, StandbySwitch::Peer(live.index, id));
             }
             continue;
         }
@@ -1375,8 +1811,8 @@ fn token_seed() -> u64 {
         ^ u64::from(std::process::id())
 }
 
-/// One link probe DATAGRAM: the link id, then `kind` ([`PING`] or [`PONG`]), three zero
-/// bytes and the token, all big-endian. The relay forwards it like any other frame.
+/// One path-control frame: the link ID, the kind, three zero bytes and the token,
+/// all big-endian. The relay forwards it like any other frame.
 fn probe_frame(id: LinkId, kind: u8, token: u64) -> bytes::Bytes {
     let mut frame = BytesMut::with_capacity(wire::HEADER + PROBE_LEN);
     frame.put_u32(id.0);
@@ -1391,7 +1827,7 @@ fn probe_frame(id: LinkId, kind: u8, token: u64) -> bytes::Bytes {
 fn parse_probe(payload: &[u8]) -> Option<(u8, u64)> {
     let probe: &[u8; PROBE_LEN] = payload.try_into().ok()?;
     let kind = probe[0];
-    ((kind == PING || kind == PONG) && probe[1..4] == [0; 3]).then(|| {
+    (matches!(kind, PING | PONG | SWITCH_TO_STANDBY) && probe[1..4] == [0; 3]).then(|| {
         (
             kind,
             u64::from_be_bytes(probe[4..].try_into().unwrap_or_default()),
@@ -1427,7 +1863,17 @@ fn probe_round(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         if state.direct.is_none() && state.links.iter().flatten().count() < 2 {
             return;
         }
-        let interval = state.round_interval(now);
+        let fast = state
+            .active
+            .and_then(|(slot, _)| state.tcp_link(slot).map(|_| slot));
+        // A pair on the TCP standby after a QUIC failure keeps probing at one round per
+        // second, so the QUIC window refills within seconds and can win the pair back
+        // (J1399 P1-3). Rounds still ride on traffic, so an idle pair stays silent (D81).
+        let interval = if fast.is_some() || state.failed_quic.is_some() {
+            PROBE_INTERVAL
+        } else {
+            state.round_interval(now)
+        };
         peer.next_round_ms
             .store(now_ms.saturating_add(millis(interval)), Ordering::Relaxed);
         let mut probes = Vec::new();
@@ -1443,7 +1889,7 @@ fn probe_round(shared: &Arc<Shared>, peer: &Arc<Peer>) {
             }
             let token = shared.tokens.fetch_add(1, Ordering::Relaxed);
             state.probing[index] = Some((token, now));
-            probes.push((index, id, token));
+            probes.push((index, id, token, fast == Some(index)));
         }
         let moved = state.first_measured(now) || state.choose(now);
         if moved {
@@ -1459,20 +1905,104 @@ fn probe_round(shared: &Arc<Shared>, peer: &Arc<Peer>) {
             let _ = direct_probes.ping(endpoint).await;
         });
     }
-    for (index, id, token) in probes {
-        if let Some(live) = live(shared, index)
-            && live
-                .client
-                .connection()
+    for (index, id, token, fast) in probes {
+        let sent = live(shared, index).is_some_and(|live| {
+            live.client
                 .send_datagram(probe_frame(id, PING, token))
                 .is_ok()
-        {
+        });
+        if sent {
             shared.counters.probes_sent.fetch_add(1, Ordering::Relaxed);
+        }
+        // A probe the active QUIC link could not even send is as unanswered as a lost one,
+        // so its deadline is armed either way; otherwise `probing` would hold a probe that
+        // nothing ever times out (J1399 nit).
+        if fast {
+            arm_standby_deadline(shared, peer, index, id, token);
         }
     }
     if moved {
         switched(shared, peer);
     }
+}
+
+/// Arm a one-shot deadline for the probe that is still in flight. Holding the state
+/// lock across installation lets an immediate answer cancel it as well.
+fn arm_standby_deadline(
+    shared: &Arc<Shared>,
+    peer: &Arc<Peer>,
+    index: usize,
+    id: LinkId,
+    token: u64,
+) {
+    let mut state = lock(&peer.state);
+    if state.links[index] != Some(id)
+        || state.probing[index].is_none_or(|(pending, _)| pending != token)
+    {
+        return;
+    }
+    if let Some((_, timer)) = state.standby_deadline.take() {
+        timer.abort();
+    }
+    let shared = Arc::downgrade(shared);
+    let peer = Arc::downgrade(peer);
+    let task = tokio::spawn(async move {
+        // sleep: one in-flight probe's deadline, cancelled by its answer.
+        tokio::time::sleep(STANDBY_PROBE_TIMEOUT).await;
+        if let (Some(shared), Some(peer)) = (shared.upgrade(), peer.upgrade()) {
+            promote_tcp(&shared, &peer, index, StandbySwitch::Missed(id, token));
+        }
+    });
+    state.standby_deadline = Some((index, task.abort_handle()));
+}
+
+/// Evidence that the currently selected QUIC link should yield to its linked TCP sibling.
+#[derive(Clone, Copy)]
+enum StandbySwitch {
+    /// The QUIC link ID and token of an unanswered local probe.
+    Missed(LinkId, u64),
+    /// The TCP slot and link ID on which the peer sent its switch marker.
+    Peer(usize, LinkId),
+}
+
+/// Publish the standby on the first missed probe or a marker from the peer. Ordinary TCP
+/// packets can be in flight during QUIC setup, so they do not imply a switch.
+fn promote_tcp(shared: &Arc<Shared>, peer: &Arc<Peer>, primary: usize, reason: StandbySwitch) {
+    let standby = {
+        let mut state = lock(&peer.state);
+        let Some(standby) = state.tcp_link(primary) else {
+            return;
+        };
+        let current = match reason {
+            StandbySwitch::Missed(id, token) => {
+                match state.standby_deadline_fired(primary, id, token, peer.last_received(primary))
+                {
+                    DeadlineVerdict::Switch => true,
+                    DeadlineVerdict::Stale => false,
+                    DeadlineVerdict::Spared => {
+                        // Probe again with the next packet the pair sends.
+                        peer.next_round_ms.store(0, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
+            StandbySwitch::Peer(slot, id) => standby == (slot, id),
+        };
+        if !current || !state.use_tcp(primary, shared.now()) {
+            return;
+        }
+        state.cancel_standby_deadline(primary);
+        advance_generation(peer);
+        standby
+    };
+    if let StandbySwitch::Missed(_, token) = reason
+        && let Some(live) = live(shared, standby.0)
+    {
+        let _ = live
+            .client
+            .send_datagram(probe_frame(standby.1, SWITCH_TO_STANDBY, token));
+    }
+    switched(shared, peer);
 }
 
 /// An answer to one of this node's probes arrived on relay `index`'s link `id`: record the
@@ -1488,6 +2018,10 @@ fn answered(shared: &Arc<Shared>, peer: &Arc<Peer>, index: usize, id: LinkId, to
             return;
         }
         state.probing[index] = None;
+        state.cancel_standby_deadline(index);
+        if let Some(spared) = state.spared.get_mut(index) {
+            *spared = 0;
+        }
         state.rtt[index].record(now, now.saturating_sub(sent));
         shared
             .counters
@@ -1626,7 +2160,7 @@ fn consider_relays(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         };
         let leg = (0..shared.relays.len())
             .filter_map(|index| live(shared, index))
-            .map(|live| live.client.connection().rtt())
+            .filter_map(|live| live.client.rtt())
             .min();
         let worthwhile = leg.is_some_and(|leg| leg + band(newest) < newest);
         state.want_relay |= worthwhile;
@@ -1696,7 +2230,7 @@ async fn settle(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         let mut state = lock(&peer.state);
         let kept = state
             .active
-            .filter(|&(index, id)| state.links[index] == Some(id))
+            .filter(|&(index, id)| state.links[index] == Some(id) && state.eligible(index))
             .filter(|_| state.measured());
         // On the direct path the relay links are standby: they carry nothing.
         let active = if state.on_direct() {
@@ -1758,12 +2292,12 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
         return;
     }
     let was_linked = read(&peer.active).is_some();
-    let previous_mtu = read(&peer.active).as_ref().map(|(live, _)| {
-        crate::mesh_mtu::for_relay_datagram(live.client.connection().max_datagram_size())
-    });
-    let route_mtu = installed.as_ref().map(|(live, _)| {
-        crate::mesh_mtu::for_relay_datagram(live.client.connection().max_datagram_size())
-    });
+    let previous_mtu = read(&peer.active)
+        .as_ref()
+        .map(|(live, _)| crate::mesh_mtu::for_relay_datagram(live.client.max_datagram_size()));
+    let route_mtu = installed
+        .as_ref()
+        .map(|(live, _)| crate::mesh_mtu::for_relay_datagram(live.client.max_datagram_size()));
     match (previous_mtu, route_mtu) {
         (Some(previous), Some(next)) => {
             // The smaller budget is safe on both connections while the data path switches.
@@ -1861,7 +2395,10 @@ async fn update_peer_route_mtu(peer: &Arc<Peer>, generation: u64, mtu: Option<u1
 
 /// Poll a live connection for path-MTU changes and refresh every peer using that connection.
 async fn watch_relay_mtu(shared: Arc<Shared>, live: Arc<Live>) {
-    let connection = live.client.connection().clone();
+    let Session::Quic(client) = &live.client else {
+        return;
+    };
+    let connection = client.connection().clone();
     let mut ticker = tokio::time::interval(RELAY_MTU_POLL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tracker = RelayMtuTracker::default();
@@ -1933,6 +2470,7 @@ pub(crate) fn prepare_kernel_handshake(peer: &dataplane::Peer) -> io::Result<()>
 async fn drive(shared: Arc<Shared>, index: usize) {
     let mut failures = 0_u32;
     let mut last_healthy = None;
+    let mut udp_unreachable_until = None;
     loop {
         let spec = &shared.relays[index];
         let recently_healthy =
@@ -1942,37 +2480,86 @@ async fn drive(shared: Arc<Shared>, index: usize) {
         } else {
             CONNECT
         };
-        let connection = match (shared.config)() {
-            Ok(config) => Client::connect(
-                &shared.endpoint,
-                config,
-                spec.address,
-                &spec.name,
-                connect_deadline,
-            )
-            .await
-            .ok(),
-            Err(_) => None,
-        };
+        let try_udp = udp_unreachable_until.is_none_or(|until| Instant::now() >= until);
+        let connection = connect(&shared, spec, connect_deadline, try_udp).await;
         if let Some((client, notices)) = connection {
+            if matches!(client, Session::Tcp(_)) && try_udp {
+                udp_unreachable_until = Some(Instant::now() + RECENT_HEALTH);
+            }
             serve(&shared, index, client, notices).await;
             last_healthy = Some(Instant::now());
             failures = 0;
             continue;
         }
         failures = failures.saturating_add(1);
-        let exponent = failures.saturating_sub(1).min(5);
-        let backoff = (BACKOFF * 2_u32.pow(exponent)).min(if recently_healthy {
-            BACKOFF_RECENT_MAX
-        } else {
-            BACKOFF_MAX
-        });
+        let backoff = retry_after(failures, recently_healthy, standby_live(&shared, index));
         tokio::time::sleep(backoff).await;
     }
 }
 
+/// How long a relay slot waits after `failures` failed connection attempts in a row.
+///
+/// The wait doubles from [`BACKOFF`]. It is capped at [`BACKOFF_RECENT_MAX`] just after a
+/// healthy session (fast failover), at [`BACKOFF_WITH_STANDBY_MAX`] while the slot's TCP
+/// standby already carries its pairs, and at [`BACKOFF_MAX`] otherwise.
+fn retry_after(failures: u32, recently_healthy: bool, standby_live: bool) -> Duration {
+    let exponent = failures.saturating_sub(1).min(8);
+    let cap = if recently_healthy {
+        BACKOFF_RECENT_MAX
+    } else if standby_live {
+        BACKOFF_WITH_STANDBY_MAX
+    } else {
+        BACKOFF_MAX
+    };
+    (BACKOFF * 2_u32.pow(exponent)).min(cap)
+}
+
+/// Whether the TCP standby slot of QUIC slot `index` is connected.
+fn standby_live(shared: &Shared, index: usize) -> bool {
+    shared
+        .standby_for
+        .iter()
+        .position(|primary| *primary == Some(index))
+        .is_some_and(|slot| live(shared, slot).is_some())
+}
+
+/// Try the preferred UDP relay first, or go straight to HTTPS without a usable UDP endpoint.
+async fn connect(
+    shared: &Shared,
+    spec: &RelaySpec,
+    deadline: Duration,
+    try_udp: bool,
+) -> Option<(Session, SessionNotices)> {
+    let fallback = shared.fallback.as_ref().filter(|_| spec.websocket);
+    if try_udp
+        && let Some(address) = spec.address
+        && let Ok(config) = (shared.config)()
+    {
+        let deadline = if fallback.is_some() {
+            deadline.min(CONNECT_BEFORE_TCP)
+        } else {
+            deadline
+        };
+        if let Ok((client, notices)) =
+            Client::connect(&shared.endpoint, config, address, &spec.name, deadline).await
+        {
+            return Some((
+                Session::Quic(Box::new(client)),
+                SessionNotices::Quic(notices),
+            ));
+        }
+    }
+    let fallback = fallback?;
+    let credentials = (fallback.credentials)().ok()?;
+    let (client, notices) =
+        stream::Client::connect(&fallback.open, credentials, &spec.name, CONNECT)
+            .await
+            .ok()?;
+    Some((Session::Tcp(client), SessionNotices::Tcp(notices)))
+}
+
 /// Serve one relay connection until its control stream closes, watching path MTU changes too.
-async fn serve(shared: &Arc<Shared>, index: usize, client: Client, mut notices: Notices) {
+async fn serve(shared: &Arc<Shared>, index: usize, client: Session, mut notices: SessionNotices) {
     let live = Arc::new(Live {
         index,
         client,
@@ -2021,8 +2608,12 @@ async fn serve(shared: &Arc<Shared>, index: usize, client: Client, mut notices: 
             }
             if state.links[index] != link {
                 state.link_changed(index);
+                state.links[index] = link;
+                if link.is_some() {
+                    // Use the new link on the next traffic-driven round.
+                    peer.next_round_ms.store(0, Ordering::Relaxed);
+                }
             }
-            state.links[index] = link;
         }
         settle(shared, &peer).await;
     }
@@ -2134,8 +2725,10 @@ mod tests {
     //! The relay trigger, link probes, link choice and loopback socket. The full data path runs
     //! in the namespace proof and `examples/relay_echo.rs`.
     use super::{
-        LinkId, PING, PONG, PROBE_LEN, PeerState, RelayMtuTracker, direct_failed, parse_probe,
-        probe_frame, wire,
+        BACKOFF, BACKOFF_MAX, BACKOFF_RECENT_MAX, BACKOFF_WITH_STANDBY_MAX, DeadlineVerdict,
+        LinkId, MAX_SPARED_PROBES, PING, PONG, PROBE_INTERVAL, PROBE_LEN, PROBE_LOST, PeerState,
+        RelayMtuTracker, STANDBY_PROBE_TIMEOUT, SWITCH_TO_STANDBY, direct_failed, parse_probe,
+        probe_frame, retry_after, wire,
     };
     use infraternal_mesh::path_choice::Path;
     use infraternal_mesh_node::peer_stats::Counters;
@@ -2191,6 +2784,11 @@ mod tests {
             wire::split(&answer).and_then(|(_, payload)| parse_probe(payload)),
             Some((PONG, 9))
         );
+        let switched = probe_frame(LinkId(8), SWITCH_TO_STANDBY, 9);
+        assert_eq!(
+            wire::split(&switched).and_then(|(_, payload)| parse_probe(payload)),
+            Some((SWITCH_TO_STANDBY, 9))
+        );
         // WireGuard's four message types, a keepalive-sized data packet and a probe-length
         // data packet stay ciphertext.
         for kind in 1..=4_u8 {
@@ -2206,6 +2804,322 @@ mod tests {
         let mut long = [0_u8; PROBE_LEN + 1];
         long[0] = PING;
         assert_eq!(parse_probe(&long), None, "exact length only");
+    }
+
+    /// Old QUIC samples cannot undo a failover. A fresh sustained win can regain the pair.
+    #[test]
+    fn warm_failover_recovers_through_the_sustained_path_rule() {
+        let mut state = PeerState::new(2);
+        state.standby_for = [None, Some(0)].into();
+        state.links = vec![Some(LinkId(1)), Some(LinkId(2))];
+        state.active = Some((0, LinkId(1)));
+        state.selector.start(Some(Path::Relay(0)));
+        for second in 0..5 {
+            state.rtt[0].record(Duration::from_secs(second), Duration::from_millis(20));
+        }
+
+        assert!(state.use_tcp(0, Duration::from_secs(5)));
+        assert_eq!(state.active, Some((1, LinkId(2))));
+        assert_eq!(state.best_link(), state.active);
+        assert!(state.rtt[0].is_empty());
+
+        for second in 6..15 {
+            let now = Duration::from_secs(second);
+            state.rtt[0].record(now, Duration::from_millis(20));
+            state.rtt[1].record(now, Duration::from_millis(50));
+            assert!(!state.choose(now));
+        }
+        assert!(state.choose(Duration::from_secs(15)));
+        assert_eq!(state.active, Some((0, LinkId(1))));
+    }
+
+    /// A pair that failed over to its TCP standby with QUIC still linked: the active link is
+    /// the standby, QUIC is marked failed and its samples are gone.
+    fn failed_over_at(now: Duration) -> PeerState {
+        let mut state = PeerState::new(2);
+        state.standby_for = [None, Some(0)].into();
+        state.links = vec![Some(LinkId(1)), Some(LinkId(2))];
+        state.active = Some((0, LinkId(1)));
+        state.selector.start(Some(Path::Relay(0)));
+        assert!(state.use_tcp(0, now));
+        assert_eq!(state.failed_quic, Some(0));
+        state
+    }
+
+    /// One missed probe must not keep an equal-RTT pair on TCP for good (J1399 P1-3).
+    ///
+    /// The reviewer's reproducer showed 60 s of equal samples (34 ms QUIC, 35 ms TCP) without
+    /// a failback on 42e033909. QUIC now wins its pair back once the dwell has passed and its
+    /// window is sustained, and nothing moves before the dwell.
+    #[test]
+    fn quic_reclaims_its_tcp_standby_after_the_dwell_at_equal_rtt() {
+        let mut state = failed_over_at(Duration::from_secs(5));
+        let mut moved = None;
+        for second in 6..=65 {
+            let now = Duration::from_secs(second);
+            state.rtt[0].record(now, Duration::from_millis(35));
+            state.rtt[1].record(now, Duration::from_millis(34));
+            if state.choose(now) {
+                moved = Some(second);
+                break;
+            }
+        }
+        assert_eq!(
+            moved,
+            Some(15),
+            "QUIC must reclaim once the 10 s dwell has passed"
+        );
+        assert_eq!(state.active, Some((0, LinkId(1))));
+        assert_eq!(state.failed_quic, None);
+        assert!(!state.eligible(1), "the standby is a standby again");
+    }
+
+    /// A QUIC link that is still broken (lost probes count as 2 s samples) never reclaims.
+    #[test]
+    fn a_still_broken_quic_link_does_not_reclaim() {
+        let mut state = failed_over_at(Duration::from_secs(5));
+        for second in 6..=65 {
+            let now = Duration::from_secs(second);
+            state.rtt[0].record(now, PROBE_LOST);
+            state.rtt[1].record(now, Duration::from_millis(34));
+            assert!(
+                !state.choose(now),
+                "a broken QUIC link reclaimed at second {second}"
+            );
+        }
+        assert_eq!(state.active, Some((1, LinkId(2))));
+    }
+
+    /// A replaced QUIC link starts fresh: its failure mark is cleared, so the transport order
+    /// applies again as soon as it links (J1399 P1-3).
+    #[test]
+    fn a_new_quic_link_clears_the_failure_mark() {
+        let mut state = failed_over_at(Duration::from_secs(5));
+        state.link_changed(0);
+        state.links[0] = None;
+        assert_eq!(state.failed_quic, None);
+        assert_eq!(
+            state.best_link(),
+            Some((1, LinkId(2))),
+            "TCP carries while QUIC is gone"
+        );
+        state.link_changed(0);
+        state.links[0] = Some(LinkId(3));
+        assert_eq!(
+            state.best_link(),
+            Some((0, LinkId(3))),
+            "the new QUIC link is preferred"
+        );
+    }
+
+    /// A pair carried by QUIC with its TCP standby linked, and a probe `token` on QUIC sent at
+    /// `sent`.
+    fn quic_with_standby_probing(token: u64, sent: Duration) -> PeerState {
+        let mut state = PeerState::new(2);
+        state.standby_for = [None, Some(0)].into();
+        state.links = vec![Some(LinkId(1)), Some(LinkId(2))];
+        state.active = Some((0, LinkId(1)));
+        state.selector.start(Some(Path::Relay(0)));
+        state.probing[0] = Some((token, sent));
+        state
+    }
+
+    /// A probe missed while the link still delivers is spared, not a failover (owner,
+    /// 2026-11-29, #580); after delivery stopped the same miss switches.
+    #[test]
+    fn a_missed_probe_counts_only_once_delivery_stopped() {
+        let sent = Duration::from_millis(1_000);
+        let mut busy = quic_with_standby_probing(7, sent);
+        assert_eq!(
+            busy.standby_deadline_fired(0, LinkId(1), 7, Some(Duration::from_millis(1_300))),
+            DeadlineVerdict::Spared
+        );
+        assert_eq!(
+            busy.probing[0], None,
+            "the spared probe leaves no loss sample behind"
+        );
+        assert_eq!(busy.active, Some((0, LinkId(1))));
+        let mut silent = quic_with_standby_probing(7, sent);
+        assert_eq!(
+            silent.standby_deadline_fired(0, LinkId(1), 7, Some(Duration::from_millis(900))),
+            DeadlineVerdict::Switch
+        );
+        assert_eq!(
+            silent.standby_deadline_fired(0, LinkId(1), 7, None),
+            DeadlineVerdict::Switch
+        );
+        assert_eq!(
+            silent.standby_deadline_fired(0, LinkId(1), 8, Some(Duration::from_millis(900))),
+            DeadlineVerdict::Stale,
+            "another probe's deadline"
+        );
+    }
+
+    /// Drive one pair's probe cycle the way `probe_round` and the standby deadline do: a round
+    /// at most every [`PROBE_INTERVAL`] while traffic flows, at once after a spared probe, and
+    /// a [`STANDBY_PROBE_TIMEOUT`] deadline per probe. The link delivers until `cut` (forever
+    /// for `None`); probes are answered 30 ms after sending unless listed in `dropped` or sent
+    /// after the cut. Returns when the pair failed over, if it did before `until`.
+    fn simulate_failover(
+        cut: Option<Duration>,
+        dropped: &[u64],
+        until: Duration,
+    ) -> Option<Duration> {
+        let mut state = quic_with_standby_probing(0, Duration::ZERO);
+        state.probing[0] = None;
+        let mut next_round = Duration::ZERO;
+        let mut token = 0;
+        while next_round < until {
+            let sent = next_round;
+            token += 1;
+            state.probing[0] = Some((token, sent));
+            let answered = cut.is_none_or(|cut| sent + Duration::from_millis(30) < cut)
+                && !dropped.contains(&token);
+            if answered {
+                // As `answered` does: the probe is settled and the spared count starts over.
+                state.probing[0] = None;
+                state.spared[0] = 0;
+                next_round = sent + PROBE_INTERVAL;
+                continue;
+            }
+            let fired = sent + STANDBY_PROBE_TIMEOUT;
+            // Data keeps arriving every millisecond until the cut.
+            let last = cut.map_or(fired, |cut| fired.min(cut));
+            match state.standby_deadline_fired(0, LinkId(1), token, Some(last)) {
+                DeadlineVerdict::Switch => {
+                    assert!(state.use_tcp(0, fired));
+                    return Some(fired);
+                }
+                DeadlineVerdict::Spared => next_round = fired,
+                DeadlineVerdict::Stale => panic!("a current probe was stale"),
+            }
+        }
+        None
+    }
+
+    /// One probe dropped under load (the data keeps flowing) never fails the pair over.
+    #[test]
+    fn one_probe_dropped_under_load_does_not_fail_over() {
+        assert_eq!(
+            simulate_failover(None, &[20], Duration::from_secs(60)),
+            None
+        );
+        assert_eq!(
+            simulate_failover(None, &[5, 6, 7, 40], Duration::from_secs(60)),
+            None
+        );
+    }
+
+    /// A real outage still fails over in under two seconds whatever the cut's phase within
+    /// the probe cadence (D402 Q7).
+    #[test]
+    fn a_real_outage_still_fails_over_within_two_seconds() {
+        for phase in 0..20_u64 {
+            let cut = Duration::from_secs(10) + Duration::from_millis(phase * 50);
+            let switched = simulate_failover(Some(cut), &[], Duration::from_secs(30))
+                .unwrap_or_else(|| panic!("no failover for a cut at {cut:?}"));
+            let took = switched.saturating_sub(cut);
+            assert!(
+                took < Duration::from_secs(2),
+                "a cut at {cut:?} took {took:?}"
+            );
+        }
+    }
+
+    /// A failed-over pair that the measured rule moves to the direct path drops its QUIC
+    /// failure mark, so its probe rounds return to the settled interval (J1419 P2-1).
+    #[test]
+    fn leaving_the_standby_for_direct_clears_the_quic_failure_mark() {
+        let mut state = failed_over_at(Duration::from_secs(5))
+            .with_direct("127.0.0.1:51820".parse().unwrap(), false);
+        state.failed_quic = Some(0);
+        let mut moved = None;
+        for second in 6..=40 {
+            let now = Duration::from_secs(second);
+            // QUIC still loses every probe, so only the direct path can win.
+            state.rtt[0].record(now, PROBE_LOST);
+            state.rtt[1].record(now, Duration::from_millis(40));
+            state.record_direct(now, Duration::from_millis(10), false);
+            if state.choose(now) {
+                moved = Some(second);
+                break;
+            }
+        }
+        assert!(moved.is_some(), "the much faster direct path never won");
+        assert!(state.on_direct());
+        assert_eq!(state.failed_quic, None);
+    }
+
+    /// When QUIC and the direct path are both ready once the dwell has passed, the pair goes
+    /// straight to the direct path, without a QUIC stop and a second dwell (J1419 nit).
+    #[test]
+    fn a_ready_direct_path_wins_over_reclaiming_quic() {
+        let mut state = failed_over_at(Duration::from_secs(5))
+            .with_direct("127.0.0.1:51820".parse().unwrap(), false);
+        let mut moved = None;
+        for second in 6..=40 {
+            let now = Duration::from_secs(second);
+            state.rtt[0].record(now, Duration::from_millis(35));
+            state.rtt[1].record(now, Duration::from_millis(35));
+            state.record_direct(now, Duration::from_millis(36), false);
+            if state.choose(now) {
+                moved = Some(second);
+                break;
+            }
+        }
+        assert_eq!(moved, Some(15), "one move once the dwell has passed");
+        assert!(
+            state.on_direct(),
+            "the pair must land on the direct path, not on QUIC"
+        );
+        assert_eq!(state.active, None);
+    }
+
+    /// A peer that keeps sending data but never answers a probe is spared only
+    /// [`MAX_SPARED_PROBES`] times in a row; the next miss fails over. An answer resets the
+    /// count (J1419 nit).
+    #[test]
+    fn spared_probes_are_capped_and_an_answer_resets_the_count() {
+        let mut state = quic_with_standby_probing(1, Duration::ZERO);
+        let mut verdicts = Vec::new();
+        for token in 1..=u64::from(MAX_SPARED_PROBES) + 1 {
+            let sent = Duration::from_millis(token * 700);
+            state.probing[0] = Some((token, sent));
+            let fired = sent + STANDBY_PROBE_TIMEOUT;
+            verdicts.push(state.standby_deadline_fired(0, LinkId(1), token, Some(fired)));
+        }
+        let mut expected = vec![DeadlineVerdict::Spared; usize::from(MAX_SPARED_PROBES)];
+        expected.push(DeadlineVerdict::Switch);
+        assert_eq!(verdicts, expected);
+        // A reset (as an answered probe does) spares the next miss again.
+        state.spared[0] = 0;
+        state.probing[0] = Some((9, Duration::from_secs(10)));
+        assert_eq!(
+            state.standby_deadline_fired(0, LinkId(1), 9, Some(Duration::from_millis(10_500))),
+            DeadlineVerdict::Spared
+        );
+    }
+
+    /// A QUIC slot whose TCP standby is up backs off to a minute, not five seconds, so a
+    /// UDP-blocked node stops waking every few seconds (J1399 P2-2).
+    #[test]
+    fn quic_retries_back_off_further_while_the_standby_carries() {
+        let waits: Vec<Duration> = (1..=12)
+            .map(|failures| retry_after(failures, false, true))
+            .collect();
+        assert_eq!(waits[0], BACKOFF);
+        assert_eq!(*waits.last().unwrap(), BACKOFF_WITH_STANDBY_MAX);
+        assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(
+            retry_after(12, false, false),
+            BACKOFF_MAX,
+            "no standby: the old cap"
+        );
+        assert_eq!(
+            retry_after(12, true, true),
+            BACKOFF_RECENT_MAX,
+            "fast failover first"
+        );
     }
 
     /// A pair with one relay link and a direct path, driven second by second as the probe
@@ -2736,10 +3650,10 @@ mod review_j375_tests {
         .unwrap();
         let live = Arc::new(Live {
             index: 0,
-            client,
+            client: Session::Quic(Box::new(client)),
             links: RwLock::default(),
         });
-        let maximum = live.client.connection().max_datagram_size();
+        let maximum = live.client.max_datagram_size();
         assert_eq!(maximum, Some(1434));
         let budget = Arc::new(AtomicU16::new(1392));
         let callback_budget = budget.clone();
@@ -2769,6 +3683,7 @@ mod review_j375_tests {
             active: RwLock::new(Some((live.clone(), LinkId(1)))),
             refreshing_route_mtu: AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
+            received_us: Box::new([AtomicU64::new(0)]),
             publishing: tokio::sync::Mutex::new(()),
         });
         let (events, _rx) = mpsc::channel(16);
@@ -2779,6 +3694,8 @@ mod review_j375_tests {
             wg_port: 0,
             endpoint,
             config: Arc::new(move || Ok(client_config.clone())),
+            fallback: None,
+            standby_for: Arc::from([]),
             relays: vec![],
             live: vec![],
             peers: RwLock::new(HashMap::from([(host, peer.clone())])),
@@ -2805,7 +3722,7 @@ mod review_j375_tests {
         let mut tracker = RelayMtuTracker::default();
         assert_eq!(tracker.update(maximum), Some(1392));
         assert_eq!(tracker.update(maximum), None);
-        live.client.connection().close(0_u32.into(), b"done");
+        live.client.close();
         relay.close().await;
         println!(
             "direct MTU=1200, stale relay MTU=1392, final route MTU={final_budget}, unchanged relay limit produces no further refresh"
@@ -2852,7 +3769,8 @@ mod relay_identity_refresh_tests {
             PairSecret::from_private(&[5; 32]).unwrap(),
             9,
             vec![RelaySpec {
-                address: relay.local_addr().unwrap(),
+                address: Some(relay.local_addr().unwrap()),
+                websocket: false,
                 name: "relay.example.org".into(),
             }],
             source,
@@ -2985,7 +3903,7 @@ mod relay_identity_refresh_tests {
         .unwrap();
         let live = Arc::new(Live {
             index: 0,
-            client,
+            client: Session::Quic(Box::new(client)),
             links: RwLock::new(HashMap::new()),
         });
         *write(&shim.active) = Some((live, infraternal_plugin_relay::wire::LinkId(1)));

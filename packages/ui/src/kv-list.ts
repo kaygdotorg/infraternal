@@ -1,7 +1,7 @@
 /**
  * Key/value list: the one way infraternal shows facts (machine details, connection,
- * session, version). Keys sit left, values right; a long value wraps onto more lines, still
- * right-aligned, and is never cut off with an ellipsis (docs/design/TASTE.md §4).
+ * session, version). Keys sit left and can shrink before values; values stay right-aligned and wrap only at spaces or path
+ * separators. A value is never cut off with an ellipsis (docs/design/TASTE.md §4).
  *
  * What a press does (owner, 2026-11-01: "the default action should be contextual; if there's no contextual action, copy it"):
  * - a value with a `press` does that action, and only that: a state you can change from its own row ("Updates")
@@ -68,13 +68,15 @@ export interface KeyValueList {
 
 const DOUBLE_TAP_MS = 320;
 const DOUBLE_TAP_SLOP = 12;
+/** Small facts such as "1 machine" stay together; longer sentences may wrap at their spaces. */
+const SHORT_VALUE_LIMIT = 16;
 /** The fade-out of a value that changes (styles.css, `[data-swapping]`); its new content is written once it is gone. */
 const SWAP_MS = 110;
 
+/** One drawn row and the value button that can be patched when its facts change. */
 interface Entry {
   row: KeyValueRow;
   value: HTMLButtonElement;
-  label: Text;
   meter?: HTMLElement;
   /** Pending content change of a value that is fading out. */
   swap: number | undefined;
@@ -134,7 +136,7 @@ export function createKeyValueList(label: string): KeyValueList {
   const presses = new WeakMap<HTMLElement, (cell: HTMLElement) => void>();
   const removeGestures = installCopyCells(root, (cell) => presses.get(cell));
 
-  const cell = (kind: "key" | "value", text: string, copyText = text, hint?: string): { button: HTMLButtonElement; label: Text } => {
+  const cell = (kind: "key" | "value", text: string, copyText = text, hint?: string): { button: HTMLButtonElement } => {
     const button = document.createElement("button");
     button.type = "button";
     button.className = `ui-kv-cell ui-kv-${kind}`;
@@ -145,8 +147,7 @@ export function createKeyValueList(label: string): KeyValueList {
     // over the cell's edge (copy-feedback.ts), so the cell never changes size.
     const span = document.createElement("span");
     span.className = "ui-kv-text";
-    const label = document.createTextNode(text);
-    span.append(label);
+    span.append(document.createTextNode(text));
     button.append(span);
     if (hint) {
       const sub = document.createElement("span");
@@ -154,18 +155,17 @@ export function createKeyValueList(label: string): KeyValueList {
       sub.textContent = hint;
       button.append(sub);
     }
-    return { button, label };
+    return { button };
   };
 
   let entries: Entry[] = [];
 
   /** Writes what a value shows: its mark, its text, what it copies and what a press does. */
   const paint = (entry: Entry): void => {
-    const { row, value, label: text } = entry;
-    text.data = row.value;
+    const { row, value } = entry;
     value.dataset.copy = row.copy ?? row.value;
     const run = value.querySelector(".ui-kv-text")!;
-    let mark = run.querySelector<HTMLElement>(":scope > .ui-kv-mark");
+    let mark = run.querySelector<HTMLElement>(":scope > .ui-kv-mark") ?? undefined;
     if (row.mark) {
       if (!mark) {
         mark = document.createElement("span");
@@ -174,7 +174,29 @@ export function createKeyValueList(label: string): KeyValueList {
         run.prepend(mark);
       }
       mark.dataset.mark = row.mark;
-    } else mark?.remove();
+    } else {
+      mark?.remove();
+      mark = undefined;
+    }
+    run.toggleAttribute("data-short", [...row.value].length <= SHORT_VALUE_LIMIT);
+    // Keep each word together. Spaces and the explicit opportunities after path separators are the only places where the
+    // browser can wrap a value. This also keeps dots and hyphens inside names such as hostnames and versions.
+    const content: Node[] = mark ? [mark] : [];
+    for (const part of row.value.split(/(\s+)/u)) {
+      if (!part) continue;
+      if (/^\s+$/u.test(part)) {
+        content.push(document.createTextNode(part));
+        continue;
+      }
+      for (const segment of part.split(/(?<=[/\\])/u)) {
+        const token = document.createElement("span");
+        token.className = "ui-kv-token";
+        token.textContent = segment;
+        content.push(token);
+        if (/[/\\]$/u.test(segment)) content.push(document.createElement("wbr"));
+      }
+    }
+    run.replaceChildren(...content);
     if (row.press) {
       value.classList.add("ui-kv-press");
       value.dataset.tip = row.press.tip;
@@ -196,7 +218,7 @@ export function createKeyValueList(label: string): KeyValueList {
     item.setAttribute("role", "listitem");
     const key = cell("key", row.key, row.key, row.hint);
     const value = cell("value", row.value, row.copy ?? row.value);
-    const entry: Entry = { row, value: value.button, label: value.label, swap: undefined };
+    const entry: Entry = { row, value: value.button, swap: undefined };
     paint(entry);
     if (row.wide) {
       item.classList.add("ui-kv-wide");

@@ -281,7 +281,8 @@ async fn node() {
             .relays
             .iter()
             .map(|relay| RelaySpec {
-                address: relay.address,
+                address: Some(relay.address),
+                websocket: false,
                 name: relay.name.clone(),
             })
             .collect(),
