@@ -22,6 +22,9 @@ mod server_update_cli;
 #[cfg(feature = "process-per-user")]
 mod user_host_cli;
 
+/// Whether an installed release set is the one `up` would install now: bytes, type, owner, modes.
+#[cfg(any(test, all(machine_up, target_os = "macos")))]
+mod install_check;
 #[cfg(any(
     feature = "remote",
     feature = "session-payload",
@@ -3413,12 +3416,7 @@ fn run_remote_agent(
                     Some(remote::Failure::Tls) => "TLS",
                     Some(remote::Failure::Upgrade) => "UPGRADE",
                     Some(remote::Failure::AgentLink) => "AGENT-LINK",
-                    Some(
-                        remote::Failure::Refused
-                        | remote::Failure::IdentityMismatch
-                        | remote::Failure::SharedFile,
-                    )
-                    | None => "REFUSED",
+                    _ => "REFUSED",
                 };
                 println!("PREPARE-REFUSED {class}");
             }
@@ -3446,7 +3444,7 @@ fn run_remote_agent(
             std::io::stdin().take(8193).read_to_end(&mut invitation)?;
             infraternal_agent::block_on_io(
                 &runtime,
-                Box::pin(remote::join(&url, &data, &invitation)),
+                Box::pin(remote::join(&url, &data, state.as_deref(), &invitation)),
             )?;
             // A new enrolment must not inherit the previous one's mesh peers or
             // WireGuard key (#265, #325), but a join into another data directory
@@ -3521,14 +3519,7 @@ fn run_remote_agent(
                 "The infraternal agent could not finish.",
                 remote::public_error,
             ),
-            result
-                .as_ref()
-                .err()
-                .and_then(remote::mesh_restore_failure)
-                .map_or(
-                    "Check the server address and that this machine is still enrolled, then run the command again.",
-                    |(_, recovery)| recovery,
-                ),
+            result.as_ref().err().map_or("", remote::public_recovery),
             result
                 .as_ref()
                 .err()
@@ -3537,6 +3528,14 @@ fn run_remote_agent(
                         Exit::NotAllowed
                     }
                     Some(remote::Failure::Dns(_) | remote::Failure::Connect) => Exit::Unreachable,
+                    #[cfg(target_os = "linux")]
+                    Some(remote::Failure::NoLocalAccount) => Exit::NotAllowed,
+                    #[cfg(target_os = "linux")]
+                    Some(
+                        remote::Failure::ManagedPaths
+                        | remote::Failure::JoinPaths
+                        | remote::Failure::UnsafeRuntime,
+                    ) => Exit::Usage,
                     None if remote::mesh_restore_failure(error).is_some() => Exit::NotAllowed,
                     Some(
                         remote::Failure::Refused

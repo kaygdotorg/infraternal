@@ -60,7 +60,7 @@ for (const size of SIZES) for (const theme of THEMES) for (const level of LEVELS
       const spans = [yes, no].map((button) => { const s = button.querySelector<HTMLElement>("span")!; return { text: s.textContent, scroll: s.scrollWidth, client: s.clientWidth }; });
       const byId = (id: string | null): string | undefined => (id ? document.getElementById(id)?.textContent ?? undefined : undefined);
       const probe = document.createElement("span");
-      probe.style.color = "var(--danger)";
+      probe.style.color = "var(--danger-fill)";
       tip.append(probe);
       const danger = getComputedStyle(probe).color;
       probe.remove();
@@ -85,7 +85,7 @@ for (const size of SIZES) for (const theme of THEMES) for (const level of LEVELS
     expect(m.describedBy, "the dialog is described by its effect line").toContain("Revokes its access");
     expect(m.yes.text, "the button is the plain verb").toBe("Remove");
     expect(m.yes.tone, "removal uses the shared danger tone").toBe("danger");
-    expect(m.yes.bg, "removal button wears the danger colour").toBe(m.danger);
+    expect(m.yes.bg, "removal button wears the destructive red fill").toBe(m.danger);
     expect(m.yesLabel).toBe("Remove");
     expect(m.no.text).toBe("Keep");
     expect(m.no.r, "cancel sits beside confirm").toBeLessThanOrEqual(m.yes.l + 1);

@@ -5,13 +5,28 @@
  * edges, a neighbour peeking in at the screen edge) counts as bare canvas; one that starts on its content scrolls the
  * content. Also: a vertical wheel at the end of a page on a window that has neighbours stays with the page, which a last
  * window (nowhere to step) could not show. Production build, 1440×900, window in the middle of the Docs view.
+ *
+ * The behaviour checks run on the live Docs catalog. The grid count is a measurement of one layout, so it runs on a pinned
+ * catalog (owner, 2026-11-29, #652): pages added to `docs/user/` change what lies under the grid's points, and must not
+ * move the number.
  */
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
 
 /** Where the captures go: the external evidence directory, never the checkout. */
 const OUT = tracerEvidencePath("swipe-reach");
+/**
+ * The catalog the grid measures against: the 13 pages of `docs/user/` exactly as the docs build wrote them at `9473ea439`,
+ * the last revision on which the grid's floor held before the catalog grew (#652). `index` is that build's `index.json`,
+ * `fragments` each page's `fragment.html` by slug. To move the pin, build the docs at the new revision (`bun run docs <dir>`),
+ * copy both from it, and measure the floor again.
+ */
+const PINNED = JSON.parse(readFileSync(resolve(import.meta.dirname, "fixtures/docs-reach-catalog.json"), "utf8")) as {
+  index: { pages: Array<{ slug: string }> };
+  fragments: Record<string, string>;
+};
 /** The docs window used: a long page with neighbours on both sides. */
 const MIDDLE = '.ui-window[data-window-id="d-terminal/multiplexer"]';
 
@@ -24,6 +39,16 @@ const api = (page: Page, fn: string, ...args: unknown[]): Promise<unknown> =>
 const stopIndex = async (page: Page): Promise<number> => ((await api(page, "canvasLock")) as { index: number }).index;
 
 test.use({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, colorScheme: "dark" });
+
+/** Answers the app's two docs requests, the index and a page's fragment, from {@link PINNED} instead of the server. */
+async function pinCatalog(page: Page): Promise<void> {
+  await page.route("**/docs/index.json", (route) => route.fulfill({ json: PINNED.index }));
+  await page.route("**/docs/**/fragment.html", (route) => {
+    const slug = decodeURIComponent(new URL(route.request().url()).pathname.slice("/docs/".length, -"/fragment.html".length));
+    const body = PINNED.fragments[slug];
+    return body === undefined ? route.fulfill({ status: 404 }) : route.fulfill({ contentType: "text/html; charset=utf-8", body });
+  });
+}
 
 /** Opens the Docs view and flies to the middle window. */
 async function open(page: Page): Promise<void> {
@@ -103,24 +128,32 @@ test("a sideways swipe on a window's chrome moves the canvas, on its content scr
   await page.screenshot({ path: `${OUT}/reach-middle.png` });
 });
 
-test("grid of 25 pointer positions: how many reach another window by a sideways swipe", async ({ page }) => {
-  test.setTimeout(360_000);
-  await open(page);
-  let reached = 0;
-  const rows: string[] = [];
-  for (let r = 0; r < 5; r++) {
-    let line = "";
-    for (let c = 0; c < 5; c++) {
-      const ok = await reaches(page, 72 + c * 324, 72 + r * 189);
-      reached += ok ? 1 : 0;
-      line += ok ? "X" : ".";
+// A page's service worker would answer the docs requests itself, past the pinned routes.
+test.describe("on the pinned Docs catalog", () => {
+  test.use({ serviceWorkers: "block" });
+
+  test("grid of 25 pointer positions: how many reach another window by a sideways swipe", async ({ page }) => {
+    test.setTimeout(360_000);
+    await pinCatalog(page);
+    await open(page);
+    // One window per pinned page: proof that the numbers below are measured on the pinned catalog and not on the server's.
+    expect(((await api(page, "canvasLock")) as { stops: number }).stops, "the Docs view holds the pinned catalog").toBe(PINNED.index.pages.length);
+    let reached = 0;
+    const rows: string[] = [];
+    for (let r = 0; r < 5; r++) {
+      let line = "";
+      for (let c = 0; c < 5; c++) {
+        const ok = await reaches(page, 72 + c * 324, 72 + r * 189);
+        reached += ok ? 1 : 0;
+        line += ok ? "X" : ".";
+      }
+      rows.push(line);
     }
-    rows.push(line);
-  }
-  console.log(`REACH ${reached}/25\n${rows.join("\n")}`);
-  // The grid has no point inside the 16 px edge bands and few on the header, so it cannot show the chrome change; the first test pins
-  // those. The grid is a measurement: it must not fall below the 12 of 25 measured before chrome counted (the top row and the right).
-  expect(reached, "no fewer of the screen's grid points reach another window than the 12 of 25 measured before chrome counted").toBeGreaterThanOrEqual(12);
+    console.log(`REACH ${reached}/25\n${rows.join("\n")}`);
+    // The grid has no point inside the 16 px edge bands and few on the header, so it cannot show the chrome change; the first test pins
+    // those. The grid is a measurement: it must not fall below the 12 of 25 measured before chrome counted (the top row and the right).
+    expect(reached, "no fewer of the screen's grid points reach another window than the 12 of 25 measured before chrome counted").toBeGreaterThanOrEqual(12);
+  });
 });
 
 test("a vertical wheel at the end of a page with neighbours stays with the page", async ({ page }) => {

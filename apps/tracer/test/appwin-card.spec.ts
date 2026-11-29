@@ -14,6 +14,7 @@
  */
 import { expect, test, type Page } from "playwright/test";
 import { requireFixtureH264 } from "./appwin/codec-support";
+import { tracerEvidencePath } from "./evidence-path";
 
 test.beforeAll(() => {
   test.skip(process.env.TRACER_DOUBLE_APPWIN !== "1", "needs TRACER_DOUBLE_APPWIN=1 (the app-window double)");
@@ -211,6 +212,94 @@ test("the header's actions are the shared pill, level with the title pill", asyn
 
 test.describe("on a phone", () => {
   test.use({ viewport: { width: 393, height: 852 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+  /** A card at the phone's width limit cannot grow offscreen, but stays resizable inward. */
+  test("a full-width stream stops at the screen edge and still shrinks from a corner grip", async ({ page }) => {
+    await openCanvas(page);
+    await openApp(page);
+    const card = appWindow(page);
+    const viewportWidth = await page.evaluate(() => window.visualViewport?.width ?? window.innerWidth);
+    const initial = (await card.boundingBox())!;
+    expect(initial.width).toBeLessThan(viewportWidth * 0.95);
+
+    const headerPoint = await card.evaluate((root) => {
+      // A selected phone window lends its pill and Close to the phone dock (#611), so either may be absent from the header;
+      // the hold area is whatever of the header is left between them.
+      const header = root.querySelector<HTMLElement>(".ui-window-head")!.getBoundingClientRect();
+      const pill = root.querySelector<HTMLElement>(".ui-window-head .ui-window-pill")?.getBoundingClientRect();
+      const actions = root.querySelector<HTMLElement>(".ui-window-head .ui-window-actions")?.getBoundingClientRect();
+      const left = pill && pill.width > 0 ? pill.right : header.left + 8;
+      const right = actions && actions.width > 0 ? actions.left : header.right - 8;
+      return right - left >= 8 ? { x: (left + right) / 2, y: header.top + header.height / 2 } : null;
+    });
+    expect(headerPoint, "the phone header needs a reachable hold area for resize mode").not.toBeNull();
+    const input = await page.context().newCDPSession(page);
+    const touch = (type: "touchStart" | "touchMove" | "touchEnd", x = 0, y = 0) =>
+      input.send("Input.dispatchTouchEvent", {
+        type,
+        touchPoints: type === "touchEnd" ? [] : [{ x, y, id: 1 }],
+      });
+    await touch("touchStart", headerPoint!.x, headerPoint!.y);
+    // sleep: allow the shared 450 ms press-and-hold to reveal the resize grips.
+    await page.waitForTimeout(650);
+    await expect(card).toHaveAttribute("data-resize", "touch");
+    await touch("touchEnd");
+
+    const expandGrip = (await card.locator('.ui-window-resize[data-edge="se"]').boundingBox())!;
+    const expandStart = { x: expandGrip.x + expandGrip.width / 2, y: expandGrip.y + expandGrip.height / 2 };
+    await touch("touchStart", expandStart.x, expandStart.y);
+    await touch("touchMove", expandStart.x + 160, expandStart.y + 90);
+    await touch("touchEnd");
+    const expanded = (await card.boundingBox())!;
+    expect(expanded.width).toBeGreaterThan(initial.width + 1);
+    expect(Math.abs(expanded.x + expanded.width - viewportWidth)).toBeLessThanOrEqual(2);
+
+    const outwardGrip = (await card.locator('.ui-window-resize[data-edge="se"]').boundingBox())!;
+    const outwardStart = { x: outwardGrip.x + outwardGrip.width / 2, y: outwardGrip.y + outwardGrip.height / 2 };
+    await touch("touchStart", outwardStart.x, outwardStart.y);
+    await touch("touchMove", outwardStart.x + 64, outwardStart.y + 40);
+    await touch("touchEnd");
+    const atLimit = (await card.boundingBox())!;
+    expect(atLimit.width).toBeLessThanOrEqual(expanded.width + 1);
+    expect(atLimit.x).toBeGreaterThanOrEqual(0);
+    expect(Math.abs(atLimit.x + atLimit.width - viewportWidth)).toBeLessThanOrEqual(2);
+    await page.screenshot({ path: tracerEvidencePath("j1342-app-window-phone-at-width-limit.png") });
+
+    const beforeShrink = atLimit;
+    const inwardGrip = (await card.locator('.ui-window-resize[data-edge="se"]').boundingBox())!;
+    const inwardStart = { x: inwardGrip.x + inwardGrip.width / 2, y: inwardGrip.y + inwardGrip.height / 2 };
+    await touch("touchStart", inwardStart.x, inwardStart.y);
+    await touch("touchMove", inwardStart.x - 64, inwardStart.y - 40);
+    await touch("touchEnd");
+    await expect.poll(async () => (await card.boundingBox())!.width).toBeLessThan(beforeShrink.width - 16);
+    const afterShrink = (await card.boundingBox())!;
+    expect(Math.abs(afterShrink.x - atLimit.x)).toBeLessThanOrEqual(1);
+    expect(afterShrink.x).toBeGreaterThanOrEqual(0);
+    expect(afterShrink.x + afterShrink.width).toBeLessThanOrEqual(viewportWidth + 1);
+    await expect(stage(page)).toHaveAttribute("data-picture", "live");
+    await page.screenshot({ path: tracerEvidencePath("j1342-app-window-phone-resized.png") });
+    const fitted = await stage(page).evaluate((element) => {
+      const canvas = element.querySelector<HTMLCanvasElement>("canvas")!;
+      const box = element.getBoundingClientRect();
+      const surface = canvas.getBoundingClientRect();
+      return {
+        objectFit: getComputedStyle(canvas).objectFit,
+        frameWidth: box.width,
+        frameHeight: box.height,
+        surfaceWidth: surface.width,
+        surfaceHeight: surface.height,
+        sourceWidth: canvas.width,
+        sourceHeight: canvas.height,
+      };
+    });
+    // A hand-sized phone card may not match the app's aspect; contain keeps its live picture undistorted inside the frame.
+    expect(fitted.objectFit).toBe("contain");
+    expect(fitted.surfaceWidth).toBeCloseTo(fitted.frameWidth, 1);
+    expect(fitted.surfaceHeight).toBeCloseTo(fitted.frameHeight, 1);
+    expect(fitted.sourceWidth).toBeGreaterThan(0);
+    expect(fitted.sourceHeight).toBeGreaterThan(0);
+    await input.detach();
+  });
+
   test("the phone card keeps Close level with the app window's machine pill", async ({ page }) => {
     await openCanvas(page);
     await openApp(page);

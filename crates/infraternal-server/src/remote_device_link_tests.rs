@@ -74,6 +74,9 @@ async fn request_from(
 /// and what the tests need to reach into.
 struct DeviceServer {
     app: Router,
+    /// Bind explicit plugin fixtures to the same runtime as the HTTPS route.
+    #[cfg(feature = "mesh")]
+    hosts: RemoteHosts,
     auth: Auth,
     pool: SqlitePool,
     store: EnrollmentStore,
@@ -111,12 +114,13 @@ async fn device_server() -> DeviceServer {
     let session = session(&pool).await;
     let material = crate::ca::tests::test_material();
     let leaf = crate::server_leaf::issue(&material, "localhost", None, unix_now() - 3600).unwrap();
+    let hosts = RemoteHosts::default();
     let listeners = RemoteListeners::start(
         "127.0.0.1:0".parse().unwrap(),
         &leaf,
         std::slice::from_ref(material.issuer()),
         store.clone(),
-        RemoteHosts::default(),
+        hosts.clone(),
     )
     .await
     .unwrap();
@@ -137,15 +141,18 @@ async fn device_server() -> DeviceServer {
             endpoint: endpoint.clone(),
         },
     );
-    let app = crate::auth::router_with_invitation_issuer(auth.clone(), Some(issuer)).merge(
-        router_with_store(
+    let app = crate::auth::router_with_invitation_issuer(auth.clone(), Some(issuer))
+        .merge(router_with_store(
             auth.clone(),
             pool.clone(),
             store.clone(),
             source.clone(),
             endpoint,
-        ),
-    );
+        ))
+        .merge(crate::remote_agent_http::router(
+            hosts.clone(),
+            store.clone(),
+        ));
     source
         .unlock_from(&Administrator(material.clone()))
         .unwrap();
@@ -167,6 +174,8 @@ async fn device_server() -> DeviceServer {
     });
     DeviceServer {
         app,
+        #[cfg(feature = "mesh")]
+        hosts,
         auth,
         pool,
         store,
@@ -253,6 +262,175 @@ impl DeviceServer {
             .unwrap();
         (joined, started.elapsed())
     }
+
+    /// Verify the public HTTPS hop, then open its dedicated device WebSocket.
+    async fn device_carrier(
+        &self,
+    ) -> infraternal_agent::remote_websocket::WebSocketCarrier<
+        tokio_openssl::SslStream<tokio::net::TcpStream>,
+    > {
+        use infraternal_agent::remote_websocket::{WebSocketCarrier, carrier_config};
+        use openssl::ssl::{SslConnector, SslMethod};
+        let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+        connector
+            .cert_store_mut()
+            .add_cert(self.material.issuer().clone())
+            .unwrap();
+        let tls = connector
+            .build()
+            .configure()
+            .unwrap()
+            .into_ssl("localhost")
+            .unwrap();
+        let tcp = tokio::net::TcpStream::connect(self.https).await.unwrap();
+        let mut stream = tokio_openssl::SslStream::new(tls, tcp).unwrap();
+        std::pin::Pin::new(&mut stream).connect().await.unwrap();
+        let route = format!("wss://localhost:{}/remote/device", self.https.port());
+        let (socket, _) =
+            tokio_tungstenite::client_async_with_config(route, stream, Some(carrier_config()))
+                .await
+                .unwrap();
+        WebSocketCarrier::new(socket)
+    }
+
+    /// Revoke the device using the production retirement fence and time its commit.
+    async fn retire_device(&self, device: Uuid) -> Instant {
+        let mut transaction = self.pool.begin().await.unwrap();
+        sqlx::query("UPDATE remote_hosts SET revoked_at=? WHERE id=?")
+            .bind(unix_now())
+            .bind(device.as_bytes().as_slice())
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        self.store
+            .commit_device_retirement(transaction, device)
+            .await
+            .unwrap();
+        started
+    }
+}
+
+/// HTTPS replaces the QUIC lease and closes when the admitted device is revoked.
+#[tokio::test]
+async fn a_device_uses_the_https_control_carrier() {
+    use infraternal_link::device_stream::{DeviceStream, admission_close_code};
+
+    let server = device_server().await;
+    let (joined, _) = server.joined_device().await;
+    let endpoint = device_endpoint(&joined);
+    let floor = ServerLeafFloor::default();
+    let address = joined.quic_address().await.unwrap();
+    let mut native = open_link(&endpoint, address, &floor).await.unwrap();
+    let unsupported = infraternal_link::device_stream::DeviceStream::connect_mesh(
+        server.device_carrier().await,
+        &joined,
+        &floor,
+        DEVICE,
+    )
+    .await;
+    assert!(unsupported.is_err());
+    native.ping().await.unwrap();
+    let mut web = infraternal_link::device_stream::DeviceStream::connect(
+        server.device_carrier().await,
+        &joined,
+        &floor,
+        DEVICE,
+    )
+    .await
+    .unwrap();
+    web.ping().await.unwrap();
+    assert_eq!(close_code(&native).await, Some(REPLACED.into()));
+    assert!(server.listeners.diagnostic_devices.holds(joined.host_id));
+    server.retire_device(joined.host_id).await;
+    let close = tokio::time::timeout(Duration::from_secs(1), web.wait_for_close()).await;
+    assert_eq!(u32::from(close.unwrap().unwrap()), REVOKED);
+    assert!(!server.listeners.diagnostic_devices.holds(joined.host_id));
+    let refused =
+        DeviceStream::connect_mesh(server.device_carrier().await, &joined, &floor, DEVICE)
+            .await
+            .err()
+            .expect("a revoked device cannot reattach");
+    assert_eq!(admission_close_code(&refused).map(u32::from), Some(REVOKED));
+}
+
+/// Supplies one coordinator operation plus a deliberately out-of-scope control call.
+#[cfg(feature = "mesh")]
+struct DeviceMeshFixture {
+    /// Captures the admitted UUID and whether each request was allowed.
+    result: tokio::sync::mpsc::Sender<(String, bool, bool)>,
+}
+
+#[cfg(feature = "mesh")]
+impl infraternal_plugin_api::Plugin for DeviceMeshFixture {
+    /// Recognize the fixture as the mesh lifecycle entry.
+    fn descriptor(&self) -> &'static infraternal_plugin_api::PluginDescriptor {
+        &infraternal_plugin_mesh::descriptor::DESCRIPTOR
+    }
+
+    /// Exercise the scoped node channel without a host actor or browser session.
+    fn node_connected(
+        &self,
+        channel: Arc<dyn infraternal_plugin_api::node_channel::NodeChannel>,
+    ) -> Option<infraternal_plugin_api::Operation<'static, ()>> {
+        let result = self.result.clone();
+        Some(Box::pin(async move {
+            let refused = channel
+                .call("host.facts.read", b"{}".to_vec())
+                .await
+                .is_err();
+            let configured = channel
+                .call("mesh.configure", br#"{"fixture":true}"#.to_vec())
+                .await
+                .is_ok_and(|reply| reply == br#"{"applied":true}"#);
+            let _ = result
+                .send((channel.id().to_owned(), refused, configured))
+                .await;
+        }))
+    }
+
+    /// This fixture accepts no generic socket work.
+    fn run(
+        &self,
+        _: Arc<dyn infraternal_plugin_api::SocketHost>,
+        _: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+        _: infraternal_plugin_api::ReplySender,
+        _: infraternal_plugin_api::SubscriptionRegistry,
+    ) -> infraternal_plugin_api::Operation<'static, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Carry a mesh-only instruction to the enrolled device and return its acknowledgement.
+#[cfg(feature = "mesh")]
+#[tokio::test]
+async fn a_device_negotiates_only_the_mesh_coordinator() {
+    use infraternal_link::device_stream::{DeviceMeshAction, DeviceStream};
+    let server = device_server().await;
+    let (joined, _) = server.joined_device().await;
+    let (result, mut observed) = tokio::sync::mpsc::channel(1);
+    let plugins =
+        crate::plugins::PluginRuntime::new(vec![Arc::new(DeviceMeshFixture { result })], "server");
+    server.hosts.bind_plugins(&plugins).await.unwrap();
+    let mut link = DeviceStream::connect_mesh(
+        server.device_carrier().await,
+        &joined,
+        &ServerLeafFloor::default(),
+        DEVICE,
+    )
+    .await
+    .unwrap();
+    let finished = link.run_mesh(|action, input| async move {
+        assert_eq!(action, DeviceMeshAction::Configure);
+        assert_eq!(input, br#"{"fixture":true}"#);
+        Some(br#"{"applied":true}"#.to_vec())
+    });
+    let close = tokio::time::timeout(Duration::from_secs(2), finished).await;
+    assert_eq!(u32::from(close.unwrap().unwrap()), UNAVAILABLE);
+    assert_eq!(
+        observed.try_recv(),
+        Ok((joined.host_id.to_string(), true, true))
+    );
 }
 
 /// A QUIC client endpoint for `joined`'s identity, trusting only its CA.
@@ -568,19 +746,7 @@ async fn removing_a_device_closes_its_link_at_once() {
 
     // The removal's own commit path (`retire_device`): revoke the row, then
     // commit through the revocation fence.
-    let mut transaction = server.pool.begin().await.unwrap();
-    sqlx::query("UPDATE remote_hosts SET revoked_at=? WHERE id=?")
-        .bind(unix_now())
-        .bind(joined.host_id.as_bytes().as_slice())
-        .execute(&mut *transaction)
-        .await
-        .unwrap();
-    let removed = Instant::now();
-    server
-        .store
-        .commit_device_retirement(transaction, joined.host_id)
-        .await
-        .unwrap();
+    let removed = server.retire_device(joined.host_id).await;
     assert_eq!(close_code(&link).await, Some(REVOKED.into()));
     let latency = removed.elapsed();
     assert!(latency < Duration::from_secs(1), "closed in {latency:?}");

@@ -1284,7 +1284,9 @@ async fn remote_cli_enrollment_and_browser_terminal_443_through_tls_http2_proxy(
     .await;
 }
 
-/// Exercise enrollment and a real PTY through a chosen public app-listener port.
+/// Exercise standalone rootless enrollment, an explicit runtime path and a real PTY
+/// through a chosen public app-listener port. This flow begins without an SSH
+/// installer owner marker and must be able to restart from the saved identity.
 // Keep the complete cross-process proof together so its ordering remains auditable.
 async fn remote_cli_enrollment_and_browser_terminal_at(
     binary: &Path,
@@ -1333,9 +1335,6 @@ async fn remote_cli_enrollment_and_browser_terminal_at(
         format!("https://localhost:{}", address.port())
     };
     let host = uuid::Uuid::new_v4();
-    let owner_marker = directory.0.join(".bootstrap-owner");
-    std::fs::write(&owner_marker, format!("{}\n", host.simple())).unwrap();
-    std::fs::set_permissions(&owner_marker, std::fs::Permissions::from_mode(0o600)).unwrap();
     let data = directory.0.join("data");
     let expected_key_digest = prepare_pending_join_key(&data);
     let invitation = invitation(address, &root, &origin, &cookie, host, expected_key_digest).await;

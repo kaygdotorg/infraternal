@@ -1,0 +1,27 @@
+# Code-signing identity of this process and of a local socket peer (D203 C2, #615).
+# A crate of its own so the desktop helper and capture checks can use it without
+# the shim's native terminal build; the shim re-exports it as `code_identity`.
+[package]
+name = "infraternal-code-identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The Security framework calls need `unsafe` at one audited FFI boundary (lib.rs),
+# so this crate repeats the workspace Clippy policy with unsafe denied, not forbidden.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+# D351: review behaviour and cohesion instead of item line and argument counts.
+too_many_lines = "allow"
+too_many_arguments = "allow"
+unwrap_used = "deny"
+expect_used = "deny"
+
+# Only macOS has code signatures to read; elsewhere the crate is empty.
+[target.'cfg(target_os = "macos")'.dependencies]
+nix.workspace = true
+security-framework = "3.7.0"
+core-foundation = "0.10.1"

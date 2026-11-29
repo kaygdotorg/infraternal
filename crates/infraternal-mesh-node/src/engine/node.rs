@@ -530,10 +530,26 @@ impl<H: NodeHost> Node<H> {
     /// # Errors
     /// Refuses unsafe state, an unreadable node key or failed utun/device startup.
     pub fn restore(state_directory: &Path, enrolment: Option<&Enrolment>) -> io::Result<Self> {
+        Self::restore_with_open(state_directory, enrolment, H::open_tunnel)
+    }
+
+    /// Restore using a tunnel owned by this particular platform provider.
+    ///
+    /// A Network Extension already owns its packet flow. Passing its opener
+    /// here keeps the flow scoped to the instance and avoids a global lookup.
+    /// The opener is called only when durable state asks for a live tunnel.
+    /// # Errors
+    /// As for [`Self::restore`], including a failed platform opener.
+    pub fn restore_with_open(
+        state_directory: &Path,
+        enrolment: Option<&Enrolment>,
+        open: impl FnOnce() -> io::Result<H::OpenTunnel>,
+    ) -> io::Result<Self> {
         H::prepare_restore(state_directory, enrolment)?;
         #[cfg(feature = "mesh-dns")]
         H::clear_dns()?;
         let path = H::public_state_path(state_directory);
+        let store = H::Store::open(state_directory)?;
         let (state, rotate) = match H::Store::load_public(&path)? {
             Some(saved) => reconcile(saved, enrolment),
             None => (
@@ -544,7 +560,6 @@ impl<H: NodeHost> Node<H> {
                 false,
             ),
         };
-        let store = H::Store::open(state_directory)?;
         if rotate {
             tracing::warn!(
                 "Mesh state is not bound to this enrolment; discarding its peers and starting with a new WireGuard key"
@@ -578,7 +593,7 @@ impl<H: NodeHost> Node<H> {
             },
         };
         if node.enabled() {
-            node.up()?;
+            node.up_with_open(open)?;
         } else {
             node.persist(false, None, BTreeSet::new(), None)?;
         }
@@ -644,6 +659,19 @@ impl<H: NodeHost> Node<H> {
     /// # Errors
     /// Refuses a non-root caller, a missing state directory or any failed utun, UDP bind or state update.
     pub fn up(&mut self) -> io::Result<crate::dataplane::Identity> {
+        self.up_with_open(H::open_tunnel)
+    }
+
+    /// Start with the given platform tunnel while preserving the durable startup transaction.
+    ///
+    /// The opener runs after the key and accepted authority have been checked.
+    /// If the node is already active it returns the current identity.
+    /// # Errors
+    /// As for [`Self::up`], including a failed platform opener.
+    pub fn up_with_open(
+        &mut self,
+        open: impl FnOnce() -> io::Result<H::OpenTunnel>,
+    ) -> io::Result<crate::dataplane::Identity> {
         if !self.state.enabled && self.state.worker.is_some() {
             self.down()?;
         }
@@ -698,7 +726,7 @@ impl<H: NodeHost> Node<H> {
                 config.local_key = Some(public_key);
             }
         }
-        let open = H::open_tunnel()?;
+        let open = open()?;
         let desired_routes = self
             .state
             .config
@@ -1170,6 +1198,11 @@ impl<H: NodeHost> Node<H> {
     pub fn relay_private_key(&self) -> io::Result<Zeroizing<Vec<u8>>> {
         let store = self.state.store.as_ref().ok_or(io::ErrorKind::NotFound)?;
         store.load_private()?.ok_or(io::ErrorKind::NotFound.into())
+    }
+
+    /// Forget an incomplete update from the previous authenticated control stream.
+    pub fn discard_pending_snapshot(&mut self) {
+        self.state.pending = None;
     }
 
     /// Apply only a complete, authenticated configuration revision and persist its public intent.

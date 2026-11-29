@@ -1,4 +1,4 @@
-//! Admits D168 host links that arrive through the app listener's WebSocket [168,196], #291, #559.
+//! Admits host and device links through the app listener's WebSocket.
 //!
 //! `/remote/agent` upgrades to a WebSocket and then runs the server side of
 //! the leg-B mutual TLS session inside it, with the acceptor the QUIC and
@@ -9,7 +9,8 @@
 //! durable ledger admission as a TCP/TLS link, and the link runs as one.
 //!
 //! The recovery ALPN is not accepted here: certificate recovery uses the
-//! server's own port only.
+//! server's own port only. An enrolled device uses `/remote/device` and its
+//! separate authority ledger and link registry (#580).
 
 use crate::{
     enrollment::EnrollmentStore, remote_guard::AuthorityGuard, remote_runtime::RemoteHosts,
@@ -169,14 +170,19 @@ struct Api {
     sources: Arc<crate::remote_admission::SourceSlots>,
 }
 
-fn trace_test_phase<T>(phase: &'static str, result: io::Result<T>) -> io::Result<T> {
+/// Record the refusing stage using only fixed text and the error kind. These
+/// errors can come from unauthenticated clients and must never print credentials.
+fn admission_phase<T>(phase: &'static str, result: io::Result<T>) -> io::Result<T> {
     #[cfg(test)]
-    match &result {
-        Ok(_) => eprintln!("remote agent HTTPS phase={phase} complete"),
-        Err(error) => eprintln!("remote agent HTTPS phase={phase} error={error:?}"),
+    if result.is_ok() {
+        eprintln!("Infraternal agent HTTPS link completed {phase}");
     }
-    let _ = phase;
-    result
+    result.inspect_err(|error| {
+        eprintln!(
+            "Infraternal agent HTTPS link refused during {phase} ({:?})",
+            error.kind()
+        );
+    })
 }
 
 /// Add the agent path only when D168 enrollment is configured for this runtime.
@@ -184,6 +190,7 @@ fn trace_test_phase<T>(phase: &'static str, result: io::Result<T>) -> io::Result
 pub(crate) fn router(hosts: RemoteHosts, store: EnrollmentStore) -> Router {
     Router::new()
         .route("/remote/agent", get(upgrade))
+        .route("/remote/device", get(upgrade_device))
         .with_state(Api {
             hosts,
             store,
@@ -195,7 +202,26 @@ pub(crate) fn router(hosts: RemoteHosts, store: EnrollmentStore) -> Router {
 /// Accept the WebSocket upgrade by hand so the socket starts under a
 /// [`ProofBudget`]. The infraternal agent connects over HTTP/1.1 only, so
 /// this checks exactly the RFC 6455 opening handshake and answers 101.
-async fn upgrade(State(api): State<Api>, mut request: Request) -> Response {
+fn upgrade(State(api): State<Api>, request: Request) -> std::future::Ready<Response> {
+    std::future::ready(upgrade_carrier(api, request, AdmissionKind::Host))
+}
+
+/// Select the device-only ledger for this upgrade before accepting credentials.
+fn upgrade_device(State(api): State<Api>, request: Request) -> std::future::Ready<Response> {
+    std::future::ready(upgrade_carrier(api, request, AdmissionKind::Device))
+}
+
+/// Which ledger is allowed to authorize the authenticated carrier.
+#[derive(Clone, Copy)]
+enum AdmissionKind {
+    /// A regular infraternal agent.
+    Host,
+    /// A mobile device that can serve mesh control only.
+    Device,
+}
+
+/// Bound the unauthenticated upgrade work for either kind of dial.
+fn upgrade_carrier(api: Api, mut request: Request, kind: AdmissionKind) -> Response {
     let address = client_address(&request);
     let Some(accept) = websocket_accept(request.headers()) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -220,8 +246,12 @@ async fn upgrade(State(api): State<Api>, mut request: Request) -> Response {
         let (budgeted, lift) = ProofBudget::new(TokioIo::new(upgraded), PROOF_READ_BUDGET);
         let socket =
             WebSocketStream::from_raw_socket(budgeted, Role::Server, Some(carrier_config())).await;
-        if let Err(error) = admit(socket, lift, api, address, source, permit).await {
-            eprintln!("Infraternal agent HTTPS link ended ({:?})", error.kind());
+        let device = matches!(kind, AdmissionKind::Device);
+        // The host path reports each admission phase itself; a device link's end is reported here.
+        if let Err(error) = admit(socket, lift, api, address, source, permit, kind).await
+            && device
+        {
+            eprintln!("Infraternal HTTPS link ended ({:?})", error.kind());
         }
     });
     upgrade_response(accept)
@@ -276,6 +306,25 @@ pub(crate) fn websocket_accept(headers: &HeaderMap) -> Option<HeaderValue> {
     HeaderValue::from_str(&derive_accept_key(key.as_bytes())).ok()
 }
 
+/// Refuse HTTPS admission before the handshake if the server has no current TLS acceptor.
+fn require_acceptor<T>(acceptor: Option<T>) -> io::Result<T> {
+    admission_phase(
+        "server TLS setup",
+        acceptor.ok_or_else(|| io::ErrorKind::NotConnected.into()),
+    )
+}
+
+/// Bound the ledger lookup. Only a completed ledger refusal can indicate retirement.
+async fn ledger_lookup<T>(
+    lookup: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<io::Result<T>> {
+    const PHASE: &str = "enrolled certificate lookup";
+    match tokio::time::timeout(HANDSHAKE, lookup).await {
+        Ok(result) => Ok(admission_phase(PHASE, result)),
+        Err(_) => admission_phase(PHASE, Err(io::ErrorKind::TimedOut.into())),
+    }
+}
+
 /// Run leg-B TLS inside the upgraded socket, admit the verified host
 /// certificate and its protocol Hello, then hand the link to the host
 /// registry. Handshake capacity returns once the Hello is validated; the
@@ -287,27 +336,59 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     address: IpAddr,
     source: OwnedSemaphorePermit,
     permit: OwnedSemaphorePermit,
+    kind: AdmissionKind,
 ) -> io::Result<()> {
     // The acceptor current now, as on the TCP listener: a rotated leaf
     // applies from the next handshake (#559). Before the listeners start
     // there is no leaf to serve, so nothing can be admitted.
-    let tls = api
-        .hosts
-        .current_acceptor()
-        .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
-    let connection = trace_test_phase(
-        "tls",
+    let tls = require_acceptor(api.hosts.current_acceptor())?;
+    let connection = admission_phase(
+        "mutual TLS",
         remote_tls::accept_over(WebSocketCarrier::new(socket).into_carrier(), &tls).await,
     )?;
-    let authority = match trace_test_phase(
-        "host-ledger",
-        tokio::time::timeout(
-            HANDSHAKE,
-            AuthorityGuard::admit_transport(api.store.clone(), connection.peer_fingerprint),
+    if matches!(kind, AdmissionKind::Device) {
+        let links = api
+            .hosts
+            .device_links()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let authority =
+            match crate::remote_device_link::admit_within(&api.store, &connection.peer_fingerprint)
+                .await
+            {
+                Ok(authority) => authority,
+                Err(reason) => {
+                    crate::remote_device_link::send_stream_close(
+                        &connection.channel,
+                        reason.close_code(),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            };
+        let mesh = api
+            .hosts
+            .device_mesh_runtime()
+            .await
+            .filter(crate::plugins::PluginRuntime::device_mesh_available)
+            .map(|runtime| crate::remote_device_mesh::DeviceMeshContext { runtime, address });
+        lift.lift();
+        return crate::remote_device_link::serve_stream(
+            &connection.channel,
+            authority,
+            connection.peer_fingerprint,
+            api.store,
+            links,
+            (source, permit),
+            mesh,
         )
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
-    ) {
+        .await;
+    }
+    let ledger = ledger_lookup(AuthorityGuard::admit_transport(
+        api.store.clone(),
+        connection.peer_fingerprint,
+    ))
+    .await?;
+    let authority = match ledger {
         Ok(authority) => authority,
         Err(error) => {
             if crate::remote_accept::retired(&api.store, &connection.peer_fingerprint).await {
@@ -318,15 +399,15 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     };
     // The peer holds an enrolled host key: from here it may send full frames.
     lift.lift();
-    let link = trace_test_phase(
-        "protocol-greeting",
+    let link = admission_phase(
+        "host greeting",
         crate::remote_link::RemoteLink::tcp_admitted(connection.channel, None).await,
     )?;
     // Proof and Hello are validated. Cleanup has its own bounded per-host
     // lane, so neither its queue nor its durable receipt may hold handshake slots.
     drop((source, permit));
-    trace_test_phase(
-        "host-admission",
+    admission_phase(
+        "host registration",
         api.hosts
             .admit_observed(authority, link, Some(address))
             .await,
@@ -348,6 +429,29 @@ pub(crate) mod tests {
     use openssl::x509::X509;
     use std::net::SocketAddr;
     use uuid::Uuid;
+
+    /// A listener without a TLS acceptor refuses before starting mutual TLS.
+    #[test]
+    fn missing_https_tls_acceptor_is_not_connected() {
+        let error = require_acceptor::<()>(None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    }
+
+    /// A ledger deadline is distinct from an enrollment refusal or retirement lookup.
+    #[tokio::test(start_paused = true)]
+    async fn https_ledger_deadline_is_timed_out() {
+        let timeout = ledger_lookup(std::future::pending::<io::Result<()>>())
+            .await
+            .unwrap_err();
+        assert_eq!(timeout.kind(), io::ErrorKind::TimedOut);
+        let refusal = ledger_lookup(std::future::ready(Err::<(), _>(
+            io::ErrorKind::PermissionDenied.into(),
+        )))
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(refusal.kind(), io::ErrorKind::PermissionDenied);
+    }
 
     /// A `/remote/agent` route on plain loopback HTTP (as behind a reverse
     /// proxy) whose inner TLS uses the acceptor of real leg-B listeners.

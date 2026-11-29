@@ -1239,7 +1239,7 @@ stage="$base/.bootstrap-lock"
     ) -> Result<(), Failure> {
         if !self.session.setup_steps() {
             release.await.map_err(|_| {
-                Failure::install("Host provisioning stopped before terminal proof.")
+                Failure::install("Host setup stopped before the terminal could be checked.")
             })?;
             return self.commit_with_timeout(timeout).await;
         }

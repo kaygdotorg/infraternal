@@ -2276,6 +2276,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "infraternal-code-identity"
+version = "0.1.0"
+dependencies = [
+ "core-foundation",
+ "nix 0.32.0",
+ "security-framework",
+]
+
+[[package]]
 name = "infraternal-db"
 version = "0.1.0"
 dependencies = [
@@ -2409,6 +2418,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "infraternal-agent",
+ "infraternal-code-identity",
  "infraternal-plugin-api",
  "infraternal-plugin-remote",
  "infraternal-protocol",
@@ -2654,12 +2664,11 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "clap",
- "core-foundation",
+ "infraternal-code-identity",
  "infraternal-test-support",
  "libghostty-vt",
  "nix 0.32.0",
  "openssl",
- "security-framework",
  "tokio",
  "vt100",
  "vte",
@@ -2703,11 +2712,15 @@ dependencies = [
  "base64 0.23.1",
  "infraternal-link",
  "infraternal-mesh-node",
+ "infraternal-plugin-api",
+ "infraternal-protocol",
+ "openssl",
  "quinn",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "uniffi",
  "uuid",
 ]

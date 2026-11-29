@@ -125,7 +125,7 @@ fn hash(path: &Path, identity: Identity) -> Result<Arc<str>, Failure> {
 /// Error for a file replaced or edited while it was being hashed.
 fn changed() -> Failure {
     Failure::install(
-        "The static infraternal binary changed while being read. Retry host provisioning.",
+        "The infraternal program changed while it was being read. Retry adding this host.",
     )
 }
 

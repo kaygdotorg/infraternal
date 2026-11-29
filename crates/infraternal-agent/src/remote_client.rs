@@ -303,15 +303,26 @@ async fn run_inner(
     // credentials temporarily prevent another connection attempt.
     #[cfg(target_os = "linux")]
     let lifetime = Mutex::new(None::<std::sync::Arc<std::fs::File>>);
+    let startup_notes =
+        supervisor::LinkNotes::with_summary("Infraternal agent local runtime", "startup failures");
     // The retry loop owns large QUIC/TLS state; keep that frame off the caller's stack.
     Box::pin(supervisor::run(|connected| {
         let service = &service;
+        let startup_notes = &startup_notes;
         #[cfg(target_os = "linux")]
         let lifetime = &lifetime;
         let state = state.clone();
         #[cfg(any(test, feature = "native-streams"))]
         let supplied = supplied.clone();
         async move {
+            let report_startup = |error: &io::Error| {
+                if let Some(line) = startup_notes.note(tokio::time::Instant::now(), || {
+                    let managed = cfg!(target_os = "linux") && installation.is_some();
+                    startup_advice(error.kind(), managed).to_owned()
+                }) {
+                    eprintln!("{line}");
+                }
+            };
             // Host time is only a hint: try recovery early when it calls a leaf
             // expired, but still let ordinary mTLS and the server's clock decide.
             if let Some(renewal) = renewal {
@@ -339,11 +350,13 @@ async fn run_inner(
                 )?;
             }
             #[cfg(target_os = "linux")]
-            let state = trace_attempt("state-path", crate::sessions::state_path(state.clone()))?;
+            let state = trace_attempt("state-path", crate::sessions::state_path(state.clone()))
+                .inspect_err(report_startup)?;
             // macOS shims rendezvous under the same private runtime (#328);
             // create and check it before the plugin service starts.
             #[cfg(not(target_os = "linux"))]
-            let state = trace_attempt("state-path", crate::sessions::state(state))?;
+            let state = trace_attempt("state-path", crate::sessions::state(state))
+                .inspect_err(report_startup)?;
             let plugins = ensure_service(
                 service,
                 &state,
@@ -355,7 +368,8 @@ async fn run_inner(
                 #[cfg(any(test, feature = "native-streams"))]
                 supplied,
             )
-            .await?;
+            .await
+            .inspect_err(report_startup)?;
             #[cfg(any(test, feature = "native-streams"))]
             let _availability = Availability(plugins.clone());
             #[cfg(any(test, feature = "native-streams"))]
@@ -397,6 +411,30 @@ async fn run_inner(
         }
     }))
     .await
+}
+
+/// Explain local startup failures without printing filesystem paths or adapter errors.
+fn startup_advice(kind: io::ErrorKind, managed: bool) -> &'static str {
+    match (kind, managed) {
+        (io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied, true) => {
+            "The infraternal agent could not verify its managed installation. Check that setup completed and start the installed service again."
+        }
+        (io::ErrorKind::AddrInUse | io::ErrorKind::WouldBlock, _) => {
+            "Another infraternal agent may be using this runtime directory. Check for a running service before starting another."
+        }
+        _ => {
+            "The infraternal agent could not start its local runtime. Check the account's runtime directory, or pass --state with an absolute, private runtime path under trusted directories."
+        }
+    }
+}
+
+/// Distinguish local install, lifetime lock, and runtime path failures in public advice.
+#[cfg(test)]
+#[test]
+fn startup_advice_explains_the_local_recovery() {
+    assert!(startup_advice(io::ErrorKind::PermissionDenied, true).contains("installed service"));
+    assert!(startup_advice(io::ErrorKind::WouldBlock, false).contains("running service"));
+    assert!(startup_advice(io::ErrorKind::NotFound, false).contains("--state"));
 }
 
 /// Keep the race in its own future. Its losing socket is dropped when this

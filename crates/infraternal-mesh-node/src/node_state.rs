@@ -2,7 +2,11 @@
 
 use crate::dataplane::Config;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use std::io;
+use zeroize::{Zeroize, Zeroizing};
+
+/// Version tag for the fixed-size private key rotation record.
+const ROTATION_MAGIC: &[u8; 8] = b"IMKEYV1\0";
 
 /// The two owner-selected Linux frontends. The kernel retains policy across host processes.
 #[cfg(target_os = "linux")]
@@ -68,6 +72,57 @@ impl Drop for RotationSecret {
     }
 }
 impl RotationSecret {
+    /// Length of the shared private journal encoding in bytes.
+    pub const RECORD_BYTES: usize = 8 + 1 + 8 + 36 + 32 + 32;
+
+    /// Decode one complete journal record. The caller owns and clears the source bytes.
+    /// # Errors
+    /// Reports a malformed or unknown journal record.
+    pub fn decode_record(bytes: &[u8]) -> io::Result<Self> {
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        if bytes.len() != Self::RECORD_BYTES || &bytes[..8] != ROTATION_MAGIC {
+            return Err(invalid());
+        }
+        let phase = bytes[8];
+        let sequence = u64::from_le_bytes(bytes[9..17].try_into().map_err(|_| invalid())?);
+        let operation_id = std::str::from_utf8(&bytes[17..53]).map_err(|_| invalid())?;
+        if phase > 2 || sequence == 0 || !valid_operation_id(operation_id) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            operation_id: operation_id.to_owned(),
+            sequence,
+            previous: bytes[53..85].try_into().map_err(|_| invalid())?,
+            candidate: bytes[85..117].try_into().map_err(|_| invalid())?,
+            commit_requested: phase >= 1,
+            completed: phase == 2,
+        })
+    }
+
+    /// Encode the journal in a buffer that clears the private bytes when dropped.
+    /// # Errors
+    /// Refuses a missing operation, zero sequence or impossible phase.
+    pub fn encode_record(&self) -> io::Result<Zeroizing<Vec<u8>>> {
+        if self.sequence == 0
+            || !valid_operation_id(&self.operation_id)
+            || (self.completed && !self.commit_requested)
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut bytes = Zeroizing::new(Vec::with_capacity(Self::RECORD_BYTES));
+        bytes.extend_from_slice(ROTATION_MAGIC);
+        bytes.push(if self.completed {
+            2
+        } else {
+            u8::from(self.commit_requested)
+        });
+        bytes.extend_from_slice(&self.sequence.to_le_bytes());
+        bytes.extend_from_slice(self.operation_id.as_bytes());
+        bytes.extend_from_slice(&self.previous);
+        bytes.extend_from_slice(&self.candidate);
+        Ok(bytes)
+    }
+
     /// Whether a completed marker authorizes this saved predecessor or candidate binding.
     ///
     /// New markers retain the predecessor's public bytes. Older markers contain zero here and
@@ -81,6 +136,18 @@ impl RotationSecret {
         self.completed
             && (bound == candidate || (self.previous != [0; 32] && bound.0 == self.previous))
     }
+}
+
+/// The journal accepts only a canonically hyphenated UUID text for an operation ID.
+fn valid_operation_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
 }
 
 /// Authority metadata kept outside the public snapshot (D295 rollback, #382 P2).

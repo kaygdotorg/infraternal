@@ -1,0 +1,837 @@
+/// Regression tests for the Packet Tunnel's recovery logic (#580).
+///
+/// Run them with `scripts/ios/test-tunnel`. The fixtures stand in for the OS
+/// packet flow, the Rust mesh session and the control carrier.
+
+import Foundation
+
+/// How long a test waits for something that should happen at once.
+let patience = Duration.seconds(5)
+/// A retry step far longer than `patience`, so only a skipped wait can pass in time.
+let longRetry = Duration.seconds(30)
+
+/// Collects failed expectations across all tests.
+final class Report: @unchecked Sendable {
+    /// Protects the failure list.
+    private let lock = NSLock()
+    /// One line for each failed expectation.
+    private var failures: [String] = []
+
+    /// Records `message` when `holds` is false.
+    func expect(_ holds: Bool, _ message: String) {
+        if !holds { lock.withLock { failures.append(message) } }
+    }
+
+    /// Takes the failures recorded since the last call.
+    func drain() -> [String] {
+        lock.withLock {
+            defer { failures = [] }
+            return failures
+        }
+    }
+}
+
+/// The failures of the test now running.
+let report = Report()
+
+/// Polls until `holds` is true or `patience` runs out.
+func eventually(_ holds: () -> Bool) async -> Bool {
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: patience)
+    while !holds() {
+        if clock.now >= deadline { return false }
+        // sleep: polling step for a condition set by another task.
+        try? await Task.sleep(for: .milliseconds(2))
+    }
+    return true
+}
+
+/// A value shared between a fixture and the test that inspects it.
+final class Shared<Value>: @unchecked Sendable {
+    /// Protects the value.
+    private let lock = NSLock()
+    /// The current value.
+    private var stored: Value
+
+    /// Starts from `value`.
+    init(_ value: Value) { stored = value }
+
+    /// Reads the current value.
+    var value: Value { lock.withLock { stored } }
+
+    /// Changes the value in one step and returns what `change` returns.
+    @discardableResult
+    func update<Result>(_ change: (inout Value) -> Result) -> Result {
+        lock.withLock { change(&stored) }
+    }
+}
+
+/// A control carrier that stays open until closed.
+final class FakeConnection: ControlConnection, @unchecked Sendable {
+    /// Whether `close` has run.
+    let closed = Shared(false)
+    /// Whether the mesh policy arrives. Otherwise the wait lasts until close.
+    private let ready: Bool
+
+    /// A carrier that does, or does not, receive the mesh policy.
+    init(ready: Bool = true) { self.ready = ready }
+
+    /// Returns once closed.
+    func waitForEnd() async { await untilClosed() }
+
+    /// Succeeds at once when ready, and otherwise fails when closed.
+    func waitForMesh() async throws {
+        if ready { return }
+        await untilClosed()
+        throw URLError(.networkConnectionLost)
+    }
+
+    /// Marks the carrier ended.
+    func close() { closed.update { $0 = true } }
+
+    /// Waits for `close` or task cancellation.
+    private func untilClosed() async {
+        while !closed.value && !Task.isCancelled {
+            // sleep: polling step for the fixture's close flag.
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+    }
+}
+
+/// An enrolment the test can retire as the server would.
+final class FakeEnrolment: TunnelEnrolment, @unchecked Sendable {
+    /// Whether access has ended.
+    let retired = Shared(false)
+
+    /// Reports the flag.
+    func isRetired() -> Bool { retired.value }
+
+    /// Closing ends access too, as the Rust session does.
+    func close() { retired.update { $0 = true } }
+
+    /// While true, the worker has not finished stopping.
+    let stillStopping = Shared(false)
+
+    /// Closes, then waits while the test holds the worker back.
+    func shutdown() async {
+        close()
+        while stillStopping.value {
+            // sleep: polling step for the test to finish the worker's stop.
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+    }
+}
+
+/// An OS packet flow whose reads and writes the test drives.
+final class FakeSystem: PacketSystem, @unchecked Sendable {
+    /// The callback of the read in progress.
+    let pendingRead = Shared<(([Data]) -> Void)?>(nil)
+    /// How many reads the pump has asked for.
+    let reads = Shared(0)
+    /// How many of the next writes the OS refuses.
+    let refusals = Shared(0)
+    /// How many writes were attempted.
+    let attempts = Shared(0)
+    /// Batches the OS accepted.
+    let written = Shared<[[Data]]>([])
+
+    /// Keeps the callback until `deliver`.
+    func readBatch(_ deliver: @escaping ([Data]) -> Void) {
+        pendingRead.update { $0 = deliver }
+        reads.update { $0 += 1 }
+    }
+
+    /// Completes the pending read with `packets`.
+    func deliver(_ packets: [Data]) {
+        let callback = pendingRead.update { pending in
+            defer { pending = nil }
+            return pending
+        }
+        callback?(packets)
+    }
+
+    /// Refuses while `refusals` is positive.
+    func writeBatch(_ packets: [Data]) -> Bool {
+        attempts.update { $0 += 1 }
+        let refused = refusals.update { remaining in
+            guard remaining > 0 else { return false }
+            remaining -= 1
+            return true
+        }
+        if !refused { written.update { $0.append(packets) } }
+        return !refused
+    }
+}
+
+/// A mesh endpoint that records submissions and serves queued batches.
+final class FakeEndpoint: PacketEndpoint, @unchecked Sendable {
+    /// Every packet the pump handed over, in order.
+    let submitted = Shared<[Data]>([])
+    /// Batches waiting for the pump to take them.
+    let outgoing = Shared<[[Data]]>([])
+    /// While true, a submission does not finish.
+    let holding = Shared(false)
+
+    /// Records the packets, then waits while the test holds the queue full.
+    func submitPackets(packets: [Data]) async throws {
+        submitted.update { $0 += packets }
+        while holding.value {
+            // sleep: polling step for the test to release backpressure.
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    /// Returns the next queued batch, or an empty one when cancelled.
+    func takePackets() async -> [Data] {
+        while !Task.isCancelled {
+            let next: [Data]? = outgoing.update { $0.isEmpty ? nil : $0.removeFirst() }
+            if let next { return next }
+            // sleep: polling step for the test to queue a batch.
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        return []
+    }
+}
+
+/// Distinct one-byte-tagged packets.
+func packets(_ range: Range<Int>) -> [Data] {
+    range.map { Data([0x45, UInt8($0 >> 8), UInt8($0 & 0xff)]) }
+}
+
+/// A keeper wired to fixtures: each open hands out the next connection of a script.
+final class KeeperFixture: @unchecked Sendable {
+    /// The enrolment under test.
+    let enrolment = FakeEnrolment()
+    /// The connection the keeper starts with.
+    let first = FakeConnection()
+    /// How many times the keeper asked for a connection.
+    let opens = Shared(0)
+    /// Connections handed out, in order.
+    let opened = Shared<[FakeConnection]>([])
+    /// Produces the connection for an attempt number, or throws.
+    private let script: (Int, KeeperFixture) throws -> FakeConnection
+    /// The retry step passed to the keeper.
+    private let retryUnit: Duration
+    /// The keeper under test.
+    private(set) lazy var keeper = ControlKeeper<FakeConnection>(
+        enrolment: enrolment,
+        current: first,
+        retryUnit: retryUnit,
+        open: { [unowned self] in
+            let attempt = opens.update { count in
+                count += 1
+                return count
+            }
+            let connection = try script(attempt, self)
+            opened.update { $0.append(connection) }
+            return connection
+        },
+        adopt: { _ in true }
+    )
+
+    /// Builds the fixture around `script`.
+    init(
+        retryUnit: Duration = longRetry,
+        script: @escaping (Int, KeeperFixture) throws -> FakeConnection
+    ) {
+        self.retryUnit = retryUnit
+        self.script = script
+    }
+
+    /// Runs the keeper until the test cancels it.
+    func start() -> Task<Bool, Never> {
+        let keeper = self.keeper
+        return Task { await keeper.run() }
+    }
+}
+
+/// An ended connection is replaced while the enrolment lasts.
+func anEndedConnectionIsReplaced() async {
+    let fixture = KeeperFixture { _, _ in FakeConnection() }
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(await eventually { fixture.opens.value == 1 }, "no replacement was opened")
+    running.cancel()
+    report.expect(await running.value == false, "a cancelled keeper asked for retirement")
+}
+
+/// Packets move in both directions.
+func packetsMoveBothWays() async {
+    let system = FakeSystem()
+    let endpoint = FakeEndpoint()
+    let pump = PacketPump(system: system, endpoint: endpoint, refused: {})
+    system.deliver(packets(0..<3))
+    report.expect(await eventually { endpoint.submitted.value == packets(0..<3) }, "outgoing packets lost")
+    endpoint.outgoing.update { $0.append(packets(3..<5)) }
+    report.expect(await eventually { system.written.value == [packets(3..<5)] }, "incoming packets lost")
+    pump.stop()
+}
+
+/// A read batch longer than the worker's queue reaches it whole and in order, and
+/// the next read waits until the worker has taken it.
+func aLongReadBatchIsKeptWhole() async {
+    let system = FakeSystem()
+    let endpoint = FakeEndpoint()
+    endpoint.holding.update { $0 = true }
+    let pump = PacketPump(system: system, endpoint: endpoint, refused: {})
+    system.deliver(packets(0..<200))
+    report.expect(await eventually { !endpoint.submitted.value.isEmpty }, "nothing was submitted")
+    report.expect(
+        endpoint.submitted.value == packets(0..<200),
+        "\(endpoint.submitted.value.count) of 200 packets reached the worker"
+    )
+    report.expect(system.reads.value == 1, "the next read started before the batch was queued")
+    endpoint.holding.update { $0 = false }
+    report.expect(await eventually { system.reads.value == 2 }, "reading did not resume")
+    pump.stop()
+}
+
+/// Retires `enrolment` as the provider does and returns the reasons it cancelled with.
+func retire(_ enrolment: FakeEnrolment, current: Bool = true) -> [TunnelEnd] {
+    let cancelled = Shared<[TunnelEnd]>([])
+    retireEnrolment(enrolment, teardowns: Teardowns(), detach: { current }, cancelTunnel: { end in
+        cancelled.update { $0.append(end) }
+    })
+    return cancelled.value
+}
+
+/// Revocation or expiry while connected takes the tunnel down with a reason.
+func anEndedEnrolmentCancelsTheTunnel() async {
+    let fixture = KeeperFixture { _, _ in FakeConnection() }
+    let running = fixture.start()
+    fixture.enrolment.retired.update { $0 = true }
+    fixture.first.close()
+    report.expect(await running.value, "the keeper did not ask for retirement")
+    report.expect(fixture.opens.value == 0, "a retired enrolment reconnected")
+    let reasons = retire(fixture.enrolment)
+    report.expect(reasons == [.accessEnded], "cancelled with \(reasons)")
+}
+
+/// A join that fails while its enrolment is still valid leaves the tunnel up.
+func aLocalFailureLeavesTheTunnelUp() async {
+    let enrolment = FakeEnrolment()
+    report.expect(retire(enrolment) == [], "a local failure cancelled the tunnel")
+    report.expect(enrolment.isRetired(), "the failed enrolment was not closed")
+}
+
+/// A superseded enrolment cannot take down the session that replaced it.
+func aStaleEnrolmentCannotCancelTheTunnel() async {
+    let enrolment = FakeEnrolment()
+    enrolment.retired.update { $0 = true }
+    report.expect(retire(enrolment, current: false) == [], "a stale enrolment cancelled the tunnel")
+}
+
+/// The app recognises the extension's reasons and no other error.
+func theAppRecognisesTunnelReasons() async {
+    for end in TunnelEnd.allCases {
+        let crossed = NSError(domain: TunnelEnd.errorDomain, code: end.errorCode)
+        report.expect(TunnelEnd(crossed) == end, "\(end) was not recognised")
+        report.expect(!end.message.isEmpty, "\(end) has no words")
+    }
+    report.expect(TunnelEnd(URLError(.timedOut)) == nil, "another error was taken for a reason")
+    report.expect(TunnelEnd(nil) == nil, "no error was taken for a reason")
+}
+
+/// A reason that arrives during a new join, for another profile, or after the tunnel
+/// came back must not replace the screen (J1400 P1-3).
+func aStaleReasonIsNotShown() async {
+    report.expect(
+        TunnelEnd.mayShow(joining: false, isShownProfile: true, isDisconnected: true),
+        "a current reason was hidden"
+    )
+    report.expect(
+        !TunnelEnd.mayShow(joining: true, isShownProfile: true, isDisconnected: true),
+        "a reason replaced a join in progress"
+    )
+    report.expect(
+        !TunnelEnd.mayShow(joining: false, isShownProfile: false, isDisconnected: true),
+        "a reason of another profile was shown"
+    )
+    report.expect(
+        !TunnelEnd.mayShow(joining: false, isShownProfile: true, isDisconnected: false),
+        "a reason was shown for a tunnel that is not down"
+    )
+}
+
+/// A write the OS refuses for a moment is retried, and pumping goes on.
+func aRefusedWriteIsRetried() async {
+    let system = FakeSystem()
+    let endpoint = FakeEndpoint()
+    let refusals = Shared(0)
+    system.refusals.update { $0 = 2 }
+    let pump = PacketPump(system: system, endpoint: endpoint, refused: { refusals.update { $0 += 1 } })
+    endpoint.outgoing.update { $0 = [packets(0..<2), packets(2..<4)] }
+    report.expect(
+        await eventually { system.written.value == [packets(0..<2), packets(2..<4)] },
+        "the OS accepted \(system.written.value.count) of 2 batches"
+    )
+    system.deliver(packets(4..<5))
+    report.expect(await eventually { endpoint.submitted.value == packets(4..<5) }, "reading stopped")
+    report.expect(refusals.value == 0, "a passing refusal was reported")
+    pump.stop()
+}
+
+/// A write the OS keeps refusing ends the pump and is reported once, after a bounded
+/// number of attempts.
+func aLastingRefusalIsReported() async {
+    let system = FakeSystem()
+    let endpoint = FakeEndpoint()
+    let refusals = Shared(0)
+    system.refusals.update { $0 = Int.max }
+    let pump = PacketPump(system: system, endpoint: endpoint, refused: { refusals.update { $0 += 1 } })
+    endpoint.outgoing.update { $0 = [packets(0..<2), packets(2..<4)] }
+    report.expect(await eventually { refusals.value == 1 }, "the refusal was never reported")
+    report.expect(system.attempts.value == 4, "\(system.attempts.value) attempts instead of 4")
+    report.expect(system.written.value.isEmpty, "a refused batch counted as written")
+    pump.stop()
+}
+
+/// A pump stopped between retries reports nothing.
+func aStoppedPumpReportsNoRefusal() async {
+    let system = FakeSystem()
+    let endpoint = FakeEndpoint()
+    let refusals = Shared(0)
+    system.refusals.update { $0 = Int.max }
+    let pump = PacketPump(system: system, endpoint: endpoint, refused: { refusals.update { $0 += 1 } })
+    endpoint.outgoing.update { $0 = [packets(0..<1)] }
+    report.expect(await eventually { system.attempts.value >= 1 }, "no write was attempted")
+    pump.stop()
+    // sleep: longer than every retry pause together, to see that no report follows.
+    try? await Task.sleep(for: .milliseconds(600))
+    report.expect(refusals.value == 0, "a stopped pump reported a refusal")
+}
+
+/// A refusal the owner reports takes the current tunnel down with that reason.
+func aReportedRefusalCancelsTheTunnel() async {
+    let enrolment = FakeEnrolment()
+    let cancelled = Shared<[TunnelEnd]>([])
+    retireEnrolment(enrolment, because: .packetsRefused, teardowns: Teardowns(), detach: { true }, cancelTunnel: { end in
+        cancelled.update { $0.append(end) }
+    })
+    report.expect(cancelled.value == [.packetsRefused], "cancelled with \(cancelled.value)")
+}
+
+/// The interfaces the path tests move between.
+let wifi = Underlay(isUsable: true, interface: "wifi")
+/// The second interface of the path tests.
+let cellular = Underlay(isUsable: true, interface: "cellular")
+
+/// A path change during a long backoff reconnects at once, there and back.
+func aPathChangeEndsTheBackoff() async {
+    let fixture = KeeperFixture { _, _ in throw URLError(.cannotConnectToHost) }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(await eventually { fixture.opens.value == 1 }, "no first attempt")
+    fixture.keeper.pathChanged(to: cellular)
+    report.expect(await eventually { fixture.opens.value == 2 }, "cellular did not reconnect at once")
+    fixture.keeper.pathChanged(to: wifi)
+    report.expect(await eventually { fixture.opens.value == 3 }, "Wi-Fi did not reconnect at once")
+    running.cancel()
+    report.expect(await running.value == false, "a cancelled keeper asked for retirement")
+}
+
+/// Losing the network and regaining the same interface also reconnects at once.
+func aRegainedPathEndsTheBackoff() async {
+    let fixture = KeeperFixture { _, _ in throw URLError(.cannotConnectToHost) }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(await eventually { fixture.opens.value == 1 }, "no first attempt")
+    fixture.keeper.pathChanged(to: Underlay(isUsable: false, interface: nil))
+    fixture.keeper.pathChanged(to: wifi)
+    report.expect(await eventually { fixture.opens.value == 2 }, "the regained path waited")
+    running.cancel()
+    _ = await running.value
+}
+
+/// Hearing the same path again leaves the backoff alone.
+func anUnchangedPathKeepsTheBackoff() async {
+    let fixture = KeeperFixture { _, _ in throw URLError(.cannotConnectToHost) }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(await eventually { fixture.opens.value == 1 }, "no first attempt")
+    fixture.keeper.pathChanged(to: wifi)
+    // sleep: an attempt that skipped the wait would start well within this.
+    try? await Task.sleep(for: .milliseconds(200))
+    report.expect(fixture.opens.value == 1, "an unchanged path skipped the backoff")
+    running.cancel()
+    _ = await running.value
+}
+
+/// A change while a connection is still coming up replaces it without a wait.
+func aPathChangeRestartsAnAttemptInFlight() async {
+    let fixture = KeeperFixture { attempt, _ in FakeConnection(ready: attempt > 1) }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(await eventually { fixture.opened.value.count == 1 }, "no first attempt")
+    fixture.keeper.pathChanged(to: cellular)
+    report.expect(await eventually { fixture.opens.value == 2 }, "the next attempt waited")
+    running.cancel()
+    _ = await running.value
+}
+
+/// A change that lands while a connection is being opened discards that connection.
+func aPathChangeDuringOpenDiscardsTheConnection() async {
+    let fixture = KeeperFixture { attempt, fixture in
+        if attempt == 1 { fixture.keeper.pathChanged(to: cellular) }
+        return FakeConnection(ready: attempt > 1)
+    }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(await eventually { fixture.opens.value == 2 }, "the old path's connection was kept")
+    report.expect(
+        await eventually { fixture.opened.value.first?.closed.value == true },
+        "the old path's connection stayed open"
+    )
+    running.cancel()
+    _ = await running.value
+}
+
+/// A path that cannot carry a connection.
+let offline = Underlay(isUsable: false, interface: nil)
+
+/// While no path is usable the keeper opens nothing, and a usable one reconnects
+/// at once (J1400 P2-3).
+func anOfflineDeviceDoesNotReconnect() async {
+    let fixture = KeeperFixture(retryUnit: .milliseconds(20)) { _, _ in
+        throw URLError(.cannotConnectToHost)
+    }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.keeper.pathChanged(to: offline)
+    fixture.first.close()
+    // sleep: several backoff steps long, so an offline attempt would show.
+    try? await Task.sleep(for: .milliseconds(300))
+    report.expect(fixture.opens.value == 0, "\(fixture.opens.value) attempts while offline")
+    fixture.keeper.pathChanged(to: wifi)
+    report.expect(await eventually { fixture.opens.value >= 1 }, "the usable path did not reconnect")
+    running.cancel()
+    _ = await running.value
+}
+
+/// Access that ends while the device is offline is still noticed.
+func anOfflineDeviceStillNoticesThatItsAccessEnded() async {
+    let fixture = KeeperFixture(retryUnit: .milliseconds(1)) { _, _ in
+        throw URLError(.cannotConnectToHost)
+    }
+    fixture.keeper.pathChanged(to: offline)
+    let running = fixture.start()
+    fixture.first.close()
+    fixture.enrolment.retired.update { $0 = true }
+    report.expect(await running.value, "the keeper did not ask for retirement")
+}
+
+/// A WebSocket whose sends fail while a last message is still on its way in.
+final class FailingSocket: MessageSocket, @unchecked Sendable {
+    /// Whether `shut` has run.
+    let isShut = Shared(false)
+    /// The message still to be received.
+    private let last = Shared<Data?>(Data([9]))
+
+    /// Delivers the last message a little late, then fails.
+    func receiveData() async throws -> Data? {
+        // sleep: the final message arrives after the send has already failed.
+        try await Task.sleep(for: .milliseconds(100))
+        if isShut.value { throw URLError(.networkConnectionLost) }
+        let message: Data? = last.update { pending in
+            defer { pending = nil }
+            return pending
+        }
+        guard let message else { throw URLError(.networkConnectionLost) }
+        return message
+    }
+
+    /// Refuses every send.
+    func sendData(_ data: Data) async throws { throw URLError(.networkConnectionLost) }
+
+    /// Records the release.
+    func shut() { isShut.update { $0 = true } }
+}
+
+/// A TLS worker that reads its input to the end and then stops.
+final class FakeWorker: CiphertextCarrier, @unchecked Sendable {
+    /// Bytes the worker read before it was stopped.
+    let read = Shared<[Data]>([])
+    /// Whether the worker ended by itself.
+    let ended = Shared(false)
+    /// Whether it was stopped.
+    let stopped = Shared(false)
+    /// The one message it wants to send.
+    private let pending = Shared<Data?>(Data([1]))
+
+    /// Records input unless already stopped.
+    func receiveCiphertext(bytes: Data) async throws {
+        if stopped.value { throw URLError(.networkConnectionLost) }
+        read.update { $0.append(bytes) }
+    }
+
+    /// Hands out one message, then waits until the worker ends.
+    func takeCiphertext() async throws -> Data {
+        let next: Data? = pending.update { value in
+            defer { value = nil }
+            return value
+        }
+        if let next { return next }
+        while !ended.value && !stopped.value && !Task.isCancelled {
+            // sleep: polling step for the fixture worker to end.
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        return Data()
+    }
+
+    /// How long the worker's current call still runs when the input ends.
+    let callRemaining = Shared(Duration.zero)
+
+    /// The input is complete, so the worker finishes after its current call.
+    func endInput() async {
+        let remaining = callRemaining.value
+        let ended = self.ended
+        let stopped = self.stopped
+        Task {
+            // sleep: the slow policy call is the condition under test.
+            try? await Task.sleep(for: remaining)
+            if !stopped.value { ended.update { $0 = true } }
+        }
+    }
+
+    /// Stops the worker.
+    func close() { stopped.update { $0 = true } }
+}
+
+/// A send that fails does not stop the worker before it has read the server's last
+/// message (J1400 P2-4).
+func aRefusedSendStillDeliversTheLastMessage() async {
+    let socket = FailingSocket()
+    let worker = FakeWorker()
+    let bridge = CiphertextBridge(socket: socket, carrier: worker)
+    report.expect(await eventually { worker.stopped.value }, "the bridge never released the worker")
+    report.expect(worker.read.value == [Data([9])], "the last message was lost")
+    report.expect(worker.ended.value, "the worker was stopped before it had ended")
+    report.expect(socket.isShut.value, "the socket stayed open")
+    bridge.close()
+}
+
+/// When a session retires itself, the provider forgets it before the system asks
+/// the tunnel to stop. The stop still waits for that worker (J1409 P1).
+func aStopWaitsForASessionThatRetiredItself() async {
+    let teardowns = Teardowns()
+    let enrolment = FakeEnrolment()
+    enrolment.stillStopping.update { $0 = true }
+    enrolment.retired.update { $0 = true }
+    let reasons = Shared<[TunnelEnd]>([])
+    retireEnrolment(enrolment, teardowns: teardowns, detach: { true }, cancelTunnel: { end in
+        reasons.update { $0.append(end) }
+    })
+    report.expect(reasons.value == [.accessEnded], "cancelled with \(reasons.value)")
+    // The system now stops the tunnel, which has no current session left.
+    let stopped = Shared(false)
+    let stop = Task {
+        await teardowns.finished()
+        stopped.update { $0 = true }
+    }
+    // sleep: a stop that did not wait would report done well within this.
+    try? await Task.sleep(for: .milliseconds(100))
+    report.expect(!stopped.value, "the stop reported done while the worker was stopping")
+    enrolment.stillStopping.update { $0 = false }
+    report.expect(await eventually { stopped.value }, "the stop never reported done")
+    await stop.value
+}
+
+/// A clear the system has not answered is answered when the tunnel stops, and
+/// later ones are not submitted.
+func aStopAnswersWaitingClears() async {
+    let clears = SettingsClears(unconfirmed: {})
+    let answers = Shared<[Bool]>([])
+    let submitted = Shared(0)
+    clears.clear(submit: { _ in submitted.update { $0 += 1 } }, answer: { value in
+        answers.update { $0.append(value) }
+    })
+    report.expect(answers.value.isEmpty, "an unconfirmed clear was answered")
+    clears.tunnelStopping()
+    report.expect(answers.value == [true], "the stop answered \(answers.value)")
+    clears.clear(submit: { _ in submitted.update { $0 += 1 } }, answer: { value in
+        answers.update { $0.append(value) }
+    })
+    report.expect(answers.value == [true, true] && submitted.value == 1, "a clear after the stop was submitted")
+}
+
+/// A clear without an answer asks for the tunnel to be stopped; an answered one
+/// does not, and its answer is passed on once.
+func anUnansweredClearAsksForAReset() async {
+    let asked = Shared(0)
+    let clears = SettingsClears(patience: .milliseconds(50), unconfirmed: { asked.update { $0 += 1 } })
+    let answers = Shared<[Bool]>([])
+    clears.clear(submit: { done in
+        done(false)
+        done(true)
+    }, answer: { value in answers.update { $0.append(value) } })
+    // sleep: past the patience, to see that an answered clear asks for nothing.
+    try? await Task.sleep(for: .milliseconds(120))
+    report.expect(answers.value == [false] && asked.value == 0, "answers \(answers.value), asked \(asked.value)")
+    clears.clear(submit: { _ in }, answer: { _ in })
+    report.expect(await eventually { asked.value == 1 }, "no reset was asked for")
+}
+
+/// Losing the network while a replacement waits for its policy closes it at once
+/// (J1409 P2).
+func losingTheNetworkClosesAnOpeningConnection() async {
+    let fixture = KeeperFixture { _, _ in FakeConnection(ready: false) }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(await eventually { fixture.opened.value.count == 1 }, "no replacement was opened")
+    fixture.keeper.pathChanged(to: offline)
+    report.expect(
+        await eventually { fixture.opened.value.first?.closed.value == true },
+        "the connection on the lost path stayed open"
+    )
+    // sleep: another attempt would start well within this.
+    try? await Task.sleep(for: .milliseconds(100))
+    report.expect(fixture.opens.value == 1, "an attempt was made without a path")
+    running.cancel()
+    _ = await running.value
+}
+
+/// Losing the network while a connection is being opened discards that connection.
+func losingTheNetworkDuringOpenDiscardsTheConnection() async {
+    let fixture = KeeperFixture { _, fixture in
+        fixture.keeper.pathChanged(to: offline)
+        return FakeConnection(ready: false)
+    }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(
+        await eventually { fixture.opened.value.first?.closed.value == true },
+        "the connection opened on the lost path stayed open"
+    )
+    running.cancel()
+    _ = await running.value
+}
+
+/// A final message waiting behind a slow policy call is still read: the worker is
+/// not stopped before it ends by itself (J1409 P2).
+func aSlowCallDoesNotLoseTheFinalMessage() async {
+    let socket = FailingSocket()
+    let worker = FakeWorker()
+    worker.callRemaining.update { $0 = .seconds(3) }
+    let bridge = CiphertextBridge(socket: socket, carrier: worker)
+    report.expect(await eventually { worker.stopped.value }, "the bridge never released the worker")
+    report.expect(worker.ended.value, "the bridge stopped the worker before it handled the buffered message")
+    bridge.close()
+}
+
+/// A socket that cannot send and never ends its input.
+final class HalfOpenSocket: MessageSocket, @unchecked Sendable {
+    /// Whether `shut` has run.
+    let isShut = Shared(false)
+
+    /// Waits until the socket is released.
+    func receiveData() async throws -> Data? {
+        while !isShut.value && !Task.isCancelled {
+            // sleep: polling step for the bridge to release the socket.
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        throw URLError(.networkConnectionLost)
+    }
+
+    /// Refuses every send.
+    func sendData(_ data: Data) async throws { throw URLError(.networkConnectionLost) }
+
+    /// Records the release.
+    func shut() { isShut.update { $0 = true } }
+}
+
+/// An input that never ends after a refused send is cut off.
+func aHalfOpenSocketIsCutOff() async {
+    let socket = HalfOpenSocket()
+    let worker = FakeWorker()
+    let bridge = CiphertextBridge(socket: socket, carrier: worker, halfOpenLimit: .milliseconds(50))
+    report.expect(await eventually { socket.isShut.value && worker.stopped.value }, "the half-open link stayed")
+    bridge.close()
+}
+
+/// The verdicts for a run of statuses.
+func verdicts(_ statuses: [TunnelStart.Status]) -> [TunnelStart.Verdict] {
+    var start = TunnelStart()
+    return statuses.map { start.observe($0) }
+}
+
+/// The moment of "disconnected" just after a start is accepted is not a failure,
+/// so the app keeps waiting for approval instead of reporting one.
+func aStartNotYetBegunIsNotAFailure() async {
+    let seen = verdicts([.disconnected, .invalid, .disconnected, .connecting, .connected])
+    report.expect(seen == [.waiting, .waiting, .waiting, .waiting, .up], "verdicts \(seen)")
+}
+
+/// A start that began and fell back has failed.
+func aStartThatFallsBackHasFailed() async {
+    let seen = verdicts([.connecting, .disconnecting, .disconnected])
+    report.expect(seen == [.waiting, .waiting, .failed], "verdicts \(seen)")
+}
+
+/// The suggested name is the device's own, in the characters the server accepts.
+func theDeviceSuggestsItsOwnName() async {
+    for (name, expected) in [
+        ("Ada\u{2019}s iPhone", "Adas-iPhone"),
+        ("Zo\u{00EB}'s  phone (work)", "Zoes-phone-work"),
+        ("iPhone", "iPhone"),
+        ("lab_phone-2.local", "lab_phone-2.local"),
+        ("\u{1F4F1}", "iPhone"),
+        ("", "iPhone"),
+    ] {
+        let suggested = DeviceName.suggested(from: name)
+        report.expect(suggested == expected, "\(name) became \(suggested), not \(expected)")
+    }
+    report.expect(DeviceName.suggested(from: String(repeating: "a", count: 300)).count == 128, "too long")
+}
+
+/// Every test, by the behaviour it protects.
+let tests: [(String, () async -> Void)] = [
+    ("an ended connection is replaced", anEndedConnectionIsReplaced),
+    ("packets move both ways", packetsMoveBothWays),
+    ("a long read batch is kept whole", aLongReadBatchIsKeptWhole),
+    ("an ended enrolment cancels the tunnel", anEndedEnrolmentCancelsTheTunnel),
+    ("a local failure leaves the tunnel up", aLocalFailureLeavesTheTunnelUp),
+    ("a stale enrolment cannot cancel the tunnel", aStaleEnrolmentCannotCancelTheTunnel),
+    ("the app recognises tunnel reasons", theAppRecognisesTunnelReasons),
+    ("a stale reason is not shown", aStaleReasonIsNotShown),
+    ("a stop waits for a session that retired itself", aStopWaitsForASessionThatRetiredItself),
+    ("a stop answers waiting clears", aStopAnswersWaitingClears),
+    ("losing the network closes an opening connection", losingTheNetworkClosesAnOpeningConnection),
+    ("losing the network during open discards the connection", losingTheNetworkDuringOpenDiscardsTheConnection),
+    ("a slow call does not lose the final message", aSlowCallDoesNotLoseTheFinalMessage),
+    ("a half-open socket is cut off", aHalfOpenSocketIsCutOff),
+    ("a start not yet begun is not a failure", aStartNotYetBegunIsNotAFailure),
+    ("a start that falls back has failed", aStartThatFallsBackHasFailed),
+    ("the device suggests its own name", theDeviceSuggestsItsOwnName),
+    ("an unanswered clear asks for a reset", anUnansweredClearAsksForAReset),
+    ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
+    ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),
+    ("a refused send still delivers the last message", aRefusedSendStillDeliversTheLastMessage),
+    ("a refused write is retried", aRefusedWriteIsRetried),
+    ("a lasting refusal is reported", aLastingRefusalIsReported),
+    ("a stopped pump reports no refusal", aStoppedPumpReportsNoRefusal),
+    ("a reported refusal cancels the tunnel", aReportedRefusalCancelsTheTunnel),
+    ("a path change ends the backoff", aPathChangeEndsTheBackoff),
+    ("a regained path ends the backoff", aRegainedPathEndsTheBackoff),
+    ("an unchanged path keeps the backoff", anUnchangedPathKeepsTheBackoff),
+    ("a path change restarts an attempt in flight", aPathChangeRestartsAnAttemptInFlight),
+    ("a path change during open discards the connection", aPathChangeDuringOpenDiscardsTheConnection),
+]
+
+/// How many tests failed.
+var failed = 0
+for (name, test) in tests {
+    await test()
+    let failures = report.drain()
+    print("\(failures.isEmpty ? "PASS" : "FAIL") \(name)")
+    for failure in failures { print("    \(failure)") }
+    if !failures.isEmpty { failed += 1 }
+}
+print("TUNNEL_TESTS passed=\(tests.count - failed) failed=\(failed)")
+exit(failed == 0 ? 0 : 1)

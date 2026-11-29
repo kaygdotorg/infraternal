@@ -394,6 +394,36 @@ pub fn companion_app_bundle(executable: &Path) -> io::Result<PathBuf> {
     Ok(bundle.to_owned())
 }
 
+/// Finds the capture app shipped beside the running desktop helper.
+///
+/// The helper binary and signed app bundle are installed and refreshed as one
+/// release set. Resolving the app from the helper's own location keeps
+/// `LaunchServices` and TCC attached to that installed bundle instead of a build
+/// or extraction copy supplied through an environment variable.
+///
+/// # Errors
+/// Returns an error when the helper path is not the installed helper name or
+/// its adjacent capture app does not have the expected bundle layout.
+pub fn installed_companion_executable(helper: &Path) -> io::Result<PathBuf> {
+    if !helper.is_absolute()
+        || helper
+            .file_name()
+            .is_none_or(|name| name != "infraternal-desktop-helper")
+    {
+        return Err(io::Error::other(
+            "Desktop capture must use the helper installed with its signed app bundle.",
+        ));
+    }
+    let folder = helper
+        .parent()
+        .ok_or_else(|| io::Error::other("Desktop helper has no install folder."))?;
+    let executable = folder
+        .join("InfraternalCaptureHelper.app")
+        .join("Contents/MacOS/InfraternalCaptureHelper");
+    companion_app_bundle(&executable)?;
+    Ok(executable)
+}
+
 #[cfg(target_os = "macos")]
 /// Runs the companion once with `--check-permissions` and returns its JSON
 /// answer: exactly two boolean fields, `device_control` and `screen_recording`,
@@ -528,7 +558,11 @@ fn launch_services_command(
         .arg("--socket")
         .arg(socket_path)
         .arg("--launch-pid-file")
-        .arg(pid_path);
+        .arg(pid_path)
+        // The companion accepts commands only from this process, by audit
+        // token and code signature (#615, main.swift).
+        .arg("--peer-pid")
+        .arg(std::process::id().to_string());
     if encoder {
         command.arg("--encoder");
     }
@@ -571,6 +605,8 @@ fn accept_blocking(listener: &UnixListener) -> io::Result<Option<UnixStream>> {
 struct LaunchHandshake<'a> {
     pid_path: &'a Path,
     socket_path: &'a Path,
+    /// The capture app's code requirement: the connecting process must satisfy it.
+    capture: &'a infraternal_code_identity::PeerRequirement,
     /// Pid read from the pid file, once published.
     companion_pid: Option<u32>,
     /// Exit watch, created as soon as the pid is known.
@@ -602,9 +638,17 @@ impl LaunchHandshake<'_> {
     }
 
     /// Tries to accept the companion's connection. Returns `None` if nobody has
-    /// connected yet. A connection is accepted only if it is from this user and
-    /// the companion has published a pid that matches the one being watched;
+    /// connected yet. A connection is accepted only if it is from this user,
+    /// its code, read by the kernel's audit token for this connection, is the
+    /// signed capture app from this helper's own signer (#615, J1413), and the
+    /// kernel names the pid the companion published as the one being watched;
     /// otherwise it is an error.
+    ///
+    /// Neither the pid file nor the process's reported path is an identity:
+    /// any program of this login could write the file, and `ps` shows a
+    /// command name a process sets for itself. Only the code signature on the
+    /// audit token names the code. The pid match keeps cleanup signals on the
+    /// process that really connected.
     fn accept(&mut self, listener: &UnixListener) -> io::Result<Option<UnixStream>> {
         self.update_companion_pid()?;
         let Some(stream) = accept_blocking(listener)? else {
@@ -617,6 +661,13 @@ impl LaunchHandshake<'_> {
                 "Desktop companion did not publish its launch identity.",
             ));
         };
+        self.capture.verify(&stream)?;
+        if crate::socket::peer_pid(&stream)? != pid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Only the desktop companion this helper launched may connect.",
+            ));
+        }
         let Some(tracked) = self.companion.as_ref() else {
             return Err(io::Error::other(
                 "Desktop companion launch identity is unavailable.",
@@ -687,6 +738,11 @@ fn spawn_via_launch_services(
     encoder: bool,
     surface: bool,
 ) -> io::Result<SpawnedCompanion> {
+    // Fails closed: a helper with no signing certificate cannot name the
+    // capture app's signer, so it starts no companion at all.
+    let capture = infraternal_code_identity::PeerRequirement::for_identifier(
+        "com.infraternal.desktop.helper",
+    )?;
     let bundle = companion_app_bundle(executable)?;
     let private_directory = PrivateDirectory::create()?;
     let socket_path = private_directory.0.join("s");
@@ -711,6 +767,7 @@ fn spawn_via_launch_services(
     let mut handshake = LaunchHandshake {
         pid_path: &pid_path,
         socket_path: &socket_path,
+        capture: &capture,
         companion_pid: None,
         companion: None,
         pid_ready_ms: None,
@@ -756,6 +813,43 @@ fn spawn_via_launch_services(
             ));
         }
         thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// A companion's named permission refusal, carried inside an [`io::Error`] so the
+/// helper can forward the exact reply to its client instead of a generic loss.
+/// The body is the companion's own error JSON (bounded by the packet limit).
+#[derive(Debug)]
+pub struct TypedRefusal(pub Vec<u8>);
+
+impl std::fmt::Display for TypedRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Desktop surface capture was refused for a missing permission.")
+    }
+}
+
+impl std::error::Error for TypedRefusal {}
+
+/// What one wait for surface video means: a frame, nothing yet (a timeout), or the
+/// end of capture. A companion error that names a missing permission (it starts
+/// capturing only after its Geometry reply, so Screen Recording can be refused
+/// then, `main.swift`) ends capture with that reply kept as a [`TypedRefusal`]
+/// (#615); every other reply or failure is the generic loss, which reconnects.
+fn surface_outcome(reply: Reply) -> io::Result<Option<Vec<u8>>> {
+    match reply {
+        Ok((Kind::Video, body)) => Ok(Some(body)),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
+        Ok((Kind::Error, body))
+            if serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|reply| {
+                reply["state"] == "permission_missing" && reply["permission"].is_string()
+            }) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                TypedRefusal(body),
+            ))
+        }
+        _ => Err(io::Error::other("Desktop surface capture unavailable.")),
     }
 }
 
@@ -1071,14 +1165,12 @@ impl Native {
         if let Some(video) = self.video.take() {
             return Ok(Some(video));
         }
-        match self.receive_response(Instant::now() + Duration::from_millis(100)) {
-            Ok((Kind::Video, body)) => Ok(Some(body)),
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
-            _ => {
-                self.stop_now();
-                Err(io::Error::other("Desktop surface capture unavailable."))
-            }
+        let outcome =
+            surface_outcome(self.receive_response(Instant::now() + Duration::from_millis(100)));
+        if outcome.is_err() {
+            self.stop_now();
         }
+        outcome
     }
     /// Takes the next message from the reader thread, waiting until `deadline`
     /// (in short slices, so cancellation is noticed within about 20 ms).
@@ -1215,12 +1307,17 @@ fn retire_owned(launch: CompanionLaunch) -> bool {
     retire_child(launch.launcher)
 }
 
-/// Checks how the desktop companion is launched and how its listener behaves on macOS.
+/// Tests for finding and launching the signed capture app: where the bundle is
+/// resolved from, how its launch output is read, and (on macOS) how a launched
+/// companion is tracked and retired.
 #[cfg(test)]
 mod launch_tests {
     #[cfg(target_os = "macos")]
     use super::{CompanionLaunch, Native, TrackedCompanion, accept_blocking};
-    use super::{companion_app_bundle, launch_stderr_path, parse_companion_pid};
+    use super::{
+        companion_app_bundle, installed_companion_executable, launch_stderr_path,
+        parse_companion_pid,
+    };
     #[cfg(target_os = "macos")]
     use infraternal_test_support::SocketTempDir;
     use std::{
@@ -1244,6 +1341,8 @@ mod launch_tests {
         }
     }
 
+    /// Only an executable inside an `.app` bundle names a capture app; a bare
+    /// binary or a plain folder is refused, so `LaunchServices` always gets a bundle.
     #[test]
     fn companion_launch_requires_the_capture_app_bundle() {
         let root = std::env::temp_dir().join(format!("desktop-launch-test-{}", std::process::id()));
@@ -1258,6 +1357,28 @@ mod launch_tests {
         assert_eq!(companion_app_bundle(&executable).unwrap(), bundle);
         assert!(companion_app_bundle(&root.join("desktop-native")).is_err());
         assert!(companion_app_bundle(&root).is_err());
+    }
+
+    /// The helper always resolves its companion from the same installed release folder.
+    #[test]
+    fn installed_companion_is_resolved_from_the_running_helper() {
+        let root =
+            std::env::temp_dir().join(format!("desktop-installed-test-{}", std::process::id()));
+        let _cleanup = Cleanup(root.clone());
+        let folder = root.join("bin");
+        let helper = folder.join("infraternal-desktop-helper");
+        let executable =
+            folder.join("InfraternalCaptureHelper.app/Contents/MacOS/InfraternalCaptureHelper");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(
+            folder.join("InfraternalCaptureHelper.app/Contents/Info.plist"),
+            "bundle fixture",
+        )
+        .unwrap();
+
+        assert_eq!(installed_companion_executable(&helper).unwrap(), executable);
+        assert!(installed_companion_executable(&root.join("temporary-helper")).is_err());
+        assert!(installed_companion_executable(Path::new("infraternal-desktop-helper")).is_err());
     }
 
     #[test]
@@ -1406,6 +1527,54 @@ mod launch_tests {
         assert!(
             completed && companion_retired,
             "Native::drop must retire a stopped companion after its LaunchServices waiter exits"
+        );
+    }
+}
+
+#[cfg(test)]
+/// The surface worker keeps a companion's named refusal and still treats other loss as transient.
+mod surface_outcome_tests {
+    use super::*;
+
+    /// A Screen Recording refusal after Start reaches the caller with its body;
+    /// a generic error or a lost companion stays the reconnecting generic loss;
+    /// a timeout and a frame are ordinary (#615, J1405).
+    #[test]
+    fn a_named_refusal_is_kept_and_other_loss_stays_generic() {
+        let refusal = br#"{"error":"The desktop operation is unavailable.","state":"permission_missing","permission":"screen_recording"}"#;
+        let typed = surface_outcome(Ok((Kind::Error, refusal.to_vec()))).unwrap_err();
+        let carried = typed
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<TypedRefusal>())
+            .expect("the typed reason was lost");
+        assert_eq!(carried.0, refusal);
+        for loss in [
+            Ok((
+                Kind::Error,
+                br#"{"error":"The desktop operation is unavailable."}"#.to_vec(),
+            )),
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Desktop companion stopped.",
+            )),
+        ] {
+            let error = surface_outcome(loss).unwrap_err();
+            assert!(
+                error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<TypedRefusal>())
+                    .is_none(),
+                "ordinary helper loss must stay generic so the lane reconnects"
+            );
+        }
+        assert!(
+            surface_outcome(Err(io::ErrorKind::TimedOut.into()))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            surface_outcome(Ok((Kind::Video, vec![1]))).unwrap(),
+            Some(vec![1])
         );
     }
 }

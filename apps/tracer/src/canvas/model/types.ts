@@ -62,12 +62,14 @@ export interface WindowModel {
   /** The band this window starts in, inside its group (D212). Only set for a window in a group; a plain column stacks its windows. */
   row?: number;
   /**
-   * The window's own width in px, and the free space left of it, inside a row group (D212 amendment, D323). A window in a row group
-   * has the size the person gave IT: a drag changes this window and no other, and the column (track) is as wide as its widest
-   * window. Absent: the window fills its track.
+   * The width in px the person gave this window inside a row group (D323).
+   * A window without a custom width uses its track width.
    */
   w?: number;
-  ml?: number;
+  /** Inset of a packed row, stored on its first window so a west-edge drag can hold the opposite edge. */
+  rowInset?: number;
+  /** Drawn left edge of a window in a packed row, relative to the view content. Rebuilt with the grid. */
+  rowX?: number;
   /** The window's host is not covered by the viewer's grants (a shared layout connects through your own access). */
   noAccess?: boolean;
   /**
@@ -110,6 +112,7 @@ export interface NodeModel {
  */
 export interface Grant { id: string; from: string; to: string; via?: string; name?: string; auto?: boolean; /** Reaches both ways (D164: a double-headed arrow). */ both?: boolean }
 
+/** A named region of the canvas and the windows or graph cards it holds. */
 export interface ViewModel {
   id: ViewId;
   name: string;
@@ -120,6 +123,8 @@ export interface ViewModel {
   graphPins?: Record<string, { x: number; y: number }>;
   /** Content size of a graph view. */
   graph?: { w: number; h: number };
+  /** Drawn width and resized row bands of tiled content. Rebuilt with the grid. */
+  packedRows?: { width: number; resized: ReadonlySet<number> };
   /** Position on the coarse cell grid, in pixels (always a multiple of `CELL`). */
   x: number;
   y: number;

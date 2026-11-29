@@ -24,7 +24,8 @@ struct InfraternalApp: App {
 /// Holds the URLSession approval flow and the extension's current link status.
 @MainActor
 final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
-    /// Records only join timings and measured extension memory values.
+    /// Records join timings and measured extension memory values. They are for the
+    /// log only and never appear on the screen.
     private let logger = Logger(subsystem: "org.kayg.infraternal.ios", category: "memory")
     /// Rejects redirects so an approval or join capability stays on its origin.
     private let redirectDelegate = NoHTTPRedirects()
@@ -37,17 +38,15 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// The public HTTPS origin the user wants to join.
     @Published var server = "https://test.ssh.kayg.org"
     /// The device label the owner sees in the approval sheet.
-    @Published var deviceName = "iPhone Simulator"
+    @Published var deviceName = DeviceName.suggested(from: UIDevice.current.name)
     /// The latest join or link state shown on screen.
     @Published var status = "Not joined"
     /// A short explanation of the current state.
-    @Published var detail = "The device identity stays in the Packet Tunnel extension."
+    @Published var detail = "This device's key stays inside the VPN extension."
     /// Whether an approval and join operation is in progress.
     @Published var busy = false
-    /// The extension's measured physical footprint, when available.
-    @Published var memory = ""
 
-    /// Whether this screen has a Simulator VPN profile it can stop.
+    /// Whether this screen has a VPN profile it can stop.
     var hasManager: Bool { manager != nil }
 
     /// The app-owned VPN profile currently loaded from Network Extension.
@@ -60,17 +59,30 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// Starts the extension, obtains its device facts and asks the server for approval.
     func beginJoin() {
         guard !busy else { return }
+        let name = deviceName
+        guard (1...DeviceName.longest).contains(name.count), name.allSatisfy(DeviceName.allowed.contains) else {
+            status = "Join failed"
+            detail = "Use 1–128 letters (A–Z), digits, periods, underscores or hyphens in the device name."
+            return
+        }
         busy = true
         status = "Starting"
-        detail = "Preparing a device identity in the extension."
+        detail = "Preparing a key for this device."
         joinTask = Task { [weak self] in
             guard let self else { return }
-            await self.runJoin()
+            let before = self.manager
+            await self.runJoin(deviceName: name)
+            // A stopped attempt must not clear the handle of the one that replaced it.
+            guard !Task.isCancelled else { return }
             self.joinTask = nil
+            // If this attempt started a tunnel that has already ended itself, say why.
+            if let current = self.manager, current !== before {
+                self.showTunnelEnd(of: current.connection)
+            }
         }
     }
 
-    /// Stops the Packet Tunnel and removes the Simulator VPN profile.
+    /// Stops the Packet Tunnel and removes the VPN profile.
     func stop() {
         joinTask?.cancel()
         joinTask = nil
@@ -79,17 +91,51 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         Task { await stopAndRemoveProfile() }
     }
 
+    /// Shows why the tunnel ended whenever the extension takes it down itself.
+    func watchTunnel() async {
+        for await change in NotificationCenter.default.notifications(named: .NEVPNStatusDidChange) {
+            guard let connection = change.object as? NEVPNConnection,
+                  connection === manager?.connection else { continue }
+            showTunnelEnd(of: connection)
+        }
+    }
+
+    /// Replaces the link status with the extension's reason. A stop without one,
+    /// such as the person turning the VPN off, leaves the screen as it is, and a
+    /// join in progress owns the screen until it finishes.
+    private func showTunnelEnd(of connection: NEVPNConnection) {
+        guard connection.status == .disconnected else { return }
+        // Only the identity crosses into the completion; the connection itself is
+        // read again on the main actor.
+        let asked = ObjectIdentifier(connection)
+        connection.fetchLastDisconnectError { [weak self] error in
+            guard let end = TunnelEnd(error) else { return }
+            Task { @MainActor in
+                guard let self, let shown = self.manager?.connection,
+                      TunnelEnd.mayShow(
+                          joining: self.joinTask != nil,
+                          isShownProfile: ObjectIdentifier(shown) == asked,
+                          isDisconnected: shown.status == .disconnected
+                      ) else { return }
+                self.status = "Disconnected"
+                self.detail = end.message
+            }
+        }
+    }
+
     /// Loads this app's existing profile so the stop action also works after relaunch.
     func loadExistingProfile() async {
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-            manager = managers.first(where: { $0.localizedDescription == "Infraternal Simulator" })
+            // The system returns only this app's own profiles.
+            manager = managers.first
+            if let connection = manager?.connection { showTunnelEnd(of: connection) }
             if manager?.connection.status == .connected {
-                status = "Tunnel active"
-                detail = "The Simulator Packet Tunnel is active and can be stopped below."
+                status = "VPN on"
+                detail = "You can stop the VPN below."
             }
         } catch {
-            detail = "The Simulator tunnel profile could not be loaded."
+            detail = "The VPN profile could not be loaded."
         }
     }
 
@@ -102,10 +148,13 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     }
 
     /// Runs the complete approval and device-link exchange.
-    private func runJoin() async {
+    private func runJoin(deviceName: String) async {
+        // A tunnel started only for this join is stopped again if the join fails.
+        var startedHere: NETunnelProviderSession?
         do {
             let origin = try serverOrigin(input: server)
-            let tunnel = try await startExtension()
+            let (tunnel, wasRunning) = try await startExtension(deviceName: deviceName)
+            if !wasRunning { startedHere = tunnel }
             let facts = try await sendProviderMessage(tunnel, command: "enrolment")
             if let bytes = try? await sendProviderMessage(tunnel, command: "memory"),
                let reading = try? JSONDecoder().decode(JoinResult.self, from: bytes),
@@ -117,7 +166,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             let started = try await send(join.startRequest())
             let approval = try join.onStart(reply: started)
             status = "Waiting for approval"
-            detail = "Approve this device in the server's passkey sheet."
+            detail = "Approve this device in the sign-in sheet. The VPN connects after the approval."
             try openApprovalPage(approval.approvalUrl)
 
             let clock = ContinuousClock()
@@ -134,18 +183,15 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                     authSession?.cancel()
                     authSession = nil
                     status = "Joining"
-                    detail = "Rust is verifying the invitation and opening the QUIC device link."
+                    detail = "Approved. Connecting to the server."
                     let result = try await sendProviderMessage(tunnel, invitation: json)
                     let payload = try JSONDecoder().decode(JoinResult.self, from: result)
                     updateMemory(payload.memorySamples)
                     status = payload.status
                     guard payload.status == "Connected" else {
-                        throw JoinFlowError.provider("The Rust device link did not open.")
+                        throw JoinFlowError.provider("The server connection did not open.")
                     }
-                    detail = "Rust join: \(payload.joinElapsedMilliseconds ?? 0) ms."
-                    if let milliseconds = payload.rttMilliseconds {
-                        detail += " Ping: \(milliseconds) ms."
-                    }
+                    detail = "This device is connected to the mesh."
                     logger.notice("J1312_JOIN elapsed_ms=\(payload.joinElapsedMilliseconds ?? 0, privacy: .public)")
                     busy = false
                     return
@@ -155,9 +201,10 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         } catch {
             authSession?.cancel()
             authSession = nil
+            startedHere?.stopVPNTunnel()
             if Task.isCancelled {
                 status = "Not joined"
-                detail = "The Simulator tunnel has stopped."
+                detail = "The VPN has stopped."
             } else {
                 status = "Join failed"
                 detail = String(describing: error)
@@ -166,28 +213,13 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         }
     }
 
-    /// Shows the Q3 Simulator limit against the extension's measured footprint.
+    /// Logs the extension's measured footprint, which `scripts/ios/check-memory`
+    /// reads against its limit.
     private func updateMemory(_ samples: [MemorySample]) {
-        let measured = samples.compactMap { sample -> (String, UInt64)? in
-            guard let bytes = sample.bytes else { return nil }
+        for sample in samples {
+            guard let bytes = sample.bytes else { continue }
             logger.notice("J1312_MEMORY phase=\(sample.phase, privacy: .public) bytes=\(bytes, privacy: .public)")
-            return (sample.phase, bytes)
         }
-        let idle = measured.first(where: { $0.0 == "idle" })?.1
-        let active = measured.filter { $0.0 != "idle" }.map(\.1).max()
-        let idleText = idle.map { String(format: "%.2f MiB", Double($0) / 1_048_576) } ?? "not measured"
-        let activeText = active.map { String(format: "%.2f MiB", Double($0) / 1_048_576) } ?? "not measured"
-        let required = ["idle", "join_start", "csr_ready", "http_reply", "certificate_verified", "quic_connected"]
-        let phases = Set(samples.map(\.phase))
-        let limit: String
-        if !required.allSatisfy(phases.contains) {
-            limit = "measurement incomplete"
-        } else if max(idle ?? 0, active ?? 0) <= 20 * 1_048_576 {
-            limit = "within limit"
-        } else {
-            limit = "over 20 MiB limit"
-        }
-        memory = "Extension phys_footprint: idle \(idleText), join peak \(activeText) (\(limit))"
     }
 
     /// Waits for the VPN interface to close before removing this app's profile.
@@ -204,8 +236,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             try await manager.removeFromPreferences()
             self.manager = nil
             status = "Not joined"
-            detail = "The Simulator tunnel has stopped."
-            memory = ""
+            detail = "The VPN has stopped."
             busy = false
         } catch {
             detail = "The tunnel profile could not be removed."
@@ -214,36 +245,45 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     }
 
     /// Creates and starts the Packet Tunnel provider with no included routes.
-    private func startExtension() async throws -> NETunnelProviderSession {
+    private func startExtension(
+        deviceName: String
+    ) async throws -> (session: NETunnelProviderSession, wasRunning: Bool) {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-        let manager = managers.first(where: { $0.localizedDescription == "Infraternal Simulator" })
-            ?? NETunnelProviderManager()
+        let manager = managers.first ?? NETunnelProviderManager()
         let tunnelProtocol = NETunnelProviderProtocol()
-        tunnelProtocol.providerBundleIdentifier = "org.kayg.infraternal.ios.PacketTunnel"
+        guard let tunnelIdentifier = Bundle.main.object(
+            forInfoDictionaryKey: "InfraternalTunnelBundleIdentifier"
+        ) as? String, !tunnelIdentifier.isEmpty else {
+            throw JoinFlowError.extensionUnavailable
+        }
+        tunnelProtocol.providerBundleIdentifier = tunnelIdentifier
         tunnelProtocol.serverAddress = "Infraternal device join"
         tunnelProtocol.providerConfiguration = ["hostname": deviceName]
         manager.protocolConfiguration = tunnelProtocol
-        manager.localizedDescription = "Infraternal Simulator"
+        manager.localizedDescription = "Infraternal"
         manager.isEnabled = true
         try await manager.saveToPreferences()
         try await manager.loadFromPreferences()
         guard let session = manager.connection as? NETunnelProviderSession else {
             throw JoinFlowError.extensionUnavailable
         }
+        let wasRunning = session.status == .connected
         try session.startVPNTunnel(options: nil)
         self.manager = manager
         try await waitUntilConnected(session)
-        return session
+        return (session, wasRunning)
     }
 
-    /// Waits for the extension process to finish its Network Extension handshake.
+    /// Waits quietly, for up to a minute, for the extension to be running. The
+    /// extension holds this device's new key while the join waits for approval.
     private func waitUntilConnected(_ session: NETunnelProviderSession) async throws {
-        for _ in 0..<100 {
-            if session.status == .connected { return }
-            if session.status == .invalid || session.status == .disconnected {
-                throw JoinFlowError.extensionUnavailable
+        var start = TunnelStart()
+        for _ in 0..<300 {
+            switch start.observe(TunnelStart.Status(session.status)) {
+            case .up: return
+            case .failed: throw JoinFlowError.extensionUnavailable
+            case .waiting: try await Task.sleep(for: .milliseconds(200))
             }
-            try await Task.sleep(for: .milliseconds(200))
         }
         throw JoinFlowError.extensionUnavailable
     }
@@ -351,7 +391,7 @@ private struct MemorySample: Decodable {
     let bytes: UInt64?
 }
 
-/// Errors from the short Simulator join flow.
+/// Errors from the join flow.
 private enum JoinFlowError: Error, CustomStringConvertible {
     case extensionUnavailable
     case approvalExpired
@@ -373,6 +413,22 @@ private enum JoinFlowError: Error, CustomStringConvertible {
     }
 }
 
+/// Reads the system's tunnel status into the app's own, which tests can drive.
+private extension TunnelStart.Status {
+    /// An unknown future status counts as invalid.
+    init(_ status: NEVPNStatus) {
+        switch status {
+        case .disconnected: self = .disconnected
+        case .connecting: self = .connecting
+        case .connected: self = .connected
+        case .reasserting: self = .reasserting
+        case .disconnecting: self = .disconnecting
+        case .invalid: self = .invalid
+        @unknown default: self = .invalid
+        }
+    }
+}
+
 /// The one screen for starting the join and reading the current extension state.
 private struct ContentView: View {
     /// The join flow and display state owned by the root app scene.
@@ -388,18 +444,17 @@ private struct ContentView: View {
                         .keyboardType(.URL)
                         .autocorrectionDisabled()
                     TextField("Device name", text: $model.deviceName)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                 }
                 Section("Device link") {
                     Label(model.status, systemImage: model.status == "Connected" ? "checkmark.circle.fill" : "network")
                     Text(model.detail).font(.footnote).foregroundStyle(.secondary)
-                    if !model.memory.isEmpty {
-                        Text(model.memory).font(.footnote).monospacedDigit()
-                    }
                 }
                 Section {
                     Button("Join device", action: model.beginJoin)
                         .disabled(model.busy)
-                    Button("Stop and remove Simulator profile", role: .destructive, action: model.stop)
+                    Button("Stop and remove VPN profile", role: .destructive, action: model.stop)
                         .disabled(!model.hasManager)
                 }
             }
@@ -408,6 +463,7 @@ private struct ContentView: View {
         }
         .fontDesign(.monospaced)
         .task { await model.loadExistingProfile() }
+        .task { await model.watchTunnel() }
     }
 }
 

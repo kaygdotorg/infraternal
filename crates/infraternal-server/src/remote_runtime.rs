@@ -462,6 +462,19 @@ impl RemoteHosts {
         factory.as_ref().map(|factory| factory.tls.current())
     }
 
+    /// Use the same device lease registry for WebSocket and QUIC admission.
+    pub(crate) fn device_links(&self) -> Option<Arc<crate::remote_device_link::DeviceLinks>> {
+        let factory = self.3.lock().ok()?;
+        factory
+            .as_ref()
+            .map(|factory| factory.limits.devices.clone())
+    }
+
+    /// Read the live plugin runtime for scoped device mesh coordination.
+    pub(crate) async fn device_mesh_runtime(&self) -> Option<crate::plugins::PluginRuntime> {
+        self.2.lock().await.upgrade()
+    }
+
     #[cfg(all(feature = "remote", any(test, feature = "native-streams")))]
     pub(crate) async fn node(
         &self,

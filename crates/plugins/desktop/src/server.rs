@@ -248,7 +248,9 @@ impl DesktopServer {
                             .and_then(|bytes| prepared_capture(&bytes, id))
                             .and_then(|state| match state {
                                 PreparedCapture::Ready => Ok(()),
-                                PreparedCapture::Gone(_) => Err(Error::Unavailable),
+                                PreparedCapture::Gone(_) | PreparedCapture::PermissionMissing => {
+                                    Err(Error::Unavailable)
+                                }
                             })
                     },
                 };
@@ -787,6 +789,12 @@ async fn capture(
                     session.close_for(reason);
                     break;
                 }
+                Some(PreparedCapture::PermissionMissing) => {
+                    // The helper already showed the macOS permission request. Close this session
+                    // once so the viewer diagnoses its inventory instead of retrying the lane.
+                    session.close();
+                    break;
+                }
                 None => {
                     tokio::select! { biased; _ = stopped.changed() => break, () = tokio::time::sleep(Duration::from_millis(200)) => {} }
                     continue;
@@ -1138,12 +1146,14 @@ struct InventoryPage {
     /// Where to continue, or `None` on the last page.
     cursor: Option<String>,
 }
-/// The source either reserved the capture or confirmed that its original window closed.
+/// The source reserved capture, confirmed that its original window closed, or reported a missing permission.
 enum PreparedCapture {
     /// The source can accept a capture lane.
     Ready,
     /// This session ended for good, for the given reason.
     Gone(EndReason),
+    /// macOS refused to start capture because a privacy grant is missing.
+    PermissionMissing,
 }
 
 /// Reads the source's preparation reply, after confirming it names session `id`.
@@ -1160,6 +1170,15 @@ fn prepared_capture(bytes: &[u8], id: SessionId) -> Result<PreparedCapture, Erro
             Ok(PreparedCapture::Gone(EndReason::from_helper_word(
                 value["reason"].as_str(),
             )))
+        } else if value["state"] == "permission_missing" {
+            if matches!(
+                value["permission"].as_str(),
+                Some("screen_recording" | "accessibility")
+            ) {
+                Ok(PreparedCapture::PermissionMissing)
+            } else {
+                Err(Error::Invalid)
+            }
         } else {
             Ok(PreparedCapture::Ready)
         }
@@ -1168,6 +1187,7 @@ fn prepared_capture(bytes: &[u8], id: SessionId) -> Result<PreparedCapture, Erro
     }
 }
 
+/// Tests capture preparation and viewer control state transitions.
 #[cfg(test)]
 mod viewer_tests {
     use super::*;
@@ -1179,6 +1199,34 @@ mod viewer_tests {
         fn may_control(&self, user: &str, _: &str, owner: &str) -> bool {
             user == owner
         }
+    }
+
+    /// Accepts the source's named privacy refusal so a viewer can diagnose inventory and offer Retry.
+    #[test]
+    fn preparation_permission_refusal_is_distinct_from_ready() {
+        let id = uuid::Uuid::from_u128(11).into_bytes();
+        let session_id = uuid::Uuid::from_bytes(id).to_string();
+        let body = serde_json::to_vec(&json!({
+            "session_id": session_id,
+            "state": "permission_missing",
+            "permission": "screen_recording"
+        }))
+        .unwrap();
+        assert!(matches!(
+            prepared_capture(&body, id),
+            Ok(PreparedCapture::PermissionMissing)
+        ));
+
+        let unknown = serde_json::to_vec(&json!({
+            "session_id": session_id,
+            "state": "permission_missing",
+            "permission": "listen_event"
+        }))
+        .unwrap();
+        assert!(matches!(
+            prepared_capture(&unknown, id),
+            Err(Error::Invalid)
+        ));
     }
     #[tokio::test]
     async fn waiting_input_cannot_cross_a_controller_handover() {
