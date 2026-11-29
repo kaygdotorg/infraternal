@@ -18,6 +18,7 @@ use infraternal_mesh_node::{
     },
     enrolment::Enrolment,
     node_actions::{Request, parse_action},
+    peer_stats::peer_paths,
 };
 use serde_json::json;
 use std::{
@@ -388,8 +389,45 @@ fn ends_enrollment(code: u16) -> bool {
     matches!(u32::from(code), close::REVOKED | close::EXPIRED)
 }
 
+/// One installed peer's direct path, for the phone's diagnostic list.
+#[derive(uniffi::Record)]
+pub struct DevicePeerPath {
+    /// The peer's mesh IPv4 address.
+    pub address: String,
+    /// Where packets are sent; absent while this node waits to hear from the peer.
+    pub endpoint: Option<String>,
+    /// Seconds since the last handshake; absent before the first one.
+    pub handshake_age_secs: Option<u64>,
+    /// Bytes received from the peer.
+    pub received_bytes: u64,
+    /// Bytes sent to the peer.
+    pub sent_bytes: u64,
+}
+
 #[uniffi::export]
 impl DeviceMeshSession {
+    /// The paths to the node's peers, or nothing while the node is busy applying a
+    /// change, is gone, or has no policy yet. It never waits for the node, whose
+    /// change may be waiting for the provider that asks.
+    pub fn peer_paths(&self) -> Option<Vec<DevicePeerPath>> {
+        let node = self.node.try_lock().ok()?;
+        let node = &node.as_ref()?.node;
+        let counters = node.counters().ok()?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        Some(
+            peer_paths(node.config()?, &counters, now)
+                .into_iter()
+                .map(|path| DevicePeerPath {
+                    address: path.address.to_string(),
+                    endpoint: path.endpoint.map(|endpoint| endpoint.to_string()),
+                    handshake_age_secs: path.handshake_age_secs,
+                    received_bytes: path.received_bytes,
+                    sent_bytes: path.sent_bytes,
+                })
+                .collect(),
+        )
+    }
+
     /// Open a new bounded control carrier for the same provider-owned node.
     /// # Errors
     /// Reports an unavailable worker or a retired enrollment.

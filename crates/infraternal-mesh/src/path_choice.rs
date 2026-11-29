@@ -192,11 +192,35 @@ pub fn beats(
     let margin = band(median);
     if challenger == Path::Direct {
         // Direct wins inside the band: it may be slower, but by less than the margin.
-        worst < median + margin && typical < best + margin
+        inside_band(challenger_samples, current_samples, now)
     } else {
         // Faster by the margin on every sample, and typically faster than the current's best.
         worst + margin <= median && typical + margin <= best
     }
+}
+
+/// Whether a preferred path may take over from `current` although it is a little slower:
+/// both windows are [`Samples::sustained`], the preferred path's worst sample is below the
+/// current median plus [`band`], and its median is below the current best plus the band.
+///
+/// This is the rule [`Path::Direct`] gets against a relay. A relay's QUIC carrier uses it too
+/// to win its pair back from the TCP standby it failed over to: the transport order prefers
+/// QUIC, and equal round trips would otherwise keep the pair on TCP for good (J1399 P1-3).
+#[must_use]
+pub fn inside_band(preferred: &Samples, current: &Samples, now: Duration) -> bool {
+    if !preferred.sustained(now) || !current.sustained(now) {
+        return false;
+    }
+    let (Some(median), Some(best), Some(worst), Some(typical)) = (
+        current.median(),
+        current.best(),
+        preferred.worst(),
+        preferred.median(),
+    ) else {
+        return false;
+    };
+    let margin = band(median);
+    worst < median + margin && typical < best + margin
 }
 
 /// Whether a pair on an unmeasured default should take `challenger` as its first measured
@@ -251,6 +275,14 @@ impl Selector {
         }
     }
 
+    /// Whether a preference switch is allowed now: [`DWELL`] has passed since the last switch
+    /// (always true before the first one).
+    #[must_use]
+    pub fn dwell_over(&self, now: Duration) -> bool {
+        self.switched_at
+            .is_none_or(|at| now.saturating_sub(at) >= DWELL)
+    }
+
     /// Decide whether to move to a measurably faster path, and move if so.
     ///
     /// `paths` lists every usable path with its samples, the current one included. Returns the
@@ -263,10 +295,7 @@ impl Selector {
         paths: impl IntoIterator<Item = (Path, &'a Samples)> + Clone,
     ) -> Option<Path> {
         let current = self.current?;
-        if self
-            .switched_at
-            .is_some_and(|at| now.saturating_sub(at) < DWELL)
-        {
+        if !self.dwell_over(now) {
             return None;
         }
         let current_samples = paths

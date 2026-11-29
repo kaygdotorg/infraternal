@@ -30,6 +30,8 @@ import { createAuthorityControl } from "../addhost/authority-unlock";
 import { mockInboxItems } from "./inbox-items";
 import { inboxFor } from "../inbox-host";
 import { createAccessReportInbox } from "../access-left.on-demand";
+import { createDevicesWaitingInbox } from "../devices-waiting.on-demand";
+import { mockDevicesWaiting } from "./devices-waiting";
 import { mockAccessReports } from "./access-reports";
 import { createOverlayFlowHost } from "../addhost/flow-host";
 import { createWindowFlowHost } from "../addhost/window-host";
@@ -106,6 +108,8 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
   const accessLeft = accessScene ? createAccessReportInbox(core, mockAccessReports(accessScene, world.role === "operator", accessLater)) : undefined;
   // The "arrives while the page is open" scene asks again soon, rather than waiting a minute.
   if (accessLater) window.setTimeout(() => { void accessLeft?.refresh(); }, 3500);
+  // `?waiting=1` (#580): two devices waiting to be approved, one with the longest name a device may have.
+  const waiting = query.get("waiting") === "1" ? createDevicesWaitingInbox(core, mockDevicesWaiting(), () => undefined) : undefined;
   const addHost = createAddHost(core, {
     host: createWindowFlowHost(() => canvas.cx, createOverlayFlowHost(core.stage)),
     service: provisioning,
@@ -417,6 +421,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
     dispose() {
       authority.dispose();
       accessLeft?.dispose();
+      waiting?.dispose();
       setupDemo?.dispose();
       startupDemo?.dispose();
       events.abort();

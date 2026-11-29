@@ -476,7 +476,8 @@ async fn credentials_from_pem_serve_and_a_mismatched_key_is_refused() {
     let (certificate, key) = ca.issue_pem(Purpose::Relay(NAME));
     let root = ca.pem();
     let credentials =
-        tls::Credentials::from_pem(&format!("{certificate}{key}"), &[root.clone()]).unwrap();
+        tls::Credentials::from_pem(&format!("{certificate}{key}"), std::slice::from_ref(&root))
+            .unwrap();
     let relay = Relay::start(
         "127.0.0.1:0".parse().unwrap(),
         credentials,
@@ -488,5 +489,79 @@ async fn credentials_from_pem_serve_and_a_mismatched_key_is_refused() {
     let (_, other_key) = ca.issue_pem(Purpose::Relay(NAME));
     assert!(tls::Credentials::from_pem(&format!("{certificate}{other_key}"), &[root]).is_err());
     assert!(tls::Credentials::from_pem(&format!("{certificate}{key}"), &[]).is_err());
+    relay.close().await;
+}
+
+/// A standby survives the preferred carrier closing, with the same link ID and no new request.
+#[tokio::test]
+async fn tcp_pair_is_linked_before_its_quic_pair_closes() {
+    use infraternal_plugin_relay::{
+        stream::{Carrier, Client as StreamClient, OpenCarrier},
+        wire::Request,
+    };
+
+    let mut ca = Authority::new();
+    let relay = relay(&mut ca, everyone());
+    let address = relay.local_addr().unwrap();
+    let (a, mut an) = client(&mut ca, address, host(1)).await;
+    let (b, mut bn) = client(&mut ca, address, host(2)).await;
+    let pair = token(1, 2);
+    let quic = linked(&a, &mut an, &b, &mut bn, pair).await;
+
+    let acceptor = relay.stream_acceptor();
+    let open: OpenCarrier = Arc::new(move || {
+        let acceptor = acceptor.clone();
+        Box::pin(async move {
+            let (client, server) = tokio::io::duplex(16 * 1024);
+            tokio::spawn(async move {
+                acceptor
+                    .serve(server, std::net::Ipv4Addr::LOCALHOST.into())
+                    .await;
+            });
+            Ok(Box::new(client) as Box<dyn Carrier>)
+        })
+    });
+    let (ta, mut tan) = StreamClient::connect(&open, ca.issue(Purpose::Host(host(1))), NAME, WAIT)
+        .await
+        .unwrap();
+    let (tb, mut tbn) = StreamClient::connect(&open, ca.issue(Purpose::Host(host(2))), NAME, WAIT)
+        .await
+        .unwrap();
+    ta.send(Request::Link(pair)).unwrap();
+    tb.send(Request::Link(pair)).unwrap();
+    let Some(Notice::Linked { token, id }) = tokio::time::timeout(WAIT, tan.recv()).await.unwrap()
+    else {
+        panic!("standby was not linked")
+    };
+    assert_eq!(token, pair);
+    assert_ne!(id, quic);
+    assert_eq!(
+        tokio::time::timeout(WAIT, tbn.recv()).await.unwrap(),
+        Some(Notice::Linked { token: pair, id })
+    );
+
+    let initial = frame(quic, b"preferred");
+    a.connection().send_datagram(initial.clone()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(WAIT, b.connection().read_datagram())
+            .await
+            .unwrap()
+            .unwrap(),
+        initial
+    );
+    a.close();
+    assert_eq!(notice(&mut bn).await, Notice::Unlinked { token: pair });
+    b.close();
+
+    let recovered = frame(id, b"standby");
+    ta.send_datagram(recovered.clone()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(WAIT, tb.read_datagram())
+            .await
+            .unwrap()
+            .unwrap(),
+        recovered
+    );
+    assert_eq!(relay.stats().hosts, 2);
     relay.close().await;
 }

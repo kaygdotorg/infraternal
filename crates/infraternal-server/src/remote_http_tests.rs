@@ -39,7 +39,8 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for JoinLog {
     }
 }
 
-/// An anonymous join refusal identifies its failed phase without exposing its capability or CSR.
+/// An anonymous join refusal logs at warn level with its reason code and failing check,
+/// returns the stable reason header, and never exposes its capability or CSR (#669).
 #[tokio::test]
 async fn join_refusal_logs_a_safe_reason() {
     let (_, pool, host) = crate::enrollment::authority::tests::enrolled().await;
@@ -63,7 +64,7 @@ async fn join_refusal_logs_a_safe_reason() {
     );
     let capture = JoinLog::default();
     let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
+        .with_max_level(tracing::Level::WARN)
         .json()
         .with_writer(capture.clone())
         .finish();
@@ -81,11 +82,265 @@ async fn join_refusal_logs_a_safe_reason() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response
+            .headers()
+            .get(JOIN_REASON_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some(JoinRefusalReason::InvitationInvalid.as_str())
+    );
     let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("\"level\":\"WARN\""), "{text}");
     assert!(text.contains("remote_join_refused"), "{text}");
-    assert!(text.contains("invitation"), "{text}");
+    assert!(text.contains("invitation_invalid"), "{text}");
+    assert!(text.contains("preflight_invitation"), "{text}");
     assert!(!text.contains(&capability));
     assert!(!text.contains(&encoded_csr));
+}
+
+/// #669 P1-1: an unauthenticated flood of bad `POST /remote/join` requests is
+/// capped at `PRE_AUTH_WARN_BURST` warn lines per window so it cannot flood `journald`.
+#[tokio::test]
+async fn pre_auth_join_refusal_warn_logs_are_rate_limited() {
+    let (_, pool, host) = crate::enrollment::authority::tests::enrolled().await;
+    let auth = Auth::new(
+        pool.clone(),
+        "auth.example.test",
+        "https://auth.example.test",
+    )
+    .await
+    .unwrap();
+    let material = crate::ca::tests::test_material();
+    let app = router(
+        auth,
+        pool,
+        Arc::new(Signer(material.clone())),
+        EnrollmentEndpoint {
+            ca_der: material.issuer().to_der().unwrap(),
+            endpoint: "127.0.0.1:4443".parse().unwrap(),
+            server_name: "localhost".into(),
+        },
+    );
+    let capture = JoinLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .json()
+        .with_writer(capture.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let capability = "x".repeat(43);
+    let encoded_csr = B64.encode(csr(&PKey::generate_ed25519().unwrap()));
+    for _ in 0..20 {
+        let response = request(
+            &app,
+            "/remote/join",
+            json!({
+                "host_id": host, "mode": "rootless", "token": capability, "csr_der": encoded_csr,
+            }),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let warn_lines = text
+        .lines()
+        .filter(|line| line.contains("\"level\":\"WARN\"") && line.contains("remote_join_refused"))
+        .count();
+    assert_eq!(
+        warn_lines,
+        usize::try_from(PRE_AUTH_WARN_BURST).unwrap(),
+        "pre-auth warn logs must be capped at PRE_AUTH_WARN_BURST:\n{text}"
+    );
+}
+
+/// #669: a join against a cold-locked CA logs `ca_locked` at warn level and
+/// returns `infraternal-join-reason: ca_locked` so the operator knows to unlock the CA.
+#[tokio::test]
+async fn locked_ca_join_refusal_logs_warn_and_returns_reason_header() {
+    let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
+    let auth = Auth::new(
+        pool.clone(),
+        "auth.example.test",
+        "https://auth.example.test",
+    )
+    .await
+    .unwrap();
+    let material = crate::ca::tests::test_material();
+    let key = PKey::generate_ed25519().unwrap();
+    let digest: [u8; 32] = openssl::sha::sha256(&key.raw_public_key().unwrap());
+    let token = store
+        .issue("owner", host, Mode::Rootless, now().unwrap(), &digest)
+        .await
+        .unwrap();
+    let locked = Arc::new(crate::ca_memory::MemoryCaSource::cold_start(
+        material.issuer().clone(),
+    ));
+    let app = router_with_store(
+        auth,
+        pool,
+        store,
+        locked,
+        EnrollmentEndpoint {
+            ca_der: material.issuer().to_der().unwrap(),
+            endpoint: "127.0.0.1:4443".parse().unwrap(),
+            server_name: "localhost".into(),
+        },
+    );
+    let capture = JoinLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .json()
+        .with_writer(capture.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let encoded_csr = B64.encode(csr(&key));
+    let response = request(
+        &app,
+        "/remote/join",
+        json!({
+            "host_id": host, "mode": "rootless", "token": token.secret(), "csr_der": encoded_csr,
+        }),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response
+            .headers()
+            .get(JOIN_REASON_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some(JoinRefusalReason::CaLocked.as_str())
+    );
+    let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("\"level\":\"WARN\""), "{text}");
+    assert!(text.contains("remote_join_refused"), "{text}");
+    assert!(text.contains("ca_locked"), "{text}");
+    assert!(text.contains("ca_signer_available"), "{text}");
+    assert!(!text.contains(token.secret()));
+    assert!(!text.contains(&encoded_csr));
+}
+
+/// #669 regression: newly issued join certificates backdate `notBefore` by
+/// `HOST_CERT_BACKDATE` so a client whose clock trails the server by seconds
+/// (or a sub-second boundary) verifies the leaf with both OpenSSL and rustls.
+#[tokio::test]
+async fn join_certificate_backdates_not_before_for_clock_skew() {
+    let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
+    let auth = Auth::new(
+        pool.clone(),
+        "auth.example.test",
+        "https://auth.example.test",
+    )
+    .await
+    .unwrap();
+    let material = crate::ca::tests::test_material();
+    let key = PKey::generate_ed25519().unwrap();
+    let digest: [u8; 32] = openssl::sha::sha256(&key.raw_public_key().unwrap());
+    let server_now = now().unwrap();
+    let token = store
+        .issue("owner", host, Mode::Rootless, server_now, &digest)
+        .await
+        .unwrap();
+    let app = router_with_store(
+        auth,
+        pool,
+        store,
+        Arc::new(Signer(material.clone())),
+        EnrollmentEndpoint {
+            ca_der: material.issuer().to_der().unwrap(),
+            endpoint: "127.0.0.1:4443".parse().unwrap(),
+            server_name: "localhost".into(),
+        },
+    );
+    let response = request(
+        &app,
+        "/remote/join",
+        json!({
+            "host_id": host,
+            "mode": "rootless",
+            "token": token.secret(),
+            "csr_der": B64.encode(csr(&key)),
+        }),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: JoinResponse =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let leaf_der = B64.decode(&body.certificate_der).unwrap();
+    let leaf = openssl::x509::X509::from_der(&leaf_der).unwrap();
+
+    // OpenSSL verification at `server_now - 60` (client 60s behind server) must succeed.
+    let mut trust = openssl::x509::store::X509StoreBuilder::new().unwrap();
+    trust.add_cert(material.issuer().clone()).unwrap();
+    let mut params = openssl::x509::verify::X509VerifyParam::new().unwrap();
+    params
+        .set_purpose(openssl::x509::X509PurposeId::SSL_CLIENT)
+        .unwrap();
+    params.set_time(server_now - 60);
+    trust.set_param(&params).unwrap();
+    let chain = openssl::stack::Stack::new().unwrap();
+    let ok = openssl::x509::X509StoreContext::new()
+        .unwrap()
+        .init(
+            &trust.build(),
+            &leaf,
+            &chain,
+            openssl::x509::X509StoreContextRef::verify_cert,
+        )
+        .unwrap();
+    assert!(
+        ok,
+        "client 60s behind server must accept backdated join leaf"
+    );
+
+    // Client more than HOST_CERT_BACKDATE behind server is still refused as not yet valid.
+    let mut trust_early = openssl::x509::store::X509StoreBuilder::new().unwrap();
+    trust_early.add_cert(material.issuer().clone()).unwrap();
+    let mut params_early = openssl::x509::verify::X509VerifyParam::new().unwrap();
+    params_early
+        .set_purpose(openssl::x509::X509PurposeId::SSL_CLIENT)
+        .unwrap();
+    params_early.set_time(server_now - crate::ca::HOST_CERT_BACKDATE - 10);
+    trust_early.set_param(&params_early).unwrap();
+    let early_ok = openssl::x509::X509StoreContext::new()
+        .unwrap()
+        .init(
+            &trust_early.build(),
+            &leaf,
+            &chain,
+            openssl::x509::X509StoreContextRef::verify_cert,
+        )
+        .unwrap();
+    assert!(
+        !early_ok,
+        "client further behind than HOST_CERT_BACKDATE must still reject leaf"
+    );
+
+    // rustls WebPkiClientVerifier (used by iOS `infraternal-link`) at `server_now - 60`
+    // must accept the backdated leaf, and at `server_now - HOST_CERT_BACKDATE - 10`
+    // must classify it as `CertificateNotYetValid` (J1449 P2-6, P2-7).
+    let ca_der = material.issuer().to_der().unwrap();
+    infraternal_link::join::verify_leaf_at(
+        &leaf_der,
+        &ca_der,
+        u64::try_from(server_now - 60).unwrap(),
+    )
+    .expect("rustls verifier 60s behind server must accept backdated join leaf");
+    assert_eq!(
+        infraternal_link::join::verify_leaf_at(
+            &leaf_der,
+            &ca_der,
+            u64::try_from(server_now - crate::ca::HOST_CERT_BACKDATE - 10).unwrap(),
+        ),
+        Err(infraternal_link::join::JoinError::Refused(
+            JoinRefusalReason::CertificateNotYetValid
+        ))
+    );
 }
 
 fn csr(key: &openssl::pkey::PKey<openssl::pkey::Private>) -> Vec<u8> {

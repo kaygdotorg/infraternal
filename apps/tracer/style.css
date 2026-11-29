@@ -512,9 +512,8 @@ button { color: inherit; }
    colour, never legible text; the blur is at least about 1.5x the terminal line height, about 28 px). Tinted and Clear
    blur less than that on the shared material (8 and 24 px), which let terminal text and window titles read through the
    palette; here the palette alone takes the floor. Frosted already blurs 32 px and Solid has no glass, so neither is touched.
-   The fill also never falls below a floor of the page colour. The blur is one static region while the palette is open. */
+   The selected fill comes from the shared ui-overlay-surface rule; the blur is one static region while the palette is open. */
 :root[data-card="tinted"] .palette, :root[data-card="clear"] .palette { --ui-overlay-blur: 1.75rem; }
-.palette { --ui-overlay-background: color-mix(in oklab, var(--overlay) 58%, var(--bg)); }
 .palette:not([hidden]) { transition-duration: calc(var(--t-panel) * var(--ui-motion-scale, 1)); }
 @starting-style { .palette:not([hidden]) { opacity: 0; transform: translate(-50%, -0.375rem) scale(0.98); } }
 .palette[hidden] { display: none; opacity: 0; transform: translate(-50%, -0.25rem) scale(0.99); }

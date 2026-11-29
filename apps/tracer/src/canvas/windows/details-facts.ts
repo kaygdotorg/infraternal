@@ -102,13 +102,14 @@ export function detailsFacts(input: DetailsInput): DetailsFacts {
   const link = (key: string, value: string, hint?: string) => ({ key, value, group: "Link", ...(hint ? { hint } : {}) });
   const mesh = (key: string, value: string) => ({ key, value, group: "Mesh" });
   const own = (key: string, value: string) => ({ key, value, group: "Session" });
-  const meshAccess = input.mesh?.state !== "On"
+  const firewallState = input.mesh?.state !== "On"
     ? ({ Off: "Off", Waiting: "Waiting for server", Stopping: "Stopping" } as const)[input.mesh?.state ?? "Off"]
-    : input.mesh.enforcement === "userspace" ? "Userspace packet filter" : "Kernel WireGuard";
+    : "On";
   const kernelGuard = input.mesh?.kernelGuard;
-  const kernelGuardText = kernelGuard && (kernelGuard.state === "installed"
-    ? kernelGuard.detail
-    : `Missing: ${kernelGuard.missing.join(", ")}${kernelGuard.missing.length ? "; " : ""}${kernelGuard.detail}`);
+  // Keep implementation names, executable paths and missing-rule lists out of the user's main status line.
+  const extraFirewallState = kernelGuard
+    ? ({ installed: "On", pending: "Starting…", missing: "Off", failed: "Unavailable" } as const)[kernelGuard.state]
+    : undefined;
   return {
     ...(input.loading ? { loading: true } : {}),
     ...(os ? { os } : {}),
@@ -123,8 +124,8 @@ export function detailsFacts(input: DetailsInput): DetailsFacts {
         link("Address", host.address ?? ""),
         link("How it is reached", input.extended ? host.reach ?? "" : ""),
         ...(input.mesh ? [
-          mesh("Mesh access rules", meshAccess),
-          ...(kernelGuardText ? [mesh("Kernel guard", kernelGuardText)] : []),
+          mesh("Firewall", firewallState),
+          ...(extraFirewallState ? [mesh("Extra firewall protection", extraFirewallState)] : []),
         ] : []),
         own("Name", session?.name ?? ""),
         own("Started", session?.started ?? ""),

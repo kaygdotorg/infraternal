@@ -146,12 +146,9 @@ async function screenshotMatrix(page: Page, testInfo: TestInfo, width: number, h
     const readPalette = (): Promise<{ paletteMaterial: { background: string; line: string; shadow: string }; paletteFill: string }> => page.locator("#palette").evaluate((element) => {
       const style = getComputedStyle(element);
       const probe = document.createElement("div");
-      // D219: the palette's fill is ITS card tint mixed 58% over the page colour, so it is never thinner than the shared
-      // material and no text reads through it. The tint is the palette's own, not a capsule's: since the glass rules (D365) a
-      // surface over the terminal carries its own solved tint, and until the glass has read the cells it is the static floor
-      // (the theme's solid card on Paper), thicker than the capsule's. The browser works out the expected colour from the same
-      // two inputs, inside the palette so that the page colour resolves where the palette reads it.
-      probe.style.background = `color-mix(in oklab, ${style.getPropertyValue("--overlay")} 58%, var(--bg))`;
+      // The palette uses its own solved shared fill. Resolve the token inside the palette so the browser reads the same
+      // adaptive tint that its background uses, including any fallback for text on the terminal below it.
+      probe.style.background = style.getPropertyValue("--overlay");
       element.append(probe);
       const fill = getComputedStyle(probe).backgroundColor;
       probe.remove();

@@ -7,6 +7,7 @@
 import { resolve } from "node:path";
 import { expect, test, type BrowserContext, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
+import { expectKeyValueWrapping } from "./helpers/key-value-wrapping";
 
 const OUT = tracerEvidencePath("account-card");
 const SIZES = [
@@ -14,6 +15,7 @@ const SIZES = [
   ["phone", { width: 393, height: 852 }, 3],
 ] as const;
 
+/** Opens the account mockup and its card in the selected theme and viewport. */
 async function open(context: BrowserContext, theme: string, data: string, phone: boolean): Promise<Page> {
   const page = await context.newPage();
   await page.goto(`/?mock=1&proto=clusters&scene=3&account=1&bg=none&theme=${theme}&data=${data}`);
@@ -23,6 +25,7 @@ async function open(context: BrowserContext, theme: string, data: string, phone:
   await page.locator(".ui-sidebar-user").click();
   await expect(page.locator('.ac[data-open="true"]')).toBeVisible({ timeout: 8000 });
   await page.waitForTimeout(600);
+  await expectKeyValueWrapping(page.locator(".ac .ui-kv-row"), `account ${data} ${theme}`);
   void phone;
   return page;
 }
@@ -43,12 +46,14 @@ for (const [name, viewport, scale] of SIZES) {
         await page.screenshot({ path: resolve(OUT, `card-healthy-${name}-${theme}.png`) });
         for (const id of ["recovery", "recovery-stale", "recovery-none", "one-passkey", "long"]) {
           await scenario(page, id);
+          await expectKeyValueWrapping(page.locator(".ac .ui-kv-row"), `account ${id} ${name} ${theme}`);
           await page.screenshot({ path: resolve(OUT, `card-${id}-${name}-${theme}.png`) });
         }
         await context.close();
         for (const data of ["empty", "one"]) {
           const c = await browser.newContext({ viewport, deviceScaleFactor: scale, ...(name === "phone" ? { hasTouch: true, isMobile: true } : {}) });
           const p = await open(c, theme, data, name === "phone");
+          await expectKeyValueWrapping(p.locator(".ac .ui-kv-row"), `account ${data} ${name} ${theme}`);
           await p.screenshot({ path: resolve(OUT, `card-data-${data}-${name}-${theme}.png`) });
           await c.close();
         }
@@ -60,6 +65,7 @@ for (const [name, viewport, scale] of SIZES) {
           const page = await open(context, theme, data, name === "phone");
           await page.locator(".ac .ui-kv-row", { hasText: "Logs in as" }).locator(".ui-kv-value").click();
           await expect(page.locator(".ac-pane[data-open]")).toBeVisible();
+          await expectKeyValueWrapping(page.locator(".ac .ui-kv-row"), `account logins ${data} ${name} ${theme}`);
           await page.waitForTimeout(700);
           await page.screenshot({ path: resolve(OUT, `logins-${data}-${name}-${theme}.png`) });
           // The pane scrolled to its end: the last account and "Access rules" are reachable and not cut.
