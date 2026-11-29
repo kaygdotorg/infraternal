@@ -169,6 +169,8 @@ final class RemoteControl {
             throw HelperFailure.permission(DesktopPermission.accessibility.rawValue)
         }
         guard let source else { throw HelperFailure.unavailable }
+        // A window that started before Accessibility was allowed gets its AX element now (#615).
+        geometry?.bindAccessibilityIfGranted()
         let idle = localIdleSeconds()
         guard idle >= 2 else { releaseHeld(); return ["accepted": false, "reason": "local_input", "pause_remaining_ms": (2-idle)*1000] }
         guard let type = input["type"] as? String else { throw HelperFailure.invalid }
