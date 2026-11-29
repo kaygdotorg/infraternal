@@ -5308,10 +5308,10 @@ access (#341 B19).
        failed A or AAAA addresses based on health checks. It can restore
        approved addresses when they recover. The infraternal server holds
        no DNS credential.
-     - **Route expiry.** D404 sets the public route lease.
+     - **Route expiry.** D406 sets the public route lease.
        [Publish grill](docs/design/publish-grill.md)
 
-404. **A public route has a 30 s lease (owner, 2026-11-29, #640, follows
+406. **A public route has a 30 s lease (owner, 2026-11-29, #640, follows
      D403):**
      - **Renewal.** The publish node requests a policy renewal every 5 s.
        The public route can serve traffic for up to 30 s from the last
@@ -5327,7 +5327,7 @@ access (#341 B19).
        requests and open streams for both access settings.
        [Publish grill](docs/design/publish-grill.md#e2-what-should-happen-when-the-publish-node-loses-contact-with-the-server)
 
-405. **The publish node shares UDP 443 across three protocols (owner,
+407. **The publish node shares UDP 443 across three protocols (owner,
      2026-11-29, #640, updates the port layout in D391 and D402):**
      - **Ownership.** Only publish nodes bind port 443 for managed ingress.
        Traefik owns TCP 443. The infraternal publish process owns UDP 443
@@ -5343,7 +5343,7 @@ access (#341 B19).
        latency, CPU, memory and effect on throughput.
        [Publish grill](docs/design/publish-grill.md#e5-how-does-the-publish-node-share-udp-443)
 
-406. **Publish is its own canvas section (owner, 2026-11-29, #640):**
+408. **Publish is its own canvas section (owner, 2026-11-29, #640):**
      - **Names.** Use Publish for the feature and publish node for the
        node role in the CLI, canvas, and docs. Edge is the release channel
        name. Console is the canvas section for terminals and app windows.

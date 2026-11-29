@@ -98,7 +98,7 @@ policy applies to all of them.
 | Keep Public and close Sign-in required | Continue new and open public traffic. Stop new signed-in requests and close signed-in streams on disconnect. | Public services can stay up while visitor sign-in needs current authority. | An unlimited public window can leave a withdrawn service open for the full outage. Some public apps still accept sensitive or state-changing requests. | Use this split with a short, explicit public lease. Close public traffic at expiry. |
 | Keep existing streams only | Block new requests and streams on both audiences, including on reused HTTP connections. Keep open responses and WebSockets until their deadlines. | Saves work already in flight and stops new access. | A WebSocket can accept new actions while open. Without a hard cutoff, a stream can survive a long outage or a grant change the publish node has yet to see. | Consider it only as a public drain option with a hard deadline. Use the sign-in cutoff above for private streams. |
 
-**Approved policy (D404, owner, 2026-11-29, #640).** The publish node requests a
+**Approved policy (D406, owner, 2026-11-29, #640).** The publish node requests a
 policy renewal every 5 s. The publish node treats a closed connection or a missed
 authenticated renewal deadline as loss of contact and closes sign-in routes.
 Public routes have a 30 s lease from the last accepted policy renewal.
@@ -255,7 +255,7 @@ cutoff. Measure cached DNS behavior and false removals in a fixture.
 
 ## E5. How does the publish node share UDP 443?
 
-**Approved decision (D405, owner, 2026-11-29, #640).** Traefik owns TCP
+**Approved decision (D407, owner, 2026-11-29, #640).** Traefik owns TCP
 443 on publish nodes. The infraternal publish process owns UDP 443 and uses
 the first bytes and connection state to separate WireGuard, the QUIC
 relay, and HTTP/3. HTTP/3 is part of the first Publish slice. Nodes without
@@ -354,7 +354,7 @@ fallback when UDP is unavailable.
 
 ## E6. Where does Publish fit?
 
-**Approved decision (D406, owner, 2026-11-29, #640).** Publish is its own
+**Approved decision (D408, owner, 2026-11-29, #640).** Publish is its own
 canvas section alongside Mesh and Console. Keep the publishing form and
 results in that section. Console contains terminals and app windows.
 

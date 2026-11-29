@@ -159,14 +159,14 @@ Recorded from the owner's answers on [#640](https://git.kayg.org/kayg/infraterna
 | A2 | Agreed. Use DNS-01 first, with HTTP-01 fallback wherever possible. Use publicly trusted certificates for browser HTTPS. No custom browser CA. |
 | A3 | Make it extremely easy to expose a service both privately into the mesh and publicly. The owner asked how the grant can be part of the Publish flow. See the proposal below. |
 | A4 | Agreed to scoped publishing and the three audiences. The owner is considering raising Community to five users as a separate tier decision. D32 and the current Community limit still apply. |
-| A5 | On 2026-11-28, the owner agreed to use the search palette for publishing. D406 puts Publish in its own canvas section. |
+| A5 | On 2026-11-28, the owner agreed to use the search palette for publishing. D408 puts Publish in its own canvas section. |
 | A6 | Agreed to report the effective route state, preserve a safe prior snapshot on apply failure and fail closed on revocation. |
 | A7 | The owner asked whether the data ever leaves the user. **Proxy metrics, logs, diagnostics and audit records stay on the user's own machines and are never sent to us.** |
 | B1 | Not yet. D2 stays in force and infraternal remains self-hosted. |
 | B2 | If hosting ever happens, the owner likes one microVM per customer, as in calternal, with its own port forward. This is a preference for a future hosting decision. |
 | B3 | Agreed to the proposed operating and edition approach if hosting is approved later. |
 
-For A1, the owner later chose D405. Traefik owns TCP 443. The publish node shares UDP 443 across WireGuard, the QUIC relay and HTTP/3 from the first Publish slice. For A2, HTTP-01 requires the CA to reach TCP 80 and applies to exact names. DNS-01 covers wildcard names and works when only 443 is forwarded. [UDP 443 follow-up](publish-grill.md#e5-how-does-the-publish-node-share-udp-443) · [ACME challenge types](https://letsencrypt.org/docs/challenge-types/)
+For A1, the owner later chose D407. Traefik owns TCP 443. The publish node shares UDP 443 across WireGuard, the QUIC relay and HTTP/3 from the first Publish slice. For A2, HTTP-01 requires the CA to reach TCP 80 and applies to exact names. DNS-01 covers wildcard names and works when only 443 is forwarded. [UDP 443 follow-up](publish-grill.md#e5-how-does-the-publish-node-share-udp-443) · [ACME challenge types](https://letsencrypt.org/docs/challenge-types/)
 
 ### A3 follow-up on Publish grants
 
