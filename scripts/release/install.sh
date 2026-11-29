@@ -195,8 +195,9 @@ EOF
     dest="$2"
     max_bytes="$3"
     allow_missing="${4:-0}"
+    if [ "$#" -ge 4 ]; then shift 4; else shift 3; fi
     status="$(curl -q --silent --show-error --location --proto "$curl_proto" --proto-redir "$curl_proto" \
-      --connect-timeout 10 --max-time 180 --max-filesize "$max_bytes" -o "$dest" -w '%{http_code}' "$url")" || return 1
+      --connect-timeout 10 --max-time 180 --max-filesize "$max_bytes" "$@" -o "$dest" -w '%{http_code}' "$url")" || return 1
     if [ "$allow_missing" = "1" ] && [ "$status" = "404" ]; then
       return 44
     fi
@@ -213,7 +214,8 @@ EOF
 
   # 1. Fetch the channel pointer (stable never falls back to edge).
   pointer_rc=0
-  fetch_bounded "$origin/releases/channels/$channel.json" "$staging/pointer.json" 65536 1 || pointer_rc=$?
+  fetch_bounded "$origin/releases/channels/$channel.json" "$staging/pointer.json" 65536 1 \
+    --dump-header "$staging/pointer.headers" || pointer_rc=$?
   if [ "$pointer_rc" -eq 44 ]; then
     if [ "$channel" = "stable" ]; then
       printf 'no stable release yet\n' >&2
@@ -226,7 +228,7 @@ EOF
   fi
 
   # Read one plain ASCII string field. Every value used here is also validated
-  # before use. The Worker writes the signature and version in one object.
+  # before use. Legacy clients also read this JSON object.
   pointer_field() {
     awk -v field="$1" '
       { raw = raw $0 "\n" }
@@ -267,9 +269,29 @@ EOF
     }
   fi
 
+  # Curl includes the headers from redirects. Read exactly one signature from
+  # the final response and ignore every earlier block.
+  pointer_signature() {
+    awk '
+      { sub(/\r$/, "") }
+      /^HTTP\// { count = 0; value = ""; next }
+      tolower($0) ~ /^x-infraternal-channel-signature:/ {
+        count++
+        value = $0
+        sub(/^[^:]*:[ \t]*/, "", value)
+        sub(/[ \t]*$/, "", value)
+      }
+      END {
+        if (count != 1) exit 1
+        print value
+      }
+    ' "$staging/pointer.headers"
+  }
+
   verify_pointer() {
     [ "$(pointer_field channel)" = "$channel" ] || return 1
-    signature="$(pointer_field channel_signature)" || return 1
+    [ "$(wc -c < "$staging/pointer.headers")" -le 65536 ] || return 1
+    signature="$(pointer_signature)" || return 1
     printf '%s\n' "$signature" | awk 'length($0) >= 80 && length($0) <= 512 && /^[A-Za-z0-9+\/]+=?=?$/ { ok = 1 } END { exit(!ok) }' || return 1
     {
       printf '%s\n' '-----BEGIN SSH SIGNATURE-----'

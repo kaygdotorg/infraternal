@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import worker from "../../apps/release-signer/src/index.js";
+import { onRequest as serveRelease } from "../../apps/website/functions/releases/[[path]].js";
 const enc = new TextEncoder();
 /** The complete set of human-readable notices covered by every new signature. */
 const licenseNotices=[
@@ -23,21 +24,25 @@ const licenseNotices=[
 // The Worker runtime supplies this method; the local stand-in compares digests only.
 Object.defineProperty(crypto.subtle,"timingSafeEqual", { value: (a: Uint8Array,b: Uint8Array) => a.length===b.length && a.every((v,i)=>v===b[i]) });
 /** Carry a distinct tag for each fixture body so a conditional put can detect a change. */
-function object(bytes: Uint8Array) {
+function object(bytes: Uint8Array, customMetadata?: Record<string, string>) {
  return {
+  body: bytes,
+  size: bytes.byteLength,
+  uploaded: new Date("2026-11-29T00:00:00Z"),
+  customMetadata,
   arrayBuffer: async () => bytes.buffer,
   text: async () => new TextDecoder().decode(bytes),
   httpEtag: `"${Buffer.from(bytes).toString("base64")}"`,
  };
 }
 /** Verify the actual Worker bytes with the same OpenSSH verifier as the installer. */
-function checkPointer(pointer: { version: string; channel: string; channel_signature: string }, publicKey: string) {
+function checkPointer(pointer: { version: string; channel: string }, proof: string, publicKey: string) {
  const directory = mkdtempSync(join(tmpdir(), "signed-pointer-"));
  try {
   const signer = join(directory, "allowed_signers");
   const signature = join(directory, "pointer.sig");
   writeFileSync(signer, `release@infraternal.com namespaces="infraternal-channel" ${publicKey}\n`);
-  const body = pointer.channel_signature.match(/.{1,70}/g)?.join("\n");
+  const body = proof.match(/.{1,70}/g)?.join("\n");
   expect(body).toBeDefined();
   writeFileSync(signature, `-----BEGIN SSH SIGNATURE-----\n${body}\n-----END SSH SIGNATURE-----\n`);
   const check = Bun.spawnSync([
@@ -56,6 +61,9 @@ async function fixture(version: string) {
  const der=new Uint8Array(await crypto.subtle.exportKey("pkcs8",pair.privateKey));
  const blob=new Uint8Array(51); blob.set([0,0,0,11]);blob.set(enc.encode("ssh-ed25519"),4);blob.set([0,0,0,32],15);blob.set(raw,19);
  const store=new Map<string,Uint8Array>([[`releases/${version}/VERSION`,enc.encode(version+"\n")],[`releases/${version}/infraternal`,enc.encode("fixture")]]);
+ const metadata = new Map<string, Record<string, string>>();
+ /** Read the body and tags from the same fixture object. */
+ const read = async (name: string) => store.has(name) ? object(store.get(name)!, metadata.get(name)) : null;
  for (const arch of ["x86_64", "aarch64"]) {
   store.set(`releases/${version}/infraternal-${arch}-musl`, enc.encode(`fixture-${arch}-host`));
   store.set(`releases/${version}/infraternal-${arch}-session-musl`, enc.encode(`fixture-${arch}-session`));
@@ -68,20 +76,22 @@ async function fixture(version: string) {
  store.set(`releases/${version}/MACOS-BUILD`, enc.encode(`source ${"a".repeat(40)}\nversion ${version}\nnotarization Accepted\n`));
  const env={ CALLER_TOKEN:"fixture",SIGNING_KEY:`-----BEGIN PRIVATE KEY-----\n${Buffer.from(der).toString("base64")}\n-----END PRIVATE KEY-----`,PUBLIC_KEY:`ssh-ed25519 ${Buffer.from(blob).toString("base64")}`,
  BUILDS: {
-  head: async (name: string) => store.has(name),
-  get: async (name: string) => store.has(name) ? object(store.get(name)!) : null,
+  head: read,
+  get: read,
   list: async ({ prefix }: { prefix: string }) => ({
    objects: [...store.keys()].filter((key) => key.startsWith(prefix)).map((key) => ({ key })),
    truncated: false,
   }),
-  async put(name: string, body: string, options?: { onlyIf?: Headers }) {
+  async put(name: string, body: string, options?: { onlyIf?: Headers; customMetadata?: Record<string, string> }) {
    const before = store.get(name);
    const expected = options?.onlyIf?.get("If-Match");
    if (expected && (!before || object(before).httpEtag !== expected)) return null;
    if (before && options?.onlyIf?.get("If-None-Match") === "*") return null;
    const bytes = enc.encode(body);
    store.set(name, bytes);
-   return object(bytes);
+   if (options?.customMetadata) metadata.set(name, options.customMetadata);
+   else metadata.delete(name);
+   return object(bytes, metadata.get(name));
   },
  } };
  for (const name of licenseNotices) store.set("releases/" + version + "/" + name,enc.encode("license fixture: " + name));
@@ -93,9 +103,27 @@ for(const [version,channel] of [["0.1.0","stable"],["edge-20261011T071500Z","edg
   const response=await worker.fetch(new Request("http://127.0.0.1/sign",{method:"POST",headers:{authorization:"Bearer fixture"},body:JSON.stringify({version})}),env);
   expect(response.status).toBe(200);
   const entry=await response.json();expect(entry.channel).toBe(channel);expect(entry.version).toBe(version);
-  const pointer=JSON.parse(new TextDecoder().decode(store.get(`releases/channels/${channel}.json`)));
+  const path = `releases/channels/${channel}.json`;
+  const pointer=JSON.parse(new TextDecoder().decode(store.get(path)));
   expect(pointer).toEqual(entry);
-  checkPointer(pointer, env.PUBLIC_KEY);
+  expect(Object.keys(pointer).sort()).toEqual(["channel", "files", "signed_at", "sums_sha256", "version"]);
+  let signature: string | null = null;
+  for (const method of ["GET", "HEAD"]) {
+   const response = await serveRelease({
+    request: new Request(`https://infraternal.com/${path}`, { method }),
+    env: { RELEASES: env.BUILDS },
+   });
+   expect(response.status).toBe(200);
+   const header = response.headers.get("X-Infraternal-Channel-Signature");
+   expect(header).not.toBeNull();
+   if (method === "GET") {
+    expect(await response.json()).toEqual(pointer);
+    signature = header;
+   } else {
+    expect(header).toBe(signature);
+   }
+  }
+  checkPointer(pointer, signature!, env.PUBLIC_KEY);
   expect(store.has(`releases/${version}/SHA256SUMS.sig`)).toBe(true);
   const sums=new TextDecoder().decode(store.get(`releases/${version}/SHA256SUMS`));
   for (const arch of ["x86_64", "aarch64"]) {
@@ -223,8 +251,7 @@ test("uses a conditional ETag write when appending to the public index", async (
   },
   async put(name: string, body: string, options?: { onlyIf?: Headers }) {
    if (name !== index) {
-    await put(name, body);
-    return { etag: "other" };
+    return put(name, body, options);
    }
    if (++writes === 1) {
     await put(index, JSON.stringify([former, concurrent]));

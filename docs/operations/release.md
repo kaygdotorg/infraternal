@@ -20,12 +20,15 @@ of a valid older release under another version path.
 The install script checks the channel pointer before it fetches the release
 manifest. The Worker signs the channel name and version, each followed by a
 newline, in the `infraternal-channel` OpenSSH namespace. It embeds the
-signature in the same JSON object as the version. Both fields must match
-the installer's requested channel and the signed version. The script
-requires stable `0.1.0` or later, or edge `edge-20261129T000000Z` or later.
+signature in the R2 metadata of that same pointer object. Pages sends it
+in the `X-Infraternal-Channel-Signature` response header. The JSON keeps
+its existing fields so older release clients can still read it. The script
+verifies the channel and version against the signature in the final response.
+It requires stable `0.1.0` or later, or edge `edge-20261129T000000Z` or later.
 That floor rejects releases older than the install path. It still allows
-a previously signed pointer above the floor. Deploy the new script only
-after the signer has written a signed pointer for the channel.
+a previously signed pointer above the floor. Publish a signed pointer first.
+Use the Pages preview to check its response header before enabling the new
+installer route.
 
 Build on Linux with the pinned Rust toolchain and both musl targets installed:
 

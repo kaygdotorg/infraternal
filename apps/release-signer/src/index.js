@@ -179,21 +179,20 @@ async function signRelease(env, version) {
   await env.BUILDS.put(`${prefix}SHA256SUMS.sig`, signature, { httpMetadata: { contentType: "text/plain" } });
 
   const entry = { version, channel, files: names, sums_sha256: hex(await digest(enc.encode(sums))), signed_at: new Date().toISOString() };
-  const pointer = await signedPointer(key, pub, entry);
+  const endorsement = await channelSignature(key, pub, entry);
   await appendIndex(env, index, entry);
-  await moveChannel(env.BUILDS, current, pointer, false);
+  await moveChannel(env.BUILDS, current, entry, false, endorsement);
   if (env.NOTIFY_URL) {
     try { await fetch(env.NOTIFY_URL, { method: "POST", body: `infraternal ${version} signed (${names.length} files)` }); } catch { /* notification is best effort */ }
   }
-  return pointer;
+  return entry;
 }
 
-/** Sign the canonical channel and version. Store the signature in the same JSON object. */
-async function signedPointer(key, pub, entry) {
+/** Sign the canonical channel and version without extending the legacy JSON schema. */
+async function channelSignature(key, pub, entry) {
   const message = enc.encode(`${entry.channel}\n${entry.version}\n`);
   const signature = await sshsig(key, pub, message, CHANNEL_NAMESPACE);
-  const channel_signature = signature.trimEnd().split("\n").slice(1, -1).join("");
-  return { ...entry, channel_signature };
+  return signature.trimEnd().split("\n").slice(1, -1).join("");
 }
 
 /** Compare valid versions of the same channel, using integer order for stable components. */
@@ -229,11 +228,12 @@ function checkChannelMove(current, version, rollback) {
 }
 
 /** Advance or roll back one channel only if its pointer still matches the checked version. */
-async function moveChannel(bucket, current, entry, rollback) {
+async function moveChannel(bucket, current, entry, rollback, signature) {
   const path = `releases/channels/${entry.channel}.json`;
   for (let attempt = 0; attempt < 4; attempt++) {
     checkChannelMove(current, entry.version, rollback);
-    const result = await putJson(bucket, path, entry, current.etag);
+    // Commit the signature and its pointer in one conditional object write.
+    const result = await putJson(bucket, path, entry, current.etag, { channelSignature: signature });
     if (result !== null) return current.version;
     // A rollback request names one current transition. It never overrides a concurrent move.
     if (rollback) break;
@@ -252,10 +252,10 @@ async function rollbackRelease(env, version, reason) {
   if (!entry || !(await env.BUILDS.head(`releases/${version}/SHA256SUMS.sig`))) {
     throw new Refusal("rollback target is not a published release");
   }
-  const pointer = await signedPointer(await signingKey(env), publicBlob(env.PUBLIC_KEY), entry);
-  const from = await moveChannel(env.BUILDS, current, pointer, true);
+  const signature = await channelSignature(await signingKey(env), publicBlob(env.PUBLIC_KEY), entry);
+  const from = await moveChannel(env.BUILDS, current, entry, true, signature);
   console.warn("release channel rollback", { channel, from, to: version, reason, actor: "owner" });
-  return pointer;
+  return entry;
 }
 
 /** The public release list and its storage tag, empty before the first release. */
@@ -271,10 +271,10 @@ function checkSigningRate(entries) {
 }
 
 /** Create a metadata object or replace the exact R2 object we read. */
-function putJson(bucket, path, value, etag) {
+function putJson(bucket, path, value, etag, customMetadata) {
   const onlyIf = etag ? new Headers({ "If-Match": etag }) : new Headers({ "If-None-Match": "*" });
   return bucket.put(path, JSON.stringify(value, null, 2), {
-    onlyIf, httpMetadata: { contentType: "application/json" },
+    onlyIf, customMetadata, httpMetadata: { contentType: "application/json" },
   });
 }
 
