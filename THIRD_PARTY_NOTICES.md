@@ -118,8 +118,8 @@ Attribution and complete licence texts ship with the production build.
   - Licence: MPL-2.0. infraternal builds it, unchanged, from our fork. Under MPL-2.0
     §3.2, its Source Code Form is available from
     <https://github.com/kaygdotorg/gotatun> at commit
-    `db9d51d023b6581e6f5255200ab4a6eaa91e3bdd`, the commit pinned in
-    `crates/plugins/mesh/Cargo.toml`. The licence text is the file `LICENSE`
+    `e662387100ac49bced8561a4b283d5c40cb26bcf`, the commit pinned in the
+    workspace `Cargo.toml`. The licence text is the file `LICENSE`
     there, and at <https://www.mozilla.org/MPL/2.0/>.
   - Code contributed before 5 March 2026 is also under the BSD 3-Clause licence
     (the file `LICENSE-CLOUDFLARE` there). Its notice, reproduced as that licence
