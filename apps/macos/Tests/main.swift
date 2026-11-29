@@ -245,6 +245,59 @@ checks.test("the root step copies nothing through a link") {
     checks.expect(Date().timeIntervalSince(started) < 10, "the link was followed")
 }
 
+/// Runs the root step without privilege. The stand-in for the signature check
+/// records how large the copy was.
+func rootStep(source: URL, largest: Int) throws -> (status: Int32, copied: Int?) {
+    let folder = try temporaryFolder()
+    let record = folder.appendingPathComponent("copied")
+    let verify = folder.appendingPathComponent("verify")
+    // Called as: verify -R <requirement> <copy>.
+    try Data("#!/bin/sh\n/usr/bin/stat -f %z \"$3\" > '\(record.path)'\nexit 1\n".utf8).write(to: verify)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: verify.path)
+    var tools = HelperInstall.Tools()
+    tools.workRoot = folder.path
+    tools.verify = verify.path
+    tools.asPerson = ""
+    tools.largest = largest
+    let shell = HelperInstall.shell(
+        command: source.path, uid: getuid(), requirement: HelperInstall.requirement(team: "ABCDE12345")!,
+        tools: tools
+    )
+    let (status, _) = try run("/bin/sh", ["-c", shell])
+    let size = (try? String(contentsOf: record, encoding: .utf8))
+        .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    // Nothing of the copy stays behind.
+    let left = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        .filter { $0.hasPrefix("infraternal-app.") }
+    checks.equal(left, [])
+    return (status, size)
+}
+
+checks.test("root copies a command up to the limit and no further") {
+    let folder = try temporaryFolder()
+    let source = folder.appendingPathComponent("infraternal")
+    try Data(repeating: 1, count: 3_000_000).write(to: source)
+    checks.equal(try rootStep(source: source, largest: 4_000_000).copied, 3_000_000)
+    let over = try rootStep(source: source, largest: 1_000_000)
+    checks.equal(over.copied, nil)
+    checks.expect(over.status != 0)
+}
+
+checks.test("a source behind a linked parent that is a device is refused") {
+    let folder = try temporaryFolder()
+    let parent = folder.appendingPathComponent("parent")
+    try FileManager.default.createSymbolicLink(atPath: parent.path, withDestinationPath: "/dev")
+    let step = try rootStep(source: parent.appendingPathComponent("zero"), largest: 1_000_000)
+    checks.equal(step.copied, nil)
+    checks.expect(step.status != 0)
+}
+
+checks.test("root reads the command with the person's rights only") {
+    let shell = HelperInstall.shell(command: "/Applications/x", uid: 501, requirement: "r")
+    checks.expect(shell.contains("/usr/bin/sudo -n -u '#501' /usr/bin/head -c "), shell)
+    checks.expect(!shell.contains("/bin/cp "), shell)
+}
+
 checks.test("the command link is created, repointed and removed only when it is ours") {
     let home = try temporaryFolder()
     defer { try? FileManager.default.removeItem(at: home) }
