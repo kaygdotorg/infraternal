@@ -3780,7 +3780,7 @@ mod relay_identity_refresh_tests {
         .unwrap();
         let live = Arc::new(Live {
             index: 0,
-            client,
+            client: Session::Quic(Box::new(client)),
             links: RwLock::new(HashMap::new()),
         });
         *write(&shim.active) = Some((live, infraternal_plugin_relay::wire::LinkId(1)));
