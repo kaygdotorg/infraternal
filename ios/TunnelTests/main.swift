@@ -879,6 +879,25 @@ func theQRCodeReadsAsTheLink() async {
     report.expect(image.width == image.height && image.width % Int(QRCode.moduleSize) == 0, "odd size \(image.width)")
 }
 
+/// An error that carries text which must never be shown or logged.
+enum TalkativeError: Error {
+    /// A failure with a message of its own.
+    case failed(String)
+    /// A failure without one.
+    case silent
+}
+
+/// A failed join names its step and status or error, and nothing an error carries.
+func aStoppedJoinNamesItsStepOnly() async {
+    report.expect(JoinStop.refused(status: 403) == "The server refused the join (HTTP 403).", "refusal words")
+    let lost = JoinStop.failed(at: .server, by: URLError(.timedOut))
+    report.expect(lost == "The join stopped while asking the server to enroll this device (network error -1001).", lost)
+    let silent = JoinStop.failed(at: .mesh, by: TalkativeError.silent)
+    report.expect(silent == "The join stopped while starting the mesh engine (TalkativeError.silent).", silent)
+    let secret = JoinStop.failed(at: .certificate, by: TalkativeError.failed("secret-token"))
+    report.expect(secret.contains("TalkativeError, code") && !secret.contains("secret"), secret)
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -902,6 +921,7 @@ let tests: [(String, () async -> Void)] = [
     ("a real failure ends the wait", aRealFailureEndsTheWait),
     ("an expired request ends the wait", anExpiredRequestEndsTheWait),
     ("the QR code reads as the link", theQRCodeReadsAsTheLink),
+    ("a stopped join names its step only", aStoppedJoinNamesItsStepOnly),
     ("an unanswered clear asks for a reset", anUnansweredClearAsksForAReset),
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
     ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),

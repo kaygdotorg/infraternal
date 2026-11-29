@@ -209,7 +209,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             updateMemory(payload.memorySamples)
             status = payload.status
             guard payload.status == "Connected" else {
-                throw JoinFlowError.provider("The server connection did not open.")
+                throw JoinFlowError.provider(payload.failure ?? "The server connection did not open.")
             }
             detail = "This device is connected to the mesh."
             logger.notice("J1312_JOIN elapsed_ms=\(payload.joinElapsedMilliseconds ?? 0, privacy: .public)")
@@ -407,6 +407,8 @@ private struct JoinResult: Decodable {
     let joinElapsedMilliseconds: UInt64?
     /// Physical-footprint readings collected by the extension.
     let memorySamples: [MemorySample]
+    /// Where a failed join stopped, in words safe to show.
+    let failure: String?
 }
 
 /// One phys_footprint sample returned from the Packet Tunnel extension.

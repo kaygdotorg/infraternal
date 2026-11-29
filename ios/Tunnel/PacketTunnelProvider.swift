@@ -4,9 +4,12 @@ import Foundation
 import Darwin
 import Network
 import NetworkExtension
+import os
 
 /// Owns the Rust join key and authenticated control connection.
 final class PacketTunnelProvider: NEPacketTunnelProvider {
+    /// Records why a join stopped, in the words the app shows.
+    private let logger = Logger(subsystem: "org.kayg.infraternal.ios", category: "join")
     /// Rejects redirects so the one-time invitation stays on its approved origin.
     private let redirectDelegate = NoHTTPRedirects()
     /// Uses temporary networking state without inheriting app or browser cookies.
@@ -132,11 +135,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             var samples = [MemorySample(phase: "join_start", bytes: processFootprint())]
             var startedConnection: HTTPSDeviceControl?
             var startedMesh: DeviceMeshSession?
+            var step = JoinStop.Step.request
             do {
                 let request = try join.prepareJoin(invitationJson: invitation)
                 samples.append(MemorySample(phase: "csr_ready", bytes: processFootprint()))
                 guard let url = URL(string: request.url) else {
-                    completionHandler(errorReply())
+                    completionHandler(errorReply(JoinStop.failed(at: step, by: TunnelError.Join)))
                     return
                 }
                 var urlRequest = URLRequest(url: url)
@@ -145,17 +149,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
                 urlRequest.httpBody = request.body
                 urlRequest.httpShouldHandleCookies = false
+                step = .server
                 let (body, response) = try await httpSession.data(for: urlRequest)
                 guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                    completionHandler(errorReply())
+                    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    completionHandler(errorReply(JoinStop.refused(status: status)))
                     return
                 }
                 samples.append(MemorySample(phase: "http_reply", bytes: processFootprint()))
+                step = .certificate
                 try join.finishJoin(response: body)
                 samples.append(MemorySample(phase: "certificate_verified", bytes: processFootprint()))
 #if targetEnvironment(simulator)
                 let carrier = try join.startHttpsCarrier()
 #else
+                step = .mesh
                 let mesh = try join.meshSession(
                     directory: Self.meshDirectory(),
                     settings: PacketFlowSettings(provider: self)
@@ -166,6 +174,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 let carrier = try mesh.startHttps()
 #endif
+                step = .link
                 let connection = try openControl(carrier)
                 startedConnection = connection
                 let replaced = sessionLock.withLock {
@@ -183,6 +192,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let rtt: UInt64? = try await carrier.firstPingMillis()
 #else
                 try await carrier.waitForMesh()
+                step = .packets
                 let endpoint = try mesh.packetFlow()
                 guard startPackets(endpoint, mesh: mesh, connection: connection) else {
                     throw TunnelError.Network
@@ -209,7 +219,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     connection.close()
                 }
                 // Answer the app first: retiring a revoked enrolment takes the tunnel down.
-                completionHandler(errorReply())
+                completionHandler(errorReply(JoinStop.failed(at: step, by: error)))
                 if let mesh = startedMesh { retireMesh(mesh) }
             }
         }
@@ -330,13 +340,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return directory.path(percentEncoded: false)
     }
 
-    /// Encodes a generic error without leaking response text or join bytes.
-    private func errorReply() -> Data? {
-        try? JSONEncoder().encode(JoinStatusReply(
+    /// Encodes a failure without leaking response text or join bytes. `failure`
+    /// comes from ``JoinStop``, and is also logged.
+    private func errorReply(_ failure: String? = nil) -> Data? {
+        if let failure { logger.error("J580_JOIN_STOPPED \(failure, privacy: .public)") }
+        return try? JSONEncoder().encode(JoinStatusReply(
             status: "Join failed",
             rttMilliseconds: nil,
             joinElapsedMilliseconds: nil,
-            memorySamples: [MemorySample(phase: "join_failed", bytes: processFootprint())]
+            memorySamples: [MemorySample(phase: "join_failed", bytes: processFootprint())],
+            failure: failure
         ))
     }
 
@@ -520,6 +533,8 @@ private struct JoinStatusReply: Encodable {
     let joinElapsedMilliseconds: UInt64?
     /// Extension physical-footprint samples taken across the join.
     let memorySamples: [MemorySample]
+    /// Where a failed join stopped; absent otherwise.
+    var failure: String?
 }
 
 /// One sample of the memory number used by iOS to enforce the extension limit.
