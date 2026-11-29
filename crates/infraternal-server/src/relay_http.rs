@@ -196,6 +196,7 @@ mod tests {
     use std::net::SocketAddr;
     use tokio_tungstenite::tungstenite::Message;
 
+    /// The relay leaf's name, as nodes dial it.
     const NAME: &str = "relay.mesh.test";
 
     /// A private directory removed when the test ends.
@@ -217,6 +218,8 @@ mod tests {
     }
 
     impl Entrance {
+        /// Start a relay role with an allow-all admission, a bridge socket that serves it
+        /// with the production framing, and this router on a loopback port.
         async fn start() -> Self {
             let directory = std::env::temp_dir().join(format!("rh-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&directory).unwrap();
@@ -263,6 +266,7 @@ mod tests {
             }
         }
 
+        /// The entrance's WebSocket URL.
         fn url(&self) -> String {
             format!(
                 "ws://{}{}",
@@ -271,6 +275,7 @@ mod tests {
             )
         }
 
+        /// Stop the router and bridge tasks, then close the relay.
         async fn stop(self) {
             for task in self.tasks {
                 task.abort();
