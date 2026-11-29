@@ -14,21 +14,21 @@
 //! | `repair` | brings the install to this build and restarts the agent |
 //! | `cleanup` | removes a helper left behind by an abandoned setup |
 //!
-//! These verbs never call `sudo`. The app asks macOS for administrator approval and
-//! runs the mesh helper's install entry itself. When that helper is missing or old,
-//! `join` and `repair` answer `helper_required` and change nothing.
+//! These verbs never call `sudo`. When the mesh helper is missing or old, `join` and
+//! `repair` first pass every other check, then print `helper_needed`; the app asks macOS
+//! for administrator approval, runs the helper's install entry and writes `ready`.
 //!
 //! Removal is the ordinary `infraternal uninstall --yes --json`.
 //!
-//! A join stops, and rolls back, when its standard input closes, so quitting the app
-//! cancels it. The approval link is a live capability for ten minutes: it goes only to
+//! A join or repair stops, and rolls back, when its standard input closes, so quitting
+//! or crashing the app cancels it. The approval link is a live capability for ten minutes: it goes only to
 //! the app over this pipe, never into arguments, a file or a log (#263).
 
-use super::super::{Cancellation, Failure, SUDO_CANDIDATES, server_url, termination, trusted_tool};
+use super::super::{Cancellation, Failure, server_url, termination};
 use super::{
-    Install, Paths, ROOT_MODE_PLISTS, agent_running, bootstrap_agent, checked_uninstall_paths,
-    enroll_and_start, exists, launchctl, launchctl_checked, preflight, read_uninstall_receipt,
-    refresh_existing, remove_registered_helper, review_retired_user,
+    HelperStep, Install, Paths, ROOT_MODE_PLISTS, agent_running, bootstrap_agent,
+    checked_uninstall_paths, enroll_and_start, exists, launchctl, launchctl_checked, preflight,
+    read_uninstall_receipt, refresh_existing, remove_registered_helper, review_retired_user,
 };
 use crate::{app_report, install_check};
 use infraternal_plugin_mesh::{
@@ -160,36 +160,90 @@ async fn dispatch(arguments: &[OsString], cancelled: &Cancellation) -> Result<Va
         .map(|argument| argument.to_str())
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| Stop::new("usage"))?;
-    match words[..] {
-        ["status"] => status(uid).await,
-        ["check", server] => check(server).await,
-        ["join", server, name] => {
-            cancel_when_input_closes();
-            join(server, name, uid, cancelled).await
-        }
-        ["repair"] => repair(uid, cancelled).await,
-        ["cleanup"] => cleanup(uid),
+    let mut input = words
+        .first()
+        .is_some_and(|verb| stops_with_input(verb))
+        .then(watch_input);
+    match (&words[..], input.as_mut()) {
+        (["status"], _) => status(uid).await,
+        (["check", server], _) => check(server).await,
+        (["join", server, name], Some(input)) => join(server, name, uid, input, cancelled).await,
+        (["repair"], Some(input)) => repair(uid, input, cancelled).await,
+        (["cleanup"], _) => cleanup(uid),
         _ => Err(Stop::new("usage")),
     }
 }
 
-/// Stop this process, through the ordinary termination path, once the app closes our
-/// standard input. The app holds the pipe open for as long as it wants the join.
-fn cancel_when_input_closes() {
-    std::thread::spawn(|| {
+/// Whether a verb stops, and rolls back, when the app closes its input.
+fn stops_with_input(verb: &str) -> bool {
+    matches!(verb, "join" | "repair")
+}
+
+/// The lines the app writes while a join or repair runs.
+pub(super) struct Input(tokio::sync::mpsc::Receiver<String>);
+
+/// The longest line the app writes; its answers are single words.
+const LINE_BYTES: usize = 32;
+
+/// Read the app's lines, and stop this process through the ordinary termination path once
+/// the app closes our input. The app holds the pipe open for as long as it wants the work.
+fn watch_input() -> Input {
+    let (sender, receiver) = tokio::sync::mpsc::channel(4);
+    std::thread::spawn(move || {
         let mut input = io::stdin().lock();
-        let mut ignored = [0_u8; 64];
+        let mut line = Vec::with_capacity(LINE_BYTES);
+        let mut bytes = [0_u8; 64];
         loop {
-            match input.read(&mut ignored) {
+            let read = match input.read(&mut bytes) {
                 Ok(0) => break,
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
+            };
+            for &byte in &bytes[..read] {
+                if byte != b'\n' {
+                    // An overlong line stays overlong, so it matches no answer.
+                    if line.len() < LINE_BYTES {
+                        line.push(byte);
+                    }
+                    continue;
+                }
+                // A receiver that is gone belongs to a verb that already finished.
+                let _ = sender.try_send(String::from_utf8_lossy(&line).into_owned());
+                line.clear();
             }
         }
         // Delivering to ourselves cannot fail in a way we could act on.
         let _ = kill(nix::unistd::Pid::this(), Signal::SIGTERM);
     });
+    Input(receiver)
+}
+
+/// Ask the app to run the administrator step, unless the helper is already this build.
+///
+/// Callers have passed every check and hold the account's install lock, so nothing is
+/// changed as root for a run that could not go on.
+pub(super) async fn helper_from_app(
+    input: &mut Input,
+    executable: &Path,
+    uid: u32,
+    cancelled: &Cancellation,
+) -> Result<(), Failure> {
+    let state = || helper_state(executable, uid).map_err(|_| Failure::LocalState);
+    match state()? {
+        "current" => return Ok(()),
+        "other_account" => return Err(Failure::InstallConflict),
+        _ => {}
+    }
+    emit_event(&json!({"event": "helper_needed"})).map_err(|_| Failure::Runtime)?;
+    let answer = cancelled
+        .during(input.0.recv())
+        .await
+        .map_err(|_| Failure::Failed)?;
+    if answer.as_deref() != Some("ready") || state()? != "current" {
+        return Err(Failure::SudoDenied);
+    }
+    Ok(())
 }
 
 /// This binary, the one the app bundles.
@@ -405,6 +459,7 @@ async fn join(
     server_input: &str,
     name: &str,
     uid: u32,
+    input: &mut Input,
     cancelled: &Cancellation,
 ) -> Result<Value, Stop> {
     let server = server_url(server_input)?;
@@ -429,13 +484,9 @@ async fn join(
         };
     }
     preflight(&paths, uid).map_err(|error| Stop::because("conflict", error))?;
-    if helper_state(&executable, uid).map_err(|error| Stop::because("local_state", error))?
-        != "current"
-    {
-        return Err(Stop::new("helper_required"));
-    }
-    // The app installed the helper before this run, so a failed join keeps it for a
-    // retry without a second administrator prompt; `cleanup` removes it if abandoned.
+    helper_from_app(input, &executable, uid, cancelled).await?;
+    // A failed join keeps the helper for a retry without a second administrator prompt;
+    // `cleanup` removes it if the setup is abandoned.
     let mut install = Install::new(paths, uid, true);
     emit_event(&json!({"event": "step", "step": "requesting"}))
         .map_err(|error| Stop::because("failed", error))?;
@@ -468,8 +519,10 @@ async fn join(
 
 /// Bring a user-mode install to this build, then make sure its agent runs; when
 /// nothing needs replacing, restart the agent so it reconnects from a clean start.
-/// The enrollment, mesh key and open terminal sessions are kept.
-async fn repair(uid: u32, cancelled: &Cancellation) -> Result<Value, Stop> {
+/// The enrollment, mesh key and open terminal sessions are kept. The bundle, the lock
+/// and the install are checked first, and the new files are staged, before the app is
+/// asked to replace the root helper.
+async fn repair(uid: u32, input: &mut Input, cancelled: &Cancellation) -> Result<Value, Stop> {
     let executable = own_executable()?;
     super::super::macos::validate_desktop_source(&executable)
         .map_err(|error| Stop::because("bundle", error))?;
@@ -478,14 +531,22 @@ async fn repair(uid: u32, cancelled: &Cancellation) -> Result<Value, Stop> {
     if install_state(&paths, uid).map_err(|error| Stop::because("local_state", error))? != "user" {
         return Err(Stop::new("not_installed"));
     }
-    if helper_state(&executable, uid).map_err(|error| Stop::because("local_state", error))?
-        != "current"
+    // Without any registered helper there is no install to refresh around it yet.
+    if macos_helper::registered_uid()
+        .map_err(|error| Stop::because("local_state", error))?
+        .is_none()
     {
-        return Err(Stop::new("helper_required"));
+        helper_from_app(input, &executable, uid, cancelled).await?;
     }
-    // The helper is current, so the refresh below never reaches this program.
-    let sudo = trusted_tool(&SUDO_CANDIDATES, Failure::SudoUnavailable)?;
-    if let Some(outcome) = refresh_existing(&paths, uid, &sudo, &executable, true, cancelled).await
+    if let Some(outcome) = refresh_existing(
+        &paths,
+        uid,
+        HelperStep::App(input),
+        &executable,
+        true,
+        cancelled,
+    )
+    .await
     {
         outcome?;
         return Ok(json!({"event": "done", "result": "updated"}));
@@ -544,8 +605,15 @@ fn cleanup(uid: u32) -> Result<Value, Stop> {
 /// The pure rules; the install paths are exercised end to end on a test Mac.
 #[cfg(test)]
 mod tests {
-    use super::{Failure, Stop, acceptable_name, saved_server};
+    use super::{Failure, Stop, acceptable_name, saved_server, stops_with_input};
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn a_closed_input_stops_every_verb_that_changes_the_install_step_by_step() {
+        assert!(stops_with_input("join"));
+        assert!(stops_with_input("repair"));
+        assert!(!stops_with_input("status"));
+    }
 
     #[test]
     fn host_names_follow_the_servers_character_set() {

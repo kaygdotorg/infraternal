@@ -19,6 +19,8 @@ enum BridgeEvent: Equatable {
     case step(String)
     /// The person must approve this Mac on the server's page.
     case approval(Approval)
+    /// Every check passed; the command waits for the administrator step.
+    case helperNeeded
     /// The command finished; `result` says how. `check` also names the server's
     /// canonical origin.
     case done(result: String, server: String?)
@@ -58,6 +60,8 @@ enum BridgeEvent: Equatable {
         case "step":
             guard let step = wire.step else { return nil }
             self = .step(step)
+        case "helper_needed":
+            self = .helperNeeded
         case "approval":
             // Only an HTTPS page may be opened for a passkey.
             guard let text = wire.link, let link = URL(string: text), link.scheme == "https",

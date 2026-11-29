@@ -372,8 +372,15 @@ pub(crate) async fn run(
         eprintln!("Could not lock this account for installation: {error}");
         Failure::InstallConflict
     })?;
-    if let Some(outcome) =
-        refresh_existing(&paths, uid, &sudo, &executable, json_output, cancelled).await
+    if let Some(outcome) = refresh_existing(
+        &paths,
+        uid,
+        HelperStep::Sudo(&sudo),
+        &executable,
+        json_output,
+        cancelled,
+    )
+    .await
     {
         return outcome.map(|refreshed| emit(refreshed.result(&paths), json_output, Exit::Ok));
     }
@@ -527,7 +534,7 @@ async fn poll_local_network(
 async fn refresh_existing(
     paths: &Paths,
     uid: u32,
-    sudo: &Path,
+    helper: HelperStep<'_>,
     executable: &Path,
     json_output: bool,
     cancelled: &Cancellation,
@@ -598,33 +605,57 @@ async fn refresh_existing(
             "infraternal: this Mac already runs infraternal in user mode with another build; updating its mesh helper and infraternal agent to this one."
         );
     }
-    // The helper is refreshed first with the cancellation-aware elevation path.
-    if !mesh_helper_current
-        && let Err(failure) = install_helper(
-            sudo,
-            executable,
-            uid,
-            ElevationPrompt::MacosUserHelperRefresh,
-            json_output,
-            cancelled,
-        )
-        .await
-    {
-        eprintln!("{}", interrupted_refresh_message(false));
-        return Some(Err(failure));
-    }
-    // Stage the signed bundle as one release set. This changes only binaries and the Local
-    // Network answer when migrating names; the session socket cache and login reservations stay.
-    #[cfg(feature = "desktop")]
-    let refreshed = (|| {
-        cancelled.check()?;
-        replace_user_bundle(paths, uid, executable, desktop_artifacts.as_ref(), moving)
-    })();
-    #[cfg(not(feature = "desktop"))]
-    let refreshed = (|| {
-        cancelled.check()?;
-        replace_user_bundle(paths, uid, executable, moving)
-    })();
+    // The signed bundle is staged as one release set before the helper is touched. This
+    // changes only binaries and the Local Network answer when migrating names; the session
+    // socket cache and login reservations stay.
+    let changed = staged_change(
+        || {
+            cancelled.check()?;
+            #[cfg(feature = "desktop")]
+            let staged = stage_user_bundle(paths, executable, desktop_artifacts.as_ref());
+            #[cfg(not(feature = "desktop"))]
+            let staged = stage_user_bundle(paths, executable);
+            staged
+        },
+        async || {
+            if mesh_helper_current {
+                return Ok(());
+            }
+            match helper {
+                HelperStep::Sudo(sudo) => {
+                    install_helper(
+                        sudo,
+                        executable,
+                        uid,
+                        ElevationPrompt::MacosUserHelperRefresh,
+                        json_output,
+                        cancelled,
+                    )
+                    .await
+                }
+                HelperStep::App(input) => {
+                    app::helper_from_app(input, executable, uid, cancelled).await
+                }
+            }
+        },
+        |updates| {
+            if let Err(error) = cancelled.check() {
+                cleanup_staged(&updates);
+                return Err(error);
+            }
+            replace_user_paths(paths, uid, updates, moving)
+        },
+        |updates| cleanup_staged(&updates),
+    )
+    .await;
+    let refreshed = match changed {
+        Ok(()) => Ok(()),
+        Err(ChangeStop::Elevate(failure)) => {
+            eprintln!("{}", interrupted_refresh_message(false));
+            return Some(Err(failure));
+        }
+        Err(ChangeStop::Stage(error) | ChangeStop::Publish(error)) => Err(error),
+    };
     if cancelled.received().is_some() {
         eprintln!("{}", interrupted_refresh_message(refreshed.is_ok()));
         return Some(Err(Failure::Failed));
@@ -736,15 +767,13 @@ impl UpdatePath {
     }
 }
 
-/// Stage the CLI and all signed desktop pieces before replacing any live path.
+/// Stage the CLI and all signed desktop pieces beside the live paths, replacing none.
 #[cfg(feature = "desktop")]
-fn replace_user_bundle(
+fn stage_user_bundle(
     paths: &Paths,
-    uid: u32,
     executable: &Path,
     artifacts: Option<&super::macos::DesktopArtifacts>,
-    moving: bool,
-) -> io::Result<()> {
+) -> io::Result<Vec<UpdatePath>> {
     use infraternal_shim::code_identity;
 
     let mut updates = Vec::new();
@@ -779,14 +808,13 @@ fn replace_user_bundle(
         cleanup_staged(&updates);
         return Err(error);
     }
-    replace_user_paths(paths, uid, updates, moving)
+    Ok(updates)
 }
 
 /// Stage the CLI when this build was compiled without macOS desktop support.
 #[cfg(not(feature = "desktop"))]
-fn replace_user_bundle(paths: &Paths, uid: u32, executable: &Path, moving: bool) -> io::Result<()> {
-    let update = stage_update_path(executable, &paths.binary, None)?;
-    replace_user_paths(paths, uid, vec![update], moving)
+fn stage_user_bundle(paths: &Paths, executable: &Path) -> io::Result<Vec<UpdatePath>> {
+    Ok(vec![stage_update_path(executable, &paths.binary, None)?])
 }
 
 /// Stage a checked executable and, for signed releases, recheck its requirement.
@@ -1198,6 +1226,43 @@ async fn enroll_and_start(
     Ok((fingerprint, short_key))
 }
 
+/// Which step of a refresh stopped it.
+#[derive(Debug)]
+enum ChangeStop<E> {
+    /// Staging the user files failed.
+    Stage(io::Error),
+    /// The administrator step did not happen.
+    Elevate(E),
+    /// Publishing the staged files failed; the previous ones were restored.
+    Publish(io::Error),
+}
+
+/// Run a refresh in the one order that keeps the install whole: stage every user file,
+/// then run the administrator step that replaces the root helper, then publish. A failure
+/// before publishing leaves helper and agent on the same build; `discard` removes what was
+/// staged when the administrator step does not happen.
+async fn staged_change<S, E>(
+    stage: impl FnOnce() -> io::Result<S>,
+    elevate: impl AsyncFnOnce() -> Result<(), E>,
+    publish: impl FnOnce(S) -> io::Result<()>,
+    discard: impl FnOnce(S),
+) -> Result<(), ChangeStop<E>> {
+    let staged = stage().map_err(ChangeStop::Stage)?;
+    if let Err(error) = elevate().await {
+        discard(staged);
+        return Err(ChangeStop::Elevate(error));
+    }
+    publish(staged).map_err(ChangeStop::Publish)
+}
+
+/// How a refresh gets the root mesh helper replaced.
+enum HelperStep<'a> {
+    /// The terminal's one `sudo` prompt.
+    Sudo(&'a Path),
+    /// The Mac app asks macOS for administrator approval and answers over our input.
+    App(&'a mut app::Input),
+}
+
 /// Describe which user-mode installation remains when refresh is interrupted.
 fn interrupted_refresh_message(finished: bool) -> &'static str {
     if finished {
@@ -1594,6 +1659,41 @@ fn write_new(path: &Path, contents: &[u8], mode: u32) -> io::Result<fs::Metadata
 /// Local rollback tests use disposable account homes and never write to launchd.
 #[cfg(test)]
 mod rollback_tests {
+    /// Run the three steps with recording closures; `fail` names the step that fails.
+    fn changes(fail: &str) -> (Vec<&'static str>, bool) {
+        let log = std::cell::RefCell::new(Vec::new());
+        let step = |name: &'static str| {
+            log.borrow_mut().push(name);
+            if name == fail {
+                Err(io::Error::other(name))
+            } else {
+                Ok(())
+            }
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let done = runtime.block_on(super::staged_change(
+            || step("stage"),
+            async || step("helper"),
+            |()| step("publish"),
+            |()| log.borrow_mut().push("discard"),
+        ));
+        (log.into_inner(), done.is_ok())
+    }
+
+    /// The root helper is replaced only after every user file is staged, so a staging
+    /// failure leaves helper and agent on the same build (J1447 P1-1).
+    #[test]
+    fn a_refresh_stages_everything_before_it_touches_the_helper() {
+        assert_eq!(changes(""), (vec!["stage", "helper", "publish"], true));
+        assert_eq!(changes("stage"), (vec!["stage"], false));
+        assert_eq!(
+            changes("helper"),
+            (vec!["stage", "helper", "discard"], false)
+        );
+    }
+
     use super::*;
 
     /// A private test home that is removed even if a rollback assertion fails.

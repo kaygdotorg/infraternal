@@ -486,6 +486,9 @@ status) echo '\(statusLine())' ;;
 check) echo '{"event":"done","result":"reachable","server":"https://w.example"}' ;;
 join)
   trap ': > "$here/join-ended"; exit 1' TERM
+  echo '{"event":"helper_needed"}'
+  read answer
+  : > "$here/waiting"
   i=0; while [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done ;;
 cleanup)
   [ -e "$here/join-ended" ] || : > "$here/cleanup-early"
@@ -500,8 +503,8 @@ await checks.asyncTest("quitting during setup cleans up through the delegate, wi
     app.serverField = "w.example"
     await app.continueFromServer()
     let setting = Task { await app.setUp() }
-    checks.expect(await eventually { command.calls.contains("__app join https://w.example Test-Mac") },
-                  "\(command.calls)")
+    checks.expect(await eventually { command.has("waiting") }, "\(command.calls)")
+    checks.equal(command.calls.last, "__app join https://w.example Test-Mac")
     let delegate = MacAppDelegate(model: app)
     var replies: [Bool] = []
     delegate.reply = { replies.append($0) }
@@ -517,6 +520,85 @@ await checks.asyncTest("a quit with nothing in progress happens at once") {
     let command = try FakeCommand("echo '\(statusLine())'")
     let delegate = MacAppDelegate(model: model(command, FakeMac(home: command.folder)))
     checks.equal(delegate.applicationShouldTerminate(NSApplication.shared), .terminateNow)
+}
+
+/// A joined Mac whose `repair` and `uninstall` take a moment; `verbs` replaces them.
+func joinedMac(repair: String = ":", uninstall: String = ":") -> String {
+    let line = statusLine(
+        install: "user", helper: "stale", server: "https://w.example", host: "abc", agentRunning: true
+    )
+    return """
+    if [ "$1" = uninstall ]; then \(uninstall); exit; fi
+    case "$2" in
+    status) echo '\(line)' ;;
+    repair) \(repair) ;;
+    esac
+    """
+}
+
+await checks.asyncTest("the administrator step waits until the command asks for it") {
+    // The command refuses its own checks, so root is never asked.
+    let command = try FakeCommand(joinedMac(
+        repair: #"echo '{"event":"failed","code":"bundle","detail":null}'"#
+    ))
+    let mac = FakeMac(home: command.folder)
+    let app = model(command, mac)
+    await app.repair()
+    checks.equal(mac.calls.filter { $0 == "install-helper" }, [])
+    checks.expect(app.message?.contains("incomplete") == true, app.message ?? "nil")
+}
+
+await checks.asyncTest("the app answers the command's request for the helper") {
+    let command = try FakeCommand(joinedMac(repair: """
+    echo '{"event":"helper_needed"}'
+    read answer; echo "$answer" > "$here/answer"
+    echo '{"event":"done","result":"updated"}'
+    """))
+    let mac = FakeMac(home: command.folder)
+    let app = model(command, mac)
+    await app.repair()
+    checks.equal(mac.calls.filter { $0 == "install-helper" }.count, 1)
+    checks.equal(try? String(contentsOf: command.folder.appendingPathComponent("answer"), encoding: .utf8), "ready\n")
+    checks.equal(app.message, nil)
+}
+
+await checks.asyncTest("a refused administrator step stops the run and says why") {
+    let command = try FakeCommand(joinedMac(repair: """
+    echo '{"event":"helper_needed"}'
+    if read answer; then : > "$here/answered"; else : > "$here/closed"; fi
+    """))
+    let mac = FakeMac(home: command.folder)
+    mac.helperError = CommandLinkError.taken("refused-by-test")
+    let app = model(command, mac)
+    await app.repair()
+    checks.expect(await eventually { command.has("closed") || !command.has("answered") })
+    checks.expect(!command.has("answered"), "the command was told to go on")
+    checks.expect(app.message?.contains("refused-by-test") == true, app.message ?? "nil")
+}
+
+for (verb, fake) in [
+    ("repair", joinedMac(repair: """
+    sleep 1; : > "$here/finished"; echo '{"event":"done","result":"restarted"}'
+    """)),
+    ("uninstall", joinedMac(uninstall: """
+    sleep 1; : > "$here/finished"; echo '{"ok":true,"message":"Removed."}'
+    """)),
+] {
+    await checks.asyncTest("a quit during \(verb) waits until it finished") {
+        let command = try FakeCommand(fake)
+        let app = model(command, FakeMac(home: command.folder))
+        let working = Task {
+            if verb == "repair" { await app.repair() } else { await app.uninstall() }
+        }
+        checks.expect(await eventually { command.calls.contains { $0.contains(verb) } })
+        let delegate = MacAppDelegate(model: app)
+        var finishedAtReply: [Bool] = []
+        delegate.reply = { _ in finishedAtReply.append(command.has("finished")) }
+        checks.equal(delegate.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        _ = await eventually { !finishedAtReply.isEmpty }
+        checks.equal(finishedAtReply, [true])
+        await working.value
+    }
 }
 
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")

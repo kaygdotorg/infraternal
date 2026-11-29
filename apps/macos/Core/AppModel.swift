@@ -74,6 +74,8 @@ final class AppModel: ObservableObject {
     private var join: BridgeRun?
     /// Set once this run of the app installed the mesh helper.
     private var installedHelper = false
+    /// Set while a join, repair or uninstall changes this Mac. A quit waits for it.
+    private var changing = false
     /// Preference keys.
     private enum Key {
         /// The last checked server origin.
@@ -200,20 +202,23 @@ final class AppModel: ObservableObject {
             message = Words.failure(code: "invalid_name", detail: nil, server: server)
             return
         }
-        progress = "Waiting for administrator approval…"
+        progress = "Preparing this Mac…"
+        changing = true
         defer {
             progress = nil
             join = nil
             approval = nil
+            changing = false
         }
-        guard await installHelperIfNeeded() else { return }
-        progress = "Asking the server for an approval…"
         let run = BridgeRun.app(command: command, ["join", server, name])
         join = run
         var finished = false
         var joinedNow = false
         await events(of: run) { event in
             switch event {
+            case .helperNeeded:
+                await answerHelperRequest(of: run)
+                progress = "Asking the server for an approval…"
             case let .approval(approval):
                 self.approval = approval
                 screen = .approving
@@ -226,7 +231,7 @@ final class AppModel: ObservableObject {
                 finished = true
                 joinedNow = result == "joined"
             case let .failed(code, detail):
-                message = Words.failure(code: code, detail: detail, server: server)
+                report(code, detail)
             default:
                 break
             }
@@ -286,17 +291,24 @@ final class AppModel: ObservableObject {
     }
 
     /// Whether a quit has something to finish or undo first.
-    var hasQuitWork: Bool { join != nil || installedHelper }
+    var hasQuitWork: Bool { changing || installedHelper }
 
-    /// Gets ready to quit: a join in progress is cancelled and rolls back, and a
-    /// mesh helper this run installed for a setup that never finished is removed.
-    /// The command refuses to remove a helper that an install or another running
-    /// setup uses.
+    /// The longest a quit waits for a change to finish.
+    private static let quitLimit: Duration = .seconds(120)
+
+    /// Gets ready to quit. A join in progress is cancelled and rolls back. A repair
+    /// or an uninstall is left to finish, so the install is never left half done.
+    /// Then a mesh helper this run installed for a setup that never finished is
+    /// removed; the command refuses to remove one that an install or another
+    /// running setup uses.
     func prepareToQuit() async {
         platform.closeApprovalPage()
-        if let join {
-            join.cancel()
-            await join.exited()
+        join?.cancel()
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: Self.quitLimit)
+        while changing && clock.now < deadline {
+            // sleep: the change ends when its process does.
+            try? await Task.sleep(for: .milliseconds(50))
         }
         guard installedHelper else { return }
         await events(["cleanup"]) { _ in }
@@ -322,13 +334,21 @@ final class AppModel: ObservableObject {
         guard progress == nil else { return }
         message = nil
         progress = "Repairing…"
-        defer { progress = nil }
-        await refresh()
-        guard await installHelperIfNeeded() else { return }
-        progress = "Repairing…"
-        await events(["repair"]) { event in
-            if case let .failed(code, detail) = event {
-                message = Words.failure(code: code, detail: detail, server: server)
+        changing = true
+        defer {
+            progress = nil
+            changing = false
+        }
+        let run = BridgeRun.app(command: command, ["repair"])
+        await events(of: run) { event in
+            switch event {
+            case .helperNeeded:
+                await answerHelperRequest(of: run)
+                progress = "Repairing…"
+            case let .failed(code, detail):
+                report(code, detail)
+            default:
+                break
             }
         }
         await refresh()
@@ -340,7 +360,11 @@ final class AppModel: ObservableObject {
         guard progress == nil else { return }
         message = nil
         progress = "Removing infraternal…"
-        defer { progress = nil }
+        changing = true
+        defer {
+            progress = nil
+            changing = false
+        }
         let host = status?.host
         let answer: CommandAnswer?
         do {
@@ -397,31 +421,28 @@ final class AppModel: ObservableObject {
         if let path = await platform.loginShellPath() { linkReach = link.reach(path: path) }
     }
 
-    /// Runs the administrator step unless the mesh helper is already this build.
-    /// Returns whether setup may continue.
-    private func installHelperIfNeeded() async -> Bool {
-        await refresh()
-        guard let status else { return false }
-        switch status.helper {
-        case "current":
-            return true
-        case "other_account":
-            message = "Another account on this Mac already runs infraternal. One account per Mac can use it."
-            return false
-        default:
-            break
-        }
+    /// Runs the administrator step the command asked for, then lets it go on. A
+    /// refused step stops the run, which changes nothing further.
+    private func answerHelperRequest(of run: BridgeRun) async {
+        progress = "Waiting for administrator approval…"
         // The system dialog blocks this thread, so give the window a few frames to
         // drop the last error and draw the progress line first.
         try? await Task.sleep(for: .milliseconds(100))
         do {
             try platform.installHelper(command: command)
             installedHelper = true
-            return true
+            run.send("ready")
         } catch {
             message = error.localizedDescription
-            return false
+            run.cancel()
         }
+    }
+
+    /// Shows why a run stopped. A cancellation the app caused keeps the message
+    /// that explains it.
+    private func report(_ code: String, _ detail: String?) {
+        if code == "cancelled" && message != nil { return }
+        message = Words.failure(code: code, detail: detail, server: server)
     }
 
     /// Records a finished setup and shows this Mac.
@@ -440,14 +461,14 @@ final class AppModel: ObservableObject {
         await events(of: BridgeRun.app(command: command, arguments), handle)
     }
 
-    /// Hands each event of a prepared run to `handle`.
-    private func events(of run: BridgeRun, _ handle: (BridgeEvent) -> Void) async {
+    /// Hands each event of a prepared run to `handle`, one at a time.
+    private func events(of run: BridgeRun, _ handle: (BridgeEvent) async -> Void) async {
         do {
             for await line in try run.lines() {
-                if let event = BridgeEvent(line: line) { handle(event) }
+                if let event = BridgeEvent(line: line) { await handle(event) }
             }
         } catch {
-            handle(.failed(code: "bundle", detail: error.localizedDescription))
+            await handle(.failed(code: "bundle", detail: error.localizedDescription))
         }
     }
 }

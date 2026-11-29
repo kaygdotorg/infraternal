@@ -60,6 +60,11 @@ final class BridgeRun: @unchecked Sendable {
         return stream
     }
 
+    /// Writes one answer line to the run. A run that already ended ignores it.
+    func send(_ line: String) {
+        try? input.fileHandleForWriting.write(contentsOf: Data((line + "\n").utf8))
+    }
+
     /// Asks the run to stop by closing its input and sending the ordinary
     /// termination signal; it rolls back before it exits.
     func cancel() {

@@ -25,10 +25,10 @@ and rollback as `infraternal up`
 | Step | What runs |
 |---|---|
 | Check the address | `__app check <server>` |
-| Administrator approval | root copies the bundled command, checks its signature, runs `__mesh-helper-install` |
 | Join | `__app join <server> <name>`; the passkey page opens in the system sign-in window |
+| Administrator approval | when `join` or `repair` prints `helper_needed`, after its checks: root reads the bundled command as the person, checks its signature, runs `__mesh-helper-install` |
 | Status | `__app status` every 5 seconds while the window can be seen |
-| Repair | `__app repair` (after the administrator step if the helper changed) |
+| Repair | `__app repair` |
 | Uninstall | `uninstall --yes --json` |
 
 "Connected" needs a peer handshake in the last three minutes. A server link alone
