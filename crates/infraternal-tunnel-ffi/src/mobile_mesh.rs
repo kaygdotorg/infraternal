@@ -33,6 +33,9 @@ use tokio::{io::DuplexStream, sync::watch, task::spawn_blocking};
 const LEASE_DEADLINE: Duration = REPLY_DEADLINE.saturating_mul(2);
 /// The pause between attempts to take the directory lease.
 const LEASE_RETRY: Duration = Duration::from_millis(20);
+/// The longest wait before the expiry timer reads the wall clock again. The
+/// runtime's timer does not advance while the device sleeps.
+const EXPIRY_RECHECK: Duration = Duration::from_secs(30);
 
 /// One tunnel and enrollment, held by the provider across control connections.
 #[derive(uniffi::Object)]
@@ -180,11 +183,12 @@ impl DeviceMeshSession {
 
     /// Limit detached packet delivery by the same certificate validity as a connected device.
     async fn wait_for_expiry(&self) {
-        let remaining = self
-            .expires
-            .duration_since(SystemTime::now())
-            .unwrap_or_default();
-        tokio::time::sleep(remaining).await;
+        while let Ok(remaining) = self.expires.duration_since(SystemTime::now()) {
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(remaining.min(EXPIRY_RECHECK)).await;
+        }
         self.retire(None);
     }
 
