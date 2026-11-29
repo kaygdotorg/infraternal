@@ -1130,6 +1130,7 @@ mod tests {
         assert_eq!(forget.dry_run, infraternal_plugin_api::DryRun::Required);
     }
 
+    /// Keep serialized scope and tap rules in sync with the shared action registry.
     #[test]
     fn shared_descriptors_carry_api_scope_and_fresh_tap_metadata() {
         let actions = [
