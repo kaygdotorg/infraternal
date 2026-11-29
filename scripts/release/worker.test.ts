@@ -1,5 +1,5 @@
 /** Tests the owner-authored channel Worker with an in-memory bucket and ephemeral in-memory signing key [224,226]. */
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import worker from "../../apps/release-signer/src/index.js";
 const enc = new TextEncoder();
 /** The complete set of human-readable notices covered by every new signature. */
@@ -96,5 +96,24 @@ test("refuses versions outside stable and UTC edge forms before bucket work",asy
  for (const version of ["1.2.3-rc1","edge-20261011t071500Z","edge-20261011T071500z","../1.2.3"]) {
   const response=await worker.fetch(new Request("http://127.0.0.1/sign",{method:"POST",headers:{authorization:"Bearer fixture"},body:JSON.stringify({version})}),env);
   expect(response.status).toBe(400);
+ }
+});
+
+/** Make a request to the local Worker fixture without going through an HTTP listener. */
+function request(path: string, body: object, authorization = "Bearer fixture"): Request {
+ return new Request(`http://127.0.0.1${path}`, {
+  method: "POST", headers: { authorization }, body: JSON.stringify(body),
+ });
+}
+
+test("only accepts the Bearer scheme and compares fixed-width digests for any token length", async () => {
+ const { env } = await fixture("0.2.0");
+ expect((await worker.fetch(request("/sign", { version: "" }, "fixture"), env)).status).toBe(401);
+ const digest = spyOn(crypto.subtle, "digest");
+ try {
+  expect((await worker.fetch(request("/sign", { version: "" }, "Bearer wrong-length"), env)).status).toBe(401);
+  expect(digest).toHaveBeenCalledTimes(2);
+ } finally {
+  digest.mockRestore();
  }
 });

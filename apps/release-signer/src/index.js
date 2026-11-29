@@ -81,7 +81,7 @@ export default {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/pubkey") return text(env.PUBLIC_KEY ?? "");
     if (request.method !== "POST" || url.pathname !== "/sign") return text("not found", 404);
-    if (!(await authorised(request, env))) return text("unauthorised", 401);
+    if (!(await authorised(request, env.CALLER_TOKEN))) return text("unauthorised", 401);
     let body;
     try { body = await request.json(); } catch { return text("bad request", 400); }
     const version = String(body?.version ?? "");
@@ -105,10 +105,10 @@ class KeyProblem extends Error {}
  * compared in constant time so the comparison does not leak how much of the token matched.
  * An unset CALLER_TOKEN rejects every request.
  */
-async function authorised(request, env) {
-  const got = (request.headers.get("authorization") ?? "").replace(/^Bearer /, "");
-  const want = env.CALLER_TOKEN ?? "";
-  if (!want || got.length !== want.length) return false;
+async function authorised(request, want) {
+  const header = request.headers.get("authorization") ?? "";
+  if (!want || !header.startsWith("Bearer ")) return false;
+  const got = header.slice("Bearer ".length);
   const [a, b] = await Promise.all([digest(enc.encode(got)), digest(enc.encode(want))]);
   return crypto.subtle.timingSafeEqual(a, b);
 }
