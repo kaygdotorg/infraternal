@@ -354,6 +354,10 @@ fallback when UDP is unavailable.
 
 ## E6. Where does Publish fit?
 
+**Role assignment (D408).** Root or the account that runs the server can
+mark or unmark a publish node on the server machine. The private control
+socket checks that account. These local commands need no passkey.
+
 **Approved decision (D408, owner, 2026-11-29, #640).** Publish is its own
 canvas section alongside Mesh and Console. Keep the publishing form and
 results in that section. Console contains terminals and app windows.

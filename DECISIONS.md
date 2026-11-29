@@ -5365,6 +5365,9 @@ access (#341 B19).
      - **Names.** Use Publish for the feature and publish node for the
        node role in the CLI, canvas, and docs. Edge is the release channel
        name. Console is the canvas section for terminals and app windows.
+     - **Role assignment.** Only root or the account that runs the server
+       can mark or unmark a node from the server machine. This local
+       command uses the private control socket and needs no passkey.
      - **Canvas.** Give Publish its own section alongside Mesh and
        Console. Open the publishing flow in that section.
      - **Service picker.** The infraternal agent lists listening TCP ports
