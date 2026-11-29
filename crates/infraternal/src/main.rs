@@ -102,6 +102,8 @@ use cli::output::{render_json, write_output};
 use infraternal_plugin_api::{
     ActionAvailability, ActionDefinition, ActionRegistry, CliHandler, JsonSchema, JsonSchemaType,
 };
+#[cfg(feature = "remote")]
+use infraternal_plugin_remote::enrollment::JoinRefusalReason;
 use serde::Serialize;
 use serde_json::json;
 
@@ -3412,6 +3414,9 @@ fn run_remote_agent(
             Err(error) => {
                 let class = match remote::Failure::of(&error) {
                     Some(remote::Failure::Dns(_)) => "DNS",
+                    Some(remote::Failure::JoinRefused(
+                        JoinRefusalReason::CertificateNotYetValid,
+                    )) => "CLOCK",
                     Some(remote::Failure::Connect) => "CONNECT",
                     Some(remote::Failure::Tls) => "TLS",
                     Some(remote::Failure::Upgrade) => "UPGRADE",
@@ -3524,9 +3529,11 @@ fn run_remote_agent(
                 .as_ref()
                 .err()
                 .map_or(Exit::Failed, |error| match remote::Failure::of(error) {
-                    Some(remote::Failure::Tls | remote::Failure::IdentityMismatch) => {
-                        Exit::NotAllowed
-                    }
+                    Some(
+                        remote::Failure::Tls
+                        | remote::Failure::IdentityMismatch
+                        | remote::Failure::JoinRefused(JoinRefusalReason::CertificateNotYetValid),
+                    ) => Exit::NotAllowed,
                     Some(remote::Failure::Dns(_) | remote::Failure::Connect) => Exit::Unreachable,
                     #[cfg(target_os = "linux")]
                     Some(remote::Failure::NoLocalAccount) => Exit::NotAllowed,

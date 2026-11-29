@@ -30,10 +30,10 @@
 //! identity.
 
 use super::{
-    Cancellation, Failure, JoinMode, SUDO_CANDIDATES, approval_display_is_terminal,
-    join_approval_link, joined_message, local_hostname, machine_key_short, machine_start_body,
-    map_remote_failure, needs_terminal, print_approval, server_url, start_approval, trusted_tool,
-    wait_for_approval,
+    Cancellation, Failure, JoinMode, MACOS_USER_REFRESH_MESSAGE, SUDO_CANDIDATES,
+    approval_display_is_terminal, join_approval_link, joined_message, local_hostname,
+    machine_key_short, machine_start_body, map_remote_failure, needs_terminal, print_approval,
+    server_url, start_approval, trusted_tool, wait_for_approval,
 };
 use crate::cli::output::{CommandResult, CommandState, Exit, emit};
 use crate::install_check;
@@ -506,12 +506,17 @@ async fn poll_local_network(
 
 /// Bring an existing user-mode install up to this build without changing its enrollment.
 ///
-/// The root-owned mesh helper can speak an older protocol than the user agent, so `up` first
-/// refreshes that helper when needed. A signed release also replaces the CLI, desktop helper,
-/// and capture app as one staged set; the state directory, session socket cache, and login
-/// reservations belong to running user sessions and must remain in place during refresh.
-/// Matching files are detected by bytes rather than version so a repaired helper is copied even
-/// when the protocol version did not change.
+/// The helper is a root-owned copy of the binary from install time, and it refuses an agent
+/// that speaks another protocol version. Without this, an agent update that changed the
+/// protocol broke the mesh and `up` refused to repair it ("already exists"), leaving only
+/// uninstall and re-join. So when this account already has a user-mode install (its receipt
+/// and a helper registered for its uid) and the helper or the installed agent binary differs
+/// from the running binary, `up` refreshes the mesh helper with one `sudo` prompt and replaces
+/// the CLI, `infraternal-desktop-helper`, and `InfraternalCaptureHelper.app` as one staged set.
+/// It then restarts the infraternal agent while keeping the enrollment, state directory, session
+/// socket cache, and login reservations. Comparing bytes instead of version numbers also repairs
+/// a helper when the protocol did not change. When all files already match, `None` lets
+/// [`preflight`] report the existing install.
 async fn refresh_existing(
     paths: &Paths,
     uid: u32,
@@ -582,9 +587,7 @@ async fn refresh_existing(
             "infraternal: this Mac runs infraternal under its old names; moving it to kayg.infraternal. Its enrollment and mesh key are kept."
         );
     } else {
-        eprintln!(
-            "infraternal: this Mac already runs infraternal in user mode with another build; updating its mesh helper and infraternal agent to this one."
-        );
+        eprintln!("infraternal: {MACOS_USER_REFRESH_MESSAGE}");
     }
     // The helper is refreshed first with the cancellation-aware elevation path.
     if !mesh_helper_current

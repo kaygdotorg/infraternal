@@ -5,7 +5,6 @@
  * the window actions when the active window is not a terminal.
  */
 import { ICONS, withLockBadge } from "../../../../../packages/ui/src/icons";
-import { isMacPlatform } from "../../../../../packages/ui/src/platform";
 import { refreshTip } from "../../../../../packages/ui/src/tooltip";
 import type { ToolbarItem, ToolbarRow } from "../../core-screen";
 import type { Ctx, WinRec } from "../context";
@@ -28,7 +27,8 @@ export interface ToolbarModule {
 /** Builds the canvas toolbar row (previous and next window, the four window actions, search, sessions and the rest) for the canvas `cx`. */
 export function createToolbar(cx: Ctx, phoneContext?: typeof createPhoneContextBar): ToolbarModule {
   const { stage, signal, state, core } = cx;
-  const openPalette = (): void => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: isMacPlatform(), ctrlKey: !isMacPlatform(), bubbles: true })); };
+  /** Opens Search and actions through the same direct action as the phone bar and top capsule. */
+  const openPalette = (): void => core.showPalette();
 
   // Desktop: the canvas lock toggle sits next to the top pill. The view switcher is the top pill itself (a second round button for it did the same and was removed).
   const lockBtn = el("button", "ui-pill ui-pill-icon cl-snap");
