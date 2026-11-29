@@ -403,6 +403,61 @@ impl infraternal_plugin_api::Plugin for DeviceMeshFixture {
 
 /// Carry a mesh-only instruction to the enrolled device and return its acknowledgement.
 #[cfg(feature = "mesh")]
+/// A device's saved enrollment reconnects with its own key after a restart, and
+/// no other key or altered record passes the join's checks (#580).
+#[tokio::test]
+async fn a_stored_device_enrollment_reconnects_with_its_own_key_only() {
+    let server = device_server().await;
+    let signer = Arc::new(SoftwareP256::generate().unwrap());
+    let invitation = server.invitation(signer.as_ref()).await;
+    let joined = infraternal_link::join::join(invitation, Arc::clone(&signer) as _)
+        .await
+        .unwrap();
+    let record = joined.to_stored().unwrap();
+    assert!(!String::from_utf8_lossy(&record).contains("token"));
+
+    let restored = Joined::restore(&record, Arc::clone(&signer) as _).unwrap();
+    assert_eq!(restored.host_id, joined.host_id);
+    assert_eq!(restored.identity.chain, joined.identity.chain);
+    assert_eq!(restored.ca, joined.ca);
+    assert_eq!(restored.server_name, joined.server_name);
+    assert_eq!(restored.public_origin, joined.public_origin);
+    assert_eq!(restored.endpoint, joined.endpoint);
+    let carrier = server.device_carrier().await;
+    let mut link = infraternal_link::device_stream::DeviceStream::connect(
+        carrier,
+        &restored,
+        &ServerLeafFloor::default(),
+        DEVICE,
+    )
+    .await
+    .unwrap();
+    link.ping().await.unwrap();
+
+    let other = Arc::new(SoftwareP256::generate().unwrap());
+    assert_eq!(
+        Joined::restore(&record, other).err(),
+        Some(JoinError::Stored)
+    );
+    let mut altered: Value = serde_json::from_slice(&record).unwrap();
+    altered["public_origin"] = "http://auth.example.test".into();
+    assert_eq!(
+        Joined::restore(
+            &serde_json::to_vec(&altered).unwrap(),
+            Arc::clone(&signer) as _
+        )
+        .err(),
+        Some(JoinError::Stored)
+    );
+    let mut foreign: Value = serde_json::from_slice(&record).unwrap();
+    foreign["ca_der"] = foreign["certificate_der"].clone();
+    assert_eq!(
+        Joined::restore(&serde_json::to_vec(&foreign).unwrap(), signer).err(),
+        Some(JoinError::Stored)
+    );
+    server.https_task.abort();
+}
+
 #[tokio::test]
 async fn a_device_negotiates_only_the_mesh_coordinator() {
     use infraternal_link::device_stream::{DeviceMeshAction, DeviceStream};

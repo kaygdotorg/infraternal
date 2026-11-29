@@ -22,6 +22,8 @@
 		A10000000000000000000010 /* ApprovalWait.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000014 /* ApprovalWait.swift */; };
 		A10000000000000000000011 /* QRCode.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000015 /* QRCode.swift */; };
 		A10000000000000000000012 /* JoinStop.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000016 /* JoinStop.swift */; };
+		A1000000000000000000000C /* EnrolmentVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000010 /* EnrolmentVault.swift */; };
+		A1000000000000000000000D /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* KeychainStore.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -53,6 +55,8 @@
 		A20000000000000000000014 /* ApprovalWait.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalWait.swift; sourceTree = "<group>"; };
 		A20000000000000000000015 /* QRCode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRCode.swift; sourceTree = "<group>"; };
 		A20000000000000000000016 /* JoinStop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JoinStop.swift; sourceTree = "<group>"; };
+		A20000000000000000000010 /* EnrolmentVault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnrolmentVault.swift; sourceTree = "<group>"; };
+		A20000000000000000000011 /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -63,7 +67,7 @@
 /* Begin PBXGroup section */
 		A80000000000000000000001 = {isa = PBXGroup; children = (A80000000000000000000002 /* App */, A80000000000000000000003 /* Tunnel */, A80000000000000000000008 /* Shared */, A80000000000000000000004 /* Frameworks */, A80000000000000000000005 /* Products */, ); sourceTree = "<group>"; };
 		A80000000000000000000002 /* App */ = {isa = PBXGroup; children = (A20000000000000000000001 /* InfraternalApp.swift */, A20000000000000000000008 /* App Info.plist */, A20000000000000000000009 /* App entitlements */, A80000000000000000000006 /* Generated client bindings */, ); path = App; sourceTree = "<group>"; };
-		A80000000000000000000003 /* Tunnel */ = {isa = PBXGroup; children = (A20000000000000000000003 /* PacketTunnelProvider.swift */, A2000000000000000000000D /* DeviceIdentity.swift */, A2000000000000000000000E /* TunnelRecovery.swift */, A2000000000000000000000A /* Tunnel Info.plist */, A2000000000000000000000B /* Tunnel entitlements */, A80000000000000000000007 /* Generated tunnel bindings */, A20000000000000000000016 /* JoinStop.swift */, ); path = Tunnel; sourceTree = "<group>"; };
+		A80000000000000000000003 /* Tunnel */ = {isa = PBXGroup; children = (A20000000000000000000003 /* PacketTunnelProvider.swift */, A2000000000000000000000D /* DeviceIdentity.swift */, A2000000000000000000000E /* TunnelRecovery.swift */, A2000000000000000000000A /* Tunnel Info.plist */, A2000000000000000000000B /* Tunnel entitlements */, A80000000000000000000007 /* Generated tunnel bindings */, A20000000000000000000016 /* JoinStop.swift */, A20000000000000000000010 /* EnrolmentVault.swift */, A20000000000000000000011 /* KeychainStore.swift */, ); path = Tunnel; sourceTree = "<group>"; };
 		A80000000000000000000004 /* Frameworks */ = {isa = PBXGroup; children = (A20000000000000000000005 /* InfraternalClientFFI.xcframework */, A20000000000000000000006 /* InfraternalTunnelFFI.xcframework */, ); path = Frameworks; sourceTree = "<group>"; };
 		A80000000000000000000005 /* Products */ = {isa = PBXGroup; children = (A2000000000000000000000C /* Infraternal.app */, A20000000000000000000007 /* InfraternalTunnel.appex */, ); name = Products; sourceTree = "<group>"; };
 		A80000000000000000000006 /* Generated client bindings */ = {isa = PBXGroup; children = (A20000000000000000000002 /* ClientBindings.swift */, ); path = ../Generated/Client; sourceTree = "<group>"; };
@@ -87,7 +91,7 @@
 
 /* Begin PBXSourcesBuildPhase section */
 		AA000000000000000000001 /* App Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000001 /* InfraternalApp.swift in Sources */, A10000000000000000000002 /* ClientBindings.swift in Sources */, A1000000000000000000000B /* TunnelEnd.swift in Sources */, A1000000000000000000000E /* TunnelStart.swift in Sources */, A1000000000000000000000F /* DeviceName.swift in Sources */, A10000000000000000000010 /* ApprovalWait.swift in Sources */, A10000000000000000000011 /* QRCode.swift in Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
-		AA000000000000000000002 /* Tunnel Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000003 /* PacketTunnelProvider.swift in Sources */, A10000000000000000000004 /* TunnelBindings.swift in Sources */, A10000000000000000000008 /* DeviceIdentity.swift in Sources */, A10000000000000000000009 /* TunnelRecovery.swift in Sources */, A1000000000000000000000A /* TunnelEnd.swift in Sources */, A10000000000000000000012 /* JoinStop.swift in Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
+		AA000000000000000000002 /* Tunnel Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000003 /* PacketTunnelProvider.swift in Sources */, A10000000000000000000004 /* TunnelBindings.swift in Sources */, A10000000000000000000008 /* DeviceIdentity.swift in Sources */, A10000000000000000000009 /* TunnelRecovery.swift in Sources */, A1000000000000000000000A /* TunnelEnd.swift in Sources */, A10000000000000000000012 /* JoinStop.swift in Sources */, A1000000000000000000000C /* EnrolmentVault.swift in Sources */, A1000000000000000000000D /* KeychainStore.swift in Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */

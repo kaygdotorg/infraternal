@@ -7,8 +7,11 @@ match words and offers the approval link three ways: "Approve on this device"
 (the server's page in `ASWebAuthenticationSession`), "Share approval link" (the
 share sheet) and a QR code for another device's camera. The wait survives the app
 leaving the screen (`Shared/ApprovalWait.swift`). After approval the app passes
-the resulting invitation to the extension. The extension creates a P-256 key with CryptoKit in Simulator or
-the Secure Enclave on a device. Rust builds the CSR, checks the returned
+the resulting invitation to the extension. The extension creates a P-256 key with
+CryptoKit in Simulator or the Secure Enclave on a device. Once the server has
+accepted a join, the extension keeps the key's handle and the certificates in its
+own keychain item and resumes them at the next tunnel start, until the 7-day
+device certificate ends or the server removes the device. Rust builds the CSR, checks the returned
 certificate, and opens the authenticated device link over HTTPS. On iPhone,
 the extension starts the shared GotaTun node and enables Apple’s packet flow
 after the server's authenticated policy has been applied. The device and
