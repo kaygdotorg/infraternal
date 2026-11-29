@@ -69,23 +69,29 @@
 use crate::{
     dataplane,
     direct_probe::{self, Answer, DirectProbes},
+};
+#[cfg(target_os = "linux")]
+use crate::{
     seam::{Received, Seam},
     wireguard,
 };
 use bytes::{BufMut, BytesMut};
 use gotatun::x25519::{PublicKey as X25519PublicKey, StaticSecret};
 use infraternal_mesh::path_choice::{Path, Samples, Selector, band, first_choice};
+#[cfg(target_os = "linux")]
+use infraternal_plugin_relay::probe::{self, ProbeKey};
 use infraternal_plugin_relay::{
     client::{Client, Notices},
-    probe::{self, ProbeKey},
     quinn,
     tls::Credentials,
     wire::{self, HostId, LinkId, Notice, Token},
 };
+#[cfg(target_os = "linux")]
+use std::net::SocketAddrV4;
 use std::{
     collections::HashMap,
     io,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
     sync::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -175,6 +181,7 @@ const PONG: u8 = 0xF1;
 /// A link probe after the link id: kind, three zero bytes, a big-endian 64-bit token.
 const PROBE_LEN: usize = 12;
 /// Probe retransmissions after the first send (#220 design §2: 250/750 ms).
+#[cfg(target_os = "linux")]
 const PROBE_WAITS: [Duration; 3] = [
     Duration::from_millis(250),
     Duration::from_millis(500),
@@ -191,7 +198,7 @@ const PROBE_WAITS: [Duration; 3] = [
 /// relayed.
 #[must_use]
 pub fn direct_failed(
-    counters: Option<&wireguard::Counters>,
+    counters: Option<&infraternal_mesh_node::peer_stats::Counters>,
     endpoint_installed_at: SystemTime,
 ) -> bool {
     counters
@@ -226,7 +233,11 @@ impl PairSecret {
     /// # Errors
     /// Refuses a key that is not 32 bytes.
     pub fn from_private(bytes: &[u8]) -> io::Result<Self> {
-        let (secret, public) = crate::gotatun_node::secret_from_bytes(bytes)?;
+        let raw = zeroize::Zeroizing::new(
+            <[u8; 32]>::try_from(bytes).map_err(|_| io::ErrorKind::InvalidData)?,
+        );
+        let secret = StaticSecret::from(*raw);
+        let public = crate::policy::model::PublicKey(*X25519PublicKey::from(&secret).as_bytes());
         Ok(Self { secret, public })
     }
 
@@ -905,12 +916,9 @@ impl RelayPaths {
         let prepare_handshake = endpoint_updater.handshake_preparer(&relayed_peer)?;
         let handshake_starter = endpoint_updater.handshake_starter(&relayed_peer)?;
         let route_mtu_updater = endpoint_updater.route_mtu_updater(kernel);
-        // Moving back to the direct path re-prepares the peer with its own endpoint.
-        let use_direct = kernel
-            .endpoint
-            .map(|_| endpoint_updater.handshake_preparer(kernel))
-            .transpose()?;
         let restore = endpoint_updater.restorer(kernel)?;
+        // Moving back to the direct path restores the peer's own endpoint and clears relay state.
+        let use_direct = kernel.endpoint.map(|_| restore.clone());
         let relays = self.shared.relays.len();
         let mut state = PeerState::new(relays);
         if let Some(endpoint) = kernel.endpoint {
@@ -1007,6 +1015,9 @@ impl RelayPaths {
         let Some(shim) = write(&self.shared.peers).remove(&peer) else {
             return;
         };
+        // Clear the active link before stopping the shim so any settle task still sleeping
+        // sees `None` and never fires `handshake_starter` against the closed loopback socket.
+        *write(&shim.active) = None;
         {
             let mut by_token = write(&self.shared.by_token);
             for token in &shim.tokens {
@@ -1061,6 +1072,7 @@ impl RelayPaths {
     /// `WireGuard` port, through `observer`.
     /// # Errors
     /// Fails if the relay is not connected, is not IPv4, or never answers.
+    #[cfg(target_os = "linux")]
     pub async fn observe(&self, observer: &Observer, index: usize) -> io::Result<SocketAddr> {
         let live = self
             .shared
@@ -1883,6 +1895,7 @@ async fn watch_relay_mtu(shared: Arc<Shared>, live: Arc<Live>) {
 
 /// Start a kernel-backed peer's first session through a new link (see `settle`).
 /// A peer with an existing handshake is left alone so endpoint changes keep its session.
+#[cfg(target_os = "linux")]
 pub(crate) fn start_kernel_handshake(peer: &dataplane::Peer) -> io::Result<()> {
     let counters = wireguard::Device::counters()?;
     if counters
@@ -1899,6 +1912,7 @@ pub(crate) fn start_kernel_handshake(peer: &dataplane::Peer) -> io::Result<()> {
 /// Prepare a kernel peer for the relay after its link is active.
 /// Preserve an established session with an endpoint-only update; reset an incomplete
 /// handshake to an endpoint-less responder so only the selected initiator starts a session.
+#[cfg(target_os = "linux")]
 pub(crate) fn prepare_kernel_handshake(peer: &dataplane::Peer) -> io::Result<()> {
     let counters = wireguard::Device::counters()?;
     if counters
@@ -2030,12 +2044,14 @@ async fn serve(shared: &Arc<Shared>, index: usize, client: Client, mut notices: 
 }
 
 /// Dispatches tapped probe replies to the observation waiting for them.
+#[cfg(target_os = "linux")]
 pub struct Observer {
     seam: Arc<Seam>,
     waiting: Arc<Mutex<HashMap<[u8; 16], mpsc::Sender<Received>>>>,
     reader: JoinHandle<()>,
 }
 
+#[cfg(target_os = "linux")]
 impl Observer {
     /// Take over `seam`'s receive side.
     #[must_use]
@@ -2105,6 +2121,7 @@ impl Observer {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Observer {
     fn drop(&mut self) {
         self.reader.abort();
@@ -2120,8 +2137,8 @@ mod tests {
         LinkId, PING, PONG, PROBE_LEN, PeerState, RelayMtuTracker, direct_failed, parse_probe,
         probe_frame, wire,
     };
-    use crate::wireguard::Counters;
     use infraternal_mesh::path_choice::Path;
+    use infraternal_mesh_node::peer_stats::Counters;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     /// The shim accepts only its engine's datagrams, preserves the relay prefix, and injects
@@ -2660,7 +2677,8 @@ mod review_j375_tests {
         let first_socket = first.await.unwrap().unwrap();
         let second_socket = second.await.unwrap().unwrap();
         assert_eq!(first_socket, second_socket);
-        assert_eq!(prepared.load(Ordering::Relaxed), 3);
+        // One shim builds one relayed handshake preparer and one shared direct restorer.
+        assert_eq!(prepared.load(Ordering::Relaxed), 2);
         assert_eq!(read(&paths.shared.peers).len(), 1);
         assert_eq!(lock(&paths.shims).len(), 1);
         paths.shutdown(false).await;
@@ -2857,6 +2875,127 @@ mod relay_identity_refresh_tests {
         })
         .await
         .expect("drive asks for fresh credentials before its reconnect");
+        paths.shutdown(false).await;
+    }
+
+    /// Returning to the direct path invokes `EndpointUpdater::restorer` rather than
+    /// `handshake_preparer`, and `release` clears `peer.active` so a pending settle task
+    /// cannot fire `handshake_starter` against a closed shim.
+    #[tokio::test]
+    async fn use_direct_uses_restorer_and_release_clears_active() {
+        struct CountingUpdater {
+            preparer_calls: Arc<std::sync::atomic::AtomicUsize>,
+            restorer_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl EndpointUpdater for CountingUpdater {
+            fn handshake_preparer(
+                &self,
+                _peer: &dataplane::Peer,
+            ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+                let calls = self.preparer_calls.clone();
+                Ok(Arc::new(move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }))
+            }
+            fn handshake_starter(
+                &self,
+                _peer: &dataplane::Peer,
+            ) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+                Ok(Arc::new(|| {}))
+            }
+            fn route_mtu_updater(&self, _peer: &dataplane::Peer) -> RouteMtuUpdater {
+                Arc::new(|_| Ok(()))
+            }
+            fn restorer(
+                &self,
+                _peer: &dataplane::Peer,
+            ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+                let calls = self.restorer_calls.clone();
+                Ok(Arc::new(move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }))
+            }
+        }
+
+        let mut authority = Authority::new();
+        let host = HostId([9; 16]);
+        let credentials = authority.issue(Purpose::Host(host));
+        let (events, _receiver) = mpsc::channel(16);
+        let paths = RelayPaths::start(
+            PairSecret::from_private(&[9; 32]).unwrap(),
+            9,
+            Vec::new(),
+            credentials,
+            events,
+        )
+        .unwrap();
+        let preparer_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restorer_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut updater = CountingUpdater {
+            preparer_calls: preparer_calls.clone(),
+            restorer_calls: restorer_calls.clone(),
+        };
+        let peer_cfg = dataplane::Peer {
+            key: PairSecret::from_private(&[10; 32]).unwrap().public(),
+            previous_key: None,
+            previous_active: false,
+            addresses: crate::policy::model::Addresses {
+                ipv4: "10.254.0.9".parse().unwrap(),
+                ipv6: "fd01::9".parse().unwrap(),
+            },
+            endpoint: Some("198.51.100.9:51820".parse().unwrap()),
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let _local = paths
+            .relay_with_endpoint(&mut updater, host, &peer_cfg)
+            .await
+            .unwrap();
+        let shim = read(&paths.shared.peers).get(&host).cloned().unwrap();
+
+        // Calling use_direct must invoke restorer, never handshake_preparer.
+        let use_direct = shim.use_direct.as_ref().expect("direct endpoint present");
+        use_direct().unwrap();
+        assert_eq!(restorer_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(preparer_calls.load(Ordering::SeqCst), 0);
+
+        // release() must clear shim.active so an in-flight settle task sees None.
+        let mut relay_authority = Authority::new();
+        let relay = Relay::start(
+            "127.0.0.1:0".parse().unwrap(),
+            relay_authority.issue(Purpose::Relay("r.example.org")),
+            Limits::default(),
+            Arc::new(|_| true),
+        )
+        .unwrap();
+        let client_cfg =
+            tls::client_config(relay_authority.issue(Purpose::Host(HostId([8; 16])))).unwrap();
+        let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (client, _notices) = infraternal_plugin_relay::client::Client::connect(
+            &endpoint,
+            client_cfg,
+            relay.local_addr().unwrap(),
+            "r.example.org",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let live = Arc::new(Live {
+            index: 0,
+            client,
+            links: RwLock::new(HashMap::new()),
+        });
+        *write(&shim.active) = Some((live, infraternal_plugin_relay::wire::LinkId(1)));
+        paths.release(host).await;
+        assert!(
+            read(&shim.active).is_none(),
+            "release must clear peer.active"
+        );
+        endpoint.close(0u32.into(), b"done");
+        relay.close().await;
         paths.shutdown(false).await;
     }
 }

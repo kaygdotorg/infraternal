@@ -50,7 +50,7 @@ impl Lifecycle {
     pub(crate) fn admit(self: &Arc<Self>) -> Result<Activity, &'static str> {
         let mut state = lock(&self.state);
         if !state.enabled {
-            return Err("SSH host provisioning is off.");
+            return Err("Adding hosts over SSH is turned off.");
         }
         state.active += 1;
         self.active.send_replace(state.active);
@@ -61,7 +61,7 @@ impl Lifecycle {
     pub(crate) fn register(&self, batch: &Arc<BatchInner>) -> Result<(), &'static str> {
         let mut state = lock(&self.state);
         if !state.enabled {
-            return Err("SSH host provisioning is off.");
+            return Err("Adding hosts over SSH is turned off.");
         }
         state.batches.retain(|entry| entry.strong_count() > 0);
         state.batches.push(Arc::downgrade(batch));

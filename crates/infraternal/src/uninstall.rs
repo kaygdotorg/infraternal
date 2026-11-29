@@ -320,8 +320,19 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
             );
         }
     };
-    let body = left.join("\n");
+    // On a Mac the result repeats what macOS keeps after the files are gone (#615).
+    let mut lines = left.clone();
+    if cfg!(target_os = "macos") {
+        lines.push(retained_approvals());
+    }
+    let body = lines.join("\n");
     let mut data = json!({"host_id": host, "server_retired": server, "remaining": left});
+    if cfg!(target_os = "macos") {
+        data["retained_approvals"] = json!({
+            "app": CAPTURE_APP_ID,
+            "permissions": ["screen_recording", "accessibility"],
+        });
+    }
     if let Some(backup) = backup {
         data["saved_state"] = json!(backup);
     }
@@ -338,6 +349,28 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
         result = result.with_next_step("The server may still list this host. In the machine list, select Remove, then Forget if cleanup is pending.");
     }
     emit(result, json_output, Exit::Ok)
+}
+
+/// The capture app's bundle identifier, as macOS records its privacy approvals.
+const CAPTURE_APP_ID: &str = "com.infraternal.desktop.helper";
+
+/// What uninstall leaves in macOS's own privacy records (#615): deleting the capture app does not
+/// remove the Screen Recording and Accessibility permissions given to it, so a later install of
+/// the same signed app has them again without a new prompt. Owner decision (2026-11-29, #615):
+/// uninstall tells the person which permissions stay and how to remove them (the System Settings
+/// path and the exact `tccutil` commands), and never removes them itself. The text is in
+/// Simplified Technical English: short sentences, one instruction each, active voice. Plain text,
+/// the same in the review and in the result.
+fn retained_approvals() -> String {
+    format!(
+        "macOS keeps the Screen Recording and Accessibility permissions for InfraternalCaptureHelper.\n\
+         To remove them, open System Settings > Privacy & Security.\n\
+         In Screen & System Audio Recording, turn off InfraternalCaptureHelper.\n\
+         In Accessibility, turn off InfraternalCaptureHelper.\n\
+         Or run these commands in Terminal:\n  \
+         tccutil reset ScreenCapture {CAPTURE_APP_ID}\n  \
+         tccutil reset Accessibility {CAPTURE_APP_ID}"
+    )
 }
 
 /// Show native paths without interpolating raw terminal control characters.
@@ -537,6 +570,7 @@ fn user_plan(uid: u32) -> io::Result<Plan> {
             safe_text(&logs.to_string_lossy())
         ));
     }
+    notes.push(retained_approvals());
     let retired = review.retired.is_some();
     Ok(Plan {
         system: false,
@@ -578,6 +612,7 @@ fn system_plan(_caller: u32) -> io::Result<Plan> {
                     safe_text(&path.to_string_lossy()),
                 )
             })
+            .chain(std::iter::once(retained_approvals()))
             .collect(),
         retired: review.retired,
     })
@@ -678,5 +713,30 @@ mod tests {
             plan.preview(false, false).data["remove"][2],
             "Delete enrollment and keys in /install/enroll\\u{1b}ment"
         );
+    }
+
+    /// Uninstall tells which macOS permissions stay and how to remove them (#615, owner decision
+    /// 2026-11-29): the System Settings path and both exact `tccutil` commands, in Simplified
+    /// Technical English (one instruction per line, no sentence over 20 words).
+    #[test]
+    fn retained_approvals_name_the_app_and_how_to_remove_them() {
+        let note = retained_approvals();
+        assert!(note.starts_with(
+            "macOS keeps the Screen Recording and Accessibility permissions for InfraternalCaptureHelper."
+        ));
+        assert!(note.contains("open System Settings > Privacy & Security."));
+        assert!(
+            note.contains("In Screen & System Audio Recording, turn off InfraternalCaptureHelper.")
+        );
+        assert!(note.contains("In Accessibility, turn off InfraternalCaptureHelper."));
+        assert!(note.contains("\n  tccutil reset ScreenCapture com.infraternal.desktop.helper\n"));
+        assert!(note.ends_with("\n  tccutil reset Accessibility com.infraternal.desktop.helper"));
+        assert!(!note.chars().any(|c| c.is_control() && c != '\n'));
+        for line in note.lines().filter(|line| !line.starts_with("  tccutil")) {
+            assert!(
+                line.split_whitespace().count() <= 20,
+                "too long for STE: {line}"
+            );
+        }
     }
 }

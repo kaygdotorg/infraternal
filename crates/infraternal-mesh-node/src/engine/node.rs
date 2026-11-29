@@ -1075,6 +1075,103 @@ impl<H: NodeHost> Node<H> {
             .map_or_else(|| Ok(CounterMap::new()), Worker::counters)
     }
 
+    /// Return a relay callback that points `peer` at its relay shim and starts a handshake.
+    /// # Errors
+    /// Reports a stopped worker or a peer without a relay shim endpoint.
+    #[cfg(feature = "relay")]
+    pub fn relay_handshake_starter(
+        &self,
+        peer: &crate::dataplane::Peer,
+    ) -> io::Result<std::sync::Arc<dyn Fn() + Send + Sync>> {
+        let worker = self
+            .state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let endpoint = peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(worker.handshake_starter(crate::candidate_walks::active_peer_key(peer), endpoint))
+    }
+
+    /// Return a relay callback that preserves a live session or resets an incomplete handshake.
+    /// # Errors
+    /// Reports a stopped worker or a peer without a relay shim endpoint.
+    #[cfg(feature = "relay")]
+    pub fn relay_handshake_preparer(
+        &self,
+        peer: &crate::dataplane::Peer,
+    ) -> io::Result<std::sync::Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+        let worker = self
+            .state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let endpoint = peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(worker.handshake_preparer(crate::candidate_walks::active_peer_key(peer), endpoint))
+    }
+
+    /// Return a relay callback that restores `peer` from the latest accepted configuration.
+    /// # Errors
+    /// Reports a stopped worker.
+    #[cfg(feature = "relay")]
+    pub fn relay_endpoint_restorer(
+        &self,
+        peer: &crate::dataplane::Peer,
+    ) -> io::Result<std::sync::Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+        Ok(self
+            .state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .endpoint_restorer(crate::candidate_walks::active_peer_key(peer)))
+    }
+
+    /// Restore `peer`'s configured direct endpoint after its relay shim stops.
+    /// # Errors
+    /// Reports a stopped worker or rejected device update.
+    #[cfg(feature = "relay")]
+    pub fn restore_relay_endpoint(&self, key: crate::policy::model::PublicKey) -> io::Result<()> {
+        self.state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .restore_peer(key)
+    }
+
+    /// Return a relay callback that keeps `peer`'s host route or utun MTU on its active budget.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn relay_route_mtu_updater(
+        &self,
+        peer: &crate::dataplane::Peer,
+    ) -> std::sync::Arc<dyn Fn(Option<u16>) -> io::Result<()> + Send + Sync> {
+        match self.state.worker.as_ref() {
+            Some(worker) => worker.route_mtu_updater(crate::candidate_walks::active_peer_key(peer)),
+            None => std::sync::Arc::new(|_| Ok(())),
+        }
+    }
+
+    /// The direct-path probes of the running `GotaTun` engine's `WireGuard` port, and the
+    /// one-shot receiver of their finished answers, for `RelayPaths::with_direct_probes`.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn direct_probes(
+        &self,
+    ) -> Option<(
+        crate::direct_probe::DirectProbes,
+        Option<tokio::sync::mpsc::Receiver<crate::direct_probe::Answer>>,
+    )> {
+        self.state.worker.as_ref()?.direct_probes()
+    }
+
+    /// Return this node's saved 32-byte mesh private key for deriving relay pair tokens (D402 Q8).
+    /// # Errors
+    /// Fails when the node has no saved key yet.
+    #[cfg(feature = "relay")]
+    pub fn relay_private_key(&self) -> io::Result<Zeroizing<Vec<u8>>> {
+        let store = self.state.store.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        store.load_private()?.ok_or(io::ErrorKind::NotFound.into())
+    }
+
     /// Apply only a complete, authenticated configuration revision and persist its public intent.
     /// # Errors
     /// Refuses wrong identity bindings, incomplete chunks, unsafe routes, or failed engine updates.

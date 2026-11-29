@@ -62,12 +62,14 @@ fn preparation_refuses_shared_and_symlinked_data_directories() {
     assert_eq!(std::fs::read_dir(data).unwrap().count(), 0);
 }
 
+/// An invitation that is too long or isn't one is refused before the data
+/// directory is created.
 #[tokio::test]
 async fn oversized_or_invalid_invitation_fails_before_local_state_is_created() {
     let directory = Directory::new();
     let data = directory.0.join("data");
     for input in [vec![0; 8193], b"invalid public fixture".to_vec()] {
-        let error = join("https://localhost/remote/join", &data, &input)
+        let error = join("https://localhost/remote/join", &data, None, &input)
             .await
             .unwrap_err();
         assert_eq!(
@@ -180,7 +182,7 @@ async fn uid_and_privilege_mismatch_fails_before_key_generation() {
         };
         let input = serde_json::to_vec(&invitation).unwrap();
         assert!(
-            join("https://localhost/remote/join", &data, &input)
+            join("https://localhost/remote/join", &data, None, &input)
                 .await
                 .is_err()
         );
@@ -485,6 +487,7 @@ async fn join_dns_timeout_reports_resolution_failure() {
     assert_eq!(error.to_string(), DNS_FAILURE);
 }
 
+/// Make a long-lived self-signed certificate for tests of saved identity files.
 fn self_signed(key: &PKey<openssl::pkey::Private>) -> X509 {
     let mut certificate = X509::builder().unwrap();
     certificate.set_version(2).unwrap();
@@ -500,6 +503,535 @@ fn self_signed(key: &PKey<openssl::pkey::Private>) -> X509 {
         .unwrap();
     certificate.sign(key, MessageDigest::null()).unwrap();
     certificate.build()
+}
+
+/// Starting a manually enrolled Linux host with an explicit runtime directory
+/// acquires the ordinary lifetime lock without an SSH installer owner file.
+/// The reserved SSH layout keeps its owner and rollback gates.
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_rootless_runtime_does_not_require_ssh_installation() {
+    use infraternal_plugin_remote::runtime_lock;
+
+    let home = Directory::new();
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let base = home.0.join("manual");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&base)
+        .unwrap();
+    let data = base.join("agent");
+    let state = base.join("state");
+    let identity = bootstrap_identity(uid);
+    assert!(
+        bootstrap_installation(
+            &data,
+            Some(&state),
+            identity.host_id,
+            identity.execution_uid,
+            &home.0,
+            None
+        )
+        .unwrap()
+        .is_none()
+    );
+    let _runtime = runtime_lock::acquire(&state).unwrap();
+    assert!(state.join(runtime_lock::LOCK).is_file());
+    assert!(!base.join(".bootstrap-owner").exists());
+
+    let plan = infraternal_plugin_remote::uninstall::installation(
+        &identity.host_id.simple().to_string(),
+        &home.0,
+        uid,
+    );
+    assert!(
+        bootstrap_installation(
+            &plan.data,
+            Some(&plan.sessions),
+            identity.host_id,
+            identity.execution_uid,
+            &home.0,
+            None
+        )
+        .unwrap()
+        .is_some()
+    );
+    for (candidate_data, candidate_state) in [
+        (&data, Some(plan.sessions.as_path())),
+        (&plan.data, Some(state.as_path())),
+        (&plan.data, None),
+    ] {
+        let error = bootstrap_installation(
+            candidate_data,
+            candidate_state,
+            identity.host_id,
+            identity.execution_uid,
+            &home.0,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(Failure::of(&error), Some(Failure::ManagedPaths));
+        assert_eq!(public_error(&error), MANAGED_PATHS);
+        assert_eq!(public_recovery(&error), "");
+    }
+}
+
+/// Minimal enrollment for tests that only classify installation paths.
+#[cfg(target_os = "linux")]
+fn bootstrap_identity(uid: u32) -> StoredIdentity {
+    StoredIdentity {
+        host_id: uuid::Uuid::new_v4(),
+        execution_uid: uid,
+        endpoint: None,
+        server_name: "localhost".into(),
+        public_origin: Some("https://localhost".into()),
+        https_der: None,
+        https_system_roots: false,
+        ca_der: String::new(),
+        certificate_der: String::new(),
+        key_der: Zeroizing::new(String::new()),
+        identity_rotation: None,
+        completed_identity_rotation: None,
+    }
+}
+
+/// Alias either side of the installed layout and keep both paths subject to the owner guard.
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_runtime_aliases_keep_managed_binding() {
+    use std::os::unix::fs::symlink;
+
+    let home = Directory::new();
+    let identity = bootstrap_identity(12345);
+    let plan = infraternal_plugin_remote::uninstall::installation(
+        &identity.host_id.simple().to_string(),
+        &home.0,
+        identity.execution_uid,
+    );
+    std::fs::create_dir_all(&plan.data).unwrap();
+    std::fs::create_dir_all(&plan.sessions).unwrap();
+    let base = plan.data.parent().unwrap();
+    let alias = home.0.join("alias");
+    symlink(base, &alias).unwrap();
+    let via_parent = base.join("state/../sessions");
+    for state in [&via_parent, &alias.join("sessions")] {
+        assert!(
+            bootstrap_installation(
+                &alias.join("state"),
+                Some(state),
+                identity.host_id,
+                identity.execution_uid,
+                &home.0,
+                None
+            )
+            .unwrap()
+            .is_some()
+        );
+        let wrong_data = home.0.join("elsewhere");
+        assert!(matches!(
+            Failure::of(
+                &bootstrap_installation(
+                    &wrong_data,
+                    Some(state),
+                    identity.host_id,
+                    identity.execution_uid,
+                    &home.0,
+                    None
+                )
+                .err()
+                .unwrap()
+            ),
+            Some(Failure::ManagedPaths)
+        ));
+    }
+    let error = bootstrap_installation(
+        &alias.join("state"),
+        None,
+        identity.host_id,
+        identity.execution_uid,
+        &home.0,
+        None,
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(Failure::of(&error), Some(Failure::ManagedPaths)));
+    assert_eq!(public_error(&error), MANAGED_PATHS);
+    assert_eq!(public_recovery(&error), "");
+}
+
+/// A home reached through a link keeps the installer's spelling, which server
+/// removal compares literally. Only a linked share directory is resolved, so
+/// the setup guard has a real directory to sit in.
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_runtime_keeps_the_installed_spelling_of_a_linked_home() {
+    let root = Directory::new();
+    let identity = bootstrap_identity(12345);
+    let real = root.0.join("var-home");
+    let home = root.0.join("home");
+    std::fs::create_dir_all(real.join(".local/share/infraternal/state")).unwrap();
+    std::fs::create_dir(real.join(".local/share/infraternal/sessions")).unwrap();
+    symlink(&real, &home).unwrap();
+    let classify = || {
+        let plan = infraternal_plugin_remote::uninstall::installation(
+            &identity.host_id.simple().to_string(),
+            &home,
+            identity.execution_uid,
+        );
+        let context = bootstrap_installation(
+            &plan.data,
+            Some(&plan.sessions),
+            identity.host_id,
+            identity.execution_uid,
+            &home,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        (context.data, context.sessions, plan)
+    };
+    let (data, sessions, plan) = classify();
+    assert_eq!((data, sessions), (plan.data, plan.sessions));
+
+    let moved = root.0.join("moved-share");
+    std::fs::rename(real.join(".local/share"), &moved).unwrap();
+    symlink(&moved, real.join(".local/share")).unwrap();
+    let moved = std::fs::canonicalize(moved).unwrap();
+    let (data, sessions, _) = classify();
+    assert_eq!(data, moved.join("infraternal/state"));
+    assert_eq!(sessions, moved.join("infraternal/sessions"));
+}
+
+/// The directory that yielded the identity controls managed classification even if a path changes.
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_uses_metadata_of_open_identity_directory() {
+    let home = Directory::new();
+    let identity = bootstrap_identity(12345);
+    let plan = infraternal_plugin_remote::uninstall::installation(
+        &identity.host_id.simple().to_string(),
+        &home.0,
+        identity.execution_uid,
+    );
+    std::fs::create_dir_all(&plan.data).unwrap();
+    let pinned = std::fs::metadata(&plan.data).unwrap();
+    let separate_data = home.0.join("standalone-data");
+    let separate_state = home.0.join("standalone-state");
+    std::fs::create_dir(&separate_data).unwrap();
+    let error = bootstrap_installation(
+        &separate_data,
+        Some(&separate_state),
+        identity.host_id,
+        identity.execution_uid,
+        &home.0,
+        Some(&pinned),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(Failure::of(&error), Some(Failure::ManagedPaths));
+}
+
+/// An account the local user database doesn't list is refused with a sentence
+/// that says so, not as a path problem. `agent join` and `agent run` both look
+/// their account up through this function.
+#[cfg(target_os = "linux")]
+#[test]
+fn account_without_a_local_entry_is_refused_by_name() {
+    // Above every range that hosts hand out; the first assertion proves it is free.
+    let uid = nix::unistd::Uid::from_raw(4_000_000_017);
+    assert!(nix::unistd::User::from_uid(uid).unwrap().is_none());
+    let error = account_home(uid).unwrap_err();
+    assert_eq!(Failure::of(&error), Some(Failure::NoLocalAccount));
+    assert_eq!(public_error(&error), NO_LOCAL_ACCOUNT);
+    assert_eq!(public_recovery(&error), NO_LOCAL_ACCOUNT_RECOVERY);
+}
+
+/// The account record wins with either a blank or redirected service environment.
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_home_ignores_environment() {
+    const CHILD: &str = "INFRATERNAL_J1347_TEST_ACCOUNT_HOME";
+    let uid = nix::unistd::Uid::effective();
+    if std::env::var_os(CHILD).is_some() {
+        let expected = if uid.is_root() {
+            PathBuf::from("/")
+        } else {
+            nix::unistd::User::from_uid(uid).unwrap().unwrap().dir
+        };
+        assert_eq!(account_home(uid).unwrap(), expected);
+        return;
+    }
+    let prefix = module_path!().split_once("::").unwrap().1;
+    let test = format!("{prefix}::bootstrap_home_ignores_environment");
+    for home in [None, Some(""), Some("/somewhere-else")] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", &test])
+            .env(CHILD, "1")
+            .env_remove("HOME");
+        if let Some(home) = home {
+            child.env("HOME", home);
+        }
+        let output = child.output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+}
+
+/// Aliases of a retired or relocated installation still honor its bootstrap markers.
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_markers_keep_relocated_paths_out_of_standalone_mode() {
+    let home = Directory::new();
+    let identity = bootstrap_identity(12345);
+    let moved_base = home.0.join("old");
+    std::fs::create_dir_all(moved_base.join("state")).unwrap();
+    std::fs::create_dir_all(moved_base.join("sessions")).unwrap();
+    let alias = home.0.join("data-alias");
+    symlink(moved_base.join("state"), &alias).unwrap();
+    for name in [
+        ".bootstrap-owner",
+        ".bootstrap-lock",
+        ".bootstrap-transaction",
+    ] {
+        let marker = moved_base.join(name);
+        symlink(moved_base.join("missing"), &marker).unwrap();
+        for (data, state) in [
+            (alias.clone(), home.0.join("standalone")),
+            (home.0.join("standalone"), moved_base.join("sessions")),
+        ] {
+            let error = bootstrap_installation(
+                &data,
+                Some(&state),
+                identity.host_id,
+                identity.execution_uid,
+                &home.0,
+                None,
+            )
+            .err()
+            .unwrap();
+            assert_eq!(Failure::of(&error), Some(Failure::ManagedPaths));
+        }
+        std::fs::remove_file(marker).unwrap();
+    }
+}
+
+/// A manually joined node keeps its data in `agent`, inside the base an SSH
+/// installation also uses (#235). A live, half set up or left behind
+/// installation there must not stop it starting; the reserved `state` still
+/// refuses. The saved certificate deliberately differs from the key, so a run
+/// that passes the layout checks stops there, before any network use.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn manual_node_beside_a_managed_installation_runs_standalone() {
+    let home = Directory::new();
+    let base = home.0.join("share/infraternal");
+    let key = PKey::generate_ed25519().unwrap();
+    let other = self_signed(&PKey::generate_ed25519().unwrap());
+    let mut stored = bootstrap_identity(nix::unistd::Uid::effective().as_raw());
+    stored.endpoint = Some("127.0.0.1:9".parse().unwrap());
+    stored.ca_der = B64.encode(other.to_der().unwrap());
+    stored.certificate_der.clone_from(&stored.ca_der);
+    stored.key_der = Zeroizing::new(B64.encode(key.private_key_to_pkcs8().unwrap()));
+    let bytes = serde_json::to_vec(&stored).unwrap();
+    let manual = base.join("agent");
+    let reserved = base.join("state");
+    publish(&manual, &bytes).unwrap();
+    publish(&reserved, &bytes).unwrap();
+    let runtime = home.0.join("runtime");
+    for name in [
+        ".bootstrap-owner",
+        ".bootstrap-lock",
+        ".bootstrap-transaction",
+    ] {
+        let marker = base.join(name);
+        std::fs::write(&marker, b"public fixture").unwrap();
+        assert!(
+            bootstrap_installation(
+                &manual,
+                Some(&runtime),
+                stored.host_id,
+                stored.execution_uid,
+                &home.0,
+                None,
+            )
+            .unwrap()
+            .is_none()
+        );
+        for (data, expected) in [
+            (&manual, Failure::IdentityMismatch),
+            (&reserved, Failure::ManagedPaths),
+        ] {
+            let error = run(data, Some(runtime.clone())).await.unwrap_err();
+            assert_eq!(Failure::of(&error), Some(expected), "{name}");
+        }
+        std::fs::remove_file(marker).unwrap();
+    }
+    assert!(!runtime.exists());
+}
+
+/// `agent join` refuses the installer's reserved directories before it creates a
+/// key or contacts the server. The manual data directory beside them goes on to
+/// the server, which here is a closed loopback port.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn join_refuses_reserved_directories_before_enrolling() {
+    let home = Directory::new();
+    let base = home.0.join("old");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&base)
+        .unwrap();
+    std::fs::write(base.join(".bootstrap-owner"), b"public fixture").unwrap();
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let invitation = serde_json::to_vec(&JoinInvitation {
+        host_id: uuid::Uuid::new_v4(),
+        mode: if uid == 0 {
+            Mode::Rootful
+        } else {
+            Mode::Rootless
+        },
+        execution_uid: uid,
+        token: "public fixture token".into(),
+        ca_der: B64.encode(
+            self_signed(&PKey::generate_ed25519().unwrap())
+                .to_der()
+                .unwrap(),
+        ),
+        public_origin: "https://127.0.0.1:1".into(),
+        https_der: None,
+        https_system_roots: true,
+        endpoint: None,
+        server_name: "localhost".into(),
+    })
+    .unwrap();
+    let url = "https://127.0.0.1:1/remote/join";
+    let manual = base.join("agent");
+    for (data, state) in [
+        (base.join("state"), None),
+        (manual.clone(), Some(base.join("sessions"))),
+    ] {
+        let error = join(url, &data, state.as_deref(), &invitation)
+            .await
+            .unwrap_err();
+        assert_eq!(Failure::of(&error), Some(Failure::JoinPaths));
+        assert_eq!(public_error(&error), JOIN_PATHS);
+        assert_eq!(public_recovery(&error), JOIN_PATHS_RECOVERY);
+        assert!(!data.exists());
+    }
+    let error = join(url, &manual, None, &invitation).await.unwrap_err();
+    assert_eq!(Failure::of(&error), Some(Failure::Connect));
+    assert!(manual.join(PENDING_JOIN_KEY).is_file());
+}
+
+/// SSH setup enrolls into its staged directory, also named `state`, while the
+/// previous installation is still in place. The join check must let that and the
+/// installed pair through, and refuse the installed identity directory alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn join_check_admits_staged_setup_and_the_installed_pair() {
+    let home = Directory::new();
+    let host_id = uuid::Uuid::new_v4();
+    let uid = 12345;
+    let plan = infraternal_plugin_remote::uninstall::installation(
+        &host_id.simple().to_string(),
+        &home.0,
+        uid,
+    );
+    let base = plan.data.parent().unwrap();
+    let staged = base.join(".bootstrap-lock/state");
+    for path in [&plan.data, &plan.sessions, &staged] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(base.join(".bootstrap-owner"), b"public fixture").unwrap();
+    let check =
+        |data: &Path, state: Option<&Path>| check_join_paths(data, state, host_id, uid, &home.0);
+    check(&staged, None).unwrap();
+    check(&base.join("agent"), None).unwrap();
+    check(&plan.data, Some(&plan.sessions)).unwrap();
+    let error = check(&plan.data, None).unwrap_err();
+    assert_eq!(Failure::of(&error), Some(Failure::JoinPaths));
+}
+
+/// An explicit standalone runtime checks each path component and both private directories.
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_runtime_checks_path_and_exact_private_modes() {
+    use infraternal_plugin_remote::runtime_lock::prepare_explicit;
+
+    let home = Directory::new();
+    let base = home.0.join("parent");
+    std::fs::create_dir(&base).unwrap();
+    let state = base.join("state");
+    let alias = home.0.join("alias");
+    symlink(&base, &alias).unwrap();
+
+    for invalid in [
+        PathBuf::from("relative-state"),
+        base.join("../parent/state"),
+        base.join("./state"),
+        alias.join("state"),
+    ] {
+        assert!(prepare_explicit(&invalid).is_err());
+        assert!(!state.exists());
+    }
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(prepare_explicit(&state).is_err());
+    assert!(!state.exists());
+
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o711)).unwrap();
+    prepare_explicit(&state).unwrap();
+    let sessions = state.join("sessions");
+    for path in [&state, &sessions] {
+        assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, 0o700);
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o1700)).unwrap();
+        assert!(prepare_explicit(&state).is_err());
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::remove_dir(&sessions).unwrap();
+    symlink(&base, &sessions).unwrap();
+    assert!(prepare_explicit(&state).is_err());
+    std::fs::remove_file(&sessions).unwrap();
+    std::fs::remove_dir(&state).unwrap();
+    symlink(&base, &state).unwrap();
+    assert!(prepare_explicit(&state).is_err());
+    std::fs::remove_file(&state).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let unsafe_error = Failure::UnsafeRuntime.error(io::ErrorKind::PermissionDenied);
+    assert_eq!(public_error(&unsafe_error), UNSAFE_RUNTIME);
+    assert_eq!(public_recovery(&unsafe_error), "");
+}
+
+/// Relative paths still bind to the reserved layout when they name its directories.
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_runtime_resolves_relative_arguments() {
+    let home = Directory::new();
+    let identity = bootstrap_identity(12345);
+    let plan = infraternal_plugin_remote::uninstall::installation(
+        &identity.host_id.simple().to_string(),
+        &home.0,
+        identity.execution_uid,
+    );
+    std::fs::create_dir_all(&plan.data).unwrap();
+    let mut relative_root = PathBuf::new();
+    for _ in std::env::current_dir().unwrap().components().skip(1) {
+        relative_root.push("..");
+    }
+    let relative = |path: &Path| relative_root.join(path.strip_prefix("/").unwrap());
+    assert!(
+        bootstrap_installation(
+            &relative(&plan.data),
+            Some(&relative(&plan.sessions)),
+            identity.host_id,
+            identity.execution_uid,
+            &home.0,
+            None,
+        )
+        .unwrap()
+        .is_some()
+    );
 }
 
 /// Build a disposable CA certificate that OpenSSL can accept when an environment path is trusted.
@@ -604,6 +1136,10 @@ fn client_certificate_not_yet_valid_names_clock_skew() {
 
     assert_eq!(Failure::of(&error), Some(Failure::ClockSkew));
     assert!(public_error(&error).contains("clock"));
+    assert_eq!(
+        public_recovery(&error),
+        "Check this machine's clock, sync it, and retry the join."
+    );
 }
 
 /// Prove environment-selected roots cannot widen the system-root TLS connector's trust store.
@@ -813,6 +1349,7 @@ async fn join_re_enrolls_the_same_hosts_identity_and_refuses_another_host() {
     let error = join(
         "https://infraternal-fixture-no-such-host.invalid/remote/join",
         &data,
+        None,
         &invitation(host_id),
     )
     .await
@@ -824,6 +1361,7 @@ async fn join_re_enrolls_the_same_hosts_identity_and_refuses_another_host() {
     let error = join(
         "https://infraternal-fixture-no-such-host.invalid/remote/join",
         &data,
+        None,
         &invitation(uuid::Uuid::new_v4()),
     )
     .await
@@ -952,6 +1490,7 @@ async fn join_refuses_the_same_host_id_from_another_server() {
     let error = join(
         "https://infraternal-fixture-no-such-host.invalid/remote/join",
         &data,
+        None,
         &invitation,
     )
     .await
@@ -1010,14 +1549,14 @@ async fn join_re_enrolls_for_a_moved_server_but_not_a_renamed_one() {
         .unwrap()
     };
     let url = "https://infraternal-fixture-no-such-host.invalid/remote/join";
-    let error = join(url, &data, &invitation("localhost"))
+    let error = join(url, &data, None, &invitation("localhost"))
         .await
         .unwrap_err();
     assert_eq!(
         error.to_string(),
         "The infraternal agent on this host cannot reach the server over HTTPS. Allow outbound TCP 443 to the server's public origin, then try again."
     );
-    let error = join(url, &data, &invitation("renamed.invalid"))
+    let error = join(url, &data, None, &invitation("renamed.invalid"))
         .await
         .unwrap_err();
     assert_eq!(

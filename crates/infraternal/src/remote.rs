@@ -120,6 +120,31 @@ const SHARED_FILE: &str = "A saved identity or key file is readable by other use
 
 /// OpenSSL's `X509_V_ERR_CERT_NOT_YET_VALID` code, which openssl-rs does not name.
 const X509_VERIFY_CERT_NOT_YET_VALID: i32 = 9;
+/// Advice for an invocation that mixed managed and standalone paths.
+#[cfg(target_os = "linux")]
+const MANAGED_PATHS: &str = "The managed infraternal agent needs its installed identity and session directories together. Start it with its installed service.";
+
+/// Why `agent join` refused its directories before it contacted the server.
+#[cfg(target_os = "linux")]
+const JOIN_PATHS: &str = "This --data or --state directory is reserved for the infraternal agent that SSH setup installs, so this machine wasn't joined.";
+
+/// The next step after [`JOIN_PATHS`]; the default directories are never reserved.
+#[cfg(target_os = "linux")]
+const JOIN_PATHS_RECOVERY: &str =
+    "Choose another directory, or leave out --data and --state, then run agent join again.";
+
+/// Why a Linux account with no local entry is refused (owner decision, 2026-11-29, #625).
+#[cfg(target_os = "linux")]
+const NO_LOCAL_ACCOUNT: &str = "This account isn't in the local user database (/etc/passwd), so the infraternal agent can't run as it.";
+
+/// The next step after [`NO_LOCAL_ACCOUNT`].
+#[cfg(target_os = "linux")]
+const NO_LOCAL_ACCOUNT_RECOVERY: &str =
+    "Use an account that's listed in /etc/passwd, then run the command again.";
+
+/// Advice when an explicitly chosen standalone runtime fails its local privacy checks.
+#[cfg(target_os = "linux")]
+const UNSAFE_RUNTIME: &str = "Use an absolute --state path without symlinks or dot components. Choose a location under directories owned by root or this account and writable only by their owners. The runtime and its sessions directory must belong to this account and have mode 0700.";
 
 const PENDING_JOIN_KEY: &str = "join-key.pk8";
 
@@ -151,6 +176,19 @@ pub(crate) enum Failure {
     /// Named on its own because the fix is one `chmod`, and "operation failed" sent a person
     /// who copied the files to another machine (mode 0644) hunting through network settings (#554).
     SharedFile,
+    /// The command mixed a managed SSH installation path with a different runtime layout.
+    #[cfg(target_os = "linux")]
+    ManagedPaths,
+    /// `agent join` named a directory reserved for the SSH-managed installation,
+    /// so it stopped before enrolling the machine.
+    #[cfg(target_os = "linux")]
+    JoinPaths,
+    /// The account running the command has no entry in the local user database.
+    #[cfg(target_os = "linux")]
+    NoLocalAccount,
+    /// The explicit standalone runtime path failed its local privacy checks.
+    #[cfg(target_os = "linux")]
+    UnsafeRuntime,
 }
 
 impl std::fmt::Display for Failure {
@@ -164,6 +202,14 @@ impl std::fmt::Display for Failure {
             Self::Upgrade => "The infraternal agent on this host reached the server over HTTPS, but the server or proxy did not accept the HTTP/1.1 WebSocket upgrade at /remote/agent. Check that the TLS proxy forwards WebSocket upgrades on this path, then try again.",
             Self::IdentityMismatch => IDENTITY_MISMATCH,
             Self::SharedFile => SHARED_FILE,
+            #[cfg(target_os = "linux")]
+            Self::ManagedPaths => MANAGED_PATHS,
+            #[cfg(target_os = "linux")]
+            Self::JoinPaths => JOIN_PATHS,
+            #[cfg(target_os = "linux")]
+            Self::NoLocalAccount => NO_LOCAL_ACCOUNT,
+            #[cfg(target_os = "linux")]
+            Self::UnsafeRuntime => UNSAFE_RUNTIME,
             Self::AgentLink => "The server opened the WebSocket at /remote/agent, but no infraternal agent link answered inside it. Deploy a server build that matches this infraternal agent and try again.",
         })
     }
@@ -216,8 +262,30 @@ pub(crate) fn default_data() -> io::Result<PathBuf> {
     Ok(root.join("infraternal/agent"))
 }
 
-pub(crate) async fn join(url: &str, data: &Path, input: &[u8]) -> io::Result<()> {
-    join_with_key_inner(url, data, input, None).await
+/// Enroll this machine for `agent join`, storing the identity under `data`.
+///
+/// `state` is the command's `--state`. On Linux, directories that a later
+/// `agent run` would refuse as the SSH installer's are refused here, before the
+/// server is contacted, so no machine is enrolled that can't come online.
+pub(crate) async fn join(
+    url: &str,
+    data: &Path,
+    state: Option<&Path>,
+    input: &[u8],
+) -> io::Result<()> {
+    join_with_key_inner(url, data, input, None, |host_id, uid| {
+        #[cfg(target_os = "linux")]
+        {
+            let home = account_home(nix::unistd::Uid::from_raw(uid))?;
+            check_join_paths(data, state, host_id, uid, &home)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (state, host_id, uid);
+            Ok(())
+        }
+    })
+    .await
 }
 
 /// Enroll the exact key whose public fingerprint was approved before system elevation.
@@ -227,15 +295,20 @@ pub(crate) async fn join_with_key(
     invitation: &[u8],
     key_pkcs8: &[u8],
 ) -> io::Result<()> {
-    join_with_key_inner(url, data, invitation, Some(key_pkcs8)).await
+    join_with_key_inner(url, data, invitation, Some(key_pkcs8), |_, _| Ok(())).await
 }
 
 /// Join a server with a join key and store the resulting identity under `data`.
+///
+/// `admit` gets the invited host ID and this account's uid. It runs once the
+/// invitation is accepted for this account, before anything is created on disk
+/// or sent to the server, and its error ends the join.
 async fn join_with_key_inner(
     url: &str,
     data: &Path,
     input: &[u8],
     key_pkcs8: Option<&[u8]>,
+    admit: impl FnOnce(uuid::Uuid, u32) -> io::Result<()>,
 ) -> io::Result<()> {
     if input.len() > 8192 {
         return Err(refused());
@@ -257,6 +330,7 @@ async fn join_with_key_inner(
     {
         return Err(refused());
     }
+    admit(invitation.host_id, uid)?;
     // The host key is immutable (#78): SSH setup copies an enrolled identity
     // into its transaction before joining, and a published-setup Retry joins
     // the same host again (#87, #230). Re-enroll that host's own key only when
@@ -939,8 +1013,40 @@ pub(crate) fn public_error(error: &io::Error) -> &'static str {
         }
         Some(Failure::IdentityMismatch) => IDENTITY_MISMATCH,
         Some(Failure::SharedFile) => SHARED_FILE,
+        #[cfg(target_os = "linux")]
+        Some(Failure::ManagedPaths) => MANAGED_PATHS,
+        #[cfg(target_os = "linux")]
+        Some(Failure::JoinPaths) => JOIN_PATHS,
+        #[cfg(target_os = "linux")]
+        Some(Failure::NoLocalAccount) => NO_LOCAL_ACCOUNT,
+        #[cfg(target_os = "linux")]
+        Some(Failure::UnsafeRuntime) => UNSAFE_RUNTIME,
         Some(Failure::Refused) | None => "Remote infraternal agent operation failed",
     }
+}
+
+/// Supply a generic retry hint only when the refusal has no runtime instructions of its own.
+pub(crate) fn public_recovery(error: &io::Error) -> &'static str {
+    if matches!(Failure::of(error), Some(Failure::ClockSkew)) {
+        return "Check this machine's clock, sync it, and retry the join.";
+    }
+    #[cfg(target_os = "linux")]
+    match Failure::of(error) {
+        Some(Failure::JoinPaths) => return JOIN_PATHS_RECOVERY,
+        Some(Failure::NoLocalAccount) => return NO_LOCAL_ACCOUNT_RECOVERY,
+        _ => {}
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(
+        Failure::of(error),
+        Some(Failure::ManagedPaths | Failure::UnsafeRuntime)
+    ) {
+        return "";
+    }
+    mesh_restore_failure(error).map_or(
+        "Check the server address and that this machine is still enrolled, then run the command again.",
+        |(_, recovery)| recovery,
+    )
 }
 
 /// Redeem a machine invitation over HTTPS using its pinned trust when provided.
@@ -1099,9 +1205,19 @@ pub(crate) fn local_enrolled_host(data: &Path, uid: u32) -> io::Result<uuid::Uui
     Ok(identity.host_id)
 }
 
-/// Move an enrolled identity off its legacy 7443 address before the service retries.
+/// Read and migrate the private fixture identity.
+#[cfg(test)]
 fn migrate_identity(data: &Path) -> io::Result<StoredIdentity> {
-    let (mut stored, snapshot) = load_snapshot(data)?;
+    let (stored, snapshot) = load_snapshot(data)?;
+    migrate_identity_snapshot(data, stored, &snapshot)
+}
+
+/// Move a loaded enrollment off its legacy 7443 address before the service retries.
+fn migrate_identity_snapshot(
+    data: &Path,
+    mut stored: StoredIdentity,
+    snapshot: &Snapshot,
+) -> io::Result<StoredIdentity> {
     let mut changed = false;
     if stored.public_origin.is_none() {
         let legacy_origin = format!("https://{}", stored.server_name);
@@ -1116,7 +1232,7 @@ fn migrate_identity(data: &Path) -> io::Result<StoredIdentity> {
     }
     if changed {
         let bytes = serialize_identity_document(&stored)?;
-        replace(data, &bytes, Some(&snapshot))?;
+        replace(data, &bytes, Some(snapshot))?;
     }
     Ok(stored)
 }
@@ -1152,7 +1268,7 @@ async fn direct_endpoint(
 
 /// The enrolled host leaf, its key and the deployment CA from `data`, for relay connections.
 /// Read-only: it never migrates the stored identity.
-#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+#[cfg(all(feature = "plugin-mesh", any(target_os = "linux", target_os = "macos")))]
 fn relay_host_leaf(
     data: &Path,
 ) -> io::Result<infraternal_plugin_mesh::node_actions::RelayHostLeaf> {
@@ -1247,7 +1363,50 @@ fn identity_https_root(stored: &StoredIdentity) -> io::Result<Option<X509>> {
 
 /// Run the remote client from the stored identity in `data`.
 pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
-    let stored = migrate_identity(data)?;
+    #[cfg(target_os = "linux")]
+    let (data, state, installation, stored, snapshot) = {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+        let resolved_data = std::fs::canonicalize(data)?;
+        let pinned = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_PATH | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+            .open(&resolved_data)?;
+        // Classify the same directory from which we read the private identity.
+        // Someone who can redirect the original data path cannot substitute
+        // a managed identity between reading it and choosing the runtime lock.
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", pinned.as_raw_fd()));
+        let (stored, snapshot) = load_snapshot(&fd_path)?;
+        let uid = nix::unistd::Uid::effective();
+        if stored.execution_uid != uid.as_raw() {
+            return Err(refused());
+        }
+        let home = account_home(uid)?;
+        let installation = bootstrap_installation(
+            &resolved_data,
+            state.as_deref(),
+            stored.host_id,
+            stored.execution_uid,
+            &home,
+            Some(&pinned.metadata()?),
+        )?;
+        let (data, state) = if let Some(context) = installation.as_ref() {
+            (context.data.clone(), Some(context.sessions.clone()))
+        } else {
+            if has_bootstrap_marker(data, DATA_SLOT)?
+                || has_bootstrap_marker(&std::fs::read_link(fd_path)?, DATA_SLOT)?
+            {
+                return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
+            }
+            (resolved_data, state)
+        };
+        (data, state, installation, stored, snapshot)
+    };
+    #[cfg(target_os = "linux")]
+    let data = data.as_path();
+    #[cfg(not(target_os = "linux"))]
+    let (stored, snapshot) = load_snapshot(data)?;
+    let stored = migrate_identity_snapshot(data, stored, &snapshot)?;
     // An enrollment without the server's direct address can only link over
     // HTTPS, so it never gets App Windows lanes. The Hello says so, and the
     // canvas asks the person to add the machine again (#146, D349). This
@@ -1271,9 +1430,14 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
     {
         return Err(Failure::IdentityMismatch.error(io::ErrorKind::PermissionDenied));
     }
+    #[cfg(target_os = "linux")]
+    if let (None, Some(state)) = (&installation, &state) {
+        infraternal_plugin_remote::runtime_lock::prepare_explicit(state)
+            .map_err(|error| Failure::UnsafeRuntime.error(error.kind()))?;
+    }
     // The mesh node presents this host leaf to relays (D402 Q3), read fresh at each start of
     // its relay paths so a renewed leaf is picked up.
-    #[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+    #[cfg(all(feature = "plugin-mesh", any(target_os = "linux", target_os = "macos")))]
     {
         let data = data.to_owned();
         infraternal_plugin_mesh::node_actions::set_relay_credentials(std::sync::Arc::new(
@@ -1295,16 +1459,6 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
         execution_uid: stored.execution_uid,
         server_leaf: std::sync::Arc::new(ServerLeafFile::floor(data, stored.host_id)),
     };
-    #[cfg(target_os = "linux")]
-    let installation =
-        state
-            .as_ref()
-            .map(|sessions| infraternal_plugin_remote::uninstall::Context {
-                host: stored.host_id.simple().to_string(),
-                uid: stored.execution_uid,
-                data: data.to_owned(),
-                sessions: sessions.clone(),
-            });
     // The Mac node discards saved mesh state that another enrolment issued (#265, #325).
     #[cfg(all(target_os = "macos", feature = "plugin-mesh"))]
     let installation = Some(infraternal_plugin_mesh::node::Enrolment::new(
@@ -1342,6 +1496,225 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
         eprintln!("Could not finish disabling infraternal-agent.service.");
     }
     Ok(())
+}
+
+/// Use the account record for managed paths, independent of the service environment.
+///
+/// Both `agent join` and `agent run` come through here, so an account that has
+/// no local entry is refused by that name in both. Only the local lookup counts;
+/// other account directories aren't supported.
+#[cfg(target_os = "linux")]
+fn account_home(uid: nix::unistd::Uid) -> io::Result<PathBuf> {
+    if uid.is_root() {
+        // The root install uses /var/lib/infraternal regardless of its home.
+        return Ok(PathBuf::from("/"));
+    }
+    let account = nix::unistd::User::from_uid(uid)?
+        .ok_or_else(|| Failure::NoLocalAccount.error(io::ErrorKind::NotFound))?;
+    Some(account.dir)
+        .filter(|home| home.is_absolute())
+        .ok_or_else(|| Failure::ManagedPaths.error(io::ErrorKind::InvalidInput))
+}
+
+/// Resolve a directory alias, allowing only its final entry to be absent.
+#[cfg(target_os = "linux")]
+fn layout_path(path: &Path) -> io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let Some(leaf) = path.file_name() else {
+                return Err(error);
+            };
+            let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
+            match std::fs::canonicalize(parent.unwrap_or_else(|| Path::new("."))) {
+                Ok(parent) => Ok(parent.join(leaf)),
+                // A fresh installation may not have created its base yet.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path.to_owned()),
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Compare installation slots by resolved pathname and, for existing entries, by inode.
+#[cfg(target_os = "linux")]
+fn same_layout_slot(
+    left: &Path,
+    pinned: Option<&std::fs::Metadata>,
+    right: &Path,
+) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    /// Return the filesystem identity of an existing slot.
+    fn inode(path: &Path) -> io::Result<Option<(u64, u64)>> {
+        match std::fs::metadata(path) {
+            Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    if left == right {
+        return Ok(true);
+    }
+    let left = match pinned {
+        Some(metadata) => Some((metadata.dev(), metadata.ino())),
+        None => inode(left)?,
+    };
+    Ok(left.is_some() && left == inode(right)?)
+}
+
+/// The installer's reserved name for the identity directory inside its base.
+#[cfg(target_os = "linux")]
+const DATA_SLOT: &str = "state";
+
+/// The installer's reserved name for the runtime directory inside its base.
+#[cfg(target_os = "linux")]
+const RUNTIME_SLOT: &str = "sessions";
+
+/// Report whether `path` is the installer's `slot` with evidence of SSH
+/// bootstrap ownership beside it, which refuses standalone use.
+///
+/// Only a directory with the reserved name is judged by its neighbours. The
+/// installer's base also holds things that aren't the installation's, such as a
+/// manually joined node's data in `agent` on the same account (#235), and those
+/// stay usable while an installation is live, half set up or left behind.
+#[cfg(target_os = "linux")]
+fn has_bootstrap_marker(path: &Path, slot: &str) -> io::Result<bool> {
+    if path.file_name() != Some(std::ffi::OsStr::new(slot)) {
+        return Ok(false);
+    }
+    let Some(parent) = path.parent() else {
+        return Ok(false);
+    };
+    for name in [
+        ".bootstrap-owner",
+        ".bootstrap-lock",
+        ".bootstrap-transaction",
+    ] {
+        match std::fs::symlink_metadata(parent.join(name)) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+/// Classify the SSH installer's two reserved slots together, including aliases.
+/// Pass the reserved paths to runtime acquisition so managed starts always
+/// take the installer's setup guard and check its owner and rollback receipts.
+///
+/// Aliases are resolved only to compare. A managed start gets the installer's
+/// own spelling of `home`, because the removal handler checks the paths against
+/// it character for character; resolving a linked home would silently leave the
+/// server unable to remove the machine. The one exception is a linked share
+/// directory (`~/.local/share`), which is resolved so the setup guard still
+/// sits in a real directory.
+#[cfg(target_os = "linux")]
+fn bootstrap_installation(
+    data: &Path,
+    state: Option<&Path>,
+    host_id: uuid::Uuid,
+    uid: u32,
+    home: &Path,
+    pinned_data: Option<&std::fs::Metadata>,
+) -> io::Result<Option<infraternal_plugin_remote::uninstall::Context>> {
+    let managed = infraternal_plugin_remote::uninstall::installation(
+        &host_id.simple().to_string(),
+        home,
+        uid,
+    );
+    // Keep the setup guard beside the installed base. A final base symlink is
+    // classified by its target below, then refused instead of moving the guard.
+    let installed_base = managed.data.parent().ok_or_else(refused)?;
+    let share = installed_base.parent().ok_or_else(refused)?;
+    let base = layout_path(share)?.join(installed_base.file_name().ok_or_else(refused)?);
+    let resolved_slots = [base.join("state"), base.join("sessions")];
+    let expected_data = layout_path(&resolved_slots[0])?;
+    let expected_state = layout_path(&resolved_slots[1])?;
+    let resolved_data = layout_path(data)?;
+    let managed_data = same_layout_slot(&resolved_data, pinned_data, &expected_data)?;
+    let fallback = if state.is_none() {
+        infraternal_agent::sessions::state_path(None).ok()
+    } else {
+        None
+    };
+    let runtime = state.or(fallback.as_deref());
+    let resolved_state = runtime.map(layout_path).transpose().map_err(|error| {
+        if state.is_some() {
+            Failure::UnsafeRuntime.error(error.kind())
+        } else {
+            error
+        }
+    })?;
+    let managed_state = match &resolved_state {
+        Some(path) => same_layout_slot(path, None, &expected_state)?,
+        None => false,
+    };
+
+    if managed_data && managed_state && state.is_some() {
+        for path in std::iter::once(&base).chain(&resolved_slots) {
+            match std::fs::symlink_metadata(path) {
+                Ok(entry) if !entry.is_dir() => {
+                    return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let linked_share = std::fs::symlink_metadata(share).is_ok_and(|entry| entry.is_symlink());
+        let [data, sessions] = resolved_slots;
+        return Ok(Some(if linked_share {
+            infraternal_plugin_remote::uninstall::Context {
+                data,
+                sessions,
+                ..managed
+            }
+        } else {
+            managed
+        }));
+    }
+    if managed_data
+        || managed_state
+        || same_layout_slot(&resolved_data, pinned_data, &expected_state)?
+        || has_bootstrap_marker(data, DATA_SLOT)?
+        || has_bootstrap_marker(&resolved_data, DATA_SLOT)?
+    {
+        return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
+    }
+    if let Some(path) = &resolved_state
+        && same_layout_slot(path, None, &expected_data)?
+    {
+        return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
+    }
+    for path in runtime.into_iter().chain(resolved_state.as_deref()) {
+        if has_bootstrap_marker(path, RUNTIME_SLOT)? {
+            return Err(Failure::ManagedPaths.error(io::ErrorKind::InvalidInput));
+        }
+    }
+    Ok(None)
+}
+
+/// Apply [`bootstrap_installation`] to an `agent join` that hasn't enrolled yet.
+///
+/// A managed pair and any standalone layout pass, including the installer's own
+/// enrollment into its staged directory. A refused layout is reported with the
+/// join's own sentence, since there is no installed service to start yet.
+#[cfg(target_os = "linux")]
+fn check_join_paths(
+    data: &Path,
+    state: Option<&Path>,
+    host_id: uuid::Uuid,
+    uid: u32,
+    home: &Path,
+) -> io::Result<()> {
+    bootstrap_installation(data, state, host_id, uid, home, None)
+        .map(drop)
+        .map_err(|error| match Failure::of(&error) {
+            Some(Failure::ManagedPaths) => Failure::JoinPaths.error(error.kind()),
+            _ => error,
+        })
 }
 
 /// Stops the proven systemd service, if one owns this retired process.

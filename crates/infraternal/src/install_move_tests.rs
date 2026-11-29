@@ -2,6 +2,7 @@
 //! The root integration script repeats the cutover with a live server.
 
 use super::*;
+use infraternal_test_support::SocketTempDir;
 use std::{
     cell::{Cell, RefCell},
     fs,
@@ -29,18 +30,29 @@ struct Install {
     new: PathBuf,
     /// systemd base unit.
     unit: PathBuf,
+    /// Keeps the private socket root alive; the control socket lives under `old/restart`.
+    #[expect(
+        dead_code,
+        reason = "owns the private socket root for the length of the test"
+    )]
+    socket_root: Option<SocketTempDir>,
 }
 
 impl Install {
     /// Set up a database sentinel and generated-style unit.
+    ///
+    /// The control socket the child binds sits under `old/restart/control.sock`, which can exceed
+    /// the 108-byte Unix path cap under a long TMPDIR. So outside the privileged suite the root
+    /// comes from the shared socket fixture helper, which stays under TMPDIR only when it fits.
     fn new() -> Self {
-        let scratch = if std::env::var_os("INFRATERNAL_VERIFY_OUTER_NETNS").is_some() {
+        let (root, socket_root) = if std::env::var_os("INFRATERNAL_VERIFY_OUTER_NETNS").is_some() {
             // The privileged suite gives us a trusted private mount at /run.
-            PathBuf::from("/run")
+            let root = PathBuf::from("/run").join(format!("mv-{}", uuid::Uuid::new_v4().simple()));
+            (root, None)
         } else {
-            std::env::temp_dir()
+            let socket_root = SocketTempDir::new("mv/old/restart/control.sock").unwrap();
+            (socket_root.path().join("mv"), Some(socket_root))
         };
-        let root = scratch.join(format!("mv-{}", uuid::Uuid::new_v4().simple()));
         let old = root.join("old");
         let new = root.join("new");
         let unit = root.join("test.service");
@@ -53,6 +65,7 @@ impl Install {
             old,
             new,
             unit,
+            socket_root,
         }
     }
 

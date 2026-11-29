@@ -33,6 +33,7 @@ infraternal-plugin-remote = { path = "../remote", version = "0.1.0", default-fea
 nix = { workspace = true, features = ["event"] }
 
 [dev-dependencies]
+infraternal-test-support.workspace = true
 infraternal-plugin-remote = { path = "../remote", version = "0.1.0", default-features = false, features = ["agent"] }
 futures-util.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

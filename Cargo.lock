@@ -2194,6 +2194,7 @@ dependencies = [
  "infraternal-shim",
  "infraternal-sign-in",
  "infraternal-status",
+ "infraternal-test-support",
  "mimalloc",
  "nix 0.32.0",
  "openssl",
@@ -2230,6 +2231,7 @@ dependencies = [
  "infraternal-plugin-remote",
  "infraternal-protocol",
  "infraternal-shim",
+ "infraternal-test-support",
  "nix 0.32.0",
  "openssl",
  "quinn",
@@ -2271,6 +2273,15 @@ dependencies = [
  "url",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "infraternal-code-identity"
+version = "0.1.0"
+dependencies = [
+ "core-foundation",
+ "nix 0.32.0",
+ "security-framework",
 ]
 
 [[package]]
@@ -2407,9 +2418,11 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "infraternal-agent",
+ "infraternal-code-identity",
  "infraternal-plugin-api",
  "infraternal-plugin-remote",
  "infraternal-protocol",
+ "infraternal-test-support",
  "nix 0.32.0",
  "quinn",
  "screencapturekit",
@@ -2447,6 +2460,7 @@ dependencies = [
  "infraternal-plugin-api",
  "infraternal-plugin-relay",
  "infraternal-protocol",
+ "infraternal-test-support",
  "ipnetwork",
  "libc",
  "nix 0.32.0",
@@ -2529,6 +2543,7 @@ dependencies = [
  "infraternal-plugin-api",
  "infraternal-protocol",
  "infraternal-shim",
+ "infraternal-test-support",
  "nix 0.32.0",
  "openssl",
  "quinn",
@@ -2553,6 +2568,7 @@ dependencies = [
  "infraternal-plugin-api",
  "infraternal-plugin-remote",
  "infraternal-shim",
+ "infraternal-test-support",
  "nix 0.32.0",
  "russh",
  "russh-sftp",
@@ -2605,6 +2621,7 @@ dependencies = [
  "infraternal-protocol",
  "infraternal-shim",
  "infraternal-sign-in",
+ "infraternal-test-support",
  "nix 0.32.0",
  "openssl",
  "quinn",
@@ -2645,11 +2662,11 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "clap",
- "core-foundation",
+ "infraternal-code-identity",
+ "infraternal-test-support",
  "libghostty-vt",
  "nix 0.32.0",
  "openssl",
- "security-framework",
  "tokio",
  "vt100",
  "vte",
@@ -2681,6 +2698,10 @@ dependencies = [
  "uuid",
  "zeroize",
 ]
+
+[[package]]
+name = "infraternal-test-support"
+version = "0.1.0"
 
 [[package]]
 name = "infraternal-tunnel-ffi"

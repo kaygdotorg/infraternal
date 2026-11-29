@@ -120,23 +120,41 @@ test("glass chunk arrives late: cumulative layout shift and the card's box do no
     w.__cls = 0; w.__shifts = [];
     new PerformanceObserver((list) => { for (const e of list.getEntries() as unknown as Array<{ value: number; hadRecentInput: boolean; startTime: number; sources: Array<{ node: Element | null }> }>) if (!e.hadRecentInput) { w.__cls += e.value; w.__shifts.push(e.value); (w as unknown as { __src: string[] }).__src ??= []; (w as unknown as { __src: string[] }).__src.push(`${Math.round(e.startTime)}ms ${e.value.toFixed(4)} ${e.sources.map((x) => x.node?.id || x.node?.className || x.node?.nodeName).join(",")}`); } }).observe({ type: "layout-shift", buffered: true });
   });
+  const delayGlass = process.env.GLASS_REVIEW_NO_DELAY !== "1";
+  let releaseGlass!: () => void;
+  const glassChunks = new Promise<void>((resolve) => { releaseGlass = resolve; });
   const held: string[] = [];
-  if (process.env.GLASS_REVIEW_NO_DELAY !== "1") await interceptGlass(page, async (route) => {
+  if (delayGlass) await interceptGlass(page, async (route) => {
     held.push(route.request().url());
-    // sleep: holds the glass chunks back so the first screens and a card open without them
-    await new Promise((resolve) => setTimeout(resolve, Number(process.env.GLASS_REVIEW_DELAY ?? "3000")));
+    await glassChunks;
+    await route.continue();
+  });
+  // Hold the canvas data until the startup pane has painted, so a fast run also exercises the handoff.
+  let releaseCanvasData!: () => void;
+  const canvasData = new Promise<void>((resolve) => { releaseCanvasData = resolve; });
+  await page.route("**/__mock/proto/windows", async (route) => {
+    await canvasData;
     await route.continue();
   });
   await ctx.request.post("/__mock/reset");
   await page.goto("/?mock=1&proto=clusters&scene=1&fps=0&removal=1&bg=none&theme=paper", { waitUntil: "commit" });
-  await expect(page.locator(".ui-window").first()).toBeVisible({ timeout: 30_000 });
+  const panes = page.locator("#panes");
+  await expect(panes.locator(".pane-card")).toBeVisible({ timeout: 30_000 });
+  const startupBox = await panes.boundingBox();
+  await page.screenshot({ path: `${OUT}/canvas-startup.png` });
+  releaseCanvasData();
+  await expect(panes.locator(".cl-world .ui-window").first()).toBeVisible({ timeout: 30_000 });
+  await expect.poll(() => panes.boundingBox()).toEqual(startupBox);
+  await page.screenshot({ path: `${OUT}/canvas-ready.png` });
   await page.waitForFunction(() => Boolean(window.__toast), null, { timeout: 30_000 });
-  const early = await page.evaluate(() => document.documentElement.hasAttribute("data-glass-rules"));
   await page.keyboard.press("Control+Shift+K");
   await expect(page.locator("#palette")).toBeVisible();
   await settled(page, "#palette");
+  const early = await page.evaluate(() => document.documentElement.hasAttribute("data-glass-rules"));
+  if (delayGlass) expect(early, "the palette must open before the glass rules arrive").toBe(false);
   const before = await page.evaluate(() => { const p = document.querySelector("#palette")!; const r = p.getBoundingClientRect(); const s = getComputedStyle(p); return { box: [r.x, r.y, r.width, r.height], bg: s.backgroundColor, fg: s.color }; });
   await page.screenshot({ path: `${OUT}/chunk-late-before.png` });
+  releaseGlass();
   await glassReady(page);
   await settled(page, "#palette");
   const after = await page.evaluate(() => { const p = document.querySelector("#palette")!; const r = p.getBoundingClientRect(); const s = getComputedStyle(p); return { box: [r.x, r.y, r.width, r.height], bg: s.backgroundColor, fg: s.color }; });

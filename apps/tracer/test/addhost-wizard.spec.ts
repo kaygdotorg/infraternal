@@ -434,7 +434,7 @@ test("a host that does not answer: what happened, Retry, and the one-line instal
   await inWizard(page, "Continue").click();
   await expect(page.getByRole("heading", { name: "archive-01 isn't answering" })).toBeVisible({ timeout: 15_000 });
   await wizard(page).locator(".ah-details summary").click();
-  await expect(page.locator(".ah-details pre")).toContainText("The server said: No SSH answer on port 22");
+  await expect(page.locator(".ah-details pre")).toContainText("No SSH answer on port 22");
   await inWizard(page, "Install from the host").click();
   await expect(page.locator(".ah-install .ui-kv-value")).toContainText("curl -fsSL");
   await expect(page.locator(".ah-install")).toContainText("Valid for 15 minutes");
@@ -472,7 +472,7 @@ test("an unsupported host cannot be retried; an install failure can", async ({ p
   await expect(page.getByText("restore access", { exact: false })).toHaveCount(0);
   await expect(page.getByText("Automatic cleanup may still need to finish.", { exact: false })).toHaveCount(0);
   await page.locator(".ah-details summary").click();
-  await expect(page.locator(".ah-details pre")).toContainText("Failed step: Start infraternal on the host");
+  await expect(page.locator(".ah-details pre")).toContainText("Step: starting infraternal on the host.");
   await page.screenshot({ path: tracerEvidencePath("addhost-169", "failure-details.png") });
   await inWizard(page, "Retry").click();
   await expect(page.locator(".ah-run[data-state='done']")).toBeVisible({ timeout: 15_000 });
@@ -651,7 +651,7 @@ for (const binary of ["arm64", "x86_64"] as const) for (const viewport of [{ wid
     await addTyped(page, "broken.lab");
     await expect(wizard(page)).toContainText(`Download infraternal (${binary}): the binary does not match the signed checksum.`, { timeout: 15_000 });
     await wizard(page).locator(".ah-details summary").click();
-    await expect(wizard(page).locator(".ah-details pre")).toContainText(`Failed step: Download infraternal (${binary})`);
+    await expect(wizard(page).locator(".ah-details pre")).toContainText(`Step: downloading infraternal (${binary}).`);
     const screenshot = info.outputPath(`release-verification-${viewport.width}.png`);
     await page.screenshot({ path: screenshot });
     await info.attach("release verification refusal", { path: screenshot, contentType: "image/png" });
@@ -771,7 +771,8 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
     await expect(wizard(page).getByText("dropped", { exact: false })).toHaveCount(0);
     await wizard(page).locator(".ah-details summary").click();
     const details = wizard(page).locator(".ah-details pre");
-    await expect(details).toContainText("The SSH connection setup failed.");
+    await expect(details).toContainText("Step: connecting to the host.");
+    await expect(details).not.toContainText("The SSH connection could not be made.");
     await expect(details).not.toContainText("Connecting to the host failed.");
     await page.screenshot({ path: tracerEvidencePath("addhost-netbird-connect", `connect-failure-${viewport.width}.png`) });
   });
@@ -804,22 +805,32 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
     await expect(failure).toContainText("NetBird's SSH server");
   });
 
-  test(`macOS SSH system check offers local enrollment at ${viewport.width}`, async ({ page }) => {
+  test(`macOS refusal gives a copyable local command and plain details at ${viewport.width}`, async ({ page, context }) => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
     await open(page);
     await page.setViewportSize(viewport);
     await openWizard(page);
     await addTyped(page, "mac-ssh.lab");
     const failure = onScreen(page, "failure");
     await expect(failure.getByRole("heading", { name: "Add mac-ssh.lab from the Mac" })).toBeVisible();
-    await expect(failure).toContainText("SSH sign-in worked, but Macs join from their own terminal.");
-    await expect(failure).toContainText("Run infraternal up on mac-ssh.lab to add it.");
+    await expect(failure.locator(".ah-lede")).toHaveText("Macs join from their own terminal.");
+    await expect(failure.locator(".ah-text")).toHaveText("On mac-ssh.lab, run:");
+    const command = `infraternal up ${new URL(page.url()).origin}`;
+    await expect(failure.locator("[data-join-command]")).toHaveText(command);
+    const copy = failure.locator("[data-ah='copy-join-command']");
+    await expect(copy).toBeVisible();
+    await expect(inWizard(page, "Use infraternal up")).toHaveCount(0);
+    await page.screenshot({ path: tracerEvidencePath("addhost-614", `macos-command-${viewport.width}.png`) });
     const details = failure.locator(".ah-details");
     await details.locator("summary").click();
-    await expect(details).toContainText("The SSH system check found macOS.");
+    await expect(details.locator("pre")).toHaveText("Step: checking the system. mac-ssh.lab runs macOS; adding over SSH works for Linux machines.");
+    await expect(details).not.toContainText(/systemd|system check|The server said|Failed step:/i);
     await expect(wizard(page).locator(".ah-page.is-leaving")).toHaveCount(0);
+    await details.locator("pre").scrollIntoViewIfNeeded();
     await page.screenshot({ path: tracerEvidencePath("addhost-614", `macos-details-${viewport.width}.png`) });
-    await inWizard(page, "Use infraternal up").click();
-    await expect(onScreen(page, "install")).toContainText(`infraternal up '${new URL(page.url()).origin}'`);
+    await copy.click();
+    await expect(copy).toHaveAttribute("aria-label", "Copied");
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
   });
 }
 
@@ -1149,8 +1160,8 @@ for (const theme of ["ink", "paper"]) for (const viewport of [{ width: 1440, hei
 /** #433 P3: the production failure page preserves each close state from the server without guessing. */
 for (const [status, message] of [
   [79, "A terminal you confirmed would not close, so Take over stopped. Some terminals may already be closed; any that closed stay closed. The old install was put back as it was. Try again."],
-  [80, "The host's service manager could not stop or update the old infraternal agent's service, so Take over stopped. No terminal was closed. The old install's files were kept. Try again."],
-  [81, "Take over closed the terminals you confirmed, but the host's service manager could not finish updating the old infraternal agent's service. The old install's files were kept, and those terminals stay closed. Try again."],
+  [80, "The earlier infraternal agent could not be stopped or updated, so Take over stopped. No terminal was closed. The earlier install's files were kept. Try again."],
+  [81, "Take over closed the terminals you confirmed, but the earlier infraternal agent could not finish updating. Its files were kept, and those terminals stay closed. Try again."],
 ] as const) for (const width of [1440, 393]) {
   test(`takeover failure copy and alignment: status ${status} width ${width}`, async ({ page }) => {
     await page.routeWebSocket("**/v1/bootstrap/ws", (socket) => {

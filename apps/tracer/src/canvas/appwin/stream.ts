@@ -628,6 +628,17 @@ export class AppStream {
     if (this.visible && this.session && !this.disposed) this.attach();
   }
 
+  /**
+   * The machine refused input because macOS has not allowed Accessibility. Control is given back like a release and
+   * the window turns view-only with the permission sentence; the picture is untouched. Retrying is throttled like any
+   * refused control, so a person who has just allowed it is asked again on their next click after `CONTROL_RETRY_MS`.
+   */
+  private refuseForAccessibility(): void {
+    this.releaseControl();
+    this.controlRefusedAt = performance.now();
+    this.setControl({ kind: "view-only", why: "accessibility" });
+  }
+
   /** Whether the person may try to control again (the view-only state shows until the retry window passes). */
   clearViewOnly(): void { if (this.control.kind === "view-only") this.setControl({ kind: "none" }); }
 
@@ -692,6 +703,10 @@ export class AppStream {
       this.noteShape(status.shape);
       this.noteCursor(status.cursor);
       if (status.gone) { this.setState({ kind: "closed" }); return; }
+      // Missing Accessibility only stops input: the helper keeps capturing, so the window stays live and view-only and
+      // says where to allow it. The lease is given back so the machine does not show a control indicator nobody holds.
+      // A later click asks again (after CONTROL_RETRY_MS), which succeeds once the person has allowed it (#615).
+      if (status.permission === "Accessibility") { this.refuseForAccessibility(); return; }
       if (status.permission) { this.setState({ kind: "permission", what: status.permission }); return; }
       window.clearTimeout(this.pausedTimer);
       if (status.inputPausedMs) {

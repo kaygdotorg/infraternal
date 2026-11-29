@@ -317,18 +317,24 @@ async fn stop(path: PathBuf, id: [u8; 16]) -> io::Result<()> {
 mod tests {
     //! Linux-only cleanup coverage refuses unsupported peers without inventing exit proof.
     use super::*;
+    use infraternal_test_support::SocketTempDir;
+
+    /// Gives one rootless-session fixture a private root that fits its socket suffix.
+    fn socket_fixture_root(suffix: impl AsRef<Path>) -> SocketTempDir {
+        let requested = PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".cache/codex-scratch/real-logins");
+        SocketTempDir::in_root(requested, suffix).unwrap()
+    }
 
     /// A private state root with one recorded terminal of `person` and a fake
     /// shim stop endpoint for it. Returns the root, the endpoint listener and
     /// the terminal id.
-    fn revocation_fixture(person: uuid::Uuid) -> (PathBuf, tokio::net::UnixListener, [u8; 16]) {
+    fn revocation_fixture(
+        person: uuid::Uuid,
+    ) -> (SocketTempDir, PathBuf, tokio::net::UnixListener, [u8; 16]) {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        let root = PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".cache/codex-scratch/real-logins")
-            .join(format!(
-                "v{}",
-                &uuid::Uuid::new_v4().simple().to_string()[..12]
-            ));
+        let directory = socket_fixture_root("sessions/00000000000000000000000000000000.stop");
+        let root = directory.path().to_path_buf();
         for directory in ["sessions", "infraternal-login-locks"] {
             fs::DirBuilder::new()
                 .recursive(true)
@@ -349,7 +355,7 @@ mod tests {
             .unwrap();
         let endpoint = sessions::rendezvous(&root, id.into_bytes()).with_extension("stop");
         let listener = tokio::net::UnixListener::bind(endpoint).unwrap();
-        (root, listener, id.into_bytes())
+        (directory, root, listener, id.into_bytes())
     }
 
     /// A slow but progressing shell stop still revokes access. The fake shim
@@ -363,7 +369,7 @@ mod tests {
             return; // Root uses the login-unit path, not rootless records.
         }
         let person = uuid::Uuid::new_v4();
-        let (root, listener, id) = revocation_fixture(person);
+        let (_directory, root, listener, id) = revocation_fixture(person);
         let shim = tokio::spawn(async move {
             let (mut peer, _) = listener.accept().await.unwrap();
             let mut request = [0];
@@ -404,7 +410,7 @@ mod tests {
             return;
         }
         let person = uuid::Uuid::new_v4();
-        let (root, listener, _) = revocation_fixture(person);
+        let (_directory, root, listener, _) = revocation_fixture(person);
         let shim = tokio::spawn(async move {
             let (peer, _) = listener.accept().await.unwrap();
             let _held = peer;
@@ -416,15 +422,13 @@ mod tests {
         assert_eq!(revoked.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
+    /// Dedicated cleanup counts as confirmed only with the bound identity and proof that the shim
+    /// was reaped.
     #[tokio::test]
     async fn dedicated_cleanup_requires_bound_identity_and_reaping_proof() {
         for case in 0..5 {
-            let root = PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join(".cache/codex-scratch/real-logins")
-                .join(format!(
-                    "s{}",
-                    &uuid::Uuid::new_v4().simple().to_string()[..12]
-                ));
+            let directory = socket_fixture_root("shim.stop");
+            let root = directory.path().to_path_buf();
             fs::create_dir_all(&root).unwrap();
             let path = root.join("shim.sock");
             let id = uuid::Uuid::new_v4().into_bytes();
@@ -470,15 +474,12 @@ mod tests {
         }
     }
 
+    /// A shim that does not support cleanup, or a reply that does not match, never confirms it.
     #[tokio::test]
     async fn unsupported_or_wrong_reply_never_confirms_cleanup() {
         for caps in [0, SHELL_CLEANUP] {
-            let root = PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join(".cache/codex-scratch/real-logins")
-                .join(format!(
-                    "s{}",
-                    &uuid::Uuid::new_v4().simple().to_string()[..12]
-                ));
+            let directory = socket_fixture_root("shim.sock");
+            let root = directory.path().to_path_buf();
             fs::create_dir_all(&root).unwrap();
             let path = root.join("shim.sock");
             let id = uuid::Uuid::new_v4().into_bytes();
@@ -519,12 +520,8 @@ mod tests {
     /// An unattributed terminal must prevent a successful person cleanup reply.
     #[tokio::test]
     async fn unattributed_older_terminal_never_confirms_person_cleanup() {
-        let root = PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".cache/codex-scratch/real-logins")
-            .join(format!(
-                "s{}",
-                &uuid::Uuid::new_v4().simple().to_string()[..12]
-            ));
+        let directory = socket_fixture_root("sessions/00000000000000000000000000000000.sock");
+        let root = directory.path().to_path_buf();
         fs::create_dir_all(root.join("sessions")).unwrap();
         fs::create_dir(root.join("infraternal-login-locks")).unwrap();
         let path = sessions::rendezvous(&root, uuid::Uuid::new_v4().into_bytes());
@@ -548,12 +545,8 @@ mod tests {
     #[tokio::test]
     async fn only_private_empty_readiness_markers_exempt_unattributed_sockets() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let root = PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".cache/codex-scratch/rl12")
-            .join(format!(
-                "s{}",
-                &uuid::Uuid::new_v4().simple().to_string()[..12]
-            ));
+        let directory = socket_fixture_root("sessions/00000000000000000000000000000000.sock");
+        let root = directory.path().to_path_buf();
         fs::create_dir_all(root.join("sessions")).unwrap();
         fs::create_dir(root.join("infraternal-login-locks")).unwrap();
         let path = sessions::rendezvous(&root, uuid::Uuid::new_v4().into_bytes());
@@ -605,12 +598,8 @@ mod tests {
     /// A stale fixed probe loses both its socket and its private marker.
     #[tokio::test]
     async fn stale_probe_discovery_removes_its_readiness_marker() {
-        let root = PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".cache/codex-scratch/rl12")
-            .join(format!(
-                "s{}",
-                &uuid::Uuid::new_v4().simple().to_string()[..12]
-            ));
+        let directory = socket_fixture_root("sessions/00000000000000000000000000000000.sock");
+        let root = directory.path().to_path_buf();
         fs::create_dir_all(root.join("sessions")).unwrap();
         let path = sessions::rendezvous(&root, uuid::Uuid::new_v4().into_bytes());
         let listener = tokio::net::UnixListener::bind(&path).unwrap();

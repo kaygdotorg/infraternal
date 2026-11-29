@@ -72,7 +72,7 @@ const MAX_KEY_BYTES: usize = 4 * 1024;
 const MAX_HANDOFF_BYTES: usize = 16 * 1024;
 #[cfg(any(target_os = "macos", test))]
 /// User-mode Mac refresh message shared with a Linux regression test.
-const MACOS_USER_REFRESH_MESSAGE: &str = "this Mac already runs infraternal in user mode with another build; updating its mesh helper, app-window helpers, and infraternal agent to this one.";
+const MACOS_USER_REFRESH_MESSAGE: &str = "this Mac already runs infraternal in user mode with another build; updating its CLI, mesh helper, infraternal-desktop-helper, InfraternalCaptureHelper.app, and infraternal agent to this one.";
 /// Keep the private handoff bounded while supporting a small administrator list.
 const MAX_HOST_FIREWALL_RULES: usize = 32;
 /// Reject oversized rule strings before they reach the root installer.
@@ -472,10 +472,50 @@ pub(crate) async fn run(
     };
     // Find both privileged programs before an approval is requested, so a
     // missing or replaceable one never wastes the owner's passkey approval.
-    let Ok(executable) = env::current_exe() else {
+    let executable = env::current_exe().map_err(|_| Failure::Permission)?;
+    #[cfg(target_os = "macos")]
+    if let Err(error) = macos::validate_desktop_source(&executable) {
+        eprintln!("{error}");
         return Err(Failure::Permission);
-    };
+    }
     let sudo = sudo_command(&executable, &origin, json_output)?;
+    #[cfg(target_os = "macos")]
+    match macos::system_install_exists() {
+        Ok(true) => {
+            let refreshed = invoke_sudo(sudo, &[], json_output, cancelled).await;
+            if cancelled.received().is_some() {
+                if refreshed.is_ok() {
+                    eprintln!("The system-mode update finished and the service remains installed.");
+                }
+                return Err(Failure::Failed);
+            }
+            refreshed?;
+            return Ok(emit(
+                CommandResult::new(
+                    "up",
+                    CommandState::Ready,
+                    "This Mac's system-mode install now runs this build; its enrollment is unchanged.",
+                    json!({
+                        "mode": "system",
+                        "refreshed": true,
+                        "service": SERVICE_NAME,
+                        "status": "active",
+                        "path": PATH_BINARY,
+                    }),
+                )
+                .with_body(format!(
+                    "System mode updated to this build.\nService: active ({SERVICE_NAME})\nCommand: {PATH_BINARY}"
+                )),
+                json_output,
+                Exit::Ok,
+            ));
+        }
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("{error}");
+            return Err(Failure::InstallConflict);
+        }
+    }
     #[cfg(target_os = "linux")]
     trusted_tool(&SYSTEMCTL_CANDIDATES, Failure::NoSystemd)?;
     install_preflight()?;
@@ -677,6 +717,18 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
     }
     let server = server_url(server_input)?;
     let origin = server.origin().ascii_serialization();
+    #[cfg(target_os = "macos")]
+    {
+        let executable = env::current_exe().map_err(|_| Failure::Permission)?;
+        match macos::refresh_existing_as_root(&executable) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("{error}");
+                return Err(Failure::Partial);
+            }
+        }
+    }
     let handoff = read_handoff(&mut io::stdin().lock())?;
     #[cfg(all(
         target_os = "linux",
@@ -1542,6 +1594,7 @@ fn map_remote_failure(error: &io::Error) -> Failure {
             | crate::remote::Failure::IdentityMismatch
             | crate::remote::Failure::SharedFile,
         ) => Failure::Permission,
+        _ => Failure::LocalState,
     }
 }
 
@@ -2114,7 +2167,13 @@ mod tests {
     /// Check that the Mac refresh prompt names each replaced component.
     #[test]
     fn macos_user_refresh_message_names_every_replaced_component() {
-        for component in ["mesh helper", "app-window helpers", "infraternal agent"] {
+        for component in [
+            "CLI",
+            "mesh helper",
+            "infraternal-desktop-helper",
+            "InfraternalCaptureHelper.app",
+            "infraternal agent",
+        ] {
             assert!(MACOS_USER_REFRESH_MESSAGE.contains(component));
         }
     }
