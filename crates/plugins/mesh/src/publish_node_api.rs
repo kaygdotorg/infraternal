@@ -79,6 +79,9 @@ pub(crate) async fn execute_local(
         .map_err(storage_sql_error)?;
     let auditor = route_api::authorize(&mut tx, Actor::Local, now).await?;
     let node = resolve(&mut tx, &node).await?;
+    if assigned && !eligible(&mut tx, node.node_id).await? {
+        return Err(MeshApiError::PublishIneligible);
+    }
     let changed =
         sqlx::query("UPDATE mesh_nodes SET publish_assigned=? WHERE id=? AND publish_assigned<>?")
             .bind(assigned)
@@ -145,4 +148,27 @@ async fn resolve(
         1 => matches.pop().ok_or(MeshApiError::NotFound),
         _ => Err(MeshApiError::InvalidInput),
     }
+}
+
+/// Until the owner sets the full policy, allow only known Linux installations running as root.
+/// A phone or an unknown host mode or platform cannot qualify. Unmark always remains available.
+async fn eligible(tx: &mut Transaction<'_, Sqlite>, node: i64) -> Result<bool, MeshApiError> {
+    #[cfg(target_os = "linux")]
+    let server_is_rootful_linux = nix::unistd::Uid::effective().is_root();
+    #[cfg(not(target_os = "linux"))]
+    let server_is_rootful_linux = false;
+
+    sqlx::query_scalar(
+        "SELECT CASE WHEN n.dataplane_host='server' THEN ? ELSE EXISTS (
+             SELECT 1 FROM remote_hosts h
+             WHERE lower(hex(h.id))=replace(lower(n.dataplane_host),'-','')
+               AND h.mode='rootful' AND h.execution_uid=0
+               AND h.reported_os='Linux' AND h.revoked_at IS NULL
+         ) END FROM mesh_nodes n WHERE n.id=?",
+    )
+    .bind(server_is_rootful_linux)
+    .bind(node)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(storage_sql_error)
 }

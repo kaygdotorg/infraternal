@@ -375,6 +375,11 @@ fn from_publish_node_call(error: CallError) -> (String, &'static str, Exit) {
                 HELP,
                 Exit::NotAllowed,
             ),
+            "publish node ineligible" => (
+                "Only a Linux node installed as root can become a publish node.".into(),
+                "Choose an eligible mesh node.",
+                Exit::Usage,
+            ),
             "mesh unavailable" => (
                 "Mesh is unavailable on this server.".into(),
                 HELP,

@@ -471,6 +471,16 @@ async fn publish_assignments_reach_only_the_selected_node() {
 
     let (service, [server, selected, other], pool) = mesh().await;
     let store = service.dataplane();
+    let remote = uuid::Uuid::from_u128(42);
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,reported_os) VALUES(?,'owner','rootful',0,1,'Linux')")
+        .bind(remote.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE mesh_nodes SET dataplane_host=? WHERE id=?")
+        .bind(remote.to_string())
+        .bind(selected.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    service.invalidate_dataplane().await;
     let before = store.config(selected).await.unwrap();
     let mark = serde_json::to_vec(&json!({"node": selected.0.to_string()})).unwrap();
     let initial = service
@@ -585,4 +595,60 @@ async fn publish_node_refuses_an_ambiguous_numeric_selector() {
             .await
             .unwrap();
     assert_eq!(audit, 0);
+}
+
+/// Phone, rootless and unknown nodes cannot receive the Publish role (D408, #640).
+#[tokio::test]
+async fn publish_node_mark_requires_a_rootful_linux_host() {
+    use crate::publish_node_api::{LIST, MARK};
+
+    let (service, [_, selected, _], pool) = mesh().await;
+    let input = serde_json::to_vec(&json!({"node": selected.0.to_string()})).unwrap();
+    assert!(
+        service
+            .execute_local_publish_node(MARK, &input, 1000)
+            .await
+            .is_err()
+    );
+    for (index, (mode, uid, os)) in [
+        ("device", None, "iOS"),
+        ("rootless", Some(1000), "Linux"),
+        ("rootful", Some(0), "macOS"),
+        ("rootful", Some(0), "Linux"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let host = uuid::Uuid::from_u128(u128::try_from(index).unwrap() + 1);
+        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,reported_os) VALUES(?,'owner',?,?,1,?)")
+            .bind(host.as_bytes().as_slice()).bind(mode).bind(uid).bind(os)
+            .execute(&pool).await.unwrap();
+        sqlx::query("UPDATE mesh_nodes SET dataplane_host=? WHERE id=?")
+            .bind(host.to_string())
+            .bind(selected.0)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let result = service.execute_local_publish_node(MARK, &input, 1001).await;
+        assert_eq!(
+            result.is_ok(),
+            mode == "rootful" && os == "Linux",
+            "{mode} {os}"
+        );
+    }
+    let listed = service
+        .execute_local_publish_node(LIST, b"{}", 1002)
+        .await
+        .unwrap();
+    assert_eq!(listed["publish_nodes"].as_array().unwrap().len(), 1);
+    sqlx::query("UPDATE mesh_nodes SET dataplane_host=NULL WHERE id=?")
+        .bind(selected.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cleared = service
+        .execute_local_publish_node(crate::publish_node_api::UNMARK, &input, 1003)
+        .await
+        .unwrap();
+    assert_eq!(cleared["assigned"], false);
 }

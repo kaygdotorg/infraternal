@@ -322,6 +322,8 @@ pub enum MeshApiError {
     Conflict,
     /// The name belongs to the server's node: `server`, or the server's own name (#236).
     Reserved,
+    /// The selected node does not meet the current Publish role rules.
+    PublishIneligible,
     /// SQLite or serialization failed; details are intentionally not exposed.
     Storage,
 }
@@ -337,6 +339,7 @@ impl MeshApiError {
             Self::NotFound => br#"{"error":"not found"}"#,
             Self::Conflict => br#"{"error":"conflict"}"#,
             Self::Reserved => br#"{"error":"reserved for the server"}"#,
+            Self::PublishIneligible => br#"{"error":"publish node ineligible"}"#,
             Self::Storage => br#"{"error":"mesh unavailable"}"#,
         }
     }
