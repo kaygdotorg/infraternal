@@ -59,8 +59,13 @@ fn main() {
     // The shipping companion talks only over its checked socket. Unit tests on a Mac drive it over
     // standard input and output, which checks no caller, so that mode (and the unchecked
     // `--capture-still` diagnostic) is compiled in only when this variable asks for the test build
-    // (#615, J1413). Never set it for a release.
+    // (#615, J1413). A release build refuses it (below), and the release scripts unset it.
     let stdio_test_build = env::var_os("INFRATERNAL_DESKTOP_STDIO_COMPANION").is_some();
+    // A release build never carries the test modes, whatever the environment says (#615, J1421).
+    assert!(
+        !(stdio_test_build && env::var("PROFILE").as_deref() == Ok("release")),
+        "INFRATERNAL_DESKTOP_STDIO_COMPANION is for test builds only; unset it for a release build."
+    );
     let mut swiftc = Command::new("swiftc");
     if stdio_test_build {
         swiftc.args(["-D", "INFRATERNAL_STDIO_COMPANION"]);

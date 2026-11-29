@@ -140,8 +140,15 @@ final class WindowGeometry {
         window = app.flatMap { matchingWindow(in: $0, frame: original) }
         try setOutput(size)
         guard let app else { return }
+        observe(app: app)
+    }
+
+    /// Creates the Accessibility observer that calls `follow` on the app's menus and new windows and
+    /// on this window's moves and resizes, and `markClosed` when the window is destroyed, and adds it
+    /// to the main run loop. Used at start with Accessibility, and after a late grant (#615).
+    private func observe(app: AXUIElement) {
         var created: AXObserver?
-        if AXObserverCreate(pid, { _, _, notification, context in
+        guard AXObserverCreate(pid, { _, _, notification, context in
             guard let context else { return }
             let geometry = Unmanaged<WindowGeometry>.fromOpaque(context).takeUnretainedValue()
             if notification as String == kAXUIElementDestroyedNotification as String {
@@ -149,26 +156,26 @@ final class WindowGeometry {
             } else {
                 geometry.follow()
             }
-        }, &created) == .success, let created {
-            observer = created
-            let context = Unmanaged.passUnretained(self).toOpaque()
-            for name in [kAXMenuOpenedNotification, kAXMenuClosedNotification, kAXWindowCreatedNotification] {
-                _ = AXObserverAddNotification(created, app, name as CFString, context)
-            }
-            if let window {
-                for name in [kAXMovedNotification, kAXResizedNotification, kAXUIElementDestroyedNotification] {
-                    _ = AXObserverAddNotification(created, window, name as CFString, context)
-                }
-            }
-            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
+        }, &created) == .success, let created else { return }
+        observer = created
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        for name in [kAXMenuOpenedNotification, kAXMenuClosedNotification, kAXWindowCreatedNotification] {
+            _ = AXObserverAddNotification(created, app, name as CFString, context)
         }
+        if let window {
+            for name in [kAXMovedNotification, kAXResizedNotification, kAXUIElementDestroyedNotification] {
+                _ = AXObserverAddNotification(created, window, name as CFString, context)
+            }
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
     }
 
     /// Binds the Accessibility window element when Accessibility was allowed after this window
     /// started without it (#615): the same unambiguous frame match as at start, against the
     /// window's current frame, then resizing follows the usual rules (a passive source still waits
-    /// for a fresh viewer Size). Checks at most once a second, and only while no element is bound;
-    /// the existing app observer, if any, is told about the window's moves and closure.
+    /// for a fresh viewer Size). Checks at most once a second, and only while no element is bound.
+    /// The observer is set up as at start when there is none yet (J1421), or told about the window's
+    /// moves and closure when it already watches the app. Called before each input and each resize.
     func bindAccessibilityIfGranted(now: Double = ProcessInfo.processInfo.systemUptime) {
         guard window == nil, !closed, now - accessibilityCheckedAt >= 1 else { return }
         accessibilityCheckedAt = now
@@ -178,11 +185,13 @@ final class WindowGeometry {
         guard let match = matchingWindow(in: app, frame: actual) else { return }
         window = match
         if !passive { resizeEnabled = true }
-        if let observer {
-            let context = Unmanaged.passUnretained(self).toOpaque()
-            for name in [kAXMovedNotification, kAXResizedNotification, kAXUIElementDestroyedNotification] {
-                _ = AXObserverAddNotification(observer, match, name as CFString, context)
-            }
+        guard let observer else {
+            observe(app: app)
+            return
+        }
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        for name in [kAXMovedNotification, kAXResizedNotification, kAXUIElementDestroyedNotification] {
+            _ = AXObserverAddNotification(observer, match, name as CFString, context)
         }
     }
 
@@ -197,6 +206,8 @@ final class WindowGeometry {
     /// finite and greater than 0; `width` and `height` are output pixels. Throws
     /// `HelperFailure.invalid` otherwise.
     func resize(_ size: [String: Any]) throws {
+        // A viewer resize after a late Accessibility grant binds the window first, so it can follow (#615).
+        bindAccessibilityIfGranted()
         try setOutput(size, activateResize: true)
     }
 
