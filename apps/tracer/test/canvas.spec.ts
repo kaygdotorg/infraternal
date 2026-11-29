@@ -620,7 +620,7 @@ test("shortcuts: ? morphs the capsule into the list, current area first, one sho
   expect(Math.abs(box.y - pillBox.y)).toBeLessThan(1.5);
   expect(box.width).toBeGreaterThan(pillBox.width);
   const titles = await panel.locator(".ui-shortcuts-title").allTextContents();
-  expect(titles).toEqual(["Canvas", "Terminal", "Everywhere"]);
+  expect(titles).toEqual(["Canvas", "Console", "Everywhere"]);
   const labels = await panel.locator(".ui-shortcuts-label").allTextContents();
   expect(new Set(labels).size).toBe(labels.length);
   // One shortcut per action: the palette shows Ctrl+K here, never ⌘K as well.

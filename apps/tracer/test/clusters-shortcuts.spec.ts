@@ -124,7 +124,7 @@ test.describe("the shortcuts panel (?)", () => {
     await page.keyboard.press("Escape");
   });
 
-  test("opened on the canvas, Canvas is first; opened inside a focused terminal, Terminal is first", async ({ page }) => {
+  test("opened on the canvas, Canvas is first; opened inside a focused terminal, Console is first", async ({ page }) => {
     await boot(page);
     await page.mouse.click(720, 880);
     await page.waitForTimeout(300);
@@ -134,7 +134,7 @@ test.describe("the shortcuts panel (?)", () => {
     expect((await titles())[0]).toBe("Canvas");
     await page.keyboard.press("Escape");
     await page.waitForTimeout(400);
-    // ⌘/ from a focused terminal (on Linux the chord is Ctrl+Shift+/): the panel leads with Terminal, and the terminal
+    // ⌘/ from a focused terminal (on Linux the chord is Ctrl+Shift+/): the panel leads with Console, and the terminal
     // receives no "/" in its screen.
     // A first press activates the window; a second press on the active one focuses its terminal (D159).
     // The mock's live terminal is w-build-01 (the others show previews, which take no focus).
@@ -153,7 +153,7 @@ test.describe("the shortcuts panel (?)", () => {
     const before = await page.locator(`${VIEW} .ui-window[data-active]`).innerText({ timeout: 3000 }).catch(() => "");
     await chord(page, ["Control", "Shift", "Slash"]);
     await expect(page.locator(".ui-shortcuts")).toBeVisible({ timeout: 5000 });
-    expect((await titles())[0]).toBe("Terminal");
+    expect((await titles())[0]).toBe("Console");
     const after = await page.locator(`${VIEW} .ui-window[data-active]`).innerText({ timeout: 3000 }).catch(() => "");
     expect(after.includes("/") && !before.includes("/")).toBe(false);
     await page.keyboard.press("Escape");

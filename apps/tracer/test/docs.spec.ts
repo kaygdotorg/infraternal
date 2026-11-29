@@ -48,13 +48,13 @@ for (const size of SIZES) for (const scheme of ["dark", "light"] as const) {
       await expect(page.locator(".doc .lede")).toHaveText("Guides for using Infraternal, written for the people who use it.");
       // The sections of D317, in Settings order; the pages of a section are listed on its own overview.
       const listed = await page.locator(".pages a strong").allTextContents();
-      expect(listed).toEqual(["Get started", "Terminal", "Machines", "Mesh", "Access", "You", "Sharing", "Appearance", "Reference"]);
+      expect(listed).toEqual(["Get started", "Console", "Machines", "Mesh", "Access", "You", "Sharing", "Appearance", "Reference"]);
       // By the title line, not by any text: the summaries mention other sections by name.
       for (const name of listed) await expect(page.locator(".pages a").filter({ has: page.locator("strong", { hasText: new RegExp(`^${name}$`) }) }).locator("span")).not.toHaveText("");
       await page.screenshot({ path: `${OUT}/${size.name}-${scheme}-index.png` });
 
       // ---- a page --------------------------------------------------------------------------------------------------
-      await page.locator(".pages a").filter({ has: page.locator("strong", { hasText: /^Terminal$/ }) }).click();
+      await page.locator(".pages a").filter({ has: page.locator("strong", { hasText: /^Console$/ }) }).click();
       await expect(page).toHaveURL(/\/docs\/terminal\/$/);
       await page.getByRole("link", { name: /The Infraternal Multiplexer/ }).click();
       await expect(page).toHaveURL(/\/docs\/terminal\/multiplexer\/$/);
@@ -165,7 +165,7 @@ for (const size of SIZES) for (const scheme of ["dark", "light"] as const) {
       await expect(page).toHaveURL(/\/docs\/reference\/keys\/$/);
 
       // The web root serves the encodings precompress writes next to every text file, so the pages need them too.
-      for (const file of ["terminal/multiplexer/index.html", "terminal/multiplexer/fragment.html", "multiplexer/index.html", "index/fragment.html", "index.html", "docs.css", "doc.css", "doc.js", "index.json"]) {
+      for (const file of ["terminal/multiplexer/index.html", "terminal/multiplexer/fragment.html", "multiplexer/index.html", "index/fragment.html", "index.html", "docs-theme.css", "docs.css", "doc.css", "doc.js", "index.json"]) {
         for (const ext of ["br", "gz"]) expect(existsSync(resolve(process.env.TRACER_DIST ?? "dist", "docs", `${file}.${ext}`)), `${file}.${ext}`).toBe(true);
       }
       expect(failures).toEqual([]);
