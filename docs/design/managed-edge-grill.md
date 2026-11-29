@@ -1,9 +1,9 @@
 # Managed edge follow-up grill
 
-The owner decided on 2026-11-29 that more than one edge can serve the
-same hostname at the same time. This is active-active high availability.
-E1 and E2 below answer the owner's follow-up questions. The recommendations
-in E1–E3 are proposals for review. [Owner discussion on #640](https://git.kayg.org/kayg/infraternal/issues/640) · [Earlier grill](proxy-and-hosted-grill.md)
+On 2026-11-29, the owner approved the split outage policy in E2 and an
+active-active design with health checks and separate edge certificates in
+E3. E4 asks who can change DNS in the untrusted-server model.
+[Owner discussion on #640](https://git.kayg.org/kayg/infraternal/issues/640) · [Earlier grill](proxy-and-hosted-grill.md)
 
 ## E1. How does the edge reach a service on localhost?
 
@@ -98,7 +98,7 @@ policy applies to all of them.
 | Keep Public and close Sign-in required | Continue new and open public traffic. Stop new signed-in requests and close signed-in streams on disconnect. | Public services can stay up while visitor sign-in needs current authority. | An unlimited public window can leave a withdrawn service open for the full outage. Some public apps still accept sensitive or state-changing requests. | Use this split with a short, explicit public lease. Close public traffic at expiry. |
 | Keep existing streams only | Block new requests and streams on both audiences, including on reused HTTP connections. Keep open responses and WebSockets until their deadlines. | Saves work already in flight and stops new access. | A WebSocket can accept new actions while open. Without a hard cutoff, a stream can survive a long outage or a grant change the edge has yet to see. | Consider it only as a public drain option with a hard deadline. Use the sign-in cutoff above for private streams. |
 
-**Recommendation for review.** Close sign-in routes once the disconnect is
+**Approved policy.** Close sign-in routes once the disconnect is
 detected. Keep public routes for a short lease that starts at the last
 confirmed policy renewal. Continue new public requests and existing public
 streams during that lease, then close both. Give the service endpoint its
@@ -113,7 +113,27 @@ lease. Show the operator the time left and whether the edge has stopped
 serving. Set the lease and disconnect detection limits only after measuring
 the cost of reconnects and agreeing how long stale public access is
 acceptable. Confirm whether an explicit strict cutoff per public route is
-needed.
+needed. The owner has yet to choose a lease length.
+
+### How does the edge tell the routes apart?
+
+The edge reads the publication's **Access** setting. The Add service draft
+expresses **Sign-in required** as `--access sign-in-required`. A publication
+is **Public** only if the owner explicitly approved that setting. **Mesh
+only** does not create an internet route. The hostname, certificate and
+visitor's cookies do not determine the route's access setting.
+
+The proposed control connection in E1 delivers the approved publication
+snapshot to the assigned edge. The snapshot binds the access setting to the
+publication ID, hostname, backend, and policy version. The edge applies
+and caches them together as its last accepted policy. It uses that setting
+for requests and open streams during a disconnect. A missing or unknown
+setting keeps the route closed. A cached Public setting can keep a running
+route open only until its lease expires. After a restart, the edge needs
+fresh policy before it serves the route. In the untrusted-server model, the
+edge also needs owner authorization it can verify before it accepts a new
+publication or a change to Public. The server can carry that authorization.
+[Add service and access settings](proxy-and-hosted-grill.md)
 
 ## E3. How can several active edges serve the same hostname?
 
@@ -129,7 +149,7 @@ different keys and still be valid for that hostname.
 | Several A or AAAA records with health checks | Visitors connect to active edges directly. This avoids a new forwarding hop and an extra traffic service. | Each advertised address must independently reach the correct edge on TCP 443. A shared address behind one port forward gives one public path. Clients may cache answers or try a failed address first. An open WebSocket ends if its edge fails. |
 | A separate, highly available load balancer in front of the edges | The load balancer can stop sending new traffic to a failed edge once its health check fails. Clients can use one address. | It adds a service and a hop. Its own addresses and health checks need redundancy. It cannot move an open stream after the selected edge fails. |
 
-**Recommendation.** Use several A or AAAA records for the first option.
+**Approved traffic path.** Use several A or AAAA records.
 Each edge should have an independently reachable address and its own
 certificate. Publish only address families that pass an external check.
 Use a short DNS time to live (TTL) to reduce how long most caches keep a
@@ -145,7 +165,7 @@ the time an app takes to reconnect. [DNS TTL](https://www.rfc-editor.org/rfc/rfc
 | Each edge has its own ACME certificate and key for the same hostname | Each edge can renew on its own. Removing one edge does not require replacing the other edge's key. | Independent orders count towards CA limits for the same names. Coordinate renewal timing and DNS updates, and keep each edge's ACME state. |
 | Issue one certificate and copy its private key to all active edges | One order per renewal. New edges can start with the issued certificate. | Key delivery and safe rotation need their own service. Loss of one edge's copy requires replacing the shared key at every edge. |
 
-**Recommendation.** Use separate edge keys and persistent local ACME
+**Approved certificate choice.** Use separate edge keys and persistent local ACME
 state. Prefer DNS-01 with credentials limited to validation records. Use a
 separate credential to change traffic records. When orders overlap, keep
 each order's TXT value until that order ends. Budget new orders across all
@@ -180,9 +200,49 @@ certificate. [ACME](https://www.rfc-editor.org/rfc/rfc8555.html#section-8) · [C
    edge without sending the infraternal server's session cookie to the
    app. Prove that a visitor who changes edge gets correct authorization.
 
-**Owner choices.** Confirm separate certificates and health-controlled
-DNS as the initial design. Choose who runs the health checker and holds the
-traffic-record credential. Confirm the maximum public lease and whether a
-publication can ask for an immediate cutoff. Prove false removal, cached
-addresses, certificate renewal, open streams, and a server split in a
-fixture before a live cutover.
+## E4. Who can remove a failed edge from DNS?
+
+A DNS write credential can make a hostname point at another address or take
+it offline. An infraternal server with a credential for all publication
+records could redirect or remove all of them. On a provider where the same
+credential can edit DNS-01 records, it can also help obtain a browser-trusted
+certificate. Keep traffic and DNS-01 credentials separate and outside the
+infraternal server. HTTPS checks and DNSSEC protect different parts of the
+path. They do not prevent an authorized DNS writer from changing the answers.
+
+| Option | Safety | Availability | Effort |
+| --- | --- | --- | --- |
+| Each edge gets a token for its own record | A stolen token affects only that edge's record if the DNS provider enforces the exact scope. A general token for the hostname may let it edit sibling addresses. Even a token for one record can redirect traffic for that address unless the allowed value is fixed. | An edge can withdraw itself while it is running. A crashed or cut-off edge cannot use its token. Automatic removal still needs a checker or a DNS service that expires registrations. | Issue and rotate credentials for each edge. Verify per-record scope with the provider. A and AAAA records for the same name can each have several values. |
+| Owner device signs DNS changes | The DNS updater verifies owner approval for the hostname and addresses. The server can pass along signed changes. It cannot approve its own addresses. Protect against replay and keep a way to revoke the signing key. | Signing each removal needs an available owner device. A signed standing policy can let an independent checker remove or restore approved addresses while the owner and server are offline. | Set up an owner key and recovery, a verifier, and a DNS updater outside the infraternal server. Standard DNS providers may need an owner-controlled updater to enforce the signature. |
+| Edges vote | One edge cannot remove another if an independent updater enforces a quorum of authenticated votes. Colluding edges or a shared probe failure can still cause false removal. Restrict votes to the addresses the owner approved. | With two edges, a majority cannot act after one fails. A rule that lets the survivor act alone gives it unilateral power. With more edges, partitions can still block a quorum. | Manage voter identities and membership, decide when votes expire, and handle partitions and recovery. A DNS updater still has to apply the result. |
+| No automatic removal | Keep DNS access with the owner. Require an owner edit for removal or a new address. This gives the product no automatic DNS write authority. | Some clients retry another address. Others can be slow or fail. A short TTL helps after an owner edit. It cannot remove an address still in the authoritative answer. | Lowest setup effort. The owner must notice and remove failed addresses by hand. Keep health reports and a manual recovery procedure. |
+
+DNS update standards distinguish changing an individual address from
+changing the whole set. They also describe access rules by name and record
+type. Check the provider's permissions before giving any edge a token.
+[DNS UPDATE](https://www.rfc-editor.org/rfc/rfc2136.html#section-2.5) · [Secure DNS UPDATE](https://www.rfc-editor.org/rfc/rfc3007.html#section-3)
+
+**Recommendation.** Use an owner-signed standing DNS policy. The owner
+device signs the exact hostname, the approved addresses and their edge
+identities, and the rule for withdrawing and restoring them. An independent
+health checker sends results to a DNS updater outside the infraternal
+server. That updater uses the policy to publish only approved healthy
+addresses. It can act on a failed edge while the owner device is offline.
+New addresses need a fresh owner signature. The updater rejects older or
+expired policy and needs a way for the owner to withdraw a lost edge or key.
+
+The updater and its DNS provider are part of the trusted system. Prefer
+provider-enforced scope for the publication records. If the provider only
+offers zone-wide writes, use a separate publication zone where practical
+and keep that credential with the independent updater. If the owner cannot
+accept the remaining credential scope, use manual DNS removal. Keep local
+route cutoff and grant revocation even after a DNS edit. Clients can still
+use cached addresses. [Stale DNS](https://www.rfc-editor.org/rfc/rfc8767.html) · [Client retry](https://www.rfc-editor.org/rfc/rfc8305.html)
+
+**Question for kayg.** Should an owner-signed standing policy authorize an
+independent updater to remove and restore approved addresses automatically?
+The recommendation is yes, with manual DNS removal for installs that
+cannot run a separate updater with acceptable DNS scope. Also choose the
+maximum public lease and whether a public route can require immediate
+cutoff. Measure reconnect time, cached DNS behavior, false removals, and
+open-stream cutoff in a fixture.
