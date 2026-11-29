@@ -239,21 +239,71 @@ pub enum InstallStep {
     Readiness,
 }
 
-/// Authored setup messages that may cross the SSH join boundary without exposing remote output.
-pub(super) const JOIN_DIAGNOSTICS: &[&str] = &[
-    "Join DNS lookup failed: Temporary failure in name resolution.",
-    "Join DNS lookup failed: Name or service not known.",
-    "Join DNS lookup failed.",
-    "Join connection failed.",
-    "Join TLS verification failed.",
-    "The infraternal agent on this host cannot resolve the server's HTTPS origin. Check DNS for the public origin and allow outbound TCP 443.",
-    "The infraternal agent on this host cannot reach the server over HTTPS. Allow outbound TCP 443 to the server's public origin, then try again.",
-    "The infraternal agent on this host could not verify the server's HTTPS certificate. Check the public certificate chain and server name, then try again.",
-    "The infraternal agent on this host reached the server over HTTPS, but the server did not accept its WebSocket. Deploy a server with the /remote/agent route and allow WebSocket upgrades through the proxy, then try again.",
-    "The server opened the WebSocket but did not send a valid infraternal agent challenge. Deploy a compatible server build and try again.",
-    "Failed to connect to bus: No medium found",
-    "Failed to connect to bus: No such file or directory",
+/// Authored join lines that may cross the SSH boundary without exposing remote output.
+///
+/// Each pair is (the exact remote line we match, the text we show). The match
+/// key stays the raw line because hosts with older agents still print it; the
+/// shown text is plain English so Details never shows a system error string.
+/// Entries whose shown text equals the key are shown as they are.
+pub(super) const JOIN_DIAGNOSTICS: &[(&str, &str)] = &[
+    (
+        "Join DNS lookup failed: Temporary failure in name resolution.",
+        JOIN_DNS_SHOWN,
+    ),
+    (
+        "Join DNS lookup failed: Name or service not known.",
+        JOIN_DNS_SHOWN,
+    ),
+    ("Join DNS lookup failed.", JOIN_DNS_SHOWN),
+    ("Join connection failed.", "Join connection failed."),
+    (
+        "Join TLS verification failed.",
+        "Join TLS verification failed.",
+    ),
+    (
+        "The infraternal agent on this host cannot resolve the server's HTTPS origin. Check DNS for the public origin and allow outbound TCP 443.",
+        "The infraternal agent on this host cannot resolve the server's HTTPS origin. Check DNS for the public origin and allow outbound TCP 443.",
+    ),
+    (
+        "The infraternal agent on this host cannot reach the server over HTTPS. Allow outbound TCP 443 to the server's public origin, then try again.",
+        "The infraternal agent on this host cannot reach the server over HTTPS. Allow outbound TCP 443 to the server's public origin, then try again.",
+    ),
+    (
+        "The infraternal agent on this host could not verify the server's HTTPS certificate. Check the public certificate chain and server name, then try again.",
+        "The infraternal agent on this host could not verify the server's HTTPS certificate. Check the public certificate chain and server name, then try again.",
+    ),
+    (
+        "The infraternal agent on this host reached the server over HTTPS, but the server did not accept its WebSocket. Deploy a server with the /remote/agent route and allow WebSocket upgrades through the proxy, then try again.",
+        "The infraternal agent on this host reached the server over HTTPS, but the server did not accept its WebSocket. Deploy a server with the /remote/agent route and allow WebSocket upgrades through the proxy, then try again.",
+    ),
+    (
+        "The server opened the WebSocket but did not send a valid infraternal agent challenge. Deploy a compatible server build and try again.",
+        "The server opened the WebSocket but did not send a valid infraternal agent challenge. Deploy a compatible server build and try again.",
+    ),
+    (
+        "Failed to connect to bus: No medium found",
+        "Failed to connect to bus: No medium found",
+    ),
+    (
+        "Failed to connect to bus: No such file or directory",
+        "Failed to connect to bus: No such file or directory",
+    ),
 ];
+
+/// What Details shows when the host could not look up the server's name.
+///
+/// One sentence in plain words: what happened, and the check to make. It
+/// replaces the resolver's own wording ("Name or service not known" and
+/// "Temporary failure in name resolution" are C library error strings).
+const JOIN_DNS_SHOWN: &str = "The host couldn't find the server's address. Check that the host can look up the server's name, then try again.";
+
+/// Whether `line` is an allow-listed join line already in its shown form.
+///
+/// `log_tail` only ever holds shown text (the classifier stores the shown
+/// sentence, never the raw remote line), so this is the test `at` needs.
+pub(super) fn is_shown_join_diagnostic(line: &str) -> bool {
+    JOIN_DIAGNOSTICS.iter().any(|(_, shown)| *shown == line)
+}
 
 /// Architecture and expected public path selected by the server's release bundle.
 #[derive(Clone, Debug, Serialize)]
@@ -946,7 +996,7 @@ impl Failure {
                 self.log_tail
                     .iter()
                     .copied()
-                    .find(|line| JOIN_DIAGNOSTICS.contains(line))
+                    .find(|line| is_shown_join_diagnostic(line))
             } else {
                 None
             };

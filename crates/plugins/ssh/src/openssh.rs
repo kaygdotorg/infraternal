@@ -563,9 +563,9 @@ pub fn classify(stderr: &[u8], ssh_failure: bool, mesh: MeshEvidence) -> Failure
     });
     // Copy only canonical public error lines, never arbitrary remote bytes.
     // Even a compromised banner can select a category but cannot inject secrets.
-    for line in crate::model::JOIN_DIAGNOSTICS.iter().copied() {
-        if text.contains(line) && !failure.log_tail.iter().any(|known| known.contains(line)) {
-            failure.log_tail.push(line);
+    for &(raw, shown) in crate::model::JOIN_DIAGNOSTICS {
+        if text.contains(raw) && !failure.log_tail.iter().any(|known| *known == shown) {
+            failure.log_tail.push(shown);
         }
     }
     failure.at_ssh_boundary(!ssh_failure)

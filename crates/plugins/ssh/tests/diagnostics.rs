@@ -217,10 +217,13 @@ fn failed_join_retains_only_the_allowlisted_host_dns_error() {
         false,
         MeshEvidence::default(),
     );
+    assert!(failure.log_tail.contains(
+        &"The host couldn't find the server's address. Check that the host can look up the server's name, then try again."
+    ));
     assert!(
-        failure
-            .log_tail
-            .contains(&"Join DNS lookup failed: Temporary failure in name resolution.")
+        !serde_json::to_string(&failure)
+            .unwrap()
+            .contains("Temporary failure in name resolution")
     );
     assert!(
         !serde_json::to_string(&failure)
