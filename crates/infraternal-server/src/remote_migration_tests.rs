@@ -1104,6 +1104,9 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
         "trigger".into(),
         "remote_certificates_key_matches_host_mode".into(),
     ));
+    expected.push(("index".into(), "people_cleanup_due".into()));
+    expected.push(("table".into(), "people_invites".into()));
+    expected.push(("table".into(), "people_login_cleanup".into()));
     expected.sort();
     assert_eq!(
         schema_objects(&pool).await,
