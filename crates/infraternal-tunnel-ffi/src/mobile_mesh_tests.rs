@@ -629,6 +629,91 @@ async fn an_unconfirmed_clear_keeps_the_state_held() {
     assert!(ProviderStore::open(&directory.0).is_ok());
 }
 
+/// A carrier cancelled while its attach waits for the node takes no generation, so
+/// the connection that is still live keeps being served (J1409 P2).
+#[tokio::test]
+async fn a_cancelled_attach_does_not_replace_the_live_connection() {
+    let directory = FixtureDirectory::new();
+    let (joined, acceptor) = identities();
+    let (held, stalled) = tokio::sync::oneshot::channel();
+    let settings = Arc::new(StalledSettings {
+        held: Mutex::new(Some(held)),
+        ..StalledSettings::default()
+    });
+    let session =
+        DeviceMeshSession::new(directory.0.clone(), settings, joined, Arc::default()).unwrap();
+    let (live, live_worker) = Control::open(Arc::clone(&session), &acceptor).await;
+    let identity: PeerIdentity =
+        serde_json::from_value(live.call(DeviceMeshAction::Identity, b"{}").await).unwrap();
+    let other = PeerIdentity {
+        public_key: PublicKey([7; 32]),
+        port: 9,
+    };
+    let configuration = snapshot(
+        &identity,
+        &other,
+        true,
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+    );
+    Transmit::default()
+        .send(
+            &live,
+            0,
+            &Frame::Call {
+                call_id: 9,
+                action_id: DeviceMeshAction::Configure.name(),
+                input_json: &configuration,
+            },
+        )
+        .await
+        .unwrap();
+    // The live connection now holds the node while its settings install waits.
+    let completion = tokio::time::timeout(WAIT, stalled).await.unwrap().unwrap();
+    let (cancelled, cancelled_worker) = Control::open(Arc::clone(&session), &acceptor).await;
+    // sleep: let the second carrier reach its attach, which waits for the node.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    cancelled_worker.abort();
+    let _ = cancelled_worker.await;
+    completion.finish(true);
+    let mut receive = Receive::default();
+    assert!(matches!(
+        receive.next(&live).await.unwrap().frame,
+        Frame::Result {
+            call_id: 9,
+            ok: true,
+            ..
+        }
+    ));
+    // sleep: let the cancelled attach, still blocked until now, run to its end.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    Transmit::default()
+        .send(
+            &live,
+            0,
+            &Frame::Call {
+                call_id: 10,
+                action_id: DeviceMeshAction::Identity.name(),
+                input_json: b"{}",
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            receive.next(&live).await.unwrap().frame,
+            Frame::Result {
+                call_id: 10,
+                ok: true,
+                ..
+            }
+        ),
+        "the cancelled attach took the live connection's place"
+    );
+    session.close();
+    drop((live, cancelled));
+    live_worker.await.unwrap();
+}
+
 /// An existing TCP flow survives EOF and an authenticated replacement with a new server epoch.
 #[tokio::test]
 async fn tcp_flow_survives_an_authenticated_carrier_replacement() {

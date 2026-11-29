@@ -23,7 +23,10 @@ use serde_json::json;
 use std::{
     io,
     path::PathBuf,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{io::DuplexStream, sync::watch, task::spawn_blocking};
@@ -68,10 +71,49 @@ pub struct DeviceMeshSession {
 struct SessionState {
     /// Only the most recently authenticated carrier can dispatch coordinator actions.
     generation: u64,
+    /// The newest claim handed to a carrier that has authenticated.
+    claims: u64,
     /// The same plaintext endpoint is returned across control reconnections.
     flow: Option<Arc<DevicePacketFlow>>,
     /// Once retired, this enrollment cannot publish another worker.
     retired: bool,
+}
+
+/// One authenticated carrier's claim to be the session's next generation.
+struct Claim {
+    /// Later claims are newer carriers.
+    number: u64,
+    /// Set once the carrier's task is gone.
+    lapsed: Arc<AtomicBool>,
+}
+
+impl Claim {
+    /// Whether this carrier is still there and nothing newer has attached. Read it
+    /// under the session's state lock.
+    fn holds(&self, state: &SessionState) -> bool {
+        !state.retired && !self.lapsed.load(Ordering::Acquire) && self.number > state.generation
+    }
+}
+
+/// Lapses a claim when its carrier's task ends or is dropped. Attaching runs on
+/// a blocking thread that outlives a dropped task, so it must be told.
+struct ClaimGuard {
+    /// The session whose state lock orders a lapse against an attach.
+    session: Arc<DeviceMeshSession>,
+    /// Shared with the claim.
+    lapsed: Arc<AtomicBool>,
+}
+
+impl Drop for ClaimGuard {
+    /// Lapse under the state lock, so an attach sees it or has already finished.
+    fn drop(&mut self) {
+        let _state = self
+            .session
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.lapsed.store(true, Ordering::Release);
+    }
 }
 
 /// Apply only the admitted device's coordinator actions on its private node.
@@ -109,10 +151,30 @@ impl DeviceMeshSession {
         }))
     }
 
-    /// Install a generation only after its independent TLS and device Hello have succeeded.
-    fn attach(&self) -> Result<u64, TunnelError> {
+    /// Claim the next generation for a carrier that has just authenticated. The
+    /// claim lapses when the returned guard is dropped.
+    fn claim(self: &Arc<Self>) -> Option<(ClaimGuard, Claim)> {
+        let number = {
+            let mut state = self.state.lock().ok()?;
+            state.claims = state.claims.checked_add(1)?;
+            state.claims
+        };
+        let lapsed = Arc::new(AtomicBool::new(false));
+        let guard = ClaimGuard {
+            session: Arc::clone(self),
+            lapsed: Arc::clone(&lapsed),
+        };
+        Some((guard, Claim { number, lapsed }))
+    }
+
+    /// Install a generation only after its independent TLS and device Hello have
+    /// succeeded, and only for a carrier whose claim still holds.
+    fn attach(&self, claim: &Claim) -> Result<u64, TunnelError> {
         let mut node = self.node.lock().map_err(|_| TunnelError::Runtime)?;
         self.check_live()?;
+        if !claim.holds(&*self.state.lock().map_err(|_| TunnelError::Runtime)?) {
+            return Err(TunnelError::Join);
+        }
         if node.is_none() {
             let (mesh, flow) = self.start_node()?;
             let mut state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
@@ -122,17 +184,14 @@ impl DeviceMeshSession {
             *node = Some(mesh);
             state.flow = Some(flow);
         }
+        let mut state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
+        if !claim.holds(&state) {
+            return Err(TunnelError::Join);
+        }
         if let Some(mesh) = node.as_mut() {
             mesh.node.discard_pending_snapshot();
         }
-        let mut state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
-        if state.retired {
-            return Err(TunnelError::Join);
-        }
-        state.generation = state
-            .generation
-            .checked_add(1)
-            .ok_or(TunnelError::Runtime)?;
+        state.generation = claim.number;
         Ok(state.generation)
     }
 
@@ -262,8 +321,12 @@ impl DeviceMeshSession {
                 return;
             }
         };
+        // Held until this task ends: dropping it lapses the claim.
+        let Some((_guard, claim)) = self.claim() else {
+            return;
+        };
         let session = Arc::clone(&self);
-        let Ok(Ok(generation)) = spawn_blocking(move || session.attach()).await else {
+        let Ok(Ok(generation)) = spawn_blocking(move || session.attach(&claim)).await else {
             return;
         };
         let on_policy = Arc::new(on_policy);
