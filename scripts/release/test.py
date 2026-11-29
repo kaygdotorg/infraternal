@@ -12,8 +12,8 @@ import subprocess
 import threading
 import tempfile
 import unittest
+import zipfile
 import tomllib
-from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[2]
 LICENSE_NOTICE_PATHS = (
@@ -128,6 +128,9 @@ manifest={"component":"traefik","version":"3.7.17","release_version":a.release_v
                         'cp -R "$(dirname -- "$0")/../licenses/libghostty-vt/." "$1/licenses/libghostty-vt/"\n',
                     ))
                 script.chmod(0o755)
+            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Fixture', '-c',
+                            'user.email=fixture@example.com', 'commit', '-qm', 'fixture', '--allow-empty'], check=True)
             env = dict(os.environ, CARGO_TARGET_DIR=str(repo / 'target'))
             def build(*args):
                 return subprocess.run([str(repo / 'scripts/release/build'), *args], env=env, text=True, capture_output=True)
@@ -135,19 +138,15 @@ manifest={"component":"traefik","version":"3.7.17","release_version":a.release_v
                 result = build(*args)
                 self.assertEqual(result.returncode, 2, result.stderr)
             stable = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
-            for channel in ('stable', 'edge'):
-                started = datetime.now(timezone.utc).replace(microsecond=0)
-                result = build('--channel',channel)
-                finished = datetime.now(timezone.utc)
+            edge = 'edge-20261110T010202Z'
+            for channel, version in (('stable', stable), ('edge', edge)):
+                self.assertEqual(build('--channel', channel).returncode, 2)
+                mac = self.darwin_handoff(repo, 'mac-' + channel, version)
+                result = build('--channel', channel, '--darwin', mac)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 bundles = list((repo / 'target/releases').iterdir())
                 bundle = next(p for p in bundles if (p.name.startswith('edge-')) == (channel == 'edge'))
-                if channel == 'stable': self.assertEqual(bundle.name, stable)
-                else:
-                    self.assertRegex(bundle.name, r'^edge-[0-9]{8}T[0-9]{6}Z$')
-                    stamp = datetime.strptime(bundle.name, 'edge-%Y%m%dT%H%M%SZ').replace(tzinfo=timezone.utc)
-                    self.assertGreaterEqual(stamp, started)
-                    self.assertLessEqual(stamp, finished)
+                self.assertEqual(bundle.name, version)
                 for name in ('VERSION','infraternal','infraternal-x86_64-musl','infraternal-aarch64-musl','infraternal-x86_64-session-musl','infraternal-aarch64-session-musl'):
                     self.assertEqual((bundle / name).read_text(), bundle.name+'\n')
                 self.assertEqual((bundle / 'infraternal-web.tar').read_text(), 'web-fixture\n')
@@ -168,28 +167,45 @@ manifest={"component":"traefik","version":"3.7.17","release_version":a.release_v
                 self.assertTrue(set(LICENSE_NOTICE_PATHS).issubset({line.split()[1] for line in checksums}))
                 self.assertEqual(subprocess.run(['sha256sum', '--strict', '--check', 'SHA256SUMS'], cwd=bundle, capture_output=True).returncode, 0)
                 if channel == 'stable':
-                    self.assertNotEqual(build('--channel',channel).returncode, 0)
+                    self.assertNotEqual(build('--channel', channel, '--darwin', mac).returncode, 0)
             self.darwin_bundle(repo, build, stable)
             for version in ('1.2','1.2.3-rc1','edge-20261011t071500Z','edge-20261011T071500z','../1.2.3','1.2.3\n'):
                 for name in ('publish','verify'):
                     result = subprocess.run([str(repo / 'scripts/release' / name),version],env=env,text=True,capture_output=True)
                     self.assertEqual(result.returncode,2,result.stderr)
 
-    def darwin_bundle(self, repo, build, stable):
-        """--darwin adds the Mac binary under its own stamped version, and refuses a wrong one (#483)."""
+    def darwin_handoff(self, repo, name, version, body=None, status="Accepted"):
+        """Create a notarization handoff fixture with one CLI and both companion files."""
+        source = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+        directory = repo / name
+        directory.mkdir()
         header = bytes.fromhex('cffaedfe0c000001')
-        def darwin(name, version, body=None):
-            directory = repo / name
-            directory.mkdir()
-            (directory / 'VERSION').write_text(version + '\n')
-            (directory / 'infraternal-aarch64-darwin').write_bytes(body if body is not None else header + b'\0' * 24 + version.encode())
-            return str(directory)
+        cli = body if body is not None else header + b'\0' * 24 + version.encode()
+        (directory / 'VERSION').write_text(version + '\n')
+        (directory / 'MACOS-BUILD').write_text(f'source {source}\nversion {version}\nnotarization {status}\n')
+        (directory / 'infraternal-aarch64-darwin').write_bytes(cli)
+        folder = f'infraternal-macos-arm64-{version}-{source[:12]}/'
+        with zipfile.ZipFile(directory / 'infraternal-macos-arm64.zip', 'w') as archive:
+            archive.writestr(folder + 'infraternal', cli)
+            archive.writestr(folder + 'infraternal-desktop-helper', b'helper')
+            archive.writestr(folder + 'InfraternalCaptureHelper.app/Contents/MacOS/InfraternalCaptureHelper', b'app')
+        (directory / 'SHA256SUMS').write_text(''.join(
+            f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n'
+            for path in sorted(directory.iterdir())
+        ))
+        return str(directory)
+
+    def darwin_bundle(self, repo, build, stable):
+        """Accept a complete stamped Mac handoff and reject incompatible or failed builds."""
+        header = bytes.fromhex('cffaedfe0c000001')
+        def darwin(name, version, body=None, status="Accepted"):
+            return self.darwin_handoff(repo, name, version, body, status)
         version = 'edge-20261110T010203Z'
-        result = build('--channel', 'edge', '--darwin', darwin('mac-edge', version))
+        result = build('--channel', 'edge', '--darwin', darwin('mac-edge-standalone', version))
         self.assertEqual(result.returncode, 0, result.stderr)
         bundle = repo / 'target/releases' / version
         self.assertEqual((bundle / 'infraternal-x86_64-musl').read_text(), version + '\n', 'Linux payloads take the Mac build version')
-        self.assertEqual((bundle / 'infraternal-aarch64-darwin').read_bytes(), (repo / 'mac-edge/infraternal-aarch64-darwin').read_bytes())
+        self.assertEqual((bundle / 'infraternal-aarch64-darwin').read_bytes(), (repo / 'mac-edge-standalone/infraternal-aarch64-darwin').read_bytes())
         self.assertIn('infraternal-aarch64-darwin', {line.split()[1] for line in (bundle / 'SHA256SUMS').read_text().splitlines()})
         self.assertEqual(subprocess.run(['sha256sum', '--strict', '--check', 'SHA256SUMS'], cwd=bundle, capture_output=True).returncode, 0)
         refusals = (
@@ -198,6 +214,7 @@ manifest={"component":"traefik","version":"3.7.17","release_version":a.release_v
             ('edge', darwin('mac-elf', 'edge-20261110T010205Z', b'\x7fELF' + b'\0' * 60 + b'edge-20261110T010205Z')),
             ('edge', darwin('mac-unstamped', 'edge-20261110T010206Z', header + b'\0' * 24 + b'edge-20261110T010207Z')),
             ('edge', darwin('mac-bad-version', '../1.2.3')),
+            ('edge', darwin('mac-rejected', 'edge-20261110T010209Z', status='Invalid')),
             ('edge', str(repo / 'mac-missing')),
         )
         for channel, directory in refusals:
@@ -322,6 +339,12 @@ manifest={"component":"traefik","version":"3.7.17","release_version":a.release_v
             if include_darwin:
                 files['infraternal-aarch64-darwin'] = b'synthetic infraternal-aarch64-darwin'
             if not verification_only:
+                files.update({
+                    'infraternal-aarch64-darwin': b'synthetic CLI',
+                    'infraternal-macos-arm64.zip': b'synthetic Mac bundle',
+                    'MACOS-BUILD': f'source {"0"*40}\nversion {version}\nnotarization Accepted\n'.encode(),
+                    'infraternal-web.tar': b'web-fixture',
+                })
                 for name in LICENSE_NOTICE_PATHS:
                     if name != missing_license:
                         files[name] = (ROOT / name).read_bytes()

@@ -87,6 +87,29 @@ test("the toolbar button and the palette open the wizard", async ({ page }) => {
   await expect(wizard(page)).toBeVisible();
 });
 
+test("the Mac card shows one copyable command and Back returns to SSH", async ({ page, context }) => {
+  await open(page);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  for (const [width, height] of [[1440, 900], [393, 852], [375, 667]]) {
+    await page.setViewportSize({ width: width!, height: height! });
+    await openWizard(page);
+    await inWizard(page, "Mac").click();
+    const card = onScreen(page, "mac");
+    await expect(card.getByRole("heading", { name: "Add a Mac" })).toBeVisible();
+    const command = `curl -qfsSL --proto-redir =https https://infraternal.com/install | sh -s -- --channel edge --join '${new URL(page.url()).origin}'`;
+    await expect(card.locator("code")).toHaveText(command);
+    await card.getByRole("button", { name: "Copy command" }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
+    const code = await card.locator("code").boundingBox();
+    const button = await card.getByRole("button", { name: /Copy|Copied/ }).boundingBox();
+    expect(Math.abs(code!.y + code!.height / 2 - button!.y - button!.height / 2)).toBeLessThanOrEqual(0.5);
+    await inWizard(page, "Back").click();
+    await expect(onScreen(page, "discovery").getByRole("textbox", { name: "Hosts to add" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await gone(page);
+  }
+});
+
 test("network access: detected, shown by name, and the host lands in Console and the sidebar", async ({ page }) => {
   await open(page);
   await openWizard(page);

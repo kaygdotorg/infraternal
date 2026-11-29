@@ -31,6 +31,12 @@ async function fixture(version: string) {
   store.set(`releases/${version}/infraternal-${arch}-musl`, enc.encode(`fixture-${arch}-host`));
   store.set(`releases/${version}/infraternal-${arch}-session-musl`, enc.encode(`fixture-${arch}-session`));
  }
+ for (const name of ["infraternal-aarch64-darwin", "infraternal-macos-arm64.zip", "infraternal-web.tar",
+   "proxy-traefik-darwin-amd64.json", "proxy-traefik-darwin-arm64.json",
+   "proxy-traefik-linux-amd64.json", "proxy-traefik-linux-arm64.json"]) {
+  store.set(`releases/${version}/${name}`, enc.encode(`fixture-${name}`));
+ }
+ store.set(`releases/${version}/MACOS-BUILD`, enc.encode(`source ${"a".repeat(40)}\nversion ${version}\nnotarization Accepted\n`));
  const env={ CALLER_TOKEN:"fixture",SIGNING_KEY:`-----BEGIN PRIVATE KEY-----\n${Buffer.from(der).toString("base64")}\n-----END PRIVATE KEY-----`,PUBLIC_KEY:`ssh-ed25519 ${Buffer.from(blob).toString("base64")}`,
  BUILDS:{head:async(name:string)=>store.has(name),get:async(name:string)=>store.has(name)?object(store.get(name)!):null,list:async({prefix}:{prefix:string})=>({objects:[...store.keys()].filter(k=>k.startsWith(prefix)).map(key=>({key})),truncated:false}),put:async(name:string,body:string)=>{store.set(name,enc.encode(body));}} };
  for (const name of licenseNotices) store.set("releases/" + version + "/" + name,enc.encode("license fixture: " + name));
@@ -68,6 +74,22 @@ test("refuses to sign a release that omits any engine or dependency notice",asyn
  const response=await worker.fetch(new Request("http://127.0.0.1/sign",{method:"POST",headers:{authorization:"Bearer fixture"},body:JSON.stringify({version:"0.2.0"})}),env);
  expect(response.status).toBe(409);
  expect(store.has("releases/0.2.0/SHA256SUMS.sig")).toBe(false);
+});
+test("leaves the old channel pointer in place when the Mac bundle or receipt is invalid", async () => {
+ const version = "edge-20261011T071500Z";
+ for (const missing of [true, false]) {
+  const { env, store } = await fixture(version);
+  const pointer = "releases/channels/edge.json";
+  store.set(pointer, enc.encode("previous release"));
+  if (missing) store.delete(`releases/${version}/infraternal-macos-arm64.zip`);
+  else store.set(`releases/${version}/MACOS-BUILD`, enc.encode("notarization Invalid\n"));
+  const response = await worker.fetch(new Request("http://127.0.0.1/sign", {
+   method: "POST", headers: { authorization: "Bearer fixture" }, body: JSON.stringify({ version }),
+  }), env);
+  expect(response.status).toBe(409);
+  expect(store.has(`releases/${version}/SHA256SUMS.sig`)).toBe(false);
+  expect(new TextDecoder().decode(store.get(pointer))).toBe("previous release");
+ }
 });
 test("refuses versions outside stable and UTC edge forms before bucket work",async()=>{
  const {env}=await fixture("0.1.0");

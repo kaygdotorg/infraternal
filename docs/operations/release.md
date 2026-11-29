@@ -21,7 +21,7 @@ Build on Linux with the pinned Rust toolchain and both musl targets installed:
 
 ```sh
 export CARGO_TARGET_DIR="$HOME/.cache/codex-scratch/release-pipeline/target"
-scripts/release/build --channel edge
+scripts/release/build --channel edge --darwin /path/to/notarized-handoff
 ```
 
 This reuses `scripts/package-release`, `.cargo/musl-{cc,ar}.sh` and
@@ -30,8 +30,8 @@ complete immutable bundle in `$CARGO_TARGET_DIR/releases/<version>`. It also
 builds the web app (`scripts/release/web-archive`, which needs `bun`) and packs it
 as `infraternal-web.tar`: the browser app the release's images serve (see
 "Starting the boot pointer" below). New
-publication requires both host images and both session images before network
-work begins. Every image is uploaded and included in the signer-generated
+publication requires both Linux host images, both session images, and the
+notarized Mac CLI and helper bundle before network work begins. Every image is uploaded and included in the signer-generated
 checksums. Public verification still accepts older signed releases without
 session images; an advertised session image must be present and match its
 signed digest.
@@ -88,48 +88,12 @@ verification failures cannot enable the development fallback.
    bucket, its objects, the S3 publication endpoint, and the signer. The old
    hostname has no redirect or fallback after retirement.
 
-## The macOS binary (#483)
+## macOS build and notarization (D321, #580, #615)
 
-A release can also carry `infraternal-aarch64-darwin`. That is the
-default-feature `infraternal` for Apple silicon Macs, which a Mac runs with
-`infraternal up <server>`. Linux cannot link it: its native dependencies need
-the Apple SDK and `/usr/bin/clang` (#379). So it is built first, on the Mac,
-and then handed to the Linux build:
-
-```sh
-# On the Mac build machine, in the repository's nix shell:
-nix develop -c scripts/release/build-darwin --channel edge /Users/Shared/release-darwin
-# Copy that directory to the Linux release builder, then:
-scripts/release/build --channel edge --darwin /path/to/release-darwin
-```
-
-`build-darwin` stamps a new edge version, or the workspace version for
-`stable`, and checks that the binary links only libraries macOS ships. It signs
-the binary ad hoc with the hardened runtime: no identity and no timestamp, so
-a rebuild of the same tree signs to the same bytes. `BUILD-INFO` records the
-source, toolchain, SDK, size and digest. `build --darwin` takes the release
-version from that directory's `VERSION`, so the Linux and Mac binaries carry
-one identity. It refuses a binary that is not arm64 Mach-O, or that lacks that
-version string. The binary goes into `SHA256SUMS`, and `publish` uploads it,
-so the signer covers it like every other payload. No other key is involved.
-The Mac binary is optional: a bundle built without `--darwin` is Linux-only,
-as before. When a signed manifest lists it, verification downloads it and
-checks its digest. Intel Macs have no binary.
-
-People install it by hand for now, which the one-command join (D311) will
-replace:
-
-```sh
-v=<version>; b=https://infraternal.com/releases/$v
-curl -fsSLO "$b/SHA256SUMS" -O "$b/SHA256SUMS.sig" -O "$b/infraternal-aarch64-darwin"
-ssh-keygen -Y verify -f allowed_signers -I release@infraternal.com -n infraternal-release -s SHA256SUMS.sig < SHA256SUMS
-shasum -a 256 --ignore-missing -c SHA256SUMS
-chmod +x infraternal-aarch64-darwin && ./infraternal-aarch64-darwin up https://<server>
-```
-
-`allowed_signers` is `release/allowed_signers` from this repository.
-
-### Signed and notarized macOS bundle (D321, #615)
+Build the Mac handoff on std first. Check out the same release commit on std
+and the Linux builder. Pick one version before either build starts. For edge,
+use `edge-$(date -u +%Y%m%dT%H%M%SZ)`. For stable, use the workspace version.
+Reuse the version if the notary service fails before publication.
 
 App windows on macOS require Developer ID-signed, notarized executables sharing
 one Apple Team ID (`infraternal`, `infraternal-desktop-helper`, and
@@ -137,7 +101,7 @@ one Apple Team ID (`infraternal`, `infraternal-desktop-helper`, and
 (`crates/infraternal-shim/src/code_identity.rs`) rejects ad-hoc or unsigned
 helpers and macOS TCC/Gatekeeper require a signed, stapled app bundle.
 
-This optional release step runs on the arm64 Mac build host inside the
+This release step runs on std inside the
 repository's Nix dev shell (`nix develop`), using:
 
 - a **temporary, dedicated signing keychain** created for the single build and
@@ -168,7 +132,7 @@ print(json.dumps({
 }))
 ' "$tmp/cert.p12" "$tmp/pass.txt"
 ) | netbird ssh kayg@std.vpn.kayg.org \
-  'nix develop /path/to/checkout -c /path/to/checkout/scripts/release/macos-signed /absolute/output/dir --asc-dir "$HOME/.config/asc"'
+  'cd /path/to/checkout && nix develop -c env INFRATERNAL_RELEASE_VERSION=VERSION scripts/release/macos-signed /absolute/output/dir --asc-dir "$HOME/.config/asc"'
 ```
 
 `scripts/release/macos-signed` invokes `scripts/macos-release` with
@@ -179,27 +143,23 @@ three with the hardened runtime and a secure timestamp, submits to Apple's
 notary service, staples `InfraternalCaptureHelper.app`, verifies `codesign
 --verify --strict`, verifies all three share one Team ID and satisfy the agent's
 helper `PeerRequirement`, runs `spctl -a -vv` and `xcrun stapler validate` on
-the app bundle, writes `infraternal-macos-arm64-<version>-<commit>.zip` and
-`SHA256SUMS`, and deletes the temporary keychain before exiting.
+the app bundle, and deletes the temporary keychain before exiting.
 
-To install the signed bundle into an existing user-mode macOS install
-(`~/Library/Application Support/infraternal/bin`, D395) and restart the agent:
+The handoff contains `VERSION`, `MACOS-BUILD`, `SHA256SUMS`,
+`infraternal-aarch64-darwin` and `infraternal-macos-arm64.zip`. The ZIP holds
+the same CLI and both desktop helpers. Transfer the handoff to Linux and run
+`scripts/release/build --channel edge --darwin /path/to/notarized-handoff`. The
+Linux builder checks the receipt, source commit, version and checksums before
+building. The Worker requires both Mac downloads and the receipt before it
+signs and advances the channel. If notarization fails, the existing release
+stays current. Previously signed releases remain readable.
 
-```sh
-unzip -q infraternal-macos-arm64-<version>-<commit>.zip -d /tmp/infraternal-mac-unpack
-src="/tmp/infraternal-mac-unpack/infraternal-macos-arm64-<version>-<commit>"
-bin="$HOME/Library/Application Support/infraternal/bin"
-mkdir -p "$bin"
-# Stage and atomically replace binaries so macOS does not invalidate running code pages.
-install -m 0755 "$src/infraternal" "$bin/infraternal.new" && mv -f "$bin/infraternal.new" "$bin/infraternal"
-ln -sfn infraternal "$bin/infra"
-install -m 0755 "$src/infraternal-desktop-helper" "$bin/infraternal-desktop-helper.new" && mv -f "$bin/infraternal-desktop-helper.new" "$bin/infraternal-desktop-helper"
-rm -rf "$bin/InfraternalCaptureHelper.app.new"
-ditto "$src/InfraternalCaptureHelper.app" "$bin/InfraternalCaptureHelper.app.new"
-rm -rf "$bin/InfraternalCaptureHelper.app"
-mv "$bin/InfraternalCaptureHelper.app.new" "$bin/InfraternalCaptureHelper.app"
-launchctl kickstart -k "gui/$(id -u)/kayg.infraternal.agent"
-```
+To add an Apple silicon Mac, open Add hosts, choose Mac, and copy the command
+into Terminal on that Mac. It downloads the verified bundle from the official
+release site and shows the server, exact version and service scope. Confirm
+the prompt, allow the mesh helper and use a passkey at the approval link.
+Running the command again with the same release and server keeps the
+existing enrollment. Use the installed CLI to manage an existing install.
 
 The orchestrator supplies `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`,
 `R2_SECRET_ACCESS_KEY` and `RELEASE_CALLER_TOKEN` in the publishing process

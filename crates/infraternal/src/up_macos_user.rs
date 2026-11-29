@@ -368,7 +368,12 @@ pub(crate) async fn run(
         eprintln!("Could not lock this account for installation: {error}");
         Failure::InstallConflict
     })?;
-    if let Some(outcome) =
+    if env::var_os("INFRATERNAL_INSTALLER_JOIN").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        if installer_already_joined(&paths, uid, &origin, &executable)? {
+            println!("This Mac already uses this release with {origin}.");
+            return Ok(ExitCode::SUCCESS);
+        }
+    } else if let Some(outcome) =
         refresh_existing(&paths, uid, &sudo, &executable, json_output, cancelled).await
     {
         return outcome;
@@ -433,6 +438,45 @@ pub(crate) async fn run(
         offer_path(paths, cancelled).await;
     }
     Ok(result)
+}
+
+/// A repeated installer command may succeed only for the same complete release and enrollment.
+fn installer_already_joined(
+    paths: &Paths,
+    uid: u32,
+    origin: &str,
+    executable: &Path,
+) -> Result<bool, Failure> {
+    if !exists(&paths.receipt()).map_err(|_| Failure::LocalState)? {
+        return Ok(false);
+    }
+    let matches = || -> io::Result<bool> {
+        let host = read_uninstall_receipt(paths, uid)?;
+        let host = uuid::Uuid::parse_str(&host).map_err(io::Error::other)?;
+        if !checked_uninstall_paths(paths, uid)?.contains(&paths.launch_agent)
+            || macos_helper::registered_uid()? != Some(uid)
+            || !install_check::installed_executable(&paths.binary, uid)
+            || !install_check::installed_executable(Path::new(macos_user_mode::HELPER_BINARY), 0)
+            || !crate::remote::local_enrollment_matches(&paths.data, uid, host, origin)?
+            || !install_check::same_bytes(&paths.binary, executable)
+            || !install_check::same_bytes(Path::new(macos_user_mode::HELPER_BINARY), executable)
+        {
+            return Ok(false);
+        }
+        #[cfg(feature = "desktop")]
+        if let Some(artifacts) = super::macos::desktop_artifacts(executable)? {
+            return Ok(install_check::installed_executable(&paths.desktop_helper, uid)
+                && install_check::same_bytes(&paths.desktop_helper, &artifacts.helper)
+                && install_check::same_tree(&paths.capture_app, &artifacts.app, uid));
+        }
+        Ok(false)
+    };
+
+    if matches().unwrap_or(false) {
+        return Ok(true);
+    }
+    eprintln!("This Mac already has an installation. Manage it before joining again.");
+    Err(Failure::InstallConflict)
 }
 
 /// The optional Local Network prompt follows commit, so cancellation keeps the install.

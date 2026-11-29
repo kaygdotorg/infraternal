@@ -56,6 +56,15 @@ const REQUIRED_LICENSE_FILES = new Set([
   "licenses/libghostty-vt/wuffs-Apache-2.0.txt",
   "licenses/libghostty-vt/wuffs-MIT.txt",
 ]);
+/** All platform payloads needed before the channel can move. */
+const REQUIRED_PAYLOADS = [
+  "VERSION", "MACOS-BUILD", "infraternal", "infraternal-aarch64-darwin",
+  "infraternal-macos-arm64.zip", "infraternal-web.tar", "infraternal-x86_64-musl",
+  "infraternal-aarch64-musl", "infraternal-x86_64-session-musl",
+  "infraternal-aarch64-session-musl", "proxy-traefik-darwin-amd64.json",
+  "proxy-traefik-darwin-arm64.json", "proxy-traefik-linux-amd64.json",
+  "proxy-traefik-linux-arm64.json",
+];
 const enc = new TextEncoder();
 
 export default {
@@ -132,6 +141,15 @@ async function signRelease(env, version) {
   if (!names.length) throw new Refusal("no files in this release");
   const found = new Set(names);
   if ([...REQUIRED_LICENSE_FILES].some((name) => !found.has(name))) throw new Refusal("release is missing required license notices");
+  if (REQUIRED_PAYLOADS.some((name) => !found.has(name))) throw new Refusal("release is missing required payloads");
+  const versionFile = await env.BUILDS.get(prefix + "VERSION");
+  const receiptFile = await env.BUILDS.get(prefix + "MACOS-BUILD");
+  const receipt = (await receiptFile?.text())?.split("\n");
+  if ((await versionFile?.text()) !== version + "\n" ||
+      receipt?.length !== 4 || !/^source [a-f0-9]{40}$/.test(receipt[0]) ||
+      receipt[1] !== "version " + version || receipt[2] !== "notarization Accepted" || receipt[3] !== "") {
+    throw new Refusal("release has no matching notarized macOS receipt");
+  }
   const key = await signingKey(env);
   names.sort();
 
