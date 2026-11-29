@@ -1245,6 +1245,9 @@ fn retire_owned(launch: CompanionLaunch) -> bool {
     retire_child(launch.launcher)
 }
 
+/// Tests for finding and launching the signed capture app: where the bundle is
+/// resolved from, how its launch output is read, and (on macOS) how a launched
+/// companion is tracked and retired.
 #[cfg(test)]
 mod launch_tests {
     #[cfg(target_os = "macos")]
@@ -1274,6 +1277,8 @@ mod launch_tests {
         }
     }
 
+    /// Only an executable inside an `.app` bundle names a capture app; a bare
+    /// binary or a plain folder is refused, so `LaunchServices` always gets a bundle.
     #[test]
     fn companion_launch_requires_the_capture_app_bundle() {
         let root = std::env::temp_dir().join(format!("desktop-launch-test-{}", std::process::id()));
