@@ -410,20 +410,57 @@ pub(crate) async fn serve_stream<H: Send>(
         })
         .ok_or(io::ErrorKind::WouldBlock)?;
     drop(handshake);
-    let code = tokio::select! {
-        biased;
-        code = authority_ends(&mut cut, &authority, &fingerprint, &store) => code,
-        code = wait_replaced => code.unwrap_or(close::UNAVAILABLE),
-        code = async {
-            match mesh {
-                Some(mesh) => mesh.run(authority.host, control, &mut receive).await,
-                None => answer_stream_pings(control, &mut receive).await,
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let work = async {
+        match mesh {
+            Some(mesh) => {
+                mesh.run(authority.host, control, &mut receive, stopped)
+                    .await
             }
-        } => code,
+            None => answer_stream_pings(control, &mut receive, stopped).await,
+        }
     };
+    let ends = async {
+        tokio::select! {
+            biased;
+            code = authority_ends(&mut cut, &authority, &fingerprint, &store) => code,
+            code = wait_replaced => code.unwrap_or(close::UNAVAILABLE),
+        }
+    };
+    let code = close_between_frames(work, ends, stop).await;
     drop(lease);
     send_stream_close(control, code).await;
     Ok(())
+}
+
+/// Run a link's frame loop until it ends by itself or `ends` names why it must stop,
+/// and return the close code.
+///
+/// Abandoning a TLS write halfway retires the whole channel, and the close code
+/// could never follow. So the loop is asked to stop and given the time to finish
+/// the frame it is writing. It starts no further frame.
+pub(crate) async fn close_between_frames(
+    work: impl Future<Output = u32>,
+    ends: impl Future<Output = u32>,
+    stop: tokio::sync::watch::Sender<bool>,
+) -> u32 {
+    tokio::pin!(work);
+    let code = tokio::select! {
+        biased;
+        code = ends => code,
+        code = &mut work => return code,
+    };
+    stop.send_replace(true);
+    // A write that outlasts this has already lost the channel to its own deadline.
+    let _ = tokio::time::timeout(HELLO_DEADLINE, work).await;
+    code
+}
+
+/// Resolve once a frame loop has been told to stop. A loop nobody can stop never is.
+pub(crate) async fn asked_to_stop(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    if stop.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Deliver a terminal status inside the already authenticated stream, even before Hello.
@@ -563,21 +600,33 @@ async fn answer_pings(
     control: &NativeChannel,
     receive: &mut Receive,
 ) -> Option<u32> {
+    // The native link closes through QUIC itself, so its loop is never asked to stop.
+    let (_never, stop) = tokio::sync::watch::channel(false);
     tokio::select! {
         biased;
         _ = connection.closed() => None,
         _ = connection.accept_bi() => Some(close::REFUSED),
         _ = connection.accept_uni() => Some(close::REFUSED),
         _ = connection.read_datagram() => Some(close::REFUSED),
-        code = answer_stream_pings(control, receive) => Some(code),
+        code = answer_stream_pings(control, receive, stop) => Some(code),
     }
 }
 
 /// Refuse every frame except liveness on stream zero, including muxed host lanes.
-async fn answer_stream_pings(control: &impl Channel, receive: &mut Receive) -> u32 {
+/// `stop` ends the loop between frames.
+async fn answer_stream_pings(
+    control: &impl Channel,
+    receive: &mut Receive,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> u32 {
     let mut transmit = Transmit::default();
     loop {
-        let Ok(frame) = receive.next(control).await else {
+        let frame = tokio::select! {
+            biased;
+            () = asked_to_stop(&mut stop) => return close::UNAVAILABLE,
+            frame = receive.next(control) => frame,
+        };
+        let Ok(frame) = frame else {
             return close::REFUSED;
         };
         if frame.stream_id != 0 {

@@ -1,6 +1,6 @@
 //! Run the existing mesh coordinator over a device-only control stream.
 
-use crate::plugins::PluginRuntime;
+use crate::{plugins::PluginRuntime, remote_device_link::asked_to_stop};
 use infraternal_link::device::{DeviceMeshAction, REPLY_DEADLINE, close};
 use infraternal_plugin_api::{
     MAX_ACTION_BYTES, PluginOperation,
@@ -111,11 +111,13 @@ pub(crate) struct DeviceMeshContext {
 
 impl DeviceMeshContext {
     /// Tie the coordinator and its transport to the same admitted link lifetime.
+    /// `stop` ends the transport between frames, so a close can still follow.
     pub(crate) async fn run(
         self,
         device: Uuid,
         transport: &impl Channel,
         receive: &mut infraternal_link::transport::Receive,
+        stop: watch::Receiver<bool>,
     ) -> u32 {
         let (requests, input) = mpsc::channel(1);
         let channel = Arc::new(DeviceChannel {
@@ -127,16 +129,18 @@ impl DeviceMeshContext {
         tokio::select! {
             biased;
             () = self.runtime.run_device_mesh(channel) => close::UNAVAILABLE,
-            code = pump(transport, receive, input) => code,
+            code = pump(transport, receive, input, stop) => code,
         }
     }
 }
 
-/// Read only Pings and replies to the one in-flight coordinator request.
+/// Read only Pings and replies to the one in-flight coordinator request, until
+/// the link fails or `stop` asks for an end between frames.
 async fn pump(
     transport: &impl Channel,
     receive: &mut infraternal_link::transport::Receive,
     mut input: mpsc::Receiver<Request>,
+    mut stop: watch::Receiver<bool>,
 ) -> u32 {
     let mut write = infraternal_link::transport::Transmit::default();
     let mut waiting: Option<Pending> = None;
@@ -145,6 +149,7 @@ async fn pump(
         let deadline = waiting.as_ref().map(|call| call.deadline);
         tokio::select! {
             biased;
+            () = asked_to_stop(&mut stop) => return close::UNAVAILABLE,
             () = expire(deadline) => return close::UNAVAILABLE,
             frame = receive.next(transport) => {
                 let Ok(frame) = frame else { return close::REFUSED };
@@ -192,7 +197,157 @@ async fn expire(deadline: Option<Instant>) {
 /// Verify the device worker's call boundary with no database or sockets.
 #[cfg(test)]
 mod tests {
-    use super::mesh_action;
+    use super::{Channel, Frame, Request, close, mesh_action, mpsc, oneshot, pump, watch};
+    use crate::remote_device_link::{close_between_frames, send_stream_close};
+    use infraternal_link::transport::Receive;
+    use std::{
+        collections::VecDeque,
+        io,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+    use tokio::sync::Notify;
+
+    /// A channel that, like TLS over TCP, is ruined by a write abandoned halfway.
+    #[derive(Default)]
+    struct Fragile {
+        /// Set when a write was dropped before it finished.
+        ruined: AtomicBool,
+        /// Tells the test that the first write has begun.
+        writing: Notify,
+        /// Lets the first write finish.
+        release: Notify,
+        /// Every completed write, in order.
+        sent: Mutex<VecDeque<u8>>,
+        /// Set once the first write has been held.
+        held: AtomicBool,
+    }
+
+    /// Ruins the channel unless the write that owns it completes.
+    struct Abandoned<'a> {
+        /// The channel's flag.
+        ruined: &'a AtomicBool,
+        /// Whether the write finished.
+        complete: bool,
+    }
+
+    impl Drop for Abandoned<'_> {
+        /// A dropped write leaves a partial record behind.
+        fn drop(&mut self) {
+            if !self.complete {
+                self.ruined.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Channel for Fragile {
+        /// The device sends nothing.
+        async fn read(&self, _bytes: &mut [u8]) -> io::Result<usize> {
+            std::future::pending().await
+        }
+
+        /// Hold the first write until released, and refuse a ruined channel.
+        async fn write(&self, bytes: &[u8]) -> io::Result<()> {
+            if self.ruined.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            let mut guard = Abandoned {
+                ruined: &self.ruined,
+                complete: false,
+            };
+            if !self.held.swap(true, Ordering::AcqRel) {
+                self.writing.notify_one();
+                self.release.notified().await;
+            }
+            self.sent
+                .lock()
+                .map_err(|_| io::ErrorKind::Other)?
+                .extend(bytes);
+            guard.complete = true;
+            Ok(())
+        }
+    }
+
+    /// Reads back what the server wrote.
+    struct Replay(Mutex<VecDeque<u8>>);
+
+    impl Channel for Replay {
+        /// Serve the recorded bytes, then end.
+        fn read(&self, bytes: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
+            let count = self.0.lock().map(|mut recorded| {
+                let count = bytes.len().min(recorded.len());
+                for (target, byte) in bytes.iter_mut().zip(recorded.drain(..count)) {
+                    *target = byte;
+                }
+                count
+            });
+            std::future::ready(count.map_err(|_| io::ErrorKind::Other.into()))
+        }
+
+        /// Nothing is written back.
+        fn write(&self, _bytes: &[u8]) -> impl Future<Output = io::Result<()>> + Send {
+            std::future::ready(Err(io::ErrorKind::Unsupported.into()))
+        }
+    }
+
+    /// A revocation that arrives while a policy call is being written still reaches
+    /// the device, after that frame (J1400 P2-2).
+    #[tokio::test]
+    async fn a_revocation_during_a_write_still_sends_its_close() -> io::Result<()> {
+        let channel = Fragile::default();
+        let (requests, input) = mpsc::channel(1);
+        let (stop, stopped) = watch::channel(false);
+        let (revoke, revoked) = oneshot::channel::<()>();
+        let link = async {
+            let mut receive = Receive::default();
+            let code = close_between_frames(
+                pump(&channel, &mut receive, input, stopped),
+                async {
+                    let _ = revoked.await;
+                    close::REVOKED
+                },
+                stop,
+            )
+            .await;
+            send_stream_close(&channel, code).await;
+        };
+        let coordinator = async {
+            let (result, _wait) = oneshot::channel();
+            let request = Request {
+                action: "mesh.configure",
+                input: b"{}".to_vec(),
+                result,
+            };
+            assert!(requests.send(request).await.is_ok());
+            channel.writing.notified().await;
+            assert!(revoke.send(()).is_ok());
+            // Let the link see the revocation while its write is still pending.
+            tokio::task::yield_now().await;
+            channel.release.notify_one();
+        };
+        tokio::join!(link, coordinator);
+        let sent = channel
+            .sent
+            .into_inner()
+            .map_err(|_| io::ErrorKind::Other)?;
+        let replay = Replay(Mutex::new(sent));
+        let mut receive = Receive::default();
+        assert!(matches!(
+            receive.next(&replay).await?.frame,
+            Frame::Call { call_id: 1, .. }
+        ));
+        let last = receive.next(&replay).await;
+        assert!(
+            matches!(
+                last.map(|reply| reply.frame),
+                Ok(Frame::Close { code, .. }) if u32::from(code) == close::REVOKED
+            ),
+            "the revocation close never arrived"
+        );
+        Ok(())
+    }
 
     /// Coordinator probes work without admitting generic host or router actions.
     #[test]
