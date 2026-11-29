@@ -78,7 +78,7 @@ use crate::{
 };
 use bytes::{BufMut, BytesMut};
 use gotatun::x25519::{PublicKey as X25519PublicKey, StaticSecret};
-use infraternal_mesh::path_choice::{Path, Samples, Selector, band, first_choice};
+use infraternal_mesh::path_choice::{Path, Samples, Selector, band, first_choice, inside_band};
 #[cfg(target_os = "linux")]
 use infraternal_plugin_relay::probe::{self, ProbeKey};
 use infraternal_plugin_relay::{
@@ -539,7 +539,9 @@ struct PeerState {
     requested: Vec<bool>,
     /// TCP slots mapped to their preferred QUIC sibling.
     standby_for: Arc<[Option<usize>]>,
-    /// QUIC that missed an answer. Prefer its TCP sibling until QUIC measures a sustained win.
+    /// QUIC that missed an answer. Its TCP sibling carries the pair until QUIC wins it back
+    /// (see [`PeerState::reclaim_quic`]) or the QUIC link is replaced (see
+    /// [`PeerState::link_changed`]).
     failed_quic: Option<usize>,
     /// The relay index and link id the data path uses.
     active: Option<(usize, LinkId)>,
@@ -757,6 +759,11 @@ impl PeerState {
 
     /// Record that relay `index`'s link changed: its samples and probe described the old one.
     fn link_changed(&mut self, index: usize) {
+        // A replaced or lost QUIC link is not the one that missed a probe. Its successor
+        // starts fresh, so the transport order (QUIC before TCP) applies again (J1399 P1-3).
+        if self.failed_quic == Some(index) {
+            self.failed_quic = None;
+        }
         self.cancel_standby_deadline(index);
         if let Some(primary) = self.standby_for.get(index).copied().flatten() {
             // The QUIC probe was sent with a different standby state.
@@ -790,9 +797,41 @@ impl PeerState {
             .min_by_key(|&(index, _)| (self.rtt[index].median().unwrap_or(Duration::MAX), index))
     }
 
+    /// Move a pair back from the TCP standby to the QUIC link that failed over to it, once
+    /// QUIC answers steadily again. The rule is the one the direct path gets against a relay
+    /// ([`inside_band`]): after [`DWELL`](infraternal_mesh::path_choice::DWELL), a sustained
+    /// QUIC window no slower than TCP's by more than the band wins. Without this, the usual
+    /// "faster by the margin" rule kept equal-RTT pairs on TCP for good after one missed probe
+    /// (J1399 P1-3). Lost probes are recorded as [`PROBE_LOST`] samples, so a QUIC link that
+    /// is still broken never qualifies. Returns `true` when `active` moved.
+    fn reclaim_quic(&mut self, now: Duration) -> bool {
+        let Some(quic) = self.failed_quic else {
+            return false;
+        };
+        let Some((standby, _)) = self.active else {
+            return false;
+        };
+        if self.standby_for.get(standby).copied().flatten() != Some(quic)
+            || !self.selector.dwell_over(now)
+            || !inside_band(&self.rtt[quic], &self.rtt[standby], now)
+        {
+            return false;
+        }
+        let Some(id) = self.links[quic] else {
+            return false;
+        };
+        self.failed_quic = None;
+        self.active = Some((quic, id));
+        self.selector.install(Some(Path::Relay(quic)), now);
+        true
+    }
+
     /// Ask the measured rule whether a faster link should carry the pair, and move `active`
     /// there if so. The caller holds the state lock and publishes when this returns `true`.
     fn choose(&mut self, now: Duration) -> bool {
+        if self.reclaim_quic(now) {
+            return true;
+        }
         let mut candidates: Vec<(Path, &Samples)> = self
             .rtt
             .iter()
@@ -1708,7 +1747,10 @@ fn probe_round(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         let fast = state
             .active
             .and_then(|(slot, _)| state.tcp_link(slot).map(|_| slot));
-        let interval = if fast.is_some() {
+        // A pair on the TCP standby after a QUIC failure keeps probing at one round per
+        // second, so the QUIC window refills within seconds and can win the pair back
+        // (J1399 P1-3). Rounds still ride on traffic, so an idle pair stays silent (D81).
+        let interval = if fast.is_some() || state.failed_quic.is_some() {
             PROBE_INTERVAL
         } else {
             state.round_interval(now)
@@ -2529,7 +2571,7 @@ mod tests {
     //! The relay trigger, link probes, link choice and loopback socket. The full data path runs
     //! in the namespace proof and `examples/relay_echo.rs`.
     use super::{
-        LinkId, PING, PONG, PROBE_LEN, PeerState, RelayMtuTracker, SWITCH_TO_STANDBY,
+        LinkId, PING, PONG, PROBE_LEN, PROBE_LOST, PeerState, RelayMtuTracker, SWITCH_TO_STANDBY,
         direct_failed, parse_probe, probe_frame, wire,
     };
     use infraternal_mesh::path_choice::Path;
@@ -2633,6 +2675,85 @@ mod tests {
         }
         assert!(state.choose(Duration::from_secs(15)));
         assert_eq!(state.active, Some((0, LinkId(1))));
+    }
+
+    /// A pair that failed over to its TCP standby with QUIC still linked: the active link is
+    /// the standby, QUIC is marked failed and its samples are gone.
+    fn failed_over_at(now: Duration) -> PeerState {
+        let mut state = PeerState::new(2);
+        state.standby_for = [None, Some(0)].into();
+        state.links = vec![Some(LinkId(1)), Some(LinkId(2))];
+        state.active = Some((0, LinkId(1)));
+        state.selector.start(Some(Path::Relay(0)));
+        assert!(state.use_tcp(0, now));
+        assert_eq!(state.failed_quic, Some(0));
+        state
+    }
+
+    /// One missed probe must not keep an equal-RTT pair on TCP for good (J1399 P1-3).
+    ///
+    /// The reviewer's reproducer showed 60 s of equal samples (34 ms QUIC, 35 ms TCP) without
+    /// a failback on 42e033909. QUIC now wins its pair back once the dwell has passed and its
+    /// window is sustained, and nothing moves before the dwell.
+    #[test]
+    fn quic_reclaims_its_tcp_standby_after_the_dwell_at_equal_rtt() {
+        let mut state = failed_over_at(Duration::from_secs(5));
+        let mut moved = None;
+        for second in 6..=65 {
+            let now = Duration::from_secs(second);
+            state.rtt[0].record(now, Duration::from_millis(35));
+            state.rtt[1].record(now, Duration::from_millis(34));
+            if state.choose(now) {
+                moved = Some(second);
+                break;
+            }
+        }
+        assert_eq!(
+            moved,
+            Some(15),
+            "QUIC must reclaim once the 10 s dwell has passed"
+        );
+        assert_eq!(state.active, Some((0, LinkId(1))));
+        assert_eq!(state.failed_quic, None);
+        assert!(!state.eligible(1), "the standby is a standby again");
+    }
+
+    /// A QUIC link that is still broken (lost probes count as 2 s samples) never reclaims.
+    #[test]
+    fn a_still_broken_quic_link_does_not_reclaim() {
+        let mut state = failed_over_at(Duration::from_secs(5));
+        for second in 6..=65 {
+            let now = Duration::from_secs(second);
+            state.rtt[0].record(now, PROBE_LOST);
+            state.rtt[1].record(now, Duration::from_millis(34));
+            assert!(
+                !state.choose(now),
+                "a broken QUIC link reclaimed at second {second}"
+            );
+        }
+        assert_eq!(state.active, Some((1, LinkId(2))));
+    }
+
+    /// A replaced QUIC link starts fresh: its failure mark is cleared, so the transport order
+    /// applies again as soon as it links (J1399 P1-3).
+    #[test]
+    fn a_new_quic_link_clears_the_failure_mark() {
+        let mut state = failed_over_at(Duration::from_secs(5));
+        state.link_changed(0);
+        state.links[0] = None;
+        assert_eq!(state.failed_quic, None);
+        assert_eq!(
+            state.best_link(),
+            Some((1, LinkId(2))),
+            "TCP carries while QUIC is gone"
+        );
+        state.link_changed(0);
+        state.links[0] = Some(LinkId(3));
+        assert_eq!(
+            state.best_link(),
+            Some((0, LinkId(3))),
+            "the new QUIC link is preferred"
+        );
     }
 
     /// A pair with one relay link and a direct path, driven second by second as the probe
