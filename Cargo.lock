@@ -2607,6 +2607,7 @@ dependencies = [
  "infraternal-sign-in",
  "nix 0.32.0",
  "openssl",
+ "qrcodegen",
  "quinn",
  "rand 0.10.4",
  "ring",

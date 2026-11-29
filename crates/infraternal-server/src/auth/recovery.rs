@@ -539,7 +539,7 @@ async fn verify_credential(
     // work. A conditional second query would expose a different denial path,
     // especially when global KDF admission is exhausted. No metadata is published.
     let (known, stored, version): (bool, String, i64) = sqlx::query_as(
-        "SELECT candidate.id IS NOT NULL,COALESCE(candidate.recovery_hash,owner.recovery_hash),COALESCE(candidate.recovery_version,owner.recovery_version) FROM users AS owner LEFT JOIN users AS candidate ON candidate.id=? WHERE owner.owner=1",
+        "SELECT candidate.id IS NOT NULL,COALESCE(candidate.recovery_hash,owner.recovery_hash),COALESCE(candidate.recovery_version,owner.recovery_version) FROM users AS owner LEFT JOIN users AS candidate ON candidate.id=? AND candidate.removed_at IS NULL WHERE owner.owner=1",
     ).bind(user).fetch_optional(&auth.pool).await?.ok_or(Error::Denied)?;
     match credential {
         #[cfg(test)]

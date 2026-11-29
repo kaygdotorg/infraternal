@@ -3897,6 +3897,8 @@ mod admin_window_tests;
 mod api_expiry;
 #[path = "key_lifetime_tests.rs"]
 mod key_lifetime_tests;
+#[path = "people_tests.rs"]
+mod people_tests;
 
 #[path = "device_pending_tests.rs"]
 mod device_pending;

@@ -1,0 +1,372 @@
+//! Exercise Community invite transactions with the existing software passkey fixture.
+use super::*;
+use crate::auth::people::Role;
+
+/// Read the public token as an invitee would, from the fragment rather than the URL path.
+fn invite_secret(link: &Value) -> &str {
+    str_field(link, "link").split_once("#invite=").unwrap().1
+}
+
+/// Use a new authenticator and browser-made key envelopes to finish one enrollment.
+async fn enroll_member(auth: &Auth, start: &Value) -> Result<String> {
+    let device = Software::new();
+    let user = str_field(start, "user_id");
+    let dek = rand::random::<[u8; 32]>();
+    let words = bip39::Mnemonic::generate(bip39::WordCount::Words24)
+        .unwrap()
+        .to_string();
+    auth.registration_finish_with_verifier(
+        str_field(start, "ceremony"),
+        device.registration(start, ORIGIN, true),
+        browser_wrap(&device.prf(start), &dek, user, "passkey"),
+        Some(browser_wrap(
+            &recovery_material(&words, "wrap"),
+            &dek,
+            user,
+            "recovery",
+        )),
+        Some(recovery_verifier(&words)),
+        NOW,
+    )
+    .await
+}
+
+/// An owner tap for one username and role cannot create a different invite.
+#[tokio::test]
+async fn people_invite_is_bound_to_name_and_role() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"asha","role":"member"}),
+        NOW,
+    )
+    .await;
+    for result in [
+        f.auth
+            .create_people_invite(&f.session, "asha", Role::Admin, NOW)
+            .await,
+        f.auth
+            .create_people_invite(&f.session, "ravi", Role::Member, NOW)
+            .await,
+    ] {
+        assert!(matches!(result, Err(Error::Denied)));
+    }
+    f.auth
+        .create_people_invite(&f.session, "asha", Role::Member, NOW)
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.auth
+            .create_people_invite(&f.session, "asha", Role::Member, NOW)
+            .await,
+        Err(Error::Denied)
+    ));
+}
+
+/// Two ceremonies can start, but just one can turn the reservation into an account.
+#[tokio::test]
+async fn people_invite_registers_one_private_account() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"asha","role":"member"}),
+        NOW,
+    )
+    .await;
+    let link = serde_json::to_value(
+        f.auth
+            .create_people_invite(&f.session, "asha", Role::Member, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let secret = invite_secret(&link);
+    let a = f
+        .auth
+        .people_invite_start(secret, Some("Asha Verma"), NOW)
+        .await
+        .unwrap();
+    let b = f
+        .auth
+        .people_invite_start(secret, Some("Other Name"), NOW)
+        .await
+        .unwrap();
+    let session = enroll_member(&f.auth, &a).await.unwrap();
+    assert!(matches!(
+        enroll_member(&f.auth, &b).await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        f.auth.people_invite_preview(secret, NOW).await,
+        Err(Error::Denied)
+    ));
+    let member = f.auth.session(&session, NOW).await.unwrap();
+    assert_eq!(member.username, "asha");
+    assert_eq!(member.display_name, "Asha Verma");
+    assert!(matches!(
+        f.auth.people_list(&session, NOW).await,
+        Err(Error::Denied)
+    ));
+    let member_wraps = f.auth.wraps(&session, NOW).await.unwrap();
+    let owner_wraps = f.auth.wraps(&f.session, NOW).await.unwrap();
+    assert_ne!(member_wraps, owner_wraps);
+    assert_eq!(member_wraps.as_array().unwrap().len(), 2);
+    assert_eq!(owner_wraps.as_array().unwrap().len(), 2);
+}
+
+/// The fifth invite takes the last place. Cancellation releases it and kills that link.
+#[tokio::test]
+async fn people_open_invites_hold_places() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let mut saved = None;
+    for username in ["asha", "ravi", "nina", "lea", "jo"] {
+        bind_tap(
+            &f.auth,
+            &f.session,
+            json!({"kind":"people.invite","username":username,"role":"member"}),
+            NOW,
+        )
+        .await;
+        saved = Some(
+            serde_json::to_value(
+                f.auth
+                    .create_people_invite(&f.session, username, Role::Member, NOW)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"sam","role":"member"}),
+        NOW,
+    )
+    .await;
+    assert!(matches!(
+        f.auth
+            .create_people_invite(&f.session, "sam", Role::Member, NOW)
+            .await,
+        Err(Error::PeopleFull)
+    ));
+    let last = saved.unwrap();
+    let id = str_field(&last, "id");
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite.cancel","id":id}),
+        NOW,
+    )
+    .await;
+    f.auth
+        .cancel_people_invite(&f.session, id.to_owned(), NOW)
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.auth
+            .people_invite_preview(invite_secret(&last), NOW)
+            .await,
+        Err(Error::Denied)
+    ));
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"sam","role":"member"}),
+        NOW,
+    )
+    .await;
+    f.auth
+        .create_people_invite(&f.session, "sam", Role::Member, NOW)
+        .await
+        .unwrap();
+}
+
+/// A replacement keeps the seat and invalidates a ceremony started with the old link.
+#[tokio::test]
+async fn people_rotating_an_invite_invalidates_the_old_ceremony() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"asha","role":"member"}),
+        NOW,
+    )
+    .await;
+    let invite = serde_json::to_value(
+        f.auth
+            .create_people_invite(&f.session, "asha", Role::Member, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let old = f
+        .auth
+        .people_invite_start(invite_secret(&invite), None, NOW)
+        .await
+        .unwrap();
+    let id = str_field(&invite, "id");
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite.rotate","id":id}),
+        NOW,
+    )
+    .await;
+    let new = serde_json::to_value(
+        f.auth
+            .rotate_people_invite(&f.session, id.to_owned(), NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(new["id"], invite["id"]);
+    assert_ne!(invite_secret(&new), invite_secret(&invite));
+    assert!(matches!(
+        enroll_member(&f.auth, &old).await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        f.auth
+            .people_invite_preview(invite_secret(&new), NOW + DAY)
+            .await,
+        Err(Error::Denied)
+    ));
+}
+
+/// The current role is checked in the mutation transaction, and an admin cannot demote the owner.
+#[tokio::test]
+async fn people_role_changes_preserve_the_owner() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"asha","role":"admin"}),
+        NOW,
+    )
+    .await;
+    let invite = serde_json::to_value(
+        f.auth
+            .create_people_invite(&f.session, "asha", Role::Admin, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let start = f
+        .auth
+        .people_invite_start(invite_secret(&invite), None, NOW)
+        .await
+        .unwrap();
+    let admin = enroll_member(&f.auth, &start).await.unwrap();
+    assert!(f.auth.people_list(&admin, NOW).await.is_ok());
+    bind_tap(
+        &f.auth,
+        &admin,
+        json!({"kind":"people.role","id":f.user,"role":"member"}),
+        NOW,
+    )
+    .await;
+    assert!(matches!(
+        f.auth
+            .set_person_role(&admin, f.user.clone(), Role::Member, NOW)
+            .await,
+        Err(Error::Denied)
+    ));
+    let id = str_field(&start, "user_id");
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.role","id":id,"role":"member"}),
+        NOW,
+    )
+    .await;
+    f.auth
+        .set_person_role(&f.session, id.to_owned(), Role::Member, NOW)
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.auth.people_list(&admin, NOW).await,
+        Err(Error::Denied)
+    ));
+}
+
+/// Removal tears down account authority, publishes its wake and frees the username.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn people_removal_only_revokes_the_target_account() {
+    use crate::auth::people_removal::PeopleRemoval;
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"asha","role":"member"}),
+        NOW,
+    )
+    .await;
+    let invite = serde_json::to_value(
+        f.auth
+            .create_people_invite(&f.session, "asha", Role::Member, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let start = f
+        .auth
+        .people_invite_start(invite_secret(&invite), None, NOW)
+        .await
+        .unwrap();
+    let member = enroll_member(&f.auth, &start).await.unwrap();
+    let account = str_field(&start, "user_id");
+    let mut wake = f.auth.revocation_events(account);
+    let owner_wake = f.auth.revocation_events(&f.user);
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let service = PeopleRemoval::new(
+        crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
+        EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::from_source(None),
+    );
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.remove","id":account}),
+        NOW,
+    )
+    .await;
+    service
+        .remove(&f.auth, &f.session, account.to_owned(), NOW)
+        .await
+        .unwrap();
+    assert!(wake.has_changed().unwrap());
+    wake.borrow_and_update();
+    assert!(!owner_wake.has_changed().unwrap());
+    assert!(matches!(
+        f.auth.session(&member, NOW).await,
+        Err(Error::Denied)
+    ));
+    assert!(f.auth.session(&f.session, NOW).await.is_ok());
+    let credentials: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM passkeys WHERE user_id=?")
+        .bind(account)
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(credentials, 0);
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"asha","role":"member"}),
+        NOW,
+    )
+    .await;
+    f.auth
+        .create_people_invite(&f.session, "asha", Role::Member, NOW)
+        .await
+        .unwrap();
+}

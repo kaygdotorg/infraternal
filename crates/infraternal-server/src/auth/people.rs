@@ -1,0 +1,399 @@
+//! Community seat reservations and the authority to redeem them (#643).
+use super::{Auth, Authority, DAY, Error, Registration, Result, TapAction, Value, hash, random};
+use qrcodegen::{QrCode, QrCodeEcc};
+use serde::{Deserialize, Serialize};
+use sqlx::{Sqlite, Transaction};
+use uuid::Uuid;
+
+/// The owner and up to five other people can be active in Community.
+const COMMUNITY_PLACES: i64 = 6;
+
+/// An invitation can grant one of these two roles. Ownership is never granted by a link.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Role {
+    #[default]
+    Member,
+    Admin,
+}
+
+impl Role {
+    /// Return the stable wire name used in a passkey action digest.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Admin => "admin",
+        }
+    }
+
+    /// Return the administrator flag stored alongside the immutable owner flag.
+    fn admin(self) -> bool {
+        matches!(self, Self::Admin)
+    }
+}
+
+/// Information an invited person can see with a live link.
+#[derive(Serialize, sqlx::FromRow)]
+pub(super) struct InvitePreview {
+    id: String,
+    username: String,
+    inviter: String,
+    admin: bool,
+    expires: i64,
+}
+
+/// The response that presents a new link once to the person who requested it.
+#[derive(Serialize)]
+pub(super) struct NewInvite {
+    id: String,
+    expires: i64,
+    link: String,
+    qr: Vec<String>,
+}
+
+/// Public labels and role flags for one account in the admin-only roster.
+#[derive(Serialize, sqlx::FromRow)]
+struct Person {
+    id: String,
+    username: String,
+    display_name: String,
+    owner: bool,
+    admin: bool,
+}
+
+/// A reservation shown to administrators without its secret.
+#[derive(Serialize, sqlx::FromRow)]
+struct OpenInvite {
+    id: String,
+    username: String,
+    admin: bool,
+    expires: i64,
+}
+
+impl Auth {
+    /// Identify invite signup before the HTTP adapter publishes a new session cookie.
+    pub(super) async fn invite_ceremony(&self, ceremony: &str) -> bool {
+        self.pending
+            .lock()
+            .await
+            .registrations
+            .get(ceremony)
+            .is_some_and(|entry| matches!(entry.authority, Authority::Invite(_)))
+    }
+
+    /// Read the roster and live reservations under the snapshot that proved the session's role.
+    pub(super) async fn people_list(&self, token: &str, now: i64) -> Result<Value> {
+        let mut tx = self.pool.begin().await?;
+        let caller: String = sqlx::query_scalar(
+            "SELECT u.id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.unlocked=1 AND s.expires>MAX(?,unixepoch()) AND (u.owner=1 OR u.admin=1)",
+        )
+        .bind(hash(token))
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Denied)?;
+        let roster = roster_in(&mut tx, &caller, now).await?;
+        tx.commit().await?;
+        Ok(roster)
+    }
+
+    /// Use the roster snapshot for an API key already checked for the People scope.
+    #[cfg(feature = "remote")]
+    pub(crate) async fn people_list_for_key(&self, caller: &str, now: i64) -> Result<Value> {
+        let mut tx = self.pool.begin().await?;
+        let admin: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1) AND removed_at IS NULL)")
+            .bind(caller)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !admin {
+            return Err(Error::Denied);
+        }
+        let roster = roster_in(&mut tx, caller, now).await?;
+        tx.commit().await?;
+        Ok(roster)
+    }
+}
+
+/// Read only labels, roles and reservation expiry inside the authority snapshot.
+async fn roster_in(tx: &mut Transaction<'_, Sqlite>, caller: &str, now: i64) -> Result<Value> {
+    let people: Vec<Person> = sqlx::query_as(
+            "SELECT id,username,display_name,owner,admin FROM users WHERE removed_at IS NULL ORDER BY owner DESC,joined_at,id",
+        )
+        .fetch_all(&mut **tx)
+        .await?;
+    let invites: Vec<OpenInvite> = sqlx::query_as(
+            "SELECT id,username,admin,expires FROM people_invites WHERE expires>MAX(?,unixepoch()) ORDER BY expires,id",
+        )
+        .bind(now)
+        .fetch_all(&mut **tx)
+        .await?;
+    Ok(
+        serde_json::json!({"caller":caller,"people":people,"invites":invites,"max":COMMUNITY_PLACES}),
+    )
+}
+
+impl Auth {
+    /// Set the role while preserving the first account's owner rights.
+    pub(super) async fn set_person_role(
+        &self,
+        token: &str,
+        id: String,
+        role: Role,
+        now: i64,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let action = TapAction::SetPersonRole {
+            id: id.clone(),
+            role,
+        };
+        let actor = spend_admin_tap(&mut tx, &hash(token), &action, now).await?;
+        let updated = sqlx::query(
+            "UPDATE users SET admin=? WHERE id=? AND owner=0 AND removed_at IS NULL AND id<>?",
+        )
+        .bind(role.admin())
+        .bind(id)
+        .bind(actor)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if updated != 1 {
+            return Err(Error::Denied);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Reserve one place and mint a single-use link after an action-specific administrator tap.
+    pub(super) async fn create_people_invite(
+        &self,
+        token: &str,
+        username: &str,
+        role: Role,
+        now: i64,
+    ) -> Result<NewInvite> {
+        if !super::setup::valid_new_username(username) {
+            return Err(Error::Invalid);
+        }
+        let session = hash(token);
+        let action = TapAction::InvitePerson {
+            username: username.to_owned(),
+            role,
+        };
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let inviter = spend_admin_tap(&mut tx, &session, &action, now).await?;
+        sqlx::query("DELETE FROM people_invites WHERE expires<=MAX(?,unixepoch())")
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        let used = places_used(&mut tx, now).await?;
+        if used >= COMMUNITY_PLACES {
+            return Err(Error::PeopleFull);
+        }
+        let name_taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE username=? UNION ALL SELECT 1 FROM people_invites WHERE username=?)",
+        )
+        .bind(username)
+        .bind(username)
+        .fetch_one(&mut *tx)
+        .await?;
+        if name_taken {
+            return Err(Error::Conflict);
+        }
+        let id = Uuid::new_v4().to_string();
+        let secret = random();
+        let expires: i64 = sqlx::query_scalar(
+            "INSERT INTO people_invites(id,username,token_hash,inviter,admin,expires)              VALUES (?,?,?,?,?,MAX(?,unixepoch())+?) RETURNING expires",
+        )
+        .bind(&id)
+        .bind(username)
+        .bind(hash(&secret))
+        .bind(inviter)
+        .bind(role.admin())
+        .bind(now)
+        .bind(DAY)
+        .fetch_one(&mut *tx)
+        .await?;
+        let invite = self.people_invite_link(id, expires, &secret)?;
+        tx.commit().await?;
+        Ok(invite)
+    }
+
+    /// Rotate a live link without changing its username or role.
+    pub(super) async fn rotate_people_invite(
+        &self,
+        token: &str,
+        id: String,
+        now: i64,
+    ) -> Result<NewInvite> {
+        let secret = random();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let action = TapAction::RotatePeopleInvite { id: id.clone() };
+        spend_admin_tap(&mut tx, &hash(token), &action, now).await?;
+        let expires: i64 = sqlx::query_scalar(
+            "UPDATE people_invites SET token_hash=?, expires=MAX(?,unixepoch())+?              WHERE id=? AND expires>MAX(?,unixepoch()) RETURNING expires",
+        )
+        .bind(hash(&secret))
+        .bind(now)
+        .bind(DAY)
+        .bind(&id)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Denied)?;
+        let invite = self.people_invite_link(id, expires, &secret)?;
+        tx.commit().await?;
+        Ok(invite)
+    }
+
+    /// Free a reserved place and invalidate all pending ceremonies for that link.
+    pub(super) async fn cancel_people_invite(
+        &self,
+        token: &str,
+        id: String,
+        now: i64,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let action = TapAction::CancelPeopleInvite { id: id.clone() };
+        spend_admin_tap(&mut tx, &hash(token), &action, now).await?;
+        let removed =
+            sqlx::query("DELETE FROM people_invites WHERE id=? AND expires>MAX(?,unixepoch())")
+                .bind(id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        if removed != 1 {
+            return Err(Error::Denied);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Read the link without spending it, so a preview or a cancelled tap leaves it usable.
+    pub(super) async fn people_invite_preview(
+        &self,
+        secret: &str,
+        now: i64,
+    ) -> Result<InvitePreview> {
+        super::crypto::valid_secret(secret)?;
+        sqlx::query_as(
+            "SELECT i.id,i.username,u.display_name AS inviter,i.admin,i.expires              FROM people_invites i JOIN users u ON u.id=i.inviter              WHERE i.token_hash=? AND i.expires>MAX(?,unixepoch())",
+        )
+        .bind(hash(secret))
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::Denied)
+    }
+
+    /// Begin passkey registration with the invite's stable account ID and username.
+    pub(super) async fn people_invite_start(
+        &self,
+        secret: &str,
+        display_name: Option<&str>,
+        now: i64,
+    ) -> Result<Value> {
+        let invite = self.people_invite_preview(secret, now).await?;
+        let display_name = display_name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(&invite.username);
+        self.registration(
+            invite.id,
+            &invite.username,
+            display_name,
+            Authority::Invite(hash(secret)),
+            true,
+            now,
+        )
+        .await
+    }
+
+    /// Construct the public link with the capability in the browser-only fragment.
+    fn people_invite_link(&self, id: String, expires: i64, secret: &str) -> Result<NewInvite> {
+        let link = format!("{}/#invite={secret}", self.origin());
+        // Use the same encoder as the CLI's device approval links. The UI renders
+        // the modules locally and adds the quiet zone without sending the link anywhere.
+        let code = QrCode::encode_text(&link, QrCodeEcc::Low).map_err(|_| Error::Invalid)?;
+        let qr = (0..code.size())
+            .map(|y| {
+                (0..code.size())
+                    .map(|x| if code.get_module(x, y) { '1' } else { '0' })
+                    .collect()
+            })
+            .collect();
+        Ok(NewInvite {
+            id,
+            expires,
+            link,
+            qr,
+        })
+    }
+}
+
+/// Count both live accounts and reservations under the same writer lock.
+async fn places_used(tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM users WHERE removed_at IS NULL)+(SELECT COUNT(*) FROM people_invites WHERE expires>MAX(?,unixepoch()))",
+    )
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// Check the operative role in the transaction that spends the action's proof.
+pub(super) async fn spend_admin_tap(
+    tx: &mut Transaction<'_, Sqlite>,
+    session: &str,
+    action: &TapAction,
+    now: i64,
+) -> Result<String> {
+    let user = sqlx::query_scalar(
+        "SELECT u.id FROM sessions s JOIN users u ON u.id=s.user_id          WHERE s.token_hash=? AND (u.owner=1 OR u.admin=1)",
+    )
+    .bind(session)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::Denied)?;
+    super::require_tap_tx(tx, session, &user, action, now).await?;
+    Ok(user)
+}
+
+/// Exchange a reservation for a user inside the passkey and recovery envelope write.
+pub(super) async fn redeem(
+    tx: &mut Transaction<'_, Sqlite>,
+    registration: &Registration,
+    token: &str,
+    version: i64,
+    now: i64,
+) -> Result<()> {
+    if places_used(tx, now).await? > COMMUNITY_PLACES {
+        return Err(Error::PeopleFull);
+    }
+    let admin: bool = sqlx::query_scalar(
+        "DELETE FROM people_invites WHERE id=? AND username=? AND token_hash=?          AND expires>MAX(?,unixepoch()) AND ?>MAX(?,unixepoch()) RETURNING admin",
+    )
+    .bind(&registration.user)
+    .bind(&registration.username)
+    .bind(token)
+    .bind(now)
+    .bind(registration.expires)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::Denied)?;
+    sqlx::query(
+        "INSERT INTO users(id,name,owner,recovery_hash,username,display_name,         recovery_version,recovery_wrap_version,admin,joined_at) VALUES (?,?,0,?,?,?,?,?,?,?)",
+    )
+    .bind(&registration.user)
+    .bind(&registration.display_name)
+    .bind(registration.recovery_hash.as_ref().ok_or(Error::Invalid)?)
+    .bind(&registration.username)
+    .bind(&registration.display_name)
+    .bind(version)
+    .bind(version)
+    .bind(admin)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}

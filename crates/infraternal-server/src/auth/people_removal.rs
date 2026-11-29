@@ -1,0 +1,261 @@
+//! Retire an account and deliver only its login cleanup on shared machines (#643, D398).
+use super::{Auth, Error, Result, TapAction, hash, people::spend_admin_tap};
+use crate::{
+    access_report::{AccessReport, Reason},
+    embedded::EmbeddedAgent,
+    enrollment::EnrollmentStore,
+    remote_runtime::RemoteHosts,
+};
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use uuid::Uuid;
+
+/// Runtime actors used by the durable account removal outbox.
+#[derive(Clone)]
+pub(super) struct PeopleRemoval(Arc<Delivery>);
+
+/// Only the router owns this delivery state. The worker holds it across one delivery.
+struct Delivery {
+    store: EnrollmentStore,
+    embedded: EmbeddedAgent,
+    hosts: RemoteHosts,
+    changed: Arc<tokio::sync::Notify>,
+}
+
+/// One machine that must revoke a removed person's existing logins.
+#[derive(sqlx::FromRow)]
+struct Pending {
+    person: String,
+    host: Vec<u8>,
+}
+
+impl PeopleRemoval {
+    /// Start one bounded dispatcher for existing and new cleanup work.
+    pub(super) fn new(store: EnrollmentStore, embedded: EmbeddedAgent, hosts: RemoteHosts) -> Self {
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let state = Arc::new(Delivery {
+            store,
+            embedded,
+            hosts,
+            changed: changed.clone(),
+        });
+        let weak = Arc::downgrade(&state);
+        tokio::spawn(async move {
+            loop {
+                let Some(state) = weak.upgrade() else { return };
+                let more = state.deliver_one().await.unwrap_or(false);
+                drop(state);
+                if !more {
+                    // An offline host has no event in this task. Check slowly
+                    // for its return and wake early on a new account removal.
+                    tokio::select! {
+                        () = changed.notified() => {}
+                        () = tokio::time::sleep(Duration::from_secs(15)) => {}
+                    }
+                }
+            }
+        });
+        Self(state)
+    }
+
+    /// Erase live authority and record all outstanding host effects in one transaction.
+    pub(super) async fn remove(
+        &self,
+        auth: &Auth,
+        token: &str,
+        target: String,
+        now: i64,
+    ) -> Result<Value> {
+        let mut tx = auth.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let user = Uuid::parse_str(&target).map_err(|_| Error::Invalid)?;
+        let action = TapAction::RemovePerson { id: target.clone() };
+        let actor = spend_admin_tap(&mut tx, &hash(token), &action, now).await?;
+        let changed = sqlx::query(
+            "UPDATE users SET admin=0, recovery_hash='', removed_at=MAX(?,unixepoch()), username='!'||id \
+             WHERE id=? AND owner=0 AND id<>? AND removed_at IS NULL",
+        )
+        .bind(now)
+        .bind(&target)
+        .bind(&actor)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed != 1 {
+            return Err(Error::Denied);
+        }
+
+        // Capture the hosts reached by terminals before marking those rows
+        // closed. Include issued SSH certificates even with no terminal row.
+        sqlx::query(
+            "INSERT OR IGNORE INTO people_login_cleanup(person,host) \
+             SELECT ?,COALESCE(t.remote_host_id,X'') FROM terminal_sessions t \
+             WHERE t.user_id=? AND (t.remote_host_id IS NULL OR NOT EXISTS( \
+                SELECT 1 FROM remote_hosts h WHERE h.id=t.remote_host_id AND (h.owner_id=? OR h.revoked_at IS NOT NULL))) \
+             UNION SELECT ?,h.id FROM mesh_ssh_certificates c JOIN remote_hosts h \
+             ON replace(c.host,'-','')=lower(hex(h.id)) WHERE c.person=? AND h.owner_id<>? AND h.revoked_at IS NULL \
+             UNION SELECT ?,X'' FROM mesh_ssh_certificates WHERE person=? AND host='server'",
+        )
+        .bind(&target).bind(&target).bind(&target).bind(&target)
+        .bind(&target).bind(&target).bind(&target).bind(&target)
+        .execute(&mut *tx).await?;
+        let sessions = sqlx::query("UPDATE terminal_sessions SET closed_at=MAX(?,unixepoch()) WHERE user_id=? AND closed_at IS NULL")
+            .bind(now).bind(&target).execute(&mut *tx).await?.rows_affected();
+
+        erase_credentials(&mut tx, &target).await?;
+        let owned: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT id FROM remote_hosts WHERE owner_id=? AND revoked_at IS NULL AND NOT EXISTS( \
+             SELECT 1 FROM remote_login_cleanup r WHERE r.host_id=remote_hosts.id AND r.confirmed=0) ORDER BY id",
+        )
+        .bind(&target).fetch_all(&mut *tx).await?;
+        let mut fences = Vec::with_capacity(owned.len());
+        let mut devices = Vec::new();
+        for raw in &owned {
+            let host = Uuid::from_slice(raw).map_err(|_| Error::Denied)?;
+            if retire_host(&mut tx, raw, &target, now).await? {
+                devices.push(host);
+            }
+            fences.push(
+                self.0
+                    .store
+                    .1
+                    .quiesce(host)
+                    .await
+                    .map_err(|_| Error::Denied)?,
+            );
+        }
+
+        let service = self.clone();
+        let wake = auth.revocations.clone();
+        let machines = owned.len();
+        super::committed::run(Box::pin(async move {
+            tx.commit().await?;
+            for host in devices {
+                service.0.store.1.tombstoned(host);
+            }
+            wake.publish(&user.to_string(), None);
+            service.0.store.2.publish();
+            service.0.changed.notify_one();
+            drop(fences);
+            service.0.store.publish_revoked_authority().await;
+            Ok(())
+        }))
+        .await?;
+        Ok(json!({"ok":true,"machines":machines,"terminals":sessions}))
+    }
+}
+
+/// Let existing login cleanup reconnects close the sessions on each owned host.
+async fn retire_host(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    host: &[u8],
+    person: &str,
+    now: i64,
+) -> Result<bool> {
+    sqlx::query(crate::enrollment::promotion::ABANDON_WHERE_HOST)
+        .bind(now)
+        .bind(host)
+        .execute(&mut **tx)
+        .await?;
+    let device = sqlx::query(
+        "UPDATE remote_hosts SET revoked_at=MAX(created_at,?,unixepoch()) WHERE id=? AND mode='device'",
+    )
+    .bind(now).bind(host).execute(&mut **tx).await?.rows_affected() > 0;
+    if !device {
+        // As with an ordinary host retirement, this row also retires the
+        // host's mesh node. Keep the certificate for cleanup-only reconnect.
+        sqlx::query("INSERT INTO remote_login_cleanup(host_id,person_id) VALUES(?,?)")
+            .bind(host)
+            .bind(person)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(device)
+}
+
+/// Remove bearer and credential rows together; keep the tombstone for audit and cleanup receipts.
+async fn erase_credentials(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    person: &str,
+) -> Result<()> {
+    for sql in [
+        "DELETE FROM sessions WHERE user_id=?",
+        "DELETE FROM passkeys WHERE user_id=?",
+        "DELETE FROM wraps WHERE user_id=?",
+        "DELETE FROM recovery WHERE user_id=?",
+        "DELETE FROM approvals WHERE user_id=?",
+        "DELETE FROM api_keys WHERE user_id=?",
+        "DELETE FROM ca_administrators WHERE user_id=?",
+        "DELETE FROM mesh_user_roles WHERE user_id=?",
+        "DELETE FROM login_rules WHERE subject=?",
+        "DELETE FROM mesh_ssh_certificates WHERE person=?",
+        "DELETE FROM people_invites WHERE inviter=?",
+    ] {
+        sqlx::query(sql).bind(person).execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+impl Delivery {
+    /// Deliver one due job. Retain its obligation before attempting any transport.
+    async fn deliver_one(&self) -> Result<bool> {
+        let due: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM people_login_cleanup WHERE report IS NULL AND retry_at<=unixepoch())")
+            .fetch_one(&self.store.0).await?;
+        if !due {
+            return Ok(false);
+        }
+        let mut tx = self.store.0.begin_with("BEGIN IMMEDIATE").await?;
+        let next: Option<Pending> = sqlx::query_as(
+            "UPDATE people_login_cleanup SET retry_at=unixepoch()+30 \
+             WHERE rowid=(SELECT rowid FROM people_login_cleanup WHERE report IS NULL \
+                           AND retry_at<=unixepoch() ORDER BY retry_at,rowid LIMIT 1) \
+             RETURNING person,host",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let Some(job) = next else { return Ok(false) };
+        let report = self.report(&job).await?;
+        if let Some(report) = report {
+            sqlx::query("UPDATE people_login_cleanup SET report=? WHERE person=? AND host=? AND report IS NULL")
+                .bind(serde_json::to_string(&report)?).bind(job.person).bind(job.host)
+                .execute(&self.store.0).await?;
+        }
+        Ok(true)
+    }
+
+    /// Retire the person's logins without taking a shared host offline.
+    async fn report(&self, job: &Pending) -> Result<Option<AccessReport>> {
+        let person = Uuid::parse_str(&job.person).map_err(|_| Error::Denied)?;
+        let (actor, rootless) = if job.host.is_empty() {
+            (self.embedded.clone(), !nix::unistd::geteuid().is_root())
+        } else {
+            let host = Uuid::from_slice(&job.host).map_err(|_| Error::Denied)?;
+            let mode: Option<String> = sqlx::query_scalar(
+                "SELECT mode FROM remote_hosts WHERE id=? AND revoked_at IS NULL",
+            )
+            .bind(&job.host)
+            .fetch_optional(&self.store.0)
+            .await?;
+            let Some(mode) = mode else {
+                return Ok(Some(AccessReport::not_checked(Reason::NotRecorded)));
+            };
+            let Some(actor) = self.hosts.actor(host).await else {
+                return Ok(None);
+            };
+            (actor, mode == "rootless")
+        };
+        let weak = actor.downgrade();
+        let finished =
+            tokio::time::timeout(Duration::from_secs(10), weak.revoke_login(person, true)).await;
+        Ok(match finished {
+            Ok(Ok(reply)) => Some(
+                reply
+                    .report
+                    .unwrap_or_else(|| AccessReport::not_checked(Reason::OlderAgent))
+                    .bounded()
+                    .decided(rootless),
+            ),
+            _ => None,
+        })
+    }
+}

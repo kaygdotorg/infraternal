@@ -337,6 +337,7 @@ impl Auth {
                         | "status:read"
                         | "terminal:connect"
                         | "actions:dry-run"
+                        | "people:read"
                 )
             })
         {
@@ -455,8 +456,7 @@ impl Auth {
     /// recent login is never enough. D311 ("approval always needs the
     /// passkey") and D333 (approving a key *is* its tap) want a tap for
     /// *this* approval, so a script in the page cannot approve other pending
-    /// requests after any login (#263, J134 P3-2, J145 P3-3). Only the owner
-    /// may approve a machine join.
+    /// requests after any login (#263, J134 P3-2, J145 P3-3). A person can approve a machine join for their own account.
     pub(crate) async fn device_approve_start(
         &self,
         session_token: &str,
@@ -467,7 +467,7 @@ impl Auth {
         let kind: String = sqlx::query_scalar(
             "SELECT kind FROM approvals WHERE code_hash=? AND expires>? AND user_id IS NULL \
              AND (kind='sign_in' OR (kind='join_machine' AND inspect_attempts>0 \
-             AND EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)))",
+             AND EXISTS(SELECT 1 FROM users WHERE id=? AND removed_at IS NULL)))",
         )
         .bind(hash(code))
         .bind(now)
@@ -615,7 +615,7 @@ impl Auth {
         .await?
         .ok_or(Error::Denied)?;
         if kind == "join_machine"
-            && !sqlx::query_scalar::<_, bool>("SELECT owner=1 FROM users WHERE id=?")
+            && !sqlx::query_scalar::<_, bool>("SELECT removed_at IS NULL FROM users WHERE id=?")
                 .bind(user)
                 .fetch_one(&mut *tx)
                 .await?

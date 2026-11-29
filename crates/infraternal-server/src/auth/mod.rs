@@ -19,6 +19,9 @@ pub(crate) use devices::ApprovedMachineJoin;
 #[cfg(all(feature = "remote", any(test, feature = "parser-checks")))]
 pub(crate) use devices::check_join_machine_sample;
 mod http;
+mod people;
+#[cfg(feature = "remote")]
+mod people_removal;
 pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
 mod recovery;
 mod recovery_rotation;
@@ -62,8 +65,10 @@ use uuid::Uuid;
 use webauthn_rs::prelude::*;
 
 pub use http::router;
-#[cfg(feature = "remote")]
+#[cfg(all(feature = "remote", test))]
 pub(crate) use http::router_with_invitation_issuer;
+#[cfg(feature = "remote")]
+pub(crate) use http::runtime_router;
 const DAY: i64 = 86_400;
 const SESSION: i64 = 30 * DAY;
 const CEREMONY: i64 = 300;
@@ -113,6 +118,12 @@ pub enum Error {
     Invalid,
     #[error("username already exists")]
     Conflict,
+    /// Six accounts and live invite reservations fill the Community server.
+    #[error("all six places are taken")]
+    PeopleFull,
+    /// A browser must sign out before it can join as a different person.
+    #[error("sign out before accepting the invite")]
+    InviteSignedIn,
     #[error("owner setup is no longer available")]
     SetupClosed,
     #[error("storage unavailable")]
@@ -159,6 +170,7 @@ struct Registration {
 }
 enum Authority {
     Setup(String),
+    Invite(String),
     Add(String),
     Recovery(String),
 }
