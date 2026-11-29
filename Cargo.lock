@@ -2347,19 +2347,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "infraternal-plugin-api"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "openssl",
- "serde",
- "serde_json",
- "sqlx",
- "tokio",
- "unicode-width",
-]
-
-[[package]]
 name = "infraternal-mesh-node"
 version = "0.1.0"
 dependencies = [
@@ -2377,6 +2364,19 @@ dependencies = [
  "tokio",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "infraternal-plugin-api"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "openssl",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "unicode-width",
 ]
 
 [[package]]
@@ -2672,6 +2672,7 @@ name = "infraternal-status"
 version = "0.1.0"
 dependencies = [
  "infraternal-mesh",
+ "infraternal-plugin-api",
  "infraternal-shim",
  "nix 0.32.0",
  "serde",
