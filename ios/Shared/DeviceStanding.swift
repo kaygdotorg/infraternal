@@ -28,6 +28,12 @@ enum DeviceStanding: Equatable {
     /// Whether a new join may start.
     var mayJoin: Bool { self == .notJoined }
 
+    /// Whether a join may rewrite the VPN profile. A running tunnel is asked
+    /// first: if it keeps a join, or cannot say, its profile stays as it is.
+    static func mayRewriteProfile(tunnelRunning: Bool, extensionKeepsJoin: Bool?) -> Bool {
+        !tunnelRunning || extensionKeepsJoin == false
+    }
+
     /// Whether a join survives the tunnel ending for `reason`. It does not when
     /// the extension has erased it, and then only a new join reconnects.
     static func keepsJoin(after reason: TunnelEnd) -> Bool {

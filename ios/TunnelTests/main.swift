@@ -1107,6 +1107,14 @@ func aReconnectingTunnelShowsNoOldReport() async {
     report.expect(MeshReport.words(at: .reasserting)?.title == "Reconnecting", "no words")
 }
 
+/// A running tunnel that keeps a join, or cannot say, keeps its profile.
+func aKeptJoinKeepsItsProfile() async {
+    report.expect(!DeviceStanding.mayRewriteProfile(tunnelRunning: true, extensionKeepsJoin: true), "kept")
+    report.expect(!DeviceStanding.mayRewriteProfile(tunnelRunning: true, extensionKeepsJoin: nil), "unknown")
+    report.expect(DeviceStanding.mayRewriteProfile(tunnelRunning: true, extensionKeepsJoin: false), "waiting join")
+    report.expect(DeviceStanding.mayRewriteProfile(tunnelRunning: false, extensionKeepsJoin: nil), "off")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -1136,6 +1144,7 @@ let tests: [(String, () async -> Void)] = [
     ("only an erased join allows a new one", onlyAnErasedJoinAllowsANewOne),
     ("the kept join belongs to its profile", theKeptJoinBelongsToItsProfile),
     ("only answering peers count as connected", onlyAnsweringPeersCountAsConnected),
+    ("a kept join keeps its profile", aKeptJoinKeepsItsProfile),
     ("a reconnecting tunnel shows no old report", aReconnectingTunnelShowsNoOldReport),
     ("an unanswered clear asks for a reset", anUnansweredClearAsksForAReset),
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),

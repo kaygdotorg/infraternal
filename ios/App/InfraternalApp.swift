@@ -379,12 +379,27 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         }
     }
 
+    /// Asks a running extension whether it keeps a join; nil when it cannot say.
+    private func extensionKeepsJoin(_ session: NETunnelProviderSession) async -> Bool? {
+        guard let bytes = try? await sendProviderMessage(session, command: "report") else { return nil }
+        return (try? JSONDecoder().decode(MeshReport.self, from: bytes))?.keepsJoin
+    }
+
     /// Creates and starts the Packet Tunnel provider with no included routes.
     private func startExtension(
         deviceName: String
     ) async throws -> (session: NETunnelProviderSession, wasRunning: Bool) {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
         let manager = managers.first ?? NETunnelProviderManager()
+        // A tunnel that already keeps a join is shown, never rewritten.
+        if let running = manager.connection as? NETunnelProviderSession, running.status == .connected,
+           !DeviceStanding.mayRewriteProfile(
+               tunnelRunning: true,
+               extensionKeepsJoin: await extensionKeepsJoin(running)
+           ) {
+            self.manager = manager
+            throw JoinFlowError.provider(MeshReport.alreadyJoined)
+        }
         let tunnelProtocol = NETunnelProviderProtocol()
         guard let tunnelIdentifier = Bundle.main.object(
             forInfoDictionaryKey: "InfraternalTunnelBundleIdentifier"
