@@ -38,10 +38,12 @@ struct ThisMacView: View {
             while !Task.isCancelled {
                 await Visibility.waitUntilVisible()
                 if model.progress == nil { await model.refresh() }
-                await model.readLinkReach()
                 try? await Task.sleep(for: Self.refreshEvery)
             }
         }
+        // Asking the login shell for its PATH starts a shell: once per visit is
+        // enough, and again only after the link changes.
+        .task(id: model.linkState) { await model.readLinkReach() }
     }
 
     /// The standing in words, with an icon for its tone.
