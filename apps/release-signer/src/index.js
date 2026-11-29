@@ -18,7 +18,7 @@
  *      verifiable with: ssh-keygen -Y verify -f allowed_signers \
  *        -I release@infraternal.com -n infraternal-release -s SHA256SUMS.sig < SHA256SUMS
  *   3. Appends the release to releases/index.json (public, append-only list) and
- *      points releases/channels/<channel>.json at it (the newest release per channel).
+ *      writes its signed channel pointer to releases/channels/<channel>.json.
  *   4. Optionally notifies the owner (NOTIFY_URL, an ntfy-style POST endpoint).
  * Refuses: a version already signed, an empty release, more than one signature
  * per minute, a bad caller token.
@@ -78,6 +78,8 @@ export default {
    *   token, 400 for a malformed body or version, 409 when the request is refused
    *   (already signed, empty release, rate limit) and 500 when signing fails. A 500 body
    *   names the key problem but never contains key material.
+   * - `POST /rollback`: accepts an owner token and the version and reason for a
+   *   rollback to an already signed release in the same channel.
    * - anything else: 404.
    */
   async fetch(request, env) {
@@ -311,8 +313,9 @@ async function signingKey(env) {
  * An OpenSSH signature (PROTOCOL.sshsig) over `message`, armored, hash sha512.
  * @param key the imported Ed25519 private CryptoKey
  * @param pub the SSH public key blob (see {@link publicBlob}), embedded in the signature
- * @param message the bytes being signed (the SHA256SUMS text)
- * @returns the `-----BEGIN SSH SIGNATURE-----` text that `ssh-keygen -Y verify` reads
+ * @param message the exact release manifest or channel selection being signed
+ * @param namespace the SSH signature purpose, defaulting to release manifests
+ * @returns the armored signature text that `ssh-keygen -Y verify` reads
  */
 async function sshsig(key, pub, message, namespace = NAMESPACE) {
   const h = new Uint8Array(await crypto.subtle.digest("SHA-512", message));

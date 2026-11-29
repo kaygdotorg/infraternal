@@ -1,12 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Installs the signed Infraternal Linux x86-64 server binary by resolving the
-# release channel pointer (stable by default; edge only when explicitly asked
-# with `--channel edge`), verifying the OpenSSH signature over SHA256SUMS
-# against the embedded release trust anchors, verifying the signed VERSION file
-# matches the pointer, and verifying the downloaded binary's SHA-256 digest
-# before moving it into place (#211, D184, D223, D224, D226).
+# Installs the signed Linux x86-64 server or joins an Apple silicon Mac.
+# Stable is the default release channel. Use --channel edge to opt into edge.
+# Both paths check the signed channel pointer, version and payload checksum.
+# Mac join also checks Apple signatures and notarization before it runs up.
 #
 # Usage:
 #   curl -fsSL https://infraternal.com/install.sh | sh
@@ -414,7 +412,7 @@ EOF
       y|Y|yes|YES) ;;
       *) printf 'Install cancelled.\n'; return 0 ;;
     esac
-    INFRATERNAL_INSTALLER_JOIN=1 "$cli" up "$server" < /dev/tty
+    INFRATERNAL_INSTALLER_JOIN=1 "$cli" up -- "$server" < /dev/tty
   }
 
   if [ "$join" -eq 1 ]; then

@@ -81,6 +81,14 @@ test("install.sh embeds the exact production release/allowed_signers trust ancho
   expect(script).toContain('curl_proto="=https"');
 });
 
+test("the installer header names both paths and the join ends option parsing", async () => {
+  const script = await readFile(INSTALL_SCRIPT, "utf8");
+  const header = script.split("\nmain()")[0]!;
+  expect(header).toContain("Linux x86-64 server");
+  expect(header).toContain("Apple silicon Mac");
+  expect(script).toContain('"$cli" up -- "$server"');
+});
+
 test("install.sh resolves stable/edge pointers, verifies signatures and checksums, and refuses tampering", async () => {
   const dir = await mkdtemp(join(tmpdir(), "install-sh-"));
   try {
