@@ -104,7 +104,8 @@ test("shared secondary and disabled text tokens pass on page, card, and default 
         if (id === "ink" || id === "paper") addRatio(id, `${surfaceName} ${surface}`, role, ratio);
       }
       const secondaryFill = compositeHex(theme.fg, surface, 0.06);
-      const secondaryButtonRatio = contrast(theme.fg2, secondaryFill);
+      // The shared button pair uses `--fg` for this label, so measure that rendered token over its 6% fill.
+      const secondaryButtonRatio = contrast(theme.fg, secondaryFill);
       expect(secondaryButtonRatio, `${id}: secondary button text on its 6% fill over ${surface}`).toBeGreaterThanOrEqual(4.5);
       if (id === "ink" || id === "paper") addRatio(id, `${surfaceName} button fill ${secondaryFill}`, "secondary button label", secondaryButtonRatio);
     }
