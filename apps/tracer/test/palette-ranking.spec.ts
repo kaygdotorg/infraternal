@@ -6,6 +6,7 @@
  * Runs at 1440x900 and on a phone at 393x852. The test double adds the docs only with `?docs=1`.
  */
 import { expect, test, type Page } from "playwright/test";
+import { tracerEvidencePath } from "./evidence-path";
 
 /** The two viewports the spec runs at: a desktop and a phone with touch. */
 const SIZES = [
@@ -66,6 +67,23 @@ for (const size of SIZES) {
       const docs = order.indexOf("group:Docs");
       expect(offerGroup, "the setting is listed under a group").toBeGreaterThanOrEqual(0);
       if (docs >= 0) expect(offerGroup, "the setting keeps its place ahead of Docs").toBeLessThan(docs);
+    });
+
+    test("search matches every word in any order and ignores punctuation", async ({ page }) => {
+      await page.goto("/?mock=1&proto=clusters&scene=3&theme=ink&bg=plain&version=1");
+      await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
+      await expect(page.locator(".ui-version-pill")).toBeVisible({ timeout: 15_000 });
+      await openPalette(page, "mockup people");
+      const rows = page.locator("#palette-results .result");
+      await expect(rows).toHaveCount(2);
+      await expect(rows.nth(0)).toContainText("Homelab licence");
+      await expect(rows.nth(1)).toContainText("Team licence, seats nearly full");
+      await page.locator("#palette-input").fill("People, MOCKUP!");
+      await expect(rows).toHaveCount(2);
+      await expect(rows.nth(0)).toContainText("Homelab licence");
+      await expect(rows.nth(1)).toContainText("Team licence, seats nearly full");
+      // Screenshots are saved outside the checkout for the issue review.
+      await page.screenshot({ path: tracerEvidencePath("j1417", `palette-search-${size.name}.png`) });
     });
   });
 }
