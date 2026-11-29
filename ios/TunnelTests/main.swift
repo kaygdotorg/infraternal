@@ -3,7 +3,9 @@
 /// Run them with `scripts/ios/test-tunnel`. The fixtures stand in for the OS
 /// packet flow, the Rust mesh session and the control carrier.
 
+import CoreImage
 import Foundation
+import Security
 
 /// How long a test waits for something that should happen at once.
 let patience = Duration.seconds(5)
@@ -215,7 +217,7 @@ final class KeeperFixture: @unchecked Sendable {
     /// The keeper under test.
     private(set) lazy var keeper = ControlKeeper<FakeConnection>(
         enrolment: enrolment,
-        current: first,
+        current: startsConnected ? first : nil,
         retryUnit: retryUnit,
         open: { [unowned self] in
             let attempt = opens.update { count in
@@ -226,15 +228,23 @@ final class KeeperFixture: @unchecked Sendable {
             opened.update { $0.append(connection) }
             return connection
         },
-        adopt: { _ in true }
+        adopt: { _ in true },
+        connected: { [unowned self] _ in connected.update { $0 += 1 } }
     )
+
+    /// Connections the keeper reported as carrying the policy.
+    let connected = Shared(0)
+    /// Whether the keeper starts with `first`.
+    private let startsConnected: Bool
 
     /// Builds the fixture around `script`.
     init(
         retryUnit: Duration = longRetry,
+        startsConnected: Bool = true,
         script: @escaping (Int, KeeperFixture) throws -> FakeConnection
     ) {
         self.retryUnit = retryUnit
+        self.startsConnected = startsConnected
         self.script = script
     }
 
@@ -790,6 +800,469 @@ func theDeviceSuggestsItsOwnName() async {
     report.expect(DeviceName.suggested(from: String(repeating: "a", count: 300)).count == 128, "too long")
 }
 
+/// One scripted poll: an answer or a failure.
+enum ScriptedPoll {
+    /// Not approved yet.
+    case pending
+    /// Approved.
+    case approved
+    /// The request failed with this error.
+    case fails(Error)
+}
+
+/// Runs an approval wait against `script`, with a deadline far enough away that
+/// only the script ends it. Returns the result and how many polls were made.
+func waitForApproval(_ script: [ScriptedPoll]) async -> (Result<String?, Error>, Int) {
+    let clock = ContinuousClock()
+    var remaining = script[...]
+    var polls = 0
+    do {
+        let value: String? = try await ApprovalWait.run(
+            until: clock.now.advanced(by: .seconds(60)),
+            clock: clock,
+            pause: { _ in },
+            poll: {
+                polls += 1
+                switch remaining.popFirst() {
+                case .pending: return .pending(.seconds(2))
+                case .approved: return .approved("invitation")
+                case let .fails(error): throw error
+                case nil: throw CancellationError()
+                }
+            }
+        )
+        return (.success(value), polls)
+    } catch {
+        return (.failure(error), polls)
+    }
+}
+
+/// A poll the network cuts off, as when the person leaves the app to send the
+/// link, keeps the request waiting.
+func aLostPollKeepsTheRequestWaiting() async {
+    let (result, polls) = await waitForApproval([
+        .pending,
+        .fails(URLError(.networkConnectionLost)),
+        .fails(URLError(.timedOut)),
+        .fails(URLError(.notConnectedToInternet)),
+        .approved,
+    ])
+    report.expect((try? result.get()) == "invitation", "the wait ended without the approval: \(result)")
+    report.expect(polls == 5, "\(polls) polls, not 5")
+}
+
+/// A refusal, an untrusted certificate or a stop ends the wait at once.
+func aRealFailureEndsTheWait() async {
+    for error in [URLError(.serverCertificateUntrusted), URLError(.cancelled)] as [Error] + [CancellationError()] {
+        let (result, polls) = await waitForApproval([.fails(error), .approved])
+        report.expect((try? result.get()) == nil && polls == 1, "\(error) did not end the wait")
+    }
+}
+
+/// The wait ends with nothing once the request has expired, without another poll.
+func anExpiredRequestEndsTheWait() async {
+    let clock = ContinuousClock()
+    var polls = 0
+    let value: String?? = try? await ApprovalWait.run(
+        until: clock.now,
+        clock: clock,
+        pause: { _ in },
+        poll: { () -> ApprovalWait.Poll<String> in
+            polls += 1
+            return .approved("late")
+        }
+    )
+    report.expect(value == .some(nil) && polls == 0, "an expired request was polled")
+}
+
+/// The drawn code reads back as the exact link, with white around it.
+func theQRCodeReadsAsTheLink() async {
+    let link = "https://mesh.example/#join=AbCdEfGhIjKlMnOp"
+    guard let image = QRCode.image(for: link) else {
+        report.expect(false, "no image")
+        return
+    }
+    let reader = CIDetector(ofType: CIDetectorTypeQRCode, context: nil, options: nil)
+    let found = reader?.features(in: CIImage(cgImage: image)).compactMap { ($0 as? CIQRCodeFeature)?.messageString }
+    report.expect(found == [link], "the code reads as \(String(describing: found))")
+    report.expect(image.width == image.height && image.width % Int(QRCode.moduleSize) == 0, "odd size \(image.width)")
+}
+
+/// A waiting request draws its code when it is made, once.
+func aWaitingRequestCarriesItsCode() async {
+    guard let link = URL(string: "https://mesh.example/#join=AbCdEfGhIjKlMnOp") else { return }
+    let waiting = WaitingApproval(link: link, words: ["unit", "shock", "unhappy"])
+    report.expect(waiting.code != nil && waiting.code === waiting.code, "no stored code")
+}
+
+/// An error that carries text which must never be shown or logged.
+enum TalkativeError: Error {
+    /// A failure with a message of its own.
+    case failed(String)
+    /// A failure without one.
+    case silent
+}
+
+/// A failed join names its step and status or error, and nothing an error carries.
+func aStoppedJoinNamesItsStepOnly() async {
+    report.expect(JoinStop.refused(status: 403) == "The server refused the join (HTTP 403).", "refusal words")
+    let lost = JoinStop.failed(at: .server, by: URLError(.timedOut))
+    report.expect(lost == "The join stopped while asking the server to enroll this device (network error -1001).", lost)
+    let silent = JoinStop.failed(at: .mesh, by: TalkativeError.silent)
+    report.expect(silent == "The join stopped while starting the mesh engine (TalkativeError.silent).", silent)
+    let secret = JoinStop.failed(at: .certificate, by: TalkativeError.failed("secret-token"))
+    report.expect(secret.contains("TalkativeError, code") && !secret.contains("secret"), secret)
+}
+
+/// A secret store in memory that can be made unreadable.
+final class MemoryStore: SecretStore, @unchecked Sendable {
+    /// The record.
+    let record = Shared<Data?>(nil)
+    /// Whether erasing fails.
+    let keeps = Shared(false)
+    /// Whether reads fail, as before the first unlock.
+    let locked = Shared(false)
+
+    /// Returns the record unless locked.
+    func read() throws -> Data? {
+        if locked.value { throw KeychainError(status: -25308) }
+        return record.value
+    }
+
+    /// Replaces the record.
+    func write(_ data: Data) throws { record.update { $0 = data } }
+
+    /// Removes the record, unless erasing fails.
+    func erase() throws {
+        if keeps.value { throw KeychainError(status: -25244) }
+        record.update { $0 = nil }
+    }
+}
+
+/// A saved enrollment for profile "a" under key "k".
+let savedA = SavedEnrolment(profile: "a", keyHandle: Data([1]), enrolment: Data([2]), serverLeaf: 10)
+
+/// A saved enrollment comes back for its own profile.
+func aSavedEnrolmentComesBack() async {
+    let vault = EnrolmentVault(store: MemoryStore())
+    report.expect((try? vault.load(profile: "a")) == .some(nil), "an empty store returned something")
+    try? vault.save(savedA)
+    report.expect((try? vault.load(profile: "a")) == savedA, "the saved enrollment was lost")
+}
+
+/// A removed profile, a reinstall or a damaged record leaves nothing to resume.
+func anEnrolmentOfAnotherProfileIsErased() async {
+    let store = MemoryStore()
+    let vault = EnrolmentVault(store: store)
+    try? vault.save(savedA)
+    report.expect((try? vault.load(profile: "b")) == .some(nil), "another profile resumed it")
+    report.expect(store.record.value == nil, "the other profile's record stayed")
+    try? store.write(Data([0xff]))
+    report.expect((try? vault.load(profile: "a")) == .some(nil), "a damaged record was used")
+    report.expect(store.record.value == nil, "the damaged record stayed")
+}
+
+/// A store that cannot be read yet keeps its record.
+func anUnreadableStoreKeepsItsRecord() async {
+    let store = MemoryStore()
+    let vault = EnrolmentVault(store: store)
+    try? vault.save(savedA)
+    store.locked.update { $0 = true }
+    report.expect((try? vault.load(profile: "a")) == nil, "a locked store did not report it")
+    report.expect(store.record.value != nil, "a locked store lost its record")
+}
+
+/// Only the enrollment that owns the record can erase or raise it.
+func onlyTheSavedKeyChangesItsRecord() async {
+    let store = MemoryStore()
+    let vault = EnrolmentVault(store: store)
+    try? vault.save(savedA)
+    vault.forget(keyHandle: Data([9]))
+    vault.raiseServerLeaf(99, for: Data([9]))
+    report.expect((try? vault.load(profile: "a")) == savedA, "another key changed the record")
+    vault.raiseServerLeaf(5, for: Data([1]))
+    report.expect((try? vault.load(profile: "a"))??.serverLeaf == 10, "the floor went down")
+    vault.raiseServerLeaf(11, for: Data([1]))
+    report.expect((try? vault.load(profile: "a"))??.serverLeaf == 11, "the floor did not rise")
+    vault.forget(keyHandle: Data([1]))
+    report.expect(store.record.value == nil, "the owner could not erase its record")
+}
+
+/// The keychain item stays on this device, is never synced, names no shared access
+/// group and opens after the first unlock.
+func theKeychainItemIsPrivateToThisDevice() async {
+    let item = KeychainStore.selector.merging(KeychainStore.contents(Data([1]))) { _, new in new }
+    report.expect(
+        (item[kSecAttrAccessible as String] as? String)
+            == (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String),
+        "wrong accessibility"
+    )
+    report.expect((item[kSecAttrSynchronizable as String] as? Bool) == false, "the item syncs")
+    report.expect(item[kSecAttrAccessGroup as String] == nil, "a shared access group is named")
+}
+
+/// A restored enrollment keeps trying for its first connection, as after a boot
+/// with no network yet, and reports it once.
+func aRestoredEnrolmentMakesItsFirstConnection() async {
+    let fixture = KeeperFixture(retryUnit: .milliseconds(1), startsConnected: false) { attempt, _ in
+        if attempt < 3 { throw URLError(.notConnectedToInternet) }
+        return FakeConnection()
+    }
+    let running = fixture.start()
+    report.expect(await eventually { fixture.connected.value == 1 }, "never connected")
+    report.expect(fixture.opens.value == 3, "\(fixture.opens.value) attempts instead of 3")
+    report.expect(!fixture.enrolment.isRetired(), "a network failure ended the enrollment")
+    running.cancel()
+    report.expect(await running.value == false, "a cancelled keeper asked for retirement")
+}
+
+/// Access refused at the first connection forgets the saved enrollment and takes the
+/// tunnel down.
+func aRefusedRestoreForgetsTheEnrolment() async {
+    let fixture = KeeperFixture(retryUnit: .milliseconds(1), startsConnected: false) { _, fixture in
+        fixture.enrolment.retired.update { $0 = true }
+        throw URLError(.userAuthenticationRequired)
+    }
+    report.expect(await fixture.start().value, "the keeper did not ask for retirement")
+    let forgotten = Shared(0)
+    let cancelled = Shared<[TunnelEnd]>([])
+    retireEnrolment(
+        fixture.enrolment,
+        teardowns: Teardowns(),
+        detach: { true },
+        forget: { forgotten.update { $0 += 1 } },
+        cancelTunnel: { end in cancelled.update { $0.append(end) } }
+    )
+    report.expect(forgotten.value == 1, "the ended enrollment was kept")
+    report.expect(cancelled.value == [.accessEnded], "cancelled with \(cancelled.value)")
+}
+
+/// A packet refusal or a stale attempt keeps the saved enrollment.
+func onlyEndedAccessForgetsTheEnrolment() async {
+    let forgotten = Shared(0)
+    retireEnrolment(FakeEnrolment(), because: .packetsRefused, teardowns: Teardowns(), detach: { true },
+                    forget: { forgotten.update { $0 += 1 } }, cancelTunnel: { _ in })
+    let ended = FakeEnrolment()
+    ended.retired.update { $0 = true }
+    retireEnrolment(ended, teardowns: Teardowns(), detach: { false },
+                    forget: { forgotten.update { $0 += 1 } }, cancelTunnel: { _ in })
+    report.expect(forgotten.value == 0, "a live or stale enrollment was forgotten")
+}
+
+/// A phone that keeps a join offers no new one, tunnel up or down, so one phone
+/// stays one device on the server.
+func aKeptJoinOffersNoNewJoin() async {
+    for tunnelUp in [true, false] {
+        let standing = DeviceStanding.of(keepsJoin: true, joining: false, tunnelUp: tunnelUp)
+        report.expect(!standing.mayJoin, "a kept join offered a new one with tunnel up \(tunnelUp)")
+        report.expect(standing == (tunnelUp ? .on : .off), "\(standing)")
+    }
+    report.expect(!DeviceStanding.of(keepsJoin: false, joining: true, tunnelUp: true).mayJoin, "a join in progress offered a second one")
+    report.expect(DeviceStanding.of(keepsJoin: false, joining: false, tunnelUp: false).mayJoin, "a new phone could not join")
+}
+
+/// Only an end that erased the join makes a new one possible.
+func onlyAnErasedJoinAllowsANewOne() async {
+    let erased: Set<TunnelEnd> = [.accessEnded, .savedEnrolmentUnusable, .notJoined]
+    for end in TunnelEnd.allCases {
+        report.expect(DeviceStanding.keepsJoin(after: end) == !erased.contains(end), "\(end)")
+    }
+}
+
+/// The kept join comes back for its own VPN profile only.
+func theKeptJoinBelongsToItsProfile() async {
+    let name = "infraternal-test-\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: name) else {
+        report.expect(false, "no defaults")
+        return
+    }
+    defer { defaults.removePersistentDomain(forName: name) }
+    let join = KeptJoin(server: "https://mesh.example", deviceName: "iPhone", profile: "a")
+    join.save(to: defaults)
+    report.expect(KeptJoin.load(from: defaults, profile: "a") == join, "lost")
+    report.expect(KeptJoin.load(from: defaults, profile: "b") == nil, "another profile took it")
+    report.expect(KeptJoin.load(from: defaults, profile: nil) == nil, "no profile took it")
+    KeptJoin.clear(from: defaults)
+    report.expect(KeptJoin.load(from: defaults, profile: "a") == nil, "not cleared")
+}
+
+/// A server link alone is not "Connected": a peer must have answered recently.
+func onlyAnsweringPeersCountAsConnected() async {
+    func peer(_ age: UInt64?) -> PeerLine {
+        PeerLine(address: "10.254.0.9", endpoint: "10.0.0.1:20254", handshakeAgeSeconds: age, receivedBytes: 0, sentBytes: 148)
+    }
+    func headline(signedIn: Bool, _ peers: [PeerLine]?) -> String {
+        MeshReport(keepsJoin: true, signedIn: signedIn, peers: peers).headline
+    }
+    report.expect(headline(signedIn: false, [peer(1)]) == "Connecting to the server", "link down")
+    for silent in [nil, [], [peer(nil)], [peer(181)]] as [[PeerLine]?] {
+        report.expect(headline(signedIn: true, silent) == "Signed in · no peer path yet", "\(String(describing: silent))")
+    }
+    report.expect(headline(signedIn: true, [peer(180), peer(nil)]) == "Connected · 1 of 2 peers", "one of two")
+    report.expect(peer(nil).summary == "10.0.0.1:20254 · no handshake yet · sent 148 B, received 0 B", peer(nil).summary)
+}
+
+/// A VPN profile and extension that record what forgetting did to them.
+@MainActor
+final class FakeForgettable: ForgettableTunnel {
+    /// What the system reports.
+    var status: TunnelStart.Status
+    /// Whether the extension still holds the join.
+    var holdsJoin = true
+    /// Whether the extension can erase.
+    let canErase: Bool
+    /// Whether a start for forgetting ever comes up.
+    let starts: Bool
+    /// Each action, in order.
+    var actions: [String] = []
+
+    /// A tunnel in `status`.
+    init(_ status: TunnelStart.Status, canErase: Bool = true, starts: Bool = true) {
+        self.status = status
+        self.canErase = canErase
+        self.starts = starts
+    }
+
+    /// Records the stop; the tunnel is down at once.
+    func stop() {
+        actions.append("stop")
+        status = .disconnected
+    }
+
+    /// Records the start; a failing one falls back to disconnected.
+    func startToForget() async throws {
+        actions.append("start to forget")
+        status = starts ? .connected : .connecting
+    }
+
+    /// Erases while running.
+    func erase() async -> Bool {
+        actions.append("erase while \(status)")
+        guard status == .connected, canErase else { return false }
+        holdsJoin = false
+        return true
+    }
+
+    /// Records the removal.
+    func removeProfile() async throws { actions.append("remove profile") }
+}
+
+/// Whatever the VPN is doing, forgetting erases the join while the extension runs
+/// and removes the profile only after it.
+@MainActor
+func forgettingErasesInEveryState() async {
+    for status in [TunnelStart.Status.connected, .disconnected, .connecting, .reasserting, .disconnecting, .invalid] {
+        let tunnel = FakeForgettable(status)
+        do {
+            try await ForgetDevice.run(tunnel, pause: { _ in })
+        } catch {
+            report.expect(false, "\(status): \(error)")
+        }
+        report.expect(!tunnel.holdsJoin, "\(status): the join stayed")
+        report.expect(
+            tunnel.actions == ["stop", "start to forget", "erase while connected", "stop", "remove profile"],
+            "\(status): \(tunnel.actions)"
+        )
+    }
+}
+
+/// An extension that cannot erase, or never starts, keeps the profile, and the
+/// person is told.
+@MainActor
+func aFailedEraseKeepsTheProfile() async {
+    let stuck = FakeForgettable(.disconnected, starts: false)
+    stuck.status = .disconnected
+    for tunnel in [FakeForgettable(.disconnected, canErase: false), stuck] {
+        var failed = false
+        do {
+            try await ForgetDevice.run(tunnel, pause: { _ in tunnel.status = tunnel.starts ? tunnel.status : .disconnected })
+        } catch {
+            failed = true
+        }
+        report.expect(failed, "a failed erase was reported as done")
+        report.expect(!tunnel.actions.contains("remove profile"), "\(tunnel.actions)")
+    }
+}
+
+/// Erasing a join removes the saved record and the mesh node's key and state, also
+/// when there is nothing left.
+func erasingRemovesTheRecordAndTheMeshFiles() async {
+    let store = MemoryStore()
+    let vault = EnrolmentVault(store: store)
+    try? vault.save(savedA)
+    let directory = FileManager.default.temporaryDirectory.appending(path: "mesh-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    try? Data(repeating: 7, count: 32).write(to: directory.appending(path: "wireguard.key"))
+    for _ in 0..<2 {
+        do {
+            try vault.eraseJoin(meshDirectory: directory)
+        } catch {
+            report.expect(false, "\(error)")
+        }
+    }
+    report.expect(store.record.value == nil, "the saved record stayed")
+    report.expect(!FileManager.default.fileExists(atPath: directory.path), "the mesh files stayed")
+
+    // A record that cannot be erased is reported, and the mesh files still go.
+    try? vault.save(savedA)
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    store.keeps.update { $0 = true }
+    report.expect((try? vault.eraseJoin(meshDirectory: directory)) == nil, "a kept record was reported erased")
+    report.expect(!FileManager.default.fileExists(atPath: directory.path), "the mesh files stayed after a failure")
+}
+
+/// A saved join is reused even when the app asks to join; a new join meets no old
+/// mesh key; forgetting resumes nothing.
+func aStartReusesASavedJoin() async {
+    report.expect(StartPlan.of(join: true, forget: false, savedHere: true) == .resume, "a saved join was replaced")
+    report.expect(StartPlan.of(join: true, forget: false, savedHere: false) == .joinFresh, "leftovers stayed")
+    report.expect(StartPlan.of(join: false, forget: false, savedHere: false) == .resume, "a plain start")
+    report.expect(StartPlan.of(join: false, forget: false, savedHere: true) == .resume, "a plain start")
+    report.expect(StartPlan.of(join: true, forget: true, savedHere: true) == .forget, "forgetting resumed")
+}
+
+/// A running tunnel that keeps a join, or cannot say, keeps its profile.
+func aKeptJoinKeepsItsProfile() async {
+    report.expect(!DeviceStanding.mayRewriteProfile(tunnelRunning: true, extensionKeepsJoin: true), "kept")
+    report.expect(!DeviceStanding.mayRewriteProfile(tunnelRunning: true, extensionKeepsJoin: nil), "unknown")
+    report.expect(DeviceStanding.mayRewriteProfile(tunnelRunning: true, extensionKeepsJoin: false), "waiting join")
+    report.expect(DeviceStanding.mayRewriteProfile(tunnelRunning: false, extensionKeepsJoin: nil), "off")
+}
+
+/// Only a connected tunnel shows a mesh report; reconnecting says so instead.
+func aReconnectingTunnelShowsNoOldReport() async {
+    let old = MeshReport(keepsJoin: true, signedIn: true, peers: [])
+    for status in [TunnelStart.Status.connecting, .reasserting, .disconnecting, .disconnected, .invalid] {
+        report.expect(MeshReport.current(old, at: status) == nil, "\(status) kept an old report")
+    }
+    report.expect(MeshReport.current(old, at: .connected) == old, "a current report was dropped")
+    report.expect(MeshReport.words(at: .reasserting)?.title == "Reconnecting", "no words")
+}
+
+/// A report that arrives after the tunnel left "connected", for another profile,
+/// or while the app is busy, is dropped.
+func aLateReportIsDropped() async {
+    report.expect(DeviceStanding.takesReport(busy: false, isShownProfile: true, status: .connected), "a current one")
+    for status in [TunnelStart.Status.reasserting, .connecting, .disconnecting, .disconnected, .invalid] {
+        report.expect(!DeviceStanding.takesReport(busy: false, isShownProfile: true, status: status), "\(status)")
+    }
+    report.expect(!DeviceStanding.takesReport(busy: true, isShownProfile: true, status: .connected), "busy")
+    report.expect(!DeviceStanding.takesReport(busy: false, isShownProfile: false, status: .connected), "other profile")
+}
+
+/// A join refused because one is kept leaves the resumed tunnel running.
+func aKeptJoinsTunnelStaysUp() async {
+    report.expect(!DeviceStanding.stopsTunnelAfterFailedJoin(extensionKeepsJoin: true), "the kept join was stopped")
+    report.expect(DeviceStanding.stopsTunnelAfterFailedJoin(extensionKeepsJoin: false), "a failed join stayed up")
+}
+
+/// While the join is erased the screen offers no join and no second erase.
+func forgettingOwnsTheScreen() async {
+    let standing = DeviceStanding.of(keepsJoin: true, joining: true, tunnelUp: true, forgetting: true)
+    report.expect(standing == .forgetting && !standing.mayJoin, "\(standing)")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -809,10 +1282,37 @@ let tests: [(String, () async -> Void)] = [
     ("a start not yet begun is not a failure", aStartNotYetBegunIsNotAFailure),
     ("a start that falls back has failed", aStartThatFallsBackHasFailed),
     ("the device suggests its own name", theDeviceSuggestsItsOwnName),
+    ("a lost poll keeps the request waiting", aLostPollKeepsTheRequestWaiting),
+    ("a real failure ends the wait", aRealFailureEndsTheWait),
+    ("an expired request ends the wait", anExpiredRequestEndsTheWait),
+    ("the QR code reads as the link", theQRCodeReadsAsTheLink),
+    ("a waiting request carries its code", aWaitingRequestCarriesItsCode),
+    ("a stopped join names its step only", aStoppedJoinNamesItsStepOnly),
+    ("a kept join offers no new join", aKeptJoinOffersNoNewJoin),
+    ("only an erased join allows a new one", onlyAnErasedJoinAllowsANewOne),
+    ("the kept join belongs to its profile", theKeptJoinBelongsToItsProfile),
+    ("only answering peers count as connected", onlyAnsweringPeersCountAsConnected),
+    ("forgetting erases in every state", forgettingErasesInEveryState),
+    ("a failed erase keeps the profile", aFailedEraseKeepsTheProfile),
+    ("erasing removes the record and the mesh files", erasingRemovesTheRecordAndTheMeshFiles),
+    ("a start reuses a saved join", aStartReusesASavedJoin),
+    ("a kept join keeps its profile", aKeptJoinKeepsItsProfile),
+    ("a reconnecting tunnel shows no old report", aReconnectingTunnelShowsNoOldReport),
+    ("a late report is dropped", aLateReportIsDropped),
+    ("a kept join's tunnel stays up", aKeptJoinsTunnelStaysUp),
+    ("forgetting owns the screen", forgettingOwnsTheScreen),
     ("an unanswered clear asks for a reset", anUnansweredClearAsksForAReset),
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
     ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),
     ("a refused send still delivers the last message", aRefusedSendStillDeliversTheLastMessage),
+    ("a saved enrollment comes back", aSavedEnrolmentComesBack),
+    ("an enrollment of another profile is erased", anEnrolmentOfAnotherProfileIsErased),
+    ("an unreadable store keeps its record", anUnreadableStoreKeepsItsRecord),
+    ("only the saved key changes its record", onlyTheSavedKeyChangesItsRecord),
+    ("the keychain item is private to this device", theKeychainItemIsPrivateToThisDevice),
+    ("a restored enrollment makes its first connection", aRestoredEnrolmentMakesItsFirstConnection),
+    ("a refused restore forgets the enrollment", aRefusedRestoreForgetsTheEnrolment),
+    ("only ended access forgets the enrollment", onlyEndedAccessForgetsTheEnrolment),
     ("a refused write is retried", aRefusedWriteIsRetried),
     ("a lasting refusal is reported", aLastingRefusalIsReported),
     ("a stopped pump reports no refusal", aStoppedPumpReportsNoRefusal),

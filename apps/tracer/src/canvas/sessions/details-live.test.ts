@@ -137,13 +137,13 @@ test("two hosts' details differ: each window reads and shows its own host's syst
     expect(row(server, "System")).toBe("AlmaLinux 10.2");
     expect(row(server, "CPU")).toBe("4 logical cores · Intel N100");
     expect(row(server, "Address", "connection")).toBe("server.example.invalid");
-    expect(row(server, "Mesh access rules", "connection")).toBe("Userspace packet filter");
-    expect(row(server, "Kernel guard", "connection")).toBe("Missing: forwarding drops; nft at /nix/store/test/bin/nft is not installed");
+    expect(row(server, "Firewall", "connection")).toBe("On");
+    expect(row(server, "Extra firewall protection", "connection")).toBe("Off");
     expect(row(server, "Infraternal agent")).toBe("Embedded · root");
     expect(row(worker, "System")).toBe("Debian GNU/Linux 13");
     expect(row(worker, "CPU")).toBe("8 logical cores · Neoverse N1");
     expect(row(worker, "Address", "connection")).toBe("operator@worker.lan");
-    expect(row(worker, "Mesh access rules", "connection")).toBeUndefined();
+    expect(row(worker, "Firewall", "connection")).toBeUndefined();
     expect(row(worker, "Infraternal agent")).toBe("Remote · user");
     expect(worker.os).toBe("debian");
     for (const stop of stops) stop();

@@ -1,0 +1,113 @@
+/// Where this phone stands with its server, and what the screen may offer (#580).
+
+import Foundation
+
+/// A phone that holds an accepted join keeps it across restarts and reuses it.
+///
+/// Every join adds a device to the server, so a phone that keeps one offers no
+/// new join. Only "Forget this device", which the person confirms, or the end of
+/// the kept join makes a new one possible.
+enum DeviceStanding: Equatable {
+    /// No join is kept: the person may join.
+    case notJoined
+    /// A join is being prepared or waits for approval.
+    case joining
+    /// The join is being erased; nothing else may start until that ends.
+    case forgetting
+    /// A join is kept and the tunnel is off.
+    case off
+    /// A join is kept and the tunnel is up or coming up.
+    case on
+
+    /// The standing from what the app knows. Forgetting, then a join in progress,
+    /// come first: each owns the screen until it ends.
+    static func of(keepsJoin: Bool, joining: Bool, tunnelUp: Bool, forgetting: Bool = false) -> DeviceStanding {
+        if forgetting { return .forgetting }
+        if joining { return .joining }
+        guard keepsJoin else { return .notJoined }
+        return tunnelUp ? .on : .off
+    }
+
+    /// Whether a new join may start.
+    var mayJoin: Bool { self == .notJoined }
+
+    /// Whether a join may rewrite the VPN profile. A running tunnel is asked
+    /// first: if it keeps a join, or cannot say, its profile stays as it is.
+    static func mayRewriteProfile(tunnelRunning: Bool, extensionKeepsJoin: Bool?) -> Bool {
+        !tunnelRunning || extensionKeepsJoin == false
+    }
+
+    /// Whether a failed join stops the tunnel it started. Not when the extension
+    /// answered that it keeps a join: that tunnel is the kept join's, resumed.
+    static func stopsTunnelAfterFailedJoin(extensionKeepsJoin: Bool) -> Bool {
+        !extensionKeepsJoin
+    }
+
+    /// Whether the app may still use a report it asked for. The tunnel, the profile
+    /// or what the app is doing can change while the extension answers.
+    static func takesReport(busy: Bool, isShownProfile: Bool, status: TunnelStart.Status) -> Bool {
+        !busy && isShownProfile && status == .connected
+    }
+
+    /// Whether a join survives the tunnel ending for `reason`. It does not when
+    /// the extension has erased it, and then only a new join reconnects.
+    static func keepsJoin(after reason: TunnelEnd) -> Bool {
+        switch reason {
+        case .accessEnded, .savedEnrolmentUnusable, .notJoined:
+            false
+        case .packetsRefused, .savedEnrolmentUnreadable, .settingsUnconfirmed:
+            true
+        }
+    }
+}
+
+/// How the app reads the extension's report beside the tunnel's status.
+extension MeshReport {
+    /// The report still true at `status`: only a connected tunnel has one. While
+    /// it connects again, an earlier "Connected" would be a claim about the past.
+    static func current(_ report: MeshReport?, at status: TunnelStart.Status) -> MeshReport? {
+        status == .connected ? report : nil
+    }
+
+    /// What the screen says at `status` until the extension reports, or nil when
+    /// the status says nothing new.
+    static func words(at status: TunnelStart.Status) -> (title: String, detail: String)? {
+        switch status {
+        case .connected: ("VPN on", "Asking the VPN for its state.")
+        case .connecting: ("Connecting", "Starting the VPN.")
+        case .reasserting: ("Reconnecting", "The VPN is coming back.")
+        case .disconnected, .disconnecting, .invalid: nil
+        }
+    }
+}
+
+/// The join this app knows the extension keeps. It holds no secret: the key and
+/// certificate stay in the extension's keychain item.
+struct KeptJoin: Codable, Equatable {
+    /// The server's address.
+    let server: String
+    /// The name the device joined under.
+    let deviceName: String
+    /// The VPN profile the extension ties its saved join to. Another profile, as
+    /// after the VPN was removed in Settings, cannot resume it.
+    let profile: String
+
+    /// The defaults key the record is stored under.
+    static let key = "kept-join"
+
+    /// Reads the record, if it still belongs to `profile`.
+    static func load(from defaults: UserDefaults, profile: String?) -> KeptJoin? {
+        guard let data = defaults.data(forKey: key),
+              let join = try? JSONDecoder().decode(KeptJoin.self, from: data),
+              join.profile == profile else { return nil }
+        return join
+    }
+
+    /// Stores the record.
+    func save(to defaults: UserDefaults) {
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: Self.key) }
+    }
+
+    /// Removes any record.
+    static func clear(from defaults: UserDefaults) { defaults.removeObject(forKey: key) }
+}

@@ -1,5 +1,6 @@
 /** Mounts the authenticated terminal shell, theme controls, host tree, and mobile key tray. */
 import { rankByTitle } from "./palette-rank";
+import { paletteSearchDocument, paletteSearchMatches, paletteSearchWords, type PaletteSearchDocument } from "./palette-search";
 import { bindInputToolbar } from "../../../packages/ui/src/input-toolbar";
 import { branchedMenu, type BranchSection, type BranchedMenu, type BranchedOptions } from "../../../packages/ui/src/branched";
 import { applyTheme, DEFAULT_CARD, DEFAULT_WINDOW, LEVEL_NAMES, terminalTheme, THEMES, type Theme } from "../../../packages/ui/src/themes";
@@ -596,7 +597,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   // lookup tables are rebuilt each time the palette opens; typing only filters them.
   const providers = new Set<() => PaletteEntry[]>();
   const entries: PaletteEntry[] = [];
-  const paletteSearchText = new Map<PaletteEntry, string>();
+  const paletteSearchText = new Map<PaletteEntry, PaletteSearchDocument>();
   const paletteOptionIds = new Map<PaletteEntry, string>();
   const paletteGroupIds = new Map<string, string>();
   // The fixed rows are built, indexed and given their DOM rows once; only the rows a provider computes from
@@ -605,7 +606,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   const indexEntry = (entry: PaletteEntry, index: number): void => {
     // A row without a title throws in preview builds; in production the repaired title is what is searched and shown.
     const { label } = titled(entry, STRICT_ROWS);
-    paletteSearchText.set(entry, `${entry.group} ${label} ${entry.search ?? entry.hint}`.toLocaleLowerCase());
+    paletteSearchText.set(entry, paletteSearchDocument(`${entry.group} ${label} ${entry.search ?? entry.hint}`));
     // Normalize IDs once so typing never sanitizes every matching result.
     paletteOptionIds.set(entry, `palette-option-${entry.action?.replaceAll(/[^a-z0-9_-]/gi, "-") ?? `entry-${index}`}`);
     if (!paletteGroupIds.has(entry.group)) paletteGroupIds.set(entry.group, `palette-group-${entry.group.toLocaleLowerCase().replaceAll(" ", "-")}`);
@@ -709,12 +710,14 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     });
   };
   const renderPalette = (query = "", preserveAction?: string): void => {
-    const needle = query.trim().toLocaleLowerCase();
-    const found = (scopedEntries ?? entries).filter((entry) => (needle !== "" || !entry.queryOnly) && (paletteSearchText.get(entry)?.includes(needle) ?? false));
+    const queryWords = paletteSearchWords(query);
+    const needle = queryWords.join(" ");
+    const hasQuery = queryWords.length > 0;
+    const found = (scopedEntries ?? entries).filter((entry) => (hasQuery || !entry.queryOnly) && (paletteSearchMatches(paletteSearchText.get(entry)!, queryWords)));
     // A group with a row named by what was typed comes first (palette-rank.ts); nothing else is reordered.
-    visibleEntries = needle === "" ? found : rankByTitle(found, needle);
+    visibleEntries = hasQuery ? rankByTitle(found, needle) : found;
     // Rows a search added come last, so a title or heading match always lists above a match in the text; a row that is already listed is not repeated.
-    if (needle !== "" && !scopedEntries && extraRows.length > 0) {
+    if (hasQuery && !scopedEntries && extraRows.length > 0) {
       const listed = new Set(visibleEntries.map((entry) => entry.action));
       visibleEntries = [...visibleEntries, ...extraRows.filter((entry) => !listed.has(entry.action))];
     }

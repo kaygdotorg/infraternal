@@ -15,7 +15,9 @@
 //!   [`parse_redemption_response`]),
 //! - the redeem status mapping ([`interpret_redemption`]),
 //! - the machine-join start body ([`machine_start_body`]) and its approval
-//!   link ([`join_approval_link`]).
+//!   link ([`join_approval_link`]),
+//! - the three words a waiting device and its approval page both show
+//!   ([`device_match_words`]).
 //!
 //! **It never touches the network or the disk.** The caller moves the bytes:
 //! the CLI with its own HTTPS client, the app with `URLSession`. Credential
@@ -28,6 +30,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+/// The three words a waiting device and its approval page both show.
+mod match_words;
+pub use match_words::{MATCH_WORD_COUNT, device_match_words, match_words, stored_match_words};
 
 /// The scopes every sign-in asks for.
 pub const SCOPES: [&str; 3] = ["hosts:read", "sessions:read", "status:read"];
