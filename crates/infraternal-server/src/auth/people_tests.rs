@@ -1,6 +1,6 @@
 //! Exercise Community invite transactions with the existing software passkey fixture.
 use super::*;
-use crate::auth::people::Role;
+use crate::auth::{devices::require_join_approver, people::Role};
 
 /// Read the public token as an invitee would, from the fragment rather than the URL path.
 fn invite_secret(link: &Value) -> &str {
@@ -396,7 +396,6 @@ async fn people_only_admins_can_approve_devices() {
     let person = Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,'asha',0,'x','asha','Asha')")
         .bind(&person).execute(&f.auth.pool).await.unwrap();
-    use crate::auth::devices::require_join_approver;
     assert!(matches!(
         require_join_approver(&f.auth.pool, &person, Some("device")).await,
         Err(Error::Denied)
