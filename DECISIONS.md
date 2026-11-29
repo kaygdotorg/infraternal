@@ -2361,6 +2361,12 @@ access (#341 B19).
        path before implementation.
      - **Window (owner, 2026-11-29, #580):** The first Mac app is a full
        window app with the native Metal canvas from this decision.
+     - **Permission setup (owner, 2026-11-29, #580; extends D208 and
+       D239):** Both the Mac app and `infraternal up` detect each missing
+       macOS permission as it is needed. Say why in one line. Open the
+       correct System Settings pane. Use a `→` progress line while
+       waiting. Confirm when the process that uses the permission sees
+       the grant. See the [proposed transcript](docs/design/macos-app-follow-up-grill.md#proposed-interactive-cli-transcript).
 239. **`infraternal up`: the CLI is a client through the canvas (owner grill, 2026-10-11; extends D235, D237):**
      - **Commands (Q31):** `infraternal up`, `down` and `status`; the
        installer also provides `infra` as a short alias.
