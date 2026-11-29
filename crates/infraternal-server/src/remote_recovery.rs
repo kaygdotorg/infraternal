@@ -539,7 +539,7 @@ impl Service {
         }
         let signed = issuer
             .authority
-            .sign_host(request.host, &csr, issued_at)
+            .sign_host_backdated(request.host, &csr, issued_at, Some(verified.not_after))
             .map_err(|_| Denied)?;
         let current_issuer = active_issuer(self.source.as_ref())?;
         if current_issuer.fingerprint != issuer.fingerprint

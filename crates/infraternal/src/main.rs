@@ -3546,6 +3546,7 @@ fn run_remote_agent(
                     None if remote::mesh_restore_failure(error).is_some() => Exit::NotAllowed,
                     Some(
                         remote::Failure::Refused
+                        | remote::Failure::JoinRefused(_)
                         | remote::Failure::SharedFile
                         | remote::Failure::Upgrade
                         | remote::Failure::AgentLink,
