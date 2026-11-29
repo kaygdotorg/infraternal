@@ -7,6 +7,7 @@
 
 use super::fixture::Directory;
 use super::*;
+use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
@@ -21,7 +22,7 @@ fn repo() -> PathBuf {
 /// A pipeline-shaped bundle in a fresh trusted directory, before signing.
 struct Bundle {
     /// Keeps the private directory alive for the test.
-    _directory: Directory,
+    directory: Directory,
     /// The bundle directory; the replacement image sits directly inside it.
     root: PathBuf,
 }
@@ -35,12 +36,20 @@ impl Bundle {
         std::fs::create_dir(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(root.join("VERSION"), format!("{VERSION}\n")).unwrap();
+        let receipt = format!(
+            "source {}\nversion {VERSION}\nnotarization Accepted\n",
+            "0".repeat(40)
+        );
+        std::fs::write(root.join("MACOS-BUILD"), receipt).unwrap();
         for name in [
             "infraternal",
             "infraternal-x86_64-musl",
             "infraternal-aarch64-musl",
             "infraternal-x86_64-session-musl",
             "infraternal-aarch64-session-musl",
+            "infraternal-aarch64-darwin",
+            "infraternal-macos-arm64.zip",
+            "infraternal-web.tar",
             "proxy-traefik-darwin-amd64.json",
             "proxy-traefik-darwin-arm64.json",
             "proxy-traefik-linux-amd64.json",
@@ -56,7 +65,7 @@ impl Bundle {
             std::fs::copy(entry.path(), notices.join(entry.file_name())).unwrap();
         }
         Self {
-            _directory: directory,
+            directory,
             root,
         }
     }
@@ -75,6 +84,41 @@ impl Bundle {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Make a legacy-shaped signature for admissions the current Worker refuses to sign.
+    fn sign_legacy(&self) -> String {
+        let key = self.directory.0.join("legacy-test-key");
+        let generated = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status()
+            .unwrap();
+        assert!(generated.success());
+
+        let mut sums = String::new();
+        for entry in std::fs::read_dir(&self.root).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                let bytes = std::fs::read(entry.path()).unwrap();
+                for byte in openssl::sha::sha256(&bytes) {
+                    write!(sums, "{byte:02x}").unwrap();
+                }
+                writeln!(sums, "  {}", entry.file_name().to_str().unwrap()).unwrap();
+            }
+        }
+        let sums_path = self.root.join("SHA256SUMS");
+        std::fs::write(&sums_path, sums).unwrap();
+        let signed = Command::new("ssh-keygen")
+            .args(["-q", "-Y", "sign", "-f"])
+            .arg(&key)
+            .args(["-n", "infraternal-release"])
+            .arg(sums_path)
+            .output()
+            .unwrap();
+        assert!(signed.status.success());
+        let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+        format!("release@infraternal.com namespaces=\"infraternal-release\" {public}")
     }
 
     /// The replacement image `restart --binary` is pointed at.
@@ -231,8 +275,8 @@ fn missing_signature_is_refused() {
 
 /// Extra or missing files and list entries are refused: an unsigned extra line, a list
 /// without the image or without `VERSION`, a missing or changed `VERSION`, and a legacy
-/// `MANIFEST` pair on its own. The signer Worker signs whatever the bucket holds, so the
-/// unsigned-entry cases are signed by it and still refused.
+/// `MANIFEST` pair on its own. The cases the current Worker refuses use a valid
+/// legacy-shaped signature so the admission check still sees the bad input.
 #[test]
 fn extra_or_missing_files_are_refused() {
     // An extra line appended after signing breaks the signature.
@@ -271,7 +315,7 @@ fn extra_or_missing_files_are_refused() {
     let bundle = Bundle::new(CANDIDATE);
     let bytes = std::fs::read(bundle.image()).unwrap();
     std::fs::remove_file(bundle.image()).unwrap();
-    let trust = bundle.sign();
+    let trust = bundle.sign_legacy();
     crate::test_executable::write(&bundle.image(), &bytes, 0o700);
     refused(
         bundle.image(),
@@ -283,7 +327,7 @@ fn extra_or_missing_files_are_refused() {
     // VERSION was not in the release when it was signed.
     let bundle = Bundle::new(CANDIDATE);
     std::fs::remove_file(bundle.root.join("VERSION")).unwrap();
-    let trust = bundle.sign();
+    let trust = bundle.sign_legacy();
     std::fs::write(bundle.root.join("VERSION"), format!("{VERSION}\n")).unwrap();
     refused(
         bundle.image(),
@@ -296,7 +340,7 @@ fn extra_or_missing_files_are_refused() {
     for declared in ["../edge\n", "edge-20261114T000000Z", "1.2.3\n\n", "1.2\n"] {
         let bundle = Bundle::new(CANDIDATE);
         std::fs::write(bundle.root.join("VERSION"), declared).unwrap();
-        let trust = bundle.sign();
+        let trust = bundle.sign_legacy();
         refused(
             bundle.image(),
             &trust,
