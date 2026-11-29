@@ -51,6 +51,7 @@ enum Platform {
     }
 }
 
+/// Pointer behaviour the shared rows use.
 extension View {
     /// The pointing hand over something that acts when clicked, where the platform
     /// has a pointer that offers it.

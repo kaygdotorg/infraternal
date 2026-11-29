@@ -18,4 +18,5 @@ core=("$repo"/apps/macos/Core/*.swift "$repo/ios/Shared/DeviceName.swift")
 /usr/bin/xcrun --sdk macosx swiftc -swift-version 5 -typecheck -parse-as-library \
     -target arm64-apple-macos14.0 "${core[@]}" "$repo"/apps/macos/Shared/*.swift "$repo"/apps/macos/App/*.swift
 "$repo/scripts/macos-app-portability"
+/usr/bin/python3 -I "$repo/scripts/macos-app-doc-check"
 printf 'macos-app-test: PASS\n'

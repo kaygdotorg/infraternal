@@ -13,8 +13,8 @@ struct FlowCard<Content: View, Actions: View>: View {
     /// The work in progress, shown directly above the actions.
     var progress: String?
     /// The fields or facts of the step.
-    /// The step's buttons, in one row.
     @ViewBuilder let content: Content
+    /// The step's buttons, in one row.
     @ViewBuilder let actions: Actions
 
     /// The centred card, scrolling when the window is short.
@@ -72,14 +72,14 @@ struct FlowCard<Content: View, Actions: View>: View {
 /// step that disabled it ends, so a mistake can be fixed without a click.
 struct FlowField: View {
     /// False while the step is busy.
-    /// The words above the field.
     @Environment(\.isEnabled) private var enabled
+    /// The words above the field.
     let label: String
     /// The example shown while empty.
     let prompt: String
     /// The field's text.
-    /// The accessibility identifier.
     @Binding var text: String
+    /// The accessibility identifier.
     let identifier: String
     /// Runs when Return is pressed.
     let submit: () -> Void
