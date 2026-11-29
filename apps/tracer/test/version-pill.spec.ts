@@ -177,7 +177,7 @@ test.describe("desktop", () => {
     // A plain line with no action copies its own text.
     const line = panel(page).locator(".ui-kv-wide .ui-kv-value", { hasText: "Every feature" });
     await line.click();
-    expect(await clipboard(page)).toBe("Every feature, unlimited hosts, one person");
+    expect(await clipboard(page)).toBe("Every feature, unlimited hosts, up to 6 people");
     await expect(line.locator(".ui-copied")).toHaveText("Copied");
     // A key always copies its own word.
     await panel(page).locator(".ui-kv-key", { hasText: "Updates" }).click();
