@@ -11,9 +11,9 @@ Open for owner answers on [#674](https://git.kayg.org/kayg/infraternal/issues/67
   allows system and per-user installations to coexist on Linux with
   separate identities and state. Only one node owns host Mesh resources.
 - D34 names Docker and Podman as S3, then Proxmox LXC as S5, VMs as S6 and
-  Kubernetes as S7. D261 puts logs, metrics and alerts before containers
-  and Kubernetes. It makes both workload types sources for the same
-  search, vitals and alerts.
+  Kubernetes as S7. The owner amended D261 on 2026-11-29. Docker and
+  Podman work runs in parallel with observability. Containers join the
+  shared logs, metrics and alerts later.
 - D156 puts Docker and Kubernetes context discovery behind **Gather
   extended information**. D178 puts **Containers** after **Console** in
   the sidebar for people with access. The Tracer canvas already has the
@@ -30,17 +30,14 @@ Open for owner answers on [#674](https://git.kayg.org/kayg/infraternal/issues/67
 [D406 and the Publish picker](https://git.kayg.org/kayg/infraternal/commit/a0adc056ce4dd2bae8c0746333c3c521d07bf6d5) ·
 [Tracer canvas](../../apps/tracer/src/canvas/README.md)
 
-## 1. What can run in parallel with observability?
+## 1. Build containers in parallel with observability
 
-D261 puts observability first. The owner wants container work in parallel.
-Should we amend D261 to bring the first container slice forward, or design
-and build the parts in parallel while keeping the release order?
-
-**Recommendation.** Amend the order for the first slice. Ship inventory
-and approved controls when ready. Let a person read a bounded tail from
-the engine on demand. Give each workload one stable source identity for
-search, vitals and alerts. Add those features through the shared
-observability system when it is ready.
+The owner settled the order on 2026-11-29. The container slice provides
+a stable identity for each container, a versioned event stream and a
+per-container vitals hook. Give logs, metrics and alerts the same source
+identity when they connect later. Keep the event stream and vitals hook
+in the container plugin so the shared observability system can consume
+them without replacing inventory or controls.
 
 ## 2. Which actions belong in the first slice?
 
@@ -119,8 +116,9 @@ view fetch it on demand, or should all usage wait for shared vitals?
 
 **Recommendation.** Keep status and health in the list. Show CPU,
 memory used and limit, and network and disk I/O when supported in the
-open detail. Share one sample across viewers. Stop sampling after the
-last viewer leaves. Start at one sample a second and verify that cost
+open detail. Fetch samples through a per-container vitals hook keyed by
+the same identity as inventory and events. Share one sample across
+viewers. Stop sampling after the last viewer leaves. Start at one sample a second and verify that cost
 under Q9. Show missing or stale values honestly. Add history and alerts
 through D260 and D261. If Q9 shows the budget is too high, ship detail
 without live usage until shared vitals is ready.
@@ -158,7 +156,8 @@ writes its audit record. The infraternal agent checks the operation,
 context and exact container ID. Use host ID, context ID and full engine
 ID to identify a container. Keep names for display and use them only to
 resolve an unambiguous selection. Send a bounded inventory snapshot and
-then versioned changes. Resync on an event gap or reconnect. Show
+then a versioned stream of changes keyed by the same identity. Resync
+on an event gap or reconnect. Show
 unsupported operations from engine capabilities. Stream bounded log and
 terminal data on separate lanes with backpressure. Reuse Console terminal
 sessions for the shell and show when the container has exited. Keep a
