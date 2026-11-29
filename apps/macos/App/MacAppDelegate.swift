@@ -33,6 +33,12 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
         signal(SIGPIPE, SIG_IGN)
     }
 
+    /// Reads again what the person may have changed while the app was behind,
+    /// such as a permission in System Settings.
+    func applicationDidBecomeActive(_ notification: Notification) {
+        Task { await model.cameForward() }
+    }
+
     /// Quits at once when nothing is in progress; otherwise after the model has
     /// finished or undone it.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

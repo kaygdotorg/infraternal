@@ -68,6 +68,18 @@ enum Permission: Equatable, CaseIterable {
     }
 }
 
+/// What one permission's row shows.
+enum PermissionRow: Equatable {
+    /// The app is waiting for the person to turn it on.
+    case waiting
+    /// It was just confirmed.
+    case justGranted
+    /// It is on.
+    case allowed
+    /// It is off, as far as the app knows: offer the step.
+    case off
+}
+
 /// What the capture app says it may do.
 struct Permissions: Equatable {
     /// Whether it may read the screen.

@@ -132,7 +132,8 @@ struct ThisMacView: View {
 
     /// One permission: waiting, just granted, allowed, or the step to allow it.
     @ViewBuilder private func permissionRow(_ permission: Permission) -> some View {
-        if model.waitingFor == permission {
+        switch model.row(for: permission) {
+        case .waiting:
             VStack(alignment: .leading, spacing: 4) {
                 Text("→ Waiting for \(permission.name) for \(permission.entry)…")
                     .font(TypeRole.body)
@@ -147,11 +148,11 @@ struct ThisMacView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-        } else if model.granted == permission {
+        case .justGranted:
             FactRow(label: permission.name, value: "✓ \(permission.name) granted.")
-        } else if model.permissions?.has(permission) == true {
+        case .allowed:
             FactRow(label: permission.name, value: "Allowed")
-        } else {
+        case .off:
             ActionRow(
                 title: "Allow \(permission.name)",
                 detail: permission.why,

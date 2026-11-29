@@ -158,6 +158,7 @@ final class AppModel: ObservableObject {
         guard !Task.isCancelled else { return }
         if let read {
             status = read
+            if granted == .localNetwork && read.localNetwork != "allowed" { granted = nil }
             if let joined = read.server { server = joined }
             if statusFailed { message = nil }
         } else if message == nil || statusFailed {
@@ -346,6 +347,9 @@ final class AppModel: ObservableObject {
     func openInBrowser() {
         guard let url = URL(string: server), url.scheme == "https" else { return }
         platform.open(url)
+        // App windows in the browser need the desktop permissions, which the
+        // person may have turned off since the last read.
+        Task { await readPermissionsIfAsked() }
     }
 
     /// Returns once a window of the app can be seen.
@@ -487,6 +491,7 @@ final class AppModel: ObservableObject {
         }
         guard !Task.isCancelled else { return }
         permissions = read
+        if let granted, read?.has(granted) == false { self.granted = nil }
     }
 
     /// Guides one missing grant: ask macOS where it can, open the pane, wait, and
@@ -528,6 +533,25 @@ final class AppModel: ObservableObject {
 
     /// Stops waiting for a grant.
     func stopWaiting() { stoppedWaiting = true }
+
+    /// What the row of one permission shows.
+    func row(for permission: Permission) -> PermissionRow {
+        if waitingFor == permission { return .waiting }
+        // What the process that uses it says now comes before what was confirmed.
+        let on = permission == .localNetwork
+            ? status?.localNetwork == "allowed"
+            : permissions?.has(permission) == true
+        guard on else { return .off }
+        return granted == permission ? .justGranted : .allowed
+    }
+
+    /// The person came back to the app, often from System Settings: read again
+    /// what they may have changed there.
+    func cameForward() async {
+        guard screen == .main else { return }
+        await refresh()
+        await readPermissionsIfAsked()
+    }
 
     /// Asks the process that uses the permission whether it has it now.
     private func isGranted(_ permission: Permission) async -> Bool {

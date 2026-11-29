@@ -854,5 +854,70 @@ await checks.asyncTest("a permission already granted opens no pane and asks macO
     checks.equal(command.calls, ["__app permissions"])
 }
 
+await checks.asyncTest("a permission the person turned off again is offered again") {
+    let command = try FakeCommand(permissionsCommand)
+    let grant = command.folder.appendingPathComponent("grant")
+    try Data().write(to: grant)
+    let app = model(command, FakeMac(home: command.folder))
+    await app.start()
+    await app.allow(.screenRecording)
+    checks.equal(app.row(for: .screenRecording), .justGranted)
+    try FileManager.default.removeItem(at: grant)
+    await app.cameForward()
+    checks.equal(app.granted, nil)
+    checks.equal(app.row(for: .screenRecording), .off)
+    try Data().write(to: grant)
+    await app.cameForward()
+    checks.equal(app.row(for: .screenRecording), .allowed)
+}
+
+await checks.asyncTest("bringing the app forward reads the permissions again") {
+    let command = try FakeCommand(permissionsCommand)
+    let grant = command.folder.appendingPathComponent("grant")
+    try Data().write(to: grant)
+    let app = model(command, FakeMac(home: command.folder))
+    let delegate = MacAppDelegate(model: app)
+    await app.start()
+    await app.allow(.screenRecording)
+    try FileManager.default.removeItem(at: grant)
+    delegate.applicationDidBecomeActive(Notification(name: NSApplication.didBecomeActiveNotification))
+    checks.expect(await eventually { app.row(for: .screenRecording) == .off }, "still shown as granted")
+}
+
+await checks.asyncTest("opening the browser reads a permission the person asked for again") {
+    let command = try FakeCommand(permissionsCommand)
+    let grant = command.folder.appendingPathComponent("grant")
+    try Data().write(to: grant)
+    let app = model(command, FakeMac(home: command.folder))
+    await app.start()
+    await app.allow(.screenRecording)
+    try FileManager.default.removeItem(at: grant)
+    app.openInBrowser()
+    checks.expect(await eventually { app.row(for: .screenRecording) == .off }, "still shown as granted")
+}
+
+await checks.asyncTest("coming back asks the capture app nothing before the person asked") {
+    let command = try FakeCommand(permissionsCommand)
+    let app = model(command, FakeMac(home: command.folder))
+    await app.start()
+    await app.cameForward()
+    checks.equal(command.calls.filter { $0.contains("permissions") }, [])
+}
+
+await checks.asyncTest("a Local Network grant that was turned off is no longer shown as granted") {
+    let allowed = statusLine().replacingOccurrences(of: "\"local_network\":null", with: "\"local_network\":\"allowed\"")
+    let denied = allowed.replacingOccurrences(of: "\"allowed\"", with: "\"denied\"")
+    let command = try FakeCommand("""
+    if [ -e "$here/revoked" ]; then echo '\(denied)'; else echo '\(allowed)'; fi
+    """)
+    let app = model(command, FakeMac(home: command.folder))
+    await app.allow(.localNetwork)
+    checks.equal(app.row(for: .localNetwork), .justGranted)
+    try Data().write(to: command.folder.appendingPathComponent("revoked"))
+    await app.refresh()
+    checks.equal(app.granted, nil)
+    checks.equal(app.row(for: .localNetwork), .off)
+}
+
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
 exit(checks.failed == 0 ? 0 : 1)
