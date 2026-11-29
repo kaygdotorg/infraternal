@@ -78,7 +78,9 @@ use crate::{
 };
 use bytes::{BufMut, BytesMut};
 use gotatun::x25519::{PublicKey as X25519PublicKey, StaticSecret};
-use infraternal_mesh::path_choice::{Path, Samples, Selector, band, first_choice, inside_band};
+use infraternal_mesh::path_choice::{
+    Path, Samples, Selector, band, beats, first_choice, inside_band,
+};
 #[cfg(target_os = "linux")]
 use infraternal_plugin_relay::probe::{self, ProbeKey};
 use infraternal_plugin_relay::{
@@ -887,6 +889,24 @@ impl PeerState {
             || !self.selector.dwell_over(now)
             || !inside_band(&self.rtt[quic], &self.rtt[standby], now)
         {
+            return false;
+        }
+        // When the direct path would take over from the standby anyway, go there in one move
+        // through the measured rule, not via QUIC and a second dwell (J1419 nit).
+        let direct_wins = self
+            .direct
+            .as_ref()
+            .filter(|direct| direct.answered)
+            .is_some_and(|direct| {
+                beats(
+                    Path::Direct,
+                    &direct.samples,
+                    Path::Relay(standby),
+                    &self.rtt[standby],
+                    now,
+                )
+            });
+        if direct_wins {
             return false;
         }
         let Some(id) = self.links[quic] else {
@@ -3002,6 +3022,28 @@ mod tests {
         assert!(moved.is_some(), "the much faster direct path never won");
         assert!(state.on_direct());
         assert_eq!(state.failed_quic, None);
+    }
+
+    /// When QUIC and the direct path are both ready once the dwell has passed, the pair goes
+    /// straight to the direct path, without a QUIC stop and a second dwell (J1419 nit).
+    #[test]
+    fn a_ready_direct_path_wins_over_reclaiming_quic() {
+        let mut state = failed_over_at(Duration::from_secs(5))
+            .with_direct("127.0.0.1:51820".parse().unwrap(), false);
+        let mut moved = None;
+        for second in 6..=40 {
+            let now = Duration::from_secs(second);
+            state.rtt[0].record(now, Duration::from_millis(35));
+            state.rtt[1].record(now, Duration::from_millis(35));
+            state.record_direct(now, Duration::from_millis(36), false);
+            if state.choose(now) {
+                moved = Some(second);
+                break;
+            }
+        }
+        assert_eq!(moved, Some(15), "one move once the dwell has passed");
+        assert!(state.on_direct(), "the pair must land on the direct path, not on QUIC");
+        assert_eq!(state.active, None);
     }
 
     /// A QUIC slot whose TCP standby is up backs off to a minute, not five seconds, so a
