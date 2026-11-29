@@ -131,6 +131,15 @@ const JOIN_PATHS: &str = "This --data or --state directory is reserved for the i
 const JOIN_PATHS_RECOVERY: &str =
     "Choose another directory, or leave out --data and --state, then run agent join again.";
 
+/// Why a Linux account with no local entry is refused (owner decision, 2026-11-29, #625).
+#[cfg(target_os = "linux")]
+const NO_LOCAL_ACCOUNT: &str = "This account isn't in the local user database (/etc/passwd), so the infraternal agent can't run as it.";
+
+/// The next step after [`NO_LOCAL_ACCOUNT`].
+#[cfg(target_os = "linux")]
+const NO_LOCAL_ACCOUNT_RECOVERY: &str =
+    "Use an account that's listed in /etc/passwd, then run the command again.";
+
 /// Advice when an explicitly chosen standalone runtime fails its local privacy checks.
 #[cfg(target_os = "linux")]
 const UNSAFE_RUNTIME: &str = "Use an absolute --state path without symlinks or dot components. Choose a location under directories owned by root or this account and writable only by their owners. The runtime and its sessions directory must belong to this account and have mode 0700.";
@@ -170,6 +179,9 @@ pub(crate) enum Failure {
     /// so it stopped before enrolling the machine.
     #[cfg(target_os = "linux")]
     JoinPaths,
+    /// The account running the command has no entry in the local user database.
+    #[cfg(target_os = "linux")]
+    NoLocalAccount,
     /// The explicit standalone runtime path failed its local privacy checks.
     #[cfg(target_os = "linux")]
     UnsafeRuntime,
@@ -189,6 +201,8 @@ impl std::fmt::Display for Failure {
             Self::ManagedPaths => MANAGED_PATHS,
             #[cfg(target_os = "linux")]
             Self::JoinPaths => JOIN_PATHS,
+            #[cfg(target_os = "linux")]
+            Self::NoLocalAccount => NO_LOCAL_ACCOUNT,
             #[cfg(target_os = "linux")]
             Self::UnsafeRuntime => UNSAFE_RUNTIME,
             Self::AgentLink => "The server opened the WebSocket at /remote/agent, but no infraternal agent link answered inside it. Deploy a server build that matches this infraternal agent and try again.",
@@ -994,6 +1008,8 @@ pub(crate) fn public_error(error: &io::Error) -> &'static str {
         #[cfg(target_os = "linux")]
         Some(Failure::JoinPaths) => JOIN_PATHS,
         #[cfg(target_os = "linux")]
+        Some(Failure::NoLocalAccount) => NO_LOCAL_ACCOUNT,
+        #[cfg(target_os = "linux")]
         Some(Failure::UnsafeRuntime) => UNSAFE_RUNTIME,
         Some(Failure::Refused) | None => "Remote infraternal agent operation failed",
     }
@@ -1002,8 +1018,10 @@ pub(crate) fn public_error(error: &io::Error) -> &'static str {
 /// Supply a generic retry hint only when the refusal has no runtime instructions of its own.
 pub(crate) fn public_recovery(error: &io::Error) -> &'static str {
     #[cfg(target_os = "linux")]
-    if Failure::of(error) == Some(Failure::JoinPaths) {
-        return JOIN_PATHS_RECOVERY;
+    match Failure::of(error) {
+        Some(Failure::JoinPaths) => return JOIN_PATHS_RECOVERY,
+        Some(Failure::NoLocalAccount) => return NO_LOCAL_ACCOUNT_RECOVERY,
+        _ => {}
     }
     #[cfg(target_os = "linux")]
     if matches!(
@@ -1468,14 +1486,19 @@ pub(crate) async fn run(data: &Path, state: Option<PathBuf>) -> io::Result<()> {
 }
 
 /// Use the account record for managed paths, independent of the service environment.
+///
+/// Both `agent join` and `agent run` come through here, so an account that has
+/// no local entry is refused by that name in both. Only the local lookup counts;
+/// other account directories aren't supported.
 #[cfg(target_os = "linux")]
 fn account_home(uid: nix::unistd::Uid) -> io::Result<PathBuf> {
     if uid.is_root() {
         // The root install uses /var/lib/infraternal regardless of its home.
         return Ok(PathBuf::from("/"));
     }
-    nix::unistd::User::from_uid(uid)?
-        .map(|account| account.dir)
+    let account = nix::unistd::User::from_uid(uid)?
+        .ok_or_else(|| Failure::NoLocalAccount.error(io::ErrorKind::NotFound))?;
+    Some(account.dir)
         .filter(|home| home.is_absolute())
         .ok_or_else(|| Failure::ManagedPaths.error(io::ErrorKind::InvalidInput))
 }

@@ -3513,6 +3513,8 @@ fn run_remote_agent(
                     }
                     Some(remote::Failure::Dns(_) | remote::Failure::Connect) => Exit::Unreachable,
                     #[cfg(target_os = "linux")]
+                    Some(remote::Failure::NoLocalAccount) => Exit::NotAllowed,
+                    #[cfg(target_os = "linux")]
                     Some(
                         remote::Failure::ManagedPaths
                         | remote::Failure::JoinPaths

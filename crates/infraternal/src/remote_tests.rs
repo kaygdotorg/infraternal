@@ -731,6 +731,21 @@ fn bootstrap_uses_metadata_of_open_identity_directory() {
     assert_eq!(Failure::of(&error), Some(Failure::ManagedPaths));
 }
 
+/// An account the local user database doesn't list is refused with a sentence
+/// that says so, not as a path problem. `agent join` and `agent run` both look
+/// their account up through this function.
+#[cfg(target_os = "linux")]
+#[test]
+fn account_without_a_local_entry_is_refused_by_name() {
+    // Above every range that hosts hand out; the first assertion proves it is free.
+    let uid = nix::unistd::Uid::from_raw(4_000_000_017);
+    assert!(nix::unistd::User::from_uid(uid).unwrap().is_none());
+    let error = account_home(uid).unwrap_err();
+    assert_eq!(Failure::of(&error), Some(Failure::NoLocalAccount));
+    assert_eq!(public_error(&error), NO_LOCAL_ACCOUNT);
+    assert_eq!(public_recovery(&error), NO_LOCAL_ACCOUNT_RECOVERY);
+}
+
 /// The account record wins with either a blank or redirected service environment.
 #[cfg(target_os = "linux")]
 #[test]
