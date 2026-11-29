@@ -967,5 +967,51 @@ await checks.asyncTest("after a repair that finished, a quit has nothing to undo
     checks.equal(app.hasQuitWork, true)
 }
 
+checks.test("fish is asked to join its PATH with colons itself") {
+    checks.expect(ShellPath.question(for: "/opt/homebrew/bin/fish").contains("string join : -- $PATH"))
+    for shell in ["/bin/zsh", "/bin/bash"] {
+        let question = ShellPath.question(for: shell)
+        checks.expect(question.contains("\"$PATH\"") && !question.contains("string join"), question)
+    }
+}
+
+// A real fish, when the runner names one: the fake shells above cannot show how
+// fish itself joins its PATH.
+if let fish = ProcessInfo.processInfo.environment["INFRATERNAL_TEST_FISH"] {
+    for (name, mark) in [("a path variable", ""), ("a PATH that lost its path mark", "--unpath ")] {
+        await checks.asyncTest("a real fish reports \(name) as the app reads it") {
+            let home = try temporaryFolder()
+            defer { try? FileManager.default.removeItem(at: home) }
+            let link = CommandLink(home: home, bundled: home.appendingPathComponent("bundled"))
+            let other = home.appendingPathComponent("first bin")
+            let config = home.appendingPathComponent(".config/fish")
+            for folder in [other, config] {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            }
+            let command = other.appendingPathComponent("infraternal")
+            try Data("#!/bin/sh\n".utf8).write(to: command)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: command.path)
+            // The probe runs the shell by this name, with a home of its own.
+            let shell = home.appendingPathComponent("fish")
+            try Data(("#!/bin/sh\nunset XDG_CONFIG_HOME XDG_DATA_HOME ZDOTDIR\n"
+                + "HOME='\(home.path)' exec '\(fish)' \"$@\"\n").utf8).write(to: shell)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shell.path)
+            let startup = config.appendingPathComponent("config.fish")
+            for (folders, wanted) in [
+                ("'\(link.directory.path)'", CommandLink.Reach.found),
+                ("'\(other.path)' '\(link.directory.path)'", .shadowed(command.path)),
+            ] {
+                try Data("set -gx \(mark)PATH \(folders) /usr/bin /bin\n".utf8).write(to: startup)
+                let facts = await ShellPath.read(shell: shell.path, limit: .seconds(20))
+                checks.expect(facts != nil, "fish did not answer")
+                checks.equal(link.reach(path: facts?.path ?? ""), wanted)
+                checks.equal(facts?.zdotdir, nil)
+            }
+        }
+    }
+} else {
+    print("SKIP the real fish tests: set INFRATERNAL_TEST_FISH to a fish binary")
+}
+
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
 exit(checks.failed == 0 ? 0 : 1)

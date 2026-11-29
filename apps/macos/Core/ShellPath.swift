@@ -25,11 +25,24 @@ enum ShellPath {
     static func read(shell: String, limit: Duration = .seconds(5)) async -> ShellFacts? {
         guard knows(shell) else { return nil }
         let seconds = Double(limit.components.seconds) + Double(limit.components.attoseconds) / 1e18
-        // The three values are separated by the unit separator, which no path holds.
-        let question = "printf '\\n\(marker)%s\\037%s\\037%s\\n' \"$PATH\" \"$ZDOTDIR\" \"$XDG_CONFIG_HOME\""
+        let question = question(for: shell)
         return await Task.detached {
             ask(shell, ["-lic", question], within: seconds).map(facts)
         }.value
+    }
+
+    /// The command `shell` runs to print its answer line: PATH, ZDOTDIR and
+    /// XDG_CONFIG_HOME, separated by the unit separator, which no path holds.
+    static func question(for shell: String) -> String {
+        let print = "printf '\\n\(marker)%s\\037%s\\037%s\\n'"
+        let folders = "\"$ZDOTDIR\" \"$XDG_CONFIG_HOME\""
+        guard URL(fileURLWithPath: shell).lastPathComponent == "fish" else {
+            return "\(print) \"$PATH\" \(folders)"
+        }
+        // fish holds PATH as a list. In quotes it is joined with colons only while
+        // the variable is marked as a path, so join it ourselves. The variable
+        // keeps an empty PATH from shifting the other values.
+        return "set -l entries (string join : -- $PATH); \(print) \"$entries\" \(folders)"
     }
 
     /// Splits the answer line into the three values.
