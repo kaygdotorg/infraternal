@@ -82,8 +82,24 @@ final class EnrolmentVault: @unchecked Sendable {
     }
 
     /// Erases whatever is saved.
-    func forgetAll() {
-        lock.withLock { try? store.erase() }
+    func forgetAll() throws {
+        try lock.withLock { try store.erase() }
+    }
+
+    /// Erases everything a join leaves on the phone: the saved record with its key
+    /// handle, and the mesh node's directory with its `WireGuard` key and peer
+    /// state. Both are attempted; the first failure is thrown.
+    func eraseJoin(meshDirectory: URL) throws {
+        var failure: Error?
+        do { try forgetAll() } catch { failure = error }
+        do {
+            try FileManager.default.removeItem(at: meshDirectory)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            // Nothing was left there.
+        } catch {
+            failure = failure ?? error
+        }
+        if let failure { throw failure }
     }
 
     /// The saved record, if it can be read. The caller holds the lock.

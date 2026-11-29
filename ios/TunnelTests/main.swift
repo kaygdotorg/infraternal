@@ -1097,14 +1097,118 @@ func onlyAnsweringPeersCountAsConnected() async {
     report.expect(peer(nil).summary == "10.0.0.1:20254 · no handshake yet · sent 148 B, received 0 B", peer(nil).summary)
 }
 
-/// Only a connected tunnel shows a mesh report; reconnecting says so instead.
-func aReconnectingTunnelShowsNoOldReport() async {
-    let old = MeshReport(keepsJoin: true, signedIn: true, peers: [])
-    for status in [TunnelStart.Status.connecting, .reasserting, .disconnecting, .disconnected, .invalid] {
-        report.expect(MeshReport.current(old, at: status) == nil, "\(status) kept an old report")
+/// A VPN profile and extension that record what forgetting did to them.
+@MainActor
+final class FakeForgettable: ForgettableTunnel {
+    /// What the system reports.
+    var status: TunnelStart.Status
+    /// Whether the extension still holds the join.
+    var holdsJoin = true
+    /// Whether the extension can erase.
+    let canErase: Bool
+    /// Whether a start for forgetting ever comes up.
+    let starts: Bool
+    /// Each action, in order.
+    var actions: [String] = []
+
+    /// A tunnel in `status`.
+    init(_ status: TunnelStart.Status, canErase: Bool = true, starts: Bool = true) {
+        self.status = status
+        self.canErase = canErase
+        self.starts = starts
     }
-    report.expect(MeshReport.current(old, at: .connected) == old, "a current report was dropped")
-    report.expect(MeshReport.words(at: .reasserting)?.title == "Reconnecting", "no words")
+
+    /// Records the stop; the tunnel is down at once.
+    func stop() {
+        actions.append("stop")
+        status = .disconnected
+    }
+
+    /// Records the start; a failing one falls back to disconnected.
+    func startToForget() async throws {
+        actions.append("start to forget")
+        status = starts ? .connected : .connecting
+    }
+
+    /// Erases while running.
+    func erase() async -> Bool {
+        actions.append("erase while \(status)")
+        guard status == .connected, canErase else { return false }
+        holdsJoin = false
+        return true
+    }
+
+    /// Records the removal.
+    func removeProfile() async throws { actions.append("remove profile") }
+}
+
+/// Whatever the VPN is doing, forgetting erases the join while the extension runs
+/// and removes the profile only after it.
+@MainActor
+func forgettingErasesInEveryState() async {
+    for status in [TunnelStart.Status.connected, .disconnected, .connecting, .reasserting, .disconnecting, .invalid] {
+        let tunnel = FakeForgettable(status)
+        do {
+            try await ForgetDevice.run(tunnel, pause: { _ in })
+        } catch {
+            report.expect(false, "\(status): \(error)")
+        }
+        report.expect(!tunnel.holdsJoin, "\(status): the join stayed")
+        report.expect(
+            tunnel.actions == ["stop", "start to forget", "erase while connected", "stop", "remove profile"],
+            "\(status): \(tunnel.actions)"
+        )
+    }
+}
+
+/// An extension that cannot erase, or never starts, keeps the profile, and the
+/// person is told.
+@MainActor
+func aFailedEraseKeepsTheProfile() async {
+    let stuck = FakeForgettable(.disconnected, starts: false)
+    stuck.status = .disconnected
+    for tunnel in [FakeForgettable(.disconnected, canErase: false), stuck] {
+        var failed = false
+        do {
+            try await ForgetDevice.run(tunnel, pause: { _ in tunnel.status = tunnel.starts ? tunnel.status : .disconnected })
+        } catch {
+            failed = true
+        }
+        report.expect(failed, "a failed erase was reported as done")
+        report.expect(!tunnel.actions.contains("remove profile"), "\(tunnel.actions)")
+    }
+}
+
+/// Erasing a join removes the saved record and the mesh node's key and state, also
+/// when there is nothing left.
+func erasingRemovesTheRecordAndTheMeshFiles() async {
+    let store = MemoryStore()
+    let vault = EnrolmentVault(store: store)
+    try? vault.save(savedA)
+    let directory = FileManager.default.temporaryDirectory.appending(path: "mesh-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    try? Data(repeating: 7, count: 32).write(to: directory.appending(path: "wireguard.key"))
+    for _ in 0..<2 {
+        do {
+            try vault.eraseJoin(meshDirectory: directory)
+        } catch {
+            report.expect(false, "\(error)")
+        }
+    }
+    report.expect(store.record.value == nil, "the saved record stayed")
+    report.expect(!FileManager.default.fileExists(atPath: directory.path), "the mesh files stayed")
+    store.locked.update { $0 = true }
+}
+
+/// A saved join is reused even when the app asks to join; a new join meets no old
+/// mesh key; forgetting resumes nothing.
+func aStartReusesASavedJoin() async {
+    report.expect(StartPlan.of(join: true, forget: false, savedHere: true) == .resume, "a saved join was replaced")
+    report.expect(StartPlan.of(join: true, forget: false, savedHere: false) == .joinFresh, "leftovers stayed")
+    report.expect(StartPlan.of(join: false, forget: false, savedHere: false) == .resume, "a plain start")
+    report.expect(StartPlan.of(join: false, forget: false, savedHere: true) == .resume, "a plain start")
+    report.expect(StartPlan.of(join: true, forget: true, savedHere: true) == .forget, "forgetting resumed")
 }
 
 /// A running tunnel that keeps a join, or cannot say, keeps its profile.
@@ -1113,6 +1217,16 @@ func aKeptJoinKeepsItsProfile() async {
     report.expect(!DeviceStanding.mayRewriteProfile(tunnelRunning: true, extensionKeepsJoin: nil), "unknown")
     report.expect(DeviceStanding.mayRewriteProfile(tunnelRunning: true, extensionKeepsJoin: false), "waiting join")
     report.expect(DeviceStanding.mayRewriteProfile(tunnelRunning: false, extensionKeepsJoin: nil), "off")
+}
+
+/// Only a connected tunnel shows a mesh report; reconnecting says so instead.
+func aReconnectingTunnelShowsNoOldReport() async {
+    let old = MeshReport(keepsJoin: true, signedIn: true, peers: [])
+    for status in [TunnelStart.Status.connecting, .reasserting, .disconnecting, .disconnected, .invalid] {
+        report.expect(MeshReport.current(old, at: status) == nil, "\(status) kept an old report")
+    }
+    report.expect(MeshReport.current(old, at: .connected) == old, "a current report was dropped")
+    report.expect(MeshReport.words(at: .reasserting)?.title == "Reconnecting", "no words")
 }
 
 /// Every test, by the behaviour it protects.
@@ -1144,6 +1258,10 @@ let tests: [(String, () async -> Void)] = [
     ("only an erased join allows a new one", onlyAnErasedJoinAllowsANewOne),
     ("the kept join belongs to its profile", theKeptJoinBelongsToItsProfile),
     ("only answering peers count as connected", onlyAnsweringPeersCountAsConnected),
+    ("forgetting erases in every state", forgettingErasesInEveryState),
+    ("a failed erase keeps the profile", aFailedEraseKeepsTheProfile),
+    ("erasing removes the record and the mesh files", erasingRemovesTheRecordAndTheMeshFiles),
+    ("a start reuses a saved join", aStartReusesASavedJoin),
     ("a kept join keeps its profile", aKeptJoinKeepsItsProfile),
     ("a reconnecting tunnel shows no old report", aReconnectingTunnelShowsNoOldReport),
     ("an unanswered clear asks for a reset", anUnansweredClearAsksForAReset),

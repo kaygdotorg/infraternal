@@ -144,7 +144,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                     peers: latest.peers ?? report?.peers
                 )
                 // A join the app lost track of, as after an update, is still kept.
-                if latest.keepsJoin && kept == nil { rememberJoin() }
+                if !busy && latest.keepsJoin && kept == nil { rememberJoin() }
             }
             try? await Task.sleep(for: .seconds(2))
         }
@@ -190,7 +190,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         joinTask = nil
         authSession?.cancel()
         authSession = nil
-        Task { await stopAndRemoveProfile() }
+        Task { await forgetAndRemoveProfile() }
     }
 
     /// Shows why the tunnel ended whenever the extension takes it down itself.
@@ -222,11 +222,17 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             Task { @MainActor in
                 guard let self, let shown = self.manager?.connection,
                       TunnelEnd.mayShow(
-                          joining: self.joinTask != nil,
+                          joining: self.joinTask != nil || self.busy,
                           isShownProfile: ObjectIdentifier(shown) == asked,
                           isDisconnected: shown.status == .disconnected
                       ) else { return }
-                if !DeviceStanding.keepsJoin(after: end) { self.dropJoin() }
+                if !DeviceStanding.keepsJoin(after: end) {
+                    self.dropJoin()
+                } else if end == .savedEnrolmentUnreadable, self.kept == nil {
+                    // The extension holds a join this app lost track of. Show it,
+                    // so the person can connect or forget it.
+                    self.rememberJoin()
+                }
                 self.status = "Disconnected"
                 self.detail = end.message
             }
@@ -309,6 +315,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             detail = "Approved. Connecting to the server."
             let result = try await sendProviderMessage(tunnel, invitation: invitation)
             let payload = try JSONDecoder().decode(JoinResult.self, from: result)
+            // Forgetting may have begun while the extension finished this join.
+            if Task.isCancelled { return }
             updateMemory(payload.memorySamples)
             guard payload.status == "Connected" else {
                 throw JoinFlowError.provider(payload.failure ?? "The server connection did not open.")
@@ -320,15 +328,14 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             logger.notice("J1312_JOIN elapsed_ms=\(payload.joinElapsedMilliseconds ?? 0, privacy: .public)")
             busy = false
         } catch {
-            // A stopped attempt must not clear the request of the one that replaced it.
-            if !Task.isCancelled { waiting = nil }
+            // A stopped attempt leaves the screen and the tunnel to what stopped it:
+            // forgetting stops the tunnel and starts it again itself.
+            if Task.isCancelled { return }
+            waiting = nil
             authSession?.cancel()
             authSession = nil
             startedHere?.stopVPNTunnel()
-            if Task.isCancelled {
-                status = "Not joined"
-                detail = "The VPN has stopped."
-            } else if case JoinFlowError.provider(MeshReport.alreadyJoined) = error {
+            if case JoinFlowError.provider(MeshReport.alreadyJoined) = error {
                 // The extension already holds a join: show it instead of replacing it.
                 rememberJoin()
                 tunnelUp = true
@@ -351,32 +358,40 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         }
     }
 
-    /// Waits for the VPN interface to close before removing this app's profile.
-    private func stopAndRemoveProfile() async {
-        guard let manager else { return }
-        dropJoin()
-        if let session = manager.connection as? NETunnelProviderSession {
-            // Erase the saved key while the extension can still be asked. A stopped
-            // one erases it at its next start, which a new profile makes stale.
-            if session.status == .connected {
-                _ = try? await sendProviderMessage(session, command: "forget")
-            }
-            session.stopVPNTunnel()
-            for _ in 0..<50 {
-                if session.status == .disconnected || session.status == .invalid { break }
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-        }
-        do {
-            try await manager.removeFromPreferences()
-            self.manager = nil
+    /// Erases this phone's join and removes its VPN profile. Both stay, and the
+    /// screen says so, when the extension cannot confirm the erase.
+    private func forgetAndRemoveProfile() async {
+        guard let manager else {
+            dropJoin()
             status = "Not joined"
-            detail = "The VPN has stopped."
             busy = false
-        } catch {
-            detail = "The tunnel profile could not be removed."
-            busy = false
+            return
         }
+        busy = true
+        status = "Forgetting"
+        detail = "Erasing this device's key."
+        do {
+            try await ForgetDevice.run(
+                SystemTunnel(manager: manager, model: self),
+                pause: { try await Task.sleep(for: $0) }
+            )
+            self.manager = nil
+            dropJoin()
+            tunnelUp = false
+            status = "Not joined"
+            detail = "This device's key is erased."
+        } catch {
+            status = "Not forgotten"
+            detail = String(describing: ForgetDevice.NotErased())
+        }
+        busy = false
+    }
+
+    /// Asks a running extension to erase its join.
+    fileprivate func askToErase(_ session: NETunnelProviderSession) async -> Bool {
+        guard let bytes = try? await sendProviderMessage(session, command: "forget"),
+              let reply = try? JSONDecoder().decode([String: Bool].self, from: bytes) else { return false }
+        return reply["erased"] == true
     }
 
     /// Asks a running extension whether it keeps a join; nil when it cannot say.
@@ -509,6 +524,41 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             }
         }
     }
+}
+
+/// The system's VPN profile, as forgetting uses it.
+private struct SystemTunnel: ForgettableTunnel {
+    /// The app's VPN profile.
+    let manager: NETunnelProviderManager
+    /// Sends the erase message.
+    let model: JoinModel
+
+    /// The system's status in the app's own terms.
+    var status: TunnelStart.Status { TunnelStart.Status(manager.connection.status) }
+
+    /// Asks the system to stop the tunnel.
+    func stop() { manager.connection.stopVPNTunnel() }
+
+    /// Enables the profile, which another VPN app may have switched off, and
+    /// starts the extension to erase.
+    func startToForget() async throws {
+        manager.isEnabled = true
+        try await manager.saveToPreferences()
+        try await manager.loadFromPreferences()
+        guard let session = manager.connection as? NETunnelProviderSession else {
+            throw ForgetDevice.NotErased()
+        }
+        try session.startVPNTunnel(options: ["forget": NSNumber(value: true)])
+    }
+
+    /// Asks the running extension to erase.
+    func erase() async -> Bool {
+        guard let session = manager.connection as? NETunnelProviderSession else { return false }
+        return await model.askToErase(session)
+    }
+
+    /// Removes the profile.
+    func removeProfile() async throws { try await manager.removeFromPreferences() }
 }
 
 /// One command that the app sends to its packet tunnel provider.

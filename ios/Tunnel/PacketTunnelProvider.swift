@@ -60,13 +60,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             .providerConfiguration
         hostname = configuration?["hostname"] as? String ?? hostname
         settingsClears.tunnelStarting()
-        // A start for a new join leaves the saved enrollment alone, so a broken one
-        // can never stand in the way of replacing it.
-        let joining = (options?["join"] as? NSNumber)?.boolValue ?? false
+        let profile = configuration?["profile"] as? String ?? ""
         sessionLock.withLock {
-            profile = configuration?["profile"] as? String ?? ""
+            self.profile = profile
             stopping = false
             enrolled = nil
+        }
+        let forget = (options?["forget"] as? NSNumber)?.boolValue ?? false
+        let join = (options?["join"] as? NSNumber)?.boolValue ?? false
+        let plan = StartPlan.of(join: join, forget: forget, savedHere: !forget && holdsSavedJoin(profile))
+        if plan == .joinFresh {
+            do {
+                try vault.eraseJoin(meshDirectory: Self.meshDirectoryURL)
+            } catch {
+                completionHandler(error)
+                return
+            }
         }
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
@@ -75,7 +84,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         settings.ipv4Settings = ipv4
         setTunnelNetworkSettings(settings) { [weak self] error in
             completionHandler(error)
-            if error == nil && !joining { self?.resumeSavedEnrolment() }
+            if error == nil && plan == .resume { self?.resumeSavedEnrolment() }
         }
     }
 
@@ -152,22 +161,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ) {
         // Stopping removes the settings, so no worker needs to wait for a clear.
         settingsClears.tunnelStopping()
-        let retired = sessionLock.withLock {
-            stopping = true
-            enrolled = nil
-            meshEnrolment = nil
-            reconnect?.cancel()
-            reconnect = nil
-            stopWatchingUnderlay()
-            packetPump?.stop()
-            packetPump = nil
-            if let mesh = meshSession { teardowns.begin(mesh) }
-            meshSession = nil
-            let previous = control
-            control = nil
-            return previous
-        }
-        retired?.close()
+        sessionLock.withLock { endSession() }?.close()
         // The system may end the process once this reports back, so wait until
         // every worker, including one that retired itself, has released its state.
         Task { [teardowns] in
@@ -188,8 +182,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         if message.command == "forget" {
-            vault.forgetAll()
-            completionHandler(Data("{}".utf8))
+            Task { [weak self] in
+                let erased = await self?.eraseEverything() ?? false
+                completionHandler(try? JSONEncoder().encode(["erased": erased]))
+            }
             return
         }
         if message.command == "report" {
@@ -199,7 +195,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if message.command == "enrolment" {
             // An installed node means the server accepted a join. Another key now
             // would add a second device and drop this one.
-            if sessionLock.withLock({ meshSession != nil }) {
+            let (installed, profile) = sessionLock.withLock { (meshSession != nil, self.profile) }
+            if installed || holdsSavedJoin(profile) {
                 completionHandler(try? JSONEncoder().encode(["error": MeshReport.alreadyJoined]))
                 return
             }
@@ -346,6 +343,49 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    /// Whether a join is saved for `profile`, or the store cannot say: either way
+    /// another join would add a second device.
+    private func holdsSavedJoin(_ profile: String) -> Bool {
+        guard !profile.isEmpty else { return false }
+        do {
+            return try vault.load(profile: profile) != nil
+        } catch {
+            return true
+        }
+    }
+
+    /// Drop the session and its enrollment, so nothing can publish, reconnect or
+    /// save for them. Returns the connection to close. The caller holds the lock.
+    private func endSession() -> HTTPSDeviceControl? {
+        stopping = true
+        enrolled = nil
+        meshEnrolment = nil
+        reconnect?.cancel()
+        reconnect = nil
+        stopWatchingUnderlay()
+        packetPump?.stop()
+        packetPump = nil
+        if let mesh = meshSession { teardowns.begin(mesh) }
+        meshSession = nil
+        let previous = control
+        control = nil
+        return previous
+    }
+
+    /// End any session, wait until its node has released its files, then erase the
+    /// saved join and the node's directory. Reports whether both are gone.
+    private func eraseEverything() async -> Bool {
+        sessionLock.withLock { endSession() }?.close()
+        await teardowns.finished()
+        do {
+            try vault.eraseJoin(meshDirectory: Self.meshDirectoryURL)
+            return true
+        } catch {
+            logger.error("J580_FORGET_FAILED \(String(describing: type(of: error)), privacy: .public)")
+            return false
+        }
+    }
+
     /// Open a platform-trusted WebSocket for the enrolled origin.
     private func openControl(_ carrier: DeviceHttpsCarrier) throws -> HTTPSDeviceControl {
         guard let address = URL(string: carrier.websocketUrl()) else {
@@ -369,15 +409,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Keep an accepted enrollment for the next tunnel start. A failure leaves this
     /// tunnel working and only means a new approval later.
     private func save(_ attempt: Enrolled) {
-        let profile = sessionLock.withLock { self.profile }
         do {
-            guard !profile.isEmpty else { return }
-            try vault.save(SavedEnrolment(
-                profile: profile,
-                keyHandle: attempt.keyHandle,
-                enrolment: attempt.join.storedEnrolment(),
-                serverLeaf: attempt.join.serverLeaf()
-            ))
+            // Under the lock, so an erase that has ended this session cannot be
+            // followed by a save of it.
+            try sessionLock.withLock {
+                guard !stopping, enrolled === attempt, !profile.isEmpty else { return }
+                try vault.save(SavedEnrolment(
+                    profile: profile,
+                    keyHandle: attempt.keyHandle,
+                    enrolment: attempt.join.storedEnrolment(),
+                    serverLeaf: attempt.join.serverLeaf()
+                ))
+            }
         } catch {
             Logger(subsystem: "InfraternalTunnel", category: "enrolment")
                 .error("The enrollment could not be saved: \(String(describing: error), privacy: .public)")
@@ -495,9 +538,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         })
     }
 
+    /// Where the mesh node keeps its `WireGuard` key, policy and peer state.
+    private static var meshDirectoryURL: URL {
+        URL.applicationSupportDirectory.appending(path: "MeshNode", directoryHint: .isDirectory)
+    }
+
     /// Prepare extension-owned WireGuard state that remains readable after the first device unlock.
     private static func meshDirectory() throws -> String {
-        var directory = URL.applicationSupportDirectory.appending(path: "MeshNode", directoryHint: .isDirectory)
+        var directory = meshDirectoryURL
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [
             .posixPermissions: 0o700,
             .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
