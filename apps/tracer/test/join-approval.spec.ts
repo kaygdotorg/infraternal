@@ -6,6 +6,8 @@
 import { expect, test, type Page } from "playwright/test";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { tracerEvidencePath } from "./evidence-path";
+import { expectKeyValueWrapping } from "./helpers/key-value-wrapping";
 
 const CODE = "AbCdEfGhIjKlMnOp";
 const FINGERPRINT = "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCde";
@@ -135,6 +137,22 @@ test("the screen says what is being approved in plain words", async ({ page }) =
   await expect(page.getByText("Approve device sign-in")).toHaveCount(0);
   await expect(page.getByText("hosts:read")).toHaveCount(0);
 });
+
+for (const [name, viewport] of [["desktop", { width: 1440, height: 900 }], ["phone", { width: 393, height: 852 }]] as const) {
+  for (const theme of ["ink", "paper"]) {
+    test(`the shared machine facts stay readable: ${name} ${theme}`, async ({ browser }) => {
+      const context = await browser.newContext({ viewport, colorScheme: theme === "ink" ? "dark" : "light", ...(name === "phone" ? { hasTouch: true, isMobile: true } : {}) });
+      const page = await context.newPage();
+      await mockJoin(page, { hostname: "home-a-machine-01" });
+      await page.goto(`/?theme=${theme}#join=${CODE}`);
+      const rows = page.locator("#device-approval-facts .ui-kv-row");
+      await expect(rows).toHaveCount(2);
+      await expectKeyValueWrapping(rows, `machine approval ${name} ${theme}`);
+      await page.screenshot({ path: tracerEvidencePath("J1416", `machine-approval-${name}-${theme}.png`) });
+      await context.close();
+    });
+  }
+}
 
 test("a user service is named as such", async ({ page }) => {
   await mockJoin(page, { mode: "user" });

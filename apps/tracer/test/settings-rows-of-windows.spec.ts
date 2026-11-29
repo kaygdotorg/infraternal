@@ -7,6 +7,8 @@
  */
 import { mkdirSync } from "node:fs";
 import { expect, test, type Page } from "playwright/test";
+import { expectKeyValueWrapping } from "./helpers/key-value-wrapping";
+import { tracerEvidencePath } from "./evidence-path";
 
 const SHOTS = process.env.SETTINGS_SHOTS;
 /** `SETTINGS_THEME=latte` writes the light captures (the default is the dark `mocha`). */
@@ -24,6 +26,30 @@ const ROWS = ["appearance", "terminal", "you", "machines", "mesh", "sharing", "a
 const WINDOW_COUNTS = [2, 4, 5, 3, 5, 2, 2];
 /** Total windows expected in the desktop and phone versions of the same fixture. */
 const WINDOW_COUNT = WINDOW_COUNTS.reduce((total, count) => total + count, 0);
+
+for (const [name, viewport, scale, mobile] of [
+  ["desktop", { width: 1440, height: 900 }, 2, false],
+  ["phone", { width: 393, height: 852 }, 3, true],
+] as const) {
+  for (const theme of ["ink", "paper"]) {
+    test(`a short Settings fact stays together in the shared list: ${name} ${theme}`, async ({ browser }) => {
+      const context = await browser.newContext({ viewport, deviceScaleFactor: scale, ...(mobile ? { hasTouch: true, isMobile: true } : {}) });
+      const page = await context.newPage();
+      await page.goto(`/?mock=1&proto=clusters&docs=1&scene=3&theme=${theme}&bg=none&at=machines`);
+      await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
+      // sleep: the preview's opening animation has no event; the action should land after the canvas settles.
+      await page.waitForTimeout(1800);
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: "canvas:settings:machines.updates", source: "keyboard" } })));
+      const rows = page.locator('[data-window-id="s-machines-updates"] .ui-kv-row');
+      await expect(rows).toHaveCount(3, { timeout: 15_000 });
+      const behind = page.locator('[data-window-id="s-machines-updates"] .ui-kv-row', { has: page.locator(".ui-kv-key", { hasText: "Behind" }) }).locator(".ui-kv-value");
+      await expect(behind).toHaveText("1 machine");
+      await expectKeyValueWrapping(rows, `Settings Updates ${name} ${theme}`);
+      await page.screenshot({ path: tracerEvidencePath("J1416", `settings-one-machine-${name}-${theme}.png`) });
+      await context.close();
+    });
+  }
+}
 
 async function open(page: Page, extra = ""): Promise<void> {
   await page.goto(`${URL}${extra.includes("&at=") ? extra : `&at=appearance${extra}`}`);
@@ -48,6 +74,7 @@ const active = (page: Page): Promise<string | undefined> => page.evaluate(() => 
 
 /** Rows inside one window: the name, help, control and (for typed settings) range share one left edge; switch and choice rows carry no caption; the control and its Reset share a centre line. */
 async function checkRows(page: Page, windowId: string): Promise<number> {
+  await expectKeyValueWrapping(page.locator(`[data-window-id="${windowId}"] .ui-kv-row`), `settings ${windowId}`);
   const rows = await page.evaluate((id) => [...document.querySelectorAll<HTMLElement>(`[data-window-id="${id}"] .ui-setting`)].map((r) => {
     const q = (s: string): DOMRect => r.querySelector(s)!.getBoundingClientRect();
     const kind = r.dataset.kind ?? "";
