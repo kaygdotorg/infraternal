@@ -122,6 +122,7 @@ test("the owner's map: rows, windows and their order", () => {
     "Appearance: Themes, Layout",
     "Terminal: Typing, Hosts, Scrollback, Multiplexer",
     "You: Profile, Passkeys, Recovery, Apps, Devices",
+    "People: Everyone",
     // App Windows: the server switch for Mac app windows (#146, D349).
     "Machines: New Machines, Updates, App Windows",
     "Mesh: Keys, Names, Access, Networks, Connections",
