@@ -168,6 +168,7 @@ pub struct EnrollmentService {
     pub endpoint: EnrollmentEndpoint,
 }
 
+/// Shared state for the remote enrollment and revocation HTTP router.
 #[derive(Clone)]
 struct Api {
     auth: Auth,
@@ -195,6 +196,7 @@ pub(crate) struct InvitationRequest {
 #[derive(Clone)]
 pub(crate) struct InvitationIssuer(Api);
 impl InvitationIssuer {
+    /// Construct an issuer sharing the server's auth store, enrollment ledger, and CA source.
     pub(crate) fn new(
         auth: Auth,
         pool: SqlitePool,

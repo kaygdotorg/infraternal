@@ -452,12 +452,13 @@ fn chains_to_at(
         .verify_client_cert(leaf, &[], now)
         .map(|_| ())
         .map_err(|error| match error {
-            rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYet) => {
-                JoinError::Refused(JoinRefusalReason::CertificateNotYetValid)
-            }
-            rustls::Error::InvalidCertificate(rustls::CertificateError::Expired) => {
-                JoinError::Refused(JoinRefusalReason::CertificateExpired)
-            }
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidYet
+                | rustls::CertificateError::NotValidYetContext { .. },
+            ) => JoinError::Refused(JoinRefusalReason::CertificateNotYetValid),
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Expired | rustls::CertificateError::ExpiredContext { .. },
+            ) => JoinError::Refused(JoinRefusalReason::CertificateExpired),
             _ => JoinError::Reply,
         })
 }
