@@ -13,340 +13,346 @@
 #   curl -fsSL https://infraternal.com/install.sh | sh -s -- --channel edge
 #   sh install.sh [--channel stable|edge] [--output PATH]
 #   sh install.sh --join https://server.example [--channel stable|edge]
-set -eu
-LC_ALL=C
-export LC_ALL
+# Treat the whole stream as one command. The final closing parenthesis must be the last byte.
+(
+main() {
+  set -eu
+  LC_ALL=C
+  export LC_ALL
 
-channel="stable"
-output=""
-server=""
-join=0
-origin="${INFRATERNAL_RELEASE_ORIGIN:-https://infraternal.com}"
+  channel="stable"
+  output=""
+  server=""
+  join=0
+  origin="${INFRATERNAL_RELEASE_ORIGIN:-https://infraternal.com}"
 
-usage() {
-  printf 'usage: install.sh [--channel stable|edge] [--output PATH | --join HTTPS_ORIGIN]\n' >&2
-  exit 2
-}
+  usage() {
+    printf 'usage: install.sh [--channel stable|edge] [--output PATH | --join HTTPS_ORIGIN]\n' >&2
+    exit 2
+  }
 
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --channel)
-      [ "$#" -ge 2 ] || usage
-      channel="$2"
-      shift 2
-      ;;
-    --channel=*)
-      channel="${1#--channel=}"
-      shift
-      ;;
-    --join)
-      [ "$#" -ge 2 ] && [ "$join" -eq 0 ] || usage
-      join=1
-      server="$2"
-      shift 2
-      ;;
-    --output)
-      [ "$#" -ge 2 ] || usage
-      output="$2"
-      shift 2
-      ;;
-    --output=*)
-      output="${1#--output=}"
-      shift
-      ;;
-    -h|--help)
-      usage
-      ;;
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --channel)
+        [ "$#" -ge 2 ] || usage
+        channel="$2"
+        shift 2
+        ;;
+      --channel=*)
+        channel="${1#--channel=}"
+        shift
+        ;;
+      --join)
+        [ "$#" -ge 2 ] && [ "$join" -eq 0 ] || usage
+        join=1
+        server="$2"
+        shift 2
+        ;;
+      --output)
+        [ "$#" -ge 2 ] || usage
+        output="$2"
+        shift 2
+        ;;
+      --output=*)
+        output="${1#--output=}"
+        shift
+        ;;
+      -h|--help)
+        usage
+        ;;
+      *)
+        printf 'unknown option: %s\n' "$1" >&2
+        usage
+        ;;
+    esac
+  done
+
+  case "$channel" in
+    stable|edge) ;;
     *)
-      printf 'unknown option: %s\n' "$1" >&2
-      usage
+      printf 'invalid channel "%s" (expected stable or edge)\n' "$channel" >&2
+      exit 2
       ;;
   esac
-done
 
-case "$channel" in
-  stable|edge) ;;
-  *)
-    printf 'invalid channel "%s" (expected stable or edge)\n' "$channel" >&2
-    exit 2
-    ;;
-esac
-
-# Strip trailing slashes and refuse non-HTTPS origins except loopback test fixtures.
-origin="$(printf '%s' "$origin" | sed 's:/*$::')"
-curl_proto="=https"
-case "$origin" in
-  https://*) ;;
-  http://127.0.0.1:*)
-    printf '%s\n' "$origin" | awk '/^http:\/\/127\.0\.0\.1:[0-9]+$/ { ok = 1 } END { exit(ok ? 0 : 1) }' || {
-      printf 'invalid release origin\n' >&2
+  # Strip trailing slashes and refuse non-HTTPS origins except loopback test fixtures.
+  origin="$(printf '%s' "$origin" | sed 's:/*$::')"
+  curl_proto="=https"
+  case "$origin" in
+    https://*) ;;
+    http://127.0.0.1:*)
+      printf '%s\n' "$origin" | awk '/^http:\/\/127\.0\.0\.1:[0-9]+$/ { ok = 1 } END { exit(ok ? 0 : 1) }' || {
+        printf 'invalid release origin\n' >&2
+        exit 2
+      }
+      curl_proto="=http"
+      ;;
+    *)
+      printf 'release origin must use https://\n' >&2
       exit 2
+      ;;
+  esac
+
+  os="$(uname -s)"
+  arch="$(uname -m)"
+  if [ "$join" -eq 1 ]; then
+    [ -z "$output" ] || usage
+    # Rosetta reports x86_64 in a translated shell on Apple silicon.
+    if [ "$os" != Darwin ] ||
+       { [ "$arch" != arm64 ] && [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true)" != 1 ]; }; then
+      printf 'Adding a Mac with this command requires Apple silicon.\n' >&2
+      exit 1
+    fi
+    [ "$(id -u)" != 0 ] || { printf 'Run this command as your Mac account without sudo.\n' >&2; exit 1; }
+    # Only an HTTPS origin reaches terminal output and the CLI. The CLI parses
+    # the URL again before it opens a connection.
+    printf '%s\n' "$server" | awk '
+      NR != 1 || $0 !~ /^https:\/\/([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]+)?\/?$/ { bad = 1 }
+      END { exit(bad || NR != 1) }
+    ' || { printf 'Use an HTTPS server address without a path.\n' >&2; exit 2; }
+    server="${server%/}"
+    payload=infraternal-macos-arm64.zip
+    hash_tool=shasum
+  else
+    if [ "$os" != Linux ] || [ "$arch" != x86_64 ]; then
+      printf 'The Infraternal server binary requires Linux x86-64.\n' >&2
+      exit 1
+    fi
+    output="${output:-./infraternal}"
+    if [ -d "$output" ]; then
+      printf 'output path is a directory: %s\n' "$output" >&2
+      exit 1
+    fi
+    out_dir="$(dirname -- "$output")"
+    if [ ! -d "$out_dir" ]; then
+      printf 'output directory does not exist: %s\n' "$out_dir" >&2
+      exit 1
+    fi
+    payload=infraternal
+    hash_tool=sha256sum
+  fi
+  for tool in curl ssh-keygen "$hash_tool" awk cmp mktemp; do
+    command -v "$tool" >/dev/null 2>&1 || {
+      printf 'missing required tool: %s\n' "$tool" >&2
+      exit 1
     }
-    curl_proto="=http"
-    ;;
-  *)
-    printf 'release origin must use https://\n' >&2
-    exit 2
-    ;;
-esac
+  done
 
-os="$(uname -s)"
-arch="$(uname -m)"
-if [ "$join" -eq 1 ]; then
-  [ -z "$output" ] || usage
-  # Rosetta reports x86_64 in a translated shell on Apple silicon.
-  if [ "$os" != Darwin ] ||
-     { [ "$arch" != arm64 ] && [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true)" != 1 ]; }; then
-    printf 'Adding a Mac with this command requires Apple silicon.\n' >&2
-    exit 1
-  fi
-  [ "$(id -u)" != 0 ] || { printf 'Run this command as your Mac account without sudo.\n' >&2; exit 1; }
-  # Only an HTTPS origin reaches terminal output and the CLI. The CLI parses
-  # the URL again before it opens a connection.
-  printf '%s\n' "$server" | awk '
-    NR != 1 || $0 !~ /^https:\/\/([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]+)?\/?$/ { bad = 1 }
-    END { exit(bad || NR != 1) }
-  ' || { printf 'Use an HTTPS server address without a path.\n' >&2; exit 2; }
-  server="${server%/}"
-  payload=infraternal-macos-arm64.zip
-  hash_tool=shasum
-else
-  if [ "$os" != Linux ] || [ "$arch" != x86_64 ]; then
-    printf 'The Infraternal server binary requires Linux x86-64.\n' >&2
-    exit 1
-  fi
-  output="${output:-./infraternal}"
-  if [ -d "$output" ]; then
-    printf 'output path is a directory: %s\n' "$output" >&2
-    exit 1
-  fi
-  out_dir="$(dirname -- "$output")"
-  if [ ! -d "$out_dir" ]; then
-    printf 'output directory does not exist: %s\n' "$out_dir" >&2
-    exit 1
-  fi
-  payload=infraternal
-  hash_tool=sha256sum
-fi
-for tool in curl ssh-keygen "$hash_tool" awk cmp mktemp; do
-  command -v "$tool" >/dev/null 2>&1 || {
-    printf 'missing required tool: %s\n' "$tool" >&2
-    exit 1
+  umask 077
+  staging="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-install.XXXXXX")"
+  dest_tmp=""
+  cleanup() {
+    rm -rf -- "$staging"
+    if [ -n "$dest_tmp" ]; then
+      rm -f -- "$dest_tmp"
+    fi
   }
-done
+  trap cleanup 0
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
-umask 077
-staging="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-install.XXXXXX")"
-dest_tmp=""
-cleanup() {
-  rm -rf -- "$staging"
-  if [ -n "$dest_tmp" ]; then
-    rm -f -- "$dest_tmp"
-  fi
-}
-trap cleanup 0
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-# Embedded release signing public keys from release/allowed_signers (D184, D224).
-cat <<'EOF' > "$staging/allowed_signers"
+  # Embedded release signing public keys from release/allowed_signers (D184, D224).
+  cat <<'EOF' > "$staging/allowed_signers"
 release@infraternal.com namespaces="infraternal-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFuyvevVswnws0hN+Ch12peOKEEivKh/FBTN7+SN59HE release-key-1
 release@infraternal.com namespaces="infraternal-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKaaLYxFOfvYIE4SOReWCtfFPuygJh58hbWQGgUVk5Wk release-key-2-spare
 EOF
 
-fetch_bounded() {
-  url="$1"
-  dest="$2"
-  max_bytes="$3"
-  allow_missing="${4:-0}"
-  status="$(curl -q --silent --show-error --location --proto "$curl_proto" --proto-redir "$curl_proto" \
-    --connect-timeout 10 --max-time 180 --max-filesize "$max_bytes" -o "$dest" -w '%{http_code}' "$url")" || return 1
-  if [ "$allow_missing" = "1" ] && [ "$status" = "404" ]; then
-    return 44
-  fi
-  if [ "$status" != "200" ]; then
-    printf 'download failed (%s): %s\n' "$status" "$url" >&2
-    return 1
-  fi
-  size="$(wc -c < "$dest" | tr -d '[:space:]')"
-  if [ "$size" -gt "$max_bytes" ]; then
-    printf 'downloaded file exceeded size limit: %s\n' "$url" >&2
-    return 1
-  fi
-}
+  fetch_bounded() {
+    url="$1"
+    dest="$2"
+    max_bytes="$3"
+    allow_missing="${4:-0}"
+    status="$(curl -q --silent --show-error --location --proto "$curl_proto" --proto-redir "$curl_proto" \
+      --connect-timeout 10 --max-time 180 --max-filesize "$max_bytes" -o "$dest" -w '%{http_code}' "$url")" || return 1
+    if [ "$allow_missing" = "1" ] && [ "$status" = "404" ]; then
+      return 44
+    fi
+    if [ "$status" != "200" ]; then
+      printf 'download failed (%s): %s\n' "$status" "$url" >&2
+      return 1
+    fi
+    size="$(wc -c < "$dest" | tr -d '[:space:]')"
+    if [ "$size" -gt "$max_bytes" ]; then
+      printf 'downloaded file exceeded size limit: %s\n' "$url" >&2
+      return 1
+    fi
+  }
 
-# 1. Fetch the channel pointer (stable never falls back to edge).
-pointer_rc=0
-fetch_bounded "$origin/releases/channels/$channel.json" "$staging/pointer.json" 65536 1 || pointer_rc=$?
-if [ "$pointer_rc" -eq 44 ]; then
-  if [ "$channel" = "stable" ]; then
-    printf 'no stable release yet\n' >&2
-  else
-    printf 'no edge release yet\n' >&2
+  # 1. Fetch the channel pointer (stable never falls back to edge).
+  pointer_rc=0
+  fetch_bounded "$origin/releases/channels/$channel.json" "$staging/pointer.json" 65536 1 || pointer_rc=$?
+  if [ "$pointer_rc" -eq 44 ]; then
+    if [ "$channel" = "stable" ]; then
+      printf 'no stable release yet\n' >&2
+    else
+      printf 'no edge release yet\n' >&2
+    fi
+    exit 1
+  elif [ "$pointer_rc" -ne 0 ]; then
+    exit 1
   fi
-  exit 1
-elif [ "$pointer_rc" -ne 0 ]; then
-  exit 1
-fi
 
-# 2. Extract and validate the candidate version from the pointer JSON.
-version="$(awk '
-  { raw = raw $0 "\n" }
-  END {
-    sub(/^[ \t\r\n]+/, "", raw)
-    if (substr(raw, 1, 1) != "{") exit 1
-    count = 0
-    rest = raw
-    while (match(rest, /"version"[ \t\r\n]*:[ \t\r\n]*"[^"]*"/)) {
-      count++
-      tok = substr(rest, RSTART, RLENGTH)
-      sub(/^"version"[ \t\r\n]*:[ \t\r\n]*"/, "", tok)
-      sub(/"$/, "", tok)
-      ver = tok
-      rest = substr(rest, RSTART + RLENGTH)
+  # 2. Extract and validate the candidate version from the pointer JSON.
+  version="$(awk '
+    { raw = raw $0 "\n" }
+    END {
+      sub(/^[ \t\r\n]+/, "", raw)
+      if (substr(raw, 1, 1) != "{") exit 1
+      count = 0
+      rest = raw
+      while (match(rest, /"version"[ \t\r\n]*:[ \t\r\n]*"[^"]*"/)) {
+        count++
+        tok = substr(rest, RSTART, RLENGTH)
+        sub(/^"version"[ \t\r\n]*:[ \t\r\n]*"/, "", tok)
+        sub(/"$/, "", tok)
+        ver = tok
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+      if (count != 1) exit 1
+      print ver
     }
-    if (count != 1) exit 1
-    print ver
-  }
-' "$staging/pointer.json")" || {
-  printf 'invalid release pointer\n' >&2
-  exit 1
-}
-
-if [ "$channel" = "stable" ]; then
-  printf '%s\n' "$version" | awk '/^[0-9]+\.[0-9]+\.[0-9]+$/ { ok = 1 } END { exit(ok ? 0 : 1) }' || {
-    printf 'release pointer belongs to another channel\n' >&2
+  ' "$staging/pointer.json")" || {
+    printf 'invalid release pointer\n' >&2
     exit 1
   }
-else
-  printf '%s\n' "$version" | awk '/^edge-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z$/ { ok = 1 } END { exit(ok ? 0 : 1) }' || {
-    printf 'release pointer belongs to another channel\n' >&2
-    exit 1
-  }
-fi
 
-# 3. Fetch signed metadata and verify the OpenSSH signature.
-base="$origin/releases/$version"
-fetch_bounded "$base/SHA256SUMS" "$staging/SHA256SUMS" 65536
-fetch_bounded "$base/SHA256SUMS.sig" "$staging/SHA256SUMS.sig" 1024
-fetch_bounded "$base/VERSION" "$staging/VERSION" 128
-
-if ! ssh-keygen -Y verify -f "$staging/allowed_signers" -I release@infraternal.com \
-    -n infraternal-release -s "$staging/SHA256SUMS.sig" < "$staging/SHA256SUMS" >/dev/null 2>&1; then
-  printf 'release signature could not be verified\n' >&2
-  exit 1
-fi
-
-# Read the signed digests for VERSION and the selected platform payload.
-digests="$(awk -v payload="$payload" '
-  {
-    if (NF != 2 || length($1) != 64 || $1 ~ /[^0-9a-f]/) exit 1
-    if ($2 !~ /^[A-Za-z0-9_.\/-]+$/ || index($2, "..") || substr($2, 1, 1) == "/") exit 1
-    if (seen[$2]++) exit 1
-    digest[$2] = $1
-  }
-  END {
-    if (!seen["VERSION"] || !seen[payload]) exit 1
-    print digest["VERSION"] " " digest[payload]
-  }
-' "$staging/SHA256SUMS")" || {
-  printf 'This release has no verified download for the selected platform.\n' >&2
-  exit 1
-}
-
-version_sha="${digests%% *}"
-binary_sha="${digests#* }"
-
-# Use each platform's native hash tool. Hash stdin so TMPDIR paths never
-# enter the checksum parser.
-check_digest() {
-  if [ "$hash_tool" = shasum ]; then
-    actual="$(shasum -a 256 < "$2")" || return 1
+  if [ "$channel" = "stable" ]; then
+    printf '%s\n' "$version" | awk '/^[0-9]+\.[0-9]+\.[0-9]+$/ { ok = 1 } END { exit(ok ? 0 : 1) }' || {
+      printf 'release pointer belongs to another channel\n' >&2
+      exit 1
+    }
   else
-    actual="$(sha256sum < "$2")" || return 1
+    printf '%s\n' "$version" | awk '/^edge-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z$/ { ok = 1 } END { exit(ok ? 0 : 1) }' || {
+      printf 'release pointer belongs to another channel\n' >&2
+      exit 1
+    }
   fi
-  [ "${actual%% *}" = "$1" ]
+
+  # 3. Fetch signed metadata and verify the OpenSSH signature.
+  base="$origin/releases/$version"
+  fetch_bounded "$base/SHA256SUMS" "$staging/SHA256SUMS" 65536
+  fetch_bounded "$base/SHA256SUMS.sig" "$staging/SHA256SUMS.sig" 1024
+  fetch_bounded "$base/VERSION" "$staging/VERSION" 128
+
+  if ! ssh-keygen -Y verify -f "$staging/allowed_signers" -I release@infraternal.com \
+      -n infraternal-release -s "$staging/SHA256SUMS.sig" < "$staging/SHA256SUMS" >/dev/null 2>&1; then
+    printf 'release signature could not be verified\n' >&2
+    exit 1
+  fi
+
+  # Read the signed digests for VERSION and the selected platform payload.
+  digests="$(awk -v payload="$payload" '
+    {
+      if (NF != 2 || length($1) != 64 || $1 ~ /[^0-9a-f]/) exit 1
+      if ($2 !~ /^[A-Za-z0-9_.\/-]+$/ || index($2, "..") || substr($2, 1, 1) == "/") exit 1
+      if (seen[$2]++) exit 1
+      digest[$2] = $1
+    }
+    END {
+      if (!seen["VERSION"] || !seen[payload]) exit 1
+      print digest["VERSION"] " " digest[payload]
+    }
+  ' "$staging/SHA256SUMS")" || {
+    printf 'This release has no verified download for the selected platform.\n' >&2
+    exit 1
+  }
+
+  version_sha="${digests%% *}"
+  binary_sha="${digests#* }"
+
+  # Use each platform's native hash tool. Hash stdin so TMPDIR paths never
+  # enter the checksum parser.
+  check_digest() {
+    if [ "$hash_tool" = shasum ]; then
+      actual="$(shasum -a 256 < "$2")" || return 1
+    else
+      actual="$(sha256sum < "$2")" || return 1
+    fi
+    [ "${actual%% *}" = "$1" ]
+  }
+
+  # 5. Verify signed VERSION digest and exact match against the pointer version.
+  if ! check_digest "$version_sha" "$staging/VERSION"; then
+    printf 'signed VERSION checksum mismatch\n' >&2
+    exit 1
+  fi
+  if ! printf '%s\n' "$version" | cmp -s - "$staging/VERSION"; then
+    printf 'signed VERSION does not match the release pointer\n' >&2
+    exit 1
+  fi
+
+  # Verify and run all three macOS components as one release set. Up owns
+  # the enrollment, the account lock, the LaunchAgent and rollback.
+  join_mac() {
+    fetch_bounded "$base/$payload" "$staging/mac.zip" 134217728
+    check_digest "$binary_sha" "$staging/mac.zip" || {
+      printf 'Mac bundle checksum mismatch.\n' >&2
+      return 1
+    }
+    /usr/bin/ditto -x -k "$staging/mac.zip" "$staging/mac"
+    set -- "$staging/mac/infraternal-macos-arm64-$version-"*
+    [ "$#" -eq 1 ] && [ -d "$1" ] && [ ! -L "$1" ] || {
+      printf 'The Mac bundle layout is invalid.\n' >&2
+      return 1
+    }
+    cli="$1/infraternal"
+    helper="$1/infraternal-desktop-helper"
+    app="$1/InfraternalCaptureHelper.app"
+    # Developer ID Application certificate requirement. Apple issues online
+    # tickets for the two executables and a stapled ticket for the capture app.
+    requirement='=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+    if ! /usr/bin/codesign --verify --strict --check-notarization -R "$requirement" "$cli" "$helper" >/dev/null 2>&1 ||
+       ! /usr/bin/codesign --verify --strict -R "$requirement" "$app" >/dev/null 2>&1 ||
+       ! /usr/sbin/spctl --assess --type execute "$app" >/dev/null 2>&1; then
+      printf 'macOS could not verify the signed and notarized bundle.\n' >&2
+      return 1
+    fi
+    printf '\nAdd this Mac to %s\n' "$server"
+    printf 'Platform       macOS on Apple silicon\n'
+    printf 'Service        Runs while you are signed in\n'
+    printf 'Release        %s (%s)\n' "$version" "$channel"
+    printf 'Install path   ~/Library/Application Support/infraternal\n'
+    printf 'Administrator  Needed once to install the mesh helper\n'
+    printf 'Approval       Open the terminal link and use your passkey\n'
+
+    # A pipeline supplies the script on stdin. Give consent and the join its
+    # controlling terminal so sudo, cancellation and the CLI prompts work.
+    if ! ( : < /dev/tty ) 2>/dev/null || [ ! -t 1 ]; then
+      printf 'Run this command in Terminal to continue.\n' >&2
+      return 1
+    fi
+    printf '\nContinue? [y/N] '
+    IFS= read -r answer < /dev/tty || answer=
+    case "$answer" in
+      y|Y|yes|YES) ;;
+      *) printf 'Install cancelled.\n'; return 0 ;;
+    esac
+    INFRATERNAL_INSTALLER_JOIN=1 "$cli" up "$server" < /dev/tty
+  }
+
+  if [ "$join" -eq 1 ]; then
+    join_mac
+    exit
+  fi
+
+  # 6. Download the server image next to the destination, verify its signed SHA-256 digest, and rename atomically.
+  if [ -d "$output" ]; then
+    printf 'output path is a directory: %s\n' "$output" >&2
+    exit 1
+  fi
+  dest_tmp="$(mktemp "$out_dir/.infraternal.XXXXXX")"
+  fetch_bounded "$base/infraternal" "$dest_tmp" 134217728
+  if ! check_digest "$binary_sha" "$dest_tmp"; then
+    printf 'server binary checksum mismatch\n' >&2
+    exit 1
+  fi
+
+  chmod 0755 "$dest_tmp"
+  mv -f -- "$dest_tmp" "$output"
+  dest_tmp=""
+  printf 'Verified and saved infraternal %s to %s\n' "$version" "$output"
+  printf 'Next: %s server init --dry-run\n' "$output"
 }
 
-# 5. Verify signed VERSION digest and exact match against the pointer version.
-if ! check_digest "$version_sha" "$staging/VERSION"; then
-  printf 'signed VERSION checksum mismatch\n' >&2
-  exit 1
-fi
-if ! printf '%s\n' "$version" | cmp -s - "$staging/VERSION"; then
-  printf 'signed VERSION does not match the release pointer\n' >&2
-  exit 1
-fi
-
-# Verify and run all three macOS components as one release set. Up owns
-# the enrollment, the account lock, the LaunchAgent and rollback.
-join_mac() {
-  fetch_bounded "$base/$payload" "$staging/mac.zip" 134217728
-  check_digest "$binary_sha" "$staging/mac.zip" || {
-    printf 'Mac bundle checksum mismatch.\n' >&2
-    return 1
-  }
-  /usr/bin/ditto -x -k "$staging/mac.zip" "$staging/mac"
-  set -- "$staging/mac/infraternal-macos-arm64-$version-"*
-  [ "$#" -eq 1 ] && [ -d "$1" ] && [ ! -L "$1" ] || {
-    printf 'The Mac bundle layout is invalid.\n' >&2
-    return 1
-  }
-  cli="$1/infraternal"
-  helper="$1/infraternal-desktop-helper"
-  app="$1/InfraternalCaptureHelper.app"
-  # Developer ID Application certificate requirement. Apple issues online
-  # tickets for the two executables and a stapled ticket for the capture app.
-  requirement='=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
-  if ! /usr/bin/codesign --verify --strict --check-notarization -R "$requirement" "$cli" "$helper" >/dev/null 2>&1 ||
-     ! /usr/bin/codesign --verify --strict -R "$requirement" "$app" >/dev/null 2>&1 ||
-     ! /usr/sbin/spctl --assess --type execute "$app" >/dev/null 2>&1; then
-    printf 'macOS could not verify the signed and notarized bundle.\n' >&2
-    return 1
-  fi
-  printf '\nAdd this Mac to %s\n' "$server"
-  printf 'Platform       macOS on Apple silicon\n'
-  printf 'Service        Runs while you are signed in\n'
-  printf 'Release        %s (%s)\n' "$version" "$channel"
-  printf 'Install path   ~/Library/Application Support/infraternal\n'
-  printf 'Administrator  Needed once to install the mesh helper\n'
-  printf 'Approval       Open the terminal link and use your passkey\n'
-
-  # A pipeline supplies the script on stdin. Give consent and the join its
-  # controlling terminal so sudo, cancellation and the CLI prompts work.
-  if ! ( : < /dev/tty ) 2>/dev/null || [ ! -t 1 ]; then
-    printf 'Run this command in Terminal to continue.\n' >&2
-    return 1
-  fi
-  printf '\nContinue? [y/N] '
-  IFS= read -r answer < /dev/tty || answer=
-  case "$answer" in
-    y|Y|yes|YES) ;;
-    *) printf 'Install cancelled.\n'; return 0 ;;
-  esac
-  INFRATERNAL_INSTALLER_JOIN=1 "$cli" up "$server" < /dev/tty
-}
-
-if [ "$join" -eq 1 ]; then
-  join_mac
-  exit
-fi
-
-# 6. Download the server image next to the destination, verify its signed SHA-256 digest, and rename atomically.
-if [ -d "$output" ]; then
-  printf 'output path is a directory: %s\n' "$output" >&2
-  exit 1
-fi
-dest_tmp="$(mktemp "$out_dir/.infraternal.XXXXXX")"
-fetch_bounded "$base/infraternal" "$dest_tmp" 134217728
-if ! check_digest "$binary_sha" "$dest_tmp"; then
-  printf 'server binary checksum mismatch\n' >&2
-  exit 1
-fi
-
-chmod 0755 "$dest_tmp"
-mv -f -- "$dest_tmp" "$output"
-dest_tmp=""
-printf 'Verified and saved infraternal %s to %s\n' "$version" "$output"
-printf 'Next: %s server init --dry-run\n' "$output"
+main "$@")

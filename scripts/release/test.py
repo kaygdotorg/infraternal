@@ -583,5 +583,22 @@ manifest={"component":"traefik","version":"3.7.17","release_version":a.release_v
                 worker.join()
             self.assertNotEqual(run('verify').returncode, 0)
 
+class InstallerStreamTests(unittest.TestCase):
+    """Check that the shell must receive a whole installer before starting work."""
+
+    def test_every_incomplete_prefix_is_inert(self):
+        """A closed pipe cannot start the installer at any byte boundary."""
+        installer = (ROOT / 'scripts/release/install.sh').read_bytes()
+        shell = [os.environ.get('INSTALLER_TEST_SH', 'sh'), '-x', '-s', '--', '--help']
+        options = dict(capture_output=True, env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'})
+        for end in range(len(installer)):
+            result = subprocess.run(shell, input=installer[:end], **options)
+            traced = any(line.startswith(b'+') for line in result.stderr.splitlines())
+            if traced or result.stdout:
+                self.fail(f'installer executed at byte {end} of {len(installer)}')
+        complete = subprocess.run(shell, input=installer, **options)
+        self.assertIn(b'usage: install.sh', complete.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()
