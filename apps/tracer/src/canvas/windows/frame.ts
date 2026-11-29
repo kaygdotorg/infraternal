@@ -233,7 +233,7 @@ export function resizeHost(cx: Ctx, rec: WinRec): WindowResizeHost {
     },
     apply(f: ResizeFrame): void {
       const colEl = rec.card.root.parentElement as HTMLElement;
-      if (rowGroup(colEl) && rows) { rows.apply(colEl, f); return; }
+      if (rowGroup(colEl) && rows) { rows.apply(f); return; }
       const w = Math.round(f.width / cam.z);
       setColumnWidth(colEl, w, cx.state.metrics);
       colEl.dataset.user = "1";

@@ -92,7 +92,7 @@ export const drawnWidth = (w: number, m: Pick<Metrics, "minW" | "maxW">): number
 export function contentSize(view: ViewModel, m: Metrics): { w: number; h: number } {
   if (view.layout === "graph") return view.graph ?? { w: 880, h: 400 };
   const n = Math.max(1, view.cols.length);
-  const w = view.cols.length ? view.cols.reduce((sum, c) => sum + drawnWidth(c.w, m), 0) + COLUMN_GAP * (n - 1) : m.colW;
+  const w = view.packedRows?.width ?? (view.cols.length ? view.cols.reduce((sum, c) => sum + drawnWidth(c.w, m), 0) + COLUMN_GAP * (n - 1) : m.colW);
   return { w, h: view.cols.length ? m.clh : Math.round(m.clh * 0.7) };
 }
 
