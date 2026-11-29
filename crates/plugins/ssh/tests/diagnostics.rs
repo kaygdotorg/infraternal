@@ -210,6 +210,8 @@ fn dynamic_public_trust_is_retained_without_becoming_file_only_admission() {
     ).is_none());
 }
 
+/// A join that cannot look up the server's name keeps only the allow-listed DNS
+/// line, shown as plain text. The private remote bytes around it never reach the failure.
 #[test]
 fn failed_join_retains_only_the_allowlisted_host_dns_error() {
     let failure = classify(
