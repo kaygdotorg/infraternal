@@ -175,9 +175,9 @@ manifest={"component":"traefik","version":"3.7.17","release_version":a.release_v
                     result = subprocess.run([str(repo / 'scripts/release' / name),version],env=env,text=True,capture_output=True)
                     self.assertEqual(result.returncode,2,result.stderr)
 
-    def darwin_handoff(self, repo, name, version, body=None, status="Accepted"):
+    def darwin_handoff(self, repo, name, version, body=None, status="Accepted", source=None):
         """Create a notarization handoff fixture with one CLI and both companion files."""
-        source = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+        source = source or subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
         directory = repo / name
         directory.mkdir()
         header = bytes.fromhex('cffaedfe0c000001')
@@ -647,6 +647,34 @@ class InstallerEnvironmentTests(unittest.TestCase):
             )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b'Using release origin: ' + origin.encode(), result.stderr)
+
+
+class MacHandoffMemoryTests(unittest.TestCase):
+    """Check artifact validation without reading a whole executable at once."""
+
+    def test_finds_a_version_split_across_a_read_boundary(self):
+        """Chunked version checking works even when two reads hold the stamp."""
+        from unittest.mock import patch
+        from macos_handoff import validate
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = '1' * 40
+            version = 'edge-20261129T155959Z'
+            mach_o = bytes.fromhex('cffaedfe0c000001')
+            cli = mach_o.ljust(65530, b'\0') + version.encode()
+            directory = Path(ReleaseScripts().darwin_handoff(
+                Path(temporary), 'mac', version, cli, source=source,
+            ))
+            read_bytes = Path.read_bytes
+
+            def limited_read(path):
+                """Let validation read small metadata files normally."""
+                if path.name == 'infraternal-aarch64-darwin':
+                    raise AssertionError('validator read the whole executable')
+                return read_bytes(path)
+
+            with patch.object(Path, 'read_bytes', limited_read):
+                validate(directory, version, source)
 
 
 if __name__ == '__main__':

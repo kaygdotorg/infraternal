@@ -12,6 +12,18 @@ def digest(stream):
     return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def contains_stamp(stream, stamp):
+    """Find the build version with bounded memory, even across two reads."""
+    overlap = len(stamp) - 1
+    tail = b""
+    for chunk in iter(lambda: stream.read(65536), b""):
+        window = tail + chunk
+        if stamp in window:
+            return True
+        tail = window[-overlap:] if overlap > 0 else b""
+    return False
+
+
 def validate(directory, version, source):
     """Require the requested version and commit, and the same CLI in both downloads."""
     expected = {
@@ -39,8 +51,8 @@ def validate(directory, version, source):
     with cli.open("rb") as stream:
         if stream.read(8) != bytes.fromhex("cffaedfe0c000001"):
             raise ValueError("the macOS CLI is not arm64 Mach-O")
-    if version.encode() not in cli.read_bytes():
-        raise ValueError("the macOS CLI is missing its version stamp")
+        if not contains_stamp(stream, version.encode()):
+            raise ValueError("the macOS CLI is missing its version stamp")
 
     folder = f"infraternal-macos-arm64-{version}-{source[:12]}/"
     with zipfile.ZipFile(directory / "infraternal-macos-arm64.zip") as archive:
