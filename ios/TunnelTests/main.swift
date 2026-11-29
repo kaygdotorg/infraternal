@@ -216,7 +216,7 @@ final class KeeperFixture: @unchecked Sendable {
     /// The keeper under test.
     private(set) lazy var keeper = ControlKeeper<FakeConnection>(
         enrolment: enrolment,
-        current: first,
+        current: startsConnected ? first : nil,
         retryUnit: retryUnit,
         open: { [unowned self] in
             let attempt = opens.update { count in
@@ -227,15 +227,23 @@ final class KeeperFixture: @unchecked Sendable {
             opened.update { $0.append(connection) }
             return connection
         },
-        adopt: { _ in true }
+        adopt: { _ in true },
+        connected: { [unowned self] _ in connected.update { $0 += 1 } }
     )
+
+    /// Connections the keeper reported as carrying the policy.
+    let connected = Shared(0)
+    /// Whether the keeper starts with `first`.
+    private let startsConnected: Bool
 
     /// Builds the fixture around `script`.
     init(
         retryUnit: Duration = longRetry,
+        startsConnected: Bool = true,
         script: @escaping (Int, KeeperFixture) throws -> FakeConnection
     ) {
         self.retryUnit = retryUnit
+        self.startsConnected = startsConnected
         self.script = script
     }
 
@@ -873,6 +881,54 @@ func theKeychainItemIsPrivateToThisDevice() async {
     report.expect(item[kSecAttrAccessGroup as String] == nil, "a shared access group is named")
 }
 
+/// A restored enrollment keeps trying for its first connection, as after a boot
+/// with no network yet, and reports it once.
+func aRestoredEnrolmentMakesItsFirstConnection() async {
+    let fixture = KeeperFixture(retryUnit: .milliseconds(1), startsConnected: false) { attempt, _ in
+        if attempt < 3 { throw URLError(.notConnectedToInternet) }
+        return FakeConnection()
+    }
+    let running = fixture.start()
+    report.expect(await eventually { fixture.connected.value == 1 }, "never connected")
+    report.expect(fixture.opens.value == 3, "\(fixture.opens.value) attempts instead of 3")
+    report.expect(!fixture.enrolment.isRetired(), "a network failure ended the enrollment")
+    running.cancel()
+    report.expect(await running.value == false, "a cancelled keeper asked for retirement")
+}
+
+/// Access refused at the first connection forgets the saved enrollment and takes the
+/// tunnel down.
+func aRefusedRestoreForgetsTheEnrolment() async {
+    let fixture = KeeperFixture(retryUnit: .milliseconds(1), startsConnected: false) { _, fixture in
+        fixture.enrolment.retired.update { $0 = true }
+        throw URLError(.userAuthenticationRequired)
+    }
+    report.expect(await fixture.start().value, "the keeper did not ask for retirement")
+    let forgotten = Shared(0)
+    let cancelled = Shared<[TunnelEnd]>([])
+    retireEnrolment(
+        fixture.enrolment,
+        teardowns: Teardowns(),
+        detach: { true },
+        forget: { forgotten.update { $0 += 1 } },
+        cancelTunnel: { end in cancelled.update { $0.append(end) } }
+    )
+    report.expect(forgotten.value == 1, "the ended enrollment was kept")
+    report.expect(cancelled.value == [.accessEnded], "cancelled with \(cancelled.value)")
+}
+
+/// A packet refusal or a stale attempt keeps the saved enrollment.
+func onlyEndedAccessForgetsTheEnrolment() async {
+    let forgotten = Shared(0)
+    retireEnrolment(FakeEnrolment(), because: .packetsRefused, teardowns: Teardowns(), detach: { true },
+                    forget: { forgotten.update { $0 += 1 } }, cancelTunnel: { _ in })
+    let ended = FakeEnrolment()
+    ended.retired.update { $0 = true }
+    retireEnrolment(ended, teardowns: Teardowns(), detach: { false },
+                    forget: { forgotten.update { $0 += 1 } }, cancelTunnel: { _ in })
+    report.expect(forgotten.value == 0, "a live or stale enrollment was forgotten")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -901,6 +957,9 @@ let tests: [(String, () async -> Void)] = [
     ("an unreadable store keeps its record", anUnreadableStoreKeepsItsRecord),
     ("only the saved key changes its record", onlyTheSavedKeyChangesItsRecord),
     ("the keychain item is private to this device", theKeychainItemIsPrivateToThisDevice),
+    ("a restored enrollment makes its first connection", aRestoredEnrolmentMakesItsFirstConnection),
+    ("a refused restore forgets the enrollment", aRefusedRestoreForgetsTheEnrolment),
+    ("only ended access forgets the enrollment", onlyEndedAccessForgetsTheEnrolment),
     ("a refused write is retried", aRefusedWriteIsRetried),
     ("a lasting refusal is reported", aLastingRefusalIsReported),
     ("a stopped pump reports no refusal", aStoppedPumpReportsNoRefusal),
