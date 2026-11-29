@@ -1163,7 +1163,11 @@ mod tests {
                 .iter()
                 .map(|action| action.api_scope)
                 .collect::<Vec<_>>(),
-            [Some("status:read"), Some("sessions:read")]
+            [
+                Some("status:read"),
+                Some("sessions:read"),
+                Some("people:read")
+            ]
         );
     }
 

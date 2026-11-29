@@ -767,8 +767,9 @@ async fn a_cookie_with_an_api_key_is_refused_in_every_build() {
     drop(auth);
 }
 
+/// A Member can add a machine with an unlocked session and explicit root consent.
 #[tokio::test]
-async fn origin_owner_unlock_and_whole_request_consent_are_required() {
+async fn origin_unlock_and_whole_request_consent_are_required() {
     let (_, owner, cookie, backend, address, serving, pool, _) = fixture(false).await;
     rejection(request(address, ORIGIN, None), StatusCode::UNAUTHORIZED).await;
     rejection(
@@ -813,23 +814,16 @@ async fn origin_owner_unlock_and_whole_request_consent_are_required() {
         .unwrap();
     let response = socket.next().await.unwrap().unwrap();
     assert!(!response.to_text().unwrap().contains("synthetic-marker"));
-    // Mutate only this in-memory test database; neither ordinary membership nor
-    // pending local unlock grants bootstrap authority.
+    // A Member may connect to add a machine assigned to their own account.
     sqlx::query("UPDATE users SET owner=0 WHERE id=?")
         .bind(&owner)
         .execute(&pool)
         .await
         .unwrap();
-    rejection(
-        request(address, ORIGIN, Some(&cookie)),
-        StatusCode::UNAUTHORIZED,
-    )
-    .await;
-    sqlx::query("UPDATE users SET owner=1 WHERE id=?")
-        .bind(&owner)
-        .execute(&pool)
+    let (mut member_socket, _) = connect_async(request(address, ORIGIN, Some(&cookie)))
         .await
         .unwrap();
+    let _ = member_socket.close(None).await;
     sqlx::query("UPDATE sessions SET unlocked=0")
         .execute(&pool)
         .await
@@ -977,8 +971,9 @@ async fn control_frames_do_not_cancel_bootstrap_or_starve_progress() {
     serving.abort();
 }
 
+/// The server's public SSH key is scoped to an unlocked member's same-origin session.
 #[tokio::test]
-async fn settings_public_key_requires_exact_origin_and_live_unlocked_owner() {
+async fn settings_public_key_requires_exact_origin_and_live_unlocked_account() {
     use crate::ssh_key::{PublicSshKey, SshKeyError, SshKeyMaterial, SshKeySource};
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;
@@ -1088,12 +1083,8 @@ async fn settings_public_key_requires_exact_origin_and_live_unlocked_owner() {
             .await
             .unwrap()
             .status(),
-        StatusCode::UNAUTHORIZED
+        StatusCode::OK
     );
-    sqlx::query("UPDATE users SET owner=1")
-        .execute(&pool)
-        .await
-        .unwrap();
     auth.logout(cookie.split_once('=').unwrap().1)
         .await
         .unwrap();
@@ -1107,8 +1098,9 @@ async fn settings_public_key_requires_exact_origin_and_live_unlocked_owner() {
     serving.abort();
 }
 
+/// Confirming a host key rechecks the same account and rejects a revoked session.
 #[tokio::test]
-async fn host_key_confirmation_rechecks_the_exact_live_owner_capability() {
+async fn host_key_confirmation_rechecks_the_exact_live_account_capability() {
     let (auth, owner, cookie, _, _, serving, pool, _) = fixture(false).await;
     let proof = LiveConfirmation {
         auth: auth.clone(),
@@ -1117,12 +1109,6 @@ async fn host_key_confirmation_rechecks_the_exact_live_owner_capability() {
     };
     proof.authorize().await.unwrap();
     sqlx::query("UPDATE users SET owner=0 WHERE id=?")
-        .bind(&owner)
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert!(proof.authorize().await.is_err());
-    sqlx::query("UPDATE users SET owner=1 WHERE id=?")
         .bind(&owner)
         .execute(&pool)
         .await

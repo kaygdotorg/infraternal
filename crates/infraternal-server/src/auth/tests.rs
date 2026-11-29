@@ -1066,8 +1066,9 @@ async fn device_join_request_inspects_as_a_key_and_mode_bound_machine_join() {
     assert!(review.get("key_fingerprint").is_some());
 }
 
+/// A Member can inspect the device code, but approval requires an Owner or Admin session.
 #[tokio::test]
-async fn device_join_approval_requires_the_owner_session() {
+async fn device_join_approval_refuses_a_member_session() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
     sqlx::query("UPDATE users SET owner=0 WHERE id=?")
@@ -1082,8 +1083,7 @@ async fn device_join_approval_requires_the_owner_session() {
         "request": {
             "host_id": Uuid::new_v4(),
             "hostname": "laptop",
-            "mode": "system",
-            "execution_uid": 0,
+            "mode": "device",
             "key_fingerprint": format!(
                 "SHA256:{}",
                 FINGERPRINT_B64.encode(Sha256::digest(rand::random::<[u8; 32]>()))
