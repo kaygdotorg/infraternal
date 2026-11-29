@@ -9,6 +9,7 @@
 //! | Verb | What it does |
 //! |---|---|
 //! | `status` | reads the install, the agent and the mesh |
+//! | `build` | says which build this command is, so two builds can be ordered |
 //! | `check <server>` | validates an address and reads the server's health |
 //! | `join <server> <name>` | asks for approval, enrolls and starts this Mac |
 //! | `repair` | brings the install to this build and restarts the agent |
@@ -25,12 +26,15 @@
 //! the app over this pipe, never into arguments, a file or a log (#263).
 
 use super::super::{Cancellation, Failure, server_url, termination};
+#[cfg(feature = "desktop")]
+use super::desktop_matches;
 use super::{
-    HelperStep, Install, Paths, ROOT_MODE_PLISTS, agent_running, bootstrap_agent,
-    checked_uninstall_paths, enroll_and_start, exists, launchctl, launchctl_checked, preflight,
-    read_uninstall_receipt, refresh_existing, remove_registered_helper, review_retired_user,
+    HelperStep, Install, Paths, ROOT_MODE_PLISTS, agent_matches, agent_running, bootstrap_agent,
+    checked_uninstall_paths, enroll_and_start, exists, helper_matches, launchctl,
+    launchctl_checked, preflight, read_uninstall_receipt, refresh_existing,
+    remove_registered_helper, review_retired_user,
 };
-use crate::{app_report, install_check};
+use crate::app_report::{self, Build};
 use infraternal_plugin_mesh::{
     macos_helper,
     macos_local_network::{self, LocalNetwork},
@@ -47,7 +51,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
-    process::ExitCode,
+    process::{Command, ExitCode, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
@@ -60,6 +64,10 @@ const HEALTH_BYTES: usize = 1024;
 const HEALTH_WAIT: Duration = Duration::from_secs(15);
 /// How long one local question to the running agent may take.
 const AGENT_WAIT: Duration = Duration::from_secs(5);
+/// How long an installed command may take to say which build it is.
+const BUILD_WAIT: Duration = Duration::from_secs(5);
+/// The longest build answer read.
+const BUILD_BYTES: u64 = 1024;
 /// How long `repair` waits for launchd to report the restarted agent running.
 const RESTART_WAIT: Duration = Duration::from_secs(15);
 /// The most `mesh.peers` pages one status reads; each page holds many peers.
@@ -166,6 +174,10 @@ async fn dispatch(arguments: &[OsString], cancelled: &Cancellation) -> Result<Va
         .then(watch_input);
     match (&words[..], input.as_mut()) {
         (["status"], _) => status(uid).await,
+        (["build"], _) => {
+            let build = own_build();
+            Ok(json!({"event": "build", "version": build.version, "built": build.built}))
+        }
         (["check", server], _) => check(server).await,
         (["join", server, name], Some(input)) => join(server, name, uid, input, cancelled).await,
         (["repair"], Some(input)) => repair(uid, input, cancelled).await,
@@ -232,7 +244,7 @@ pub(super) async fn helper_from_app(
     let state = || helper_state(executable, uid).map_err(|_| Failure::LocalState);
     match state()? {
         "current" => return Ok(()),
-        "other_account" => return Err(Failure::InstallConflict),
+        "other_account" | "newer" => return Err(Failure::InstallConflict),
         _ => {}
     }
     emit_event(&json!({"event": "helper_needed"})).map_err(|_| Failure::Runtime)?;
@@ -281,24 +293,90 @@ fn install_state(paths: &Paths, uid: u32) -> io::Result<&'static str> {
 }
 
 /// Whether the root mesh helper serves this account and is this build:
-/// `none`, `current`, `stale` (run the helper install again) or `other_account`.
+/// `none`, `current`, `stale` (run the helper install again), `newer` (a newer build,
+/// never replaced) or `other_account`.
 fn helper_state(executable: &Path, uid: u32) -> io::Result<&'static str> {
     Ok(match macos_helper::registered_uid()? {
         None => "none",
         Some(registered) if registered != uid => "other_account",
         Some(_) => {
             let old = macos_helper::legacy_helper_found().helper;
-            let binary = Path::new(macos_user_mode::HELPER_BINARY);
-            if !(old.plist || old.binary || old.socket)
-                && install_check::installed_executable(binary, 0)
-                && install_check::same_bytes(binary, executable)
-            {
+            if !(old.plist || old.binary || old.socket) && helper_matches(executable) {
                 "current"
             } else {
-                "stale"
+                let installed = installed_build(Path::new(macos_user_mode::HELPER_BINARY));
+                if app_report::pending(&[installed], &own_build()) == "newer_installed" {
+                    "newer"
+                } else {
+                    "stale"
+                }
             }
         }
     })
+}
+
+/// This build, as the app compares it with installed files. The Mac release records the
+/// source's commit time; an ordinary build has none.
+fn own_build() -> Build {
+    Build {
+        version: infraternal_plugin_api::VERSION.to_owned(),
+        built: option_env!("INFRATERNAL_MACOS_BUILD").and_then(|value| value.parse().ok()),
+    }
+}
+
+/// Ask an installed infraternal command which build it is. A command that predates the
+/// question, or does not answer in time, can't say.
+fn installed_build(command: &Path) -> Option<Build> {
+    let mut child = Command::new(command)
+        .args([ENTRY, "build"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + BUILD_WAIT;
+    while child.try_wait().ok()?.is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        // sleep: a short child process has no other bounded wait here.
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The answer is one short line, which the pipe holds after the child left.
+    let mut answer = Vec::new();
+    child
+        .stdout
+        .take()?
+        .take(BUILD_BYTES)
+        .read_to_end(&mut answer)
+        .ok()?;
+    serde_json::from_slice(&answer).ok()
+}
+
+/// How the installed files stand against this build: `none`, `update` or
+/// `newer_installed`.
+pub(super) fn pending_for(paths: &Paths, uid: u32, executable: &Path) -> &'static str {
+    let mut differing = Vec::new();
+    if !agent_matches(paths, uid, executable) {
+        differing.push(installed_build(&paths.binary));
+    }
+    if !helper_matches(executable) {
+        differing.push(installed_build(Path::new(macos_user_mode::HELPER_BINARY)));
+    }
+    #[cfg(feature = "desktop")]
+    {
+        // The app-window pieces carry no build of their own; they follow the command's.
+        let helper = executable.with_file_name(super::super::macos::DESKTOP_HELPER);
+        let app = executable.with_file_name(super::super::macos::CAPTURE_APP);
+        let source = (helper.exists() && app.exists()).then_some((helper.as_path(), app.as_path()));
+        if differing.is_empty() && !desktop_matches(paths, uid, source) {
+            differing.push(None);
+        }
+    }
+    app_report::pending(&differing, &own_build())
 }
 
 /// The one public fact `status` needs from the saved enrollment. Every other field,
@@ -396,6 +474,11 @@ async fn status(uid: u32) -> Result<Value, Stop> {
     } else {
         None
     };
+    let pending = if user {
+        pending_for(&paths, uid, &executable)
+    } else {
+        "none"
+    };
     let local_network = user
         .then(|| fs::read_to_string(paths.state.join(macos_local_network::STATE_FILE)).ok())
         .flatten()
@@ -409,10 +492,8 @@ async fn status(uid: u32) -> Result<Value, Stop> {
         "server": user.then(|| saved_server(&paths.data, uid)).flatten(),
         "host": user.then(|| read_uninstall_receipt(&paths, uid).ok()).flatten(),
         "agent": service.map(|service| json!({"loaded": service.loaded, "running": service.running})),
-        "current": user.then(|| {
-            install_check::installed_executable(&paths.binary, uid)
-                && install_check::same_bytes(&paths.binary, &executable)
-        }),
+        "current": user.then_some(pending == "none"),
+        "pending": pending,
         "command": user.then(|| paths.binary.display().to_string()),
         "mesh": mesh,
         "local_network": local_network,
@@ -484,6 +565,11 @@ async fn join(
         };
     }
     preflight(&paths, uid).map_err(|error| Stop::because("conflict", error))?;
+    if helper_state(&executable, uid).map_err(|error| Stop::because("local_state", error))?
+        == "newer"
+    {
+        return Err(Stop::new("newer_installed"));
+    }
     helper_from_app(input, &executable, uid, cancelled).await?;
     // A failed join keeps the helper for a retry without a second administrator prompt;
     // `cleanup` removes it if the setup is abandoned.
@@ -530,6 +616,11 @@ async fn repair(uid: u32, input: &mut Input, cancelled: &Cancellation) -> Result
     let _lock = paths.lock().map_err(|_| Stop::new("busy"))?;
     if install_state(&paths, uid).map_err(|error| Stop::because("local_state", error))? != "user" {
         return Err(Stop::new("not_installed"));
+    }
+    // A newer install is kept: repair only restarts its agent.
+    if pending_for(&paths, uid, &executable) == "newer_installed" {
+        restart_agent(&paths, uid).map_err(|error| Stop::because("agent", error))?;
+        return Ok(json!({"event": "done", "result": "kept_newer"}));
     }
     // Without any registered helper there is no install to refresh around it yet.
     if macos_helper::registered_uid()

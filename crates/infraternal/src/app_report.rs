@@ -7,8 +7,10 @@
 //! actions into those facts. It is plain code, so its tests run on any platform;
 //! only the Mac build ships it.
 
-use serde::Serialize;
+use infraternal_plugin_api::release_version::channel;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cmp::Ordering;
 
 /// A handshake this recent means packets get through now. A working session renews
 /// its handshake within about two minutes and gives up after three. The iPhone app
@@ -82,10 +84,65 @@ pub(crate) fn summarize(status: &Value, pages: &[Value], now: u64) -> Mesh {
     }
 }
 
+/// What identifies a build well enough to order two of them.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Build {
+    /// The stamped release version.
+    pub version: String,
+    /// When the source was committed, in Unix seconds, if the build recorded it.
+    pub built: Option<u64>,
+}
+
+/// How the installed files that differ from this build stand against it. Each entry is
+/// one differing file's own build, or `None` when the file can't say one.
+///
+/// - `none`: nothing differs;
+/// - `newer_installed`: at least one file is a newer build, so nothing may replace it;
+/// - `update`: this build replaces what differs.
+pub(crate) fn pending(differing: &[Option<Build>], ours: &Build) -> &'static str {
+    if differing.is_empty() {
+        "none"
+    } else if differing
+        .iter()
+        .flatten()
+        .any(|installed| order(installed, ours) == Some(Ordering::Greater))
+    {
+        "newer_installed"
+    } else {
+        "update"
+    }
+}
+
+/// How `installed` orders against `ours`, if the two can be ordered at all. Release
+/// stamps of one channel order first; equal stamps, and builds of different channels,
+/// order by commit time.
+fn order(installed: &Build, ours: &Build) -> Option<Ordering> {
+    let numbers = |version: &str| {
+        version
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect::<Vec<_>>()
+    };
+    let release = match (channel(&installed.version), channel(&ours.version)) {
+        (Some("edge"), Some("edge")) => Some(installed.version.cmp(&ours.version)),
+        (Some("stable"), Some("stable")) => {
+            Some(numbers(&installed.version).cmp(&numbers(&ours.version)))
+        }
+        _ => None,
+    };
+    match release {
+        Some(Ordering::Equal) | None => installed
+            .built
+            .zip(ours.built)
+            .map(|(installed, ours)| installed.cmp(&ours)),
+        decided => decided,
+    }
+}
+
 /// Honest counting: no server link, no handshake and no field means no connection.
 #[cfg(test)]
 mod tests {
-    use super::{FRESH_HANDSHAKE_SECS, Mesh, summarize};
+    use super::{Build, FRESH_HANDSHAKE_SECS, Mesh, pending, summarize};
     use serde_json::json;
 
     /// One peer row in the shape `mesh.peers` returns without presence.
@@ -149,6 +206,64 @@ mod tests {
         let page = json!({"peers": [node(1, 90), node(2, 90), node(3, 0)]});
         let mesh = summarize(&status, &[page], 100);
         assert_eq!((mesh.answering, mesh.relayed, mesh.peers), (2, 1, 3));
+    }
+
+    /// A build with this version and commit time.
+    fn build(version: &str, built: Option<u64>) -> Option<Build> {
+        Some(Build {
+            version: version.to_owned(),
+            built,
+        })
+    }
+
+    #[test]
+    fn a_newer_installed_build_is_never_called_an_update() {
+        let ours = build("0.2.0", Some(200)).unwrap();
+        assert_eq!(pending(&[], &ours), "none");
+        for newer in [
+            build("0.2.0", Some(201)),
+            build("0.10.0", Some(100)),
+            build("1.0.0", None),
+        ] {
+            assert_eq!(
+                pending(&[newer.clone()], &ours),
+                "newer_installed",
+                "{newer:?}"
+            );
+        }
+        for older in [
+            build("0.2.0", Some(199)),
+            build("0.1.9", Some(900)),
+            // It cannot say: it predates the build query, so it is replaced.
+            None,
+            build("0.2.0", None),
+        ] {
+            assert_eq!(pending(&[older.clone()], &ours), "update", "{older:?}");
+        }
+        // One newer file is enough to keep the whole install.
+        assert_eq!(
+            pending(&[build("0.1.0", Some(1)), build("0.3.0", Some(1))], &ours),
+            "newer_installed"
+        );
+    }
+
+    #[test]
+    fn release_stamps_order_by_channel_rules_and_then_by_commit_time() {
+        let ours = build("edge-20261129T100000Z", Some(50)).unwrap();
+        assert_eq!(
+            pending(&[build("edge-20261129T100001Z", Some(1))], &ours),
+            "newer_installed"
+        );
+        assert_eq!(
+            pending(&[build("edge-20261128T235959Z", Some(999))], &ours),
+            "update"
+        );
+        // Across channels only the commit time orders them.
+        assert_eq!(pending(&[build("9.0.0", Some(49))], &ours), "update");
+        assert_eq!(
+            pending(&[build("0.0.1", Some(51))], &ours),
+            "newer_installed"
+        );
     }
 
     #[test]

@@ -107,8 +107,8 @@ struct ThisMacView: View {
             )
             ActionRow(
                 title: "Repair",
-                detail: status.current == false
-                    ? "This Mac runs another build. Repair updates it to this app's build."
+                detail: status.pending == "update"
+                    ? "Update this Mac to this app's build. Your enrollment is kept."
                     : "Restart the infraternal agent. Your enrollment is kept.",
                 symbol: "wrench.and.screwdriver",
                 identifier: "repair"

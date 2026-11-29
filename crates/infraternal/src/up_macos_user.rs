@@ -561,25 +561,17 @@ async fn refresh_existing(
     // "Current" means what `up` would install now: the same bytes, and the type, owner and
     // modes it gives them (#615). A file that lost its execute bit, gained shared write access,
     // or became a symlink is repaired through staging even when its bytes match.
-    let mesh_helper_current = !old_helper
-        && install_check::installed_executable(Path::new(macos_user_mode::HELPER_BINARY), 0)
-        && install_check::same_bytes(Path::new(macos_user_mode::HELPER_BINARY), executable);
-    let agent_current = !old_names.agent_plist
-        && agent_listed
-        && install_check::installed_executable(&paths.binary, uid)
-        && install_check::same_bytes(&paths.binary, executable);
+    let mesh_helper_current = !old_helper && helper_matches(executable);
+    let agent_listed_current = !old_names.agent_plist && agent_listed;
+    let agent_current = agent_listed_current && agent_matches(paths, uid, executable);
     #[cfg(feature = "desktop")]
-    let desktop_current = match &desktop_artifacts {
-        Some(artifacts) => {
-            install_check::installed_executable(&paths.desktop_helper, uid)
-                && install_check::same_bytes(&paths.desktop_helper, &artifacts.helper)
-                && install_check::same_tree(&paths.capture_app, &artifacts.app, uid)
-        }
-        None => {
-            !exists(&paths.desktop_helper).unwrap_or(true)
-                && !exists(&paths.capture_app).unwrap_or(true)
-        }
-    };
+    let desktop_current = desktop_matches(
+        paths,
+        uid,
+        desktop_artifacts
+            .as_ref()
+            .map(|artifacts| (artifacts.helper.as_path(), artifacts.app.as_path())),
+    );
     #[cfg(not(feature = "desktop"))]
     let desktop_current = true;
     #[cfg(feature = "desktop")]
@@ -594,6 +586,13 @@ async fn refresh_existing(
     }
     if mesh_helper_current && agent_current && desktop_current {
         return None;
+    }
+    // An older build never replaces a newer one: going back is an uninstall and a join.
+    if app::pending_for(paths, uid, executable) == "newer_installed" {
+        eprintln!(
+            "infraternal: this Mac already runs a newer infraternal build, which was kept. To go back to an older build, run infraternal uninstall, then infraternal up."
+        );
+        return Some(Err(Failure::InstallConflict));
     }
     let moving = old_helper || old_names.agent_plist || !agent_listed;
     if moving {
@@ -733,6 +732,35 @@ impl Refreshed {
             "User mode updated to this build.\nService: active ({AGENT_LABEL})\nCommand: {}",
             paths.binary.display()
         ))
+    }
+}
+
+/// Whether the installed root helper is the one `executable` would install.
+fn helper_matches(executable: &Path) -> bool {
+    let binary = Path::new(macos_user_mode::HELPER_BINARY);
+    install_check::installed_executable(binary, 0) && install_check::same_bytes(binary, executable)
+}
+
+/// Whether the installed infraternal agent binary is `executable`, as `up` installs it.
+fn agent_matches(paths: &Paths, uid: u32, executable: &Path) -> bool {
+    install_check::installed_executable(&paths.binary, uid)
+        && install_check::same_bytes(&paths.binary, executable)
+}
+
+/// Whether the installed app-window pieces are `source` (the helper and the capture
+/// app), or are absent when the build carries none.
+#[cfg(feature = "desktop")]
+fn desktop_matches(paths: &Paths, uid: u32, source: Option<(&Path, &Path)>) -> bool {
+    match source {
+        Some((helper, app)) => {
+            install_check::installed_executable(&paths.desktop_helper, uid)
+                && install_check::same_bytes(&paths.desktop_helper, helper)
+                && install_check::same_tree(&paths.capture_app, app, uid)
+        }
+        None => {
+            !exists(&paths.desktop_helper).unwrap_or(true)
+                && !exists(&paths.capture_app).unwrap_or(true)
+        }
     }
 }
 

@@ -172,6 +172,26 @@ checks.test("only a recent handshake counts as connected") {
     )
 }
 
+checks.test("a pending update or a newer install is never shown as simply connected") {
+    func pending(_ value: String) -> Standing {
+        let json = """
+        {"event":"status","version":"0.1.0","install":"user","helper":"current","server":"https://w.example",
+         "host":"abc","agent":{"loaded":true,"running":true},"current":false,"pending":"\(value)",
+         "command":"/c","mesh":\(mesh(signedIn: true, peers: 3, answering: 2)),"local_network":null,"detail":null}
+        """
+        return Standing(status(json)!)
+    }
+    let update = pending("update")
+    checks.equal(update.headline, "Update pending")
+    checks.equal(update.tone, .attention)
+    checks.expect(update.explanation.contains("Connected · 2 of 3 peers"), update.explanation)
+    let newer = pending("newer_installed")
+    checks.equal(newer.headline, "This app is older")
+    checks.equal(newer.tone, .attention)
+    checks.expect(newer.explanation.contains("Download the newest app"), newer.explanation)
+    checks.equal(pending("none").headline, "Connected · 2 of 3 peers")
+}
+
 checks.test("installs without a user-mode receipt never look connected") {
     for (install, headline) in [
         ("none", "Not set up"), ("system", "Managed from the command line"),

@@ -27,6 +27,8 @@ enum Words {
             return "The server is limiting join requests. Wait a minute, then try again."
         case "helper_required":
             return "The mesh helper needs administrator approval. Try again."
+        case "newer_installed":
+            return "A newer infraternal is on this Mac. Download the newest app."
         case "conflict":
             return detail ?? "Something on this Mac is in the way of the setup."
         case "joined_elsewhere":

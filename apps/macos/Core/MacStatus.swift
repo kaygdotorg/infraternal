@@ -40,8 +40,10 @@ struct MacStatus: Decodable, Equatable {
     let host: String?
     /// The user-mode launchd job.
     let agent: Agent?
-    /// Whether the installed command is the build inside this app.
+    /// Whether the installed files are the build inside this app.
     let current: Bool?
+    /// `none`, `update` (this app replaces them) or `newer_installed`.
+    let pending: String?
     /// Where the installed command lives.
     let command: String?
     /// Mesh facts from the running agent.
@@ -117,6 +119,29 @@ struct Standing: Equatable {
             self.init("Starting", "Waiting for the infraternal agent to answer.", .waiting)
             return
         }
+        let now = Standing(mesh: mesh)
+        switch status.pending {
+        case "update":
+            self.init(
+                "Update pending",
+                "The installed infraternal differs from this app. Choose Repair to update this Mac. "
+                    + "Mesh now: \(now.headline).",
+                .attention
+            )
+        case "newer_installed":
+            self.init(
+                "This app is older",
+                "The infraternal on this Mac is newer than this app. Download the newest app. "
+                    + "Repair keeps the newer install. Mesh now: \(now.headline).",
+                .attention
+            )
+        default:
+            self = now
+        }
+    }
+
+    /// The standing of a running agent's mesh.
+    private init(mesh: MacStatus.Mesh) {
         if mesh.state == "Off" {
             self.init("Mesh is off", "The mesh was turned off on this Mac.", .attention)
         } else if !mesh.signedIn {

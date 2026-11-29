@@ -378,6 +378,10 @@ sed_dir="$(dirname -- "$(command -v sed)")"
 export PATH="$cargo_dir:$bash_dir:$sed_dir:/usr/bin:$PATH"
 
 source scripts/release/feature-sets
+# Orders two builds of one version, so the Mac app never replaces a newer install
+# with an older one (#580). The source's commit time is the same on every rebuild.
+INFRATERNAL_MACOS_BUILD="$(git show -s --format=%ct HEAD)"
+export INFRATERNAL_MACOS_BUILD
 cargo build --locked --release --target "$target_triple" "${release_macos_host_cargo_args[@]}"
 cargo build --locked --release --target "$target_triple" "${release_macos_helper_cargo_args[@]}"
 
