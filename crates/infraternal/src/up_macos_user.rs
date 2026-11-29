@@ -36,6 +36,7 @@ use super::{
     wait_for_approval,
 };
 use crate::cli::output::{CommandResult, CommandState, Exit, emit};
+use crate::install_check;
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use infraternal_plugin_api::elevation_prompt::ElevationPrompt;
 use infraternal_plugin_mesh::{
@@ -538,15 +539,22 @@ async fn refresh_existing(
     // A `LaunchAgent` the new names lack is unfinished work too (an earlier move that stopped
     // halfway), so a second `up` finishes it.
     let agent_listed = exists(&paths.launch_agent).unwrap_or(false);
-    let mesh_helper_current =
-        !old_helper && same_bytes(Path::new(macos_user_mode::HELPER_BINARY), executable);
-    let agent_current =
-        !old_names.agent_plist && agent_listed && same_bytes(&paths.binary, executable);
+    // "Current" means what `up` would install now: the same bytes, and the type, owner and
+    // modes it gives them (#615). A file that lost its execute bit, gained shared write access,
+    // or became a symlink is repaired through staging even when its bytes match.
+    let mesh_helper_current = !old_helper
+        && install_check::installed_executable(Path::new(macos_user_mode::HELPER_BINARY), 0)
+        && install_check::same_bytes(Path::new(macos_user_mode::HELPER_BINARY), executable);
+    let agent_current = !old_names.agent_plist
+        && agent_listed
+        && install_check::installed_executable(&paths.binary, uid)
+        && install_check::same_bytes(&paths.binary, executable);
     #[cfg(feature = "desktop")]
     let desktop_current = match &desktop_artifacts {
         Some(artifacts) => {
-            same_bytes(&paths.desktop_helper, &artifacts.helper)
-                && same_tree(&paths.capture_app, &artifacts.app)
+            install_check::installed_executable(&paths.desktop_helper, uid)
+                && install_check::same_bytes(&paths.desktop_helper, &artifacts.helper)
+                && install_check::same_tree(&paths.capture_app, &artifacts.app, uid)
         }
         None => {
             !exists(&paths.desktop_helper).unwrap_or(true)
@@ -656,86 +664,6 @@ async fn refresh_existing(
             Err(Failure::Partial)
         }
     })
-}
-
-/// Whether two files hold the same bytes; any read failure counts as different.
-fn same_bytes(left: &Path, right: &Path) -> bool {
-    let (Ok(mut left), Ok(mut right)) = (fs::File::open(left), fs::File::open(right)) else {
-        return false;
-    };
-    match (left.metadata(), right.metadata()) {
-        (Ok(a), Ok(b)) if a.len() == b.len() => {}
-        _ => return false,
-    }
-    let mut a = vec![0_u8; 1 << 16];
-    let mut b = vec![0_u8; 1 << 16];
-    loop {
-        let Ok(read) = left.read(&mut a) else {
-            return false;
-        };
-        if read == 0 {
-            return true;
-        }
-        if right.read_exact(&mut b[..read]).is_err() || a[..read] != b[..read] {
-            return false;
-        }
-    }
-}
-
-/// Compare a signed app bundle's directory shape and file contents without following links.
-#[cfg(feature = "desktop")]
-fn same_tree(left: &Path, right: &Path) -> bool {
-    let mut pending = vec![(left.to_owned(), right.to_owned())];
-    while let Some((left, right)) = pending.pop() {
-        let (Ok(left_metadata), Ok(right_metadata)) =
-            (fs::symlink_metadata(&left), fs::symlink_metadata(&right))
-        else {
-            return false;
-        };
-        let left_type = left_metadata.file_type();
-        let right_type = right_metadata.file_type();
-        if left_type.is_file() && right_type.is_file() {
-            if !same_bytes(&left, &right) {
-                return false;
-            }
-        } else if left_type.is_dir() && right_type.is_dir() {
-            let (Ok(left_entries), Ok(right_entries)) = (fs::read_dir(&left), fs::read_dir(&right))
-            else {
-                return false;
-            };
-            let (Ok(left_entries), Ok(right_entries)) = (
-                left_entries.collect::<io::Result<Vec<_>>>(),
-                right_entries.collect::<io::Result<Vec<_>>>(),
-            ) else {
-                return false;
-            };
-            let mut left_names = left_entries
-                .into_iter()
-                .map(|entry| entry.file_name())
-                .collect::<Vec<_>>();
-            let mut right_names = right_entries
-                .into_iter()
-                .map(|entry| entry.file_name())
-                .collect::<Vec<_>>();
-            left_names.sort();
-            right_names.sort();
-            if left_names != right_names {
-                return false;
-            }
-            pending.extend(
-                left_names
-                    .into_iter()
-                    .map(|name| (left.join(&name), right.join(name))),
-            );
-        } else if left_type.is_symlink() && right_type.is_symlink() {
-            if fs::read_link(&left).ok() != fs::read_link(&right).ok() {
-                return false;
-            }
-        } else {
-            return false;
-        }
-    }
-    true
 }
 
 /// One staged replacement in the signed user-mode release set.

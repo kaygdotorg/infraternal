@@ -6,6 +6,7 @@
 //! previous files if the service cannot come back.
 
 use super::{MACHINE_BASE, MACHINE_BINARY, existing};
+use crate::install_check;
 use infraternal_plugin_mesh::macos_service::{self, MachineLock};
 use std::{
     fs,
@@ -81,8 +82,11 @@ pub(super) fn refresh_existing_as_root(source: &Path) -> io::Result<bool> {
         let helper = bin.join(super::DESKTOP_HELPER);
         let app = bin.join(super::CAPTURE_APP);
         match &artifacts {
+            // The bytes, and the type, owner and modes this refresh would install (#615).
             Some(artifacts) => {
-                same_file(&helper, &artifacts.helper) && same_tree(&app, &artifacts.app)
+                install_check::installed_executable(&helper, 0)
+                    && install_check::same_bytes(&helper, &artifacts.helper)
+                    && install_check::same_tree(&app, &artifacts.app, 0)
             }
             None => existing(&helper)?.is_none() && existing(&app)?.is_none(),
         }
@@ -101,7 +105,10 @@ pub(super) fn refresh_existing_as_root(source: &Path) -> io::Result<bool> {
     }
 
     let status = macos_service::control("status", false, binary, false)?.unwrap_or_default();
-    if same_file(source, binary) && desktop_current {
+    if install_check::installed_executable(binary, 0)
+        && install_check::same_bytes(binary, source)
+        && desktop_current
+    {
         if !status.running {
             lock.set_service("up", binary)?;
             wait_until_running()?;
@@ -357,74 +364,4 @@ fn wait_until_running() -> io::Result<()> {
         // launchd exposes service readiness through polling.
         std::thread::sleep(Duration::from_millis(200));
     }
-}
-
-/// Compare regular-file bytes without following a final symlink.
-fn same_file(left: &Path, right: &Path) -> bool {
-    let (Ok(mut left), Ok(mut right)) = (fs::File::open(left), fs::File::open(right)) else {
-        return false;
-    };
-    let (Ok(left_hash), Ok(right_hash)) = (
-        super::super::hash_stream(&mut left, None),
-        super::super::hash_stream(&mut right, None),
-    ) else {
-        return false;
-    };
-    left_hash == right_hash
-}
-
-/// Compare bundle shape and bytes without following links inside the signed app.
-#[cfg(feature = "desktop")]
-fn same_tree(left: &Path, right: &Path) -> bool {
-    let mut pending = vec![(left.to_owned(), right.to_owned())];
-    while let Some((left, right)) = pending.pop() {
-        let (Ok(left_metadata), Ok(right_metadata)) =
-            (fs::symlink_metadata(&left), fs::symlink_metadata(&right))
-        else {
-            return false;
-        };
-        let left_type = left_metadata.file_type();
-        let right_type = right_metadata.file_type();
-        if left_type.is_file() && right_type.is_file() {
-            if !same_file(&left, &right) {
-                return false;
-            }
-        } else if left_type.is_dir() && right_type.is_dir() {
-            let (Ok(left_entries), Ok(right_entries)) = (fs::read_dir(&left), fs::read_dir(&right))
-            else {
-                return false;
-            };
-            let (Ok(left_entries), Ok(right_entries)) = (
-                left_entries.collect::<io::Result<Vec<_>>>(),
-                right_entries.collect::<io::Result<Vec<_>>>(),
-            ) else {
-                return false;
-            };
-            let mut left_names = left_entries
-                .into_iter()
-                .map(|entry| entry.file_name())
-                .collect::<Vec<_>>();
-            let mut right_names = right_entries
-                .into_iter()
-                .map(|entry| entry.file_name())
-                .collect::<Vec<_>>();
-            left_names.sort();
-            right_names.sort();
-            if left_names != right_names {
-                return false;
-            }
-            pending.extend(
-                left_names
-                    .into_iter()
-                    .map(|name| (left.join(&name), right.join(name))),
-            );
-        } else if left_type.is_symlink() && right_type.is_symlink() {
-            if fs::read_link(&left).ok() != fs::read_link(&right).ok() {
-                return false;
-            }
-        } else {
-            return false;
-        }
-    }
-    true
 }

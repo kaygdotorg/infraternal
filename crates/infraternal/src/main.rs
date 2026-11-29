@@ -22,6 +22,9 @@ mod server_update_cli;
 #[cfg(feature = "process-per-user")]
 mod user_host_cli;
 
+/// Whether an installed release set is the one `up` would install now: bytes, type, owner, modes.
+#[cfg(any(test, all(machine_up, target_os = "macos")))]
+mod install_check;
 #[cfg(any(
     feature = "remote",
     feature = "session-payload",
