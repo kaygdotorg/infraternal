@@ -320,6 +320,27 @@ async fn join_certificate_backdates_not_before_for_clock_skew() {
         !early_ok,
         "client further behind than HOST_CERT_BACKDATE must still reject leaf"
     );
+
+    // rustls WebPkiClientVerifier (used by iOS `infraternal-link`) at `server_now - 60`
+    // must accept the backdated leaf, and at `server_now - HOST_CERT_BACKDATE - 10`
+    // must classify it as `CertificateNotYetValid` (J1449 P2-6, P2-7).
+    let ca_der = material.issuer().to_der().unwrap();
+    infraternal_link::join::verify_leaf_at(
+        &leaf_der,
+        &ca_der,
+        u64::try_from(server_now - 60).unwrap(),
+    )
+    .expect("rustls verifier 60s behind server must accept backdated join leaf");
+    assert_eq!(
+        infraternal_link::join::verify_leaf_at(
+            &leaf_der,
+            &ca_der,
+            u64::try_from(server_now - crate::ca::HOST_CERT_BACKDATE - 10).unwrap(),
+        ),
+        Err(infraternal_link::join::JoinError::Refused(
+            JoinRefusalReason::CertificateNotYetValid
+        ))
+    );
 }
 
 fn csr(key: &openssl::pkey::PKey<openssl::pkey::Private>) -> Vec<u8> {
