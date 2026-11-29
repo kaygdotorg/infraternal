@@ -64,6 +64,7 @@ fn on_terminal(home: &std::path::Path, env: &[(&str, &str)], args: &[&str]) -> O
 
 // ---- colour and terminal ---------------------------------------------------------------
 
+/// A dumb terminal gets plain text without ANSI color or Unicode marks.
 #[test]
 fn a_dumb_terminal_gets_neither_colour_nor_marks() {
     let home = home("dumb");

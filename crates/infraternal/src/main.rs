@@ -49,6 +49,7 @@ mod restart_image;
     any(feature = "remote", target_os = "linux")
 ))]
 mod server_control;
+/// Detects the login shell and builds safe PATH setup lines for Mac installs.
 #[cfg(any(target_os = "macos", test))]
 mod shell_path;
 mod shim_cli;

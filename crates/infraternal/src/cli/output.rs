@@ -231,6 +231,7 @@ impl CommandState {
         }
     }
 
+    /// Select the shared accent tone for this state.
     const fn tone(self) -> present::Tone {
         match self {
             Self::Ready | Self::Running => present::Tone::Good,
@@ -796,6 +797,7 @@ mod tests {
         CommandResult, CommandState, Exit, RenderOptions, emit_to, render_json, render_pretty,
     };
 
+    /// Plain output used by pipe and fallback snapshots.
     const PLAIN: RenderOptions = RenderOptions {
         terminal: false,
         color: false,
