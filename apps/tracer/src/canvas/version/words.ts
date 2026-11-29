@@ -14,7 +14,7 @@ const DAY = 86_400_000;
 export const SOON_DAYS = 14;
 
 /** The edition name shown for each licence tier. */
-export const TIER_NAME: Record<Tier, string> = { community: "Community", homelab: "Homelab", team: "Team", enterprise: "Enterprise" };
+export const TIER_NAME: Record<Tier, string> = { community: "Community", enterprise: "Enterprise" };
 
 /** "22 Oct 2026", always with the month spelled out. */
 export const dayName = (days: number, now = Date.now()): string =>
@@ -26,7 +26,7 @@ export const plural = (n: number, one: string, many: string): string => `${n} ${
 /** The tier whose features run now: an ended licence is Community again. */
 export const effectiveTier = (licence: Licence): Tier => (licence.days !== undefined && licence.days < 0 ? "community" : licence.tier);
 
-/** CE for Community, EE for any paid licence (the code under `ee/`, D31). */
+/** CE for Community, EE for Enterprise (D32). */
 export const editionTag = (licence: Licence): "CE" | "EE" => (effectiveTier(licence) === "community" ? "CE" : "EE");
 
 /** Whether the licence needs a look: `"ended"` if it already ended, `"soon"` if it ends within `SOON_DAYS`, else `undefined` (also for a licence that never ends). */
@@ -51,12 +51,6 @@ export function licenceLabel(licence: Licence): string {
   return tier === "community" ? "Community edition" : `${TIER_NAME[tier]} edition${licence.holder ? ` · ${licence.holder}` : ""}`;
 }
 
-/** The people row: "3 of 10". */
-export const peopleLine = (people: { used: number; max: number }): string => `${people.used.toLocaleString("en")} of ${people.max.toLocaleString("en")}`;
-
-/** True when the seats are nearly all used: the meter says so with a warning mark. */
-export const seatsNearlyFull = (people: { used: number; max: number }): boolean => people.used / people.max >= 0.9;
-
 /** What a licence says about its end: "Renews 3 Jan 2027", "Never ends", "Ends 22 Oct 2026 · in 7 days", "Ended 8 Oct 2026". */
 export function endLine(licence: Licence, now = Date.now()): { key: string; value: string } {
   const days = licence.days;
@@ -70,8 +64,8 @@ export function endLine(licence: Licence, now = Date.now()): { key: string; valu
 export function licenceNote(licence: Licence, now = Date.now()): string | undefined {
   const days = licence.days;
   if (days === undefined) return undefined;
-  if (days < 0) return "Everything in Community keeps working, and nothing has been turned off.";
-  if (days <= SOON_DAYS) return `Your licence ends on ${dayName(days, now)}. Renew it to keep it. Community features keep working either way.`;
+  if (days < 0) return "Community includes up to 6 people.";
+  if (days <= SOON_DAYS) return `Your licence ends on ${dayName(days, now)}. Renew it to keep it. Community includes up to 6 people.`;
   return undefined;
 }
 

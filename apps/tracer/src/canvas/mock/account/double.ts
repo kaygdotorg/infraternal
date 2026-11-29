@@ -42,8 +42,8 @@ export interface Scenario {
 }
 
 export const SCENARIOS: Scenario[] = [
-  { id: "community", label: "Community, one person", hint: "no organisation, no role, no email", keywords: "community ce one person single empty email", person: KAYG },
-  { id: "member", label: "Team member (EE)", hint: "Northwind Labs · Member · email set", keywords: "team member ee organisation role northwind",
+  { id: "community", label: "Community owner", hint: "no organisation, no role, no email", keywords: "community ce owner empty email", person: KAYG },
+  { id: "member", label: "Enterprise member", hint: "Northwind Labs · Member · email set", keywords: "enterprise member ee organisation role northwind",
     person: { name: "Asha Verma", username: "asha", email: "asha@northwind.example", org: { name: "Northwind Labs", role: "Member" }, loginAs: [{ account: "asha", hosts: [MANY[0]!, MANY[1]!, mac("mac-studio", "design"), MANY[2]!, MANY[5]!] }], passkeys: 2, recovery: verified(21), devices: 3 } },
   { id: "admin", label: "Admin (EE)", hint: "Northwind Labs · Admin", keywords: "admin administrator ee organisation role northwind",
     person: { name: "Ravi Menon", username: "ravi", email: "ravi@northwind.example", org: { name: "Northwind Labs", role: "Admin" }, loginAs: [{ account: "ravi", hosts: MANY.slice(0, 9) }, { account: "root", hosts: [MANY[0]!, MANY[4]!, MANY[2]!] }, { account: "deploy", hosts: [MANY[5]!, MANY[7]!] }], passkeys: 3, recovery: verified(2), devices: 5 } },

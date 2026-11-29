@@ -30,7 +30,7 @@ import { watchScrollFade } from "../../../../../packages/ui/src/scroll-fade";
 import { el } from "../dom";
 import type { VersionSource } from "./source";
 import type { FleetController } from "./updates";
-import { endLine, licenceLabel, licenceNote, panelTitle, peopleLine, seatsNearlyFull, effectiveTier, updatesLine } from "./words";
+import { endLine, licenceLabel, licenceNote, panelTitle, effectiveTier, updatesLine } from "./words";
 
 /** Where the panel goes and what it reads: the sidebar and the footer it sits above, the pill that toggles it, the version source and the update controller. */
 export interface VersionPanelEnv {
@@ -96,9 +96,7 @@ export function createVersionPanel(env: VersionPanelEnv): VersionPanel {
         add({ key: end.key, value: end.value, wide: true, mark: "off" });
       } else add({ key: "Includes", value: "Every feature, unlimited hosts, up to 6 people", wide: true });
     } else {
-      if (licence.people) {
-        add({ key: "People", value: peopleLine(licence.people), ...(seatsNearlyFull(licence.people) ? { mark: "warn" as const } : {}), meter: (licence.people.used / licence.people.max) * 100 });
-      }
+      add({ key: "People", value: "Unlimited" });
       const end = endLine(licence);
       add({ key: end.key, value: end.value, ...(licence.days !== undefined && licence.days <= 14 ? { mark: "warn" as const } : {}) });
     }

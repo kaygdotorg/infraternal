@@ -37,15 +37,13 @@ export const SCENARIOS: Scenario[] = [
   { id: "finds", label: "a check finds one update", hint: "a press: spinner, then 1 update available", script: "finds", facts: facts({}) },
   { id: "behind", label: "two hosts behind", hint: "shows by itself: 2 updates available — proceed?", script: "clean", facts: facts({ hosts: behind(), updates: { kind: "unknown" } }) },
   { id: "failed", label: "cannot check", hint: "cross · Couldn't check — try again", script: "fails", facts: facts({ updates: { kind: "failed", reason: "The release server did not answer within 10 seconds." } }) },
-  { id: "homelab", label: "Homelab licence", hint: "one-time · about 10 people", script: "clean", facts: facts({ licence: { tier: "homelab", holder: "kayg", people: { used: 3, max: 10 } } }) },
-  { id: "team-full", label: "Team licence, seats nearly full", hint: "9 of 10 people", script: "clean", facts: facts({ licence: { tier: "team", holder: "Northwind Labs", people: { used: 9, max: 10 }, days: 79 } }) },
-  { id: "expiring", label: "licence ends in 7 days", hint: "amber EE", script: "clean", facts: facts({ licence: { tier: "team", holder: "Northwind Labs", people: { used: 6, max: 10 }, days: 7 } }) },
-  { id: "expired", label: "licence ended", hint: "Community keeps working", script: "clean", facts: facts({ licence: { tier: "community", holder: "Northwind Labs", people: { used: 6, max: 10 }, days: -7, endedTier: "team" } }) },
+  { id: "expiring", label: "licence ends in 7 days", hint: "amber EE", script: "clean", facts: facts({ licence: { tier: "enterprise", holder: "Northwind Labs", days: 7 } }) },
+  { id: "expired", label: "licence ended", hint: "Community keeps working", script: "clean", facts: facts({ licence: { tier: "community", holder: "Northwind Labs", days: -7, endedTier: "enterprise" } }) },
   // The worst case: a release-candidate version, forty hosts that lag (one with a very long name), and a company with a very long name.
   { id: "worst", label: "worst case", hint: "40 hosts behind, long names, release candidate", script: "finds", facts: facts({
     version: "0.12.104-rc.3",
     hosts: [{ name: "build-agent-eu-central-1a-ephemeral-0042.internal.example.com", version: "0.12.3" }, ...Array.from({ length: 39 }, (_, i): HostVersion => ({ name: `fleet-${String(i + 1).padStart(4, "0")}`, version: i % 5 === 0 ? "0.11.0" : "0.12.97" }))],
-    licence: { tier: "enterprise", holder: "Northwind Industries Holdings International (EMEA Platform Infrastructure)", people: { used: 1284, max: 1500 }, days: 6 },
+    licence: { tier: "enterprise", holder: "Northwind Industries Holdings International (EMEA Platform Infrastructure)", days: 6 },
     updates: { kind: "unknown" },
   }) },
 ];

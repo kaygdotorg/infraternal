@@ -139,7 +139,7 @@ describe("the source is the truth about what it retains", () => {
     expect(c.view().kind).toBe("unknown");
     await c.press();
     expect(c.view().kind).toBe("current");
-    s.set(facts({ updates: { kind: "unknown" }, licence: { tier: "team" } }));
+    s.set(facts({ updates: { kind: "unknown" }, licence: { tier: "enterprise" } }));
     expect(c.view().kind).toBe("current");
   });
 });

@@ -293,8 +293,8 @@ async function capture(context: BrowserContext, page: Page, size: string, theme:
   await shot("up-to-date-after");
   await scenario(page, "cannot check");
   await shot("cannot-check");
-  await scenario(page, "Team licence, seats nearly full");
-  await shot("team-licence");
+  await scenario(page, "licence ends in 7 days");
+  await shot("enterprise-licence");
   await panel(page).locator(".cl-vp-heading").click();
   await page.waitForTimeout(220);
   await page.screenshot({ path: resolve(CAPTURES, `copied-in-place-${size}-${theme}.png`) });
