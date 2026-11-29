@@ -56,10 +56,13 @@ async fn key_export_rechecks_role_session_and_cold_lock() {
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(
-        provider.server_key().await.err().unwrap().kind,
-        FailureKind::Unsupported
-    );
+    assert!(provider.server_key().await.unwrap().is_none());
+    sqlx::query("UPDATE users SET admin=1 WHERE id=?")
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(provider.server_key().await.unwrap().is_none());
     sqlx::query("UPDATE users SET owner=1 WHERE id=?")
         .bind(&owner)
         .execute(&pool)

@@ -363,9 +363,17 @@ impl AuthProvider for ServerAuthentication {
                     .ok()
                     .and_then(|time| i64::try_from(time.as_secs()).ok())
                     .ok_or_else(|| Failure::install("The server clock is unavailable."))?;
-                auth.bootstrap_person(token, now)
-                    .await
-                    .is_ok_and(|owner| owner == self.owner)
+                match auth.session(token, now).await {
+                    // A Member or Admin can supply credentials for their own
+                    // machine. Only the owner can use the server's shared key.
+                    Ok(session) if session.user_id == self.owner => {
+                        if !session.owner {
+                            return Ok(None);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
             } else if let Some(key_hash) = &self.api_key_hash {
                 auth.api_authorize_key_hash(key_hash, "hosts:write")
                     .await
