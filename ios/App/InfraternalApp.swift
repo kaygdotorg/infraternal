@@ -47,9 +47,23 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     @Published var busy = false
     /// The request the server is holding for approval, while there is one.
     @Published var waiting: WaitingApproval?
+    /// The join the extension keeps for this phone, if any.
+    @Published var kept: KeptJoin?
+    /// Whether the system reports the tunnel up or coming up.
+    @Published var tunnelUp = false
+    /// The extension's latest word on its server link and mesh peers.
+    @Published var report: MeshReport?
 
-    /// Whether this screen has a VPN profile it can stop.
-    var hasManager: Bool { manager != nil }
+    /// Where this phone stands, which decides what the screen offers.
+    var standing: DeviceStanding {
+        DeviceStanding.of(keepsJoin: kept != nil, joining: busy, tunnelUp: tunnelUp)
+    }
+
+    /// The link state in a few words. While the tunnel is up the extension's report
+    /// speaks, because only it knows whether any peer answers.
+    var linkTitle: String { standing == .on ? report?.headline ?? status : status }
+    /// What the link state means.
+    var linkDetail: String { standing == .on ? report?.explanation ?? detail : detail }
 
     /// The app-owned VPN profile currently loaded from Network Extension.
     private var manager: NETunnelProviderManager?
@@ -60,7 +74,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
 
     /// Starts the extension, obtains its device facts and asks the server for approval.
     func beginJoin() {
-        guard !busy else { return }
+        // A kept join is reused. A second join would add a second device.
+        guard standing.mayJoin else { return }
         let name = deviceName
         guard (1...DeviceName.longest).contains(name.count), name.allSatisfy(DeviceName.allowed.contains) else {
             status = "Join failed"
@@ -94,7 +109,81 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         }
     }
 
-    /// Stops the Packet Tunnel and removes the VPN profile.
+    /// Starts the tunnel again for the kept join; no approval is needed.
+    func connect() async {
+        guard standing == .off, let session = manager?.connection as? NETunnelProviderSession else { return }
+        do {
+            status = "Connecting"
+            detail = "Starting the VPN."
+            try session.startVPNTunnel(options: nil)
+        } catch {
+            status = "Disconnected"
+            detail = "The VPN could not be started."
+        }
+    }
+
+    /// Turns the tunnel off and keeps the join for the next connection.
+    func disconnect() {
+        guard let manager else { return }
+        manager.connection.stopVPNTunnel()
+        report = nil
+        status = "VPN off"
+        detail = "Connect to reach your devices. No new approval is needed."
+    }
+
+    /// Asks the extension about its link and peers while the tunnel is up.
+    func watchMesh() async {
+        while !Task.isCancelled {
+            if !busy, let session = manager?.connection as? NETunnelProviderSession, session.status == .connected,
+               let bytes = try? await sendProviderMessage(session, command: "report"),
+               let latest = try? JSONDecoder().decode(MeshReport.self, from: bytes) {
+                // A busy engine cannot list its peers; keep the last list.
+                report = MeshReport(
+                    keepsJoin: latest.keepsJoin,
+                    signedIn: latest.signedIn,
+                    peers: latest.peers ?? report?.peers
+                )
+                // A join the app lost track of, as after an update, is still kept.
+                if latest.keepsJoin && kept == nil { rememberJoin() }
+            }
+            try? await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    /// Records that the extension keeps a join under the current VPN profile.
+    private func rememberJoin() {
+        guard let profile = Self.profileID(of: manager),
+              let configuration = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        else { return }
+        let join = KeptJoin(
+            server: configuration["server"] as? String ?? server,
+            deviceName: configuration["hostname"] as? String ?? deviceName,
+            profile: profile
+        )
+        join.save(to: .standard)
+        kept = join
+    }
+
+    /// Forgets the record of a kept join.
+    private func dropJoin() {
+        KeptJoin.clear(from: .standard)
+        kept = nil
+        report = nil
+    }
+
+    /// The id the extension ties its saved join to.
+    private static func profileID(of manager: NETunnelProviderManager?) -> String? {
+        (manager?.protocolConfiguration as? NETunnelProviderProtocol)?
+            .providerConfiguration?["profile"] as? String
+    }
+
+    /// Whether a status means the tunnel is up or on its way up.
+    private static func isUp(_ status: NEVPNStatus) -> Bool {
+        status == .connected || status == .connecting || status == .reasserting
+    }
+
+    /// Forgets the kept join: stops the tunnel, erases the key and removes the VPN
+    /// profile. Also stops a join in progress.
     func stop() {
         waiting = nil
         joinTask?.cancel()
@@ -109,6 +198,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         for await change in NotificationCenter.default.notifications(named: .NEVPNStatusDidChange) {
             guard let connection = change.object as? NEVPNConnection,
                   connection === manager?.connection else { continue }
+            tunnelUp = Self.isUp(connection.status)
+            if connection.status == .disconnected { report = nil }
             showTunnelEnd(of: connection)
         }
     }
@@ -130,6 +221,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                           isShownProfile: ObjectIdentifier(shown) == asked,
                           isDisconnected: shown.status == .disconnected
                       ) else { return }
+                if !DeviceStanding.keepsJoin(after: end) { self.dropJoin() }
                 self.status = "Disconnected"
                 self.detail = end.message
             }
@@ -142,11 +234,17 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             // The system returns only this app's own profiles.
             manager = managers.first
-            if let connection = manager?.connection { showTunnelEnd(of: connection) }
-            if manager?.connection.status == .connected {
+            kept = KeptJoin.load(from: .standard, profile: Self.profileID(of: manager))
+            guard let connection = manager?.connection else { return }
+            tunnelUp = Self.isUp(connection.status)
+            if tunnelUp {
                 status = "VPN on"
-                detail = "You can stop the VPN below."
+                detail = "Asking the VPN for its state."
+            } else if kept != nil {
+                status = "VPN off"
+                detail = "Connect to reach your devices. No new approval is needed."
             }
+            showTunnelEnd(of: connection)
         } catch {
             detail = "The VPN profile could not be loaded."
         }
@@ -207,11 +305,13 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             let result = try await sendProviderMessage(tunnel, invitation: invitation)
             let payload = try JSONDecoder().decode(JoinResult.self, from: result)
             updateMemory(payload.memorySamples)
-            status = payload.status
             guard payload.status == "Connected" else {
                 throw JoinFlowError.provider(payload.failure ?? "The server connection did not open.")
             }
-            detail = "This device is connected to the mesh."
+            rememberJoin()
+            tunnelUp = true
+            status = "Signed in · no peer path yet"
+            detail = "The server accepted this device."
             logger.notice("J1312_JOIN elapsed_ms=\(payload.joinElapsedMilliseconds ?? 0, privacy: .public)")
             busy = false
         } catch {
@@ -223,6 +323,12 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             if Task.isCancelled {
                 status = "Not joined"
                 detail = "The VPN has stopped."
+            } else if case JoinFlowError.provider(MeshReport.alreadyJoined) = error {
+                // The extension already holds a join: show it instead of replacing it.
+                rememberJoin()
+                tunnelUp = true
+                status = "VPN on"
+                detail = "This device is already joined."
             } else {
                 status = "Join failed"
                 detail = String(describing: error)
@@ -243,6 +349,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// Waits for the VPN interface to close before removing this app's profile.
     private func stopAndRemoveProfile() async {
         guard let manager else { return }
+        dropJoin()
         if let session = manager.connection as? NETunnelProviderSession {
             // Erase the saved key while the extension can still be asked. A stopped
             // one erases it at its next start, which a new profile makes stale.
@@ -287,6 +394,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             .providerConfiguration?["profile"] as? String
         tunnelProtocol.providerConfiguration = [
             "hostname": deviceName,
+            "server": server,
             "profile": saved ?? UUID().uuidString,
         ]
         manager.protocolConfiguration = tunnelProtocol
@@ -465,14 +573,18 @@ private extension TunnelStart.Status {
 private struct ContentView: View {
     /// The join flow and display state owned by the root app scene.
     @ObservedObject var model: JoinModel
+    /// Whether the person is being asked to confirm forgetting the join.
+    @State private var confirmingForget = false
+    /// Polling stops while the app is off the screen.
+    @Environment(\.scenePhase) private var scenePhase
 
     /// Presents server, device, join and measured memory state in one form.
     var body: some View {
         NavigationStack {
             Form {
-                // While a request waits, the address cannot change: its words and
-                // the ways to approve it take the top of the screen.
-                if model.waiting == nil {
+                // The address is asked only while a join can start. Later the
+                // kept join, or the request that waits, takes the top of the screen.
+                if model.standing.mayJoin {
                     Section("Server") {
                         TextField("https://server.example", text: $model.server)
                             .textInputAutocapitalization(.never)
@@ -484,17 +596,54 @@ private struct ContentView: View {
                     }
                 }
                 Section("Device link") {
-                    Label(model.status, systemImage: model.status == "Connected" ? "checkmark.circle.fill" : "network")
-                    Text(model.detail).font(.footnote).foregroundStyle(.secondary)
+                    Label(
+                        model.linkTitle,
+                        systemImage: model.linkTitle.hasPrefix("Connected") ? "checkmark.circle.fill" : "network"
+                    )
+                    Text(model.linkDetail).font(.footnote).foregroundStyle(.secondary)
+                }
+                if let kept = model.kept {
+                    Section("This device") {
+                        LabeledContent("Name", value: kept.deviceName)
+                        LabeledContent("Server", value: kept.server)
+                    }
                 }
                 if let waiting = model.waiting {
                     ApprovalSections(waiting: waiting, approveHere: model.approveHere)
                 }
+                if model.standing == .on, let peers = model.report?.peers, !peers.isEmpty {
+                    Section("Mesh peers") {
+                        ForEach(peers, id: \.address) { peer in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(peer.address)
+                                Text(peer.summary).font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
                 Section {
-                    Button("Join device", action: model.beginJoin)
-                        .disabled(model.busy)
-                    Button("Stop and remove VPN profile", role: .destructive, action: model.stop)
-                        .disabled(!model.hasManager)
+                    switch model.standing {
+                    case .notJoined:
+                        Button("Join device", action: model.beginJoin)
+                    case .joining:
+                        Button("Stop", role: .destructive, action: model.stop)
+                    case .off:
+                        Button("Connect") { Task { await model.connect() } }
+                    case .on:
+                        Button("Disconnect", action: model.disconnect)
+                    }
+                    if model.standing == .off || model.standing == .on {
+                        Button("Forget this device", role: .destructive) { confirmingForget = true }
+                            .confirmationDialog(
+                                "Forget this device?",
+                                isPresented: $confirmingForget,
+                                titleVisibility: .visible
+                            ) {
+                                Button("Forget this device", role: .destructive, action: model.stop)
+                            } message: {
+                                Text("The phone deletes its key and VPN profile. Joining again adds a new device on the server; remove this one on the web.")
+                            }
+                    }
                 }
             }
             .navigationTitle("Infraternal")
@@ -503,6 +652,9 @@ private struct ContentView: View {
         .fontDesign(.monospaced)
         .task { await model.loadExistingProfile() }
         .task { await model.watchTunnel() }
+        .task(id: scenePhase) {
+            if scenePhase == .active { await model.watchMesh() }
+        }
     }
 }
 

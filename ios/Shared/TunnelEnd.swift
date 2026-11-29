@@ -36,17 +36,17 @@ enum TunnelEnd: Int, CaseIterable, CustomNSError, LocalizedError {
     var message: String {
         switch self {
         case .accessEnded:
-            "The server ended this device's access. It was removed, or its certificate expired. Join again to reconnect."
+            "The server ended this device's access: it was removed, or its certificate expired. Joining again adds a new device; remove the old one on the web."
         case .packetsRefused:
             "iOS kept refusing mesh packets, so the VPN was turned off. Turn it on again to reconnect."
         case .settingsUnconfirmed:
             "iOS did not confirm a network change, so the VPN was turned off. Turn it on again to reconnect."
         case .savedEnrolmentUnusable:
-            "The saved enrollment has expired or can no longer be used. Join again to reconnect."
+            "The saved join expired or can no longer be used. Joining again adds a new device; remove the old one on the web."
         case .savedEnrolmentUnreadable:
-            "The saved enrollment could not be started. Unlock the phone and turn the VPN on again, or join again."
+            "The saved join could not be started. Unlock the phone and connect again."
         case .notJoined:
-            "This device is not joined. Join it again to use the VPN."
+            "This device keeps no join. Join it to use the VPN."
         }
     }
 

@@ -1044,6 +1044,59 @@ func onlyEndedAccessForgetsTheEnrolment() async {
     report.expect(forgotten.value == 0, "a live or stale enrollment was forgotten")
 }
 
+/// A phone that keeps a join offers no new one, tunnel up or down, so one phone
+/// stays one device on the server.
+func aKeptJoinOffersNoNewJoin() async {
+    for tunnelUp in [true, false] {
+        let standing = DeviceStanding.of(keepsJoin: true, joining: false, tunnelUp: tunnelUp)
+        report.expect(!standing.mayJoin, "a kept join offered a new one with tunnel up \(tunnelUp)")
+        report.expect(standing == (tunnelUp ? .on : .off), "\(standing)")
+    }
+    report.expect(!DeviceStanding.of(keepsJoin: false, joining: true, tunnelUp: true).mayJoin, "a join in progress offered a second one")
+    report.expect(DeviceStanding.of(keepsJoin: false, joining: false, tunnelUp: false).mayJoin, "a new phone could not join")
+}
+
+/// Only an end that erased the join makes a new one possible.
+func onlyAnErasedJoinAllowsANewOne() async {
+    let erased: Set<TunnelEnd> = [.accessEnded, .savedEnrolmentUnusable, .notJoined]
+    for end in TunnelEnd.allCases {
+        report.expect(DeviceStanding.keepsJoin(after: end) == !erased.contains(end), "\(end)")
+    }
+}
+
+/// The kept join comes back for its own VPN profile only.
+func theKeptJoinBelongsToItsProfile() async {
+    let name = "infraternal-test-\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: name) else {
+        report.expect(false, "no defaults")
+        return
+    }
+    defer { defaults.removePersistentDomain(forName: name) }
+    let join = KeptJoin(server: "https://mesh.example", deviceName: "iPhone", profile: "a")
+    join.save(to: defaults)
+    report.expect(KeptJoin.load(from: defaults, profile: "a") == join, "lost")
+    report.expect(KeptJoin.load(from: defaults, profile: "b") == nil, "another profile took it")
+    report.expect(KeptJoin.load(from: defaults, profile: nil) == nil, "no profile took it")
+    KeptJoin.clear(from: defaults)
+    report.expect(KeptJoin.load(from: defaults, profile: "a") == nil, "not cleared")
+}
+
+/// A server link alone is not "Connected": a peer must have answered recently.
+func onlyAnsweringPeersCountAsConnected() async {
+    func peer(_ age: UInt64?) -> PeerLine {
+        PeerLine(address: "10.254.0.9", endpoint: "10.0.0.1:20254", handshakeAgeSeconds: age, receivedBytes: 0, sentBytes: 148)
+    }
+    func headline(signedIn: Bool, _ peers: [PeerLine]?) -> String {
+        MeshReport(keepsJoin: true, signedIn: signedIn, peers: peers).headline
+    }
+    report.expect(headline(signedIn: false, [peer(1)]) == "Connecting to the server", "link down")
+    for silent in [nil, [], [peer(nil)], [peer(181)]] as [[PeerLine]?] {
+        report.expect(headline(signedIn: true, silent) == "Signed in · no peer path yet", "\(String(describing: silent))")
+    }
+    report.expect(headline(signedIn: true, [peer(180), peer(nil)]) == "Connected · 1 of 2 peers", "one of two")
+    report.expect(peer(nil).summary == "10.0.0.1:20254 · no handshake yet · sent 148 B, received 0 B", peer(nil).summary)
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -1069,6 +1122,10 @@ let tests: [(String, () async -> Void)] = [
     ("the QR code reads as the link", theQRCodeReadsAsTheLink),
     ("a waiting request carries its code", aWaitingRequestCarriesItsCode),
     ("a stopped join names its step only", aStoppedJoinNamesItsStepOnly),
+    ("a kept join offers no new join", aKeptJoinOffersNoNewJoin),
+    ("only an erased join allows a new one", onlyAnErasedJoinAllowsANewOne),
+    ("the kept join belongs to its profile", theKeptJoinBelongsToItsProfile),
+    ("only answering peers count as connected", onlyAnsweringPeersCountAsConnected),
     ("an unanswered clear asks for a reset", anUnansweredClearAsksForAReset),
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
     ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),

@@ -192,7 +192,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             completionHandler(Data("{}".utf8))
             return
         }
+        if message.command == "report" {
+            answerReport(completionHandler)
+            return
+        }
         if message.command == "enrolment" {
+            // An installed node means the server accepted a join. Another key now
+            // would add a second device and drop this one.
+            if sessionLock.withLock({ meshSession != nil }) {
+                completionHandler(try? JSONEncoder().encode(["error": MeshReport.alreadyJoined]))
+                return
+            }
             do {
                 completionHandler(try beginEnrolment())
             } catch {
@@ -313,6 +323,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(errorReply(JoinStop.failed(at: step, by: error)))
                 if let mesh = startedMesh { retireMesh(mesh) }
             }
+        }
+    }
+
+    /// Answer the app's question about the server link and the mesh peers. Asking
+    /// the engine can wait for its worker, so it happens off the message queue.
+    private func answerReport(_ completionHandler: @escaping (Data?) -> Void) {
+        let (mesh, signedIn) = sessionLock.withLock { (meshSession, control?.isReady ?? false) }
+        Task.detached {
+            let peers = mesh?.peerPaths()?.map { path in
+                PeerLine(
+                    address: path.address,
+                    endpoint: path.endpoint,
+                    handshakeAgeSeconds: path.handshakeAgeSecs,
+                    receivedBytes: path.receivedBytes,
+                    sentBytes: path.sentBytes
+                )
+            }
+            completionHandler(try? JSONEncoder().encode(
+                MeshReport(keepsJoin: mesh != nil, signedIn: signedIn, peers: peers)
+            ))
         }
     }
 
