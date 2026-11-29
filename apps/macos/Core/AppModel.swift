@@ -66,6 +66,16 @@ final class AppModel: ObservableObject {
     @Published private(set) var pathEdit: PathEdit?
     /// The startup file the app added its PATH line to.
     @Published private(set) var addedPathFile: URL?
+    /// What the capture app may do; `nil` without app windows on this Mac.
+    @Published private(set) var permissions: Permissions?
+    /// The permission the app is waiting to see granted.
+    @Published private(set) var waitingFor: Permission?
+    /// The permission just confirmed.
+    @Published private(set) var granted: Permission?
+    /// How often a waited-for grant is checked.
+    var pollEvery: Duration = .seconds(2)
+    /// Set when the person stops waiting.
+    private var stoppedWaiting = false
 
     /// The command inside this app, the one binary the app and Terminal share.
     let command: URL
@@ -303,6 +313,9 @@ final class AppModel: ObservableObject {
     /// Whether a quit has something to finish or undo first.
     var hasQuitWork: Bool { changing || installedHelper }
 
+    /// How long the app waits for a grant before it names the next step.
+    private static let patience: Duration = .seconds(300)
+
     /// The longest a quit waits for a change to finish.
     private static let quitLimit: Duration = .seconds(120)
 
@@ -329,11 +342,6 @@ final class AppModel: ObservableObject {
     func openInBrowser() {
         guard let url = URL(string: server), url.scheme == "https" else { return }
         platform.open(url)
-    }
-
-    /// Opens a System Settings pane.
-    func openSettings(_ pane: SettingsPane) {
-        if let url = pane.url { platform.open(url) }
     }
 
     /// Returns once a window of the app can be seen.
@@ -457,6 +465,58 @@ final class AppModel: ObservableObject {
         defaults.removeObject(forKey: Key.pathLine)
         addedPathFile = nil
         return "Removed the PATH line this app added to \(file.path)."
+    }
+
+    /// Asks the capture app what it may do.
+    func readPermissions() async {
+        var read: Permissions?
+        await events(["permissions"]) { event in
+            if case let .permissions(permissions) = event { read = permissions }
+        }
+        guard !Task.isCancelled else { return }
+        permissions = read
+    }
+
+    /// Guides one missing grant: ask macOS where it can, open the pane, wait, and
+    /// confirm only when the process that uses the grant reports it.
+    func allow(_ permission: Permission) async {
+        guard waitingFor == nil else { return }
+        message = nil
+        granted = nil
+        stoppedWaiting = false
+        waitingFor = permission
+        defer { waitingFor = nil }
+        if let request = permission.request {
+            await events(["request", request]) { event in
+                if case let .permissions(permissions) = event { self.permissions = permissions }
+            }
+        }
+        platform.openSettingsPane(permission.pane)
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: Self.patience)
+        while !stoppedWaiting && clock.now < deadline {
+            if await isGranted(permission) {
+                granted = permission
+                return
+            }
+            // sleep: macOS announces no grant to another app.
+            try? await Task.sleep(for: pollEvery)
+        }
+        message = "\(permission.name) is still off. In System Settings > \(permission.paneName()), "
+            + "turn on \(permission.entry), then choose Allow again."
+    }
+
+    /// Stops waiting for a grant.
+    func stopWaiting() { stoppedWaiting = true }
+
+    /// Asks the process that uses the permission whether it has it now.
+    private func isGranted(_ permission: Permission) async -> Bool {
+        if permission == .localNetwork {
+            await refresh()
+            return status?.localNetwork == "allowed"
+        }
+        await readPermissions()
+        return permissions?.has(permission) == true
     }
 
     /// Asks the person's login shell for its PATH and checks it reaches the link.

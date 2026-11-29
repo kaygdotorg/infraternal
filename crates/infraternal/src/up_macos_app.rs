@@ -14,6 +14,8 @@
 //! | `join <server> <name>` | asks for approval, enrolls and starts this Mac |
 //! | `repair` | brings the install to this build and restarts the agent |
 //! | `cleanup` | removes a helper left behind by an abandoned setup |
+//! | `permissions` | asks the installed capture app which desktop grants it has |
+//! | `request <name>` | shows macOS's prompt for one of those grants |
 //!
 //! These verbs never call `sudo`. When the mesh helper is missing or old, `join` and
 //! `repair` first pass every other check, then print `helper_needed`; the app asks macOS
@@ -182,6 +184,8 @@ async fn dispatch(arguments: &[OsString], cancelled: &Cancellation) -> Result<Va
         (["join", server, name], Some(input)) => join(server, name, uid, input, cancelled).await,
         (["repair"], Some(input)) => repair(uid, input, cancelled).await,
         (["cleanup"], _) => cleanup(uid),
+        (["permissions"], _) => permissions(uid, None),
+        (["request", permission], _) => permissions(uid, Some(permission)),
         _ => Err(Stop::new("usage")),
     }
 }
@@ -674,6 +678,33 @@ fn restart_agent(paths: &Paths, uid: u32) -> io::Result<()> {
         std::thread::sleep(Duration::from_millis(200));
     }
     Ok(())
+}
+
+/// What the installed capture app may do, after asking macOS for `request` if given.
+/// The capture app answers for itself, so the grant checked is the one capture uses.
+#[cfg(feature = "desktop")]
+fn permissions(uid: u32, request: Option<&str>) -> Result<Value, Stop> {
+    let paths = Paths::for_uid(uid).map_err(|error| Stop::because("local_state", error))?;
+    let executable = paths
+        .capture_app
+        .join("Contents/MacOS/InfraternalCaptureHelper");
+    if !executable.is_file() {
+        return Err(Stop::new("no_app_windows"));
+    }
+    let answer = match request {
+        Some(permission) => {
+            infraternal_plugin_desktop::native::request_permission(&executable, permission)
+        }
+        None => infraternal_plugin_desktop::native::check_permissions(&executable),
+    }
+    .map_err(|error| Stop::because("permissions", error))?;
+    app_report::permissions_event(&answer).ok_or_else(|| Stop::new("permissions"))
+}
+
+/// A build without app windows has no capture app to ask.
+#[cfg(not(feature = "desktop"))]
+fn permissions(_uid: u32, _request: Option<&str>) -> Result<Value, Stop> {
+    Err(Stop::new("no_app_windows"))
 }
 
 /// Remove the mesh helper this account installed when no installation uses it, as when

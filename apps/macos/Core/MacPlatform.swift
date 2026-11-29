@@ -28,10 +28,22 @@ protocol MacPlatform: AnyObject {
     func waitUntilVisible() async
 }
 
+/// Behaviour every platform shares.
+extension MacPlatform {
+    /// Opens a System Settings pane.
+    func openSettingsPane(_ pane: SettingsPane) {
+        if let url = pane.url { open(url) }
+    }
+}
+
 /// The System Settings panes the app sends people to.
 enum SettingsPane: String {
     /// Access to devices on the local network.
     case localNetwork = "Privacy_LocalNetwork"
+    /// Reading the screen.
+    case screenRecording = "Privacy_ScreenCapture"
+    /// Controlling other apps.
+    case accessibility = "Privacy_Accessibility"
 
     /// The address that opens this pane.
     var url: URL? { URL(string: "x-apple.systempreferences:com.apple.preference.security?" + rawValue) }

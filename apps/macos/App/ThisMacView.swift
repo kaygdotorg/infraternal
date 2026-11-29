@@ -21,6 +21,7 @@ struct ThisMacView: View {
                     if status.isJoined {
                         facts(status)
                         actions(status)
+                        permissionRows(status)
                     } else if status.install == "none" {
                         unjoined
                     } else if status.install == "removing" {
@@ -46,6 +47,8 @@ struct ThisMacView: View {
         // Asking the login shell for its PATH starts a shell: once per visit is
         // enough, and again only after the link changes.
         .task(id: model.linkState) { await model.readLinkReach() }
+        // The capture app is asked once per visit, and while a grant is awaited.
+        .task(id: model.status?.current) { await model.readPermissions() }
     }
 
     /// The standing in words, with an icon for its tone.
@@ -81,16 +84,6 @@ struct ThisMacView: View {
                 // Always present, so the rows below never move when a relay starts or stops.
                 FactRow(label: "Relay", value: mesh.relayed == 0 ? "Not in use" : "\(mesh.relayed) through a relay")
             }
-            if status.localNetwork == "denied" {
-                ActionRow(
-                    title: "Local Network is off",
-                    detail: "Turn on infraternal to reach machines on this network directly.",
-                    symbol: "network.slash",
-                    identifier: "local-network"
-                ) {
-                    model.openSettings(.localNetwork)
-                }
-            }
             ValueRow(label: "Version", value: status.version)
         }
     }
@@ -115,6 +108,57 @@ struct ThisMacView: View {
             ) { Task { await model.repair() } }
             commandLineRow
             uninstallRow
+        }
+    }
+
+    /// The permissions this Mac can use: each with one line about it, and the guided
+    /// step for a missing one.
+    @ViewBuilder private func permissionRows(_ status: MacStatus) -> some View {
+        let shown = Permission.allCases.filter { permission in
+            if permission == .localNetwork {
+                return status.localNetwork == "denied" || status.localNetwork == "allowed"
+                    && model.granted == .localNetwork || model.waitingFor == .localNetwork
+            }
+            return model.permissions != nil
+        }
+        if !shown.isEmpty {
+            rows {
+                ForEach(shown, id: \.self) { permission in
+                    permissionRow(permission)
+                }
+            }
+        }
+    }
+
+    /// One permission: waiting, just granted, allowed, or the step to allow it.
+    @ViewBuilder private func permissionRow(_ permission: Permission) -> some View {
+        if model.waitingFor == permission {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("→ Waiting for \(permission.name) for \(permission.entry)…")
+                    .font(TypeRole.body)
+                    .foregroundStyle(Ink.text)
+                Text("Turn it on in System Settings > \(permission.paneName()).")
+                    .font(TypeRole.label)
+                    .foregroundStyle(Ink.secondary)
+                Button("Stop waiting", action: model.stopWaiting)
+                    .buttonStyle(QuietButtonStyle())
+                    .accessibilityIdentifier("stop-waiting")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        } else if model.granted == permission {
+            FactRow(label: permission.name, value: "✓ \(permission.name) granted.")
+        } else if model.permissions?.has(permission) == true {
+            FactRow(label: permission.name, value: "Allowed")
+        } else {
+            ActionRow(
+                title: "Allow \(permission.name)",
+                detail: permission.why,
+                symbol: permission.symbol,
+                identifier: "allow-\(permission.pane.rawValue)"
+            ) { Task { await model.allow(permission) } }
+            .disabled(model.waitingFor != nil)
         }
     }
 
@@ -248,6 +292,18 @@ struct ThisMacView: View {
 private extension String {
     /// A path with the home folder written as `~`.
     var abbreviatedHome: String { (self as NSString).abbreviatingWithTildeInPath }
+}
+
+/// How a permission looks.
+private extension Permission {
+    /// The icon before the row.
+    var symbol: String {
+        switch self {
+        case .localNetwork: "network"
+        case .screenRecording: "rectangle.dashed.badge.record"
+        case .accessibility: "cursorarrow.motionlines"
+        }
+    }
 }
 
 /// How a tone looks.

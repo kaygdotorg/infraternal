@@ -729,5 +729,71 @@ checks.test("a PATH that already runs the same command counts as found") {
     checks.equal(link.reach(path: link.installed.deletingLastPathComponent().path), .found)
 }
 
+/// A joined Mac whose screen recording is granted from the third question on.
+let permissionsCommand = """
+n=$(cat "$here/asked" 2>/dev/null || echo 0)
+case "$2" in
+status) echo '\(statusLine(install: "user", helper: "current", server: "https://w.example", agentRunning: true))' ;;
+permissions)
+  n=$((n+1)); echo $n > "$here/asked"
+  if [ $n -ge 3 ] && [ ! -e "$here/never" ]; then granted=true; else granted=false; fi
+  echo "{\\"event\\":\\"permissions\\",\\"screen_recording\\":$granted,\\"accessibility\\":false}" ;;
+request) echo '{"event":"permissions","screen_recording":false,"accessibility":false}' ;;
+esac
+"""
+
+await checks.asyncTest("a missing grant is requested, its pane opened, and confirmed only when seen") {
+    let command = try FakeCommand(permissionsCommand)
+    let mac = FakeMac(home: command.folder)
+    let app = model(command, mac)
+    app.pollEvery = .milliseconds(20)
+    await app.readPermissions()
+    checks.equal(app.permissions, Permissions(screenRecording: false, accessibility: false))
+    let allowing = Task { await app.allow(.screenRecording) }
+    checks.expect(await eventually { app.waitingFor == .screenRecording })
+    checks.equal(app.granted, nil)
+    await allowing.value
+    checks.expect(command.calls.contains("__app request screen_recording"), "\(command.calls)")
+    checks.equal(mac.calls, [
+        "open x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+    ])
+    checks.equal(app.granted, .screenRecording)
+    checks.equal(app.waitingFor, nil)
+    checks.equal(app.permissions?.screenRecording, true)
+}
+
+await checks.asyncTest("opening the pane is not a grant, and waiting can stop") {
+    let command = try FakeCommand(permissionsCommand)
+    try Data().write(to: command.folder.appendingPathComponent("never"))
+    let app = model(command, FakeMac(home: command.folder))
+    app.pollEvery = .milliseconds(20)
+    let allowing = Task { await app.allow(.accessibility) }
+    checks.expect(await eventually { command.calls.filter { $0 == "__app permissions" }.count >= 3 })
+    checks.equal(app.granted, nil)
+    app.stopWaiting()
+    await allowing.value
+    checks.equal(app.waitingFor, nil)
+    checks.equal(app.granted, nil)
+    checks.expect(app.message?.contains("Accessibility") == true, app.message ?? "nil")
+}
+
+await checks.asyncTest("Local Network is confirmed by the agent's own answer") {
+    let denied = statusLine(install: "user", server: "https://w.example", agentRunning: true)
+        .replacingOccurrences(of: "\"local_network\":null", with: "\"local_network\":\"denied\"")
+    let allowed = denied.replacingOccurrences(of: "\"denied\"", with: "\"allowed\"")
+    let command = try FakeCommand("""
+    n=$(cat "$here/asked" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$here/asked"
+    if [ $n -ge 4 ]; then echo '\(allowed)'; else echo '\(denied)'; fi
+    """)
+    let mac = FakeMac(home: command.folder)
+    let app = model(command, mac)
+    app.pollEvery = .milliseconds(20)
+    await app.allow(.localNetwork)
+    checks.equal(mac.calls, [
+        "open x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
+    ])
+    checks.equal(app.granted, .localNetwork)
+}
+
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
 exit(checks.failed == 0 ? 0 : 1)

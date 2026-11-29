@@ -28,6 +28,8 @@ enum BridgeEvent: Equatable {
     case failed(code: String, detail: String?)
     /// This Mac's install, agent and mesh.
     case status(MacStatus)
+    /// What the capture app may do.
+    case permissions(Permissions)
 
     /// The wire shape shared by every event except `status`.
     private struct Line: Decodable {
@@ -49,6 +51,10 @@ enum BridgeEvent: Equatable {
         let code: String?
         /// A local fact about the stop.
         let detail: String?
+        /// Whether the capture app may read the screen.
+        let screen_recording: Bool?
+        /// Whether the capture app may post input.
+        let accessibility: Bool?
     }
 
     /// Reads one output line. Lines that are not a known event are `nil`, so
@@ -60,6 +66,9 @@ enum BridgeEvent: Equatable {
         case "step":
             guard let step = wire.step else { return nil }
             self = .step(step)
+        case "permissions":
+            guard let screen = wire.screen_recording, let input = wire.accessibility else { return nil }
+            self = .permissions(Permissions(screenRecording: screen, accessibility: input))
         case "helper_needed":
             self = .helperNeeded
         case "approval":

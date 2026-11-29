@@ -9,7 +9,7 @@
 
 use infraternal_plugin_api::release_version::channel;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::cmp::Ordering;
 
 /// A handshake this recent means packets get through now. A working session renews
@@ -84,6 +84,18 @@ pub(crate) fn summarize(status: &Value, pages: &[Value], now: u64) -> Mesh {
     }
 }
 
+/// The app's permission event from the capture app's own answer
+/// (`screen_recording` and `device_control`). Anything else is `None`: an unreadable
+/// answer is never a grant.
+pub(crate) fn permissions_event(answer: &[u8]) -> Option<Value> {
+    let answer: Value = serde_json::from_slice(answer).ok()?;
+    Some(json!({
+        "event": "permissions",
+        "screen_recording": answer["screen_recording"].as_bool()?,
+        "accessibility": answer["device_control"].as_bool()?,
+    }))
+}
+
 /// What identifies a build well enough to order two of them.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Build {
@@ -142,7 +154,7 @@ fn order(installed: &Build, ours: &Build) -> Option<Ordering> {
 /// Honest counting: no server link, no handshake and no field means no connection.
 #[cfg(test)]
 mod tests {
-    use super::{Build, FRESH_HANDSHAKE_SECS, Mesh, pending, summarize};
+    use super::{Build, FRESH_HANDSHAKE_SECS, Mesh, pending, permissions_event, summarize};
     use serde_json::json;
 
     /// One peer row in the shape `mesh.peers` returns without presence.
@@ -264,6 +276,21 @@ mod tests {
             pending(&[build("0.0.1", Some(51))], &ours),
             "newer_installed"
         );
+    }
+
+    #[test]
+    fn the_capture_apps_answer_becomes_the_permission_event() {
+        assert_eq!(
+            permissions_event(br#"{"device_control":false,"screen_recording":true}"#),
+            Some(json!({"event": "permissions", "screen_recording": true, "accessibility": false}))
+        );
+        for answer in [
+            &b"{}"[..],
+            br#"{"screen_recording":"yes","device_control":true}"#,
+            b"no",
+        ] {
+            assert_eq!(permissions_event(answer), None);
+        }
     }
 
     #[test]

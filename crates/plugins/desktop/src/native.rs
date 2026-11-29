@@ -432,6 +432,27 @@ pub fn installed_companion_executable(helper: &Path) -> io::Result<PathBuf> {
 /// # Errors
 /// Returns an error if `LaunchServices` fails, the companion exits, or its privacy state is invalid.
 pub fn check_permissions(executable: &Path) -> io::Result<Vec<u8>> {
+    permission_run(executable, &["--check-permissions"])
+}
+
+#[cfg(target_os = "macos")]
+/// Asks macOS to show its prompt for `permission` (`screen_recording` or
+/// `accessibility`) from the capture app's own identity, then returns the same answer
+/// as [`check_permissions`]. A person starts this from the app they are using; macOS
+/// still grants nothing without them.
+///
+/// # Errors
+/// Refuses another permission name, and fails as [`check_permissions`] does.
+pub fn request_permission(executable: &Path, permission: &str) -> io::Result<Vec<u8>> {
+    if !matches!(permission, "screen_recording" | "accessibility") {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    permission_run(executable, &["--request-permission", permission])
+}
+
+#[cfg(target_os = "macos")]
+/// One run of the companion that ends with its two-boolean permission answer.
+fn permission_run(executable: &Path, arguments: &[&str]) -> io::Result<Vec<u8>> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -449,7 +470,7 @@ pub fn check_permissions(executable: &Path) -> io::Result<Vec<u8>> {
         .args(["--stderr", "/dev/null"])
         .arg(&bundle)
         .arg("--args")
-        .arg("--check-permissions")
+        .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
