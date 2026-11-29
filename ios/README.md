@@ -2,9 +2,12 @@
 
 `Infraternal.xcodeproj` contains a small SwiftUI app and a Packet Tunnel
 extension for slice 1. The app sends device-start and redeem requests through
-`URLSession`, opens the server's approval page with
-`ASWebAuthenticationSession`, and passes the resulting invitation to the
-extension. The extension creates a P-256 key with CryptoKit in Simulator or
+`URLSession` and waits for approval. While it waits it shows the request's three
+match words and offers the approval link three ways: "Approve on this device"
+(the server's page in `ASWebAuthenticationSession`), "Share approval link" (the
+share sheet) and a QR code for another device's camera. The wait survives the app
+leaving the screen (`Shared/ApprovalWait.swift`). After approval the app passes
+the resulting invitation to the extension. The extension creates a P-256 key with CryptoKit in Simulator or
 the Secure Enclave on a device. Rust builds the CSR, checks the returned
 certificate, and opens the authenticated device link over HTTPS. On iPhone,
 the extension starts the shared GotaTun node and enables Apple’s packet flow

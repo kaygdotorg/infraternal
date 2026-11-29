@@ -3,6 +3,7 @@
 /// Run them with `scripts/ios/test-tunnel`. The fixtures stand in for the OS
 /// packet flow, the Rust mesh session and the control carrier.
 
+import CoreImage
 import Foundation
 
 /// How long a test waits for something that should happen at once.
@@ -790,6 +791,94 @@ func theDeviceSuggestsItsOwnName() async {
     report.expect(DeviceName.suggested(from: String(repeating: "a", count: 300)).count == 128, "too long")
 }
 
+/// One scripted poll: an answer or a failure.
+enum ScriptedPoll {
+    /// Not approved yet.
+    case pending
+    /// Approved.
+    case approved
+    /// The request failed with this error.
+    case fails(Error)
+}
+
+/// Runs an approval wait against `script`, with a deadline far enough away that
+/// only the script ends it. Returns the result and how many polls were made.
+func waitForApproval(_ script: [ScriptedPoll]) async -> (Result<String?, Error>, Int) {
+    let clock = ContinuousClock()
+    var remaining = script[...]
+    var polls = 0
+    do {
+        let value: String? = try await ApprovalWait.run(
+            until: clock.now.advanced(by: .seconds(60)),
+            clock: clock,
+            pause: { _ in },
+            poll: {
+                polls += 1
+                switch remaining.popFirst() {
+                case .pending: return .pending(.seconds(2))
+                case .approved: return .approved("invitation")
+                case let .fails(error): throw error
+                case nil: throw CancellationError()
+                }
+            }
+        )
+        return (.success(value), polls)
+    } catch {
+        return (.failure(error), polls)
+    }
+}
+
+/// A poll the network cuts off, as when the person leaves the app to send the
+/// link, keeps the request waiting.
+func aLostPollKeepsTheRequestWaiting() async {
+    let (result, polls) = await waitForApproval([
+        .pending,
+        .fails(URLError(.networkConnectionLost)),
+        .fails(URLError(.timedOut)),
+        .fails(URLError(.notConnectedToInternet)),
+        .approved,
+    ])
+    report.expect((try? result.get()) == "invitation", "the wait ended without the approval: \(result)")
+    report.expect(polls == 5, "\(polls) polls, not 5")
+}
+
+/// A refusal, an untrusted certificate or a stop ends the wait at once.
+func aRealFailureEndsTheWait() async {
+    for error in [URLError(.serverCertificateUntrusted), URLError(.cancelled)] as [Error] + [CancellationError()] {
+        let (result, polls) = await waitForApproval([.fails(error), .approved])
+        report.expect((try? result.get()) == nil && polls == 1, "\(error) did not end the wait")
+    }
+}
+
+/// The wait ends with nothing once the request has expired, without another poll.
+func anExpiredRequestEndsTheWait() async {
+    let clock = ContinuousClock()
+    var polls = 0
+    let value: String?? = try? await ApprovalWait.run(
+        until: clock.now,
+        clock: clock,
+        pause: { _ in },
+        poll: { () -> ApprovalWait.Poll<String> in
+            polls += 1
+            return .approved("late")
+        }
+    )
+    report.expect(value == .some(nil) && polls == 0, "an expired request was polled")
+}
+
+/// The drawn code reads back as the exact link, with white around it.
+func theQRCodeReadsAsTheLink() async {
+    let link = "https://mesh.example/#join=AbCdEfGhIjKlMnOp"
+    guard let image = QRCode.image(for: link) else {
+        report.expect(false, "no image")
+        return
+    }
+    let reader = CIDetector(ofType: CIDetectorTypeQRCode, context: nil, options: nil)
+    let found = reader?.features(in: CIImage(cgImage: image)).compactMap { ($0 as? CIQRCodeFeature)?.messageString }
+    report.expect(found == [link], "the code reads as \(String(describing: found))")
+    report.expect(image.width == image.height && image.width % Int(QRCode.moduleSize) == 0, "odd size \(image.width)")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -809,6 +898,10 @@ let tests: [(String, () async -> Void)] = [
     ("a start not yet begun is not a failure", aStartNotYetBegunIsNotAFailure),
     ("a start that falls back has failed", aStartThatFallsBackHasFailed),
     ("the device suggests its own name", theDeviceSuggestsItsOwnName),
+    ("a lost poll keeps the request waiting", aLostPollKeepsTheRequestWaiting),
+    ("a real failure ends the wait", aRealFailureEndsTheWait),
+    ("an expired request ends the wait", anExpiredRequestEndsTheWait),
+    ("the QR code reads as the link", theQRCodeReadsAsTheLink),
     ("an unanswered clear asks for a reset", anUnansweredClearAsksForAReset),
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
     ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),

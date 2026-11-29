@@ -45,6 +45,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     @Published var detail = "This device's key stays inside the VPN extension."
     /// Whether an approval and join operation is in progress.
     @Published var busy = false
+    /// The request the server is holding for approval, while there is one.
+    @Published var waiting: WaitingApproval?
 
     /// Whether this screen has a VPN profile it can stop.
     var hasManager: Bool { manager != nil }
@@ -82,8 +84,19 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         }
     }
 
+    /// Opens the approval page on this device, for a person whose passkey is here.
+    func approveHere() {
+        guard let waiting else { return }
+        do {
+            try openApprovalPage(waiting.link)
+        } catch {
+            detail = String(describing: error)
+        }
+    }
+
     /// Stops the Packet Tunnel and removes the VPN profile.
     func stop() {
+        waiting = nil
         joinTask?.cancel()
         joinTask = nil
         authSession?.cancel()
@@ -165,40 +178,45 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
 
             let started = try await send(join.startRequest())
             let approval = try join.onStart(reply: started)
+            guard let link = URL(string: approval.approvalUrl) else { throw JoinFlowError.badURL }
             status = "Waiting for approval"
-            detail = "Approve this device in the sign-in sheet. The VPN connects after the approval."
-            try openApprovalPage(approval.approvalUrl)
+            detail = "The VPN connects after the approval."
+            waiting = WaitingApproval(link: link, words: approval.matchWords)
 
             let clock = ContinuousClock()
-            let deadline = clock.now.advanced(by: .seconds(Int64(clamping: approval.expiresInSeconds)))
-            while clock.now < deadline {
-                let request = try join.redeemRequest()
-                let response = try await send(request)
-                switch try join.onRedeem(reply: response) {
-                case .pending:
-                    try await Task.sleep(for: .seconds(2))
-                case let .retryAfter(seconds):
-                    try await Task.sleep(for: .seconds(max(1, seconds ?? 2)))
-                case let .invitation(json):
-                    authSession?.cancel()
-                    authSession = nil
-                    status = "Joining"
-                    detail = "Approved. Connecting to the server."
-                    let result = try await sendProviderMessage(tunnel, invitation: json)
-                    let payload = try JSONDecoder().decode(JoinResult.self, from: result)
-                    updateMemory(payload.memorySamples)
-                    status = payload.status
-                    guard payload.status == "Connected" else {
-                        throw JoinFlowError.provider("The server connection did not open.")
+            let invitation = try await ApprovalWait.run(
+                until: clock.now.advanced(by: .seconds(Int64(clamping: approval.expiresInSeconds))),
+                clock: clock,
+                pause: { try await Task.sleep(for: $0) },
+                poll: {
+                    let request = try join.redeemRequest()
+                    let response = try await self.send(request)
+                    switch try join.onRedeem(reply: response) {
+                    case .pending: return .pending(.seconds(2))
+                    case let .retryAfter(seconds): return .pending(.seconds(max(1, seconds ?? 2)))
+                    case let .invitation(json): return .approved(json)
                     }
-                    detail = "This device is connected to the mesh."
-                    logger.notice("J1312_JOIN elapsed_ms=\(payload.joinElapsedMilliseconds ?? 0, privacy: .public)")
-                    busy = false
-                    return
                 }
+            )
+            guard let invitation else { throw JoinFlowError.approvalExpired }
+            waiting = nil
+            authSession?.cancel()
+            authSession = nil
+            status = "Joining"
+            detail = "Approved. Connecting to the server."
+            let result = try await sendProviderMessage(tunnel, invitation: invitation)
+            let payload = try JSONDecoder().decode(JoinResult.self, from: result)
+            updateMemory(payload.memorySamples)
+            status = payload.status
+            guard payload.status == "Connected" else {
+                throw JoinFlowError.provider("The server connection did not open.")
             }
-            throw JoinFlowError.approvalExpired
+            detail = "This device is connected to the mesh."
+            logger.notice("J1312_JOIN elapsed_ms=\(payload.joinElapsedMilliseconds ?? 0, privacy: .public)")
+            busy = false
         } catch {
+            // A stopped attempt must not clear the request of the one that replaced it.
+            if !Task.isCancelled { waiting = nil }
             authSession?.cancel()
             authSession = nil
             startedHere?.stopVPNTunnel()
@@ -289,8 +307,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     }
 
     /// Opens the server page in Apple's system authentication sheet.
-    private func openApprovalPage(_ address: String) throws {
-        guard let url = URL(string: address) else { throw JoinFlowError.badURL }
+    private func openApprovalPage(_ url: URL) throws {
         let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "infraternal") { [weak self] _, _ in
             Task { @MainActor in self?.authSession = nil }
         }
@@ -351,6 +368,15 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             }
         }
     }
+}
+
+/// A request that waits for approval: its link and the words that identify it.
+struct WaitingApproval {
+    /// The server's approval page for this one request. It approves nothing
+    /// without the owner's passkey.
+    let link: URL
+    /// The words the approval page must show.
+    let words: [String]
 }
 
 /// One command that the app sends to its packet tunnel provider.
@@ -451,6 +477,9 @@ private struct ContentView: View {
                     Label(model.status, systemImage: model.status == "Connected" ? "checkmark.circle.fill" : "network")
                     Text(model.detail).font(.footnote).foregroundStyle(.secondary)
                 }
+                if let waiting = model.waiting {
+                    ApprovalSections(waiting: waiting, approveHere: model.approveHere)
+                }
                 Section {
                     Button("Join device", action: model.beginJoin)
                         .disabled(model.busy)
@@ -464,6 +493,54 @@ private struct ContentView: View {
         .fontDesign(.monospaced)
         .task { await model.loadExistingProfile() }
         .task { await model.watchTunnel() }
+    }
+}
+
+/// The match words of a waiting request and the three ways to approve it: on
+/// this device, by sending the link, or by showing its QR code to another one.
+private struct ApprovalSections: View {
+    /// The request that waits.
+    let waiting: WaitingApproval
+    /// Opens the approval page on this device.
+    let approveHere: () -> Void
+
+    /// Words first, because they are what the person compares.
+    var body: some View {
+        Section {
+            Text(waiting.words.joined(separator: "  "))
+                .font(.title3.weight(.semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+                .accessibilityLabel("Match words: \(waiting.words.joined(separator: ", "))")
+        } header: {
+            Text("Match words")
+        } footer: {
+            Text("Approve only if the approval page shows these words.")
+        }
+        Section {
+            Button(action: approveHere) {
+                Label("Approve on this device", systemImage: "person.badge.key")
+            }
+            ShareLink(item: waiting.link) {
+                Label("Share approval link", systemImage: "square.and.arrow.up")
+            }
+            if let code = QRCode.image(for: waiting.link.absoluteString) {
+                Image(decorative: code, scale: 1)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 220)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .accessibilityElement()
+                    .accessibilityLabel("QR code of the approval link")
+            }
+        } header: {
+            Text("Approve")
+        } footer: {
+            Text("Only the owner of the server can approve, with a passkey. The link ends after 10 minutes.")
+        }
     }
 }
 
