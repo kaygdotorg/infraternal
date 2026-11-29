@@ -13,6 +13,7 @@ mod bootstrap_authorization;
 mod committed;
 pub(crate) mod cookies;
 mod crypto;
+mod device_approval;
 mod devices;
 #[cfg(feature = "remote")]
 pub(crate) use devices::ApprovedMachineJoin;
