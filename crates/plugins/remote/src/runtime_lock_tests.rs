@@ -77,7 +77,12 @@ fn lifetime_precedes_bind_and_survives_until_last_description_closes() {
 #[test]
 fn explicit_state_refuses_a_shared_ancestor() {
     let fixture = Fixture::short();
-    assert!(prepare_explicit(&fixture.state()).is_err());
+    // Give the fixture its own shared ancestor even when TMPDIR is private.
+    fs::set_permissions(fixture.0.join("base"), fs::Permissions::from_mode(0o770)).unwrap();
+    assert_eq!(
+        prepare_explicit(&fixture.state()).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
 }
 
 /// A standalone startup has no bootstrap guard to publish.
