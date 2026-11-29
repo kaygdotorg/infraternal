@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Exercises the production phone card with touch, live terminal input and iOS-style viewport changes. */
-import { expect, test, type Page } from "playwright/test";
+import { devices, expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
 
 /** The portrait CSS viewport used for the owner's comparison on #611. */
@@ -188,6 +188,62 @@ test("active phone view labels fit at 393 px and 320 px", async ({ browser }) =>
     await context.close();
   }
 });
+
+for (const [profile, device] of [
+  ["Android Pixel 7", devices["Pixel 7"]],
+  ["iPhone 15", devices["iPhone 15"]],
+] as const) {
+  test(`canvas toolbar search opens directly and keeps focus on ${profile}`, async ({ browser }) => {
+    const context = await browser.newContext({
+      ...device,
+      baseURL: `http://localhost:${process.env.TRACER_TEST_PORT ?? "4621"}`,
+      viewport: SIZE,
+      deviceScaleFactor: 2,
+    });
+    try {
+      await context.addInitScript(() => {
+        (window as unknown as { searchKeydowns: number }).searchKeydowns = 0;
+        document.addEventListener("keydown", (event) => {
+          if (event.key.toLowerCase() === "k") {
+            const target = window as unknown as { searchKeydowns: number };
+            target.searchKeydowns += 1;
+          }
+        }, true);
+      });
+      const page = await context.newPage();
+      const userAgent = await page.evaluate(() => navigator.userAgent);
+      expect(userAgent).toContain(profile.startsWith("Android") ? "Android" : "iPhone");
+      await page.goto("/?mock=1&proto=clusters&scene=3&theme=ink&bg=soft&look=solid");
+      await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
+
+      // Focus a terminal, then reveal the canvas row as a person does with a downward swipe.
+      await page.touchscreen.tap(200, 500);
+      await expect(page.locator("#terminal-screen")).toHaveAttribute("data-row", "keys");
+      const tray = (await page.locator("#keytray").boundingBox())!;
+      const x = tray.x + 100;
+      const y = tray.y + 12;
+      const cdp = await context.newCDPSession(page);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 0 }] });
+      for (let step = 1; step <= 6; step += 1) {
+        await cdp.send("Input.dispatchTouchEvent", {
+          type: "touchMove",
+          touchPoints: [{ x, y: y + (40 * step) / 6, id: 0 }],
+        });
+        // sleep: Let the browser process each synthetic touch move before the next sample.
+        await page.waitForTimeout(40);
+      }
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await cdp.detach();
+      await expect(page.locator("#terminal-screen")).toHaveAttribute("data-row", "canvas");
+
+      await page.locator('#keyrow-canvas [data-cv="search"]').tap();
+      await expect(page.getByRole("searchbox")).toBeFocused();
+      expect(await page.evaluate(() => (window as unknown as { searchKeydowns: number }).searchKeydowns)).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+}
 
 test("an offered Mesh view opens from the phone card in one tap", async ({ browser }) => {
   const context = await browser.newContext({ viewport: SIZE, isMobile: true, hasTouch: true });

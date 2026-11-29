@@ -1177,7 +1177,11 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       });
     } else if (button.dataset.cv) {
       const item = canvasItems.get(button.dataset.cv);
-      if (item && !item.disabled) item.onSelect();
+      if (item && !item.disabled) {
+        // Search moves focus into its own input; do not return it to the terminal that owned the toolbar tap.
+        if (button.dataset.cv === "search") terminalFocusTarget = null;
+        item.onSelect();
+      }
     }
     // A key activated from the keyboard (F6 into the tray, Enter) hands the focus back to the terminal it came from.
     if (event.detail === 0 && !terminalFocusTarget && keytray.contains(document.activeElement)) client?.focus();
