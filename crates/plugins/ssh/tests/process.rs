@@ -626,7 +626,7 @@ time.sleep(600)
     }
 }
 
-/// Duplicating readiness without consumption cannot open the private-input barrier.
+/// Duplicate readiness without a consumption receipt closes stdin without sending private input.
 #[tokio::test]
 async fn readiness_without_consumption_never_releases_private_input() {
     use infraternal_plugin_ssh::transport::{PayloadInput, TransferChoice};
@@ -637,12 +637,13 @@ async fn readiness_without_consumption_never_releases_private_input() {
         .args([
             "-c",
             r"
-import os, select, sys
-assert os.read(0, 12) == b'public-frame'
+import os, pathlib, sys
+assert sys.stdin.buffer.read(12) == b'public-frame'
 os.write(1, b'STEP upload\nTRANSFER raw\nPAYLOAD ready\nPAYLOAD ready\n')
-# The bounded select observes actual input availability, without assuming scheduler speed.
-private = os.read(0, 128) if select.select([0], [], [], .1)[0] else b''
-open(sys.argv[1], 'wb').write(private)
+# EOF tells the parser that no consumption receipt can arrive. The writer
+# then closes stdin, so reading to EOF captures every byte it released.
+os.close(1)
+pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())
 ",
         ])
         .arg(&path);
@@ -656,10 +657,13 @@ open(sys.argv[1], 'wb').write(private)
             payload_ack: true,
             declared: Some(TransferChoice::Raw),
         },
-        Duration::from_secs(3),
+        Duration::from_secs(60),
     )
     .await;
-    assert!(result.is_err());
+    assert_eq!(
+        result.err().map(|failure| failure.message),
+        Some("The SSH upload ended before its byte acknowledgement.")
+    );
     assert_eq!(std::fs::read(&path).unwrap(), [] as [u8; 0]);
     std::fs::remove_file(path).unwrap();
 }
