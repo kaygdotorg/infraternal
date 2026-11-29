@@ -12,9 +12,12 @@ struct FlowCard<Content: View, Actions: View>: View {
     var message: String?
     /// The work in progress, shown directly above the actions.
     var progress: String?
+    /// The fields or facts of the step.
+    /// The step's buttons, in one row.
     @ViewBuilder let content: Content
     @ViewBuilder let actions: Actions
 
+    /// The centred card, scrolling when the window is short.
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
@@ -68,15 +71,22 @@ struct FlowCard<Content: View, Actions: View>: View {
 /// A labelled single-line field. It takes the keyboard when shown and again when a
 /// step that disabled it ends, so a mistake can be fixed without a click.
 struct FlowField: View {
+    /// False while the step is busy.
+    /// The words above the field.
     @Environment(\.isEnabled) private var enabled
     let label: String
+    /// The example shown while empty.
     let prompt: String
+    /// The field's text.
+    /// The accessibility identifier.
     @Binding var text: String
     let identifier: String
     /// Runs when Return is pressed.
     let submit: () -> Void
+    /// Whether the keyboard is in this field.
     @FocusState private var focused: Bool
 
+    /// The label above a bordered field.
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(label).font(TypeRole.label).foregroundStyle(Ink.secondary)
@@ -103,8 +113,10 @@ struct FlowField: View {
 
 /// Step one: which server.
 struct ServerStep: View {
+    /// Holds the typed address and any failure.
     @ObservedObject var model: AppModel
 
+    /// The address card.
     var body: some View {
         FlowCard(
             title: "Connect to a server",
@@ -138,6 +150,7 @@ struct ServerStep: View {
         }
     }
 
+    /// Checks the address.
     private func next() {
         Task { await model.continueFromServer() }
     }
@@ -145,8 +158,10 @@ struct ServerStep: View {
 
 /// Step two: name this Mac, then one administrator and one passkey approval.
 struct SetupStep: View {
+    /// Holds the name and the progress of setup.
     @ObservedObject var model: AppModel
 
+    /// The name card, with Cancel while setup runs.
     var body: some View {
         FlowCard(
             title: "Set up this Mac",
@@ -193,6 +208,7 @@ struct SetupStep: View {
         }
     }
 
+    /// Starts the one continuous setup.
     private func next() {
         Task { await model.setUp() }
     }
@@ -200,10 +216,12 @@ struct SetupStep: View {
 
 /// Step three: the passkey approval on the server's own page.
 struct ApprovalStep: View {
+    /// Holds the approval being waited for.
     @ObservedObject var model: AppModel
     /// Set briefly after the link was copied.
     @State private var copied = false
 
+    /// The waiting card, and the joining card after approval.
     var body: some View {
         FlowCard(
             title: model.screen == .joining ? "Joining" : "Approve this Mac",
@@ -250,6 +268,7 @@ struct ApprovalStep: View {
     }
 }
 
+/// Reading a host name out of a server origin.
 extension String {
     /// The host of a server origin, for sentences; the whole text if it has none.
     var hostName: String { URL(string: self)?.host ?? self }

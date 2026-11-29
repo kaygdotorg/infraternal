@@ -44,16 +44,22 @@ enum Ink {
 
 /// The sign-in card's type roles.
 enum TypeRole {
+    /// A step's title.
     static let title = Font.system(size: 22, weight: .semibold, design: .monospaced)
+    /// Sentences and values.
     static let body = Font.system(size: 14, weight: .regular, design: .monospaced)
+    /// Field labels and row details.
     static let label = Font.system(size: 13, weight: .medium, design: .monospaced)
+    /// Buttons and row names.
     static let button = Font.system(size: 13, weight: .semibold, design: .monospaced)
 }
 
 /// The main action of a step: a filled capsule.
 struct PrimaryButtonStyle: ButtonStyle {
+    /// Dims the button while disabled.
     @Environment(\.isEnabled) private var enabled
 
+    /// The capsule with a small press scale.
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(TypeRole.button)
@@ -69,8 +75,10 @@ struct PrimaryButtonStyle: ButtonStyle {
 
 /// A secondary action: text alone, with the same height as the primary one.
 struct QuietButtonStyle: ButtonStyle {
+    /// Dims the text while disabled.
     @Environment(\.isEnabled) private var enabled
 
+    /// The text with a small press scale.
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(TypeRole.button)
@@ -84,6 +92,7 @@ struct QuietButtonStyle: ButtonStyle {
 
 /// The product mark: one root and two branches.
 struct BrandMark: Shape {
+    /// The mark scaled to fit `rect`.
     func path(in rect: CGRect) -> Path {
         let unit = min(rect.width, rect.height) / 24
         func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {

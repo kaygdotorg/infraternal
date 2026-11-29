@@ -14,6 +14,7 @@ enum AdministratorError: LocalizedError {
     /// The root step failed.
     case failed(String)
 
+    /// What the person reads above the button.
     var errorDescription: String? {
         switch self {
         case .cancelled:
@@ -84,6 +85,7 @@ final class ApprovalWindow: NSObject, ASWebAuthenticationPresentationContextProv
         session = nil
     }
 
+    /// Attaches the sign-in window to the app's window.
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         NSApp.keyWindow ?? NSApp.windows.first ?? ASPresentationAnchor()
     }
@@ -142,6 +144,7 @@ enum ShellPath {
 /// Waits without waking while no window of the app can be seen.
 @MainActor
 enum Visibility {
+    /// Returns at once when visible, otherwise when the system says it is.
     static func waitUntilVisible() async {
         guard !NSApp.occlusionState.contains(.visible) else { return }
         for await _ in NotificationCenter.default.notifications(

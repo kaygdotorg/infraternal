@@ -71,11 +71,15 @@ final class AppModel: ObservableObject {
 
     /// Preference keys.
     private enum Key {
+        /// The last checked server origin.
         static let server = "server"
+        /// Whether the person chose Not now.
         static let skipped = "setupSkipped"
+        /// The name this app gave the host.
         static func name(_ host: String) -> String { "name." + host }
     }
 
+    /// A model that keeps its few preferences in `defaults`.
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
     }

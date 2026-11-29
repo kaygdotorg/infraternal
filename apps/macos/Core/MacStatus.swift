@@ -6,7 +6,9 @@ import Foundation
 struct MacStatus: Decodable, Equatable {
     /// The launchd job of a user-mode install.
     struct Agent: Decodable, Equatable {
+        /// launchd has the job loaded.
         let loaded: Bool
+        /// The job has a running process.
         let running: Bool
     }
 
@@ -67,8 +69,11 @@ enum Tone: Equatable {
 
 /// The state in a few words, and what it means.
 struct Standing: Equatable {
+    /// The state in a few words.
     let headline: String
+    /// What the state means or what to do.
     let explanation: String
+    /// How serious it is.
     let tone: Tone
 
     /// Judges a status. Only a recent peer handshake counts as connected: a server

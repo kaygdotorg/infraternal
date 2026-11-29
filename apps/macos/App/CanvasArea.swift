@@ -15,6 +15,7 @@ struct CanvasArea: View {
     /// Opens the server's web app.
     let openInBrowser: () -> Void
 
+    /// The title, one sentence and the browser button, over the dots.
     var body: some View {
         // The detail area is a scroll view like This Mac's. With a plain stack here,
         // macOS 26 drew the sidebar without its rows (found on the test Mac).
@@ -55,6 +56,7 @@ struct CanvasArea: View {
 
 /// A still dot grid. It draws once per size change and costs nothing while idle.
 private struct DottedBackground: View {
+    /// The background colour with a dot every 24 points.
     var body: some View {
         Canvas { context, size in
             context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Ink.background))

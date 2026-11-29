@@ -99,6 +99,7 @@ enum CommandLinkError: LocalizedError, Equatable {
     /// Something the app did not create is at the link's path.
     case taken(String)
 
+    /// The sentence shown to the person.
     var errorDescription: String? {
         switch self {
         case let .taken(path): "\(path) already exists and isn't from this app. It was left as it is."

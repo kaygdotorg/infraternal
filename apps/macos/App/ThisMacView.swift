@@ -4,6 +4,7 @@ import SwiftUI
 
 /// The status of this Mac, read again while the window can be seen.
 struct ThisMacView: View {
+    /// This Mac's status and actions.
     @ObservedObject var model: AppModel
     /// Whether the uninstall confirmation is open.
     @State private var confirming = false
@@ -11,6 +12,7 @@ struct ThisMacView: View {
     /// How often the status is read while visible.
     private static let refreshEvery: Duration = .seconds(5)
 
+    /// The standing, facts, actions and any failure.
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
@@ -227,9 +229,12 @@ struct ThisMacView: View {
 
 /// A label and a value that is not copied.
 private struct FactRow: View {
+    /// What the value is.
     let label: String
+    /// The value shown.
     let value: String
 
+    /// The label and value on one line.
     var body: some View {
         HStack(spacing: 16) {
             Text(label).font(TypeRole.label).foregroundStyle(Ink.secondary)
@@ -244,10 +249,14 @@ private struct FactRow: View {
 
 /// A value that copies when clicked and says so in place.
 private struct ValueRow: View {
+    /// What the value is.
     let label: String
+    /// The value shown and copied.
     let value: String
+    /// Set briefly after a copy.
     @State private var copied = false
 
+    /// The row, answering a click in place.
     var body: some View {
         Button {
             Pasteboard.copy(value)
@@ -281,14 +290,22 @@ private struct ValueRow: View {
 
 /// An action as a settings row: its icon, name and one line about it.
 private struct ActionRow: View {
+    /// The action's name.
     let title: String
+    /// One line about what it does.
     let detail: String
+    /// The system symbol before the name.
     let symbol: String
+    /// The accessibility identifier.
     let identifier: String
+    /// The colour of the icon and name.
     var colour: Color = Ink.text
+    /// What a click does.
     let action: () -> Void
+    /// Whether the pointer is over the row.
     @State private var hovered = false
 
+    /// The row with a faint fill under the pointer.
     var body: some View {
         Button(action: action) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -316,11 +333,16 @@ private struct ActionRow: View {
 
 /// A short question with a cancel and a confirm icon.
 private struct Confirmation: View {
+    /// What is about to happen.
     let question: String
+    /// What changes for the person.
     let detail: String
+    /// Keeps things as they are.
     let cancel: () -> Void
+    /// Does the destructive action.
     let confirm: () -> Void
 
+    /// The question above its two icons.
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(question).font(TypeRole.button)
@@ -360,6 +382,7 @@ private struct Confirmation: View {
     }
 }
 
+/// Small view helpers for these rows.
 private extension View {
     /// The pointing hand over something that acts when clicked, where macOS offers it.
     @ViewBuilder func linkPointer() -> some View {
@@ -371,6 +394,7 @@ private extension View {
     }
 }
 
+/// How a tone looks.
 private extension Tone {
     /// The icon for this tone.
     var symbol: String {

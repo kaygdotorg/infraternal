@@ -31,8 +31,10 @@ struct InfraternalMacApp: App {
 
 /// Shows the step the model is on.
 private struct RootView: View {
+    /// Which step is current.
     @ObservedObject var model: AppModel
 
+    /// The current step, filling the window.
     var body: some View {
         Group {
             switch model.screen {
@@ -56,8 +58,10 @@ private struct RootView: View {
 
 /// The main window: a sidebar with the Console and this Mac.
 private struct MainView: View {
+    /// The selected section and the facts behind it.
     @ObservedObject var model: AppModel
 
+    /// The sidebar and the selected section.
     var body: some View {
         NavigationSplitView {
             List(selection: Binding(get: { model.section }, set: { model.section = $0 ?? .console })) {

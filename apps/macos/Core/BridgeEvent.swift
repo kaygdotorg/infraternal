@@ -29,14 +29,23 @@ enum BridgeEvent: Equatable {
 
     /// The wire shape shared by every event except `status`.
     private struct Line: Decodable {
+        /// The event's kind.
         let event: String
+        /// The `step` event's step.
         let step: String?
+        /// The approval page.
         let link: String?
+        /// The key the page shows.
         let machine_key: String?
+        /// The approval's lifetime in seconds.
         let expires_in: Int?
+        /// How a finished command ended.
         let result: String?
+        /// The checked or joined origin.
         let server: String?
+        /// Why the command stopped.
         let code: String?
+        /// A local fact about the stop.
         let detail: String?
     }
 

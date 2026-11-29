@@ -104,6 +104,7 @@ struct CommandAnswer: Decodable, Equatable {
         /// Whether the server retired this host.
         let serverRetired: Bool?
 
+        /// The command's own spelling of the field.
         enum CodingKeys: String, CodingKey { case serverRetired = "server_retired" }
     }
 
