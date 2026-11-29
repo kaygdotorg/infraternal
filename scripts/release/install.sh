@@ -272,7 +272,7 @@ EOF
   verify_pointer() {
     [ "$(pointer_field channel)" = "$channel" ] || return 1
     signature="$(pointer_field channel_signature)" || return 1
-    printf '%s\n' "$signature" | awk 'length($0) >= 80 && length($0) <= 512 && /^[A-Za-z0-9+/]+=?=?$/ { ok = 1 } END { exit(!ok) }' || return 1
+    printf '%s\n' "$signature" | awk 'length($0) >= 80 && length($0) <= 512 && /^[A-Za-z0-9+\/]+=?=?$/ { ok = 1 } END { exit(!ok) }' || return 1
     {
       printf '%s\n' '-----BEGIN SSH SIGNATURE-----'
       printf '%s\n' "$signature" | fold -w 70
