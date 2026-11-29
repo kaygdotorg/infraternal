@@ -130,14 +130,14 @@ async fn upgrade(State(entrance): State<Arc<Entrance>>, mut request: Request) ->
     upgrade_response(accept)
 }
 
-/// The entrance's WebSocket limits: small reads, unbuffered writes, 16 KiB messages.
+/// The entrance's WebSocket limits. Nodes send messages up to `CARRIER_MESSAGE_MAX`
+/// (coalesced relay frames), and one inner TLS record can exceed 16 KiB, so the carrier's own
+/// message and frame limits apply (J1399 P2-1). Reads stay small and writes unbuffered.
 fn entrance_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
     carrier_config()
         .read_buffer_size(8 * 1024)
         .write_buffer_size(0)
         .max_write_buffer_size(32 * 1024)
-        .max_message_size(Some(16 * 1024))
-        .max_frame_size(Some(16 * 1024))
 }
 
 /// Forward the relay role's framed handshake bytes to the client until its admission marker
@@ -181,11 +181,12 @@ async fn copy_until_admitted(
 }
 
 #[cfg(test)]
-/// The entrance's proof budget, early permit release and bridge framing (J1399 P1-1).
+/// The entrance's proof budget, early permit release, limits and bridge framing (J1399).
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
+    use infraternal_agent::remote_websocket::CARRIER_MESSAGE_MAX;
     use infraternal_plugin_relay::{
         relay::{Limits, Relay},
         stream::{Carrier, Client, OpenCarrier, bridge},
@@ -352,6 +353,14 @@ mod tests {
             client.close();
         }
         entrance.stop().await;
+    }
+
+    /// The entrance accepts the node's largest WebSocket message (P2-1).
+    #[test]
+    fn entrance_limits_fit_the_largest_carrier_message() {
+        let config = entrance_config();
+        assert!(config.max_message_size.unwrap_or(usize::MAX) >= CARRIER_MESSAGE_MAX);
+        assert!(config.max_frame_size.unwrap_or(usize::MAX) >= CARRIER_MESSAGE_MAX);
     }
 
     /// The decoder here and the role's encoder use the same wire bytes.
