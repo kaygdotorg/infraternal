@@ -811,10 +811,7 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
             #[cfg(target_os = "macos")]
             let activation = env::current_exe().and_then(|image| install.activate(&image, host));
             activation.map_err(|error| {
-                #[cfg(target_os = "macos")]
                 eprintln!("{error}");
-                #[cfg(not(target_os = "macos"))]
-                let _ = error;
                 Failure::Partial
             })
         }
@@ -1411,8 +1408,22 @@ fn install_preflight() -> Result<Preflighted, Failure> {
     let system = install::preflight(Path::new("/"), 0);
     #[cfg(target_os = "macos")]
     let system = macos::preflight();
+    finish_install_preflight(system, crate::remote::default_data)
+}
+
+/// Only macOS shares a single helper across user and system modes.
+fn finish_install_preflight(
+    system: io::Result<Preflighted>,
+    user_data: impl FnOnce() -> io::Result<std::path::PathBuf>,
+) -> Result<Preflighted, Failure> {
+    #[cfg(target_os = "linux")]
+    let result = {
+        let _ = user_data;
+        system
+    };
+    #[cfg(target_os = "macos")]
     let result = system.and_then(|accepted| {
-        if let Ok(data) = crate::remote::default_data() {
+        if let Ok(data) = user_data() {
             match fs::symlink_metadata(data.join("identity.json")) {
                 Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "An infraternal agent identity already exists for this user. Manage that installation instead of running infraternal up.")),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {},
@@ -1582,6 +1593,19 @@ mod tests {
         path::Path,
         sync::atomic::{AtomicU64, Ordering},
     };
+
+    /// The Linux system install is independent of an existing per-user enrollment.
+    #[test]
+    fn linux_system_preflight_keeps_the_invoking_users_identity() {
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let user_data = fixture.0.join("user-data");
+        fs::create_dir(&user_data).unwrap();
+        let identity = user_data.join("identity.json");
+        fs::write(&identity, b"existing user identity").unwrap();
+        let system = super::install::preflight(&fixture.0, nix::unistd::geteuid().as_raw());
+        assert!(super::finish_install_preflight(system, || Ok(user_data)).is_ok());
+        assert_eq!(fs::read(identity).unwrap(), b"existing user identity");
+    }
 
     /// Child half of `the_machine_name_comes_from_the_kernel_not_the_environment`.
     #[test]

@@ -1122,8 +1122,10 @@ export class TerminalClient {
     // The watcher may be the only thing that would have undone the keyboard-sized height it put on the shared screen. A window
     // that ends with the keyboard up (a shell that exits) then left the screen short for good: a band under the page.
     // Any terminal still open re-fits within one trigger (focus change, viewport event or its settle re-read).
-    this.screen.style.height = "";
-    this.screen.style.transform = "";
+    if (!this.screen.hasAttribute("data-phone-context")) {
+      this.screen.style.height = "";
+      this.screen.style.transform = "";
+    }
     this.inputResendNotice?.dispose();
     this.remoteCopyNotice?.dispose();
     this.clipboardWrites.reset();
@@ -2989,6 +2991,8 @@ export class TerminalClient {
   private syncVisualViewport(): void {
     const viewport = window.visualViewport;
     if (!viewport) return;
+    // The phone canvas follows one viewport for all its windows, even without a live terminal.
+    if (this.screen.hasAttribute("data-phone-context")) return;
     this.wakeTerminal();
     const keyboardOpen = keyboardIsOpen();
     this.screen.style.height = keyboardOpen ? `${viewport.height}px` : "";

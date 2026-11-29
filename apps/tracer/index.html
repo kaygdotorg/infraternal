@@ -29,6 +29,9 @@
          while CSS, fonts and scripts download (#573). Each promise is taken once by `src/auth.ts` (`takeEarlyAuth`). -->
     <script>
       (function () {
+        // Approval links reach main.js before auth requests so it can clear the code from the address bar.
+        if ((location.search && new URLSearchParams(location.search).has("device_code")) ||
+            (location.hash && new URLSearchParams(location.hash.slice(1)).has("join"))) return;
         var opt = { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json" }, body: "{}" };
         var status = fetch("/auth/status", opt);
         var session = fetch("/auth/session", opt);

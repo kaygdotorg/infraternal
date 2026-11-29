@@ -5,11 +5,14 @@
 import { paletteOpen } from "./settings-palette";
 import { expect, test, type Browser, type Page } from "playwright/test";
 
+/** The mock canvas controls and observations used to drive browser scenarios. */
 type Probe = {
   scene(): number;
   camera(): { cx: number; cy: number; z: number; lod: string; zoomBand: string; tx: number; ty: number };
   views(): Array<{ id: string; name: string; team: boolean; x: number; y: number; w: number; h: number; windows: string[] }>;
   grants(): Array<{ id: string; from: string; to: string }>;
+  /** Navigates to a named view so its live cards enter the viewport. */
+  flyView(id: string): void;
   float(): { cols: number; rows: number; width: number; height: number } | undefined;
   canvasLock(): { on: boolean; index: number; stops: number; view: string };
   setScene(n: number): void;
@@ -265,8 +268,22 @@ test("mesh: hover names a grant, dragging a head or tail unsnaps it, snaps to an
   await page.waitForTimeout(500);
   expect((await grantsOf()).find((g) => g.id === "g7")).toMatchObject({ from: "tag:ci", to: "nix-cache" });
   await expect(page.locator(".cl-arrow[data-live]")).toHaveCount(0);
-  // Dropped on empty canvas: offers to remove the grant.
+  // g3 now runs the other way between the same two cards as g4 (edge-arm -> nix-cache), a few pixels away, and their
+  // middles cross, so hovering there lights g4, the one on top (#648). A press on g4's own ring still takes g4.
   const n0 = (await grantsOf()).length;
+  const shared = await centre('.cl-arrow[data-grant="g3"] .cl-arrow-hit');
+  await page.mouse.move(shared.x, shared.y);
+  await expect.poll(() => page.locator('.cl-arrow[data-grant="g4"]').evaluate((n) => n.matches(":hover"))).toBe(true);
+  const other = await centre('.cl-arrow[data-grant="g4"] .cl-arrow-handle[data-end="tail"]');
+  await page.mouse.move(other.x, other.y);
+  await page.mouse.down();
+  await page.mouse.move(other.x + 200, other.y - 40, { steps: 10 }); // open canvas: this end starts nearer its card's edge
+  await page.mouse.up();
+  await expect(page.locator(".ui-confirm-tip")).toContainText("Stop edge-arm reaching nix-cache?");
+  await page.locator(".ui-confirm-no").click();
+  await expect(page.locator(".cl-arrow[data-live]")).toHaveCount(0);
+  await expect(page.locator(".ui-confirm-tip")).toHaveCount(0);
+  // Dropped on empty canvas: offers to remove the grant. The press is on g3's head while g4 is the hovered arrow.
   const mid = await centre('.cl-arrow[data-grant="g3"] .cl-arrow-hit');
   await page.mouse.move(mid.x, mid.y);
   const head2 = await centre('.cl-arrow[data-grant="g3"] .cl-arrow-handle[data-end="head"]');
@@ -278,6 +295,8 @@ test("mesh: hover names a grant, dragging a head or tail unsnaps it, snaps to an
   await page.locator(".ui-confirm-yes").click();
   await expect.poll(async () => (await grantsOf()).length).toBe(n0 - 1);
   await expect(page.locator('.cl-arrow[data-grant="g3"]')).toHaveCount(0);
+  // The server removed that grant and no other: the reverse one still stands.
+  expect((await grantsOf()).find((g) => g.id === "g4")).toMatchObject({ from: "edge-arm", to: "nix-cache" });
 });
 
 test("mesh: dragging an arrow's end shows the real arrow, snaps within the radius onto the node's edge, and lets go beyond it", async ({ page }) => {
@@ -868,7 +887,7 @@ const SETTINGS_WINDOWS = {
   terminal: ["s-terminal-typing", "s-terminal-hosts", "s-terminal-scrollback", "s-terminal-multiplexer"],
   you: ["s-you-profile", "s-you-passkeys", "s-you-recovery", "s-you-apps", "s-you-devices"],
   machines: ["s-machines-new-machines", "s-machines-updates", "s-machines-app-windows"],
-  mesh: ["s-mesh-keys", "s-mesh-names", "s-mesh-access", "s-mesh-connections"],
+  mesh: ["s-mesh-keys", "s-mesh-names", "s-mesh-access", "s-mesh-networks", "s-mesh-connections"],
   sharing: ["s-sharing-published-services", "s-sharing-certificates"],
   about: ["s-about-version", "s-about-licences"],
 };
@@ -1056,7 +1075,11 @@ test("descenders: g j p q y fit inside the window pill, a Mesh node pill, the vi
     expect(r.slack, `${sel} clipped by ${r.ancestor}`).toBeGreaterThanOrEqual(0);
   }
   await open(page, 6);
-  const node = await glyphFit(page, '.ui-window[aria-label$="node"] .ui-window-host');
+  // Fly into Mesh so the renderer mounts node cards instead of drawing thumbnails at overview scale.
+  await probe(page, (p) => p.flyView("mesh"));
+  const nodeTitle = '.cl[data-view="mesh"] .ui-window[data-window-id^="n-"] .ui-window-host';
+  await expect(page.locator(nodeTitle).first()).toBeVisible();
+  const node = await glyphFit(page, nodeTitle);
   expect(node.slack, `node pill clipped by ${node.ancestor}`).toBeGreaterThanOrEqual(0);
 });
 

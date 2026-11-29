@@ -19,7 +19,7 @@ import { SVG_NS, coarse, el } from "../dom";
 import { type Pt, type Rect } from "../layout/geometry";
 import type { Grant, NodeModel, WindowModel } from "../model/types";
 import { ICON, lineIcon } from "../views/icons";
-import { Arrow, DragArrow, anchors } from "./arrows";
+import { Arrow, DragArrow, anchors, nearestEnd } from "./arrows";
 import { createGraph, type GraphController, type TopoArrow } from "./graph";
 import { createLayoutModel } from "./layout-model";
 import { createSay, tagChips } from "./entities";
@@ -664,15 +664,24 @@ export function createGraphView(cx: Ctx, source: MeshSource): GraphViewModule {
     c.colsEl.append(svg);
     c.graphSvg = svg;
     svg.addEventListener("pointerdown", (e) => {
+      const target = e.target as Element;
+      // A press on an end's ring or anywhere in its grab area (28 px, 44 px on touch) takes an end.
+      let handle = target.closest<SVGElement>(".cl-arrow-handle, .cl-arrow-grab");
+      const entry = handle && topoOf(c).find((t) => t.arrow.g === handle!.closest(".cl-arrow"));
+      let taken = entry ? { entry, end: handle!.dataset.end === "tail" ? "tail" as const : "head" as const } : undefined;
+      // A mouse or a pen means the end under its point, which may belong to a neighbouring arrow whose own handles are
+      // not live (#648). A finger keeps the arrow it selected: that one shows its handles, and a fingertip covers both.
+      if (taken && e.pointerType !== "touch") {
+        const w = toWorld(e.clientX, e.clientY), origin = cx.view.contentRect(c);
+        const meant = nearestEnd(topoOf(c), taken, { x: w.x - origin.x, y: w.y - origin.y }, 1 / cam.z);
+        if (meant !== taken) { taken = meant; handle = meant.entry.arrow.grab(meant.end)!; }
+      }
       // Touch: a tap on an arrow selects it (its handles show); a tap on another arrow moves the selection.
-      const hitEl = (e.target as Element).closest(".cl-arrow-hit, .cl-arrow-handle, .cl-arrow-grab")?.closest(".cl-arrow");
-      for (const t of topoOf(c)) t.arrow.g.toggleAttribute("data-selected", t.arrow.g === hitEl);
-      // A press on an end's ring or anywhere in its grab area (28 px, 44 px on touch) takes that end.
-      const handle = (e.target as Element).closest<SVGElement>(".cl-arrow-handle, .cl-arrow-grab");
-      const entry = topoOf(c).find((t) => t.arrow.g === handle?.closest(".cl-arrow"));
-      if (!handle || !entry || e.button !== 0) return;
+      const selected = taken?.entry.arrow.g ?? target.closest(".cl-arrow-hit")?.closest(".cl-arrow");
+      for (const t of topoOf(c)) t.arrow.g.toggleAttribute("data-selected", t.arrow.g === selected);
+      if (!handle || !taken || e.button !== 0) return;
       e.stopPropagation(); e.preventDefault();
-      beginEdit(c, entry, handle.dataset.end === "tail" ? "tail" : "head", e, handle);
+      beginEdit(c, taken.entry, taken.end, e, handle);
     }, { signal });
     const graph = createGraph(cx, c, source, (metrics) => layoutOf(c, metrics), {
       makeCard: (n) => makeNode(c, n),

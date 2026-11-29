@@ -54,7 +54,8 @@ mkdir -m 755 "$control/root/run"
 mkdir -m 700 "$control/root/run/infraternal"
 touch "$control/root/tmp/systemctl-calls" "$control/root/tmp/decoy-calls" \
     "$control/systemctl-calls"
-printf '127.0.0.1 localhost\n::1 localhost\n' > "$control/root/etc/hosts"
+# The join CLI reaches the real private TLS front over the fixture veth.
+printf '10.251.0.1 localhost\n' > "$control/root/etc/hosts"
 printf 'hosts: files dns\n' > "$control/root/etc/nsswitch.conf"
 cp -- /etc/ssl/certs/ca-certificates.crt \
     "$control/root/etc/ssl/certs/ca-certificates.crt"
@@ -123,6 +124,25 @@ repo_dir="$2"
 nonroot_check="$3"
 mount --make-rprivate /
 ip link set lo up
+# The server owns a Mesh interface in this network namespace. Give the
+# installer its own namespace, like a second machine, and route only to
+# the fixture over the veth. Neither namespace has an uplink.
+mkfifo "$control/client-net-ready"
+unshare --net -- bash -c 'printf "ready\n" > "$1/client-net-ready"; exec sleep infinity' _ "$control" &
+client_net=$!
+trap 'kill "$client_net" 2>/dev/null || true; wait "$client_net" 2>/dev/null || true' EXIT
+if ! timeout 5s head -n 1 "$control/client-net-ready" >/dev/null; then
+    echo "private client network namespace did not start" >&2
+    exit 1
+fi
+ip link add up-server type veth peer name up-client
+ip link set up-client netns "$client_net"
+ip address add 10.251.0.1/30 dev up-server
+ip link set up-server up
+export UP_E2E_CLIENT_NETNS="/proc/$client_net/ns/net"
+nsenter --net="$UP_E2E_CLIENT_NETNS" ip link set lo up
+nsenter --net="$UP_E2E_CLIENT_NETNS" ip address add 10.251.0.2/30 dev up-client
+nsenter --net="$UP_E2E_CLIENT_NETNS" ip link set up-client up
 ip rule del pref 0
 ip rule add pref 10 ipproto tcp dport 7443 blackhole
 ip rule add pref 11 ipproto tcp sport 7443 blackhole

@@ -1155,6 +1155,8 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     if (!(target instanceof Element)) return;
     const button = target.closest<HTMLButtonElement>("button");
     if (!button || button.disabled || button.classList.contains("dpad")) return;
+    // The phone context actions own their focus changes, including deliberately blurring the terminal.
+    if (button.dataset.contextAction) { terminalFocusTarget = null; return; }
     const key = button.dataset.key;
     const text = button.dataset.text;
     if (button.dataset.mod) {
@@ -1219,6 +1221,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   };
   const autoRow = (): void => {
     if (canvasRowEl.hidden || editing) return;
+    if (stage.hasAttribute("data-phone-context")) { showKeys(true); settleRow(1, true); return; }
     const wanted = Boolean(rowLock) || isTerminalFocus(document.activeElement) || keytray.contains(document.activeElement);
     showKeys(wanted);
     settleRow(wanted ? 1 : 0);
@@ -1235,7 +1238,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   let rowSwipe: { id: number; x: number; y: number; from: number; axis: "" | "x" | "y"; samples: Array<{ y: number; t: number }> } | undefined;
   keytray.addEventListener("pointerdown", (event) => {
     rowSwipeMoved = false;
-    if (canvasRowEl.hidden || keysRowEl.hidden || !event.isPrimary || editing) return;
+    if (stage.hasAttribute("data-phone-context") || canvasRowEl.hidden || keysRowEl.hidden || !event.isPrimary || editing) return;
     rowSwipe = { id: event.pointerId, x: event.clientX, y: event.clientY, from: rowSpring.value, axis: "", samples: [{ y: event.clientY, t: event.timeStamp }] };
   }, true);
   keytray.addEventListener("pointermove", (event) => {
@@ -1299,12 +1302,17 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   let onDevice = hasDeviceLayout();
   const prefs = loadPrefs();
   const accountPrefs: Record<"canvas" | "keys", { order: string[]; hidden: string[] }> = { canvas: { order: [], hidden: [] }, keys: { order: [], hidden: [] } };
-  void fetch("/__mock/account/toolbar", { credentials: "same-origin" }).then((r) => (r.ok ? r.json() : undefined)).then((data: { layout?: typeof accountPrefs | null } | undefined) => {
-    if (!data?.layout) return;
-    for (const id of ["canvas", "keys"] as const) if (data.layout[id]) accountPrefs[id] = data.layout[id];
-    if (!onDevice) { for (const id of ["canvas", "keys"] as const) prefs[id] = accountPrefs[id]; applyPrefs(true); }
-  }).catch(() => undefined);
-  const saveAccount = (): void => { void fetch("/__mock/account/toolbar", { method: "PUT", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(accountPrefs) }).catch(() => undefined); };
+  const mockToolbar = __CLUSTERS_PREVIEW__ && options.mockMode;
+  if (mockToolbar) {
+    void fetch("/__mock/account/toolbar", { credentials: "same-origin" }).then((r) => (r.ok ? r.json() : undefined)).then((data: { layout?: typeof accountPrefs | null } | undefined) => {
+      if (!data?.layout) return;
+      for (const id of ["canvas", "keys"] as const) if (data.layout[id]) accountPrefs[id] = data.layout[id];
+      if (!onDevice) { for (const id of ["canvas", "keys"] as const) prefs[id] = accountPrefs[id]; applyPrefs(true); }
+    }).catch(() => undefined);
+  }
+  const saveAccount = (): void => {
+    if (mockToolbar) void fetch("/__mock/account/toolbar", { method: "PUT", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(accountPrefs) }).catch(() => undefined);
+  };
   const rowEl = (id: RowId): HTMLElement => (id === "canvas" ? canvasRowEl : keysRowEl);
   const controlId = (b: HTMLElement): string => b.dataset.cv ?? b.id;
   const controls = (id: RowId): HTMLButtonElement[] => [...rowEl(id).querySelectorAll<HTMLButtonElement>(":scope > button:not(.dpad)")];

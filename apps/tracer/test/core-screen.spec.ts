@@ -378,14 +378,19 @@ test("the UI stays monospace and a URL font preview never becomes a preference",
     }
   }
 
-  // A query choice is this page's preview only; later visits keep the product's monospace face.
+  // Opening the phone fixture replaced the test double's active sign-in. Restore the desktop session before
+  // checking its page-only font previews and wait for the signed-in core to mount on each navigation.
+  expect((await page.context().request.post("/__mock/open-terminal")).ok()).toBe(true);
   await page.goto("/?mock=1&theme=ink&bg=none&ui=mono");
+  await waitForAttached(page);
   await expect(page.locator("html")).toHaveAttribute("data-ui-font", "mono");
   expect(await page.evaluate(() => localStorage.getItem("tracer.ui-font"))).toBeNull();
   await page.goto("/?mock=1&theme=ink&bg=none");
+  await waitForAttached(page);
   await expect(page.locator("html")).toHaveAttribute("data-ui-font", "mono");
   expect(await page.evaluate(() => localStorage.getItem("tracer.ui-font"))).toBeNull();
   await page.goto("/?mock=1&theme=ink&bg=none&ui=sans");
+  await waitForAttached(page);
   await expect(page.locator("html")).toHaveAttribute("data-ui-font", "sans");
   expect(await page.evaluate(() => localStorage.getItem("tracer.ui-font"))).toBeNull();
 

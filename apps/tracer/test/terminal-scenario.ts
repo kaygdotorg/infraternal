@@ -115,7 +115,8 @@ export async function terminalScenario(page: Page, testInfo: TestInfo, { perform
       `budget_ms=${returningSigninBudgetMs} result=${returningSigninP99 <= returningSigninBudgetMs ? "PASS" : "FAIL"}`,
   );
 
-  expect(await page.evaluate(() => window.__tracerTestDouble?.predictiveEcho()?.optedIn)).toBe(false);
+  // The host echo signal makes prediction the default (D130). The probe below still covers disabling it.
+  expect(await page.evaluate(() => window.__tracerTestDouble?.predictiveEcho()?.optedIn)).toBe(true);
   await page.goto("/?mock=1&predict=1");
   await expect.poll(() => page.evaluate(() => window.__tracerTestDouble?.isConnected() === true), { timeout: 30_000 }).toBe(true);
   await expect.poll(() => page.evaluate(() => window.__tracerTestDouble?.predictiveEcho()?.roundTripMs ?? 0))

@@ -324,7 +324,8 @@ test("wrapped and OSC 8 links open from the terminal and palette", async ({ brow
     expect(await page.evaluate(() => (window as unknown as { __openCalls: string[][] }).__openCalls.length)).toBe(0);
     expect(context.pages()).toHaveLength(1);
     await page.mouse.move(point.x, point.y);
-    await expect(page.locator("#terminal-host canvas")).toHaveCSS("cursor", "pointer");
+    // The renderer owns link hit testing. The predictive-echo canvas does not take pointer input.
+    await expect(page.locator("#terminal-host canvas:not(.terminal-text-overlay)")).toHaveCSS("cursor", "pointer");
     await page.screenshot({ path: evidencePath(testInfo, "terminal-wrapped-link-hover.png") });
     const pageCount = context.pages().length;
     await page.mouse.click(point.x, point.y);

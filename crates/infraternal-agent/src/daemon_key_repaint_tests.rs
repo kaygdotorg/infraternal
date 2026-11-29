@@ -918,7 +918,11 @@ async fn capture_wait_stays_bounded_for_a_coalesced_follow_up() {
     );
 
     let end = Instant::now() + relay::STARVATION + CAPTURE_EXPIRY_OBSERVATION_SLACK;
-    let closed = tokio::time::timeout_at(end, fixture.peer.read(&mut [0; 1])).await;
+    // Advance Tokio's paused clock through the capture budget, then wait for EOF.
+    // EVENT_GUARD only catches a broken fixture; the virtual timestamp keeps the bound.
+    tokio::time::advance(relay::STARVATION + CAPTURE_EXPIRY_OBSERVATION_SLACK).await;
+    let closed = tokio::time::timeout(EVENT_GUARD, fixture.peer.read(&mut [0; 1])).await;
+    let closed_by_deadline = Instant::now() <= end;
     if matches!(closed, Ok(Ok(0))) {
         accept_relinked_peer(&mut fixture).await;
         assert_eq!(
@@ -929,8 +933,8 @@ async fn capture_wait_stays_bounded_for_a_coalesced_follow_up() {
     stop_relay(&mut fixture).await;
 
     assert!(
-        matches!(closed, Ok(Ok(0))),
-        "the coalesced follow-up must detach if its snapshot never arrives: {closed:?}"
+        matches!(closed, Ok(Ok(0))) && closed_by_deadline,
+        "the coalesced follow-up must detach by its capture deadline if its snapshot never arrives: {closed:?}; closed_by_deadline={closed_by_deadline}"
     );
 }
 

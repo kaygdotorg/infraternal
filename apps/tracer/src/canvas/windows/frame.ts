@@ -144,13 +144,16 @@ function wireWindow(cx: Ctx, rec: WinRec): void {
   }, { signal });
   // The pill moves the window, and a press that does not move opens the details popover (#127). A pointer opens on release
   // (the press is then known not to be a drag); Enter or Space on the focused pill is a click with no pointer (detail 0).
-  pill.addEventListener("click", (e) => { e.preventDefault(); if (e.detail === 0 && camera.lod !== "thumb") pillPress(cx, rec, "keyboard"); }, { signal });
+  pill.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (camera.lod !== "thumb" && (e.detail === 0 || pill.dataset.contextAction === "host")) pillPress(cx, rec, e.detail === 0 ? "keyboard" : "pointer");
+  }, { signal });
   pill.style.touchAction = "none";
   pill.dataset.grab = "";
   // `onMark`: a finger went down on the connection indicator, whose tap peeks its sentence (connection-indicator.ts) and must not also open the details.
   let press: { id: number; x: number; y: number; timer: number; touch: boolean; onMark: boolean } | undefined;
   pill.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || camera.lod === "thumb" || rec.owner.view.team) return;
+    if (e.button !== 0 || camera.lod === "thumb" || rec.owner.view.team || pill.dataset.contextAction === "host") return;
     const touch = e.pointerType !== "mouse";
     press = { id: e.pointerId, x: e.clientX, y: e.clientY, touch, timer: 0, onMark: touch && (e.target as Element).closest(".ui-conn") !== null };
     pill.setPointerCapture(e.pointerId);

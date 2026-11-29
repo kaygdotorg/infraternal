@@ -10,6 +10,7 @@ import { tracerEvidencePath } from "./evidence-path";
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { devices, expect, test, type Page } from "playwright/test";
+import { paintOf } from "./glass-scenes";
 import { denseText, ghost } from "./ghost-metric";
 import { motionSettled } from "./motion";
 
@@ -126,21 +127,21 @@ for (const theme of ["ink", "paper"]) for (const level of [2, 3, 4]) {
   });
 }
 
-test("the palette keeps at least the shared 16 px blur in every theme, so no ghost text shows behind it (D329)", async ({ page }) => {
+test("the palette is opaque or blurs its backdrop by at least 16 px (D329, D365)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(URL("ink"));
   await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
-  const blurs: Record<string, number> = {};
   for (const id of ["solid", "tinted", "frosted"]) {
     await page.evaluate((theme) => window.dispatchEvent(new CustomEvent("tracer:themes-action", { detail: { id: theme } })), id);
     // sleep: let theme application settle before reading the palette's computed blur.
     await page.waitForTimeout(400);
     await page.keyboard.press(PALETTE_KEY);
     await expect(page.locator(".palette")).toBeVisible();
-    blurs[id] = await page.locator(".palette").evaluate((el) => Number(/blur\((\d+(?:\.\d+)?)px\)/.exec(getComputedStyle(el).backdropFilter)?.[1] ?? 0));
+    // Either paint blocks the text completely, or the translucent card uses the blur floor.
+    await expect.poll(async () => {
+      const { alpha, blur } = await paintOf(page, ".palette");
+      return alpha === 1 || blur >= 16;
+    }, { message: `${id} palette must hide backdrop text` }).toBe(true);
     await page.keyboard.press("Escape");
-    expect(blurs[id], `${id} blur`).toBeGreaterThanOrEqual(16);
   }
-  // Frosted's own 50% blur (12 px) is under the floor, so the palette pays the floor there too; none is below it.
-  console.log(`PALETTE_BLUR ${JSON.stringify(blurs)}`);
 });

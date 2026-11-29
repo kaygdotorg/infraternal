@@ -12,8 +12,9 @@ Every machine on the mesh gets a DNS name so you can reach it by name from any p
 
 Every mesh node runs a local DNS resolver that answers for the machines it is allowed to reach, as well as its own name.
 
-- **Default suffix:** `internal`, so a machine named `web` resolves as `web.internal`.
-- **Custom suffix:** when your mesh uses a custom suffix, every machine resolves under `<host>.<suffix>` **and** continues to resolve under `<host>.internal`, so existing scripts and bookmarks keep working.
+- **Default suffix:** the domain in the server's configured origin, so a server at `ssh.kayg.org` gives a machine named `web` the name `web.ssh.kayg.org`. If the server has no domain, the default is `internal`, so the name is `web.internal`.
+- **`.internal` names:** every machine also resolves as `<host>.internal`, including when the server domain or a custom suffix is the default.
+- **Custom suffix:** when your mesh uses a custom suffix, every machine resolves under `<host>.<suffix>` as well as `<host>.internal`, so existing scripts and bookmarks keep working.
 - **IPv4 and IPv6:** positive answers carry a 30-second cache lifetime (TTL) and negative answers carry a 5-second TTL so newly added machines become reachable quickly. A machine running IPv4-only returns an `A` record and an empty `AAAA` answer so clients do not stall waiting on an unreachable IPv6 address.
 
 ### Search domain
