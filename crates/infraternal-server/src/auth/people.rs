@@ -159,16 +159,14 @@ impl Auth {
             id: id.clone(),
             role,
         };
-        let actor = spend_admin_tap(self, &mut tx, &hash(token), &action, now, command).await?;
-        let updated = sqlx::query(
-            "UPDATE users SET admin=? WHERE id=? AND owner=0 AND removed_at IS NULL AND id<>?",
-        )
-        .bind(role.admin())
-        .bind(id)
-        .bind(actor)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        spend_admin_tap(self, &mut tx, &hash(token), &action, now, command).await?;
+        let updated =
+            sqlx::query("UPDATE users SET admin=? WHERE id=? AND owner=0 AND removed_at IS NULL")
+                .bind(role.admin())
+                .bind(id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
         if updated != 1 {
             return Err(Error::Denied);
         }

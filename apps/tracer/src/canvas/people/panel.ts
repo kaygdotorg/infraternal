@@ -125,7 +125,7 @@ export function renderPeople(pane: HTMLElement, core: CoreScreen, model: PeopleM
         });
       });
     }
-    if (first.role !== "owner" && !first.you) {
+    if (first.role !== "owner") {
       tabs = createCapsuleTabs(
         (["member", "admin"] as const).map((id) => ({ id, label: ROLE_NAME[id] })), first.role,
         (id) => {
@@ -145,7 +145,7 @@ export function renderPeople(pane: HTMLElement, core: CoreScreen, model: PeopleM
       reveal.remove();
     }
     line.addEventListener("click", (event) => {
-      if (person.role === "owner" || person.you) return;
+      if (person.role === "owner") return;
       opened = opened === person.username ? undefined : person.username;
       li.toggleAttribute("data-instant", event.detail === 0);
       paint();
@@ -161,7 +161,7 @@ export function renderPeople(pane: HTMLElement, core: CoreScreen, model: PeopleM
         const handle = value.you ? "You" : value.name === value.username ? "" : value.username;
         li.querySelector(".ui-sp-sub")!.textContent = handle;
         li.querySelector(".pp-role")!.textContent = ROLE_NAME[value.role];
-        if (value.role === "owner" || value.you) return;
+        if (value.role === "owner") return;
         const isOpen = opened === value.username;
         li.toggleAttribute("data-open", isOpen);
         line.setAttribute("aria-expanded", String(isOpen));

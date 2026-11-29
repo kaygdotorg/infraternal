@@ -116,6 +116,23 @@ async fn people_invite_registers_one_private_account() {
     assert_ne!(member_wraps, owner_wraps);
     assert_eq!(member_wraps.as_array().unwrap().len(), 2);
     assert_eq!(owner_wraps.as_array().unwrap().len(), 2);
+    sqlx::query(
+        "INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at)
+         VALUES(?,?,'owner-cli','[\"status:read\"]',?,?,?)",
+    )
+    .bind(hash(&random()))
+    .bind(&f.user)
+    .bind(NOW)
+    .bind(NOW + DAY)
+    .bind(NOW + DAY)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    assert_eq!(f.auth.api_list(&session, NOW).await.unwrap(), json!([]));
+    assert_eq!(
+        f.auth.api_list(&f.session, NOW).await.unwrap()[0]["device"],
+        "owner-cli"
+    );
 }
 
 /// The fifth invite takes the last place. Cancellation releases it and kills that link.

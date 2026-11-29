@@ -87,7 +87,10 @@ export async function loadPeople(): Promise<PeopleModel> {
     invite: (username, role) => change({ kind: "people.invite", username, role }),
     renew: ({ id }) => change({ kind: "people.invite.rotate", id }),
     cancel: ({ id }) => change({ kind: "people.invite.cancel", id }),
-    setRole: ({ id }, role) => change({ kind: "people.role", id, role }),
+    async setRole({ id }, role) {
+      await change({ kind: "people.role", id, role });
+      if (id === user && role === "member") location.reload();
+    },
     ...(roster.can_remove ? { remove: ({ id }: Person) => change<void>({ kind: "people.remove", id }) } : {}),
     onChange(listener) { listeners.add(listener); return () => listeners.delete(listener); },
   };
