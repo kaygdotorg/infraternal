@@ -1287,7 +1287,7 @@ mod launch_tests {
         );
     }
 
-    /// LaunchServices accept must reset a non-blocking listener to blocking mode.
+    /// `LaunchServices` accept must reset a non-blocking listener to blocking mode.
     #[cfg(target_os = "macos")]
     #[test]
     fn launch_services_accept_resets_nonblocking_listener_mode() {
