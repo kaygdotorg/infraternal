@@ -1,4 +1,6 @@
 //! Same-origin HTTP adapter. Cookies are capabilities; mutation requests require the pinned Origin.
+#[cfg(feature = "remote")]
+use super::people_command::PeopleCommands;
 use super::{Auth, Error, Wrap};
 use axum::{
     Json, Router,
@@ -27,15 +29,7 @@ mod logout_tests;
 
 /// Mount the POST-only `/auth/{action}` API. TLS terminates at the configured public origin.
 pub fn router(auth: Auth) -> Router {
-    router_with_state(HttpState {
-        auth,
-        #[cfg(feature = "remote")]
-        invitation_issuer: None,
-        #[cfg(feature = "remote")]
-        people_removal: None,
-        #[cfg(feature = "remote")]
-        people_commands: Default::default(),
-    })
+    router_with_state(HttpState::standalone(auth))
 }
 
 #[cfg(all(feature = "remote", test))]
@@ -48,7 +42,7 @@ pub(crate) fn router_with_invitation_issuer(
         auth,
         invitation_issuer,
         people_removal: None,
-        people_commands: Default::default(),
+        people_commands: PeopleCommands::default(),
     })
 }
 
@@ -67,7 +61,7 @@ pub(crate) fn runtime_router(
         people_removal: Some(super::people_removal::PeopleRemoval::new(
             store, agent, hosts,
         )),
-        people_commands: Default::default(),
+        people_commands: PeopleCommands::default(),
     })
 }
 
@@ -80,7 +74,22 @@ struct HttpState {
     #[cfg(feature = "remote")]
     people_removal: Option<super::people_removal::PeopleRemoval>,
     #[cfg(feature = "remote")]
-    people_commands: super::people_command::PeopleCommands,
+    people_commands: PeopleCommands,
+}
+
+impl HttpState {
+    /// Start auth without the full server's machine and account removal services.
+    fn standalone(auth: Auth) -> Self {
+        Self {
+            auth,
+            #[cfg(feature = "remote")]
+            invitation_issuer: None,
+            #[cfg(feature = "remote")]
+            people_removal: None,
+            #[cfg(feature = "remote")]
+            people_commands: PeopleCommands::default(),
+        }
+    }
 }
 
 fn router_with_state(state: HttpState) -> Router {
