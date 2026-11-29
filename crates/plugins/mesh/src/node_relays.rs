@@ -23,14 +23,20 @@
 //! listed relay with its keep-alive (see `tls::KEEP_ALIVE`).
 
 use super::Owner;
+/// Local stream entrance owned by the relay role.
+#[path = "relay_stream_bridge.rs"]
+mod stream_bridge;
 use crate::{
     dataplane::{Config, Peer},
     policy::model::NodeId,
     relay_list::{RelayEntry, RelayList},
-    relay_path::{self, EndpointUpdater, Event, RelayPaths, RelaySpec, RouteMtuUpdater},
+    relay_path::{
+        self, EndpointUpdater, Event, RelayPaths, RelaySpec, RouteMtuUpdater, TcpFallback,
+    },
 };
 use infraternal_plugin_relay::{
     relay::{Admission, Limits, Relay},
+    stream::OpenCarrier,
     tls::Credentials,
     wire::HostId,
 };
@@ -54,6 +60,8 @@ pub struct HostLeaf {
     pub key: zeroize::Zeroizing<Vec<u8>>,
     /// The deployment CA certificates relay leaves must chain to.
     pub roots: Vec<Vec<u8>>,
+    /// Opens the enrolled public HTTPS origin with its existing trust settings.
+    pub websocket: Option<OpenCarrier>,
 }
 
 impl HostLeaf {
@@ -80,7 +88,7 @@ pub fn set_credentials(source: CredentialSource) {
 /// with `test-support` (never shipped) reads one from the PEM files the proof names in
 /// `INFRATERNAL_TEST_RELAY_HOST_LEAF` (certificate then key) and `INFRATERNAL_TEST_RELAY_CA`.
 #[cfg(feature = "test-support")]
-fn test_credentials() -> Option<CredentialSource> {
+pub fn test_credentials(websocket: Option<OpenCarrier>) -> Option<CredentialSource> {
     let leaf = std::env::var_os("INFRATERNAL_TEST_RELAY_HOST_LEAF")?;
     let ca = std::env::var_os("INFRATERNAL_TEST_RELAY_CA")?;
     Some(Arc::new(move || {
@@ -94,13 +102,14 @@ fn test_credentials() -> Option<CredentialSource> {
             certificate: certificate.to_der().map_err(|_| refused())?,
             key: zeroize::Zeroizing::new(key.private_key_to_pkcs8().map_err(|_| refused())?),
             roots: vec![root.to_der().map_err(|_| refused())?],
+            websocket: websocket.clone(),
         })
     }))
 }
 
 /// Shipping builds have no test host leaf.
 #[cfg(not(feature = "test-support"))]
-fn test_credentials() -> Option<CredentialSource> {
+fn test_credentials(_websocket: Option<OpenCarrier>) -> Option<CredentialSource> {
     None
 }
 
@@ -137,6 +146,8 @@ struct Pair {
 /// The running relay role.
 struct Role {
     relay: Relay,
+    /// Lifetime of the local WebSocket bridge, when configured by the server.
+    bridge: Option<stream_bridge::Listener>,
     revoked: Arc<RwLock<HashSet<HostId>>>,
     name: String,
     port: u16,
@@ -147,7 +158,6 @@ struct Role {
 /// The running relay paths and what they were started for.
 struct Paths {
     running: Arc<RelayPaths>,
-    relays: Vec<RelayEntry>,
     specs: Vec<RelaySpec>,
 }
 
@@ -264,7 +274,7 @@ impl EndpointUpdater for OwnerUpdater {
 
     fn restorer(&self, peer: &Peer) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
         let owner = self.0.clone();
-        let key = peer.key;
+        let key = active_key(peer);
         Ok(Arc::new(move || {
             OwnerUpdater(owner.clone()).with_node(|node| node.restore_relay_endpoint(key))
         }))
@@ -313,8 +323,12 @@ impl RelayManager {
 
     /// Take a new list from the coordinator: run, renew or stop the relay role, and restart the
     /// relay paths when the relays changed. Returns the UDP port the relay role serves on.
-    pub(super) fn set_list(&self, list: &RelayList) -> (bool, Option<u16>) {
-        let (accepted, serving) = self.set_role(list);
+    pub(super) fn set_list(
+        &self,
+        list: &RelayList,
+        directory: Option<&std::path::Path>,
+    ) -> (bool, Option<u16>, bool) {
+        let reply = self.set_role(list, directory);
         let mut state = lock(&self.state);
         // Pairs installed while no relay was listed had no deadline; they get one now.
         let first_relays = state.relays.is_empty() && !list.relays.is_empty();
@@ -347,7 +361,7 @@ impl RelayManager {
         for (node, generation, wait) in pending {
             self.deadline(node, generation, wait);
         }
-        (accepted, serving)
+        reply
     }
 
     /// Stop pair paths after the node removes its mesh interface and private key.
@@ -394,12 +408,16 @@ impl RelayManager {
     }
 
     /// Run the relay role `list.serve` asks for, if any, and return its bound port.
-    fn set_role(&self, list: &RelayList) -> (bool, Option<u16>) {
+    fn set_role(
+        &self,
+        list: &RelayList,
+        directory: Option<&std::path::Path>,
+    ) -> (bool, Option<u16>, bool) {
         let Some(serve) = &list.serve else {
             if let Some(role) = lock(&self.state).role.take() {
                 self.spawn(role.relay.close());
             }
-            return (true, None);
+            return (true, None, false);
         };
         let revoked: HashSet<HostId> = serve
             .revoked
@@ -429,9 +447,15 @@ impl RelayManager {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = revoked;
             role.relay.recheck();
+            if !serve.websocket {
+                role.bridge = None;
+            } else if role.bridge.is_none() {
+                role.bridge = self.open_bridge(&role.relay, directory);
+            }
             return (
                 accepted,
                 role.relay.local_addr().ok().map(|address| address.port()),
+                role.bridge.is_some(),
             );
         }
         if let Some(old) = state.role.take() {
@@ -439,7 +463,7 @@ impl RelayManager {
         }
         let Ok(credentials) = Credentials::from_pem(&serve.leaf, &serve.roots) else {
             tracing::warn!("relay: the relay leaf was refused; not serving");
-            return (false, None);
+            return (false, None, false);
         };
         let revoked = Arc::new(RwLock::new(revoked));
         let admission: Admission = {
@@ -453,7 +477,7 @@ impl RelayManager {
         };
         let Some(runtime) = self.handle() else {
             tracing::warn!("relay: no runtime; not serving");
-            return (false, None);
+            return (false, None, false);
         };
         let _entered = runtime.enter();
         let listen = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), serve.port);
@@ -461,7 +485,14 @@ impl RelayManager {
             Ok(relay) => {
                 let port = relay.local_addr().ok().map(|address| address.port());
                 tracing::info!(port = ?port, name = %serve.name, "relay: serving");
+                let bridge = if serve.websocket {
+                    self.open_bridge(&relay, directory)
+                } else {
+                    None
+                };
+                let websocket = bridge.is_some();
                 state.role = Some(Role {
+                    bridge,
                     relay,
                     revoked,
                     name: serve.name.clone(),
@@ -469,13 +500,28 @@ impl RelayManager {
                     leaf: serve.leaf.clone(),
                     roots: serve.roots.clone(),
                 });
-                (true, port)
+                (true, port, websocket)
             }
             Err(error) => {
                 tracing::warn!(port = serve.port, %error, "relay: could not bind the relay port");
-                (true, None)
+                (true, None, false)
             }
         }
+    }
+
+    /// Attach the private stream entrance to this relay's existing forwarding table.
+    fn open_bridge(
+        &self,
+        relay: &Relay,
+        directory: Option<&std::path::Path>,
+    ) -> Option<stream_bridge::Listener> {
+        let runtime = self.handle()?;
+        let _entered = runtime.enter();
+        stream_bridge::Listener::bind(directory?, relay.stream_acceptor())
+            .inspect_err(
+                |error| tracing::warn!(kind = ?error.kind(), "relay: HTTPS entrance unavailable"),
+            )
+            .ok()
     }
 
     /// Start (or replace) the relay paths in the background, when they are needed: names
@@ -597,7 +643,7 @@ impl RelayManager {
             .as_ref()
             .map(|paths| {
                 paths
-                    .relays
+                    .specs
                     .iter()
                     .map(|relay| relay.name.as_str())
                     .collect()
@@ -613,22 +659,32 @@ impl RelayManager {
                     .get(&label(*node))
                     .copied()
                     .flatten()
-                    .and_then(|index| names.get(index).copied());
+                    .and_then(|index| {
+                        let running = &state.paths.as_ref()?.running;
+                        names.get(running.relay_index(index)).copied()
+                    });
                 Some(serde_json::json!({
                     "node": node.0,
                     "via": via,
+                    "warm_standby": state.paths.as_ref().is_some_and(|paths|
+                        paths.running.warm_standby(label(*node))),
                     "because": reason.sentence(),
                 }))
             })
             .collect();
         serde_json::json!({
-            "relays": state.relays.iter().map(|relay| serde_json::json!({
-                "name": relay.name,
-                "port": relay.port,
-                "connected": state.paths.as_ref().is_some_and(|paths| {
-                    paths.specs.iter().any(|spec| spec.name == relay.name)
-                }),
-            })).collect::<Vec<_>>(),
+            "relays": state.relays.iter().map(|relay| {
+                let transport = state.paths.as_ref().and_then(|paths| {
+                    let index = paths.specs.iter().position(|spec| spec.name == relay.name)?;
+                    paths.running.transport(index)
+                });
+                serde_json::json!({
+                    "name": relay.name,
+                    "port": relay.port,
+                    "connected": transport.is_some(),
+                    "transport": transport,
+                })
+            }).collect::<Vec<_>>(),
             "serving": state.role.as_ref().map(|role| serde_json::json!({
                 "name": role.name,
                 "port": role.relay.local_addr().ok().map(|address| address.port()),
@@ -648,22 +704,28 @@ impl RelayManager {
                     "received": carried.received,
                     "unlinked": carried.unlinked,
                     "too_large": carried.too_large,
+                    "probes_sent": carried.probes_sent,
                 })
             }),
         })
     }
 }
 
+/// Maximum relays a node connects to at once: one home relay plus at most three standbys (D402 Q9).
+pub(super) const MAX_CONNECTED_RELAYS: usize = 4;
+
 /// How long a `WireGuard` session stays usable after its handshake (`REJECT_AFTER_TIME`). A
 /// changed pair whose session is younger than this still has its direct path.
 const SESSION: Duration = Duration::from_secs(180);
 
 /// The engine's per-peer counters, by the key the peer's sessions use.
-pub(super) type EngineCounters =
-    BTreeMap<crate::policy::model::PublicKey, crate::wireguard::Counters>;
+pub(super) type EngineCounters = infraternal_mesh_node::peer_stats::CounterMap;
 
 /// Whether `counters` show a session with the peer younger than [`SESSION`] at `now`.
-fn live_session(counters: Option<&crate::wireguard::Counters>, now: SystemTime) -> bool {
+fn live_session(
+    counters: Option<&infraternal_mesh_node::peer_stats::Counters>,
+    now: SystemTime,
+) -> bool {
     counters
         .filter(|counters| counters.handshake_secs != 0)
         .and_then(|counters| {
@@ -688,7 +750,10 @@ struct PathsStart {
 /// handshake more after its 5.5 s deadline. The slow-keep-alive home relay (D402 Q5) replaces
 /// this in slice 1b.
 fn begin_paths(state: &Arc<Mutex<State>>) -> Option<PathsStart> {
-    let credentials = CREDENTIALS.get().cloned().or_else(test_credentials)?;
+    let credentials = CREDENTIALS
+        .get()
+        .cloned()
+        .or_else(|| test_credentials(None))?;
     let mut state = lock(state);
     let wanted = state.pairs.values().any(|pair| pair.relayed.is_some());
     let replace = std::mem::take(&mut state.starting) && state.paths.is_some();
@@ -739,7 +804,7 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
     }
     let specs = resolve(&relays).await;
     if specs.is_empty() {
-        tracing::warn!("relay: no listed relay resolved to an IPv4 address");
+        tracing::warn!("relay: no transport is reachable for the listed relays");
         return;
     }
     let started = {
@@ -747,23 +812,40 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         let Ok(node) = owner.node() else {
             return;
         };
-        let (Ok(secret), Some(port)) = (node.relay_pair_secret(), node.listen_port()) else {
+        let (Ok(secret), Some(port)) = (node_pair_secret(node), node.listen_port()) else {
             return;
         };
         let probes = node.direct_probes();
         let (events, queue) = tokio::sync::mpsc::channel(256);
+        let fallback = credentials()
+            .ok()
+            .and_then(|host| host.websocket)
+            .map(|open| TcpFallback {
+                open,
+                credentials: {
+                    let credentials = credentials.clone();
+                    Arc::new(move || credentials().map(HostLeaf::credentials))
+                },
+            });
         let source = credentials.clone();
         let client_config = move || {
             source()
                 .map(HostLeaf::credentials)
                 .and_then(infraternal_plugin_relay::tls::client_config)
         };
-        RelayPaths::start_with_config_source(secret, port, specs.clone(), client_config, events)
-            .map(|paths| match probes {
-                Some((probes, Some(answers))) => paths.with_direct_probes(probes, answers),
-                _ => paths,
-            })
-            .map(|paths| (paths, queue))
+        RelayPaths::start_with_fallback(
+            secret,
+            port,
+            specs.clone(),
+            client_config,
+            fallback,
+            events,
+        )
+        .map(|paths| match probes {
+            Some((probes, Some(answers))) => paths.with_direct_probes(probes, answers),
+            _ => paths,
+        })
+        .map(|paths| (paths, queue))
     };
     let Ok((paths, mut queue)) = started else {
         tracing::warn!("relay: the relay paths could not start");
@@ -779,7 +861,6 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
         let mut locked = lock(&state);
         locked.paths = Some(Paths {
             running: Arc::new(paths),
-            relays,
             specs,
         });
         // Existing deadline tasks remain the sole owner of unrelayed pairs. Only pairs that
@@ -803,10 +884,27 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
     });
 }
 
-/// Resolve each listed relay to its first IPv4 address (the relay path is IPv4-only).
+/// Read this node's static mesh secret as a relay [`relay_path::PairSecret`] (D402 Q8).
+#[cfg(target_os = "linux")]
+fn node_pair_secret(node: &crate::node::Node) -> io::Result<relay_path::PairSecret> {
+    node.relay_pair_secret()
+}
+
+/// Read this Mac node's static mesh secret as a relay [`relay_path::PairSecret`] (D402 Q8).
+#[cfg(target_os = "macos")]
+fn node_pair_secret(node: &crate::node::Node) -> io::Result<relay_path::PairSecret> {
+    let key = node.relay_private_key()?;
+    relay_path::PairSecret::from_private(&key)
+}
+
+/// Resolve each listed relay to its first IPv4 address (the relay path is IPv4-only), bounded
+/// to one home relay and at most three standby connections (D402 Q9).
 async fn resolve(relays: &[RelayEntry]) -> Vec<RelaySpec> {
-    let mut specs = Vec::with_capacity(relays.len());
+    let mut specs = Vec::with_capacity(relays.len().min(MAX_CONNECTED_RELAYS));
     for relay in relays {
+        if specs.len() >= MAX_CONNECTED_RELAYS {
+            break;
+        }
         let listed = relay
             .addresses
             .iter()
@@ -819,9 +917,10 @@ async fn resolve(relays: &[RelayEntry]) -> Vec<RelaySpec> {
                 .ok()
                 .and_then(|mut found| found.find(SocketAddr::is_ipv4)),
         };
-        if let Some(address) = address {
+        if address.is_some() || relay.websocket {
             specs.push(RelaySpec {
                 address,
+                websocket: relay.websocket,
                 name: relay.name.clone(),
             });
         }
@@ -1006,9 +1105,9 @@ mod tests {
                 .checked_add(Duration::from_secs(secs))
                 .unwrap_or(std::time::UNIX_EPOCH)
         };
-        let counters = |handshake_secs| crate::wireguard::Counters {
+        let counters = |handshake_secs| infraternal_mesh_node::peer_stats::Counters {
             handshake_secs,
-            ..crate::wireguard::Counters::default()
+            ..infraternal_mesh_node::peer_stats::Counters::default()
         };
         assert!(live_session(Some(&counters(1_000)), at(1_100)));
         assert!(!live_session(Some(&counters(1_000)), at(1_180)));
@@ -1024,6 +1123,23 @@ mod tests {
             Reason::NoHandshake.sentence(),
             "no direct handshake within 5 seconds"
         );
+    }
+
+    /// A node connects to at most one home relay and three standbys even if more are listed (D402 Q9).
+    #[tokio::test]
+    async fn resolve_bounds_connected_relays_to_home_plus_three_standbys() {
+        let relays: Vec<RelayEntry> = (1_u8..=6)
+            .map(|index| RelayEntry {
+                name: format!("relay-{index}.example.org"),
+                addresses: vec![std::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, index))],
+                port: 443,
+                websocket: false,
+            })
+            .collect();
+        let specs = resolve(&relays).await;
+        assert_eq!(specs.len(), MAX_CONNECTED_RELAYS);
+        assert_eq!(specs[0].name, "relay-1.example.org");
+        assert_eq!(specs[3].name, "relay-4.example.org");
     }
 
     /// Updating only the CA roots changes which host leaves the live relay accepts.
@@ -1052,6 +1168,7 @@ mod tests {
         let mut list = RelayList {
             relays: Vec::new(),
             serve: Some(crate::relay_list::ServeRelay {
+                websocket: false,
                 name: NAME.into(),
                 port: 0,
                 leaf: format!("{leaf}{key}"),
@@ -1059,9 +1176,9 @@ mod tests {
                 revoked: Vec::new(),
             }),
         };
-        manager.set_role(&list);
+        manager.set_role(&list, None);
         list.serve.as_mut().unwrap().roots.push(second_root);
-        manager.set_role(&list);
+        manager.set_role(&list, None);
         let port = lock(&manager.state)
             .role
             .as_ref()
@@ -1285,5 +1402,65 @@ mod stale_relay_path_review_tests {
         assert!(!mark_relayed_if_current(&paths, &state, node, 9, local).await);
         assert!(!paths.has_registered_peer_for_test(host));
         paths.shutdown(false).await;
+    }
+
+    /// Unresolvable or IPv6-only entries in the first four slots do not starve later IPv4 relays.
+    #[tokio::test]
+    async fn resolve_skips_unresolvable_entries_before_applying_bound() {
+        let entries = vec![
+            RelayEntry {
+                name: "v6-only-a.invalid".into(),
+                addresses: vec!["2001:db8::1".parse().unwrap()],
+                port: 3478,
+                websocket: false,
+            },
+            RelayEntry {
+                name: "v6-only-b.invalid".into(),
+                addresses: vec!["2001:db8::2".parse().unwrap()],
+                port: 3478,
+                websocket: false,
+            },
+            RelayEntry {
+                name: "relay-1.internal".into(),
+                addresses: vec!["198.51.100.1".parse().unwrap()],
+                port: 3478,
+                websocket: false,
+            },
+            RelayEntry {
+                name: "relay-2.internal".into(),
+                addresses: vec!["198.51.100.2".parse().unwrap()],
+                port: 3478,
+                websocket: false,
+            },
+            RelayEntry {
+                name: "relay-3.internal".into(),
+                addresses: vec!["198.51.100.3".parse().unwrap()],
+                port: 3478,
+                websocket: false,
+            },
+            RelayEntry {
+                name: "relay-4.internal".into(),
+                addresses: vec!["198.51.100.4".parse().unwrap()],
+                port: 3478,
+                websocket: false,
+            },
+            RelayEntry {
+                name: "relay-5.internal".into(),
+                addresses: vec!["198.51.100.5".parse().unwrap()],
+                port: 3478,
+                websocket: false,
+            },
+        ];
+        let resolved = resolve(&entries).await;
+        let names: Vec<_> = resolved.iter().map(|spec| spec.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "relay-1.internal",
+                "relay-2.internal",
+                "relay-3.internal",
+                "relay-4.internal",
+            ]
+        );
     }
 }

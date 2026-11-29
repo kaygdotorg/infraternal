@@ -168,7 +168,7 @@ impl ConfirmationAuthority for LiveConfirmation {
         Box::pin(async move {
             let token = std::str::from_utf8(self.token.expose()).map_err(|_| {
                 infraternal_plugin_ssh::model::Failure::unsupported(
-                    "The bootstrap session is unavailable.",
+                    "The host setup session is unavailable.",
                 )
             })?;
             let time = now().map_err(|()| {
@@ -183,7 +183,7 @@ impl ConfirmationAuthority for LiveConfirmation {
                 Ok(())
             } else {
                 Err(infraternal_plugin_ssh::model::Failure::unsupported(
-                    "The bootstrap session is no longer authorized.",
+                    "This host setup session is no longer authorized.",
                 ))
             }
         })
@@ -643,7 +643,7 @@ async fn run(
                             ).await;
                         }
                     }
-                    send_live(socket, &api, &owner, token, &mut revocation, serde_json::to_string(&serde_json::json!({"error":"invalid bootstrap request"})).ok(), #[cfg(feature = "remote")] key_identity).await?;
+                    send_live(socket, &api, &owner, token, &mut revocation, serde_json::to_string(&serde_json::json!({"error":"invalid host setup request"})).ok(), #[cfg(feature = "remote")] key_identity).await?;
                     continue;
                 };
                 let result = match request {
@@ -654,7 +654,7 @@ async fn run(
                                 None => Err(infraternal_plugin_ssh::model::Failure::install("The host action could not be recorded.")),
                                 Some((audit_ids, audit_time)) => {
                                         let outcome = if credential.is_some() || !auth_once.is_empty() {
-                                            Err(infraternal_plugin_ssh::model::Failure::unsupported("API-key host setup does not accept credential material."))
+                                            Err(infraternal_plugin_ssh::model::Failure::unsupported("Host setup with an access key cannot accept sign-in details."))
                                         } else if !authorized_api_key(&api, &caller.identity, &owner).await {
                                             Err(infraternal_plugin_ssh::model::Failure::unsupported("The host action is no longer authorized."))
                                         } else {
@@ -689,17 +689,17 @@ async fn run(
                     }
                     Request::Retry { target, auth_once } => {
                         #[cfg(feature = "remote")]
-                        if api_key.is_some() { Err(infraternal_plugin_ssh::model::Failure::unsupported("This follow-up action needs its own scoped request.")) }
-                        else { batch.as_ref().ok_or_else(|| infraternal_plugin_ssh::model::Failure::unsupported("Start a host batch first.")).and_then(|batch| api.runner.retry_with_auth(batch, &owner, &target, auth_once)) }
+                        if api_key.is_some() { Err(infraternal_plugin_ssh::model::Failure::unsupported("This step needs a separate host setup request.")) }
+                        else { batch.as_ref().ok_or_else(|| infraternal_plugin_ssh::model::Failure::unsupported("Start host setup first.")).and_then(|batch| api.runner.retry_with_auth(batch, &owner, &target, auth_once)) }
                         #[cfg(not(feature = "remote"))]
-                        batch.as_ref().ok_or_else(|| infraternal_plugin_ssh::model::Failure::unsupported("Start a host batch first.")).and_then(|batch| api.runner.retry_with_auth(batch, &owner, &target, auth_once))
+                        batch.as_ref().ok_or_else(|| infraternal_plugin_ssh::model::Failure::unsupported("Start host setup first.")).and_then(|batch| api.runner.retry_with_auth(batch, &owner, &target, auth_once))
                     }
                     Request::StartFresh {target, challenge} => {
                         #[cfg(feature = "remote")]
-                        if api_key.is_some() { Err(infraternal_plugin_ssh::model::Failure::unsupported("This follow-up action needs its own scoped request.")) }
-                        else { batch.as_ref().ok_or_else(|| infraternal_plugin_ssh::model::Failure::unsupported("Start a host batch first.")).and_then(|batch| api.runner.start_fresh(batch, &owner, &target, challenge)) }
+                        if api_key.is_some() { Err(infraternal_plugin_ssh::model::Failure::unsupported("This step needs a separate host setup request.")) }
+                        else { batch.as_ref().ok_or_else(|| infraternal_plugin_ssh::model::Failure::unsupported("Start host setup first.")).and_then(|batch| api.runner.start_fresh(batch, &owner, &target, challenge)) }
                         #[cfg(not(feature = "remote"))]
-                        batch.as_ref().ok_or_else(|| infraternal_plugin_ssh::model::Failure::unsupported("Start a host batch first.")).and_then(|batch| api.runner.start_fresh(batch, &owner, &target, challenge))
+                        batch.as_ref().ok_or_else(|| infraternal_plugin_ssh::model::Failure::unsupported("Start host setup first.")).and_then(|batch| api.runner.start_fresh(batch, &owner, &target, challenge))
                     }
                     Request::ConfirmHostKey {target,challenge,fingerprint} => {
                         #[cfg(feature = "remote")]
@@ -754,16 +754,16 @@ async fn run(
                                 }
                                 Err(error)=>Err(error),
                             }
-                        } else {Err(infraternal_plugin_ssh::model::Failure::unsupported("Start a host batch first."))}
+                        } else {Err(infraternal_plugin_ssh::model::Failure::unsupported("Start host setup first."))}
                     }
                     Request::Replay { after: sequence } => {
                         #[cfg(feature = "remote")]
-                        if api_key.is_some() { Err(infraternal_plugin_ssh::model::Failure::unsupported("This follow-up action needs its own scoped request.")) }
+                        if api_key.is_some() { Err(infraternal_plugin_ssh::model::Failure::unsupported("This step needs a separate host setup request.")) }
                         else { after = sequence; Ok(()) }
                         #[cfg(not(feature = "remote"))]
                         { after = sequence; Ok(()) }
                     }
-                    Request::Start { .. } => Err(infraternal_plugin_ssh::model::Failure::unsupported("A host batch is already running.")),
+                    Request::Start { .. } => Err(infraternal_plugin_ssh::model::Failure::unsupported("Host setup is already running.")),
                 };
                 #[cfg(feature = "remote")]
                 if let Some((audit_ids, audit_time)) = api_key_audit.take() {

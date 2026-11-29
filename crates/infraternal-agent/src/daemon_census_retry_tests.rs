@@ -1,5 +1,6 @@
 //! A directory-retirement census must survive full control capacity and retry without inbound traffic [D81], #168.
 use super::*;
+use infraternal_test_support::SocketTempDir;
 use std::{
     os::unix::fs::PermissionsExt,
     sync::{
@@ -99,7 +100,12 @@ impl Channel for HeldReply {
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 }
-struct State(PathBuf);
+/// The observer key and private socket root for one census retry test. Dropping it forgets the
+/// observer and removes the root, so each test starts from a clean state.
+struct State(
+    PathBuf,
+    #[expect(dead_code, reason = "owns the private socket fixture root")] SocketTempDir,
+);
 impl Drop for State {
     fn drop(&mut self) {
         OBSERVERS.lock().unwrap().remove(&self.0);
@@ -107,18 +113,17 @@ impl Drop for State {
     }
 }
 
-// Keep the full ordered fixture visible: no request is sent after retirement.
+/// A full control lane retries the retirement census once capacity returns, and sends no request
+/// before then. Keep the full ordered fixture visible: no request is sent after retirement.
 #[tokio::test]
 async fn full_control_lane_retries_retirement_census_on_capacity_without_requests() {
-    let root = PathBuf::from(
-        std::env::var_os("INFRATERNAL_TEST_STATE_ROOT").unwrap_or_else(|| "../../target".into()),
+    let fixture = SocketTempDir::in_root(
+        crate::test_state_root(),
+        "state/sessions/00000000000000000000000000000000.sock",
     )
-    .join(format!(
-        "q{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    ));
-    let root = sessions::state(Some(root)).unwrap();
-    let _state = State(root.clone());
+    .unwrap();
+    let root = sessions::state(Some(fixture.path().join("state"))).unwrap();
+    let _state = State(root.clone(), fixture);
     let (updates, mut observed) = watch::channel(None);
     OBSERVERS.lock().unwrap().insert(root.clone(), updates);
     let mut ids = Vec::new();

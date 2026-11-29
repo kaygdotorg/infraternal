@@ -2333,6 +2333,7 @@ fn earlier_attempt_lock_diagnostic_names_machine_process_and_start_time() {
     }
 }
 
+/// Map the fixed refusal tokens to safe words without echoing unknown host text.
 #[test]
 fn earlier_attempt_refusal_names_its_cause_from_fixed_text() {
     let check = "INFRATERNAL_CHECK_V1\nLinux\nx86_64\nsystemd\n1002\nno\nyes\nyes\nno\n";
@@ -2342,12 +2343,12 @@ fn earlier_attempt_refusal_names_its_cause_from_fixed_text() {
             .unwrap_err()
             .message
     };
-    assert!(parse("entry").contains("holds a file this version does not recognize"));
-    assert!(parse("receipt").contains("older or changed format"));
+    assert!(parse("entry").contains("has a file this version does not recognize"));
+    assert!(parse("receipt").contains("recovery information is from a different version"));
     // A token this version does not know never reaches the person verbatim.
     assert_eq!(
         parse("something-new"),
-        "The earlier setup journal has an unsupported or changed format. Host provisioning left it untouched."
+        "An earlier setup on this host has saved information this version cannot safely read. No changes were made."
     );
 }
 
@@ -2868,8 +2869,8 @@ async fn duplex_check_carries_terminal_confirmation_records_larger_than_512_byte
     drop(checked);
 }
 
+/// Stop on a Mac before asking for Linux ownership or staging, and tell the person where to add it.
 #[tokio::test]
-/// The real check wrapper stops on a Darwin userland before asking for Linux ownership or staging.
 async fn duplex_check_routes_macos_to_local_enrollment() {
     let fixture = Fixture::new();
     executable(
@@ -2893,11 +2894,9 @@ async fn duplex_check_routes_macos_to_local_enrollment() {
     assert_eq!(wire["join_locally"], "macos");
     assert_eq!(wire["kind"], "unsupported");
     assert_eq!(wire["failed_step"], "connect");
-    assert!(
-        wire["message"]
-            .as_str()
-            .unwrap()
-            .contains("system check found macOS")
+    assert_eq!(
+        wire["message"],
+        "Macs must be added from their own terminal."
     );
     assert!(!fixture.base().exists());
 }

@@ -1072,9 +1072,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -1252,7 +1252,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519",
  "rand_core 0.10.1",
  "serde",
@@ -2194,6 +2194,7 @@ dependencies = [
  "infraternal-shim",
  "infraternal-sign-in",
  "infraternal-status",
+ "infraternal-test-support",
  "mimalloc",
  "nix 0.32.0",
  "openssl",
@@ -2230,6 +2231,7 @@ dependencies = [
  "infraternal-plugin-remote",
  "infraternal-protocol",
  "infraternal-shim",
+ "infraternal-test-support",
  "nix 0.32.0",
  "openssl",
  "quinn",
@@ -2271,6 +2273,15 @@ dependencies = [
  "url",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "infraternal-code-identity"
+version = "0.1.0"
+dependencies = [
+ "core-foundation",
+ "nix 0.32.0",
+ "security-framework",
 ]
 
 [[package]]
@@ -2347,19 +2358,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "infraternal-plugin-api"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "openssl",
- "serde",
- "serde_json",
- "sqlx",
- "tokio",
- "unicode-width",
-]
-
-[[package]]
 name = "infraternal-mesh-node"
 version = "0.1.0"
 dependencies = [
@@ -2377,6 +2375,19 @@ dependencies = [
  "tokio",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "infraternal-plugin-api"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "openssl",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "unicode-width",
 ]
 
 [[package]]
@@ -2407,9 +2418,11 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "infraternal-agent",
+ "infraternal-code-identity",
  "infraternal-plugin-api",
  "infraternal-plugin-remote",
  "infraternal-protocol",
+ "infraternal-test-support",
  "nix 0.32.0",
  "quinn",
  "screencapturekit",
@@ -2447,6 +2460,7 @@ dependencies = [
  "infraternal-plugin-api",
  "infraternal-plugin-relay",
  "infraternal-protocol",
+ "infraternal-test-support",
  "ipnetwork",
  "libc",
  "nix 0.32.0",
@@ -2500,6 +2514,7 @@ dependencies = [
  "ring",
  "rustls",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -2529,6 +2544,7 @@ dependencies = [
  "infraternal-plugin-api",
  "infraternal-protocol",
  "infraternal-shim",
+ "infraternal-test-support",
  "nix 0.32.0",
  "openssl",
  "quinn",
@@ -2553,6 +2569,7 @@ dependencies = [
  "infraternal-plugin-api",
  "infraternal-plugin-remote",
  "infraternal-shim",
+ "infraternal-test-support",
  "nix 0.32.0",
  "russh",
  "russh-sftp",
@@ -2599,12 +2616,14 @@ dependencies = [
  "infraternal-plugin-canvas",
  "infraternal-plugin-desktop",
  "infraternal-plugin-mesh",
+ "infraternal-plugin-relay",
  "infraternal-plugin-release",
  "infraternal-plugin-remote",
  "infraternal-plugin-ssh",
  "infraternal-protocol",
  "infraternal-shim",
  "infraternal-sign-in",
+ "infraternal-test-support",
  "nix 0.32.0",
  "openssl",
  "qrcodegen",
@@ -2646,11 +2665,11 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "clap",
- "core-foundation",
+ "infraternal-code-identity",
+ "infraternal-test-support",
  "libghostty-vt",
  "nix 0.32.0",
  "openssl",
- "security-framework",
  "tokio",
  "vt100",
  "vte",
@@ -2661,8 +2680,10 @@ name = "infraternal-sign-in"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "bip39",
  "serde",
  "serde_json",
+ "sha2",
  "url",
  "uuid",
  "zeroize",
@@ -2673,6 +2694,7 @@ name = "infraternal-status"
 version = "0.1.0"
 dependencies = [
  "infraternal-mesh",
+ "infraternal-plugin-api",
  "infraternal-shim",
  "nix 0.32.0",
  "serde",
@@ -2683,17 +2705,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "infraternal-test-support"
+version = "0.1.0"
+
+[[package]]
 name = "infraternal-tunnel-ffi"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "infraternal-link",
  "infraternal-mesh-node",
+ "infraternal-plugin-api",
+ "infraternal-protocol",
+ "openssl",
  "quinn",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "uniffi",
  "uuid",
 ]
@@ -3951,7 +3981,7 @@ dependencies = [
  "cipher 0.5.2",
  "crypto-bigint",
  "ctr",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "data-encoding",
  "delegate",
  "der",

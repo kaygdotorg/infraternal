@@ -24,7 +24,7 @@ export function shapeStreamWindow(cx: Ctx, rec: WinRec, inner: HTMLElement, aspe
   if (shaping.has(rec) || inner.clientWidth < 2 || inner.clientHeight < 2) return false;
   const z = cx.camera.cam.z;
   const host = resizeHost(cx, rec);
-  const start = host.begin();
+  const start = host.begin("e");
   // A height set by an earlier shape may still be easing: its target is the written style, not the animated layout.
   const written = Number.parseFloat(root.style.height);
   // Grow only into the room the person can see right of the window's left edge: a wider shape lowers the height

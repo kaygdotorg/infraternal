@@ -177,6 +177,7 @@ async fn scoped_api_key_can_open_the_bootstrap_action_stream_without_a_cookie_or
 }
 
 #[cfg(feature = "remote")]
+/// Audit each invalid setup action through the shared API-key rate limit.
 #[tokio::test]
 async fn each_bootstrap_action_message_uses_the_shared_api_key_rate_limit() {
     let (auth, owner, _, _, address, server, pool, _) = fixture(false).await;
@@ -212,7 +213,7 @@ async fn each_bootstrap_action_message_uses_the_shared_api_key_rate_limit() {
             .unwrap()
             .unwrap();
         let event: serde_json::Value = serde_json::from_str(response.to_text().unwrap()).unwrap();
-        assert_eq!(event["error"], "invalid bootstrap request");
+        assert_eq!(event["error"], "invalid host setup request");
     }
 
     socket

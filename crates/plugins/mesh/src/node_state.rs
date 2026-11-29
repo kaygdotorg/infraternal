@@ -78,25 +78,10 @@ pub struct Store {
     route_body: Mutex<Vec<u8>>,
 }
 
-/// Marks the private rotation-secret file format, version 1.
-const ROTATION_MAGIC: &[u8; 8] = b"IMKEYV1\0";
-/// Exact size of that file: magic, phase, sequence, operation ID, predecessor identity and
-/// candidate private key.
-const ROTATION_FIXED_BYTES: usize = 8 + 1 + 8 + 36 + 32 + 32;
 /// Stable private lock file used to serialize short updates from independent stores.
 const STORE_WRITE_LOCK: &str = ".mesh-store-write.lock";
-
-/// A canonical hyphenated UUID text, the only operation ID the secret file accepts.
-fn valid_operation_id(value: &str) -> bool {
-    value.len() == 36
-        && value.bytes().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                byte == b'-'
-            } else {
-                byte.is_ascii_hexdigit()
-            }
-        })
-}
+/// Keep the same staging suffix for compatibility with existing private journals.
+const ROTATION_TEMP_SUFFIX: &str = "49.new";
 
 /// Holds a live-store directory lease and one serialized update lock.
 struct MeshStoreWriteGuard {
@@ -632,53 +617,20 @@ impl Store {
             || metadata.uid() != nix::unistd::Uid::effective().as_raw()
             || metadata.nlink() != 1
             || metadata.mode() & 0o777 != 0o600
-            || metadata.len() != u64::try_from(ROTATION_FIXED_BYTES).unwrap_or(u64::MAX)
+            || metadata.len() != u64::try_from(RotationSecret::RECORD_BYTES).unwrap_or(u64::MAX)
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(ROTATION_FIXED_BYTES));
+        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(RotationSecret::RECORD_BYTES));
         file.read_to_end(&mut bytes)?;
-        if bytes.len() != ROTATION_FIXED_BYTES || &bytes[..8] != ROTATION_MAGIC {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let phase = bytes[8];
-        let sequence = u64::from_le_bytes(
-            bytes[9..17]
-                .try_into()
-                .map_err(|_| io::ErrorKind::InvalidData)?,
-        );
-        let operation_id = std::str::from_utf8(&bytes[17..53])
-            .map_err(|_| io::ErrorKind::InvalidData)?
-            .to_owned();
-        if phase > 2 || sequence == 0 || !valid_operation_id(&operation_id) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let previous = bytes[53..85]
-            .try_into()
-            .map_err(|_| io::ErrorKind::InvalidData)?;
-        let candidate = bytes[85..117]
-            .try_into()
-            .map_err(|_| io::ErrorKind::InvalidData)?;
-        Ok(Some(RotationSecret {
-            operation_id,
-            sequence,
-            previous,
-            candidate,
-            commit_requested: phase >= 1,
-            completed: phase == 2,
-        }))
+        RotationSecret::decode_record(&bytes).map(Some)
     }
     /// Durably replace pending keys or a finished marker before the server publishes a candidate.
     /// # Errors
     /// Refuses malformed state, unsafe paths or failed fsync/rename.
     pub(crate) fn save_rotation_secret(&self, state: &RotationSecret) -> io::Result<()> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        if state.sequence == 0
-            || !valid_operation_id(&state.operation_id)
-            || (state.completed && !state.commit_requested)
-        {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+        let bytes = state.encode_record()?;
         let parent = self
             .rotation_path
             .parent()
@@ -692,26 +644,14 @@ impl Store {
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(ROTATION_FIXED_BYTES));
-        bytes.extend_from_slice(ROTATION_MAGIC);
-        bytes.push(if state.completed {
-            2
-        } else {
-            u8::from(state.commit_requested)
-        });
-        bytes.extend_from_slice(&state.sequence.to_le_bytes());
-        bytes.extend_from_slice(state.operation_id.as_bytes());
-        bytes.extend_from_slice(&state.previous);
-        bytes.extend_from_slice(&state.candidate);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_nanos();
         let temporary = self.rotation_path.with_extension(format!(
-            "{}.{}.{}.new",
+            "{}.{}.{ROTATION_TEMP_SUFFIX}",
             std::process::id(),
-            nonce,
-            ROTATION_MAGIC[6]
+            nonce
         ));
         // Keep the stable writer lock through cleanup and replacement so a concurrent writer
         // never sweeps another process's live journal temporary.

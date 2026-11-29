@@ -15,7 +15,7 @@ const SIZES = [
 ] as const;
 
 /** Adds admitted hosts to the page's host list, as the server's `remote.host.list` would answer them. */
-async function admitHosts(page: Page, hosts: Array<{ id: string; name: string; online: boolean }>): Promise<() => number> {
+async function admitHosts(page: Page, hosts: Array<{ id: string; name: string; online: boolean; os?: string; user?: string }>): Promise<() => number> {
   let reads = 0;
   await page.routeWebSocket(/\/v1\/ws(?:\?|$)/, (socket) => {
     const server = socket.connectToServer();
@@ -58,14 +58,16 @@ for (const size of SIZES) {
       const reads = await admitHosts(page, [
         { id: "11111111-2222-3333-4444-555555555551", name: "review-online-host", online: true },
         { id: "11111111-2222-3333-4444-555555555552", name: "review-offline-host", online: false },
+        { id: "11111111-2222-3333-4444-555555555553", name: "review-mac-host", user: "review", os: "macOS", online: true },
       ]);
       await page.goto("/?mock=1&proto=product&fresh=1&bg=none");
       await expect.poll(reads, { timeout: 20_000 }).toBeGreaterThan(0);
       await page.keyboard.press("Control+Shift+K");
       await expect(page.locator("#palette")).toBeVisible();
       await expect(page.getByRole("option").filter({ hasText: "Open shell on review-offline-host" })).toHaveCount(1);
+      await expect(page.getByRole("option").filter({ hasText: "Open shell on review-mac-host" })).toHaveCount(1);
       const everyHost = await shellRows(page).count();
-      expect(everyHost, "the whole palette lists the mock host and both admitted hosts").toBeGreaterThanOrEqual(3);
+      expect(everyHost, "the whole palette lists the mock host and every admitted host, including macOS").toBeGreaterThanOrEqual(4);
       await page.keyboard.press("Escape");
       await expect(page.locator("#palette")).toBeHidden();
 
@@ -76,9 +78,11 @@ for (const size of SIZES) {
       for (const label of labels) expect(label, `a scoped row: ${label}`).toMatch(/Open shell on /);
       await expect(page.getByRole("option").filter({ hasText: "Open shell on review-offline-host" })).toBeVisible();
       await expect(page.getByRole("option").filter({ hasText: "Open shell on review-online-host" })).toBeVisible();
-      // The palette is still a palette: typing narrows the scoped rows, and choosing one opens that host's shell.
-      await page.locator("#palette-input").fill("online");
+      await expect(page.getByRole("option").filter({ hasText: "Open shell on review-mac-host" })).toBeVisible();
+      // The palette is still a palette: typing narrows the scoped rows, and choosing the Mac opens its shell.
+      await page.locator("#palette-input").fill("mac");
       await expect(options(page)).toHaveCount(1);
+      await expect(options(page).first()).toContainText("Open shell on review-mac-host");
       const before = await page.locator("[data-view='console'] .ui-window").count();
       await options(page).first().click();
       await expect(page.locator("#palette")).toBeHidden();

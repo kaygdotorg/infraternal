@@ -1,6 +1,6 @@
 //! Exercise Community invite transactions with the existing software passkey fixture.
 use super::*;
-use crate::auth::{devices::require_join_approver, people::Role};
+use crate::auth::{device_approval::can_approve_devices, people::Role};
 
 /// Read the public token as an invitee would, from the fragment rather than the URL path.
 fn invite_secret(link: &Value) -> &str {
@@ -396,24 +396,31 @@ async fn people_only_admins_can_approve_devices() {
     let person = Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,'asha',0,'x','asha','Asha')")
         .bind(&person).execute(&f.auth.pool).await.unwrap();
-    assert!(matches!(
-        require_join_approver(&f.auth.pool, &person, Some("device")).await,
-        Err(Error::Denied)
-    ));
-    require_join_approver(&f.auth.pool, &person, Some("user"))
-        .await
-        .unwrap();
-    require_join_approver(&f.auth.pool, &f.user, Some("device"))
-        .await
-        .unwrap();
+    assert!(
+        !can_approve_devices(&f.auth.pool, &person, Some("device"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        can_approve_devices(&f.auth.pool, &person, Some("user"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        can_approve_devices(&f.auth.pool, &f.user, Some("device"))
+            .await
+            .unwrap()
+    );
     sqlx::query("UPDATE users SET admin=1 WHERE id=?")
         .bind(&person)
         .execute(&f.auth.pool)
         .await
         .unwrap();
-    require_join_approver(&f.auth.pool, &person, Some("device"))
-        .await
-        .unwrap();
+    assert!(
+        can_approve_devices(&f.auth.pool, &person, Some("device"))
+            .await
+            .unwrap()
+    );
 }
 
 /// A scoped key can request an invite, but only the exact browser tap produces a receipt.

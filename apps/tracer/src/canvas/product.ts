@@ -259,6 +259,16 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     }).catch(() => undefined);
   }, 1000);
   const disposeAccessLeft = (): void => { accessLeftDisposed = true; accessLeft?.dispose(); };
+  // Phones and tablets waiting to be approved (#580), as Inbox lines. Like the reports above, the server refuses anyone
+  // who may not approve them, which ends the asking.
+  let waiting: import("./devices-waiting.on-demand").DevicesWaitingInbox | undefined;
+  let waitingDisposed = false;
+  whenIdle(() => {
+    void onDemand(() => import("./devices-waiting.on-demand")).then((module) => {
+      if (!waitingDisposed) waiting = module.createDevicesWaitingInbox(core, module.serverDevicesWaiting());
+    }).catch(() => undefined);
+  }, 1000);
+  const disposeWaiting = (): void => { waitingDisposed = true; waiting?.dispose(); };
   let welcomedOnce = false;
   const offAuthorityWelcome = connection.onWelcome(() => {
     // A restart can lock the CA while this page retains its old unlocked state.
@@ -284,7 +294,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   /** Ends the takeover toast and its listeners (both teardown paths). */
   const disposeTakeover = (): void => { offTakeoverWelcome(); document.removeEventListener("visibilitychange", onTakeoverVisibility); takeover.dispose(); };
   if (options.isCurrent?.() === false) {
-    disposed = true; disposeTakeover(); offPending?.(); pendingWatch.dispose(); pendingNotice.dispose(); store.dispose?.(); offRoundTrip(); offSessionInventory(); offAuthorityWelcome(); authority.dispose(); disposeAccessLeft(); addHost.dispose(); inventory.dispose(); sessions.dispose(); pool.dispose(); connection.dispose();
+    disposed = true; disposeTakeover(); offPending?.(); pendingWatch.dispose(); pendingNotice.dispose(); store.dispose?.(); offRoundTrip(); offSessionInventory(); offAuthorityWelcome(); authority.dispose(); disposeAccessLeft(); disposeWaiting(); addHost.dispose(); inventory.dispose(); sessions.dispose(); pool.dispose(); connection.dispose();
     throw Error("The signed-in screen changed while layout was loading.");
   }
   // Positions the person pinned in the Mesh graph come back from the canvas document (D180).
@@ -515,6 +525,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
       offAuthorityWelcome();
       authority.dispose();
       disposeAccessLeft();
+      disposeWaiting();
       startupHints.dispose();
       offMeshView();
       offRoutes();

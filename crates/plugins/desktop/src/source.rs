@@ -63,6 +63,13 @@ pub(super) struct Metadata {
     /// Why `gone` latched: 0 not yet, 1 the window is gone (the default), 2 the person at the Mac changed.
     /// Only read once `gone` is set; set it with [`Metadata::latch_gone`].
     pub(super) gone_reason: std::sync::atomic::AtomicU8,
+    /// Permission reported by the native companion when it could not capture: 1 for Screen
+    /// Recording. Sticky until this session stops, because without it there is no picture.
+    pub(super) missing_permission: std::sync::atomic::AtomicU8,
+    /// The native companion refused remote input for want of Accessibility. Not sticky (#615):
+    /// the picture goes on, re-preparing and reconnecting never see it, and a later accepted
+    /// input or the live helper's status saying Accessibility is allowed clears it.
+    pub(super) input_refused: AtomicBool,
     /// The console uid whose screen this session first showed, for a root
     /// agent's cross-user helper; 0 until then (root is never a console
     /// user). See [`Metadata::bind_console`].
@@ -77,6 +84,8 @@ impl Metadata {
             sequence: AtomicU64::new(sequence),
             gone: AtomicBool::new(false),
             gone_reason: std::sync::atomic::AtomicU8::new(0),
+            missing_permission: std::sync::atomic::AtomicU8::new(0),
+            input_refused: AtomicBool::new(false),
             console: AtomicU32::new(0),
         }
     }
@@ -132,6 +141,38 @@ impl Metadata {
         } else {
             EndReason::WindowClosed
         }
+    }
+    /// Remembers a permission refusal reported by the native companion. Screen Recording is
+    /// latched for good, so the server ends the failed stream cleanly instead of reopening a lane
+    /// every 200 ms. Accessibility only refuses input, so it is noted as [`Self::input_refused`]
+    /// and never ends the stream (#615).
+    pub(super) fn latch_missing_permission(&self, permission: &str) {
+        match permission {
+            "screen_recording" => {
+                let _ = self.missing_permission.compare_exchange(
+                    0,
+                    1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            "accessibility" => self.input_refused.store(true, Ordering::Release),
+            _ => {}
+        }
+    }
+    /// Returns the stable wire name of the permission that prevents capture, if any. Only Screen
+    /// Recording prevents capture; a refused input is [`Self::input_refused`].
+    pub(super) fn missing_permission(&self) -> Option<&'static str> {
+        (self.missing_permission.load(Ordering::Acquire) == 1).then_some("screen_recording")
+    }
+    /// Whether the last word on remote input was a refusal for want of Accessibility.
+    pub(super) fn input_refused(&self) -> bool {
+        self.input_refused.load(Ordering::Acquire)
+    }
+    /// Forgets an input refusal: an input was accepted, or the live helper reports that
+    /// Accessibility is allowed now.
+    pub(super) fn clear_input_refusal(&self) {
+        self.input_refused.store(false, Ordering::Release);
     }
 }
 /// A session that has been prepared by the server.
@@ -311,6 +352,11 @@ impl SourceBridge {
     /// Creates a disabled bridge. `runtime` is the base directory for helper
     /// sockets, `executable` is the helper binary, and `limit` caps prepared
     /// sessions (never more than the lane definition's maximum streams).
+    ///
+    /// Each helper is bound to this process and proves it with a one-time
+    /// token (#615); no code-signature check is made, so this is for test
+    /// fixtures and unsigned builds. A signed macOS agent uses
+    /// [`Self::new_verified`].
     #[must_use]
     pub fn new(runtime: PathBuf, executable: PathBuf, limit: usize) -> Self {
         Self::build(
@@ -318,6 +364,27 @@ impl SourceBridge {
                 runtime,
                 executable,
                 cross_user: None,
+                verify_helper: None,
+            },
+            limit,
+        )
+    }
+    /// A disabled same-user bridge that also checks each helper's code
+    /// signature with `verify` before reading its token (#615), as the root
+    /// path does for the console user's helper.
+    #[must_use]
+    pub fn new_verified(
+        runtime: PathBuf,
+        executable: PathBuf,
+        limit: usize,
+        verify: crate::cross_user::VerifyPeer,
+    ) -> Self {
+        Self::build(
+            Config {
+                runtime,
+                executable,
+                cross_user: None,
+                verify_helper: Some(verify),
             },
             limit,
         )
@@ -356,6 +423,7 @@ impl SourceBridge {
                 runtime,
                 executable,
                 cross_user: Some(cross_user),
+                verify_helper: None,
             },
             limit,
         )
@@ -427,6 +495,13 @@ impl SourceBridge {
             return Ok(
                 json!({"session_id":id,"state":"gone","reason":prepared.metadata.gone_reason().helper_word()}),
             );
+        }
+        if let Some(permission) = prepared.metadata.missing_permission() {
+            return Ok(json!({
+                "session_id": id,
+                "state": "permission_missing",
+                "permission": permission
+            }));
         }
         if passive_geometry {
             prepared
@@ -600,13 +675,30 @@ impl SourceBridge {
     }
     /// Reads the capture clock. Asks the running worker of session `id` (or any
     /// running one when no id is given); if none is running, asks a short-lived
-    /// helper instead.
+    /// helper instead. A latched Screen Recording refusal is returned directly.
+    ///
+    /// An input refused for want of Accessibility (#615) is re-checked against the
+    /// live helper: its status reports `input.accessibility` without a prompt, and a
+    /// grant made since clears the refusal, so the open window takes control again
+    /// without a new stream. While the helper still says no, or no worker is
+    /// running, the named refusal is returned so the view-only window can explain it.
     async fn clock(&self, id: Option<Uuid>) -> Result<Value, PluginError> {
-        let sender = {
+        let refused =
+            |permission: &str| json!({"state": "permission_missing", "permission": permission});
+        let (sender, input_refused) = {
             let state = self.0.state.lock().map_err(|_| PluginError::Rejected)?;
             if !state.enabled {
                 return Err(PluginError::Rejected);
             }
+            let prepared = id.and_then(|id| state.prepared.get(&id));
+            if let Some(permission) =
+                prepared.and_then(|prepared| prepared.metadata.missing_permission())
+            {
+                return Ok(refused(permission));
+            }
+            let input_refused = prepared
+                .filter(|prepared| prepared.metadata.input_refused())
+                .map(|prepared| Arc::clone(&prepared.metadata));
             let sender_for = |record: &Prepared| {
                 record
                     .worker
@@ -619,16 +711,15 @@ impl SourceBridge {
                             .map(|sender| (worker.clone(), sender))
                     })
             };
-            match id {
-                Some(id) => Some(
-                    state
-                        .prepared
-                        .get(&id)
-                        .and_then(sender_for)
-                        .ok_or(PluginError::Rejected)?,
-                ),
+            let sender = match id {
+                Some(_) => match prepared.and_then(sender_for) {
+                    Some(sender) => Some(sender),
+                    None if input_refused.is_some() => return Ok(refused("accessibility")),
+                    None => return Err(PluginError::Rejected),
+                },
                 None => state.prepared.values().find_map(sender_for),
-            }
+            };
+            (sender, input_refused)
         };
         let Some((worker, sender)) = sender else {
             return self.idle_request(Kind::Status, b"{}".to_vec()).await;
@@ -641,13 +732,21 @@ impl SourceBridge {
             })
             .await
             .map_err(|_| PluginError::Rejected)?;
-        if let Ok(reply) = result.await {
-            reply
-        } else {
+        let Ok(reply) = result.await else {
             // A closed reply means the pump is retiring. Report failure only
             // after native cleanup joins, so callers cannot outlive the helper.
             worker.retire().await?;
-            Err(PluginError::Rejected)
+            return Err(PluginError::Rejected);
+        };
+        let Some(metadata) = input_refused else {
+            return reply;
+        };
+        let value = reply?;
+        if value["input"]["accessibility"] == true {
+            metadata.clear_input_refusal();
+            Ok(value)
+        } else {
+            Ok(refused("accessibility"))
         }
     }
     /// Decodes and runs one `desktop.*` source action, returning its JSON result.

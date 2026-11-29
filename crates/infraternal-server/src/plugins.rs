@@ -136,6 +136,51 @@ pub enum PluginError {
     Storage,
 }
 impl PluginRuntime {
+    /// Find the enabled mesh lifecycle entry without attaching a host.
+    #[cfg(feature = "remote")]
+    pub(crate) fn device_mesh_available(&self) -> bool {
+        self.device_mesh_entry().is_some()
+    }
+
+    /// Run only the mesh worker and stop it on a disable or epoch change.
+    #[cfg(feature = "remote")]
+    pub(crate) async fn run_device_mesh(
+        &self,
+        channel: Arc<dyn infraternal_plugin_api::node_channel::NodeChannel>,
+    ) {
+        let mut changed = self.inner.changed.subscribe();
+        let Some(entry) = self.device_mesh_entry() else {
+            return;
+        };
+        let epoch = entry.epoch.load(Ordering::Acquire);
+        let Some(work) = entry.plugin.node_connected(channel) else {
+            return;
+        };
+        let disabled = async {
+            loop {
+                if !entry.enabled.load(Ordering::Acquire)
+                    || entry.epoch.load(Ordering::Acquire) != epoch
+                    || changed.changed().await.is_err()
+                {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = disabled => {}
+            () = work => {}
+        }
+    }
+
+    /// Device links can run exactly one plugin, with the current enable flag.
+    #[cfg(feature = "remote")]
+    fn device_mesh_entry(&self) -> Option<&Arc<Entry>> {
+        self.inner.entries.iter().find(|entry| {
+            entry.plugin.descriptor().id == "mesh" && entry.enabled.load(Ordering::Acquire)
+        })
+    }
+
     /// Wake enabled plugins after a durable authority edit, without retaining disabled work.
     pub async fn authority_changed(&self) {
         for entry in &self.inner.entries {

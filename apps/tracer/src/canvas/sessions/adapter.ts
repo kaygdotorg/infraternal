@@ -81,6 +81,14 @@ export interface HostEntry {
   /** The person's login on the host, for the pill. */
   user?: string;
   os?: HostPlatform;
+  /** Raw OS string from the server when `os` is `"unknown"`, so palette rows can still name the OS (#628). */
+  osLabel?: string;
+  /** How the infraternal agent runs on this host: per-user (`rootless`) or system-wide (`rootful`) (#628). */
+  mode?: "rootless" | "rootful";
+  /** Unix timestamp (seconds) when this host enrollment was added on the server (#628). */
+  addedAt?: number;
+  /** Unix timestamp (seconds) when the server last recorded session activity on this host (#628). */
+  lastSeen?: number;
   /** Last server-observed infraternal agent connectivity; offline hosts remain available in inventory. */
   online?: boolean;
   /** Pending denial stays visible; expired cleanup credentials can never deliver it. */

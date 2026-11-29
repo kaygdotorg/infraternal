@@ -70,6 +70,7 @@ export async function reconcile(cx: Ctx, read: () => SharedPaint, resolve: (targ
         if (relabel || retargeted) rec.card.setTitle(windowTitle(rec.model));
       }
     }
+    grouped.preserveHalf?.(c, columns);
     // Bindings keep the original model object. Columns must share it so asynchronous reference
     // completion reaches the next document instead of reopening the same shell on every paint.
     for (const col of columns) col.wins = col.wins.map((model) => c.wins.get(model.id)?.model ?? model);

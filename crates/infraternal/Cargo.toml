@@ -83,6 +83,8 @@ plugin-mesh = ["dep:infraternal-mesh", "dep:infraternal-plugin-mesh", "infratern
 plugin-proxy = ["dep:infraternal-plugin-proxy", "plugin-agent", "infraternal-agent/proxy", "infraternal-server?/proxy"]
 # Preserve the production feature name without enabling a server role.
 mesh = ["plugin-mesh"]
+# Enable the disposable public HTTPS origin used by the isolated NAT matrix.
+mesh-transport-proof = ["remote", "plugin-mesh", "infraternal-plugin-mesh/test-support"]
 ee = ["infraternal-server?/ee", "infraternal-agent?/ee"]
 plugin-host-facts = ["plugin-agent", "dep:infraternal-plugin-host-facts", "infraternal-agent/plugin-host-facts"]
 plugin-relay = ["dep:infraternal-plugin-relay"]
@@ -96,6 +98,7 @@ placeholders = ["infraternal-plugin-api/placeholders"]
 workspace = true
 
 [dev-dependencies]
+infraternal-test-support.workspace = true
 nix.workspace = true
 tokio.workspace = true
 vt100.workspace = true

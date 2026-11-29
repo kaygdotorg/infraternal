@@ -16,9 +16,9 @@
  */
 import { describe, expect, test } from "bun:test";
 import { ADAPT_LIMIT, ANY_BACKDROP, GLASS_CEILING, MAX_DRIFT, composite, hexToRgb, luminanceOf, ratioOf, surfaceOver, type GlassFills, type Rgb } from "./glass-contrast";
-import { hexToOklab } from "./color";
+import { contrastRatio, hexToOklab } from "./color";
 import { THEMED_COVERAGE, glassFills, glassFloor, glassFor, glassRoles, glassSeen, themedBackdrop } from "./glass-rules.on-demand";
-import { CARD_LEVELS, THEMES, glassTint, levelName, levelOpacity } from "./themes";
+import { CARD_LEVELS, THEMES, dangerFill, glassTint, levelName, levelOpacity } from "./themes";
 import { SOLID_HYSTERESIS, solveFor } from "./glass-adapt.on-demand";
 
 /** The line every text role must reach (D365). */
@@ -117,6 +117,23 @@ describe("glass text reaches 4.5:1 over worst-case backdrops (D365)", () => {
     const ink = THEMES.ink!;
     expect(glassFor(ink, 4, { dark: grey(0), light: grey(40) }).alpha).toBeLessThan(glassFloor(ink, 4).alpha);
     expect(ANY_BACKDROP.light[0]).toBe(255);
+  });
+});
+
+/**
+ * The destructive button (TASTE §4, #644): an opaque red with a white label, so its contrast does not depend on the glass or
+ * the picture behind it, only on the fill. The fill must stay the theme's red and must not be a colour the glass rules move.
+ */
+describe("the destructive button's white label reaches 4.5:1 in every theme", () => {
+  for (const [id, theme] of Object.entries(THEMES)) test(id, () => {
+    const fill = dangerFill(theme);
+    expect(contrastRatio("#ffffff", fill), `${id}: white on ${fill}`).toBeGreaterThanOrEqual(LINE);
+    // A theme whose own red already carries white keeps it exactly; the others only get deeper, never lighter.
+    if (contrastRatio("#ffffff", theme.ansi[1]) >= 4.6) expect(fill).toBe(theme.ansi[1]);
+    else expect(luminanceOf(hexToRgb(fill))).toBeLessThan(luminanceOf(hexToRgb(theme.ansi[1])));
+    // Still a red: red stays the strongest channel.
+    const [r, g, b] = hexToRgb(fill);
+    expect(r, `${id}: ${fill} is red`).toBeGreaterThan(Math.max(g, b));
   });
 });
 

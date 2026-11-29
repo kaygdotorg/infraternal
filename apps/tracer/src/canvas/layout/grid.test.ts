@@ -215,3 +215,17 @@ test("closing a window of a row group leaves its row as it was, the others do no
   expect(bandOf(after, "a1")).toBe(0);
   expect(bandOf(after, "b0")).toBe(1);
 });
+
+test("nested right splits restore the full column width as each half closes (#641)", () => {
+  const first = splitRight([{ id: "c1", w: W, wins: [{ id: "A" }] }], "A", { id: "B", colId: "c2", pair: "p1" }, GAP);
+  const second = splitRight(first, "B", { id: "C", colId: "c3", pair: "p2" }, GAP);
+  expect(second.map((c) => c.half)).toEqual(["p1", "p1 p2", "p1 p2"]);
+  const afterC = removeWin(second, "C", GAP);
+  expect(afterC.length).toBe(2);
+  expect(afterC.map((c) => c.half)).toEqual(["p1", "p1"]);
+  expect(afterC[0]!.w + GAP + afterC[1]!.w).toBe(W);
+  const afterB = removeWin(afterC, "B", GAP);
+  expect(afterB.length).toBe(1);
+  expect(afterB[0]!.w).toBe(W);
+  expect(afterB[0]!.half).toBeUndefined();
+});

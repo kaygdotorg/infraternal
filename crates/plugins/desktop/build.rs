@@ -17,6 +17,7 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=native");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
+    println!("cargo:rerun-if-env-changed=INFRATERNAL_DESKTOP_STDIO_COMPANION");
     if env::var_os("CARGO_FEATURE_DESKTOP").is_none()
         || env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
         || env::var_os("DOCS_RS").is_some()
@@ -55,7 +56,21 @@ fn main() {
     } else {
         "arm64"
     };
-    let status = Command::new("swiftc")
+    // The shipping companion talks only over its checked socket. Unit tests on a Mac drive it over
+    // standard input and output, which checks no caller, so that mode (and the unchecked
+    // `--capture-still` diagnostic) is compiled in only when this variable asks for the test build
+    // (#615, J1413). A release build refuses it (below), and the release scripts unset it.
+    let stdio_test_build = env::var_os("INFRATERNAL_DESKTOP_STDIO_COMPANION").is_some();
+    // A release build never carries the test modes, whatever the environment says (#615, J1421).
+    assert!(
+        !(stdio_test_build && env::var("PROFILE").as_deref() == Ok("release")),
+        "INFRATERNAL_DESKTOP_STDIO_COMPANION is for test builds only; unset it for a release build."
+    );
+    let mut swiftc = Command::new("swiftc");
+    if stdio_test_build {
+        swiftc.args(["-D", "INFRATERNAL_STDIO_COMPANION"]);
+    }
+    let status = swiftc
         .args([
             "-target",
             &format!("{arch}-apple-macos14.2"),
@@ -63,6 +78,7 @@ fn main() {
             "-whole-module-optimization",
             "native/ResponsibleLaunch.swift",
             "native/Permissions.swift",
+            "native/PeerIdentity.swift",
             "native/CaptureState.swift",
             "native/FrameDamage.swift",
             "native/FramePixels.swift",

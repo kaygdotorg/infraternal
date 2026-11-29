@@ -139,6 +139,10 @@ export interface JoinApprovalReview {
   /** `device` is a phone or tablet: it joins the mesh and never runs the infraternal agent. */
   mode: "system" | "user" | "device";
   keyFingerprint: string;
+  /** The three words a phone or tablet shows while it waits; set for `device`. */
+  matchWords?: string[];
+  /** The account the phone or tablet would join; set for `device`. */
+  account?: string;
 }
 
 export type ApprovalReview = DeviceApprovalReview | JoinApprovalReview;
@@ -148,6 +152,22 @@ export type ApprovalReview = DeviceApprovalReview | JoinApprovalReview;
 export function isDeviceUserCode(code: string): boolean {
   return /^[A-Za-z0-9_-]{16}$/.test(code);
 }
+
+/**
+ * Whether `name` has the shape of what it claims to be: a user code, or (`listed`) an entry of the list of waiting
+ * devices, which is a 32-byte digest in unpadded base64url.
+ */
+export function isApprovalName(name: string, listed = false): boolean {
+  return listed ? /^[A-Za-z0-9_-]{43}$/.test(name) : isDeviceUserCode(name);
+}
+
+/** How a request body names its request: the server takes a code or a waiting-list entry, never both. */
+function approvalName(name: string, listed: boolean): { code: string } | { request: string } {
+  return listed ? { request: name } : { code: name };
+}
+
+/** One of the words a waiting phone shows: short lower-case letters from the server's word list. */
+const MATCH_WORD = /^[a-z]{3,8}$/;
 
 /**
  * A name a person will read: non-empty, bounded, and free of control and format characters. Format characters (bidi
@@ -165,16 +185,18 @@ function isHostName(value: unknown): value is string {
 /**
  * Reads what the code asks for; the browser session is required by the server. The link form decides which answer is
  * acceptable (`expected`): a sign-in link only opens a sign-in review and a join link only a join review, so a link
- * cannot dress one request up as the other.
+ * cannot dress one request up as the other. `listed` says `code` is a waiting-list entry (see {@link isApprovalName}),
+ * which only ever opens a phone's or tablet's request.
  */
 export async function inspectDeviceApproval(code: string, expected: "sign_in"): Promise<DeviceApprovalReview>;
-export async function inspectDeviceApproval(code: string, expected: "join_machine"): Promise<JoinApprovalReview>;
+/** A join review, named by a code or, with `listed`, by a waiting-list entry. */
+export async function inspectDeviceApproval(code: string, expected: "join_machine", listed?: boolean): Promise<JoinApprovalReview>;
 /** The implementation of the two overloads above: one inspection, checked against the kind the link expects. */
-export async function inspectDeviceApproval(code: string, expected: ApprovalReview["kind"] = "sign_in"): Promise<ApprovalReview> {
-  if (!isDeviceUserCode(code)) throw invalidDeviceApprovalLink(expected);
-  let review: { kind?: unknown; device?: unknown; scopes?: unknown; lifetime_seconds?: unknown; hostname?: unknown; mode?: unknown; key_fingerprint?: unknown };
+export async function inspectDeviceApproval(code: string, expected: ApprovalReview["kind"] = "sign_in", listed = false): Promise<ApprovalReview> {
+  if (!isApprovalName(code, listed)) throw invalidDeviceApprovalLink(expected);
+  let review: { kind?: unknown; device?: unknown; scopes?: unknown; lifetime_seconds?: unknown; hostname?: unknown; mode?: unknown; key_fingerprint?: unknown; match_words?: unknown; account?: unknown };
   try {
-    review = await post("device-inspect", { code });
+    review = await post("device-inspect", approvalName(code, listed));
   } catch (error: unknown) {
     throw deviceApprovalError(error, expected);
   }
@@ -182,11 +204,18 @@ export async function inspectDeviceApproval(code: string, expected: ApprovalRevi
     if (review?.kind === "join_machine"
       && isHostName(review.hostname)
       && (review.mode === "system" || review.mode === "user" || review.mode === "device")
+      && (!listed || review.mode === "device")
       && typeof review.key_fingerprint === "string"
       && FINGERPRINT.test(review.key_fingerprint)) {
-      return { kind: "join_machine", hostname: review.hostname, mode: review.mode, keyFingerprint: review.key_fingerprint };
+      const facts = { kind: "join_machine", hostname: review.hostname, mode: review.mode, keyFingerprint: review.key_fingerprint } as const;
+      if (facts.mode !== "device") return facts;
+      // A phone is approved by its words, so a review without all three, or without the account, is no review.
+      const words = review.match_words;
+      if (Array.isArray(words) && words.length === 3 && words.every((word) => typeof word === "string" && MATCH_WORD.test(word)) && isShownName(review.account)) {
+        return { ...facts, matchWords: [...words] as string[], account: review.account };
+      }
     }
-    throw new AuthError("Couldn't review the request to add this machine. Check that the server is up to date, then run infraternal up again.");
+    throw new AuthError("Couldn't review the request to add this machine. Check that the server is up to date, then start the join again.");
   }
   const scopes = review?.scopes;
   if ((review?.kind !== undefined && review.kind !== "sign_in")
@@ -212,14 +241,14 @@ const FINGERPRINT = /^SHA256:[A-Za-z0-9+/]{43}$/;
  * Approves from a user action with a passkey tap for this request alone: the server binds the ceremony to this code
  * and this session, so no earlier login can approve a CLI sign-in or a machine join (#263, J134 P3-2, J145 P3-3).
  */
-export async function approveDeviceApproval(code: string, kind: ApprovalReview["kind"] = "sign_in"): Promise<void> {
-  if (!isDeviceUserCode(code)) throw invalidDeviceApprovalLink(kind);
+export async function approveDeviceApproval(code: string, kind: ApprovalReview["kind"] = "sign_in", listed = false): Promise<void> {
+  if (!isApprovalName(code, listed)) throw invalidDeviceApprovalLink(kind);
   try {
-    const start = await post<AuthStart>("device-approve-start", { code });
+    const start = await post<AuthStart>("device-approve-start", approvalName(code, listed));
     const assertion = await navigator.credentials.get({ publicKey: requestOptions(start.options.publicKey) });
     if (!(assertion instanceof PublicKeyCredential)) throw new AuthError("Passkey approval was cancelled.");
     await post("device-approve-finish", {
-      code,
+      ...approvalName(code, listed),
       ceremony: requiredString(start.ceremony, "approval ceremony"),
       proof: credentialProof(assertion),
     });
@@ -228,17 +257,19 @@ export async function approveDeviceApproval(code: string, kind: ApprovalReview["
   }
 }
 
+/** The sentence for a link whose code or entry is not whole, which never reaches the server. */
 function invalidDeviceApprovalLink(kind: ApprovalReview["kind"]): AuthError {
   return new AuthError(kind === "join_machine"
-    ? "This link is incomplete. Run infraternal up again on the machine you want to add."
+    ? "This link is incomplete. Run infraternal up again on the machine, or tap Join device again on the phone."
     : "This sign-in link is incomplete. Ask the person who started it to run infraternal sign-in again.");
 }
 
+/** Put a refused or unknown request into words about the kind of link that was opened. */
 function deviceApprovalError(error: unknown, kind: ApprovalReview["kind"]): unknown {
   const join = kind === "join_machine";
   if (error instanceof AuthError && error.status === 401) {
     return new AuthError(join
-      ? "This request to add a machine expired or was already used. Run infraternal up again on the machine."
+      ? "This request expired or was already used. Run infraternal up again on the machine, or tap Join device again on the phone."
       : "This sign-in request expired or was already used. Ask the person who started it to run infraternal sign-in again.", 401);
   }
   if (error instanceof AuthError && error.status === 404) {

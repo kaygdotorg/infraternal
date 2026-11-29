@@ -10,7 +10,9 @@
 //! written to the database. A restart forgets them; the server cap still
 //! holds because it counts database rows.
 use super::{
-    Auth, B64, Engine, Error, Result, Row, Value, hash, json, random, require_live_session_tx,
+    Auth, B64, Engine, Error, Result, Row, Value,
+    device_approval::{ApprovalTarget, Approved, can_approve_devices, join_mode, record_approval},
+    hash, json, random, require_live_session_tx,
 };
 use base64::engine::general_purpose::STANDARD_NO_PAD as FingerprintB64;
 use serde::{Deserialize, Serialize};
@@ -71,7 +73,9 @@ impl Caps {
     }
 }
 /// Approval and receipt lifetime in seconds (D311).
-const APPROVAL_LIFETIME: i64 = 600;
+pub(super) const APPROVAL_LIFETIME: i64 = 600;
+/// How often one machine join may be opened for review.
+pub(super) const JOIN_INSPECTIONS: i64 = 5;
 
 /// Expiry times of the approvals started inside each capped source network;
 /// a network's entry vanishes with its last unexpired approval. Each expiry
@@ -91,12 +95,15 @@ const MAX_APPROVAL_CEREMONIES: usize = 1024;
 #[derive(Default)]
 pub(super) struct ApprovalCeremonies(pub(super) HashMap<String, ApprovalCeremony>, u64);
 
+/// One passkey ceremony that may approve exactly one request for one session.
 pub(super) struct ApprovalCeremony {
     /// `sign_in` or `join_machine`, read when the ceremony started.
     kind: String,
     session_hash: String,
     pub(super) user_id: String,
     code_hash: String,
+    /// How the approver reached the request, for the audit record.
+    via: &'static str,
     expires: i64,
     /// Start order: expiry has one-second resolution, so this decides which
     /// of a person's ceremonies is oldest.
@@ -130,6 +137,20 @@ pub(crate) struct ApprovedMachineJoin {
     pub(crate) issued_at: i64,
     pub(crate) expires_at: i64,
     pub(crate) request: JoinMachineRequest,
+}
+
+/// One approval about to be granted: who, which row, and on what proof.
+struct ApprovalGrant<'a> {
+    /// The approving person.
+    user: &'a str,
+    /// The key of the request's row.
+    code_hash: &'a str,
+    /// The kind read when the ceremony started.
+    kind: &'a str,
+    /// The passkey that signed the ceremony; absent only in tests.
+    credential: Option<&'a str>,
+    /// How the approver reached the request.
+    via: &'static str,
 }
 
 struct ApprovalDraft<'a> {
@@ -222,6 +243,31 @@ impl JoinMachineRequest {
         digest.update(key_digest);
         Ok(B64.encode(digest.finalize()))
     }
+}
+
+/// Count one look at a waiting join request. `false` means none is left to spend,
+/// or the request no longer waits: the write checks that itself, as the approval
+/// does, instead of trusting an earlier read.
+///
+/// # Errors
+/// A database failure.
+pub(super) async fn spend_inspection(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    code_hash: &str,
+    now: i64,
+) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE approvals SET inspect_attempts=inspect_attempts+1 \
+         WHERE code_hash=? AND expires>? AND kind='join_machine' AND user_id IS NULL \
+         AND inspect_attempts<?",
+    )
+    .bind(code_hash)
+    .bind(now)
+    .bind(JOIN_INSPECTIONS)
+    .execute(&mut **transaction)
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 /// Fuzz hook: a machine-join approval request either fails validation or
@@ -457,26 +503,38 @@ impl Auth {
     /// recent login is never enough. D311 ("approval always needs the
     /// passkey") and D333 (approving a key *is* its tap) want a tap for
     /// *this* approval, so a script in the page cannot approve other pending
-    /// requests after any login (#263, J134 P3-2, J145 P3-3).
-    pub(crate) async fn device_approve_start(
+    /// requests after any login (#263, J134 P3-2, J145 P3-3). Only a person
+    /// [`can_approve_devices`] admits may approve a machine join.
+    pub(crate) async fn device_approve_start<'a>(
         &self,
         session_token: &str,
-        code: &str,
+        target: impl Into<ApprovalTarget<'a>>,
         now: i64,
     ) -> Result<Value> {
+        let target = target.into();
         let session = self.session(session_token, now).await?;
-        let (kind, mode): (String, Option<String>) = sqlx::query_as(
-            "SELECT kind,json_extract(request_json,'$.mode') FROM approvals
-             WHERE code_hash=? AND expires>? AND user_id IS NULL
+        let row = sqlx::query(
+            "SELECT kind,request_json FROM approvals \
+             WHERE code_hash=? AND expires>? AND user_id IS NULL \
              AND (kind='sign_in' OR (kind='join_machine' AND inspect_attempts>0))",
         )
-        .bind(hash(code))
+        .bind(target.code_hash())
         .bind(now)
         .fetch_optional(&self.pool)
         .await?
         .ok_or(Error::Denied)?;
-        if kind == "join_machine" {
-            require_join_approver(&self.pool, &session.user_id, mode.as_deref()).await?;
+        let kind: String = row.get("kind");
+        let request_json: Option<String> = row.get("request_json");
+        if !target.admits(&kind, request_json.as_deref())
+            || (kind == "join_machine"
+                && !can_approve_devices(
+                    &self.pool,
+                    &session.user_id,
+                    join_mode(request_json.as_deref()).as_deref(),
+                )
+                .await?)
+        {
+            return Err(Error::Denied);
         }
         let mut ceremonies = self.approval_ceremonies.lock().await;
         ceremonies.0.retain(|_, ceremony| ceremony.expires > now);
@@ -510,7 +568,8 @@ impl Auth {
                 kind,
                 session_hash: hash(session_token),
                 user_id: session.user_id,
-                code_hash: hash(code),
+                code_hash: target.code_hash(),
+                via: target.via(),
                 expires: now + super::CEREMONY,
                 order,
             },
@@ -520,20 +579,21 @@ impl Auth {
 
     /// Approve the request this ceremony was started for, with the passkey
     /// proof of that same ceremony. The ceremony is single use.
-    pub(crate) async fn device_approve_finish(
+    pub(crate) async fn device_approve_finish<'a>(
         &self,
         session_token: &str,
-        code: &str,
+        target: impl Into<ApprovalTarget<'a>>,
         ceremony: &str,
         proof: Value,
         now: i64,
     ) -> Result<()> {
+        let target = target.into();
         let entry = {
             let mut ceremonies = self.approval_ceremonies.lock().await;
             let bound = ceremonies.0.get(ceremony).ok_or(Error::Denied)?;
-            // Another session or another code cannot spend this ceremony, and
-            // a mismatch leaves it for the page that started it.
-            if bound.session_hash != hash(session_token) || bound.code_hash != hash(code) {
+            // Another session or another request cannot spend this ceremony,
+            // and a mismatch leaves it for the page that started it.
+            if bound.session_hash != hash(session_token) || bound.code_hash != target.code_hash() {
                 return Err(Error::Denied);
             }
             ceremonies.0.remove(ceremony).ok_or(Error::Denied)?
@@ -547,10 +607,13 @@ impl Auth {
         }
         self.approve_code(
             session_token,
-            &entry.user_id,
-            code,
-            &entry.kind,
-            Some(verified.credential()),
+            ApprovalGrant {
+                user: &entry.user_id,
+                code_hash: &entry.code_hash,
+                kind: &entry.kind,
+                credential: Some(verified.credential()),
+                via: entry.via,
+            },
             now,
         )
         .await
@@ -571,8 +634,18 @@ impl Auth {
             .fetch_optional(&self.pool)
             .await?
             .ok_or(Error::Denied)?;
-        self.approve_code(session_token, &session.user_id, code, &kind, None, now)
-            .await
+        self.approve_code(
+            session_token,
+            ApprovalGrant {
+                user: &session.user_id,
+                code_hash: &hash(code),
+                kind: &kind,
+                credential: None,
+                via: "link",
+            },
+            now,
+        )
+        .await
     }
 
     /// Bind one pending approval of `kind` to this live session's person, in
@@ -581,12 +654,16 @@ impl Auth {
     async fn approve_code(
         &self,
         session_token: &str,
-        user: &str,
-        code: &str,
-        kind: &str,
-        credential: Option<&str>,
+        grant: ApprovalGrant<'_>,
         now: i64,
     ) -> Result<()> {
+        let ApprovalGrant {
+            user,
+            code_hash,
+            kind,
+            credential,
+            via,
+        } = grant;
         let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE users SET name=name WHERE id=?")
             .bind(user)
@@ -611,26 +688,44 @@ impl Auth {
             "SELECT kind,json_extract(request_json,'$.mode') FROM approvals WHERE code_hash=? AND expires>? AND user_id IS NULL \
              AND kind=? AND (kind='sign_in' OR inspect_attempts>0)",
         )
-        .bind(hash(code))
+        .bind(code_hash)
         .bind(now)
         .bind(kind)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::Denied)?;
-        if kind == "join_machine" {
-            require_join_approver(&mut *tx, user, mode.as_deref()).await?;
+        if kind == "join_machine" && !can_approve_devices(&mut *tx, user, mode.as_deref()).await? {
+            return Err(Error::Denied);
         }
-        let poll_hash: Option<String> = sqlx::query_scalar(
+        // `user_id IS NULL` makes a link single use: a second approval finds no row.
+        let row = sqlx::query(
             "UPDATE approvals SET user_id=?,approved_session_hash=? \
-             WHERE code_hash=? AND expires>? AND user_id IS NULL RETURNING token_hash",
+             WHERE code_hash=? AND expires>? AND user_id IS NULL \
+             RETURNING token_hash,device,scopes,lifetime,request_json",
         )
         .bind(user)
         .bind(hash(session_token))
-        .bind(hash(code))
+        .bind(code_hash)
         .bind(now)
         .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Denied)?;
+        let poll_hash: String = row.get("token_hash");
+        record_approval(
+            &mut tx,
+            Approved {
+                user,
+                kind,
+                device: row.get("device"),
+                scopes: row.get("scopes"),
+                lifetime: row.get("lifetime"),
+                request_json: row.get::<Option<&str>, _>("request_json"),
+                passkey: credential,
+                via,
+            },
+            now,
+        )
         .await?;
-        let poll_hash = poll_hash.ok_or(Error::Denied)?;
         tx.commit().await?;
         if kind == "join_machine" {
             self.join_approval_changes.publish(&poll_hash, None);
@@ -639,32 +734,48 @@ impl Auth {
     }
 
     /// Inspect requested device and scopes before approval (a code alone never grants access).
-    pub async fn device_inspect(&self, token: &str, code: &str, now: i64) -> Result<Value> {
-        self.session(token, now).await?;
+    ///
+    /// A machine join opens only while it waits, and only for a person who may
+    /// approve it: an approved link shows nothing more, and each look spends one
+    /// of [`JOIN_INSPECTIONS`]. A phone's or tablet's answer also carries the
+    /// match words its screen shows and the account it would join; a machine's
+    /// answer is what `infraternal up` can be compared with, and is unchanged.
+    pub(crate) async fn device_inspect<'a>(
+        &self,
+        token: &str,
+        target: impl Into<ApprovalTarget<'a>>,
+        now: i64,
+    ) -> Result<Value> {
+        let target = target.into();
+        let session = self.session(token, now).await?;
+        let code_hash = target.code_hash();
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
             "SELECT device,scopes,kind,request_json,lifetime FROM approvals \
              WHERE code_hash=? AND expires>? \
-             AND (kind='sign_in' OR (kind='join_machine' AND inspect_attempts<5))",
+             AND (kind='sign_in' OR (kind='join_machine' AND user_id IS NULL \
+             AND inspect_attempts<?))",
         )
-        .bind(hash(code))
+        .bind(&code_hash)
         .bind(now)
+        .bind(JOIN_INSPECTIONS)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::Denied)?;
         let kind: String = row.get("kind");
-        if kind == "join_machine"
-            && sqlx::query(
-                "UPDATE approvals SET inspect_attempts=inspect_attempts+1 \
-                 WHERE code_hash=? AND expires>? AND kind='join_machine' AND inspect_attempts<5",
-            )
-            .bind(hash(code))
-            .bind(now)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-                != 1
+        let request_json: Option<String> = row.get("request_json");
+        if !target.admits(&kind, request_json.as_deref())
+            || (kind == "join_machine"
+                && !can_approve_devices(
+                    &mut *tx,
+                    &session.user_id,
+                    join_mode(request_json.as_deref()).as_deref(),
+                )
+                .await?)
         {
+            return Err(Error::Denied);
+        }
+        if kind == "join_machine" && !spend_inspection(&mut tx, &code_hash, now).await? {
             return Err(Error::Denied);
         }
         let value = match kind.as_str() {
@@ -675,15 +786,28 @@ impl Auth {
                 "lifetime_seconds": row.get::<i64, _>("lifetime"),
             }),
             "join_machine" => {
-                let request_json: Option<String> = row.get("request_json");
                 let request: JoinMachineRequest =
                     serde_json::from_str(request_json.as_deref().ok_or(Error::Invalid)?)?;
-                json!({
+                let mut review = json!({
                     "kind": "join_machine",
                     "hostname": request.hostname,
                     "mode": request.mode,
                     "key_fingerprint": request.fingerprint()?,
-                })
+                });
+                if request.mode == "device" {
+                    let words =
+                        infraternal_sign_in::stored_match_words(&code_hash, &request.key_digest()?)
+                            .map_err(|_| Error::Invalid)?;
+                    let account: String = sqlx::query_scalar(
+                        "SELECT COALESCE(NULLIF(display_name,''),name) FROM users WHERE id=?",
+                    )
+                    .bind(&session.user_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    review["match_words"] = json!(words);
+                    review["account"] = json!(account);
+                }
+                review
             }
             _ => return Err(Error::Invalid),
         };
@@ -1025,27 +1149,4 @@ mod device_mode_tests {
             host.receipt_token(&poll).unwrap()
         );
     }
-}
-
-/// Only the owner or an Admin can approve a device. Any active person can approve
-/// a machine that runs an infraternal agent under their own account.
-pub(super) async fn require_join_approver<'e>(
-    executor: impl sqlx::SqliteExecutor<'e>,
-    person: &str,
-    mode: Option<&str>,
-) -> Result<()> {
-    let mode = mode.ok_or(Error::Denied)?;
-    let permitted: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND removed_at IS NULL
-        AND (? IN ('system','user') OR (?='device' AND (owner=1 OR admin=1))))",
-    )
-    .bind(person)
-    .bind(mode)
-    .bind(mode)
-    .fetch_one(executor)
-    .await?;
-    if !permitted {
-        return Err(Error::Denied);
-    }
-    Ok(())
 }

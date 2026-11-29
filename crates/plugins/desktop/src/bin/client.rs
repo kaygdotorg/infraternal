@@ -1,20 +1,29 @@
 //! Local test client saves helper Annex-B access units without a server or browser [D203,D208].
 //!
-//! Usage: `infraternal-desktop-client <socket> list|status|capture [start.json
-//! output.h264 seconds] [--json]`.
+//! Usage: `infraternal-desktop-client <helper-executable> list|status|capture
+//! [start.json output.h264 seconds] [--json]`.
 //!
-//! It connects to a running desktop helper's Unix socket, sends one command and
-//! prints the reply as a short text report (or raw JSON with `--json`).
-//! `capture` also reads a start request from a JSON file, then writes the
-//! received video access units to the output file for the given number of
-//! seconds (default 5, at most 120). It exists for testing the helper by hand.
+//! It starts the desktop helper itself, as that helper's launcher (#615): a
+//! private runtime folder, `--once --launcher-peer`, and a one-time token on
+//! the helper's standard input that the helper must send back first. A helper
+//! admits only the process that started it, so this client cannot reach a
+//! helper an infraternal agent started, and no other program can reach this
+//! one. It then sends one command and prints the reply as a short text report
+//! (or raw JSON with `--json`). `capture` also reads a start request from a
+//! JSON file, then writes the received video access units to the output file
+//! for the given number of seconds (default 5, at most 120). It exists for
+//! testing the helper by hand.
 use infraternal_plugin_desktop::protocol::{self, Kind};
 use std::{
     fs,
     io::{self, Read, Write},
-    os::unix::{fs::OpenOptionsExt, net::UnixStream},
-    path::PathBuf,
-    time::Duration,
+    os::unix::{
+        fs::{OpenOptionsExt, PermissionsExt},
+        net::UnixStream,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
 };
 /// Parses the command line, sends one command to the helper, prints the reply,
 /// and for `capture` saves the stream. Returns an error (non-zero exit) on bad
@@ -23,7 +32,7 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "Usage: infraternal-desktop-client <socket> list|status|capture [start.json output.h264 seconds] [--json]"
+            "Usage: infraternal-desktop-client <helper-executable> list|status|capture [start.json output.h264 seconds] [--json]"
         );
         for action in [
             infraternal_plugin_desktop::manifest::LIST,
@@ -36,10 +45,11 @@ fn main() -> io::Result<()> {
     }
     if args.len() < 2 {
         return Err(io::Error::other(
-            "Usage: infraternal-desktop-client <socket> list|status|capture [start.json output.h264 seconds] [--json]",
+            "Usage: infraternal-desktop-client <helper-executable> list|status|capture [start.json output.h264 seconds] [--json]",
         ));
     }
-    let mut socket = UnixStream::connect(PathBuf::from(&args[0]))?;
+    let helper = Launched::start(Path::new(&args[0]))?;
+    let mut socket = helper.connect()?;
     socket.set_read_timeout(Some(Duration::from_secs(130)))?;
     socket.set_write_timeout(Some(Duration::from_secs(3)))?;
     let json = args.iter().any(|arg| arg == "--json");
@@ -200,4 +210,79 @@ fn save_stream(mut socket: UnixStream, args: &[std::ffi::OsString], json: bool) 
         println!("\nSaved stream\n  Frames  {frames}\n  State   Stopped");
     }
     Ok(())
+}
+
+/// A helper this client started as its launcher, with its private runtime
+/// folder. Dropping it stops the helper and removes the folder.
+struct Launched {
+    child: Child,
+    runtime: PathBuf,
+    token: [u8; 32],
+}
+
+impl Launched {
+    /// Starts `executable` in a fresh private folder with `--once
+    /// --launcher-peer` and hands it a one-time token on standard input.
+    fn start(executable: &Path) -> io::Result<Self> {
+        let mut token = [0_u8; 32];
+        fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
+        let runtime = std::env::temp_dir().join(format!("idc-{}", std::process::id()));
+        fs::create_dir(&runtime)?;
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700))?;
+        let mut child = Command::new(executable)
+            .arg(&runtime)
+            .arg("--once")
+            .arg("--launcher-peer")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        // Closing the pipe tells the helper the token is whole.
+        let written = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("The desktop helper has no input."))
+            .and_then(|mut input| input.write_all(&token));
+        let launched = Self {
+            child,
+            runtime,
+            token,
+        };
+        written.map(|()| launched)
+    }
+
+    /// Connects to the helper's socket once it appears (within 10 seconds,
+    /// which covers launching its capture app) and checks that the first 32
+    /// bytes are the token this client gave it.
+    fn connect(&self) -> io::Result<UnixStream> {
+        let path = self.runtime.join("desktop.sock");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut socket = loop {
+            match UnixStream::connect(&path) {
+                Ok(socket) => break socket,
+                Err(_) if Instant::now() < deadline => {
+                    // sleep: wait for the helper to publish its socket.
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut presented = [0_u8; 32];
+        socket.read_exact(&mut presented)?;
+        if presented != self.token {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The desktop helper did not prove that this client started it.",
+            ));
+        }
+        Ok(socket)
+    }
+}
+
+impl Drop for Launched {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.runtime);
+    }
 }

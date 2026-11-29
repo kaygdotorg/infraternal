@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Run the Packet Tunnel's reconnect, packet pump and retirement tests on a Mac (#580).
+# They compile only the platform-free sources, so they need no Rust libraries,
+# Simulator or signing, and send nothing to any network.
+set -euo pipefail
+
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+if [[ "$(uname -s)" != Darwin ]]; then
+    printf 'test-tunnel needs a Mac with the Swift compiler\n' >&2
+    exit 1
+fi
+
+out="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-tunnel-test.XXXXXX")"
+trap 'rm -rf -- "$out"' EXIT
+xcrun --sdk macosx swiftc -swift-version 5 -o "$out/tunnel-tests" \
+    "$repo/ios/Shared/TunnelEnd.swift" \
+    "$repo/ios/Shared/TunnelStart.swift" \
+    "$repo/ios/Shared/DeviceName.swift" \
+    "$repo/ios/Shared/ApprovalWait.swift" \
+    "$repo/ios/Shared/QRCode.swift" \
+    "$repo/ios/Shared/DeviceStanding.swift" \
+    "$repo/ios/Shared/MeshReport.swift" \
+    "$repo/ios/Shared/ForgetDevice.swift" \
+    "$repo/ios/Tunnel/StartPlan.swift" \
+    "$repo/ios/Tunnel/TunnelRecovery.swift" \
+    "$repo/ios/Tunnel/JoinStop.swift" \
+    "$repo/ios/Tunnel/EnrolmentVault.swift" \
+    "$repo/ios/Tunnel/KeychainStore.swift" \
+    "$repo/ios/TunnelTests/main.swift"
+"$out/tunnel-tests"

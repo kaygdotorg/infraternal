@@ -48,3 +48,17 @@ test("two codes of any kind are refused and still cleared", () => {
     expect(read.cleaned).toBe("/");
   }
 });
+
+test("a waiting-list entry is read from the fragment, marked as listed, and cleared", () => {
+  const read = at("/?mock=1#waiting=EEEE&keep=1");
+  expect(read.link).toEqual({ code: "EEEE", kind: "join_machine", listed: true });
+  expect(read.cleaned).toBe("/?mock=1#keep=1");
+});
+
+test("an entry mixed with any other approval link is refused and still cleared", () => {
+  for (const path of ["/#waiting=a&waiting=b", "/#waiting=a&join=AbCdEfGhIjKlMnOp", "/?device_code=AbCdEfGhIjKlMnOp#waiting=a"]) {
+    const read = at(path);
+    expect(read.link).toHaveProperty("error");
+    expect(read.cleaned).toBe("/");
+  }
+});

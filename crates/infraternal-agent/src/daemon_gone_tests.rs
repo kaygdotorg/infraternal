@@ -7,6 +7,7 @@
 
 use super::*;
 use infraternal_protocol::{CLOSE_SESSION_GONE, decode_muxed_frame, encode_muxed_frame_into};
+use infraternal_test_support::SocketTempDir;
 use std::os::fd::IntoRawFd;
 use tokio::io::AsyncReadExt;
 
@@ -44,18 +45,12 @@ fn send(wire: &mut Vec<u8>, stream: u32, frame: &Frame<'_>) {
     wire.extend_from_slice(&encoded);
 }
 
+/// A session that vanishes gets one final close, and the channel stays up for the others.
 #[tokio::test]
 async fn a_vanished_session_gets_a_final_close_and_the_channel_stays_up() {
-    // Leave room for sessions/<32 hex digits>.sock under a HOME-cache TMPDIR.
-    // A 96-bit random fixture name preserves isolation without spending the
-    // Unix socket path budget on a descriptive directory prefix.
-    let state = std::env::temp_dir().join(format!(
-        "g{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..24]
-    ));
-    std::fs::create_dir(&state).unwrap();
-    std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let state = sessions::state(Some(state)).unwrap();
+    let socket_directory =
+        SocketTempDir::new("state/sessions/00000000000000000000000000000000.sock").unwrap();
+    let state = sessions::state(Some(socket_directory.path().join("state"))).unwrap();
     // Two ways a session is gone: no rendezvous at all, and a stale socket file
     // whose shim died without removing it (connect is refused).
     let missing = *uuid::Uuid::new_v4().as_bytes();

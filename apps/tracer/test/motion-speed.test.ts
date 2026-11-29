@@ -567,13 +567,18 @@ test("the FLIP reflow curve is the product's ease-out and lasts its duration", (
   }
 });
 
-test("a pointer split fades the new window in within 150 ms on the product ease-out and glides the others within 150 ms (#484)", () => {
+test("a pointer split fades the new window in on --t-panel (240 ms, 120 ms reduced) with the product ease-out and glides others within 240 ms (#484, #641)", () => {
   const text = files.find((f) => f.rel === "apps/tracer/src/canvas/windows/split.on-demand.ts")!.text;
-  expect(Number(/const SPLIT_FADE_MS = (\d+);/.exec(text)?.[1])).toBeLessThanOrEqual(150);
-  expect(text).toMatch(/\{ duration: SPLIT_FADE_MS, easing: EASE_OUT \}/);
+  const fade = Number(/const SPLIT_FADE_MS = (\d+);/.exec(text)?.[1]);
+  const reducedFade = Number(/const SPLIT_REDUCED_FADE_MS = (\d+);/.exec(text)?.[1]);
+  expect(fade).toBe(tokens.get("t-panel")!);
+  expect(fade).toBeGreaterThanOrEqual(200);
+  expect(fade).toBeLessThanOrEqual(LIMIT_MS);
+  expect(reducedFade).toBe(tokens.get("t-press")!);
+  expect(text).toMatch(/duration: reduced\.matches \? SPLIT_REDUCED_FADE_MS : SPLIT_FADE_MS, easing: EASE_OUT/);
   const glide = Number(/const SPLIT_GLIDE = \{ visualDuration: ([\d.]+) \}/.exec(text)?.[1]);
   expect(glide).toBeGreaterThan(0);
-  expect(flipEasing({ visualDuration: glide }).duration).toBeLessThanOrEqual(150);
+  expect(flipEasing({ visualDuration: glide }).duration).toBeLessThanOrEqual(tokens.get("t-panel")!);
   // Both reflow calls of a split use that glide, never the 280 ms default.
   expect(text.match(/flip\.play\(before(?!, false, SPLIT_GLIDE)/g) ?? []).toEqual([]);
 });

@@ -13,6 +13,7 @@ import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { expect, test, type BrowserContext, type Locator, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
+import { expectKeyValueWrapping } from "./helpers/key-value-wrapping";
 
 const CAPTURES = tracerEvidencePath("version-pill");
 mkdirSync(CAPTURES, { recursive: true });
@@ -36,6 +37,7 @@ async function scenario(page: Page, label: string): Promise<void> {
   await page.locator("#palette-input").fill(`Mockup: version – ${label}`);
   await page.keyboard.press("Enter");
   await expect(panel(page)).toBeVisible();
+  await expectKeyValueWrapping(panel(page).locator(".ui-kv-row"), `version ${label}`);
   await page.waitForTimeout(400);
 }
 

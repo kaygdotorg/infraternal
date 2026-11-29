@@ -1,10 +1,12 @@
 //! Makes signed replacement fixtures with an ephemeral in-memory signing key; secrets never enter fixture files [224,226], #157.
+use infraternal_test_support::SocketTempDir;
 use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
     time::Duration,
 };
+
 #[path = "../../infraternal-server/tests/support/release_signing.rs"]
 mod signing;
 
@@ -32,33 +34,18 @@ pub(crate) struct Directory(
     /// Trusted executable ancestry; each test gets a fresh directory.
     pub(crate) PathBuf,
     /// Independent socket state, short enough for Unix socket address limits.
-    PathBuf,
+    SocketTempDir,
 );
 
 impl Directory {
     /// Allocate unique private roots without relying on shared state or the invoking user's HOME.
     pub(crate) fn new() -> Self {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         let images = nix::unistd::mkdtemp(&image_root().join("r-XXXXXX")).unwrap();
-        let mut directory = Self(images, PathBuf::new());
-        let requested = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT").map(PathBuf::from);
-        let sockets = if let Some(root) = requested.filter(|root| {
-            root.join("r-XXXXXX/restart/control.sock")
-                .as_os_str()
-                .as_encoded_bytes()
-                .len()
-                <= 107
-        }) {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&root)
-                .unwrap();
-            nix::unistd::mkdtemp(&root.join("r-XXXXXX")).unwrap()
-        } else {
-            nix::unistd::mkdtemp("/tmp/ir-XXXXXX").unwrap()
-        };
-        directory.1 = sockets;
+        let requested = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT")
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let sockets = SocketTempDir::in_root(requested, "restart/control.sock").unwrap();
+        let directory = Self(images, sockets);
         // Cargo images can inherit a group-writable umask; this job owns its test image.
         std::fs::set_permissions(
             std::env::current_exe().unwrap(),
@@ -70,7 +57,7 @@ impl Directory {
 
     /// Return socket state independently of the trusted replacement executable root.
     pub(crate) fn state(&self) -> &Path {
-        &self.1
+        self.1.path()
     }
 }
 
@@ -78,7 +65,6 @@ impl Drop for Directory {
     /// Remove only this test's private directories on success or unwinding.
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
-        let _ = std::fs::remove_dir_all(&self.1);
     }
 }
 

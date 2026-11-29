@@ -457,10 +457,50 @@ pub(crate) async fn run(
     };
     // Find both privileged programs before an approval is requested, so a
     // missing or replaceable one never wastes the owner's passkey approval.
-    let Ok(executable) = env::current_exe() else {
+    let executable = env::current_exe().map_err(|_| Failure::Permission)?;
+    #[cfg(target_os = "macos")]
+    if let Err(error) = macos::validate_desktop_source(&executable) {
+        eprintln!("{error}");
         return Err(Failure::Permission);
-    };
+    }
     let sudo = sudo_command(&executable, &origin, json_output)?;
+    #[cfg(target_os = "macos")]
+    match macos::system_install_exists() {
+        Ok(true) => {
+            let refreshed = invoke_sudo(sudo, &[], json_output, cancelled).await;
+            if cancelled.received().is_some() {
+                if refreshed.is_ok() {
+                    eprintln!("The system-mode update finished and the service remains installed.");
+                }
+                return Err(Failure::Failed);
+            }
+            refreshed?;
+            return Ok(emit(
+                CommandResult::new(
+                    "up",
+                    CommandState::Ready,
+                    "This Mac's system-mode install now runs this build; its enrollment is unchanged.",
+                    json!({
+                        "mode": "system",
+                        "refreshed": true,
+                        "service": SERVICE_NAME,
+                        "status": "active",
+                        "path": PATH_BINARY,
+                    }),
+                )
+                .with_body(format!(
+                    "System mode updated to this build.\nService: active ({SERVICE_NAME})\nCommand: {PATH_BINARY}"
+                )),
+                json_output,
+                Exit::Ok,
+            ));
+        }
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("{error}");
+            return Err(Failure::InstallConflict);
+        }
+    }
     #[cfg(target_os = "linux")]
     trusted_tool(&SYSTEMCTL_CANDIDATES, Failure::NoSystemd)?;
     install_preflight()?;
@@ -660,6 +700,18 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
     }
     let server = server_url(server_input)?;
     let origin = server.origin().ascii_serialization();
+    #[cfg(target_os = "macos")]
+    {
+        let executable = env::current_exe().map_err(|_| Failure::Permission)?;
+        match macos::refresh_existing_as_root(&executable) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("{error}");
+                return Err(Failure::Partial);
+            }
+        }
+    }
     let handoff = read_handoff(&mut io::stdin().lock())?;
     #[cfg(all(
         target_os = "linux",
@@ -1483,7 +1535,6 @@ fn permission_error() -> io::Error {
 /// Map remote setup errors to the operator-facing install outcomes.
 fn map_remote_failure(error: &io::Error) -> Failure {
     match crate::remote::Failure::of(error) {
-        None => Failure::LocalState,
         Some(
             crate::remote::Failure::Dns(_)
             | crate::remote::Failure::Connect
@@ -1496,6 +1547,7 @@ fn map_remote_failure(error: &io::Error) -> Failure {
             | crate::remote::Failure::IdentityMismatch
             | crate::remote::Failure::SharedFile,
         ) => Failure::Permission,
+        _ => Failure::LocalState,
     }
 }
 

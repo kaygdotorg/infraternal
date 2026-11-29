@@ -23,6 +23,9 @@
 # - Run inside the repository's Nix dev shell (`nix develop -c scripts/macos-release ...`)
 #   or with the pinned Rust toolchain on PATH.
 set -euo pipefail
+# Never build the capture app's test modes into a release (#615); desktop-helper-bundle also
+# refuses a binary that has them, and the final check below runs on the signed app.
+unset INFRATERNAL_DESKTOP_STDIO_COMPANION
 
 usage() {
     cat >&2 <<'EOF'
@@ -458,6 +461,12 @@ printf 'helper peer requirement check: infraternal-desktop-helper\n'
 /usr/bin/codesign --verify --strict --verbose=2 \
     -R "=identifier \"infraternal-desktop-helper\" and anchor apple generic and certificate leaf[subject.OU] = \"$cli_team\"" \
     "$release_root/infraternal-desktop-helper"
+printf 'capture app test-mode check: InfraternalCaptureHelper.app\n'
+if /usr/bin/grep -a -q -F 'INFRATERNAL CAPTURE APP TEST BUILD' \
+    "$release_root/InfraternalCaptureHelper.app/Contents/MacOS/InfraternalCaptureHelper"; then
+    printf 'the capture app was built with its test modes; this is not a release\n' >&2
+    exit 1
+fi
 printf 'capture app requirement check: InfraternalCaptureHelper.app\n'
 /usr/bin/codesign --verify --strict --verbose=2 \
     -R "=identifier \"com.infraternal.desktop.helper\" and anchor apple generic and certificate leaf[subject.OU] = \"$cli_team\"" \

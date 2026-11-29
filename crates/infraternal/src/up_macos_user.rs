@@ -7,6 +7,8 @@
 //! - `~/Library/Application Support/infraternal/agent`: the enrollment (0700);
 //! - `~/Library/Application Support/infraternal/state`: mesh state and key (0700);
 //! - `~/Library/Application Support/infraternal/bin/infraternal`: the binary;
+//! - `infraternal-desktop-helper` and `InfraternalCaptureHelper.app` beside the binary
+//!   when the signed release includes app windows;
 //! - `~/Library/Logs/infraternal/agent.log`: the agent's output;
 //! - `~/Library/LaunchAgents/kayg.infraternal.agent.plist`: the `LaunchAgent`.
 //!
@@ -34,6 +36,7 @@ use super::{
     wait_for_approval,
 };
 use crate::cli::output::{CommandResult, CommandState, Exit, emit};
+use crate::install_check;
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use infraternal_plugin_api::elevation_prompt::ElevationPrompt;
 use infraternal_plugin_mesh::{
@@ -76,6 +79,12 @@ pub(super) struct Paths {
     state: PathBuf,
     /// The installed binary.
     binary: PathBuf,
+    /// The signed one-shot desktop helper beside the user-mode binary.
+    #[cfg(feature = "desktop")]
+    desktop_helper: PathBuf,
+    /// The signed native capture app bundle beside the user-mode binary.
+    #[cfg(feature = "desktop")]
+    capture_app: PathBuf,
     /// `~/Library/Logs/infraternal`.
     logs: PathBuf,
     /// The `LaunchAgent` property list.
@@ -98,10 +107,19 @@ impl Paths {
     fn from_home(home: PathBuf) -> Self {
         let library = home.join("Library");
         let base = macos_user_mode::user_install_base(&home);
+        let binary = macos_user_mode::user_install_binary(&home);
+        #[cfg(feature = "desktop")]
+        let desktop_helper = binary.with_file_name(super::macos::DESKTOP_HELPER);
+        #[cfg(feature = "desktop")]
+        let capture_app = binary.with_file_name(super::macos::CAPTURE_APP);
         Self {
             data: base.join("agent"),
             state: base.join("state"),
-            binary: macos_user_mode::user_install_binary(&home),
+            binary,
+            #[cfg(feature = "desktop")]
+            desktop_helper,
+            #[cfg(feature = "desktop")]
+            capture_app,
             logs: library.join("Logs/infraternal"),
             launch_agent: library.join(format!("LaunchAgents/{AGENT_LABEL}.plist")),
             legacy_launch_agent: library
@@ -339,6 +357,11 @@ pub(crate) async fn run(
         return Err(Failure::InstallConflict);
     }
     let executable = env::current_exe().map_err(|_| Failure::Permission)?;
+    #[cfg(feature = "desktop")]
+    if let Err(error) = super::macos::validate_desktop_source(&executable) {
+        eprintln!("{error}");
+        return Err(Failure::Permission);
+    }
     let sudo = trusted_tool(&SUDO_CANDIDATES, Failure::SudoUnavailable)?;
     let paths = Paths::for_uid(uid).map_err(|_| Failure::LocalState)?;
     let _lock = paths.lock().map_err(|error| {
@@ -481,18 +504,14 @@ async fn poll_local_network(
     }
 }
 
-/// Bring an existing user-mode install of this account up to this build, or `None` when there
-/// is nothing to refresh (owner, 2026-11-21, review J1027 L3).
+/// Bring an existing user-mode install up to this build without changing its enrollment.
 ///
-/// The helper is a root-owned copy of the binary from install time, and it refuses an agent
-/// that speaks another protocol version. Without this, an agent update that changed the
-/// protocol broke the mesh and `up` refused to repair it ("already exists"), leaving only
-/// uninstall and re-join. So when this account already has a user-mode install (its receipt
-/// and a helper registered for its uid) and the helper or the installed agent binary differs
-/// from the running binary, `up` reinstalls the helper from this binary with one `sudo` prompt,
-/// replaces the agent binary, and restarts the agent; the enrollment is kept. Comparing the
-/// bytes, not a version number, also carries a fixed helper to Macs whose protocol did not
-/// change. When both already match, `None` lets [`preflight`] report the existing install.
+/// The root-owned mesh helper can speak an older protocol than the user agent, so `up` first
+/// refreshes that helper when needed. A signed release also replaces the CLI, desktop helper,
+/// and capture app as one staged set; the state directory, session socket cache, and login
+/// reservations belong to running user sessions and must remain in place during refresh.
+/// Matching files are detected by bytes rather than version so a repaired helper is copied even
+/// when the protocol version did not change.
 async fn refresh_existing(
     paths: &Paths,
     uid: u32,
@@ -504,6 +523,14 @@ async fn refresh_existing(
     if !exists(&paths.receipt()).ok()? || macos_helper::registered_uid().ok()? != Some(uid) {
         return None;
     }
+    #[cfg(feature = "desktop")]
+    let desktop_artifacts = match super::macos::desktop_artifacts(executable) {
+        Ok(artifacts) => artifacts,
+        Err(error) => {
+            eprintln!("{error}");
+            return Some(Err(Failure::Permission));
+        }
+    };
     let old_names = legacy::Found {
         agent_plist: exists(&paths.legacy_launch_agent).unwrap_or(true),
         ..macos_helper::legacy_helper_found()
@@ -512,11 +539,41 @@ async fn refresh_existing(
     // A `LaunchAgent` the new names lack is unfinished work too (an earlier move that stopped
     // halfway), so a second `up` finishes it.
     let agent_listed = exists(&paths.launch_agent).unwrap_or(false);
-    let helper_current =
-        !old_helper && same_bytes(Path::new(macos_user_mode::HELPER_BINARY), executable);
-    let agent_current =
-        !old_names.agent_plist && agent_listed && same_bytes(&paths.binary, executable);
-    if helper_current && agent_current {
+    // "Current" means what `up` would install now: the same bytes, and the type, owner and
+    // modes it gives them (#615). A file that lost its execute bit, gained shared write access,
+    // or became a symlink is repaired through staging even when its bytes match.
+    let mesh_helper_current = !old_helper
+        && install_check::installed_executable(Path::new(macos_user_mode::HELPER_BINARY), 0)
+        && install_check::same_bytes(Path::new(macos_user_mode::HELPER_BINARY), executable);
+    let agent_current = !old_names.agent_plist
+        && agent_listed
+        && install_check::installed_executable(&paths.binary, uid)
+        && install_check::same_bytes(&paths.binary, executable);
+    #[cfg(feature = "desktop")]
+    let desktop_current = match &desktop_artifacts {
+        Some(artifacts) => {
+            install_check::installed_executable(&paths.desktop_helper, uid)
+                && install_check::same_bytes(&paths.desktop_helper, &artifacts.helper)
+                && install_check::same_tree(&paths.capture_app, &artifacts.app, uid)
+        }
+        None => {
+            !exists(&paths.desktop_helper).unwrap_or(true)
+                && !exists(&paths.capture_app).unwrap_or(true)
+        }
+    };
+    #[cfg(not(feature = "desktop"))]
+    let desktop_current = true;
+    #[cfg(feature = "desktop")]
+    if desktop_artifacts.is_none()
+        && (exists(&paths.desktop_helper).unwrap_or(false)
+            || exists(&paths.capture_app).unwrap_or(false))
+    {
+        eprintln!(
+            "This Mac has signed app-window components. Refresh it with the matching signed Mac release."
+        );
+        return Some(Err(Failure::InstallConflict));
+    }
+    if mesh_helper_current && agent_current && desktop_current {
         return None;
     }
     let moving = old_helper || old_names.agent_plist || !agent_listed;
@@ -529,9 +586,8 @@ async fn refresh_existing(
             "infraternal: this Mac already runs infraternal in user mode with another build; updating its mesh helper and infraternal agent to this one."
         );
     }
-    // The helper first: its install also removes an old helper (one `sudo` prompt), and a
-    // refused password leaves everything as it was.
-    if !helper_current
+    // The helper is refreshed first with the cancellation-aware elevation path.
+    if !mesh_helper_current
         && let Err(failure) = install_helper(
             sudo,
             executable,
@@ -545,16 +601,17 @@ async fn refresh_existing(
         eprintln!("{}", interrupted_refresh_message(false));
         return Some(Err(failure));
     }
+    // Stage the signed bundle as one release set. This changes only binaries and the Local
+    // Network answer when migrating names; the session socket cache and login reservations stay.
+    #[cfg(feature = "desktop")]
     let refreshed = (|| {
         cancelled.check()?;
-        if !agent_current {
-            replace_binary(executable, &paths.binary)?;
-        }
-        if moving {
-            migrate_agent(paths, uid)
-        } else {
-            restart_agent(uid)
-        }
+        replace_user_bundle(paths, uid, executable, desktop_artifacts.as_ref(), moving)
+    })();
+    #[cfg(not(feature = "desktop"))]
+    let refreshed = (|| {
+        cancelled.check()?;
+        replace_user_bundle(paths, uid, executable, moving)
     })();
     if cancelled.received().is_some() {
         eprintln!("{}", interrupted_refresh_message(refreshed.is_ok()));
@@ -563,7 +620,12 @@ async fn refresh_existing(
     let local_network = if moving && refreshed.is_ok() {
         match local_network_outcome(&paths.state, cancelled).await {
             Ok(state) => state,
-            Err(failure) => return Some(Err(failure)),
+            Err(failure) => {
+                if cancelled.received().is_some() {
+                    eprintln!("{}", interrupted_refresh_message(true));
+                }
+                return Some(Err(failure));
+            }
         }
     } else {
         None
@@ -577,8 +639,9 @@ async fn refresh_existing(
                 json!({
                     "mode": "user",
                     "refreshed": true,
-                    "helper_refreshed": !helper_current,
+                    "helper_refreshed": !mesh_helper_current,
                     "agent_refreshed": !agent_current,
+                    "desktop_refreshed": !desktop_current,
                     "service": AGENT_LABEL,
                     "status": "active",
                     "path": paths.binary.display().to_string(),
@@ -603,68 +666,342 @@ async fn refresh_existing(
     })
 }
 
-/// Whether two files hold the same bytes; any read failure counts as different.
-fn same_bytes(left: &Path, right: &Path) -> bool {
-    let (Ok(mut left), Ok(mut right)) = (fs::File::open(left), fs::File::open(right)) else {
-        return false;
-    };
-    match (left.metadata(), right.metadata()) {
-        (Ok(a), Ok(b)) if a.len() == b.len() => {}
-        _ => return false,
-    }
-    let mut a = vec![0_u8; 1 << 16];
-    let mut b = vec![0_u8; 1 << 16];
-    loop {
-        let Ok(read) = left.read(&mut a) else {
-            return false;
-        };
-        if read == 0 {
-            return true;
-        }
-        if right.read_exact(&mut b[..read]).is_err() || a[..read] != b[..read] {
-            return false;
+/// One staged replacement in the signed user-mode release set.
+struct UpdatePath {
+    /// Installed file or bundle path.
+    destination: PathBuf,
+    /// Verified replacement staged beside `destination`.
+    staging: PathBuf,
+    /// Previous path, retained until the new agent is running.
+    backup: PathBuf,
+    /// Whether this update moved an existing destination aside.
+    had_destination: bool,
+    /// Whether the staged path reached its final name.
+    installed: bool,
+}
+
+impl UpdatePath {
+    /// Reserve a unique backup name on the same volume as the installed path.
+    fn new(destination: PathBuf, staging: PathBuf) -> Self {
+        let backup = destination.with_file_name(format!(
+            ".infraternal-update-{}.previous",
+            uuid::Uuid::new_v4().simple()
+        ));
+        Self {
+            destination,
+            staging,
+            backup,
+            had_destination: false,
+            installed: false,
         }
     }
 }
 
-/// Replace the installed agent binary with `source`, atomically.
-///
-/// The new image is staged beside the old one with the same checks as a first install
-/// (hashed twice, dyld check), then renamed over it, so the running agent keeps its old image
-/// until it restarts and a failure leaves the old binary in place.
-fn replace_binary(source: &Path, binary: &Path) -> io::Result<()> {
-    let mut input = fs::File::open(source)?;
-    let staging =
-        binary.with_file_name(format!(".infraternal-up-{}.pending", uuid::Uuid::new_v4()));
-    let output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o700)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(&staging)?;
-    let staged = super::macos::stage_binary(&mut input, output, &staging)
-        .and_then(|()| fs::rename(&staging, binary));
-    if staged.is_err() {
-        let _ = fs::remove_file(&staging);
+/// Stage the CLI and all signed desktop pieces before replacing any live path.
+#[cfg(feature = "desktop")]
+fn replace_user_bundle(
+    paths: &Paths,
+    uid: u32,
+    executable: &Path,
+    artifacts: Option<&super::macos::DesktopArtifacts>,
+    moving: bool,
+) -> io::Result<()> {
+    use infraternal_shim::code_identity;
+
+    let mut updates = Vec::new();
+    let staged = (|| {
+        let binary_requirement =
+            artifacts.map(|artifacts| code_identity::signed_by(&artifacts.signer));
+        updates.push(stage_update_path(
+            executable,
+            &paths.binary,
+            binary_requirement.as_deref(),
+        )?);
+        if let Some(artifacts) = artifacts {
+            let helper_requirement =
+                code_identity::requirement(super::macos::DESKTOP_HELPER, &artifacts.signer)?;
+            updates.push(stage_update_path(
+                &artifacts.helper,
+                &paths.desktop_helper,
+                Some(&helper_requirement),
+            )?);
+            let app_requirement =
+                code_identity::requirement("com.infraternal.desktop.helper", &artifacts.signer)?;
+            let staging = paths.capture_app.with_file_name(format!(
+                ".capture-update-{}.app",
+                uuid::Uuid::new_v4().simple()
+            ));
+            super::macos::copy_capture_app(&artifacts.app, &staging, &app_requirement, false)?;
+            updates.push(UpdatePath::new(paths.capture_app.clone(), staging));
+        }
+        Ok(())
+    })();
+    if let Err(error) = staged {
+        cleanup_staged(&updates);
+        return Err(error);
     }
-    staged
+    replace_user_paths(paths, uid, updates, moving)
 }
 
-/// Restart the user-mode agent so it runs the current binary, and wait until it runs.
-fn restart_agent(uid: u32) -> io::Result<()> {
-    launchctl_checked(&[
-        "kickstart".into(),
-        "-k".into(),
-        format!("gui/{uid}/{AGENT_LABEL}").into(),
-    ])?;
-    let deadline = Instant::now() + START_WAIT;
-    while !agent_running(uid)? {
-        if Instant::now() >= deadline {
-            return Err(io::Error::other(
-                "launchd did not report the infraternal agent as running after the update",
+/// Stage the CLI when this build was compiled without macOS desktop support.
+#[cfg(not(feature = "desktop"))]
+fn replace_user_bundle(paths: &Paths, uid: u32, executable: &Path, moving: bool) -> io::Result<()> {
+    let update = stage_update_path(executable, &paths.binary, None)?;
+    replace_user_paths(paths, uid, vec![update], moving)
+}
+
+/// Stage a checked executable and, for signed releases, recheck its requirement.
+#[cfg(feature = "desktop")]
+fn stage_update_path(
+    source: &Path,
+    destination: &Path,
+    requirement: Option<&str>,
+) -> io::Result<UpdatePath> {
+    let staging = destination.with_file_name(format!(
+        ".infraternal-up-{}.pending",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let staged = (|| {
+        let mut input = fs::File::open(source)?;
+        if !input.metadata()?.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "The running image is not a regular file. Run infraternal up from the downloaded binary.",
             ));
         }
-        // sleep: launchd exposes job state only through polling.
+        let output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&staging)?;
+        super::macos::stage_binary(&mut input, output, &staging)?;
+        if let Some(requirement) = requirement {
+            super::macos::verify_signature(&staging, requirement)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = staged {
+        let _ = fs::remove_file(&staging);
+        return Err(error);
+    }
+    Ok(UpdatePath::new(destination.to_owned(), staging))
+}
+
+/// Stage a checked executable in builds that do not include signed desktop assets.
+#[cfg(not(feature = "desktop"))]
+fn stage_update_path(
+    source: &Path,
+    destination: &Path,
+    _requirement: Option<&str>,
+) -> io::Result<UpdatePath> {
+    let staging = destination.with_file_name(format!(
+        ".infraternal-up-{}.pending",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let staged = (|| {
+        let mut input = fs::File::open(source)?;
+        if !input.metadata()?.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "The running image is not a regular file. Run infraternal up from the downloaded binary.",
+            ));
+        }
+        let output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&staging)?;
+        super::macos::stage_binary(&mut input, output, &staging)
+    })();
+    if let Err(error) = staged {
+        let _ = fs::remove_file(&staging);
+        return Err(error);
+    }
+    Ok(UpdatePath::new(destination.to_owned(), staging))
+}
+
+/// Retire only staged paths that have not been published.
+fn cleanup_staged(updates: &[UpdatePath]) {
+    for update in updates {
+        let _ = remove_path(&update.staging);
+    }
+}
+
+/// Replace the staged paths together and restore the previous set if launchd cannot restart.
+fn replace_user_paths(
+    paths: &Paths,
+    uid: u32,
+    mut updates: Vec<UpdatePath>,
+    moving: bool,
+) -> io::Result<()> {
+    let network_state = paths.state.join(macos_local_network::STATE_FILE);
+    let network_backup = network_state.with_file_name(format!(
+        ".local-network-update-{}.previous",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut network_state_moved = false;
+    let result = (|| {
+        // Stop both known launchd labels before any path becomes a mixed release.
+        stop_agent(uid)?;
+        if moving {
+            stop_agent_label(uid, legacy::AGENT_LABEL)?;
+            if exists(&network_state)? {
+                fs::rename(&network_state, &network_backup)?;
+                network_state_moved = true;
+            }
+        }
+        for update in &mut updates {
+            if exists(&update.destination)? {
+                fs::rename(&update.destination, &update.backup)?;
+                update.had_destination = true;
+            }
+        }
+        for update in &mut updates {
+            fs::rename(&update.staging, &update.destination)?;
+            update.installed = true;
+        }
+        if moving {
+            migrate_agent(paths, uid)
+        } else {
+            bootstrap_agent(uid, &paths.launch_agent, AGENT_LABEL)
+        }
+    })();
+    if let Err(error) = result {
+        // A failed activation keeps the prior binaries and app bundle together.
+        let mut rollback_errors = Vec::new();
+        if let Err(stop_error) = stop_agent(uid) {
+            rollback_errors.push(format!(
+                "could not stop the current user service ({:?})",
+                stop_error.kind()
+            ));
+        }
+        if let Err(stop_error) = stop_agent_label(uid, legacy::AGENT_LABEL) {
+            rollback_errors.push(format!(
+                "could not stop the previous user service ({:?})",
+                stop_error.kind()
+            ));
+        }
+        if rollback_errors.is_empty()
+            && let Err(restore_error) = restore_update_paths(&mut updates)
+        {
+            rollback_errors.push(format!(
+                "could not restore every previous release file ({:?})",
+                restore_error.kind()
+            ));
+        }
+        if rollback_errors.is_empty() && network_state_moved {
+            if let Err(network_error) = remove_path(&network_state) {
+                rollback_errors.push(format!(
+                    "could not clear the new Local Network state ({:?})",
+                    network_error.kind()
+                ));
+            } else if let Err(network_error) = fs::rename(&network_backup, &network_state) {
+                rollback_errors.push(format!(
+                    "could not restore the previous Local Network state ({:?})",
+                    network_error.kind()
+                ));
+            }
+        }
+        if rollback_errors.is_empty() {
+            let previous = if moving && exists(&paths.legacy_launch_agent).unwrap_or(false) {
+                Some((&paths.legacy_launch_agent, legacy::AGENT_LABEL))
+            } else if exists(&paths.launch_agent).unwrap_or(false) {
+                Some((&paths.launch_agent, AGENT_LABEL))
+            } else {
+                None
+            };
+            if let Some((plist, label)) = previous
+                && let Err(restart_error) = bootstrap_agent(uid, plist, label)
+            {
+                rollback_errors.push(format!(
+                    "could not restart the previous user service ({:?})",
+                    restart_error.kind()
+                ));
+            }
+        }
+        cleanup_staged(&updates);
+        if rollback_errors.is_empty() {
+            return Err(error);
+        }
+        let note = rollback_errors.join("; ");
+        eprintln!("infraternal: update rollback needs attention: {note}.");
+        return Err(io::Error::new(
+            error.kind(),
+            format!("{error}; update rollback needs attention: {note}"),
+        ));
+    }
+    for update in &updates {
+        if update.had_destination
+            && let Err(error) = remove_path(&update.backup)
+        {
+            eprintln!(
+                "infraternal: old update copy {} remains after a successful restart ({:?}).",
+                update.backup.display(),
+                error.kind()
+            );
+        }
+    }
+    if network_state_moved {
+        let _ = remove_path(&network_backup);
+    }
+    Ok(())
+}
+
+/// Restore the old path set after a failed user-mode activation.
+fn restore_update_paths(updates: &mut [UpdatePath]) -> io::Result<()> {
+    let mut first_error = None;
+    for update in updates.iter_mut().rev() {
+        if update.installed {
+            match remove_path(&update.destination) {
+                Ok(()) => update.installed = false,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            }
+        }
+        if update.had_destination {
+            match fs::rename(&update.backup, &update.destination) {
+                Ok(()) => update.had_destination = false,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Err(error) = remove_path(&update.staging) {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Remove one path without following its final component.
+fn remove_path(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Load one launchd property list and wait for the named agent to be running.
+fn bootstrap_agent(uid: u32, plist: &Path, label: &str) -> io::Result<()> {
+    launchctl_checked(&[
+        "bootstrap".into(),
+        format!("gui/{uid}").into(),
+        plist.to_owned().into(),
+    ])?;
+    let deadline = Instant::now() + START_WAIT;
+    while !agent_running_label(uid, label)? {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(
+                "launchd did not report the infraternal agent as running",
+            ));
+        }
+        // launchd exposes job readiness through polling.
         std::thread::sleep(Duration::from_millis(200));
     }
     Ok(())
@@ -957,6 +1294,8 @@ impl Install {
         cancelled: &Cancellation,
     ) -> io::Result<()> {
         cancelled.check()?;
+        #[cfg(feature = "desktop")]
+        let artifacts = super::macos::desktop_artifacts(source)?;
         let binary = self.paths.binary.clone();
         let mut input = fs::File::open(source)?;
         if !input.metadata()?.is_file() {
@@ -978,6 +1317,18 @@ impl Install {
         let _ = fs::remove_file(&staging);
         published?;
         self.record(binary.clone(), &staged);
+        #[cfg(feature = "desktop")]
+        if let Some(artifacts) = &artifacts {
+            super::macos::verify_signature(
+                &binary,
+                &infraternal_shim::code_identity::signed_by(&artifacts.signer),
+            )?;
+            self.desktop(artifacts)?;
+        } else {
+            eprintln!(
+                "infraternal: app windows skipped; this infraternal build is not signed with a certificate."
+            );
+        }
         let receipt = self.paths.receipt();
         let saved = write_new(&receipt, format!("{}\n", host.simple()).as_bytes(), 0o600)?;
         self.record(receipt, &saved);
@@ -1024,7 +1375,13 @@ impl Install {
                 Ok(metadata) if metadata.is_dir() => {
                     // The newly created agent directories own dynamically written state.
                     // Remove their parent only when empty so a replacement child survives.
-                    if [&self.paths.data, &self.paths.state, &self.paths.logs].contains(&&path) {
+                    #[cfg(feature = "desktop")]
+                    let capture_app = path == self.paths.capture_app;
+                    #[cfg(not(feature = "desktop"))]
+                    let capture_app = false;
+                    if [&self.paths.data, &self.paths.state, &self.paths.logs].contains(&&path)
+                        || capture_app
+                    {
                         fs::remove_dir_all(&path)
                     } else {
                         fs::remove_dir(&path)
@@ -1036,6 +1393,49 @@ impl Install {
             };
             removed & result.is_ok()
         })
+    }
+
+    /// Publish the helper and capture app beside the CLI as one signed release set.
+    #[cfg(feature = "desktop")]
+    fn desktop(&mut self, artifacts: &super::macos::DesktopArtifacts) -> io::Result<()> {
+        use infraternal_shim::code_identity;
+
+        let destination = self.paths.desktop_helper.clone();
+        let staging =
+            destination.with_file_name(format!(".infraternal-up-{}.pending", uuid::Uuid::new_v4()));
+        let mut input = fs::File::open(&artifacts.helper)?;
+        if !input.metadata()?.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "The desktop helper is not a regular file.",
+            ));
+        }
+        let output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&staging)?;
+        let published = super::macos::publish_binary(&mut input, output, &staging, &destination);
+        let _ = fs::remove_file(&staging);
+        published?;
+        let metadata = fs::symlink_metadata(&destination)?;
+        self.record(destination.clone(), &metadata);
+        super::macos::verify_signature(
+            &destination,
+            &code_identity::requirement(super::macos::DESKTOP_HELPER, &artifacts.signer)?,
+        )?;
+
+        let app = self.paths.capture_app.clone();
+        super::macos::copy_capture_app(
+            &artifacts.app,
+            &app,
+            &code_identity::requirement("com.infraternal.desktop.helper", &artifacts.signer)?,
+            false,
+        )?;
+        let metadata = fs::symlink_metadata(&app)?;
+        self.record(app, &metadata);
+        Ok(())
     }
 }
 
@@ -1323,7 +1723,12 @@ fn launchctl_checked(arguments: &[OsString]) -> io::Result<()> {
 
 /// Whether launchd reports the user-mode agent running in `uid`'s session.
 fn agent_running(uid: u32) -> io::Result<bool> {
-    let output = launchctl(&["print".into(), format!("gui/{uid}/{AGENT_LABEL}").into()])?;
+    agent_running_label(uid, AGENT_LABEL)
+}
+
+/// Whether launchd reports `label` running in `uid`'s graphical session.
+fn agent_running_label(uid: u32, label: &str) -> io::Result<bool> {
+    let output = launchctl(&["print".into(), format!("gui/{uid}/{label}").into()])?;
     Ok(output.status.success()
         && String::from_utf8_lossy(&output.stdout)
             .lines()

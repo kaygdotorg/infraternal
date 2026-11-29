@@ -169,6 +169,67 @@ fn a_console_change_during_a_leg_latches_gone() {
     assert_eq!(metadata.gone_reason(), EndReason::ConsoleUserChanged);
 }
 
+/// A missing permission stops capture retries and remains available to the browser's status request.
+#[tokio::test]
+async fn a_missing_permission_stops_capture_retries_with_a_named_state() {
+    let bridge = SourceBridge::new("missing-runtime".into(), "missing-helper".into(), 2);
+    bridge.set_enabled(true).await.unwrap();
+    let id = Uuid::from_u128(10);
+    bridge.prepare(id, start()).unwrap();
+    let metadata = bridge.0.state.lock().unwrap().prepared[&id]
+        .metadata
+        .clone();
+
+    metadata.latch_missing_permission("screen_recording");
+
+    let reply = bridge.prepare(id, start()).unwrap();
+    assert_eq!(reply["state"], "permission_missing");
+    assert_eq!(reply["permission"], "screen_recording");
+    let status = bridge.clock(Some(id)).await.unwrap();
+    assert_eq!(status["state"], "permission_missing");
+    assert_eq!(status["permission"], "screen_recording");
+    metadata.latch_missing_permission("unknown");
+    assert_eq!(metadata.missing_permission(), Some("screen_recording"));
+}
+
+/// An input refused for want of Accessibility never ends the picture (#615, J1405): with the
+/// helper gone, re-preparing the session (what the server does to reconnect) still answers
+/// ready, the status explains the refusal, and an input accepted after the grant clears it.
+#[tokio::test]
+async fn an_accessibility_refusal_survives_helper_loss_and_clears_after_the_grant() {
+    let bridge = SourceBridge::new("missing-runtime".into(), "missing-helper".into(), 2);
+    bridge.set_enabled(true).await.unwrap();
+    let id = Uuid::from_u128(12);
+    bridge.prepare(id, start()).unwrap();
+    let metadata = bridge.0.state.lock().unwrap().prepared[&id]
+        .metadata
+        .clone();
+    // The companion refused an input; then its helper ended (no worker remains).
+    crate::source_worker::note_input_result_for_test(
+        &metadata,
+        br#"{"accepted":false,"reason":"permission_missing","permission":"accessibility"}"#,
+    );
+    let reconnect = bridge.prepare(id, start()).unwrap();
+    assert_ne!(
+        reconnect["state"], "permission_missing",
+        "an input refusal ended the capture on reconnect: {reconnect}"
+    );
+    let status = bridge.clock(Some(id)).await.unwrap();
+    assert_eq!(status["permission"], "accessibility");
+    // Accessibility allowed; the next input reaches the Mac and the refusal is gone.
+    crate::source_worker::note_input_result_for_test(&metadata, br#"{"accepted":true}"#);
+    assert!(
+        bridge.clock(Some(id)).await.is_err(),
+        "with no live helper and no refusal, the clock has nothing to report"
+    );
+    // Screen Recording still ends the stream for good.
+    metadata.latch_missing_permission("screen_recording");
+    assert_eq!(
+        bridge.prepare(id, start()).unwrap()["state"],
+        "permission_missing"
+    );
+}
+
 /// A console change tells the server why through the `gone` reply, so the viewer
 /// hears "the person changed" (Close 4411), while a closed window keeps its
 /// default reason, and the first reason a session latched stays (#146).

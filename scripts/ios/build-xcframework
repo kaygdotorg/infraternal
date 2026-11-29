@@ -67,6 +67,9 @@ linkers=("CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=$mac_cc"
     "CARGO_TARGET_AARCH64_APPLE_IOS_LINKER=$ios_skip_cc"
     "CARGO_TARGET_AARCH64_APPLE_IOS_SIM_LINKER=$ios_skip_cc")
 
+printf '==> Packet Tunnel recovery tests\n'
+"$repo/scripts/ios/test-tunnel"
+
 printf '==> pinned host libraries for UniFFI binding generation\n'
 nix_run env "${common[@]}" "${linkers[@]}" "SDKROOT=$mac_sdk" cargo build --locked --release \
     --target aarch64-apple-darwin --package infraternal-client-ffi --package infraternal-tunnel-ffi \

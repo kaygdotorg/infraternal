@@ -22,6 +22,7 @@
  */
 import { activeGlass, glassTint, GLASS_ADAPT_VARS, type Theme } from "./themes";
 import { clearSolution, glassSeen, nominalOpacity } from "./glass-rules.on-demand";
+import { triggeredByKeyboard } from "./input-source";
 // The rules are written by the same chunk: `themes.ts` requests this module at the start of boot and calls `installGlassRules`.
 export { installGlassRules } from "./glass-rules.on-demand";
 import { hexToRgb, luminanceOf, type BackdropRange, type Rgb } from "./glass-contrast";
@@ -167,6 +168,7 @@ export const FADE_MS = 160;
  * the card showed to what it shows now, so glass turning solid (or back) never pops. It uses the Web Animations API, which
  * layers over whatever transitions the card already has (opening, hiding), so none of those is touched. Skipped for a
  * card that is not drawn yet and for reduced motion. Only text colours, which are a few percent apart, change at once.
+ * {@link writeSolution} does not call it for a keyboard-opened card's first answer (#646).
  */
 function crossFade(surface: HTMLElement, change: () => void): void {
   const drawn = surface.isConnected && !surface.hidden && typeof surface.animate === "function" && !matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -192,14 +194,24 @@ function crossFade(surface: HTMLElement, change: () => void): void {
 /** The cross-fades this module started and that are still running, so a later change can end them before it reads the new value. */
 const fades = new WeakSet<Animation>();
 
-/** Writes a solved opacity, blur and text colours onto `surface`, where the glass rules read them in place of the static floor. */
+/**
+ * Writes a solved opacity, blur and text colours onto `surface`, where the glass rules read them in place of the static floor.
+ *
+ * A change of fill cross-fades ({@link crossFade}), with one exception: the first answer a surface gets belongs to its opening
+ * (it replaces the static floor a few frames after the card appears), so when a key opened it, that answer is written at once
+ * and the card is settled from the start (#427, #646). Later answers, which come from what is behind an open card changing,
+ * and the first answer of a card opened with the pointer, still cross-fade (D365, #448).
+ */
 function writeSolution(surface: HTMLElement, sol: ReturnType<typeof glassSeen>, theme: Theme): void {
-  crossFade(surface, () => {
+  const write = (): void => {
     surface.style.setProperty(GLASS_ADAPT_VARS.overlay, `rgb(${hexToRgb(glassTint(theme)).join(" ")} / ${sol.alpha})`);
     // The answer, for the rules that drop the blur of a solid card and keep a glass card's own (see `installGlassRules`).
     surface.dataset.glassAnswer = sol.solid ? "solid" : "glass";
     for (const [role, colour] of Object.entries(sol.colours)) surface.style.setProperty(GLASS_ADAPT_VARS.role(role), colour);
-  });
+  };
+  // `glassAnswer` is absent until a tracker has answered, and again after `clearSolution` (the card closed, or the theme changed).
+  if (surface.dataset.glassAnswer === undefined && triggeredByKeyboard()) write();
+  else crossFade(surface, write);
 }
 
 /** What a tracker hands back to `glass-under.on-demand.ts`: nudge it to look again, or stop it and restore the floor. */

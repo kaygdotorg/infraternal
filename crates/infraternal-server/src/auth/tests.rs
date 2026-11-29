@@ -1066,16 +1066,11 @@ async fn device_join_request_inspects_as_a_key_and_mode_bound_machine_join() {
     assert!(review.get("key_fingerprint").is_some());
 }
 
-/// A Member can inspect the device code, but approval requires an Owner or Admin session.
+/// A Member cannot inspect or approve the device request after losing approval rights.
 #[tokio::test]
 async fn device_join_approval_refuses_a_member_session() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
-    sqlx::query("UPDATE users SET owner=0 WHERE id=?")
-        .bind(&f.user)
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
     let app = super::http::router(f.auth.clone());
     let start = json!({
         "kind": "join_machine",
@@ -1122,6 +1117,30 @@ async fn device_join_approval_refuses_a_member_session() {
         .await
         .unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);
+    // The owner looked while they could approve. Without that right the same
+    // session can neither look again nor start the approval.
+    sqlx::query("UPDATE users SET owner=0 WHERE id=?")
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/auth/device-inspect")
+                .header("content-type", "application/json")
+                .header("origin", ORIGIN)
+                .header("cookie", format!("__Host-infraternal={}", f.session))
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({"code": approval["user_code"]})).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
     let response = app
         .oneshot(
             axum::http::Request::builder()
@@ -3895,6 +3914,9 @@ mod action_tap_tests;
 mod admin_window_tests;
 #[path = "api_expiry_tests.rs"]
 mod api_expiry;
+/// The waiting list, match words and approval records (#580).
+#[path = "device_approval_tests.rs"]
+mod device_approval_tests;
 #[path = "key_lifetime_tests.rs"]
 mod key_lifetime_tests;
 /// Community account and invitation regression tests.

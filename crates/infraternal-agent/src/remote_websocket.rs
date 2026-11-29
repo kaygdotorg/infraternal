@@ -95,7 +95,7 @@ pub struct WebSocketCarrier<T> {
     /// The unread rest of the last binary message.
     pending: Bytes,
     /// Ticks every [`KEEPALIVE`] while reads wait.
-    keepalive: Interval,
+    keepalive: Option<Interval>,
     /// A keepalive ping is due but the socket could not take it yet.
     ping_due: bool,
     /// A ping was queued from the read side and still has to be flushed.
@@ -111,10 +111,17 @@ impl<T> WebSocketCarrier<T> {
     pub fn new(socket: WebSocketStream<T>) -> Self {
         let mut keepalive = tokio::time::interval_at(Instant::now() + KEEPALIVE, KEEPALIVE);
         keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut carrier = Self::without_keepalive(socket);
+        carrier.keepalive = Some(keepalive);
+        carrier
+    }
+
+    /// Carry bytes and answer WebSocket pings without scheduling any local keepalive.
+    pub fn without_keepalive(socket: WebSocketStream<T>) -> Self {
         Self {
             socket,
             pending: Bytes::new(),
-            keepalive,
+            keepalive: None,
             ping_due: false,
             ping_unflushed: false,
             finished: false,
@@ -142,7 +149,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocketCarrier<T> {
     /// Queue and flush a keepalive ping when its timer is due. Never blocks
     /// the read: a socket that cannot take the ping yet keeps it due.
     fn poll_keepalive(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        if self.keepalive.poll_tick(cx).is_ready() {
+        if self
+            .keepalive
+            .as_mut()
+            .is_some_and(|timer| timer.poll_tick(cx).is_ready())
+        {
             self.ping_due = true;
         }
         let mut socket = Pin::new(&mut self.socket);
@@ -320,23 +331,39 @@ pub async fn connect(
     https_system_roots: bool,
     server: &ServerTrust<'_>,
 ) -> io::Result<TcpTls> {
-    let socket = upgraded(public_origin, https_root, https_system_roots)
+    let socket = upgraded(public_origin, WS_PATH, https_root, https_system_roots)
         .await
         .map_err(preflight_io)?;
-    let config = remote_tls::client_config(identity, server.roots)?;
+    let config = remote_tls::client_config(identity, server.roots).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            "Check that this machine's saved enrollment is readable and belongs to this account.",
+        )
+    })?;
     let connection = remote_tls::dial_over(
         WebSocketCarrier::new(socket).into_carrier(),
         server.server_name,
         &config,
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            "The server could not verify the machine link, or the connection was interrupted. Ask the server administrator to check the enrollment and HTTPS link log.",
+        )
+    })?;
     // Dropping a refused connection closes it before any frame is sent.
     let leaf = connection
         .peer_leaf
         .as_ref()
         .and_then(|leaf| leaf.to_der().ok())
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-    server.floor.admit(&leaf)?;
+    server.floor.admit(&leaf).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            "The server offered an older certificate. Ask the server administrator to check the server's certificate and clock.",
+        )
+    })?;
     Ok(connection.channel)
 }
 
@@ -353,7 +380,7 @@ pub async fn preflight(
     https_root: Option<&X509>,
     https_system_roots: bool,
 ) -> Result<(), PreflightFailure> {
-    let socket = upgraded(public_origin, https_root, https_system_roots).await?;
+    let socket = upgraded(public_origin, WS_PATH, https_root, https_system_roots).await?;
     let host = origin(public_origin)
         .map(|(_, host, _)| host)
         .map_err(|_| PreflightFailure::InvalidOrigin)?;
@@ -364,19 +391,50 @@ pub async fn preflight(
 
 /// The IO error a link attempt reports for a preflight-stage failure.
 fn preflight_io(error: PreflightFailure) -> io::Error {
-    let kind = match error {
-        PreflightFailure::InvalidOrigin => io::ErrorKind::InvalidInput,
-        PreflightFailure::Dns => io::ErrorKind::AddrNotAvailable,
-        PreflightFailure::Connect => io::ErrorKind::NotConnected,
-        PreflightFailure::Tls => io::ErrorKind::PermissionDenied,
-        PreflightFailure::Upgrade | PreflightFailure::Link => io::ErrorKind::InvalidData,
+    let (kind, advice) = match error {
+        PreflightFailure::InvalidOrigin => (
+            io::ErrorKind::InvalidInput,
+            "Check the server address used to enroll this machine.",
+        ),
+        PreflightFailure::Dns => (
+            io::ErrorKind::AddrNotAvailable,
+            "Check that this machine can resolve the server's name.",
+        ),
+        PreflightFailure::Connect => (
+            io::ErrorKind::NotConnected,
+            "Check that this machine can reach the server over HTTPS.",
+        ),
+        PreflightFailure::Tls => (
+            io::ErrorKind::PermissionDenied,
+            "Ask the server administrator to check the public HTTPS certificate and its chain.",
+        ),
+        PreflightFailure::Upgrade | PreflightFailure::Link => (
+            io::ErrorKind::InvalidData,
+            "Ask the server administrator to check that its HTTPS listener and proxy accept WebSocket upgrades at /remote/agent.",
+        ),
     };
-    io::Error::new(kind, "remote HTTPS agent link refused")
+    io::Error::new(kind, advice)
+}
+
+/// Open an HTTP/1.1 WebSocket byte carrier on the enrolled public HTTPS origin.
+/// # Errors
+/// Reports an invalid origin, failed dial, untrusted HTTPS certificate or refused upgrade.
+pub async fn open_carrier(
+    public_origin: &str,
+    path: &str,
+    https_root: Option<&X509>,
+    https_system_roots: bool,
+) -> io::Result<impl AsyncRead + AsyncWrite + Send + Unpin + use<>> {
+    upgraded(public_origin, path, https_root, https_system_roots)
+        .await
+        .map(WebSocketCarrier::new)
+        .map_err(preflight_io)
 }
 
 /// Dial the origin, complete the outer TLS session and the WebSocket upgrade.
 async fn upgraded(
     public_origin: &str,
+    path: &str,
     root: Option<&X509>,
     system_roots: bool,
 ) -> Result<WebSocketStream<SslStream<TcpStream>>, PreflightFailure> {
@@ -410,7 +468,7 @@ async fn upgraded(
         .map_err(|_| PreflightFailure::Tls)?;
     url.set_scheme("wss")
         .map_err(|()| PreflightFailure::InvalidOrigin)?;
-    url.set_path(WS_PATH);
+    url.set_path(path);
     url.set_query(None);
     let request = url
         .as_str()
@@ -494,6 +552,42 @@ mod tests {
                 panic!("expected a binary message");
             };
             assert_eq!(data.len(), CARRIER_MESSAGE_MAX);
+        }
+    }
+
+    /// Preflight failures give the operator a concrete action for each connection stage.
+    #[test]
+    fn preflight_advice_names_the_failing_stage() {
+        for (stage, kind, advice) in [
+            (
+                PreflightFailure::InvalidOrigin,
+                io::ErrorKind::InvalidInput,
+                "server address",
+            ),
+            (
+                PreflightFailure::Dns,
+                io::ErrorKind::AddrNotAvailable,
+                "resolve the server's name",
+            ),
+            (
+                PreflightFailure::Connect,
+                io::ErrorKind::NotConnected,
+                "reach the server over HTTPS",
+            ),
+            (
+                PreflightFailure::Tls,
+                io::ErrorKind::PermissionDenied,
+                "certificate and its chain",
+            ),
+            (
+                PreflightFailure::Upgrade,
+                io::ErrorKind::InvalidData,
+                "WebSocket upgrades at /remote/agent",
+            ),
+        ] {
+            let error = preflight_io(stage);
+            assert_eq!(error.kind(), kind);
+            assert!(error.to_string().contains(advice));
         }
     }
 

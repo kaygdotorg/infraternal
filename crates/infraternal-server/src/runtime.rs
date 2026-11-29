@@ -528,6 +528,7 @@ async fn remote_router(
     mut enrollment: Option<EnrollmentService>,
     remote: Option<RemoteService>,
     trust: std::path::PathBuf,
+    #[cfg(all(feature = "mesh", target_os = "linux"))] relay_socket: Option<std::path::PathBuf>,
 ) -> Result<
     (
         Router,
@@ -605,9 +606,13 @@ async fn remote_router(
         }
         // The server's node serves the relay role when asked to (D402 Q4); the task lives
         // with the listeners.
+        #[cfg(all(feature = "mesh", target_os = "linux"))]
+        let websocket = relay_socket.is_some();
+        #[cfg(all(feature = "mesh", not(target_os = "linux")))]
+        let websocket = false;
         #[cfg(feature = "mesh")]
         if let Some(administration) = remote.ca_administration.as_ref()
-            && let Some(task) = crate::relay_role::start(administration, &remote.roots)
+            && let Some(task) = crate::relay_role::start(administration, &remote.roots, websocket)
         {
             listeners.keep_task(task);
         }
@@ -639,6 +644,13 @@ async fn remote_router(
             enrollment_store.clone(),
         ))
     });
+    #[cfg(all(feature = "mesh", target_os = "linux"))]
+    let remote_api = match relay_socket {
+        Some(socket) if listeners.is_some() => {
+            remote_api.map(|api| api.merge(crate::relay_http::router(socket)))
+        }
+        _ => remote_api,
+    };
     let removal = crate::remote_removal::Removal::new(
         auth.clone(),
         pool.clone(),
@@ -761,6 +773,13 @@ async fn build_router_core(
         });
     #[cfg(not(feature = "remote"))]
     let observed_server_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+    let relay_socket = (supplied_agent.is_none() && crate::relay_role::enabled()).then(|| {
+        config
+            .data_dir
+            .join("mesh")
+            .join(infraternal_plugin_mesh::relay_list::STREAM_SOCKET)
+    });
     let agent = if let Some(agent) = supplied_agent {
         agent
     } else {
@@ -843,6 +862,8 @@ async fn build_router_core(
         enrollment,
         remote,
         config.data_dir.join("ssh-trust"),
+        #[cfg(all(feature = "mesh", target_os = "linux"))]
+        relay_socket,
     )
     .await?;
     #[cfg(feature = "remote")]
@@ -1530,7 +1551,9 @@ fn browser_admission_token<'a>(
         | "/auth/security-settings"
         | "/auth/security-settings-update"
         | "/auth/api-list"
-        | "/auth/api-revoke" => BrowserSessionLane::Browser,
+        | "/auth/api-revoke"
+        // The signed-in page polls this while it is visible (#580).
+        | "/auth/device-waiting" => BrowserSessionLane::Browser,
         _ => return None,
     };
     auth::cookies::session(request.headers()).map(|cookie| (cookie.token, lane))
@@ -1707,6 +1730,7 @@ mod tests {
     };
     use crate::embedded::EmbeddedAgent;
     use axum::{body::Body, http::Request};
+    use infraternal_test_support::SocketTempDir;
     use std::{
         ffi::OsString,
         net::SocketAddr,
@@ -1720,8 +1744,9 @@ mod tests {
     };
     use tower::ServiceExt;
 
-    fn temp_dir() -> PathBuf {
-        std::env::temp_dir().join(format!("infraternal-server-{}", uuid::Uuid::new_v4()))
+    /// A private socket fixture directory for one server test, removed when the value drops.
+    fn temp_dir() -> SocketTempDir {
+        SocketTempDir::new("setup-token.sock").expect("create private server test directory")
     }
 
     /// Build a local server configuration that uses `data_dir` for test state.
@@ -3178,9 +3203,11 @@ mod tests {
         std::fs::remove_dir_all(data_dir).expect("remove temporary data directory");
     }
 
+    /// Proxy mode refuses to start until an explicit allowlist of peers is configured.
     #[tokio::test]
     async fn proxy_mode_requires_an_explicit_peer_allowlist() {
-        let mut config = config(temp_dir());
+        let directory = temp_dir();
+        let mut config = config(directory.path().to_path_buf());
         config.tls = None;
         config.behind_proxy = true;
         assert!(validate_config(&config).is_err());

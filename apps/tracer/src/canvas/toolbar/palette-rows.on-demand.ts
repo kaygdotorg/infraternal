@@ -18,19 +18,9 @@ import { byFrecency } from "../sessions/inventory";
 import { isTerminal } from "../views/body";
 import { viewKeys } from "./viewlist";
 import { bindingText, hintWithKeys } from "./shortcuts";
-import { hostEntries } from "./palette-hosts.on-demand";
+import { hostEntries, openShellEntries } from "./palette-hosts.on-demand";
 
-/**
- * "Open shell on <host>" for every admitted host the sessions adapter lists, offline and locked ones included (a host never vanishes from a
- * list because it cannot be reached right now). Keywords ride in the hint so "ssh", "terminal" and "console" find them. The palette lists these
- * rows with the rest, and the "+" beside the top pill shows only these (D390).
- */
-export function openShellEntries(cx: Ctx): PaletteEntry[] {
-  return cx.adapters.sessions.hosts().filter((host) => !host.state).map((host) => ({
-    group: "Console", glyph: "›_", icon: ICON.terminal, label: `Open shell on ${host.name}`,
-    hint: `terminal · ssh · console${host.online === false ? " · offline" : ""}`, action: `canvas:open:${host.id}`,
-  }));
-}
+export { openShellEntries };
 
 /** Every row the canvas offers, for the state as it is now. */
 export function canvasEntries(cx: Ctx): PaletteEntry[] {

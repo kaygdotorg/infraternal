@@ -89,13 +89,14 @@ impl Drop for Unpublished<'_> {
     }
 }
 impl RemoteBackend {
+    /// Recheck the signed-in owner's setup session before using its remote authority.
     async fn authorize(&self, authority: &Authority) -> Result<(), Failure> {
         let auth = self.base.auth.as_ref().ok_or_else(unavailable)?;
         if super::authorize_authority(auth, authority).await {
             Ok(())
         } else {
             Err(Failure::unsupported(
-                "The bootstrap session is no longer authorized.",
+                "This host setup session is no longer authorized.",
             ))
         }
     }
@@ -672,7 +673,7 @@ impl Backend for RemoteBackend {
                 .await
                 .map_err(|_| unavailable())?
                 .ok_or_else(|| {
-                    Failure::install("The host's SSH-proved key is unavailable; retry add-host.")
+                    Failure::install("The saved SSH key for this host is unavailable. Try adding the host again.")
                 })?;
             let request = InvitationRequest {
                 host_id: host,

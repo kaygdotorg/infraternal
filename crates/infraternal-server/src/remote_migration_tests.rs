@@ -1097,7 +1097,7 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
         "the same columns in the same order"
     );
     let mut expected = objects;
-    // The relay tombstone migration adds these alongside the host-key trigger.
+    // Later migrations add these alongside the host-key trigger.
     expected.push(("index".into(), "mesh_dataplane_removed_recency".into()));
     expected.push(("trigger".into(), "mesh_dataplane_removed_timestamp".into()));
     expected.push((
@@ -1107,6 +1107,7 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
     expected.push(("index".into(), "people_cleanup_due".into()));
     expected.push(("table".into(), "people_invites".into()));
     expected.push(("table".into(), "people_login_cleanup".into()));
+    expected.push(("index".into(), "terminal_sessions_remote_host_seen".into()));
     expected.sort();
     assert_eq!(
         schema_objects(&pool).await,

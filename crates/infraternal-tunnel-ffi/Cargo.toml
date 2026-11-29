@@ -25,9 +25,15 @@ quinn.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 uniffi.workspace = true
 uuid.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+infraternal-plugin-api.workspace = true
+infraternal-protocol.workspace = true
+openssl.workspace = true
+tokio-rustls.workspace = true
