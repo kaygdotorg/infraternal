@@ -226,6 +226,11 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     private func stopAndRemoveProfile() async {
         guard let manager else { return }
         if let session = manager.connection as? NETunnelProviderSession {
+            // Erase the saved key while the extension can still be asked. A stopped
+            // one erases it at its next start, which a new profile makes stale.
+            if session.status == .connected {
+                _ = try? await sendProviderMessage(session, command: "forget")
+            }
             session.stopVPNTunnel()
             for _ in 0..<50 {
                 if session.status == .disconnected || session.status == .invalid { break }
@@ -258,7 +263,14 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         }
         tunnelProtocol.providerBundleIdentifier = tunnelIdentifier
         tunnelProtocol.serverAddress = "Infraternal device join"
-        tunnelProtocol.providerConfiguration = ["hostname": deviceName]
+        // The extension ties its saved enrollment to this id, so a removed profile
+        // or a reinstall never resumes an old one.
+        let saved = (manager.protocolConfiguration as? NETunnelProviderProtocol)?
+            .providerConfiguration?["profile"] as? String
+        tunnelProtocol.providerConfiguration = [
+            "hostname": deviceName,
+            "profile": saved ?? UUID().uuidString,
+        ]
         manager.protocolConfiguration = tunnelProtocol
         manager.localizedDescription = "Infraternal"
         manager.isEnabled = true
@@ -268,7 +280,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             throw JoinFlowError.extensionUnavailable
         }
         let wasRunning = session.status == .connected
-        try session.startVPNTunnel(options: nil)
+        // Tell the extension this start is for a new join, not a resume.
+        try session.startVPNTunnel(options: ["join": NSNumber(value: true)])
         self.manager = manager
         try await waitUntilConnected(session)
         return (session, wasRunning)

@@ -3,20 +3,46 @@
 import CryptoKit
 import Foundation
 
-/// A Swift-owned identity key that UniFFI calls for the Rust CSR and QUIC TLS.
+/// A Swift-owned identity key that UniFFI calls for the Rust CSR and TLS.
 final class DeviceIdentity: DeviceSigner {
 #if targetEnvironment(simulator)
     /// The Simulator's test-only software identity key.
-    private let key = P256.Signing.PrivateKey()
+    private let key: P256.Signing.PrivateKey
 #else
     /// The device identity private key, which CryptoKit keeps in secure hardware.
     private let key: SecureEnclave.P256.Signing.PrivateKey
 #endif
 
     /// Makes the software key only in Simulator, and requests Secure Enclave on a device.
+    ///
+    /// CryptoKit's default access control for an Enclave key is
+    /// AfterFirstUnlockThisDeviceOnly, so a locked phone can still sign a
+    /// reconnect after its first unlock.
     init() throws {
-#if !targetEnvironment(simulator)
+#if targetEnvironment(simulator)
+        key = P256.Signing.PrivateKey()
+#else
         key = try SecureEnclave.P256.Signing.PrivateKey()
+#endif
+    }
+
+    /// Gets back the key that `handle` names.
+    init(handle: Data) throws {
+#if targetEnvironment(simulator)
+        key = try P256.Signing.PrivateKey(rawRepresentation: handle)
+#else
+        key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: handle)
+#endif
+    }
+
+    /// What to keep to get this key back. On a device it is the Enclave's wrapped
+    /// handle, useless anywhere else; the private key never leaves the Enclave. The
+    /// Simulator has no Enclave, so its test key is kept as raw bytes.
+    var handle: Data {
+#if targetEnvironment(simulator)
+        key.rawRepresentation
+#else
+        key.dataRepresentation
 #endif
     }
 

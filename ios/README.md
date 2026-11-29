@@ -5,7 +5,10 @@ extension for slice 1. The app sends device-start and redeem requests through
 `URLSession`, opens the server's approval page with
 `ASWebAuthenticationSession`, and passes the resulting invitation to the
 extension. The extension creates a P-256 key with CryptoKit in Simulator or
-the Secure Enclave on a device. Rust builds the CSR, checks the returned
+the Secure Enclave on a device. Once the server has accepted a join, the
+extension keeps the key's handle and the certificates in its own keychain item
+and resumes them at the next tunnel start, until the 7-day device certificate
+ends or the server removes the device. Rust builds the CSR, checks the returned
 certificate, and opens the authenticated device link over HTTPS. On iPhone,
 the extension starts the shared GotaTun node and enables Apple’s packet flow
 after the server's authenticated policy has been applied. The device and
