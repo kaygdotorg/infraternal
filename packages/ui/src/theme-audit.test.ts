@@ -97,7 +97,8 @@ test("shared secondary and disabled text tokens pass on page, card, and default 
       const secondaryRatio = contrast(secondary, surface);
       expect(secondaryRatio, `${id}: --ui-text-secondary on ${surface}`).toBeGreaterThanOrEqual(4.5);
       if (id === "ink" || id === "paper") addRatio(id, `${surfaceName} ${surface}`, "secondary token", secondaryRatio);
-      for (const { role, colour, need } of rolesOf(theme)) {
+      // These surfaces carry Settings and docs text, not terminal ANSI slots. The theme audit above keeps the terminal palette's own line.
+      for (const { role, colour, need } of rolesOf(theme).filter(({ role }) => !role.startsWith("ansi ") && !role.startsWith("bright "))) {
         const ratio = contrast(colour, surface);
         expect(ratio, `${id}: ${role} on ${surface}`).toBeGreaterThanOrEqual(need);
         if (id === "ink" || id === "paper") addRatio(id, `${surfaceName} ${surface}`, role, ratio);
