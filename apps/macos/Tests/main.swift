@@ -729,14 +729,12 @@ checks.test("a PATH that already runs the same command counts as found") {
     checks.equal(link.reach(path: link.installed.deletingLastPathComponent().path), .found)
 }
 
-/// A joined Mac whose screen recording is granted from the third question on.
+/// A joined Mac whose screen recording is granted once the file `grant` exists.
 let permissionsCommand = """
-n=$(cat "$here/asked" 2>/dev/null || echo 0)
 case "$2" in
 status) echo '\(statusLine(install: "user", helper: "current", server: "https://w.example", agentRunning: true))' ;;
 permissions)
-  n=$((n+1)); echo $n > "$here/asked"
-  if [ $n -ge 3 ] && [ ! -e "$here/never" ]; then granted=true; else granted=false; fi
+  if [ -e "$here/grant" ]; then granted=true; else granted=false; fi
   echo "{\\"event\\":\\"permissions\\",\\"screen_recording\\":$granted,\\"accessibility\\":false}" ;;
 request) echo '{"event":"permissions","screen_recording":false,"accessibility":false}' ;;
 esac
@@ -752,8 +750,10 @@ await checks.asyncTest("a missing grant is requested, its pane opened, and confi
     let allowing = Task { await app.allow(.screenRecording) }
     checks.expect(await eventually { app.waitingFor == .screenRecording })
     checks.equal(app.granted, nil)
+    checks.expect(await eventually { command.calls.contains("__app request screen_recording") })
+    checks.equal(app.granted, nil)
+    try Data().write(to: command.folder.appendingPathComponent("grant"))
     await allowing.value
-    checks.expect(command.calls.contains("__app request screen_recording"), "\(command.calls)")
     checks.equal(mac.calls, [
         "open x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
     ])
@@ -764,7 +764,6 @@ await checks.asyncTest("a missing grant is requested, its pane opened, and confi
 
 await checks.asyncTest("opening the pane is not a grant, and waiting can stop") {
     let command = try FakeCommand(permissionsCommand)
-    try Data().write(to: command.folder.appendingPathComponent("never"))
     let app = model(command, FakeMac(home: command.folder))
     app.pollEvery = .milliseconds(20)
     let allowing = Task { await app.allow(.accessibility) }
@@ -812,6 +811,30 @@ await checks.asyncTest("after a setup that finished, a quit has nothing to undo"
     await app.setUp()
     checks.equal(app.screen, .main)
     checks.equal(app.hasQuitWork, false)
+}
+
+await checks.asyncTest("the capture app is asked nothing until the person asks for a permission") {
+    let command = try FakeCommand(permissionsCommand)
+    let app = model(command, FakeMac(home: command.folder))
+    app.pollEvery = .milliseconds(20)
+    await app.readPermissionsIfAsked()
+    checks.equal(command.calls.filter { $0.contains("permissions") }, [])
+    try Data().write(to: command.folder.appendingPathComponent("grant"))
+    await app.allow(.screenRecording)
+    let asked = command.calls.filter { $0 == "__app permissions" }.count
+    await app.readPermissionsIfAsked()
+    checks.equal(command.calls.filter { $0 == "__app permissions" }.count, asked + 1)
+}
+
+await checks.asyncTest("a permission already granted opens no pane and asks macOS nothing") {
+    let command = try FakeCommand(permissionsCommand)
+    try Data().write(to: command.folder.appendingPathComponent("grant"))
+    let mac = FakeMac(home: command.folder)
+    let app = model(command, mac)
+    await app.allow(.screenRecording)
+    checks.equal(app.granted, .screenRecording)
+    checks.equal(mac.calls, [])
+    checks.equal(command.calls, ["__app permissions"])
 }
 
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")

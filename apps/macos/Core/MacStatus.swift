@@ -44,6 +44,8 @@ struct MacStatus: Decodable, Equatable {
     let current: Bool?
     /// `none`, `update` (this app replaces them) or `newer_installed`.
     let pending: String?
+    /// Whether the capture app for app windows is installed.
+    let appWindows: Bool?
     /// Where the installed command lives.
     let command: String?
     /// Mesh facts from the running agent.

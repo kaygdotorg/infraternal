@@ -498,6 +498,7 @@ async fn status(uid: u32) -> Result<Value, Stop> {
         "agent": service.map(|service| json!({"loaded": service.loaded, "running": service.running})),
         "current": user.then_some(pending == "none"),
         "pending": pending,
+        "app_windows": user && capture_executable(&paths).is_some(),
         "command": user.then(|| paths.binary.display().to_string()),
         "mesh": mesh,
         "local_network": local_network,
@@ -680,17 +681,29 @@ fn restart_agent(paths: &Paths, uid: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// The installed capture app's program, if this install has app windows.
+#[cfg(feature = "desktop")]
+fn capture_executable(paths: &Paths) -> Option<std::path::PathBuf> {
+    Some(
+        paths
+            .capture_app
+            .join("Contents/MacOS/InfraternalCaptureHelper"),
+    )
+    .filter(|executable| executable.is_file())
+}
+
+/// A build without app windows installs no capture app.
+#[cfg(not(feature = "desktop"))]
+fn capture_executable(_paths: &Paths) -> Option<std::path::PathBuf> {
+    None
+}
+
 /// What the installed capture app may do, after asking macOS for `request` if given.
 /// The capture app answers for itself, so the grant checked is the one capture uses.
 #[cfg(feature = "desktop")]
 fn permissions(uid: u32, request: Option<&str>) -> Result<Value, Stop> {
     let paths = Paths::for_uid(uid).map_err(|error| Stop::because("local_state", error))?;
-    let executable = paths
-        .capture_app
-        .join("Contents/MacOS/InfraternalCaptureHelper");
-    if !executable.is_file() {
-        return Err(Stop::new("no_app_windows"));
-    }
+    let executable = capture_executable(&paths).ok_or_else(|| Stop::new("no_app_windows"))?;
     let answer = match request {
         Some(permission) => {
             infraternal_plugin_desktop::native::request_permission(&executable, permission)

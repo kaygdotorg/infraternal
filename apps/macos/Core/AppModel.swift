@@ -101,6 +101,8 @@ final class AppModel: ObservableObject {
         static let pathFile = "pathEditFile"
         /// The line the app added.
         static let pathLine = "pathEditLine"
+        /// Whether the person has asked for a desktop permission here.
+        static let askedPermissions = "askedDesktopPermissions"
         /// The name this app gave the host.
         static func name(_ host: String) -> String { "name." + host }
     }
@@ -469,6 +471,14 @@ final class AppModel: ObservableObject {
         return "Removed the PATH line this app added to \(file.path)."
     }
 
+    /// What a visit to This Mac asks: nothing until the person has asked for a
+    /// permission here. Asking the capture app about Accessibility makes macOS start
+    /// its prompt, which must follow the person's own action (D208).
+    func readPermissionsIfAsked() async {
+        guard defaults.bool(forKey: Key.askedPermissions) else { return }
+        await readPermissions()
+    }
+
     /// Asks the capture app what it may do.
     func readPermissions() async {
         var read: Permissions?
@@ -488,6 +498,14 @@ final class AppModel: ObservableObject {
         stoppedWaiting = false
         waitingFor = permission
         defer { waitingFor = nil }
+        if permission.request != nil {
+            defaults.set(true, forKey: Key.askedPermissions)
+        }
+        // Already granted: say so, and open nothing.
+        if await isGranted(permission) {
+            granted = permission
+            return
+        }
         if let request = permission.request {
             await events(["request", request]) { event in
                 if case let .permissions(permissions) = event { self.permissions = permissions }

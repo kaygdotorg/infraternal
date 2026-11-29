@@ -47,8 +47,8 @@ struct ThisMacView: View {
         // Asking the login shell for its PATH starts a shell: once per visit is
         // enough, and again only after the link changes.
         .task(id: model.linkState) { await model.readLinkReach() }
-        // The capture app is asked once per visit, and while a grant is awaited.
-        .task(id: model.status?.current) { await model.readPermissions() }
+        // After the person has asked for a permission once, a visit shows its state.
+        .task(id: model.status?.current) { await model.readPermissionsIfAsked() }
     }
 
     /// The standing in words, with an icon for its tone.
@@ -119,7 +119,7 @@ struct ThisMacView: View {
                 return status.localNetwork == "denied" || status.localNetwork == "allowed"
                     && model.granted == .localNetwork || model.waitingFor == .localNetwork
             }
-            return model.permissions != nil
+            return status.appWindows == true
         }
         if !shown.isEmpty {
             rows {
