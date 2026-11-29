@@ -778,8 +778,10 @@ export function mountCanvas(core: CoreScreen, hostName: string): CanvasControlle
     if (windowOf(event.target)) {
       // Let a window use scroll input while it has room. At an edge, or over a fixed-height body or its chrome, swallow it
       // here so no later handler can turn it into canvas movement.
-      if (!windowCanScroll(event.target, horizontal, vertical)) event.preventDefault();
-      event.stopPropagation();
+      if (!windowCanScroll(event.target, horizontal, vertical)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
       return;
     }
     if (Math.abs(horizontal) > Math.abs(vertical)) {

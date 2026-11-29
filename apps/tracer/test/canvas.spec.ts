@@ -67,6 +67,35 @@ test("desktop: horizontal trackpad scrolling over a terminal or header never pan
   expect(rest.transform).toMatch(/^translate3d\(-?\d+(\.\d+)?px, 0px, 0px\)$/);
 });
 
+test("desktop: a window's scrollable body still scrolls and never hands its edge to the canvas", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openCanvas(page);
+  const window = page.locator(".ui-window").first();
+  await window.locator(".ui-window-body").evaluate((body) => {
+    const scroller = document.createElement("div");
+    scroller.id = "window-wheel-scroller";
+    scroller.style.cssText = "position:absolute;inset:12px;z-index:20;overflow:auto;background:transparent";
+    const content = document.createElement("div");
+    content.style.cssText = "height:900px;width:100%";
+    scroller.append(content);
+    body.append(scroller);
+  });
+  const scroller = page.locator("#window-wheel-scroller");
+  const box = (await scroller.boundingBox())!;
+  const before = (await offset(page)).x;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.wheel(0, 180);
+  await expect.poll(() => scroller.evaluate((node) => node.scrollTop)).toBeGreaterThan(50);
+  expect((await offset(page)).x, "the canvas stayed still while the window content scrolled").toBe(before);
+  await scroller.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+  const end = await scroller.evaluate((node) => node.scrollTop);
+  await page.mouse.wheel(0, 180);
+  // sleep: allow any wrongly started canvas spring to show itself; no event marks a missing movement
+  await page.waitForTimeout(500);
+  expect(await scroller.evaluate((node) => node.scrollTop), "the window stayed at its scroll end").toBe(end);
+  expect((await offset(page)).x, "scrolling past the window's edge did not pan the canvas").toBe(before);
+});
+
 test("desktop: a click on an inactive window activates it without moving focus into it", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await openCanvas(page);
