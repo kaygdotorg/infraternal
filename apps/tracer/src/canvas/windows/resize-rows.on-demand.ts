@@ -12,9 +12,9 @@ import { currentUiScale } from "../../../../../packages/ui/src/ui-scale";
 import type { Ctx, WinRec } from "../context";
 import { setColumnWidth } from "../layout/column-els";
 import { scrollerOf } from "../layout/columns";
-import { maxColumnWidth } from "../window-sizes";
+import { resizeMaxWidth } from "./resize-limit";
 
-/** Creates the resize handlers for one window in a row group, keeping the dragged edge inside the viewport. */
+/** Creates the resize handlers for one window in a row group; the width limit is `resizeMaxWidth` (D195, phones also the screen). */
 export function rowsResize(cx: Ctx, rec: WinRec): { begin(colEl: HTMLElement, edge: ResizeEdge): ResizeStart; apply(colEl: HTMLElement, f: ResizeFrame): void } {
   const cam = cx.camera.cam;
   /** The free space left of the window when the gesture began. */
@@ -27,18 +27,8 @@ export function rowsResize(cx: Ctx, rec: WinRec): { begin(colEl: HTMLElement, ed
       leftOrigin = parseFloat(root.style.marginLeft) || 0;
       const top = (parseFloat(root.style.marginTop) || 0) * cam.z;
       const width = root.offsetWidth * cam.z;
-      const viewportWidth = cx.viewport.clientWidth;
-      const widest = Math.min(maxColumnWidth(viewportWidth), viewportWidth) * cam.z;
-      // Read actual screen geometry once at gesture start; resize frames do not trigger layout reads.
-      const viewport = cx.viewport.getBoundingClientRect();
-      const screenLeft = root.getBoundingClientRect().left - viewport.left;
-      const available = edge.includes("e")
-        ? viewportWidth - screenLeft
-        : edge.includes("w")
-          ? screenLeft + width
-          : widest;
-      // The opposite edge stays fixed, so only the space on the dragged side can be used.
-      const maxWidth = Math.max(width, Math.min(widest, available));
+      // D195's limit; on a phone also the screen edge on the dragged side (resize-limit.ts).
+      const maxWidth = resizeMaxWidth(cx, root, width, edge, cam.z);
       return { width, height: root.offsetHeight * cam.z, top, minWidth: 300 * currentUiScale() * cam.z, minHeight: 160 * currentUiScale() * cam.z, maxWidth, areaHeight: (scrollerOf(colEl).clientHeight - 28) * cam.z };
     },
     apply(colEl, f) {

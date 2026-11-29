@@ -22,7 +22,7 @@ import { onDemand, whenIdle } from "../../on-demand";
 import { coarse } from "../dom";
 import { scrollerOf } from "../layout/columns";
 import { drawnWidthOf, setColumnWidth } from "../layout/column-els";
-import { maxColumnWidth } from "../window-sizes";
+import { resizeMaxWidth } from "./resize-limit";
 import { currentUiScale } from "../../../../../packages/ui/src/ui-scale";
 import { RecentList } from "../recency";
 
@@ -228,18 +228,8 @@ export function resizeHost(cx: Ctx, rec: WinRec): WindowResizeHost {
       const width = (drawnWidthOf(colEl) || colEl.offsetWidth) * cam.z;
       origin = { x: rec.owner.x, w: Math.round(width / cam.z) };
       const top = (parseFloat(rec.card.root.style.marginTop) || 0) * cam.z;
-      const viewportWidth = cx.viewport.clientWidth;
-      const widest = Math.min(maxColumnWidth(viewportWidth), viewportWidth) * cam.z;
-      // Read actual screen geometry once at gesture start; a frame must not force layout while the finger moves.
-      const viewport = cx.viewport.getBoundingClientRect();
-      const screenLeft = rec.card.root.getBoundingClientRect().left - viewport.left;
-      const available = edge.includes("e")
-        ? viewportWidth - screenLeft
-        : edge.includes("w")
-          ? screenLeft + width
-          : widest;
-      // Keep the opposite edge fixed without letting the dragged edge resize the card beyond the viewport.
-      const maxWidth = Math.max(width, Math.min(widest, available));
+      // D195's limit; on a phone also the screen edge on the dragged side (resize-limit.ts).
+      const maxWidth = resizeMaxWidth(cx, rec.card.root, width, edge, cam.z);
       return { width, height: rec.card.root.offsetHeight * cam.z, top, minWidth: 300 * currentUiScale() * cam.z, minHeight: 160 * currentUiScale() * cam.z, maxWidth, areaHeight: (scrollerOf(colEl).clientHeight - 28) * cam.z };
     },
     apply(f: ResizeFrame): void {
