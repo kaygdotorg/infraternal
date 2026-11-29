@@ -91,9 +91,15 @@ final class ApprovalWindow: NSObject, ASWebAuthenticationPresentationContextProv
 
 /// Copies text for the person to paste.
 enum Pasteboard {
-    static func copy(_ text: String) {
+    /// The conventional marker that asks clipboard managers to keep no history.
+    private static let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+
+    /// Puts `text` on the pasteboard. Pass `secret` for a live capability such as
+    /// an approval link.
+    static func copy(_ text: String, secret: Bool = false) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        if secret { NSPasteboard.general.setString("", forType: concealed) }
     }
 }
 
@@ -117,9 +123,11 @@ enum ShellPath {
             process.standardOutput = output
             process.standardError = FileHandle.nullDevice
             guard (try? process.run()) != nil else { return nil }
+            // An interactive shell ignores the ordinary termination signal.
+            let identifier = process.processIdentifier
             let watchdog = Task.detached {
                 try await Task.sleep(for: limit)
-                process.terminate()
+                kill(identifier, SIGKILL)
             }
             let data = (try? output.fileHandleForReading.readToEnd()) ?? nil
             process.waitUntilExit()

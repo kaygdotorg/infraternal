@@ -5,13 +5,18 @@ import SwiftUI
 /// The application entry point.
 @main
 struct InfraternalMacApp: App {
+    /// The app's one source of truth.
     @StateObject private var model = AppModel()
 
+    /// The single window and its menu command.
     var body: some Scene {
         Window("Infraternal", id: "main") {
             RootView(model: model)
                 .frame(minWidth: 720, minHeight: 520)
                 .tint(Ink.accent)
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    model.quitting()
+                }
         }
         .defaultSize(width: 960, height: 640)
         .commands {
@@ -49,7 +54,7 @@ private struct RootView: View {
     }
 }
 
-/// The sidebar with the Console and this Mac.
+/// The main window: a sidebar with the Console and this Mac.
 private struct MainView: View {
     @ObservedObject var model: AppModel
 

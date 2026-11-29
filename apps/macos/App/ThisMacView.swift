@@ -91,7 +91,7 @@ struct ThisMacView: View {
                     }
                 }
             }
-            FactRow(label: "Version", value: status.version)
+            ValueRow(label: "Version", value: status.version)
         }
     }
 
@@ -273,6 +273,7 @@ private struct ValueRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .linkPointer()
         .help("Copy")
         .accessibilityLabel("\(label), \(value)")
     }
@@ -329,26 +330,44 @@ private struct Confirmation: View {
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
                 Spacer()
-                Button(action: cancel) { Image(systemName: "xmark").frame(width: 28, height: 28) }
+                Button(action: cancel) { icon("xmark", Ink.secondary) }
                     .help("Keep")
                     .keyboardShortcut(.cancelAction)
                     .accessibilityLabel("Keep")
                     .accessibilityIdentifier("keep")
-                Button(action: confirm) {
-                    Image(systemName: "checkmark").frame(width: 28, height: 28).foregroundStyle(Ink.danger)
-                }
-                .help("Remove")
-                .accessibilityLabel("Remove")
-                .accessibilityIdentifier("confirm-remove")
+                Button(action: confirm) { icon("checkmark", Ink.danger) }
+                    .help("Remove")
+                    .accessibilityLabel("Remove")
+                    .accessibilityIdentifier("confirm-remove")
             }
-            .buttonStyle(.borderless)
-            // No ring appears on its own; Escape still keeps.
-            .focusEffectDisabled()
+            // Plain and not focusable: the popover must not ring a button nobody
+            // chose. Escape still keeps, and nothing removes by Return.
+            .buttonStyle(.plain)
+            .focusable(false)
         }
         .padding(16)
         .frame(width: 300)
         // Solid: the rows behind a translucent card made its text hard to read.
         .presentationBackground(Ink.card)
+    }
+
+    /// A 28 point icon target.
+    private func icon(_ name: String, _ colour: Color) -> some View {
+        Image(systemName: name)
+            .foregroundStyle(colour)
+            .frame(width: 28, height: 28)
+            .contentShape(Rectangle())
+    }
+}
+
+private extension View {
+    /// The pointing hand over something that acts when clicked, where macOS offers it.
+    @ViewBuilder func linkPointer() -> some View {
+        if #available(macOS 15.0, *) {
+            pointerStyle(.link)
+        } else {
+            self
+        }
     }
 }
 

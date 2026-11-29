@@ -61,6 +61,22 @@ final class BridgeRun: @unchecked Sendable {
         if process.isRunning { process.terminate() }
     }
 
+    /// Waits, for a short while, for a started run to exit. Used only while the app
+    /// is quitting.
+    func waitUntilExit(limit: TimeInterval = 20) {
+        let deadline = Date().addingTimeInterval(limit)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+
+    /// Starts the run, discards its output and waits for it to exit.
+    func runAndWait() {
+        process.standardOutput = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return }
+        waitUntilExit()
+    }
+
     /// Runs `command` to completion and returns its exit status and whole output.
     /// For commands that print one result, such as `uninstall --json`.
     static func capture(command: URL, arguments: [String]) async throws -> (status: Int32, output: Data) {

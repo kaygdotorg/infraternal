@@ -27,16 +27,22 @@ struct CanvasArea: View {
                 Text("Console")
                     .font(TypeRole.title)
                     .foregroundStyle(Ink.text)
-                Text("Your terminals and app windows on \(server.hostName) open in your browser.")
+                Text(server.isEmpty
+                    ? "Open your server's address in your browser to use terminals and app windows."
+                    : "Your terminals and app windows on \(server.hostName) open in your browser.")
                     .font(TypeRole.body)
                     .foregroundStyle(Ink.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 380)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("Open in browser", action: openInBrowser)
-                    .buttonStyle(PrimaryButtonStyle())
-                    .padding(.top, 8)
-                    .accessibilityIdentifier("open-in-browser")
+                // The app doesn't know the server of a system install, so it offers
+                // no button that could only do nothing.
+                if !server.isEmpty {
+                    Button("Open in browser", action: openInBrowser)
+                        .buttonStyle(PrimaryButtonStyle())
+                        .padding(.top, 8)
+                        .accessibilityIdentifier("open-in-browser")
+                }
             }
             .padding(32)
             .frame(maxWidth: .infinity)

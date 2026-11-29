@@ -64,6 +64,8 @@ final class AppModel: ObservableObject {
     private let defaults: UserDefaults
     /// The join in progress.
     private var join: BridgeRun?
+    /// Set once this run of the app installed the mesh helper.
+    private var installedHelper = false
     /// The server's approval page.
     private let approvalWindow = ApprovalWindow()
 
@@ -71,7 +73,7 @@ final class AppModel: ObservableObject {
     private enum Key {
         static let server = "server"
         static let skipped = "setupSkipped"
-        static func name(_ server: String) -> String { "name." + server }
+        static func name(_ host: String) -> String { "name." + host }
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -83,8 +85,9 @@ final class AppModel: ObservableObject {
         CommandLink(home: FileManager.default.homeDirectoryForCurrentUser, bundled: command)
     }
 
-    /// The name this app joined with, if it did the join.
-    var joinedName: String? { defaults.string(forKey: Key.name(server)) }
+    /// The name this app joined with, if this app did the current join. It is
+    /// kept per host, so a later join from Terminal never shows an old name.
+    var joinedName: String? { status?.host.flatMap { defaults.string(forKey: Key.name($0)) } }
 
     /// Reads this Mac once and picks the first screen.
     func start() async {
@@ -191,6 +194,7 @@ final class AppModel: ObservableObject {
         let run = BridgeRun.app(command: command, ["join", server, name])
         join = run
         var finished = false
+        var joinedNow = false
         await events(of: run) { event in
             switch event {
             case let .approval(approval):
@@ -201,9 +205,9 @@ final class AppModel: ObservableObject {
                 approvalWindow.close()
                 screen = .joining
                 progress = "Joining…"
-            case .done:
+            case let .done(result, _):
                 finished = true
-                defaults.set(name, forKey: Key.name(server))
+                joinedNow = result == "joined"
             case let .failed(code, detail):
                 message = Words.failure(code: code, detail: detail, server: server)
             default:
@@ -213,6 +217,7 @@ final class AppModel: ObservableObject {
         approvalWindow.close()
         if finished {
             await refresh()
+            if joinedNow, let host = status?.host { defaults.set(name, forKey: Key.name(host)) }
             finishSetup(server: server)
         } else {
             if message == nil { message = Words.failure(code: "failed", detail: nil, server: server) }
@@ -232,7 +237,7 @@ final class AppModel: ObservableObject {
     /// Puts the approval link on the pasteboard, to approve from another device.
     func copyApprovalLink() {
         guard let approval else { return }
-        Pasteboard.copy(approval.link.absoluteString)
+        Pasteboard.copy(approval.link.absoluteString, secret: true)
     }
 
     /// Stops a join; it rolls back before it ends.
@@ -261,6 +266,18 @@ final class AppModel: ObservableObject {
         message = nil
         serverField = server
         screen = .server
+    }
+
+    /// Cleans up as the app quits: a join in progress is cancelled and rolls back,
+    /// and a mesh helper this run installed for a setup that never finished is
+    /// removed. The command refuses to remove a helper that an install or another
+    /// running setup uses.
+    func quitting() {
+        approvalWindow.close()
+        join?.cancel()
+        join?.waitUntilExit()
+        guard installedHelper else { return }
+        BridgeRun.app(command: command, ["cleanup"]).runAndWait()
     }
 
     /// Opens the server's web app, where terminals and app windows live today.
@@ -293,6 +310,7 @@ final class AppModel: ObservableObject {
         message = nil
         progress = "Removing infraternal…"
         defer { progress = nil }
+        let host = status?.host
         let answer: CommandAnswer?
         do {
             let run = try await BridgeRun.capture(command: command, arguments: ["uninstall", "--yes", "--json"])
@@ -306,7 +324,7 @@ final class AppModel: ObservableObject {
             return
         }
         try? link.removeIfOurs()
-        defaults.removeObject(forKey: Key.name(server))
+        if let host { defaults.removeObject(forKey: Key.name(host)) }
         defaults.set(false, forKey: Key.skipped)
         var facts = ["infraternal was removed from this Mac."]
         if answer.data?.serverRetired == false {
@@ -370,6 +388,7 @@ final class AppModel: ObservableObject {
         try? await Task.sleep(for: .milliseconds(100))
         do {
             try Administrator.installHelper(command: command)
+            installedHelper = true
             return true
         } catch {
             message = error.localizedDescription
