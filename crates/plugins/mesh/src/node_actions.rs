@@ -330,7 +330,7 @@ fn identity_response(
         key_rotation: identity.key_rotation && requested.key_rotation,
         authority_epoch: identity.authority_epoch && requested.authority_epoch,
         rotation_continuity: identity.rotation_continuity && requested.rotation_continuity,
-        edge_role: requested.edge_role,
+        publish_role: requested.publish_role,
         #[cfg(feature = "mesh-dns")]
         dns_names: identity.dns_names && requested.dns_names,
         candidates: requested.candidates,
@@ -363,9 +363,9 @@ struct IdentityResponse {
     /// True only when both sides negotiated operation continuity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     rotation_continuity: bool,
-    /// Present only for a coordinator probing for edge assignment support.
+    /// Present only for a coordinator probing for publish node assignment support.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    edge_role: bool,
+    publish_role: bool,
     #[cfg(feature = "mesh-dns")]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     dns_names: bool,
@@ -471,7 +471,7 @@ impl AgentPlugin for MeshNodePlugin {
                     key_rotation,
                     authority_epoch,
                     rotation_continuity,
-                    edge_role,
+                    publish_role,
                     candidates,
                     ipv6_state,
                     routes,
@@ -484,7 +484,7 @@ impl AgentPlugin for MeshNodePlugin {
                         key_rotation,
                         authority_epoch,
                         rotation_continuity,
-                        edge_role,
+                        publish_role,
                         // Offered only by an engine that walks the list it would receive.
                         candidates: candidates && walks_candidates(node),
                         ipv6_state,
@@ -591,9 +591,9 @@ impl AgentPlugin for MeshNodePlugin {
                         "addresses": node.config().map(|config| config.addresses),
                         "peer_count": node.config().map_or(0, |config| config.peers.len()),
                         "default_policy": node.config().map(|config| config.default_policy),
-                        "edge_assigned": node.config()
+                        "publish_assigned": node.config()
                             .and_then(|config| config.exposure.as_ref())
-                            .is_some_and(|exposure| exposure.edge_assigned),
+                            .is_some_and(|exposure| exposure.publish_assigned),
                         "udp_port": node.listen_port(),
                         "dns": node.dns_state(),
                         "ipv6": !ipv4_only(node),
@@ -1780,7 +1780,7 @@ mod identity_upgrade_tests {
                 key_rotation: true,
                 authority_epoch: true,
                 rotation_continuity: true,
-                edge_role: true,
+                publish_role: true,
                 candidates: false,
                 ipv6_state: false,
                 routes: false,
@@ -1794,8 +1794,8 @@ mod identity_upgrade_tests {
         assert_eq!(negotiated["key_rotation"], true);
         assert_eq!(negotiated["authority_epoch"], true);
         assert_eq!(negotiated["rotation_continuity"], true);
-        assert_eq!(negotiated["edge_role"], true);
-        assert!(legacy.get("edge_role").is_none());
+        assert_eq!(negotiated["publish_role"], true);
+        assert!(legacy.get("publish_role").is_none());
         #[cfg(feature = "mesh-dns")]
         assert_eq!(negotiated["dns_names"], true);
         let compact_only = serde_json::json!(super::identity_response(

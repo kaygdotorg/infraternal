@@ -236,9 +236,9 @@ pub struct IdentityProbe {
     /// Opt in to operation-bound rotation continuity metadata.
     #[serde(default)]
     pub rotation_continuity: bool,
-    /// Probe whether this node understands edge assignment in coordinator snapshots.
+    /// Probe whether this node understands publish node assignment in coordinator snapshots.
     #[serde(default)]
-    pub edge_role: bool,
+    pub publish_role: bool,
     /// The coordinator can send ordered direct-path candidates and wants this node's LAN
     /// addresses (#515). Asked on its own, so a strict older node refuses only this probe.
     #[serde(default)]
@@ -333,8 +333,8 @@ pub enum Request {
         authority_epoch: bool,
         /// Whether the caller accepts rotation continuity metadata.
         rotation_continuity: bool,
-        /// Whether the caller wants the node's edge assignment capability.
-        edge_role: bool,
+        /// Whether the caller wants the node's publish node assignment capability.
+        publish_role: bool,
         /// Whether the caller accepts direct-path candidates and requests LAN addresses.
         candidates: bool,
         /// Whether the caller wants this node's IPv6 state and sends `Peer::ipv4_only`.
@@ -383,7 +383,7 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<Request, PluginError> 
                 key_rotation: probe.key_rotation,
                 authority_epoch: probe.authority_epoch,
                 rotation_continuity: probe.rotation_continuity,
-                edge_role: probe.edge_role,
+                publish_role: probe.publish_role,
                 candidates: probe.candidates,
                 ipv6_state: probe.ipv6_state,
                 routes: probe.routes,

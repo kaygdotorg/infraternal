@@ -413,8 +413,8 @@ pub enum CliHandler {
     ServerMeshStatus,
     /// List, approve or revoke subnet routes on the running server through its control socket (D400).
     ServerMeshRoutes,
-    /// List and change edge assignments through the running server's private control socket.
-    ServerMeshEdges,
+    /// List and change publish node assignments through the running server's private control socket.
+    PublishNode,
     /// Remove a host using fresh administrator proof.
     RemoveHost,
     /// Answer a private SSH authentication prompt.

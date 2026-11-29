@@ -1,19 +1,18 @@
-//! `infraternal server mesh routes …`: approve the networks machines advertise, from the server machine
-//! (D197 M3, #580, D400).
+//! Manage subnet routes (D197 M3, #580) and publish nodes (#640) from the server machine (D400).
 //!
 //! | command | action |
 //! |---|---|
 //! | `routes` | `mesh.route.list` |
 //! | `routes approve <NODE> <NETWORK> [--keep-source]` | `mesh.route.approve` |
 //! | `routes revoke <ROUTE>` | `mesh.route.revoke` |
-//! | `edges` | `mesh.edge.list` |
-//! | `edges mark <NODE>` | `mesh.edge.mark` |
-//! | `edges unmark <NODE>` | `mesh.edge.unmark` |
+//! | `publish node list` | `publish.node.list` |
+//! | `publish node mark <NODE>` | `publish.node.mark` |
+//! | `publish node unmark <NODE>` | `publish.node.unmark` |
 //!
 //! Like `server update`, these are a thin client over the running server's own actions, reached
 //! through its private control socket ([`infraternal_server::release_control`]): they work only on
-//! the server machine, as root or the account the server runs as, with no passkey (D400). The web
-//! app and other devices call the same actions as the owner with a fresh passkey.
+//! the server machine, as root or the account the server runs as, with no passkey (D400).
+//! Subnet approvals from the web app and other devices use the owner's fresh passkey.
 //!
 //! `NODE` is a mesh name or node number. A name is resolved from the route list itself, so only a
 //! machine that advertises something can be named, and an unknown or ambiguous name is refused
@@ -24,7 +23,7 @@ use infraternal_server::release_control::{CallError, call};
 use serde_json::{Value, json};
 use std::{path::Path, process::ExitCode};
 
-/// Run an operator route or edge command over the server control socket.
+/// Run an operator route or publish node command over the server control socket.
 pub(crate) fn run(
     definition: &infraternal_plugin_api::ActionDefinition,
     matches: &clap::ArgMatches,
@@ -50,10 +49,10 @@ pub(crate) fn run(
     let name = definition.command.last().map_or("", String::as_str);
     let result = crate::block_on(&runtime, async {
         match name {
-            "edges" => edges(&data).await,
+            "list" => publish_nodes(&data).await,
             "mark" | "unmark" => {
                 let node = matches.get_one::<String>("node").map_or("", String::as_str);
-                change_edge(&data, name, node).await
+                change_publish_node(&data, name, node).await
             }
             "approve" => {
                 let node = matches
@@ -283,31 +282,31 @@ async fn revoke(data: &Path, route: i64) -> Answer {
 }
 
 /// List assigned nodes, including assignments that the target has yet to receive.
-async fn edges(data: &Path) -> Answer {
-    let mut edges = Vec::new();
+async fn publish_nodes(data: &Path) -> Answer {
+    let mut publish_nodes = Vec::new();
     let mut after = 0;
     loop {
-        let mut page = call(data, "mesh.edge.list", &json!({"after": after}))
+        let mut page = call(data, "publish.node.list", &json!({"after": after}))
             .await
-            .map_err(from_edge_call)?;
-        let Value::Array(mut page_edges) = page["edges"].take() else {
-            return Err(from_edge_call(CallError::Broken));
+            .map_err(from_publish_node_call)?;
+        let Value::Array(mut page_nodes) = page["publish_nodes"].take() else {
+            return Err(from_publish_node_call(CallError::Broken));
         };
-        edges.append(&mut page_edges);
+        publish_nodes.append(&mut page_nodes);
         let Some(next) = page["next_after"].as_i64() else {
             break;
         };
         if next <= after {
-            return Err(from_edge_call(CallError::Broken));
+            return Err(from_publish_node_call(CallError::Broken));
         }
         after = next;
     }
-    let rows: Vec<_> = edges
+    let rows: Vec<_> = publish_nodes
         .iter()
-        .map(|edge| {
+        .map(|node| {
             vec![
-                edge["node_id"].to_string(),
-                edge["name"].as_str().unwrap_or("?").to_owned(),
+                node["node_id"].to_string(),
+                node["name"].as_str().unwrap_or("?").to_owned(),
             ]
         })
         .collect();
@@ -319,44 +318,45 @@ async fn edges(data: &Path) -> Answer {
         None,
     );
     let message = if rows.is_empty() {
-        "No mesh nodes have the edge role.".to_owned()
+        "No publish nodes are assigned.".to_owned()
     } else {
-        format!("Edge is assigned to {} mesh node(s).", rows.len())
+        format!("Publish nodes assigned: {}.", rows.len())
     };
-    Ok((message, body, json!({"edges":edges})))
+    Ok((message, body, json!({"publish_nodes":publish_nodes})))
 }
 
 /// Change one assignment using the same resolved node identity for reads and writes.
-async fn change_edge(data: &Path, verb: &str, node: &str) -> Answer {
+async fn change_publish_node(data: &Path, verb: &str, node: &str) -> Answer {
     let action = if verb == "mark" {
-        "mesh.edge.mark"
+        "publish.node.mark"
     } else {
-        "mesh.edge.unmark"
+        "publish.node.unmark"
     };
     let value = call(data, action, &json!({"node":node}))
         .await
-        .map_err(from_edge_call)?;
-    let name = value["edge"]["name"].as_str().unwrap_or(node);
+        .map_err(from_publish_node_call)?;
+    let name = value["publish_node"]["name"].as_str().unwrap_or(node);
     let message = if value["assigned"] == true {
-        format!("Edge is assigned to {name}.")
+        format!("{name} is a publish node.")
     } else {
-        format!("{name} has no edge assignment.")
+        format!("Publish role cleared for {name}.")
     };
     Ok((message, String::new(), value))
 }
 
 /// Explain a role-management failure with the shared D303 exit codes.
-fn from_edge_call(error: CallError) -> (String, &'static str, Exit) {
-    const HELP: &str = "See infraternal server mesh edges --help.";
+fn from_publish_node_call(error: CallError) -> (String, &'static str, Exit) {
+    const HELP: &str = "See infraternal publish node --help.";
     match error {
         CallError::NotAllowed => (
-            "Only root or the account the server runs as may manage edge assignments here.".into(),
+            "Only root or the account the server runs as may manage publish node assignments here."
+                .into(),
             "Run it on the server machine as root or as the server account.",
             Exit::NotAllowed,
         ),
         CallError::Closed => (
             "The server closed the connection without answering.".into(),
-            "Check that the running server supports edge assignments.",
+            "Check that the running server supports publish node assignments.",
             Exit::Unreachable,
         ),
         CallError::Refused(reason) => match reason.as_str() {

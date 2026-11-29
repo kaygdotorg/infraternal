@@ -284,11 +284,12 @@ pub(super) fn mesh(unit: &Unit, activity: Activity, net_class: &Path) -> crate::
                 || "peers unknown".to_owned(),
                 |count| format!("peers: {count}"),
             );
-            crate::with_edge_assignment(crate::row("mesh", "Running", detail), &bytes)
+            crate::with_publish_assignment(crate::row("mesh", "Running", detail), &bytes)
         }
-        Ok(bytes) => {
-            crate::with_edge_assignment(crate::row("mesh", "Stopped", "interface is down"), &bytes)
-        }
+        Ok(bytes) => crate::with_publish_assignment(
+            crate::row("mesh", "Stopped", "interface is down"),
+            &bytes,
+        ),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             crate::row("mesh", "Not set up", "")
         }

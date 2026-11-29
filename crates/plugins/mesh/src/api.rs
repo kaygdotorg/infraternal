@@ -67,9 +67,9 @@ pub struct MeshNode {
     /// runs the infraternal agent, so no screen offers a terminal on it. Absent for every other node.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub device: bool,
-    /// The operator assigned the edge role to this node. Runtime readiness is reported separately.
+    /// The operator assigned the Publish role to this node. Runtime readiness is reported separately.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub edge_assigned: bool,
+    pub publish_assigned: bool,
 }
 
 /// A tag and its stable node membership.
@@ -634,17 +634,17 @@ impl MeshService {
         Ok(value)
     }
 
-    /// Run an edge role command from the private server control socket and notify readers after commit.
+    /// Run an Publish role command from the private server control socket and notify readers after commit.
     ///
     /// # Errors
     /// Refuses invalid inputs, unknown nodes, missing owner authority or failed storage.
-    pub async fn execute_local_edge(
+    pub async fn execute_local_publish_node(
         &self,
         action: &str,
         input: &[u8],
         now: i64,
     ) -> Result<Value, MeshApiError> {
-        let value = crate::edge_api::execute_local(&self.pool, action, input, now).await?;
+        let value = crate::publish_node_api::execute_local(&self.pool, action, input, now).await?;
         if value.get("revision").is_some() {
             self.invalidate_dataplane().await;
         }
@@ -2067,7 +2067,7 @@ async fn read_snapshot(
     invalid_hosts: &crate::diagnostics::InvalidHosts,
 ) -> Result<MeshSnapshot, MeshApiError> {
     let node_rows = sqlx::query(
-        "SELECT id,name,name_source,public_key,key_rotation_supported,authority_epoch_supported,last_seen,last_rtt_us,ipv6_supported,ipv4_only,dataplane_host,edge_assigned FROM mesh_nodes ORDER BY id",
+        "SELECT id,name,name_source,public_key,key_rotation_supported,authority_epoch_supported,last_seen,last_rtt_us,ipv6_supported,ipv4_only,dataplane_host,publish_assigned FROM mesh_nodes ORDER BY id",
     )
     .fetch_all(&mut **tx)
     .await
@@ -2233,7 +2233,7 @@ fn decode_host(
         path: None,
         ipv4_only: ipv6_supported && ipv4_only,
         device,
-        edge_assigned: row.try_get("edge_assigned").ok()?,
+        publish_assigned: row.try_get("publish_assigned").ok()?,
     })
 }
 

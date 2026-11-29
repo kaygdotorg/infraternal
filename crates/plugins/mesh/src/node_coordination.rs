@@ -183,15 +183,15 @@ async fn read_side_socket(channel: &dyn NodeChannel) -> Option<bool> {
 }
 
 /// Probe independently so older nodes still receive a mesh configuration they can decode.
-async fn understands_edge_role(channel: &dyn NodeChannel) -> Option<bool> {
+async fn understands_publish_role(channel: &dyn NodeChannel) -> Option<bool> {
     match channel
-        .call("mesh.identity", br#"{"edge_role":true}"#.to_vec())
+        .call("mesh.identity", br#"{"publish_role":true}"#.to_vec())
         .await
     {
         Ok(reply) => {
             let reply = parse_coordination_reply::<serde_json::Value>(&reply)?;
             // A node without a live Mesh identity answers null. Retry when it returns.
-            reply.is_object().then(|| reply["edge_role"] == true)
+            reply.is_object().then(|| reply["publish_role"] == true)
         }
         Err(infraternal_plugin_api::node_channel::CALL_REFUSED) => Some(false),
         Err(_) => None,
@@ -408,9 +408,9 @@ pub async fn run(
     // Whether this node reports its IPv6 state (#578, J1142), and what it last said. A node's state
     // changes when it applies a snapshot, so each configure reply is read for it below.
     let mut ipv6_reporting = false;
-    // Probe once per attachment, and only when there is an edge assignment to deliver.
-    let mut edge_role = None;
-    let mut edge_probe_retry = None;
+    // Probe once per attachment, and only when there is an publish node assignment to deliver.
+    let mut publish_role = None;
+    let mut publish_probe_retry = None;
     let mut known_ipv4_only = false;
     let mut presence_updates = service.subscribe_presence();
     let mut rotation_updates = service.subscribe_rotation_progress();
@@ -573,18 +573,18 @@ pub async fn run(
         if let Some((config, snapshot)) = config {
             // An unknown or old receiver keeps the legacy wire shape. An ambiguous
             // reply arms one retry without slowing unrelated nodes or mesh policy changes.
-            if edge_role.is_none()
-                && edge_probe_retry.is_none()
+            if publish_role.is_none()
+                && publish_probe_retry.is_none()
                 && config
                     .exposure
                     .as_ref()
-                    .is_some_and(|identity| identity.edge_assigned)
+                    .is_some_and(|identity| identity.publish_assigned)
             {
-                edge_role = understands_edge_role(channel.as_ref()).await;
-                if edge_role == Some(true) {
+                publish_role = understands_publish_role(channel.as_ref()).await;
+                if publish_role == Some(true) {
                     installed = None;
-                } else if edge_role.is_none() {
-                    edge_probe_retry = Some(tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY);
+                } else if publish_role.is_none() {
+                    publish_probe_retry = Some(tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY);
                 }
             }
             let old = installed
@@ -685,10 +685,10 @@ pub async fn run(
                         chunk.rotation_operation = None;
                     }
                     chunk.authority_epoch.clone_from(&authority_epoch);
-                    if edge_role != Some(true)
+                    if publish_role != Some(true)
                         && let Some(exposure) = &mut chunk.exposure
                     {
-                        exposure.edge_assigned = false;
+                        exposure.publish_assigned = false;
                     }
                     if !channel.supports_server_paths() {
                         chunk.server = None;
@@ -834,10 +834,10 @@ pub async fn run(
             () = watch_optional(serve_updates.as_mut()) => {},
             () = watch_optional(agent_restarts.as_mut()) => {
                 relays.reset();
-                edge_role = None;
-                edge_probe_retry = None;
+                publish_role = None;
+                publish_probe_retry = None;
             },
-            () = sleep_until_optional(edge_probe_retry) => { edge_probe_retry = None; }
+            () = sleep_until_optional(publish_probe_retry) => { publish_probe_retry = None; }
             () = tokio::time::sleep(std::time::Duration::from_secs(5)), if ack_retry.is_some() => {
                 if let Some((node, revision)) = ack_retry
                     && service.finalize_applied(node, revision).await.is_ok()

@@ -651,7 +651,7 @@ mod proxy_mesh_context_tests {
             },
             default_policy: DefaultPolicy::Deny,
             exposure: Some(ExposureIdentity {
-                edge_assigned: false,
+                publish_assigned: false,
                 machine_name: "host-2".to_owned(),
                 dns_suffix: "internal".to_owned(),
             }),

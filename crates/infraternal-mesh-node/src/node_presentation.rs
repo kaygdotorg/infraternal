@@ -298,8 +298,8 @@ pub fn status_with(
     if let Some(detail) = value["proxy_containment"]["detail"].as_str() {
         rows.push(("Proxy", detail.to_owned()));
     }
-    if value["edge_assigned"] == true {
-        rows.push(("Edge", "assigned".to_owned()));
+    if value["publish_assigned"] == true {
+        rows.push(("Publish node", "assigned".to_owned()));
     }
     render_relays(&value["relay"], &mut rows);
     let guard_missing = render_kernel_guard(&value, &mut rows)?;

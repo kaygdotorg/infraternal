@@ -30,7 +30,7 @@
 //! request as "the switch started" and read the outcome from `release.update.status`.
 //!
 //! **Mesh administration (D400, #580, #640).** The same request kind routes the subnet
-//! and edge commands in [`MESH_ACTIONS`] to the running server's mesh service. Assignment
+//! and publish node commands in [`MESH_ACTIONS`] to the running server's mesh service. Assignment
 //! writes share the local operator's peer-credential check with subnet approvals.
 use infraternal_plugin_release::{
     descriptor::{
@@ -79,12 +79,12 @@ pub const LOCAL_ACTIONS: [&str; 7] = [
     UPDATE_SETTINGS.id,
 ];
 
-/// Local mesh actions for subnet routes (D197 M3) and edge role assignments (#640).
+/// Local mesh actions for subnet routes (D197 M3) and Publish role assignments (#640).
 #[cfg(feature = "mesh")]
 pub const MESH_ACTIONS: [&str; 6] = [
-    infraternal_plugin_mesh::edge_api::LIST,
-    infraternal_plugin_mesh::edge_api::MARK,
-    infraternal_plugin_mesh::edge_api::UNMARK,
+    infraternal_plugin_mesh::publish_node_api::LIST,
+    infraternal_plugin_mesh::publish_node_api::MARK,
+    infraternal_plugin_mesh::publish_node_api::UNMARK,
     infraternal_plugin_mesh::route_api::LIST,
     infraternal_plugin_mesh::route_api::APPROVE,
     infraternal_plugin_mesh::route_api::REVOKE,
@@ -152,8 +152,10 @@ async fn mesh_reply(data: &Path, action: &str, input: &Value) -> Value {
         .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
         .unwrap_or(0);
     let execute = async {
-        if action.starts_with("mesh.edge.") {
-            service.execute_local_edge(action, &input, now).await
+        if action.starts_with("publish.node.") {
+            service
+                .execute_local_publish_node(action, &input, now)
+                .await
         } else {
             service.execute_local_route(action, &input, now).await
         }

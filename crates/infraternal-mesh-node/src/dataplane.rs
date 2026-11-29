@@ -193,9 +193,9 @@ pub struct ExposureIdentity {
     /// Coordinator-selected suffix for proxy naming; `.internal` is the compatibility default.
     /// The optional DNS resolver remains a separate feature and does not follow from this field.
     pub dns_suffix: String,
-    /// The coordinator assigned this node the edge role. The flag grants no service access.
+    /// The coordinator assigned this node the Publish role. The flag grants no service access.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub edge_assigned: bool,
+    pub publish_assigned: bool,
 }
 /// Public proof that the authenticated coordinator still owns this exact rotation operation.
 /// A fresh database has no matching random operation UUID, even if its sequence restarts at one.

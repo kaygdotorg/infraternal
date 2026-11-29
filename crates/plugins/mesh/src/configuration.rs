@@ -230,7 +230,7 @@ fn compile_inner(
         exposure: Some(ExposureIdentity {
             machine_name,
             dns_suffix: exposure_dns_suffix,
-            edge_assigned: false,
+            publish_assigned: false,
         }),
         peers,
         #[cfg(feature = "mesh-dns")]

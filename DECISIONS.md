@@ -5298,31 +5298,59 @@ access (#341 B19).
        path goes in-process only if the hop costs something noticeable.
        `relay_path` must build on macOS in slice 1.
 
-403. **The owner authorizes managed edge DNS failover (owner, 2026-11-29,
+403. **The owner authorizes Publish DNS failover (owner, 2026-11-29,
      #640):**
      - **DNS authority:** an owner device signs the DNS policy for each
-       hostname. The policy lists the approved edge addresses and the rules
-       for removing and restoring them. A new address needs a new owner
-       signature.
+       hostname. The policy lists the approved publish node addresses and
+       the rules for removing and restoring them. A new address needs a
+       new owner signature.
      - **Failover:** an independent updater verifies the policy and removes
        failed A or AAAA addresses based on health checks. It can restore
        approved addresses when they recover. The infraternal server holds
        no DNS credential.
      - **Route expiry.** D404 sets the public route lease.
-       [Managed edge grill](docs/design/managed-edge-grill.md)
+       [Publish grill](docs/design/publish-grill.md)
 
 404. **A public route has a 30 s lease (owner, 2026-11-29, #640, follows
      D403):**
-     - **Renewal.** The edge requests a policy renewal every 5 s. The
-       public route can serve traffic for up to 30 s from the last
-       accepted renewal. At expiry the edge refuses new requests and
-       closes open streams. A known revocation takes effect immediately.
-     - **Loss detection.** The edge treats a closed connection or a
+     - **Renewal.** The publish node requests a policy renewal every 5 s.
+       The public route can serve traffic for up to 30 s from the last
+       accepted renewal. At expiry the publish node refuses new requests
+       and closes open streams. A known revocation takes effect immediately.
+     - **Loss detection.** The publish node treats a closed connection or a
        missed authenticated renewal deadline as loss of contact and
        closes sign-in routes. The public lease continues to run from the
        last accepted renewal. Recovery requires fresh approved policy.
-     - **Verification.** When the edge slice is built, test renewal, loss
+     - **Verification.** When the Publish slice is built, test renewal, loss
        detection, expiry, and recovery through Traefik. Include a 10 s
        packet drop and a drop that lasts beyond the lease. Check new
        requests and open streams for both access settings.
-       [Managed edge grill](docs/design/managed-edge-grill.md#e2-what-should-happen-when-the-edge-loses-contact-with-the-server)
+       [Publish grill](docs/design/publish-grill.md#e2-what-should-happen-when-the-publish-node-loses-contact-with-the-server)
+
+405. **The publish node shares UDP 443 across three protocols (owner,
+     2026-11-29, #640, updates the port layout in D391 and D402):**
+     - **Ownership.** Only publish nodes bind port 443 for managed ingress.
+       Traefik owns TCP 443. The infraternal publish process owns UDP 443
+       and sorts traffic by the first bytes and connection state.
+       Other nodes keep their own mesh port.
+     - **UDP paths.** The publish node sends WireGuard and QUIC relay
+       traffic to their roles when those roles run on the node. HTTP/3 is
+       available in the first Publish slice. The node passes HTTP/3
+       datagrams to Traefik on a local UDP port and returns Traefik's replies
+       from UDP 443. Traefik terminates HTTP/3.
+     - **Verification.** Compare direct Traefik with the forwarding path.
+       Check HTTP/3, WireGuard and relay together and measure the added
+       latency, CPU, memory and effect on throughput.
+       [Publish grill](docs/design/publish-grill.md#e5-how-does-the-publish-node-share-udp-443)
+
+406. **Publish is its own canvas section (owner, 2026-11-29, #640):**
+     - **Names.** Use Publish for the feature and publish node for the
+       node role in the CLI, canvas, and docs. Edge is the release channel
+       name. Console is the canvas section for terminals and app windows.
+     - **Canvas.** Give Publish its own section alongside Mesh and
+       Console. Open the publishing flow in that section.
+     - **Service picker.** The infraternal agent lists listening TCP ports
+       with their processes and shows a recognized service name when it
+       knows the process. The user can select a port from the list or
+       enter one directly.
+       [Publish grill](docs/design/publish-grill.md#e6-where-does-publish-fit)

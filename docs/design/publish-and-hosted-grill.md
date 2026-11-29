@@ -53,18 +53,18 @@ The questions below preserve the options originally put to the owner. See the [o
 
 ### A1. Who owns public TCP and UDP 443?
 
-The owner describes OpenWrt forwarding web traffic to the separate Traefik host at `10.69.0.99`, which serves `ssh.kayg.org` via `10.69.0.89:7011`. The intended QUIC relay target is `10.69.0.89:443/udp`. The existing UDP forward and HTTP/3 advertisement are unverified. The goal is one WAN address with only TCP and UDP 443 required. HTTPS uses host routing at the TCP edge. The web app's WebSocket and the existing `/remote/agent` HTTPS carrier must work through that edge. D402's later relay WebSocket is a separate function. Traefik's ordinary UDP router forwards to a UDP service without hostname matching. Its HTTP/3 listener claims UDP on the HTTPS port. HTTP/3's `h3` and the relay's `infraternal-relay/2` ALPN distinguish handshakes only where a QUIC-aware listener handles them. [OpenWrt DNAT](https://openwrt.org/docs/guide-user/firewall/firewall_configuration#port_forwards) · [Traefik entrypoints](https://doc.traefik.io/traefik/reference/install-configuration/entrypoints/#http3) · [UDP routing](https://doc.traefik.io/traefik/reference/routing-configuration/udp/routing/rules-priority/) · [RFC 9114](https://www.rfc-editor.org/rfc/rfc9114.html#section-3.1) · [Relay TLS](../../crates/plugins/relay/src/tls.rs) · [Architecture](../ARCHITECTURE.md)
+The owner describes OpenWrt forwarding web traffic to the separate Traefik host at `10.69.0.99`, which serves `ssh.kayg.org` via `10.69.0.89:7011`. The intended QUIC relay target is `10.69.0.89:443/udp`. The existing UDP forward and HTTP/3 advertisement are unverified. The goal is one WAN address with only TCP and UDP 443 required. HTTPS uses host routing at the TCP proxy. The web app's WebSocket and the existing `/remote/agent` HTTPS carrier must work through that edge. D402's later relay WebSocket is a separate function. Traefik's ordinary UDP router forwards to a UDP service without hostname matching. Its HTTP/3 listener claims UDP on the HTTPS port. HTTP/3's `h3` and the relay's `infraternal-relay/2` ALPN distinguish handshakes only where a QUIC-aware listener handles them. [OpenWrt DNAT](https://openwrt.org/docs/guide-user/firewall/firewall_configuration#port_forwards) · [Traefik entrypoints](https://doc.traefik.io/traefik/reference/install-configuration/entrypoints/#http3) · [UDP routing](https://doc.traefik.io/traefik/reference/routing-configuration/udp/routing/rules-priority/) · [RFC 9114](https://www.rfc-editor.org/rfc/rfc9114.html#section-3.1) · [Relay TLS](../../crates/plugins/relay/src/tls.rs) · [Architecture](../ARCHITECTURE.md)
 
-1. **Recommended — split forwarding by transport.** Keep TCP 443 on the existing edge and forward UDP 443 directly to the relay. A fresh managed install can put the HTTPS edge and relay on the server node with the same split. Hold HTTP/3 on that address and use DNS-01 so TCP 80 is optional for redirects. Verify current dependants before any port 80 change.
-2. Let the existing edge own both forwards and use a dedicated UDP entrypoint that sends all UDP 443 to the relay. This adds edge state and a hop. Prove NAT rebinding and relay throughput if direct forwarding is unavailable.
+1. **Recommended — split forwarding by transport.** Keep TCP 443 on the existing proxy and forward UDP 443 directly to the relay. A fresh managed install can put the HTTPS proxy and relay on the server node with the same split. Hold HTTP/3 on that address and use DNS-01 so TCP 80 is optional for redirects. Verify current dependants before any port 80 change.
+2. Let the existing proxy own both forwards and use a dedicated UDP entrypoint that sends all UDP 443 to the relay. This adds proxy state and a hop. Prove NAT rebinding and relay throughput if direct forwarding is unavailable.
 3. If HTTP/3 is required now, give it a second public address, with the relay on its own address. A single-socket QUIC dispatcher would need an independent design and measurements for CPU, reconnects and failure isolation.
 
-### A2. How does the existing edge receive new routes and certificates?
+### A2. How does the existing proxy receive new routes and certificates?
 
-D64 allows external HTTPS termination, and D220/D374 provide a managed option. A single TCP edge can select HTTP hosts after TLS termination or route selected TLS connections by SNI before termination. A browser still needs to trust the issuer. DNS-01 works for a controlled public DNS name whose service is reachable only over the mesh, with no public HTTP listener. A deployment CA leaf for a private-only name would need purpose-scoped issuance and browser trust on every client, including the iPhone. The deployment CA already authenticates roles such as the QUIC relay, with separate leaves. [TCP routing](https://doc.traefik.io/traefik/reference/routing-configuration/tcp/routing/rules-and-priority/) · [ACME challenges](https://letsencrypt.org/docs/challenge-types/) · [File provider](https://doc.traefik.io/traefik/reference/routing-configuration/other-providers/file/)
+D64 allows external HTTPS termination, and D220/D374 provide a managed option. A single TCP proxy can select HTTP hosts after TLS termination or route selected TLS connections by SNI before termination. A browser still needs to trust the issuer. DNS-01 works for a controlled public DNS name whose service is reachable only over the mesh, with no public HTTP listener. A deployment CA leaf for a private-only name would need purpose-scoped issuance and browser trust on every client, including the iPhone. The deployment CA already authenticates roles such as the QUIC relay, with separate leaves. [TCP routing](https://doc.traefik.io/traefik/reference/routing-configuration/tcp/routing/rules-and-priority/) · [ACME challenges](https://letsencrypt.org/docs/challenge-types/) · [File provider](https://doc.traefik.io/traefik/reference/routing-configuration/other-providers/file/)
 
-1. **Recommended — one certificate owner per hostname.** The managed edge terminates HTTPS and uses DNS-01. Existing edge operators retain TLS for their public names and add explicit routes for approved services. Keep the web origin and its WebSocket together. Authenticate the upstream link when plain HTTP would leave loopback or the mesh. Use controlled DNS names for initial private HTTPS and defer deployment-CA browser trust. Scope DNS credentials to issuance or delegate `_acme-challenge`.
-2. Add an operator-enabled file-provider integration for a dedicated set of generated routes with acknowledgement and removal. External TLS and DNS custody remain with that edge. This adds a second config lifecycle to support.
+1. **Recommended — one certificate owner per hostname.** The publish node terminates HTTPS and uses DNS-01. Existing proxy operators retain TLS for their public names and add explicit routes for approved services. Keep the web origin and its WebSocket together. Authenticate the upstream link when plain HTTP would leave loopback or the mesh. Use controlled DNS names for initial private HTTPS and defer deployment-CA browser trust. Scope DNS credentials to issuance or delegate `_acme-challenge`.
+2. Add an operator-enabled file-provider integration for a dedicated set of generated routes with acknowledgement and removal. External TLS and DNS custody remain with that proxy. This adds a second config lifecycle to support.
 3. First-class SNI passthrough for selected published names, with the publishing node terminating TLS. It keeps those keys on the node but moves browser access policy and certificate errors there too. If internal-only names are essential, add deployment-CA issuance only after agreeing on the client trust and locked-CA renewal flow.
 
 ### A3. How may a gateway reach a service on another machine?
@@ -83,18 +83,18 @@ The existing node-local CLI uses `proxy.publish`. Its current registry entry has
 2. Start with mesh-only and public access as already defined. Let applications handle their own user sign-in until gateway authorization, recovery and revocation are proven.
 3. Offer operator-managed external authentication per route. This reuses an existing identity deployment, but makes audience, session expiry and denial behaviour depend on operator policy.
 
-### A5. What does Add service own, and how does the CLI match it?
+### A5. What does Publish own, and how does the CLI match it?
 
 The local CLI already lists, publishes and unpublishes. The new choice is where people start the browser flow and how a remote operation uses the same authorization. The Machine pill already has a Machine and a Connection tab. D324 defers the full machine-card grid. The wireframe below uses the existing palette and an anchored confirmation, with setup and credentials in Settings. [Design taste](TASTE.md) · [CLI reference](../CLI.md)
 
-1. **Recommended — Add service from a machine context and the palette.** Pick a discovered service or type a port in one field. Show the audience and actual URL before publishing. Keep the CLI verbs, add an explicit remote target only if A3 is approved, and give CLI and UI the same results for pending, ready and blocked. Return existing D303 exit codes and support `--json`.
-2. Start with a single Sharing view and an Add service action there, with the machine selected in the form. It offers a deployment-wide list first and adds a step when the person is already on a machine.
+1. **Recommended — Publish from a machine context and the palette.** Pick a discovered service or type a port in one field. Show the audience and actual URL before publishing. Keep the CLI verbs, add an explicit remote target only if A3 is approved, and give CLI and UI the same results for pending, ready and blocked. Return existing D303 exit codes and support `--json`.
+2. Start with a single Sharing view and an Publish action there, with the machine selected in the form. It offers a deployment-wide list first and adds a step when the person is already on a machine.
 3. Keep creation in the local CLI for the first slice and show status and removal in the browser. This trims remote mutation work and leaves new users switching surfaces.
 
 Text wireframe for the recommended flow, using an example machine already selected from the palette.
 
 ```text
-Add service
+Publish
 Machine     buildbox
 Service     [ 3000                    ]
 Access      [ Mesh only              ▾ ]
@@ -110,7 +110,7 @@ The Access selector shows only supported audiences. A public confirmation names 
 The managed component release has signed platform manifests and a **Traefik component manifest** verification row. Dynamic routes have an applied-generation check. A legacy unit without `Delegate=yes` reports degraded containment, since a forked child may outlive the infraternal agent. Rootless cgroup containment also has limits. J164 measured **+37 µs median start**, **+36 µs median stop**, and **5–10 KiB kernel memory per leaf**. [Release check](../../scripts/verify.d/rust.sh) · [Route renderer](../../crates/plugins/proxy/src/config.rs) · [Containment measurement](proxy-containment.md)
 
 1. **Recommended — confirm effective state and fail closed on revocation.** Stage and verify component updates, preserve the last acknowledged safe snapshot on ordinary apply failures, and remove access immediately on a grant revocation or unpublish. Report bind, DNS, expired certificate, unreachable backend and degraded containment separately. For managed public ingress, require proof that stop and rollback can close the listener before expanding rollout. Measure live WebSocket continuity, proxy reload and independent relay availability.
-2. Require operator-managed upgrades for the public edge initially and have the product monitor effective route health. This is simpler for externally managed installs and leaves maintenance to their operators.
+2. Require operator-managed upgrades for the public proxy initially and have the product monitor effective route health. This is simpler for externally managed installs and leaves maintenance to their operators.
 3. Require redundant ingress before any public availability promise. It reduces single-host maintenance interruptions and adds shared certificate-state, health-check and failover work.
 
 ### A7. Which diagnostics are kept for published apps?
@@ -155,22 +155,22 @@ Recorded from the owner's answers on [#640](https://git.kayg.org/kayg/infraterna
 
 | Question | Owner answer |
 | --- | --- |
-| A1 | Once infraternal owns the managed Traefik edge, the owner will point the router forwards at the `ssh.kayg.org` VM and change that VM's address from `10.69.0.89` to `10.69.0.99`, taking over the current Traefik host's address. The managed edge replaces the separate host. This describes the intended cutover. |
+| A1 | Once infraternal owns the managed Traefik proxy, the owner will point the router forwards at the `ssh.kayg.org` VM and change that VM's address from `10.69.0.89` to `10.69.0.99`, taking over the current Traefik host's address. The publish node replaces the separate host. This describes the intended cutover. |
 | A2 | Agreed. Use DNS-01 first, with HTTP-01 fallback wherever possible. Use publicly trusted certificates for browser HTTPS. No custom browser CA. |
-| A3 | Make it extremely easy to expose a service both privately into the mesh and publicly. The owner asked how the grant can be part of the Add service flow. See the proposal below. |
+| A3 | Make it extremely easy to expose a service both privately into the mesh and publicly. The owner asked how the grant can be part of the Publish flow. See the proposal below. |
 | A4 | Agreed to scoped publishing and the three audiences. The owner is considering raising Community to five users as a separate tier decision. D32 and the current Community limit still apply. |
-| A5 | Agreed. The search palette is the universal entry point for Add service. |
+| A5 | On 2026-11-28, the owner agreed to use the search palette for publishing. D406 puts Publish in its own canvas section. |
 | A6 | Agreed to report the effective route state, preserve a safe prior snapshot on apply failure and fail closed on revocation. |
 | A7 | The owner asked whether the data ever leaves the user. **Proxy metrics, logs, diagnostics and audit records stay on the user's own machines and are never sent to us.** |
 | B1 | Not yet. D2 stays in force and infraternal remains self-hosted. |
 | B2 | If hosting ever happens, the owner likes one microVM per customer, as in calternal, with its own port forward. This is a preference for a future hosting decision. |
 | B3 | Agreed to the proposed operating and edition approach if hosting is approved later. |
 
-For A1, the target layout puts HTTPS on TCP 443 and the QUIC relay on UDP 443 on the same VM. For A2, HTTP-01 requires the CA to reach TCP 80 and applies to exact names. DNS-01 covers wildcard names and works when only 443 is forwarded. The deployment CA's existing relay and mesh roles stay in effect. [ACME challenge types](https://letsencrypt.org/docs/challenge-types/)
+For A1, the owner later chose D405. Traefik owns TCP 443. The publish node shares UDP 443 across WireGuard, the QUIC relay and HTTP/3 from the first Publish slice. For A2, HTTP-01 requires the CA to reach TCP 80 and applies to exact names. DNS-01 covers wildcard names and works when only 443 is forwarded. [UDP 443 follow-up](publish-grill.md#e5-how-does-the-publish-node-share-udp-443) · [ACME challenge types](https://letsencrypt.org/docs/challenge-types/)
 
-### A3 follow-up on Add service grants
+### A3 follow-up on Publish grants
 
-The user picks a machine, its service or port, and an audience. Mesh only keeps access to permitted mesh peers. Sign-in required admits authorized people through the HTTPS edge. Public makes the route reachable from the internet. Where the edge needs to cross the mesh, its access to the backend is a separate, narrow grant that the product can create as part of publishing.
+The user picks a machine, its service or port, and an audience. Mesh only keeps access to permitted mesh peers. Sign-in required admits authorized people through the HTTPS proxy. Public makes the route reachable from the internet. Where the publish node needs to cross the mesh, its access to the backend is a separate, narrow grant that the product can create as part of publishing.
 
 1. **Recommended — one confirmation creates both.** Show the actual URL, intended visitors and the permission in plain language, for example “The gateway can reach buildbox on port 3000 only.” For a direct Mesh only route, show which mesh peers can reach the service and omit the gateway grant if the route has no gateway hop. On **Publish**, create the publication and its required gateway grant together. Require the caller to have authority for both. Keep the route closed until both are effective, and clean up the grant created for this publication if applying the route fails. Unpublish or revoke the publication's grant to close the route and remove both. Independent access rules keep their own lifecycle.
 2. Require the owner to select an existing narrow grant. This keeps publication tied to operator-managed rules and forces an extra setup step whenever the service lacks one.
@@ -178,10 +178,10 @@ The user picks a machine, its service or port, and an audience. Mesh only keeps 
 
 ### Next approval artifact
 
-Under D171, the orchestrator should own the Add service mockup as a dedicated UI job. Build it inside the real product, behind the prototype flag and using the test double. Show the search palette entry, service or port selection, the three audiences, the single Publish confirmation with its grant and URL, and the service row after publishing. Include pending certificate or approval, ready, blocked or failed with retry, and cancel and unpublish on desktop and phone. The mockup goes to the owner for approval before production wiring. [Design taste](TASTE.md)
+Under D171, the orchestrator should own the Publish mockup as a dedicated UI job. Build it inside the real product, behind the prototype flag and using the test double. Show the Publish canvas section, service or port selection, the three audiences, the single Publish confirmation with its grant and URL, and the service row after publishing. Include pending certificate or approval, ready, blocked or failed with retry, and cancel and unpublish on desktop and phone. The mockup goes to the owner for approval before production wiring. [Design taste](TASTE.md)
 
-## Managed edge follow-up on 2026-11-29
+## Publish follow-up on 2026-11-29
 
 The owner requires active-active service for a shared hostname. The follow-up
 covers the control and service paths, outage policies, and traffic and
-certificate choices. [Managed edge follow-up grill](managed-edge-grill.md)
+certificate choices. [Publish follow-up grill](publish-grill.md)

@@ -65,8 +65,8 @@ pub fn plugin() -> PluginDefinition {
     }
     #[cfg(all(feature = "release", feature = "mesh", feature = "proxy"))]
     {
-        plugin.actions.extend(server_mesh_edge_actions());
-        plugin = plugin.with_group("server mesh edges", "Manage edge roles on mesh nodes.");
+        plugin.actions.extend(publish_node_actions());
+        plugin = plugin.with_group("publish node", "Manage publish nodes.");
     }
     plugin
 }
@@ -78,14 +78,20 @@ pub fn plugin() -> PluginDefinition {
     feature = "mesh",
     feature = "proxy"
 ))]
-fn server_mesh_edge_actions() -> [ActionDefinition; 3] {
-    use infraternal_plugin_mesh::edge_api::{LIST, MARK, UNMARK};
+fn publish_node_actions() -> [ActionDefinition; 3] {
+    use infraternal_plugin_mesh::publish_node_api::{LIST, MARK, UNMARK};
+    let data = || {
+        (
+            "data".to_owned(),
+            JsonSchema::string("Data directory of the running server."),
+        )
+    };
     let list = ActionDefinition::new(
-        ["server", "mesh", "edges"],
-        "List the mesh nodes assigned the edge role.",
+        ["publish", "node", "list"],
+        "List the publish nodes.",
         "Run this on the server machine as root or as the account that runs the server.",
         ["The list shows role assignments. Use mesh status on a node to check its local state."],
-        JsonSchema::empty_object(),
+        JsonSchema::object([data()], std::iter::empty::<String>()),
         JsonSchema::command_result(),
         ActionContract::new(
             ActionTarget::Global,
@@ -94,18 +100,21 @@ fn server_mesh_edge_actions() -> [ActionDefinition; 3] {
             DryRun::Unsupported,
         ),
     )
-    .with_cli_handler(CliHandler::ServerMeshEdges);
+    .with_cli_handler(CliHandler::PublishNode);
     let change = |verb, description, id| {
         ActionDefinition::new(
-            ["server", "mesh", "edges", verb],
+            ["publish", "node", verb],
             description,
             "Run this on the server machine as root or as the account that runs the server.",
             ["Give the mesh name or node number."],
             JsonSchema::object(
-                [(
-                    "node".to_owned(),
-                    JsonSchema::string("Mesh name or node number."),
-                )],
+                [
+                    (
+                        "node".to_owned(),
+                        JsonSchema::string("Mesh name or node number."),
+                    ),
+                    data(),
+                ],
                 ["node".to_owned()],
             ),
             JsonSchema::command_result(),
@@ -116,15 +125,15 @@ fn server_mesh_edge_actions() -> [ActionDefinition; 3] {
                 DryRun::Unsupported,
             ),
         )
-        .with_cli_handler(CliHandler::ServerMeshEdges)
+        .with_cli_handler(CliHandler::PublishNode)
         .with_cli_positionals(["node"])
     };
     [
         list,
-        change("mark", "Assign the edge role to a mesh node.", MARK),
+        change("mark", "Make a mesh node a publish node.", MARK),
         change(
             "unmark",
-            "Remove the edge assignment from a mesh node.",
+            "Remove the Publish role from a mesh node.",
             UNMARK,
         ),
     ]

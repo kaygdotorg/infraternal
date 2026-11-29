@@ -204,9 +204,9 @@ mod macos_utun_holder;
 #[cfg(feature = "server")]
 pub mod settings;
 
-/// Operator actions for coordinator-owned edge assignments (#640).
+/// Operator actions for coordinator-owned publish node assignments (#640).
 #[cfg(feature = "server")]
-pub mod edge_api;
+pub mod publish_node_api;
 /// Administrator actions for subnet routes: list, approve, revoke (D197 M3).
 #[cfg(feature = "server")]
 pub mod route_api;

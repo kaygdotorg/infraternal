@@ -315,8 +315,8 @@ pub struct Component {
     pub state: String,
     /// Extra fact for the same row (peer count, version, unit).
     pub detail: String,
-    /// This node's last accepted mesh snapshot carries the edge role.
-    pub edge_assigned: bool,
+    /// This node's last accepted mesh snapshot carries the Publish role.
+    pub publish_assigned: bool,
 }
 
 /// The whole answer.
@@ -904,7 +904,7 @@ fn row(name: &str, state: &str, detail: impl Into<String>) -> Component {
         name: name.to_owned(),
         state: state.to_owned(),
         detail: detail.into(),
-        edge_assigned: false,
+        publish_assigned: false,
     }
 }
 
@@ -1037,21 +1037,21 @@ fn peer_count(bytes: &[u8]) -> Option<usize> {
 }
 
 /// Add the assigned role to the mesh row using the same saved snapshot as the peer count.
-fn with_edge_assignment(mut component: Component, bytes: &[u8]) -> Component {
+fn with_publish_assignment(mut component: Component, bytes: &[u8]) -> Component {
     // Exposure is serialized before the peer map. The journal anchor is rewritten
     // on a full snapshot when this field changes, so no journal replay is needed.
-    let flag = br#""edge_assigned":true"#;
+    let flag = br#""publish_assigned":true"#;
     if bytes
         .get(..2048)
         .unwrap_or(bytes)
         .windows(flag.len())
         .any(|field| field == flag)
     {
-        component.edge_assigned = true;
+        component.publish_assigned = true;
         if !component.detail.is_empty() {
             component.detail.push_str(", ");
         }
-        component.detail.push_str("edge assigned");
+        component.detail.push_str("publish node assigned");
     }
     component
 }
@@ -1168,7 +1168,7 @@ fn mesh(units: &[(Unit, Activity)], roots: &Roots) -> Component {
         }
     };
     match saved {
-        Some(bytes) => with_edge_assignment(component, &bytes),
+        Some(bytes) => with_publish_assignment(component, &bytes),
         None => component,
     }
 }

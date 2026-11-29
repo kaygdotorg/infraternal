@@ -464,32 +464,47 @@ async fn a_declined_network_is_remembered_until_the_owner_approves_it() {
     assert_eq!(waiting["routes"][0]["state"], "waiting for approval");
 }
 
-/// Edge assignments follow stable node IDs, are audited once, and change no mesh access.
+/// Publish node assignments follow stable node IDs, are audited once, and change no mesh access.
 #[tokio::test]
-async fn edge_assignments_reach_only_the_selected_node() {
-    use crate::edge_api::{LIST, MARK, UNMARK};
+async fn publish_assignments_reach_only_the_selected_node() {
+    use crate::publish_node_api::{LIST, MARK, UNMARK};
 
     let (service, [server, selected, other], pool) = mesh().await;
     let store = service.dataplane();
     let before = store.config(selected).await.unwrap();
     let mark = serde_json::to_vec(&json!({"node": selected.0.to_string()})).unwrap();
-    let initial = service.execute_local_edge(LIST, b"{}", 1000).await.unwrap();
-    assert_eq!(initial["edges"], json!([]));
+    let initial = service
+        .execute_local_publish_node(LIST, b"{}", 1000)
+        .await
+        .unwrap();
+    assert_eq!(initial["publish_nodes"], json!([]));
     let bad = service
-        .execute_local_edge(MARK, br#"{"node":"missing"}"#, 1001)
+        .execute_local_publish_node(MARK, br#"{"node":"missing"}"#, 1001)
         .await;
     assert_eq!(bad, Err(MeshApiError::NotFound));
-    let assigned = service.execute_local_edge(MARK, &mark, 1002).await.unwrap();
-    assert_eq!(assigned["edge"]["node_id"], selected.0);
+    let assigned = service
+        .execute_local_publish_node(MARK, &mark, 1002)
+        .await
+        .unwrap();
+    assert_eq!(assigned["publish_node"]["node_id"], selected.0);
     assert_eq!(assigned["assigned"], true);
     assert_eq!(assigned["changed"], true);
-    let same = service.execute_local_edge(MARK, &mark, 1003).await.unwrap();
+    let same = service
+        .execute_local_publish_node(MARK, &mark, 1003)
+        .await
+        .unwrap();
     assert_eq!(same["changed"], false);
     assert!(same.get("revision").is_none());
-    let assigned_nodes = service.execute_local_edge(LIST, b"{}", 1004).await.unwrap();
-    assert_eq!(assigned_nodes["edges"], json!([assigned["edge"]]));
+    let assigned_nodes = service
+        .execute_local_publish_node(LIST, b"{}", 1004)
+        .await
+        .unwrap();
+    assert_eq!(
+        assigned_nodes["publish_nodes"],
+        json!([assigned["publish_node"]])
+    );
     let updated = store.config(selected).await.unwrap();
-    assert!(updated.exposure.unwrap().edge_assigned);
+    assert!(updated.exposure.unwrap().publish_assigned);
     assert_eq!(updated.peers, before.peers);
     for node in [server, other] {
         assert!(
@@ -499,12 +514,12 @@ async fn edge_assignments_reach_only_the_selected_node() {
                 .unwrap()
                 .exposure
                 .unwrap()
-                .edge_assigned
+                .publish_assigned
         );
     }
-    let name = serde_json::to_vec(&json!({"node": assigned["edge"]["name"]})).unwrap();
+    let name = serde_json::to_vec(&json!({"node": assigned["publish_node"]["name"]})).unwrap();
     let cleared = service
-        .execute_local_edge(UNMARK, &name, 1005)
+        .execute_local_publish_node(UNMARK, &name, 1005)
         .await
         .unwrap();
     assert_eq!(cleared["assigned"], false);
@@ -515,10 +530,10 @@ async fn edge_assignments_reach_only_the_selected_node() {
             .unwrap()
             .exposure
             .unwrap()
-            .edge_assigned
+            .publish_assigned
     );
     let audit: Vec<String> = sqlx::query_scalar(
-        "SELECT action FROM mesh_audit WHERE action LIKE 'mesh.edge.%' ORDER BY revision",
+        "SELECT action FROM mesh_audit WHERE action LIKE 'publish.node.%' ORDER BY revision",
     )
     .fetch_all(&pool)
     .await
@@ -526,29 +541,29 @@ async fn edge_assignments_reach_only_the_selected_node() {
     assert_eq!(audit, [MARK, UNMARK]);
 }
 
-/// Large edge inventories cross the control socket as bounded, disjoint pages.
+/// Large publish node inventories cross the control socket as bounded, disjoint pages.
 #[tokio::test]
-async fn edge_listing_pages_by_stable_node_number() {
+async fn publish_node_listing_pages_by_stable_node_number() {
     let (service, _, pool) = mesh().await;
     sqlx::query(
-        "WITH RECURSIVE node(id) AS (SELECT 1000 UNION ALL SELECT id+1 FROM node WHERE id<1299)          INSERT INTO mesh_nodes(id,name,public_key,edge_assigned)          SELECT id,'edge-'||id,CAST(printf('%032d',id) AS BLOB),1 FROM node",
+        "WITH RECURSIVE node(id) AS (SELECT 1000 UNION ALL SELECT id+1 FROM node WHERE id<1299)          INSERT INTO mesh_nodes(id,name,public_key,publish_assigned)          SELECT id,'node-'||id,CAST(printf('%032d',id) AS BLOB),1 FROM node",
     )
     .execute(&pool)
     .await
     .unwrap();
     let first = service
-        .execute_local_edge(crate::edge_api::LIST, b"{}", 1000)
+        .execute_local_publish_node(crate::publish_node_api::LIST, b"{}", 1000)
         .await
         .unwrap();
-    assert_eq!(first["edges"].as_array().unwrap().len(), 256);
+    assert_eq!(first["publish_nodes"].as_array().unwrap().len(), 256);
     assert_eq!(first["next_after"], 1255);
     let rest = service
-        .execute_local_edge(crate::edge_api::LIST, br#"{"after":1255}"#, 1000)
+        .execute_local_publish_node(crate::publish_node_api::LIST, br#"{"after":1255}"#, 1000)
         .await
         .unwrap();
-    let edges = rest["edges"].as_array().unwrap();
-    assert_eq!(edges.len(), 44);
-    assert_eq!(edges.first().unwrap()["node_id"], 1256);
-    assert_eq!(edges.last().unwrap()["node_id"], 1299);
+    let publish_nodes = rest["publish_nodes"].as_array().unwrap();
+    assert_eq!(publish_nodes.len(), 44);
+    assert_eq!(publish_nodes.first().unwrap()["node_id"], 1256);
+    assert_eq!(publish_nodes.last().unwrap()["node_id"], 1299);
     assert!(rest.get("next_after").is_none());
 }

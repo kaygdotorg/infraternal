@@ -1,4 +1,4 @@
-//! Manages coordinator-owned edge assignments over the private server control socket (#640).
+//! Manages coordinator-owned publish node assignments over the private server control socket (#640).
 //!
 //! Assignment records operator intent for a stable node. It never authorizes a
 //! publication or reports that an ingress listener is ready.
@@ -12,14 +12,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
-/// List the mesh nodes assigned the edge role.
-pub const LIST: &str = "mesh.edge.list";
-/// Assign the edge role to a mesh node.
-pub const MARK: &str = "mesh.edge.mark";
-/// Remove the edge role assignment from a mesh node.
-pub const UNMARK: &str = "mesh.edge.unmark";
+/// List the mesh nodes assigned the Publish role.
+pub const LIST: &str = "publish.node.list";
+/// Assign the Publish role to a mesh node.
+pub const MARK: &str = "publish.node.mark";
+/// Remove the Publish role assignment from a mesh node.
+pub const UNMARK: &str = "publish.node.unmark";
 
-/// Keep every edge page well below the private control socket's reply limit.
+/// Keep every node page well below the private control socket's reply limit.
 const PAGE_SIZE: usize = 256;
 
 /// The first list call has no cursor. Continuations skip stable IDs already returned.
@@ -39,16 +39,16 @@ struct Target {
     node: String,
 }
 
-/// A stable identity returned by edge assignment commands.
+/// A stable identity returned by publish node assignment commands.
 #[derive(Serialize, sqlx::FromRow)]
-struct Edge {
+struct PublishNode {
     /// The unchanged identity even if the display name is later renamed.
     node_id: i64,
     /// Current mesh name.
     name: String,
 }
 
-/// Run a validated edge command for root or the server account (D400).
+/// Run a validated publish node command for root or the server account (D400).
 ///
 /// # Errors
 /// Refuses unknown actions, invalid selectors, unknown nodes and servers without an owner.
@@ -78,26 +78,26 @@ pub(crate) async fn execute_local(
         .await
         .map_err(storage_sql_error)?;
     let auditor = route_api::authorize(&mut tx, Actor::Local, now).await?;
-    let edge = resolve(&mut tx, &node).await?;
+    let node = resolve(&mut tx, &node).await?;
     let changed =
-        sqlx::query("UPDATE mesh_nodes SET edge_assigned=? WHERE id=? AND edge_assigned<>?")
+        sqlx::query("UPDATE mesh_nodes SET publish_assigned=? WHERE id=? AND publish_assigned<>?")
             .bind(assigned)
-            .bind(edge.node_id)
+            .bind(node.node_id)
             .bind(assigned)
             .execute(&mut *tx)
             .await
             .map_err(storage_sql_error)?
             .rows_affected()
             != 0;
-    let mut reply = json!({"edge": edge, "assigned": assigned, "changed": changed});
+    let mut reply = json!({"publish_node": node, "assigned": assigned, "changed": changed});
     if changed {
         let revision = route_api::bump(
             &mut tx,
             &auditor,
             action,
-            &edge.node_id.to_string(),
+            &node.node_id.to_string(),
             now,
-            json!({"node_id": edge.node_id, "assigned": assigned, "via": "local"}),
+            json!({"node_id": node.node_id, "assigned": assigned, "via": "local"}),
         )
         .await?;
         reply["revision"] = json!(revision);
@@ -111,27 +111,30 @@ async fn list(pool: &SqlitePool, input: List) -> Result<Value, MeshApiError> {
     if input.after < 0 {
         return Err(MeshApiError::InvalidInput);
     }
-    let mut edges: Vec<Edge> = sqlx::query_as(
-        "SELECT id AS node_id,name FROM mesh_nodes WHERE edge_assigned=1 AND id>? ORDER BY id LIMIT ?",
+    let mut publish_nodes: Vec<PublishNode> = sqlx::query_as(
+        "SELECT id AS node_id,name FROM mesh_nodes WHERE publish_assigned=1 AND id>? ORDER BY id LIMIT ?",
     )
     .bind(input.after)
     .bind(u32::try_from(PAGE_SIZE + 1).map_err(|_| MeshApiError::Storage)?)
     .fetch_all(pool)
     .await
     .map_err(storage_sql_error)?;
-    if edges.len() > PAGE_SIZE {
-        edges.truncate(PAGE_SIZE);
-        let after = edges.last().ok_or(MeshApiError::Storage)?.node_id;
-        Ok(json!({"edges": edges, "next_after": after}))
+    if publish_nodes.len() > PAGE_SIZE {
+        publish_nodes.truncate(PAGE_SIZE);
+        let after = publish_nodes.last().ok_or(MeshApiError::Storage)?.node_id;
+        Ok(json!({"publish_nodes": publish_nodes, "next_after": after}))
     } else {
-        Ok(json!({"edges": edges}))
+        Ok(json!({"publish_nodes": publish_nodes}))
     }
 }
 
 /// Resolve under the writer lock so a concurrent rename or removal cannot change the target.
-async fn resolve(tx: &mut Transaction<'_, Sqlite>, node: &str) -> Result<Edge, MeshApiError> {
+async fn resolve(
+    tx: &mut Transaction<'_, Sqlite>,
+    node: &str,
+) -> Result<PublishNode, MeshApiError> {
     let number = node.parse::<i64>().ok();
-    let edge = if let Some(number) = number {
+    let node = if let Some(number) = number {
         sqlx::query_as("SELECT id AS node_id,name FROM mesh_nodes WHERE id=?")
             .bind(number)
             .fetch_optional(&mut **tx)
@@ -142,6 +145,6 @@ async fn resolve(tx: &mut Transaction<'_, Sqlite>, node: &str) -> Result<Edge, M
             .fetch_optional(&mut **tx)
             .await
     };
-    edge.map_err(storage_sql_error)?
+    node.map_err(storage_sql_error)?
         .ok_or(MeshApiError::NotFound)
 }
