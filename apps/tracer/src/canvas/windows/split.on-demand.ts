@@ -24,9 +24,8 @@ import { isTerminal } from "../views/body";
 
 /**
  * How long a new window takes to fade in after a pointer split, in milliseconds (#641): matches `--t-panel` (240 ms) in
- * `packages/ui/styles.css` and Emil Kowalski's entering-element guidance (`200–300 ms`, `ease-out`, GPU-composited
- * `opacity` only, `emilkowalski/skills` / `aiforui.dev/skills` / `ui-skills.com`). Fast and snappy without flashing by
- * invisibly as 150 ms did on `cubic-bezier(0.23, 1, 0.32, 1)`.
+ * `packages/ui/styles.css`, fading `opacity` only on the `EASE_OUT` token so it stays GPU-composited. That is long enough
+ * to be seen (150 ms read as a flash) and short enough to feel snappy.
  */
 const SPLIT_FADE_MS = 240;
 /**
