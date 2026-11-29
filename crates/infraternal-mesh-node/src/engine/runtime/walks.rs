@@ -53,15 +53,19 @@ pub async fn update_peers<H: HostNet>(
         .map(|policy| {
             let mut peers = peer_for_policy(policy, H::side_socket())?;
             let key = active_peer_key(&policy.peer);
-            if let Some(at) = kept_address(
-                &policy.peer,
-                before.get(&key).copied().unwrap_or_default(),
-                relayed.get(&key).copied(),
-            ) && let Some(active) = peers
+            let engine = before.get(&key).copied().unwrap_or_default();
+            let relay = relayed.get(&key).copied();
+            if let Some(active) = peers
                 .iter_mut()
                 .find(|peer| peer.public_key.as_bytes() == &key.0)
             {
-                active.endpoint = Some(at);
+                if let Some(at) = kept_address(&policy.peer, engine, relay) {
+                    active.endpoint = Some(at);
+                } else if relay.is_some() && engine.send.is_none() {
+                    // Responder was reset by `prepare_handshake` while waiting for the initiator's
+                    // relayed handshake; keep it endpoint-less instead of reverting to direct.
+                    active.endpoint = None;
+                }
             }
             Ok(peers)
         })

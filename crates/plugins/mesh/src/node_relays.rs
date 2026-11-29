@@ -264,7 +264,7 @@ impl EndpointUpdater for OwnerUpdater {
 
     fn restorer(&self, peer: &Peer) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
         let owner = self.0.clone();
-        let key = peer.key;
+        let key = active_key(peer);
         Ok(Arc::new(move || {
             OwnerUpdater(owner.clone()).with_node(|node| node.restore_relay_endpoint(key))
         }))
@@ -825,7 +825,10 @@ fn node_pair_secret(node: &crate::node::Node) -> io::Result<relay_path::PairSecr
 /// to one home relay and at most three standby connections (D402 Q9).
 async fn resolve(relays: &[RelayEntry]) -> Vec<RelaySpec> {
     let mut specs = Vec::with_capacity(relays.len().min(MAX_CONNECTED_RELAYS));
-    for relay in relays.iter().take(MAX_CONNECTED_RELAYS) {
+    for relay in relays {
+        if specs.len() >= MAX_CONNECTED_RELAYS {
+            break;
+        }
         let listed = relay
             .addresses
             .iter()
@@ -1320,5 +1323,58 @@ mod stale_relay_path_review_tests {
         assert!(!mark_relayed_if_current(&paths, &state, node, 9, local).await);
         assert!(!paths.has_registered_peer_for_test(host));
         paths.shutdown(false).await;
+    }
+
+    /// Unresolvable or IPv6-only entries in the first four slots do not starve later IPv4 relays.
+    #[tokio::test]
+    async fn resolve_skips_unresolvable_entries_before_applying_bound() {
+        let entries = vec![
+            RelayEntry {
+                name: "v6-only-a.invalid".into(),
+                addresses: vec!["2001:db8::1".parse().unwrap()],
+                port: 3478,
+            },
+            RelayEntry {
+                name: "v6-only-b.invalid".into(),
+                addresses: vec!["2001:db8::2".parse().unwrap()],
+                port: 3478,
+            },
+            RelayEntry {
+                name: "relay-1.internal".into(),
+                addresses: vec!["198.51.100.1".parse().unwrap()],
+                port: 3478,
+            },
+            RelayEntry {
+                name: "relay-2.internal".into(),
+                addresses: vec!["198.51.100.2".parse().unwrap()],
+                port: 3478,
+            },
+            RelayEntry {
+                name: "relay-3.internal".into(),
+                addresses: vec!["198.51.100.3".parse().unwrap()],
+                port: 3478,
+            },
+            RelayEntry {
+                name: "relay-4.internal".into(),
+                addresses: vec!["198.51.100.4".parse().unwrap()],
+                port: 3478,
+            },
+            RelayEntry {
+                name: "relay-5.internal".into(),
+                addresses: vec!["198.51.100.5".parse().unwrap()],
+                port: 3478,
+            },
+        ];
+        let resolved = resolve(&entries).await;
+        let names: Vec<_> = resolved.iter().map(|spec| spec.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "relay-1.internal",
+                "relay-2.internal",
+                "relay-3.internal",
+                "relay-4.internal",
+            ]
+        );
     }
 }

@@ -1089,7 +1089,7 @@ impl<H: NodeHost> Node<H> {
             .as_ref()
             .ok_or(io::ErrorKind::NotConnected)?;
         let endpoint = peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?;
-        Ok(worker.handshake_starter(peer.key, endpoint))
+        Ok(worker.handshake_starter(crate::candidate_walks::active_peer_key(peer), endpoint))
     }
 
     /// Return a relay callback that preserves a live session or resets an incomplete handshake.
@@ -1106,7 +1106,7 @@ impl<H: NodeHost> Node<H> {
             .as_ref()
             .ok_or(io::ErrorKind::NotConnected)?;
         let endpoint = peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?;
-        Ok(worker.handshake_preparer(peer.key, endpoint))
+        Ok(worker.handshake_preparer(crate::candidate_walks::active_peer_key(peer), endpoint))
     }
 
     /// Return a relay callback that restores `peer` from the latest accepted configuration.
@@ -1122,7 +1122,7 @@ impl<H: NodeHost> Node<H> {
             .worker
             .as_ref()
             .ok_or(io::ErrorKind::NotConnected)?
-            .endpoint_restorer(peer.key))
+            .endpoint_restorer(crate::candidate_walks::active_peer_key(peer)))
     }
 
     /// Restore `peer`'s configured direct endpoint after its relay shim stops.
@@ -1145,7 +1145,7 @@ impl<H: NodeHost> Node<H> {
         peer: &crate::dataplane::Peer,
     ) -> std::sync::Arc<dyn Fn(Option<u16>) -> io::Result<()> + Send + Sync> {
         match self.state.worker.as_ref() {
-            Some(worker) => worker.route_mtu_updater(peer.key),
+            Some(worker) => worker.route_mtu_updater(crate::candidate_walks::active_peer_key(peer)),
             None => std::sync::Arc::new(|_| Ok(())),
         }
     }

@@ -1031,6 +1031,11 @@ impl<H: HostNet> RuntimeState<H> {
         // Full replacement retires the old engine sessions and their walk positions.
         self.handshakes.abort_all();
         self.walks.clear();
+        #[cfg(feature = "relay")]
+        {
+            self.relayed.clear();
+            self.relay_mtus.clear();
+        }
         let before = BTreeMap::new();
         self.apply_with_rollback(config, budgets, false, &before)
             .await
@@ -1358,32 +1363,37 @@ impl<H: HostNet> RuntimeState<H> {
             .as_ref()
             .and_then(|config| {
                 installed_peers(config)
-                    .find(|policy| policy.peer.key == key || policy.peer.previous_key == Some(key))
+                    .find(|policy| crate::candidate_walks::active_peer_key(&policy.peer) == key)
             })
             .cloned()
             .ok_or(io::ErrorKind::NotFound)?;
-        self.walks.abandon(key);
-        self.relayed.insert(key, endpoint);
         let has_session = self
             .counters()
             .await?
             .get(&key)
             .is_some_and(|counters| counters.handshake_secs != 0);
         if has_session {
-            return self.set_endpoint(key, endpoint).await;
+            self.set_endpoint(key, endpoint).await?;
+        } else {
+            let mut peers = peer_for_policy(&policy, H::side_socket())?;
+            if let Some(active) = peers
+                .iter_mut()
+                .find(|peer| peer.public_key.as_bytes() == &key.0)
+            {
+                active.endpoint = None;
+            }
+            let public_key = X25519PublicKey::from(key.0);
+            device
+                .write(async |device| {
+                    device.remove_peer(&public_key).await;
+                    device.add_or_update_peers(peers).await;
+                })
+                .await
+                .map_err(|_| io::Error::other("WireGuard relay peer could not be reset."))?;
         }
-        let mut peers = peer_for_policy(&policy, H::side_socket())?;
-        if let Some(active) = peers.iter_mut().find(|peer| !peer.allowed_ips.is_empty()) {
-            active.endpoint = None;
-        }
-        let public_key = X25519PublicKey::from(key.0);
-        device
-            .write(async |device| {
-                device.remove_peer(&public_key).await;
-                device.add_or_update_peers(peers).await;
-            })
-            .await
-            .map_err(|_| io::Error::other("WireGuard relay peer could not be reset."))
+        self.walks.abandon(key);
+        self.relayed.insert(key, endpoint);
+        Ok(())
     }
 
     /// Point `key` at the relay shim `endpoint` and initiate a handshake immediately.
@@ -1391,19 +1401,9 @@ impl<H: HostNet> RuntimeState<H> {
     /// Reports a stopped device, unknown peer, or rejected endpoint update.
     #[cfg(feature = "relay")]
     async fn force_handshake(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
-        if self.device.is_none() {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
-        let installed = self.config.as_ref().is_some_and(|config| {
-            installed_peers(config)
-                .any(|policy| policy.peer.key == key || policy.peer.previous_key == Some(key))
-        });
-        if !installed {
-            return Err(io::ErrorKind::NotFound.into());
-        }
+        self.set_endpoint(key, endpoint).await?;
         self.walks.abandon(key);
         self.relayed.insert(key, endpoint);
-        self.set_endpoint(key, endpoint).await?;
         self.initiate(key)
     }
 
@@ -1430,32 +1430,57 @@ impl<H: HostNet> RuntimeState<H> {
     async fn restore_peer(&mut self, key: PublicKey) -> io::Result<()> {
         self.walks.abandon(key);
         self.relayed.remove(&key);
+        let cleared_mtu = self.relay_mtus.remove(&key).is_some();
         let peers = self
             .config
             .as_ref()
             .and_then(|config| {
-                installed_peers(config)
-                    .find(|policy| policy.peer.key == key || policy.peer.previous_key == Some(key))
+                installed_peers(config).find(|policy| {
+                    crate::candidate_walks::active_peer_key(&policy.peer) == key
+                        || policy.peer.key == key
+                        || policy.peer.previous_key == Some(key)
+                })
             })
             .map(|policy| peer_for_policy(policy, H::side_socket()))
             .transpose()?
             .unwrap_or_default();
-        if peers.is_empty() {
-            return Ok(());
+        if !peers.is_empty() {
+            self.device
+                .as_ref()
+                .ok_or(io::ErrorKind::NotConnected)?
+                .write(async |device| device.add_or_update_peers(peers).await)
+                .await
+                .map_err(|_| io::Error::other("WireGuard relay peer could not be restored."))?;
         }
-        self.device
-            .as_ref()
-            .ok_or(io::ErrorKind::NotConnected)?
-            .write(async |device| device.add_or_update_peers(peers).await)
-            .await
-            .map_err(|_| io::Error::other("WireGuard relay peer could not be restored."))
+        if cleared_mtu && let Some(config) = self.config.as_ref() {
+            let effective = self.effective_budgets(config, &self.base_budgets);
+            self.refresh_unchanged_mesh_mtus(effective).await?;
+        }
+        Ok(())
     }
 
     /// Apply or clear a relayed peer's derived route or interface MTU override.
+    ///
+    /// Rolls back `self.relay_mtus` if applying the host route or interface MTU fails so a
+    /// rejected override cannot poison subsequent snapshots.
     /// # Errors
-    /// Reports a failed route or utun MTU update.
+    /// Reports an unknown peer or a failed route or utun MTU update.
     #[cfg(feature = "relay")]
     async fn set_relay_route_mtu(&mut self, key: PublicKey, mtu: Option<u16>) -> io::Result<()> {
+        let Some(config) = self.config.as_ref() else {
+            return if mtu.is_some() {
+                Err(io::ErrorKind::NotFound.into())
+            } else {
+                self.relay_mtus.remove(&key);
+                Ok(())
+            };
+        };
+        let installed = installed_peers(config)
+            .any(|policy| crate::candidate_walks::active_peer_key(&policy.peer) == key);
+        if mtu.is_some() && !installed {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let previous = self.relay_mtus.get(&key).copied();
         match mtu {
             Some(mtu) => {
                 self.relay_mtus.insert(key, mtu);
@@ -1464,11 +1489,19 @@ impl<H: HostNet> RuntimeState<H> {
                 self.relay_mtus.remove(&key);
             }
         }
-        let Some(config) = self.config.as_ref() else {
-            return Ok(());
-        };
         let effective = self.effective_budgets(config, &self.base_budgets);
-        self.refresh_unchanged_mesh_mtus(effective).await
+        if let Err(error) = self.refresh_unchanged_mesh_mtus(effective).await {
+            match previous {
+                Some(mtu) => {
+                    self.relay_mtus.insert(key, mtu);
+                }
+                None => {
+                    self.relay_mtus.remove(&key);
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -1722,4 +1755,460 @@ pub async fn announce_underlay(
 ) -> usize {
     invalidate_sources();
     request_keepalives().await
+}
+
+#[cfg(all(test, feature = "relay"))]
+mod relay_tests {
+    //! Regression tests for portable relay bookkeeping, key-rotation overlap, responder resets,
+    //! authority replacement, and relay MTU rollback (#639).
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use crate::{
+        dataplane::{Config, DefaultPolicy, Peer, PeerNetworks, PeerPolicy},
+        policy::{
+            model::{Addresses, NodeId, PublicKey},
+            rules::TrafficPolicy,
+        },
+    };
+    use std::{
+        net::{Ipv4Addr, Ipv6Addr},
+        os::{fd::OwnedFd, unix::net::UnixDatagram},
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    use tokio::{io::unix::AsyncFd, sync::watch};
+
+    /// Controls injected host route failures in `TestHost::route`.
+    static FAIL_ROUTE_CHANGE: AtomicBool = AtomicBool::new(false);
+
+    /// Minimal in-process tunnel backed by a non-blocking Unix datagram socket pair.
+    #[derive(Clone)]
+    struct TestTunnel {
+        fd: Arc<AsyncFd<OwnedFd>>,
+        _peer: Arc<OwnedFd>,
+        mtu: Arc<watch::Sender<u16>>,
+        filter: Arc<PacketFilter>,
+    }
+
+    /// Mock `HostNet` for testing `RuntimeState` relay bookkeeping without OS utun/route calls.
+    struct TestHost;
+
+    impl HostNet for TestHost {
+        type OpenTunnel = ();
+        type Tunnel = TestTunnel;
+        type NetworkStatus = ();
+        type Underlay = ();
+        #[cfg(feature = "mesh-dns")]
+        type Resolver = ();
+        #[cfg(feature = "mesh-dns")]
+        type DnsIntegration = ();
+
+        fn register((): Self::OpenTunnel, filter: Arc<PacketFilter>) -> io::Result<Self::Tunnel> {
+            let (a, b) = UnixDatagram::pair()?;
+            a.set_nonblocking(true)?;
+            b.set_nonblocking(true)?;
+            #[allow(deprecated)]
+            let fd = Arc::new(AsyncFd::new(OwnedFd::from(a))?);
+            let (mtu, _) = watch::channel(crate::mesh_mtu::IPV6_MINIMUM_MTU);
+            Ok(TestTunnel {
+                fd,
+                _peer: Arc::new(OwnedFd::from(b)),
+                mtu: Arc::new(mtu),
+                filter,
+            })
+        }
+
+        fn tunnel_name(_utun: &Self::Tunnel) -> &'static str {
+            "utun99"
+        }
+
+        fn sender(utun: &Self::Tunnel) -> UtunTx {
+            UtunTx::new(
+                Arc::clone(&utun.fd),
+                utun.mtu.subscribe().into(),
+                Arc::clone(&utun.filter),
+            )
+        }
+
+        fn receiver(utun: &Self::Tunnel) -> UtunRx {
+            #[cfg(feature = "mesh-dns")]
+            {
+                UtunRx::new(
+                    Arc::clone(&utun.fd),
+                    utun.mtu.subscribe().into(),
+                    Arc::clone(&utun.filter),
+                    Arc::default(),
+                )
+            }
+            #[cfg(not(feature = "mesh-dns"))]
+            {
+                UtunRx::new(
+                    Arc::clone(&utun.fd),
+                    utun.mtu.subscribe().into(),
+                    Arc::clone(&utun.filter),
+                )
+            }
+        }
+
+        fn set_packet_mtu(utun: &Self::Tunnel, mtu: u16) {
+            let _ = utun.mtu.send(mtu);
+        }
+
+        fn filter(utun: &Self::Tunnel) -> &PacketFilter {
+            &utun.filter
+        }
+
+        fn connected_udp() -> bool {
+            false
+        }
+
+        fn side_socket() -> bool {
+            false
+        }
+
+        fn route_addresses(config: &Config) -> BTreeSet<IpAddr> {
+            installed_peers(config)
+                .flat_map(|policy| policy.peer.routed_addresses())
+                .collect()
+        }
+
+        fn start_underlay(_tunnel_name: Option<&str>) -> Option<Self::Underlay> {
+            None
+        }
+
+        async fn underlay_due(_listener: &mut Self::Underlay) {
+            std::future::pending::<()>().await;
+        }
+
+        fn resync_underlay(_listener: &mut Self::Underlay) {}
+
+        fn reconcile_networks<'a>(
+            _state: &'a mut RuntimeState<Self>,
+            _confirmed: Option<&'a [(PublicKey, SocketAddr)]>,
+        ) -> impl Future<Output = bool> + Send + 'a {
+            std::future::ready(false)
+        }
+
+        fn remove_networks(_state: &mut RuntimeState<Self>) {}
+
+        #[cfg(feature = "mesh-dns")]
+        fn publish_dns(_resolver: &Self::Resolver, _records: crate::dns::Records) {}
+
+        #[cfg(feature = "mesh-dns")]
+        fn stop_dns(
+            _integration: &mut Self::DnsIntegration,
+            _resolver: &mut Option<Self::Resolver>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn configure_interface(
+            _utun: &Self::Tunnel,
+            _config: Option<&Config>,
+            _mtu: u16,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn set_interface_mtu(_utun: &Self::Tunnel, _mtu: u16) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn route(
+            _interface: &str,
+            address: IpAddr,
+            operation: &str,
+            _mtu: Option<u16>,
+        ) -> io::Result<()> {
+            if operation == "change"
+                && address == IpAddr::V4(Ipv4Addr::new(10, 254, 0, 6))
+                && FAIL_ROUTE_CHANGE.load(Ordering::SeqCst)
+            {
+                return Err(io::Error::other("injected route change failure"));
+            }
+            Ok(())
+        }
+
+        fn remove_routes(_interface: &str, _routes: &BTreeSet<IpAddr>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn probe_paths(config: Option<&Config>) -> PathBudgets {
+            let mut route_mtus = BTreeMap::new();
+            if let Some(config) = config {
+                for addr in Self::route_addresses(config) {
+                    route_mtus.insert(addr, 1408);
+                }
+            }
+            PathBudgets {
+                route_mtus,
+                interface_mtu: 1408,
+            }
+        }
+
+        #[cfg(feature = "mesh-dns")]
+        fn bind_dns(_config: &Config) -> io::Result<Self::Resolver> {
+            Ok(())
+        }
+
+        #[cfg(feature = "mesh-dns")]
+        fn configure_dns(
+            _integration: &mut Self::DnsIntegration,
+            _utun: &Self::Tunnel,
+            _records: &crate::dns::Records,
+            _address: Ipv6Addr,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        #[cfg(feature = "mesh-dns")]
+        fn clear_dns() -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn key(byte: u8) -> PublicKey {
+        let secret = StaticSecret::from([byte; 32]);
+        PublicKey(*X25519PublicKey::from(&secret).as_bytes())
+    }
+
+    fn test_config(peer: Peer, version: u64, epoch: Option<&str>) -> Config {
+        Config {
+            version,
+            authority_epoch: epoch.map(str::to_owned),
+            rotation_operation: None,
+            node: NodeId(1),
+            server: None,
+            local_key: None,
+            #[cfg(feature = "mesh-dns")]
+            name: None,
+            #[cfg(feature = "mesh-dns")]
+            dns_suffix: "internal".to_owned(),
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 1),
+                ipv6: "fd01::1".parse().unwrap(),
+            },
+            default_policy: DefaultPolicy::Deny,
+            exposure: None,
+            peers: BTreeMap::from([(
+                NodeId(2),
+                PeerPolicy {
+                    peer,
+                    inbound: TrafficPolicy::All,
+                    outbound: TrafficPolicy::All,
+                    access_ssh: None,
+                    networks: PeerNetworks::default(),
+                },
+            )]),
+            #[cfg(feature = "mesh-dns")]
+            peer_names: BTreeMap::new(),
+        }
+    }
+
+    async fn start_runtime(config: Config) -> RuntimeState<TestHost> {
+        let secret = StaticSecret::from([99; 32]);
+        let filter = Arc::new(PacketFilter::new(&config, MeshProxyIngress::default()).unwrap());
+        let utun = TestHost::register((), filter).unwrap();
+        let (factory, port) = bind_udp(
+            crate::listen_port::Request {
+                port: 0,
+                allow_fallback: true,
+            },
+            secret.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        let admission = Arc::clone(&factory.admission);
+        let udp = factory.send.clone();
+        let peers = peers_for_config(&config, false).unwrap();
+        let keys = installed_keys(&peers);
+        admission.write().await.install(keys, &peers);
+        let device = DeviceBuilder::new()
+            .with_udp(factory)
+            .with_private_key(secret)
+            .with_listen_port(port)
+            .with_side_socket(false)
+            .with_ip_pair(TestHost::sender(&utun), TestHost::receiver(&utun))
+            .with_peers(peers)
+            .build()
+            .await
+            .unwrap();
+        let budgets = TestHost::probe_paths(Some(&config));
+        let routes = TestHost::route_addresses(&config);
+        RuntimeState {
+            udp,
+            utun: Some(utun),
+            device: Some(Arc::new(device)),
+            handshakes: tokio::task::JoinSet::new(),
+            walks: crate::candidate_walks::Walks::default(),
+            relayed: BTreeMap::new(),
+            relay_mtus: BTreeMap::new(),
+            base_budgets: budgets.clone(),
+            config: Some(config),
+            routes,
+            route_mtus: budgets.route_mtus,
+            networks: BTreeMap::new(),
+            subnet_exceptions: BTreeSet::new(),
+            admitted_networks: BTreeSet::new(),
+            network_status: (),
+            interface_mtu: budgets.interface_mtu,
+            port,
+            admission,
+            confirmed_feed: ConfirmedEndpointFeed::default(),
+            #[cfg(feature = "mesh-dns")]
+            dns_resolver: Some(()),
+            #[cfg(feature = "mesh-dns")]
+            dns_integration: (),
+        }
+    }
+
+    /// Key overlap (`previous_active == true`) routes relay operations to `active_peer_key`
+    /// (`previous_key`), and a failed `set_endpoint` never pollutes `self.relayed`.
+    #[tokio::test]
+    async fn key_overlap_and_failed_set_endpoint_keep_relayed_clean() {
+        let k_old = key(2);
+        let k_new = key(3);
+        let direct: SocketAddr = "198.51.100.2:51820".parse().unwrap();
+        let shim: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let peer = Peer {
+            key: k_new,
+            previous_key: Some(k_old),
+            previous_active: true,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 2),
+                ipv6: "fd01::2".parse().unwrap(),
+            },
+            endpoint: Some(direct),
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let mut state = start_runtime(test_config(peer, 1, Some("epoch-1"))).await;
+
+        // Passing the inactive new key fails and must not pollute self.relayed.
+        assert!(state.force_handshake(k_new, shim).await.is_err());
+        assert!(!state.relayed.contains_key(&k_new));
+
+        // Passing an endpoint inside self.routes fails set_endpoint and must not pollute self.relayed.
+        let inside_mesh: SocketAddr = "10.254.0.2:41234".parse().unwrap();
+        assert!(state.force_handshake(k_old, inside_mesh).await.is_err());
+        assert!(!state.relayed.contains_key(&k_old));
+
+        // Passing the active key succeeds and records only k_old.
+        state.force_handshake(k_old, shim).await.unwrap();
+        assert_eq!(state.relayed.get(&k_old), Some(&shim));
+
+        // restore_peer clears both self.relayed and self.relay_mtus.
+        state.set_relay_route_mtu(k_old, Some(1328)).await.unwrap();
+        assert_eq!(state.relay_mtus.get(&k_old), Some(&1328));
+        state.restore_peer(k_old).await.unwrap();
+        assert!(!state.relayed.contains_key(&k_old));
+        assert!(!state.relay_mtus.contains_key(&k_old));
+
+        let _ = state.stop().await;
+    }
+
+    /// `replace_authority` clears stale `self.relayed` and `self.relay_mtus`, and a responder
+    /// reset to `endpoint = None` by `prepare_handshake` stays `None` across a peer update.
+    #[tokio::test]
+    async fn replace_authority_clears_relayed_and_responder_reset_survives_apply() {
+        let k = key(4);
+        let direct: SocketAddr = "198.51.100.4:51820".parse().unwrap();
+        let direct2: SocketAddr = "198.51.100.5:51820".parse().unwrap();
+        let shim: SocketAddr = "127.0.0.1:41235".parse().unwrap();
+        let peer1 = Peer {
+            key: k,
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 4),
+                ipv6: "fd01::4".parse().unwrap(),
+            },
+            endpoint: Some(direct),
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let mut state = start_runtime(test_config(peer1.clone(), 1, Some("epoch-1"))).await;
+
+        // Responder with no session gets endpoint cleared to None by prepare_handshake.
+        state.prepare_handshake(k, shim).await.unwrap();
+        assert_eq!(state.relayed.get(&k), Some(&shim));
+
+        // A snapshot update before the initiator's handshake must NOT revert endpoint to direct2.
+        let mut peer2 = peer1.clone();
+        peer2.endpoint = Some(direct2);
+        let cfg2 = test_config(peer2, 2, Some("epoch-1"));
+        let budgets2 = TestHost::probe_paths(Some(&cfg2));
+        let before2 = state.engine_addresses(&cfg2).await;
+        state.apply(cfg2, budgets2, &before2).await.unwrap();
+        let engine_after = state
+            .device
+            .as_ref()
+            .unwrap()
+            .read(async |read| read.peers().await)
+            .await;
+        let active_ep = engine_after
+            .iter()
+            .find(|p| p.peer.public_key.as_bytes() == &k.0)
+            .and_then(|p| p.peer.endpoint);
+        assert_eq!(
+            active_ep, None,
+            "responder reset by prepare_handshake must stay endpoint-less across configure"
+        );
+
+        // Authority replacement clears relayed endpoints and relay MTU overrides.
+        state.set_relay_route_mtu(k, Some(1328)).await.unwrap();
+        let cfg3 = test_config(peer1, 1, Some("epoch-2"));
+        let budgets3 = TestHost::probe_paths(Some(&cfg3));
+        state.replace_authority(cfg3, budgets3).await.unwrap();
+        assert!(state.relayed.is_empty());
+        assert!(state.relay_mtus.is_empty());
+
+        let _ = state.stop().await;
+    }
+
+    /// `set_relay_route_mtu` rejects unknown peers and rolls back `self.relay_mtus` when the
+    /// host route/MTU update fails.
+    #[tokio::test]
+    async fn set_relay_route_mtu_rejects_unknown_and_rolls_back_on_failure() {
+        let k = key(6);
+        let unknown = key(7);
+        let peer = Peer {
+            key: k,
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 6),
+                ipv6: "fd01::6".parse().unwrap(),
+            },
+            endpoint: Some("198.51.100.6:51820".parse().unwrap()),
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let mut state = start_runtime(test_config(peer, 1, None)).await;
+
+        assert_eq!(
+            state
+                .set_relay_route_mtu(unknown, Some(1328))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!state.relay_mtus.contains_key(&unknown));
+
+        FAIL_ROUTE_CHANGE.store(true, Ordering::SeqCst);
+        let failed = state.set_relay_route_mtu(k, Some(1328)).await;
+        FAIL_ROUTE_CHANGE.store(false, Ordering::SeqCst);
+        assert!(failed.is_err());
+        assert!(
+            !state.relay_mtus.contains_key(&k),
+            "failed MTU update must roll back self.relay_mtus"
+        );
+
+        let _ = state.stop().await;
+    }
 }

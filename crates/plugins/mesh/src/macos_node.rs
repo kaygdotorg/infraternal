@@ -696,11 +696,22 @@ pub fn forget(state: &Path) -> io::Result<()> {
     }
     crate::node_state::Store::open_for_macos(state)?.discard_rotation_state()?;
     <crate::node_state::Store as NodeStore>::retire_private(state)?;
+    let mut removed = false;
     match fs::remove_file(state.join(PUBLIC_STATE)) {
-        Ok(()) => File::open(state)?.sync_all(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        Ok(()) => removed = true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
+    #[cfg(feature = "relay")]
+    match fs::remove_file(state.join(crate::relay_list::FILE)) {
+        Ok(()) => removed = true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if removed {
+        File::open(state)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// How this node enforces D164 access rules, as `mesh status` reports it.
