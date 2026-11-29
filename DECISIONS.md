@@ -2349,6 +2349,11 @@ access (#341 B19).
        (canvas nodes) is settled. Until then no iOS work starts; new
        protocol and sync work keeps native clients in mind (intent-based
        layout edits, byte-buffer frames).
+     - **Amendment (owner, 2026-11-29, #580):** Build the macOS app in
+       parallel with the iOS app. Use SwiftUI and the same Rust client core.
+       The macOS app must include the CLI. This replaces the 2026-11-24
+       decision on #580 to defer the macOS GUI. The Mac design questions
+       still need the owner's answers and approval.
 239. **`infraternal up`: the CLI is a client through the canvas (owner grill, 2026-10-11; extends D235, D237):**
      - **Commands (Q31):** `infraternal up`, `down` and `status`; the
        installer also provides `infra` as a short alias.
