@@ -323,8 +323,8 @@ mod tests {
             assert!(signer_from_team(team).is_err(), "{team:?}");
         }
         assert_eq!(
-            signer_from_team("VP77RTCF3K").unwrap(),
-            Signer::Team("VP77RTCF3K".into())
+            signer_from_team("ZYXWV98765").unwrap(),
+            Signer::Team("ZYXWV98765".into())
         );
     }
 
