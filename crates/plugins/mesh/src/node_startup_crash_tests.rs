@@ -105,11 +105,7 @@ impl Fixture {
             Device::active_link().unwrap().is_none(),
             "run only in a namespace without a mesh interface"
         );
-        let fixture = Self(
-            SocketTempDir::new(format!("j1287-{name}-checkpoint"))
-                .expect("create private startup-crash fixture"),
-        );
-        fixture
+        Self(SocketTempDir::new(format!("j1287-{name}-checkpoint")).unwrap())
     }
 
     /// A new, empty state directory: what a new installation starts from.
