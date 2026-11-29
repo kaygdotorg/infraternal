@@ -156,6 +156,11 @@ const PACKET: usize = 1_500;
 const BACKOFF: Duration = Duration::from_millis(250);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
 const BACKOFF_RECENT_MAX: Duration = Duration::from_millis(250);
+/// Longest wait between QUIC attempts while this relay's TCP standby is up. On a network that
+/// blocks UDP the standby carries every pair, so retrying QUIC every few seconds would only
+/// cost wakeups (a 5 s handshake attempt plus a 5 s pause, forever). Once UDP comes back the
+/// pair returns to QUIC within this bound (J1399 P2-2).
+const BACKOFF_WITH_STANDBY_MAX: Duration = Duration::from_secs(60);
 const RECENT_HEALTH: Duration = Duration::from_secs(60);
 const CONNECT: Duration = Duration::from_secs(5);
 /// Give QUIC one short reachability window before trying HTTPS on a dual-transport relay.
@@ -2359,14 +2364,35 @@ async fn drive(shared: Arc<Shared>, index: usize) {
             continue;
         }
         failures = failures.saturating_add(1);
-        let exponent = failures.saturating_sub(1).min(5);
-        let backoff = (BACKOFF * 2_u32.pow(exponent)).min(if recently_healthy {
-            BACKOFF_RECENT_MAX
-        } else {
-            BACKOFF_MAX
-        });
+        let backoff = retry_after(failures, recently_healthy, standby_live(&shared, index));
         tokio::time::sleep(backoff).await;
     }
+}
+
+/// How long a relay slot waits after `failures` failed connection attempts in a row.
+///
+/// The wait doubles from [`BACKOFF`]. It is capped at [`BACKOFF_RECENT_MAX`] just after a
+/// healthy session (fast failover), at [`BACKOFF_WITH_STANDBY_MAX`] while the slot's TCP
+/// standby already carries its pairs, and at [`BACKOFF_MAX`] otherwise.
+fn retry_after(failures: u32, recently_healthy: bool, standby_live: bool) -> Duration {
+    let exponent = failures.saturating_sub(1).min(8);
+    let cap = if recently_healthy {
+        BACKOFF_RECENT_MAX
+    } else if standby_live {
+        BACKOFF_WITH_STANDBY_MAX
+    } else {
+        BACKOFF_MAX
+    };
+    (BACKOFF * 2_u32.pow(exponent)).min(cap)
+}
+
+/// Whether the TCP standby slot of QUIC slot `index` is connected.
+fn standby_live(shared: &Shared, index: usize) -> bool {
+    shared
+        .standby_for
+        .iter()
+        .position(|primary| *primary == Some(index))
+        .is_some_and(|slot| live(shared, slot).is_some())
 }
 
 /// Try the preferred UDP relay first, or go straight to HTTPS without a usable UDP endpoint.
@@ -2571,8 +2597,9 @@ mod tests {
     //! The relay trigger, link probes, link choice and loopback socket. The full data path runs
     //! in the namespace proof and `examples/relay_echo.rs`.
     use super::{
-        LinkId, PING, PONG, PROBE_LEN, PROBE_LOST, PeerState, RelayMtuTracker, SWITCH_TO_STANDBY,
-        direct_failed, parse_probe, probe_frame, wire,
+        BACKOFF, BACKOFF_MAX, BACKOFF_RECENT_MAX, BACKOFF_WITH_STANDBY_MAX, LinkId, PING, PONG,
+        PROBE_LEN, PROBE_LOST, PeerState, RelayMtuTracker, SWITCH_TO_STANDBY, direct_failed,
+        parse_probe, probe_frame, retry_after, wire,
     };
     use infraternal_mesh::path_choice::Path;
     use infraternal_mesh_node::peer_stats::Counters;
@@ -2753,6 +2780,28 @@ mod tests {
             state.best_link(),
             Some((0, LinkId(3))),
             "the new QUIC link is preferred"
+        );
+    }
+
+    /// A QUIC slot whose TCP standby is up backs off to a minute, not five seconds, so a
+    /// UDP-blocked node stops waking every few seconds (J1399 P2-2).
+    #[test]
+    fn quic_retries_back_off_further_while_the_standby_carries() {
+        let waits: Vec<Duration> = (1..=12)
+            .map(|failures| retry_after(failures, false, true))
+            .collect();
+        assert_eq!(waits[0], BACKOFF);
+        assert_eq!(*waits.last().unwrap(), BACKOFF_WITH_STANDBY_MAX);
+        assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(
+            retry_after(12, false, false),
+            BACKOFF_MAX,
+            "no standby: the old cap"
+        );
+        assert_eq!(
+            retry_after(12, true, true),
+            BACKOFF_RECENT_MAX,
+            "fast failover first"
         );
     }
 
