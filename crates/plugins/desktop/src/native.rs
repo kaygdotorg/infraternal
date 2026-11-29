@@ -398,7 +398,7 @@ pub fn companion_app_bundle(executable: &Path) -> io::Result<PathBuf> {
 ///
 /// The helper binary and signed app bundle are installed and refreshed as one
 /// release set. Resolving the app from the helper's own location keeps
-/// LaunchServices and TCC attached to that installed bundle instead of a build
+/// `LaunchServices` and TCC attached to that installed bundle instead of a build
 /// or extraction copy supplied through an environment variable.
 ///
 /// # Errors
