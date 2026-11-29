@@ -188,7 +188,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                 until: clock.now.advanced(by: .seconds(Int64(clamping: approval.expiresInSeconds))),
                 clock: clock,
                 pause: { try await Task.sleep(for: $0) },
-                poll: {
+                poll: { () async throws -> ApprovalWait.Poll<String> in
                     let request = try join.redeemRequest()
                     let response = try await self.send(request)
                     switch try join.onRedeem(reply: response) {
@@ -464,14 +464,18 @@ private struct ContentView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Server") {
-                    TextField("https://server.example", text: $model.server)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                        .autocorrectionDisabled()
-                    TextField("Device name", text: $model.deviceName)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                // While a request waits, the address cannot change: its words and
+                // the ways to approve it take the top of the screen.
+                if model.waiting == nil {
+                    Section("Server") {
+                        TextField("https://server.example", text: $model.server)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.URL)
+                            .autocorrectionDisabled()
+                        TextField("Device name", text: $model.deviceName)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
                 }
                 Section("Device link") {
                     Label(model.status, systemImage: model.status == "Connected" ? "checkmark.circle.fill" : "network")
@@ -507,11 +511,17 @@ private struct ApprovalSections: View {
     /// Words first, because they are what the person compares.
     var body: some View {
         Section {
-            Text(waiting.words.joined(separator: "  "))
-                .font(.title3.weight(.semibold))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 4)
-                .accessibilityLabel("Match words: \(waiting.words.joined(separator: ", "))")
+            // One word to a line, so no screen width breaks the row unevenly.
+            VStack(spacing: 4) {
+                ForEach(Array(waiting.words.enumerated()), id: \.offset) { _, word in
+                    Text(word)
+                }
+            }
+            .font(.title3.weight(.semibold))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Match words: \(waiting.words.joined(separator: ", "))")
         } header: {
             Text("Match words")
         } footer: {
