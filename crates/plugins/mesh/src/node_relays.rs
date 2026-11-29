@@ -32,6 +32,7 @@ use crate::{
     relay_list::{RelayEntry, RelayList},
     relay_path::{
         self, EndpointUpdater, Event, RelayPaths, RelaySpec, RouteMtuUpdater, TcpFallback,
+        resolve_relays as resolve,
     },
 };
 use infraternal_plugin_relay::{
@@ -711,9 +712,6 @@ impl RelayManager {
     }
 }
 
-/// Maximum relays a node connects to at once: one home relay plus at most three standbys (D402 Q9).
-pub(super) const MAX_CONNECTED_RELAYS: usize = 4;
-
 /// How long a `WireGuard` session stays usable after its handshake (`REJECT_AFTER_TIME`). A
 /// changed pair whose session is younger than this still has its direct path.
 const SESSION: Duration = Duration::from_secs(180);
@@ -895,37 +893,6 @@ fn node_pair_secret(node: &crate::node::Node) -> io::Result<relay_path::PairSecr
 fn node_pair_secret(node: &crate::node::Node) -> io::Result<relay_path::PairSecret> {
     let key = node.relay_private_key()?;
     relay_path::PairSecret::from_private(&key)
-}
-
-/// Resolve each listed relay to its first IPv4 address (the relay path is IPv4-only), bounded
-/// to one home relay and at most three standby connections (D402 Q9).
-async fn resolve(relays: &[RelayEntry]) -> Vec<RelaySpec> {
-    let mut specs = Vec::with_capacity(relays.len().min(MAX_CONNECTED_RELAYS));
-    for relay in relays {
-        if specs.len() >= MAX_CONNECTED_RELAYS {
-            break;
-        }
-        let listed = relay
-            .addresses
-            .iter()
-            .find(|address| address.is_ipv4())
-            .map(|address| SocketAddr::new(*address, relay.port));
-        let address = match listed {
-            Some(address) => Some(address),
-            None => tokio::net::lookup_host((relay.name.as_str(), relay.port))
-                .await
-                .ok()
-                .and_then(|mut found| found.find(SocketAddr::is_ipv4)),
-        };
-        if address.is_some() || relay.websocket {
-            specs.push(RelaySpec {
-                address,
-                websocket: relay.websocket,
-                name: relay.name.clone(),
-            });
-        }
-    }
-    specs
 }
 
 /// The deadline of one installed peer: relay it if it has had no handshake since then, or
@@ -1137,7 +1104,7 @@ mod tests {
             })
             .collect();
         let specs = resolve(&relays).await;
-        assert_eq!(specs.len(), MAX_CONNECTED_RELAYS);
+        assert_eq!(specs.len(), relay_path::MAX_CONNECTED_RELAYS);
         assert_eq!(specs[0].name, "relay-1.example.org");
         assert_eq!(specs[3].name, "relay-4.example.org");
     }
@@ -1332,7 +1299,7 @@ mod stale_relay_path_review_tests {
     use infraternal_plugin_relay::testing::{Authority, Purpose};
     use tokio::sync::mpsc;
 
-    /// A data-plane adapter whose callbacks succeed without touching a WireGuard device.
+    /// A data-plane adapter whose callbacks succeed without touching a `WireGuard` device.
     struct TestUpdater;
 
     impl EndpointUpdater for TestUpdater {
@@ -1370,7 +1337,7 @@ mod stale_relay_path_review_tests {
     }
 
     /// Start idle relay paths; the empty relay list sends no network traffic.
-    async fn idle_paths(host: HostId) -> Arc<RelayPaths> {
+    fn idle_paths(host: HostId) -> Arc<RelayPaths> {
         let mut authority = Authority::new();
         let credentials = authority.issue(Purpose::Host(host));
         let (events, _receiver) = mpsc::channel(16);
@@ -1391,7 +1358,7 @@ mod stale_relay_path_review_tests {
     async fn stale_relay_judgement_releases_its_shim() {
         let node = NodeId(5);
         let host = label(node);
-        let paths = idle_paths(host).await;
+        let paths = idle_paths(host);
         let mut updater = TestUpdater;
         let local = paths
             .relay_with_endpoint(&mut updater, host, &test_peer(3))

@@ -50,6 +50,12 @@ pub mod underlay_announce;
 
 /// Relay wire messages and their validation.
 pub mod relay_list;
+/// Select relay paths and carry encrypted mesh traffic through local shims.
+#[cfg(all(unix, feature = "relay"))]
+pub mod relay_path;
+/// The relay shim’s local datagram socket and its descriptor boundary.
+#[cfg(all(unix, feature = "relay"))]
+mod relay_socket;
 /// Checksummed mesh revision journal frames and replay.
 pub mod state_journal;
 
