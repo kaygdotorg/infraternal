@@ -188,7 +188,7 @@ final class AppModel: ObservableObject {
         }
         guard await installHelperIfNeeded() else { return }
         progress = "Asking the server for an approval…"
-        let run = BridgeRun(command: command, arguments: ["join", server, name])
+        let run = BridgeRun.app(command: command, ["join", server, name])
         join = run
         var finished = false
         await events(of: run) { event in
@@ -387,9 +387,9 @@ final class AppModel: ObservableObject {
         screen = .main
     }
 
-    /// Runs the command and hands each event to `handle`.
+    /// Runs one app verb and hands each event to `handle`.
     private func events(_ arguments: [String], _ handle: (BridgeEvent) -> Void) async {
-        await events(of: BridgeRun(command: command, arguments: arguments), handle)
+        await events(of: BridgeRun.app(command: command, arguments), handle)
     }
 
     /// Hands each event of a prepared run to `handle`.

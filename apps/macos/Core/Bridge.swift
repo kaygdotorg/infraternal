@@ -24,6 +24,12 @@ final class BridgeRun: @unchecked Sendable {
         process.standardError = FileHandle.nullDevice
     }
 
+    /// A run of one of the app's own verbs, such as `status` or `join`. Every
+    /// event the app reads comes from these.
+    static func app(command: URL, _ arguments: [String]) -> BridgeRun {
+        BridgeRun(command: command, arguments: ["__app"] + arguments)
+    }
+
     /// Starts the run and yields its output lines until it exits.
     func lines() throws -> AsyncStream<Data> {
         let reading = output.fileHandleForReading

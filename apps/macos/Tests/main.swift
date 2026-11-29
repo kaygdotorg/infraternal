@@ -37,6 +37,11 @@ final class Checks {
 
 let checks = Checks()
 
+/// Events gathered by a task and read after it signalled.
+final class Collected: @unchecked Sendable {
+    var events: [BridgeEvent?] = []
+}
+
 func event(_ json: String) -> BridgeEvent? { BridgeEvent(line: Data(json.utf8)) }
 
 func status(_ json: String) -> MacStatus? {
@@ -112,6 +117,25 @@ checks.test("lines split across reads and overlong lines are dropped") {
     checks.equal(splitter.add(Data("o\n\n".utf8)), [Data("two".utf8)])
     checks.equal(splitter.add(Data(repeating: 0x61, count: LineSplitter.longest + 10)), [])
     checks.equal(splitter.add(Data("tail\nnext\n".utf8)), [Data("next".utf8)])
+}
+
+checks.test("the app's verbs run under the command's app entry") {
+    let folder = try temporaryFolder()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let command = folder.appendingPathComponent("answers")
+    // Answers only the app entry, the way the real command does.
+    let script = #"#!/bin/sh\n[ "$1" = __app ] || exit 2\nshift\necho "{\"event\":\"done\",\"result\":\"$1 $2\"}"\n"#
+    try Data(script.replacingOccurrences(of: "\\n", with: "\n").utf8).write(to: command)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: command.path)
+    let stream = try BridgeRun.app(command: command, ["check", "https://w.example"]).lines()
+    let done = DispatchSemaphore(value: 0)
+    let read = Collected()
+    Task.detached {
+        for await line in stream { read.events.append(BridgeEvent(line: line)) }
+        done.signal()
+    }
+    checks.expect(done.wait(timeout: .now() + 20) == .success, "the stream never ended")
+    checks.equal(read.events, [.done(result: "check https://w.example", server: nil)])
 }
 
 checks.test("only a recent handshake counts as connected") {
