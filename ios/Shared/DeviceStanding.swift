@@ -12,14 +12,17 @@ enum DeviceStanding: Equatable {
     case notJoined
     /// A join is being prepared or waits for approval.
     case joining
+    /// The join is being erased; nothing else may start until that ends.
+    case forgetting
     /// A join is kept and the tunnel is off.
     case off
     /// A join is kept and the tunnel is up or coming up.
     case on
 
-    /// The standing from what the app knows. A join in progress comes first: it
-    /// owns the screen until it ends.
-    static func of(keepsJoin: Bool, joining: Bool, tunnelUp: Bool) -> DeviceStanding {
+    /// The standing from what the app knows. Forgetting, then a join in progress,
+    /// come first: each owns the screen until it ends.
+    static func of(keepsJoin: Bool, joining: Bool, tunnelUp: Bool, forgetting: Bool = false) -> DeviceStanding {
+        if forgetting { return .forgetting }
         if joining { return .joining }
         guard keepsJoin else { return .notJoined }
         return tunnelUp ? .on : .off
@@ -32,6 +35,18 @@ enum DeviceStanding: Equatable {
     /// first: if it keeps a join, or cannot say, its profile stays as it is.
     static func mayRewriteProfile(tunnelRunning: Bool, extensionKeepsJoin: Bool?) -> Bool {
         !tunnelRunning || extensionKeepsJoin == false
+    }
+
+    /// Whether a failed join stops the tunnel it started. Not when the extension
+    /// answered that it keeps a join: that tunnel is the kept join's, resumed.
+    static func stopsTunnelAfterFailedJoin(extensionKeepsJoin: Bool) -> Bool {
+        !extensionKeepsJoin
+    }
+
+    /// Whether the app may still use a report it asked for. The tunnel, the profile
+    /// or what the app is doing can change while the extension answers.
+    static func takesReport(busy: Bool, isShownProfile: Bool, status: TunnelStart.Status) -> Bool {
+        !busy && isShownProfile && status == .connected
     }
 
     /// Whether a join survives the tunnel ending for `reason`. It does not when

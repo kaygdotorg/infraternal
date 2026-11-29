@@ -53,10 +53,12 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     @Published var tunnelUp = false
     /// The extension's latest word on its server link and mesh peers.
     @Published var report: MeshReport?
+    /// Whether the join is being erased.
+    @Published var forgetting = false
 
     /// Where this phone stands, which decides what the screen offers.
     var standing: DeviceStanding {
-        DeviceStanding.of(keepsJoin: kept != nil, joining: busy, tunnelUp: tunnelUp)
+        DeviceStanding.of(keepsJoin: kept != nil, joining: busy, tunnelUp: tunnelUp, forgetting: forgetting)
     }
 
     /// The link state in a few words. While the tunnel is up the extension's report
@@ -136,7 +138,12 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         while !Task.isCancelled {
             if !busy, let session = manager?.connection as? NETunnelProviderSession, session.status == .connected,
                let bytes = try? await sendProviderMessage(session, command: "report"),
-               let latest = try? JSONDecoder().decode(MeshReport.self, from: bytes) {
+               let latest = try? JSONDecoder().decode(MeshReport.self, from: bytes),
+               DeviceStanding.takesReport(
+                   busy: busy,
+                   isShownProfile: session === manager?.connection,
+                   status: TunnelStart.Status(session.status)
+               ) {
                 // A busy engine cannot list its peers; keep the last list.
                 report = MeshReport(
                     keepsJoin: latest.keepsJoin,
@@ -144,7 +151,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                     peers: latest.peers ?? report?.peers
                 )
                 // A join the app lost track of, as after an update, is still kept.
-                if !busy && latest.keepsJoin && kept == nil { rememberJoin() }
+                if latest.keepsJoin && kept == nil { rememberJoin() }
             }
             try? await Task.sleep(for: .seconds(2))
         }
@@ -185,6 +192,9 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// Forgets the kept join: stops the tunnel, erases the key and removes the VPN
     /// profile. Also stops a join in progress.
     func stop() {
+        // One erase at a time: it stops and starts the tunnel itself.
+        guard !forgetting else { return }
+        forgetting = true
         waiting = nil
         joinTask?.cancel()
         joinTask = nil
@@ -334,8 +344,12 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             waiting = nil
             authSession?.cancel()
             authSession = nil
-            startedHere?.stopVPNTunnel()
-            if case JoinFlowError.provider(MeshReport.alreadyJoined) = error {
+            var keptByExtension = false
+            if case JoinFlowError.provider(MeshReport.alreadyJoined) = error { keptByExtension = true }
+            if DeviceStanding.stopsTunnelAfterFailedJoin(extensionKeepsJoin: keptByExtension) {
+                startedHere?.stopVPNTunnel()
+            }
+            if keptByExtension {
                 // The extension already holds a join: show it instead of replacing it.
                 rememberJoin()
                 tunnelUp = true
@@ -361,6 +375,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// Erases this phone's join and removes its VPN profile. Both stay, and the
     /// screen says so, when the extension cannot confirm the erase.
     private func forgetAndRemoveProfile() async {
+        defer { forgetting = false }
         guard let manager else {
             dropJoin()
             status = "Not joined"
@@ -699,6 +714,8 @@ private struct ContentView: View {
                         Button("Stop", role: .destructive, action: model.stop)
                     case .off:
                         Button("Connect") { Task { await model.connect() } }
+                    case .forgetting:
+                        Button("Forgetting") {}.disabled(true)
                     case .on:
                         Button("Disconnect", action: model.disconnect)
                     }

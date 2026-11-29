@@ -918,6 +918,8 @@ func aStoppedJoinNamesItsStepOnly() async {
 final class MemoryStore: SecretStore, @unchecked Sendable {
     /// The record.
     let record = Shared<Data?>(nil)
+    /// Whether erasing fails.
+    let keeps = Shared(false)
     /// Whether reads fail, as before the first unlock.
     let locked = Shared(false)
 
@@ -930,8 +932,11 @@ final class MemoryStore: SecretStore, @unchecked Sendable {
     /// Replaces the record.
     func write(_ data: Data) throws { record.update { $0 = data } }
 
-    /// Removes the record.
-    func erase() throws { record.update { $0 = nil } }
+    /// Removes the record, unless erasing fails.
+    func erase() throws {
+        if keeps.value { throw KeychainError(status: -25244) }
+        record.update { $0 = nil }
+    }
 }
 
 /// A saved enrollment for profile "a" under key "k".
@@ -1198,7 +1203,13 @@ func erasingRemovesTheRecordAndTheMeshFiles() async {
     }
     report.expect(store.record.value == nil, "the saved record stayed")
     report.expect(!FileManager.default.fileExists(atPath: directory.path), "the mesh files stayed")
-    store.locked.update { $0 = true }
+
+    // A record that cannot be erased is reported, and the mesh files still go.
+    try? vault.save(savedA)
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    store.keeps.update { $0 = true }
+    report.expect((try? vault.eraseJoin(meshDirectory: directory)) == nil, "a kept record was reported erased")
+    report.expect(!FileManager.default.fileExists(atPath: directory.path), "the mesh files stayed after a failure")
 }
 
 /// A saved join is reused even when the app asks to join; a new join meets no old
@@ -1227,6 +1238,29 @@ func aReconnectingTunnelShowsNoOldReport() async {
     }
     report.expect(MeshReport.current(old, at: .connected) == old, "a current report was dropped")
     report.expect(MeshReport.words(at: .reasserting)?.title == "Reconnecting", "no words")
+}
+
+/// A report that arrives after the tunnel left "connected", for another profile,
+/// or while the app is busy, is dropped.
+func aLateReportIsDropped() async {
+    report.expect(DeviceStanding.takesReport(busy: false, isShownProfile: true, status: .connected), "a current one")
+    for status in [TunnelStart.Status.reasserting, .connecting, .disconnecting, .disconnected, .invalid] {
+        report.expect(!DeviceStanding.takesReport(busy: false, isShownProfile: true, status: status), "\(status)")
+    }
+    report.expect(!DeviceStanding.takesReport(busy: true, isShownProfile: true, status: .connected), "busy")
+    report.expect(!DeviceStanding.takesReport(busy: false, isShownProfile: false, status: .connected), "other profile")
+}
+
+/// A join refused because one is kept leaves the resumed tunnel running.
+func aKeptJoinsTunnelStaysUp() async {
+    report.expect(!DeviceStanding.stopsTunnelAfterFailedJoin(extensionKeepsJoin: true), "the kept join was stopped")
+    report.expect(DeviceStanding.stopsTunnelAfterFailedJoin(extensionKeepsJoin: false), "a failed join stayed up")
+}
+
+/// While the join is erased the screen offers no join and no second erase.
+func forgettingOwnsTheScreen() async {
+    let standing = DeviceStanding.of(keepsJoin: true, joining: true, tunnelUp: true, forgetting: true)
+    report.expect(standing == .forgetting && !standing.mayJoin, "\(standing)")
 }
 
 /// Every test, by the behaviour it protects.
@@ -1264,6 +1298,9 @@ let tests: [(String, () async -> Void)] = [
     ("a start reuses a saved join", aStartReusesASavedJoin),
     ("a kept join keeps its profile", aKeptJoinKeepsItsProfile),
     ("a reconnecting tunnel shows no old report", aReconnectingTunnelShowsNoOldReport),
+    ("a late report is dropped", aLateReportIsDropped),
+    ("a kept join's tunnel stays up", aKeptJoinsTunnelStaysUp),
+    ("forgetting owns the screen", forgettingOwnsTheScreen),
     ("an unanswered clear asks for a reset", anUnansweredClearAsksForAReset),
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
     ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),
