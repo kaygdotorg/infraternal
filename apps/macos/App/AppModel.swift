@@ -365,8 +365,9 @@ final class AppModel: ObservableObject {
         default:
             break
         }
-        // Let the window draw the progress line before macOS takes the foreground.
-        await Task.yield()
+        // The system dialog blocks this thread, so give the window a few frames to
+        // drop the last error and draw the progress line first.
+        try? await Task.sleep(for: .milliseconds(100))
         do {
             try Administrator.installHelper(command: command)
             return true

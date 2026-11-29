@@ -65,8 +65,10 @@ struct FlowCard<Content: View, Actions: View>: View {
     }
 }
 
-/// A labelled single-line field.
+/// A labelled single-line field. It takes the keyboard when shown and again when a
+/// step that disabled it ends, so a mistake can be fixed without a click.
 struct FlowField: View {
+    @Environment(\.isEnabled) private var enabled
     let label: String
     let prompt: String
     @Binding var text: String
@@ -93,6 +95,9 @@ struct FlowField: View {
                 .accessibilityIdentifier(identifier)
         }
         .onAppear { focused = true }
+        .onChange(of: enabled) { _, usable in
+            if usable { focused = true }
+        }
     }
 }
 
