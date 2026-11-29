@@ -1,6 +1,7 @@
 //! Real lifetime-lock and admission checks for remote runtime/cleanup exclusion (#230).
 #![allow(clippy::unwrap_used)]
 use super::*;
+use infraternal_test_support::SocketTempDir;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 #[path = "../../../infraternal-shim/tests/unit/fixture_state.rs"]
@@ -11,27 +12,40 @@ struct Fixture(
     PathBuf,
     #[expect(dead_code, reason = "held only so its Drop removes the shared root")]
     Option<fixture_state::FixtureState>,
+    #[expect(dead_code, reason = "owns the extra-short socket fixture root")] Option<SocketTempDir>,
 );
 impl Fixture {
+    /// Creates the fixture for one test, with its state root taken from the shared test state.
     fn new() -> Self {
         let state = fixture_state::fixture_state();
-        Self::prepare(state.to_path_buf(), Some(state))
+        Self::prepare(state.to_path_buf(), Some(state), None)
     }
 
     /// Session shims bind `base/sessions/sessions/<32 hex>.sock`, which is
     /// longer than the shared fixture's `AF_UNIX` budget allows for, so these
     /// tests take a private directory directly under /tmp.
     fn short() -> Self {
-        let root = nix::unistd::mkdtemp("/tmp/rl-XXXXXX").unwrap();
-        Self::prepare(root, None)
+        let socket_directory =
+            SocketTempDir::new("base/sessions/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sock")
+                .unwrap();
+        Self::prepare(
+            socket_directory.path().to_path_buf(),
+            None,
+            Some(socket_directory),
+        )
     }
 
-    fn prepare(root: PathBuf, state: Option<fixture_state::FixtureState>) -> Self {
+    /// Prepares the fixture's directories under `root` for one test.
+    fn prepare(
+        root: PathBuf,
+        state: Option<fixture_state::FixtureState>,
+        socket_directory: Option<SocketTempDir>,
+    ) -> Self {
         fs::create_dir_all(root.join("base/sessions")).unwrap();
         for path in [&root, &root.join("base"), &root.join("base/sessions")] {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        Self(root, state)
+        Self(root, state, socket_directory)
     }
     fn state(&self) -> PathBuf {
         self.0.join("base/sessions")
@@ -446,6 +460,9 @@ listener.bind(path)
 os.chmod(path, 0o600)
 listener.listen(1)
 ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
+# PR_SET_PDEATHSIG (1) with SIGKILL (9): if the test process dies first, this fixture is
+# killed with it instead of being orphaned and left running.
+ctypes.CDLL(None).prctl(1, 9, 0, 0, 0)
 print('READY', flush=True)
 peer, _ = listener.accept()
 def frame(body):
@@ -473,8 +490,10 @@ if reported_pid == 'close':
     peer.close()
     sys.exit(0)
 assert read_frame() == b'\x21'
-while True:
-    peer.recv(1)
+# Serve until the test closes its end. recv returns b'' at EOF, so the loop must end there;
+# a `while True` loop would spin at 100% CPU forever once the peer is gone.
+while peer.recv(1):
+    pass
 ";
     let mut server = std::process::Command::new("python3")
         .args(["-c", shim])

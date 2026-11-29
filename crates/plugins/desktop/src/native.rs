@@ -1215,11 +1215,14 @@ fn retire_owned(launch: CompanionLaunch) -> bool {
     retire_child(launch.launcher)
 }
 
+/// Checks how the desktop companion is launched and how its listener behaves on macOS.
 #[cfg(test)]
 mod launch_tests {
     #[cfg(target_os = "macos")]
     use super::{CompanionLaunch, Native, TrackedCompanion, accept_blocking};
     use super::{companion_app_bundle, launch_stderr_path, parse_companion_pid};
+    #[cfg(target_os = "macos")]
+    use infraternal_test_support::SocketTempDir;
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -1284,6 +1287,7 @@ mod launch_tests {
         );
     }
 
+    /// `LaunchServices` accept must reset a non-blocking listener to blocking mode.
     #[cfg(target_os = "macos")]
     #[test]
     fn launch_services_accept_resets_nonblocking_listener_mode() {
@@ -1292,10 +1296,8 @@ mod launch_tests {
             unix::net::{UnixListener, UnixStream},
         };
 
-        let root = std::env::temp_dir().join(format!("desktop-accept-mode-{}", std::process::id()));
-        let _cleanup = Cleanup(root.clone());
-        fs::create_dir(&root).unwrap();
-        let socket_path = root.join("companion.sock");
+        let root = SocketTempDir::new("companion.sock").unwrap();
+        let socket_path = root.path().join("companion.sock");
         let listener = UnixListener::bind(&socket_path).unwrap();
         listener.set_nonblocking(true).unwrap();
 
@@ -1310,6 +1312,7 @@ mod launch_tests {
         );
     }
 
+    /// Dropping the stream retires a stopped companion only after its waiter has exited.
     #[cfg(target_os = "macos")]
     #[test]
     fn dropping_stream_retires_stopped_companion_after_waiter_exit() {
@@ -1318,12 +1321,9 @@ mod launch_tests {
             unistd::Pid,
         };
 
-        let root =
-            std::env::temp_dir().join(format!("desktop-retire-companion-{}", std::process::id()));
-        let _cleanup = Cleanup(root.clone());
-        fs::create_dir_all(&root).unwrap();
-        let socket_path = root.join("s");
-        let pid_path = root.join("p");
+        let root = SocketTempDir::new("s").unwrap();
+        let socket_path = root.path().join("s");
+        let pid_path = root.path().join("p");
         let listener = UnixListener::bind(&socket_path).unwrap();
         let script = "import os,signal,socket,sys,time; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect(sys.argv[sys.argv.index('--socket')+1]); open(sys.argv[sys.argv.index('--launch-pid-file')+1],'w').write(str(os.getpid())+'\\n'); os.kill(os.getpid(),signal.SIGSTOP); time.sleep(60)";
         let mut companion = Command::new("python3")

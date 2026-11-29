@@ -1,6 +1,7 @@
 //! Reproduces a blocked fallback writer filling the shared reply queue; dispatcher admission must remain bounded [130], #78.
 
 use super::*;
+use infraternal_test_support::SocketTempDir;
 use std::sync::atomic::Ordering;
 #[cfg(feature = "remote")]
 use std::sync::{Mutex, atomic::AtomicBool};
@@ -552,8 +553,12 @@ async fn the_unhealthy_handoff_case_survives_concurrent_spawns() {
 async fn replay_geometry_is_frozen_before_queued_resize_and_delayed_output() {
     use infraternal_shim::frame::MULTI_WRITER;
     let id = *uuid::Uuid::new_v4().as_bytes();
-    let root = crate::test_state_root().join(&uuid::Uuid::new_v4().simple().to_string()[..8]);
-    let state = sessions::state(Some(root)).unwrap();
+    let directory = SocketTempDir::in_root(
+        crate::test_state_root(),
+        "state/sessions/00000000000000000000000000000000.sock",
+    )
+    .unwrap();
+    let state = sessions::state(Some(directory.path().join("state"))).unwrap();
     let path = sessions::rendezvous(&state, id);
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let shim = tokio::spawn(async move {

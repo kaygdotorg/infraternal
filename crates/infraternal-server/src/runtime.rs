@@ -1701,6 +1701,7 @@ mod tests {
     };
     use crate::embedded::EmbeddedAgent;
     use axum::{body::Body, http::Request};
+    use infraternal_test_support::SocketTempDir;
     use std::{
         ffi::OsString,
         net::SocketAddr,
@@ -1714,8 +1715,9 @@ mod tests {
     };
     use tower::ServiceExt;
 
-    fn temp_dir() -> PathBuf {
-        std::env::temp_dir().join(format!("infraternal-server-{}", uuid::Uuid::new_v4()))
+    /// A private socket fixture directory for one server test, removed when the value drops.
+    fn temp_dir() -> SocketTempDir {
+        SocketTempDir::new("setup-token.sock").expect("create private server test directory")
     }
 
     /// Build a local server configuration that uses `data_dir` for test state.
@@ -3172,9 +3174,11 @@ mod tests {
         std::fs::remove_dir_all(data_dir).expect("remove temporary data directory");
     }
 
+    /// Proxy mode refuses to start until an explicit allowlist of peers is configured.
     #[tokio::test]
     async fn proxy_mode_requires_an_explicit_peer_allowlist() {
-        let mut config = config(temp_dir());
+        let directory = temp_dir();
+        let mut config = config(directory.path().to_path_buf());
         config.tls = None;
         config.behind_proxy = true;
         assert!(validate_config(&config).is_err());

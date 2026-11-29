@@ -11,6 +11,7 @@ use infraternal_plugin_ssh::{
     relay_session::{Pump, RelaySession},
     transport::{Input, Operation, SshSession as _},
 };
+use infraternal_test_support::SocketTempDir;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -154,17 +155,14 @@ impl Pump for FakeRelay {
     }
 }
 
-/// A private scratch directory for the helper socket.
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("relay-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A private scratch directory whose helper socket fits in `sun_path`.
+fn scratch() -> SocketTempDir {
+    SocketTempDir::new("relay-channels.sock").unwrap()
 }
 
 /// Start a session on a fresh stand-in relay.
-async fn session(name: &str) -> (Arc<FakeRelay>, RelaySession, PathBuf) {
-    let dir = scratch(name);
+async fn session() -> (Arc<FakeRelay>, RelaySession, SocketTempDir) {
+    let dir = scratch();
     let relay = FakeRelay::new();
     let session = RelaySession::start(
         relay.clone(),
@@ -186,7 +184,7 @@ async fn session(name: &str) -> (Arc<FakeRelay>, RelaySession, PathBuf) {
 /// refusal keeps its exit code for the installer's typed refusal.
 #[tokio::test]
 async fn steps_behave_like_ssh_commands() {
-    let (_relay, session, dir) = session("steps").await;
+    let (_relay, session, dir) = session().await;
     let output = session
         .run(
             "read line; printf 'got %s' \"$line\"",
@@ -218,7 +216,7 @@ async fn steps_behave_like_ssh_commands() {
 /// The server reports a missing system manager and never starts an install step.
 #[tokio::test]
 async fn an_unavailable_guard_refuses_root_promotion_before_steps() {
-    let dir = scratch("no-guard");
+    let dir = scratch();
     let relay = FakeRelay::with_guard_state(GuardState::SystemdUnavailable);
     let session = RelaySession::start(
         relay,
@@ -253,7 +251,7 @@ async fn an_unavailable_guard_refuses_root_promotion_before_steps() {
 /// A failed disarm receipt stops promotion before the server hands the host over.
 #[tokio::test]
 async fn a_guard_disarm_failure_keeps_handover_unconfirmed() {
-    let dir = scratch("disarm-failed");
+    let dir = scratch();
     let relay = FakeRelay::with_guard_states(GuardState::Armed, GuardState::DisarmFailed);
     let session = RelaySession::start(
         relay,
@@ -287,7 +285,7 @@ async fn a_guard_disarm_failure_keeps_handover_unconfirmed() {
 /// refused.
 #[tokio::test]
 async fn a_lost_relay_fails_every_step() {
-    let (relay, session, dir) = session("lost").await;
+    let (relay, session, dir) = session().await;
     let running = tokio::spawn({
         let relay = relay.clone();
         async move {
@@ -362,15 +360,14 @@ impl Pump for RealRelay {
 
 /// Start the real relay loop with `rollback`, and a session over it.
 async fn real_session(
-    name: &str,
     rollback: String,
 ) -> (
     Arc<RealRelay>,
     RelaySession,
     tokio::task::JoinHandle<std::io::Result<()>>,
-    PathBuf,
+    SocketTempDir,
 ) {
-    let dir = scratch(name);
+    let dir = scratch();
     let token = [9u8; 32];
     let (agent_side, relay_side) = tokio::io::duplex(1 << 20);
     let (relay_read, relay_write) = tokio::io::split(relay_side);
@@ -413,12 +410,12 @@ async fn real_session(
 /// install's rollback by itself; nothing from the server is needed.
 #[tokio::test]
 async fn a_lost_link_mid_install_rolls_back_on_the_host() {
-    let marks = scratch("lost-link-marks");
+    let marks = scratch();
     let rollback = format!(
         "rm -f '{0}/installed'; touch '{0}/rolled-back'",
         marks.display()
     );
-    let (pump, session, relay, dir) = real_session("lost-link", rollback).await;
+    let (pump, session, relay, dir) = real_session(rollback).await;
     session
         .run(
             &format!("touch '{}/installed'", marks.display()),
@@ -445,9 +442,9 @@ async fn a_lost_link_mid_install_rolls_back_on_the_host() {
 /// J415 R4: after the session's commit, closing ends the relay without a rollback.
 #[tokio::test]
 async fn a_committed_upgrade_is_not_rolled_back() {
-    let marks = scratch("committed-marks");
+    let marks = scratch();
     let rollback = format!("touch '{}/rolled-back'", marks.display());
-    let (_pump, session, relay, dir) = real_session("committed", rollback).await;
+    let (_pump, session, relay, dir) = real_session(rollback).await;
     session.run("true", Input::Empty).await.unwrap();
     session.commit(uuid::Uuid::nil()).await.unwrap();
     session.close();

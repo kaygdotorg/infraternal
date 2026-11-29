@@ -1,5 +1,18 @@
 //! Probes must cross the selected shim writer before a terminal route can claim liveness [D265, #199].
 use super::*;
+use infraternal_test_support::SocketTempDir;
+
+/// Owns a short state root and its real session rendezvous pathname.
+fn socket_state(id: [u8; 16]) -> (SocketTempDir, PathBuf, PathBuf) {
+    let fixture = SocketTempDir::new(format!(
+        "state/sessions/{}.sock",
+        uuid::Uuid::from_bytes(id).simple()
+    ))
+    .unwrap();
+    let state = sessions::state(Some(fixture.path().join("state"))).unwrap();
+    let path = sessions::rendezvous(&state, id);
+    (fixture, state, path)
+}
 
 /// Admit the same durable writer without granting output credit or assuming a replay request.
 async fn greet_writer(
@@ -111,15 +124,7 @@ async fn input_state_probe_preserves_written_ack_before_input() {
 /// (`input_first`).
 async fn state_ack(input_first: bool) {
     let id = *uuid::Uuid::new_v4().as_bytes();
-    let root = PathBuf::from(
-        std::env::var_os("INFRATERNAL_TEST_STATE_ROOT").unwrap_or_else(|| "../../target".into()),
-    )
-    .join(format!(
-        "a{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    ));
-    let state = sessions::state(Some(root)).unwrap();
-    let path = sessions::rendezvous(&state, id);
+    let (_fixture, state, path) = socket_state(id);
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let (first_seen, first_received) = oneshot::channel();
     let peer = tokio::spawn(async move {
@@ -228,15 +233,7 @@ async fn state_ack(input_first: bool) {
 #[tokio::test]
 async fn detached_ping_preserves_written_ack_without_output_credit() {
     let id = *uuid::Uuid::new_v4().as_bytes();
-    let root = PathBuf::from(
-        std::env::var_os("INFRATERNAL_TEST_STATE_ROOT").unwrap_or_else(|| "../../target".into()),
-    )
-    .join(format!(
-        "d{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    ));
-    let state = sessions::state(Some(root)).unwrap();
-    let path = sessions::rendezvous(&state, id);
+    let (_fixture, state, path) = socket_state(id);
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let peer = tokio::spawn(async move {
         let (mut data, _) = listener.accept().await.unwrap();
@@ -296,15 +293,7 @@ async fn detached_ping_preserves_written_ack_without_output_credit() {
 async fn terminal_probe_waits_for_the_shim_fence_and_keeps_stream_identity() {
     use infraternal_shim::frame::MULTI_WRITER;
     let id = *uuid::Uuid::new_v4().as_bytes();
-    let root = PathBuf::from(
-        std::env::var_os("INFRATERNAL_TEST_STATE_ROOT").unwrap_or_else(|| "../../target".into()),
-    )
-    .join(format!(
-        "p{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    ));
-    let state = sessions::state(Some(root)).unwrap();
-    let path = sessions::rendezvous(&state, id);
+    let (_fixture, state, path) = socket_state(id);
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let (fenced, seen) = oneshot::channel();
     let (release, released) = oneshot::channel();

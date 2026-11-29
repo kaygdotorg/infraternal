@@ -15,14 +15,13 @@ use std::{
     time::Duration,
 };
 
+use infraternal_test_support::SocketTempDir;
 use nix::poll::{PollFd, PollFlags, poll};
 use serde_json::Value;
 
-fn home(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("cli-review-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A private socket fixture that serves as the CLI home for one test. The tag only labels the call.
+fn home(_tag: &str) -> SocketTempDir {
+    SocketTempDir::new("state/plugins.sock").unwrap()
 }
 
 fn cli(home: &std::path::Path, args: &[&str]) -> Output {
