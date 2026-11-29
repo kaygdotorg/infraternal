@@ -22,7 +22,7 @@ use infraternal_mesh_node::{
 use serde_json::json;
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{io::DuplexStream, sync::watch, task::spawn_blocking};
@@ -40,29 +40,26 @@ pub struct DeviceMeshSession {
     floor: Arc<ServerLeafFloor>,
     /// End packet delivery when this device's admission certificate expires.
     expires: SystemTime,
-    /// Serialize node creation, policy mutations and the authenticated generation.
+    /// The authenticated generation and retirement. Held only for short reads and
+    /// writes, so closing the session never waits for the node or the OS.
     state: Mutex<SessionState>,
+    /// The running node, kept across transient control losses. Node creation and
+    /// policy changes hold this lock while they wait for the OS. Take it before
+    /// `state`, never while holding `state`.
+    node: Arc<Mutex<Option<MobileNode>>>,
     /// Wake any active control worker after this provider session ends.
     stopped: watch::Sender<bool>,
 }
 
-/// The authenticated generation and provider-owned node.
+/// The authenticated generation and the platform's view of the running node.
 #[derive(Default)]
 struct SessionState {
     /// Only the most recently authenticated carrier can dispatch coordinator actions.
     generation: u64,
-    /// Keep the node and packet endpoint across transient control losses.
-    active: Option<ActiveNode>,
+    /// The same plaintext endpoint is returned across control reconnections.
+    flow: Option<Arc<DevicePacketFlow>>,
     /// Once retired, this enrollment cannot publish another worker.
     retired: bool,
-}
-
-/// The worker and plaintext endpoint start once for a provider session.
-struct ActiveNode {
-    /// Shared engine and durable state.
-    mesh: MobileNode,
-    /// The same plaintext endpoint is returned across control reconnections.
-    flow: Arc<DevicePacketFlow>,
 }
 
 /// Apply only the admitted device's coordinator actions on its private node.
@@ -94,42 +91,64 @@ impl DeviceMeshSession {
             floor,
             expires,
             state: Mutex::default(),
+            node: Arc::default(),
             stopped: watch::channel(false).0,
         }))
     }
 
     /// Install a generation only after its independent TLS and device Hello have succeeded.
     fn attach(&self) -> Result<u64, TunnelError> {
+        let mut node = self.node.lock().map_err(|_| TunnelError::Runtime)?;
+        self.check_live()?;
+        if node.is_none() {
+            let (mesh, flow) = self.start_node()?;
+            let mut state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
+            if state.retired {
+                return Err(TunnelError::Join);
+            }
+            *node = Some(mesh);
+            state.flow = Some(flow);
+        }
+        if let Some(mesh) = node.as_mut() {
+            mesh.node.discard_pending_snapshot();
+        }
         let mut state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
-        if state.retired || SystemTime::now() >= self.expires {
+        if state.retired {
             return Err(TunnelError::Join);
-        }
-        if state.active.is_none() {
-            let enrolment = Enrolment::new(
-                &self.joined.ca,
-                &self.joined.host_id.to_string(),
-                &self.joined.identity.signer.public_key_spki(),
-            );
-            let (open, ready) = DevicePacketFlow::prepare(Arc::clone(&self.settings));
-            let node = Node::restore_with_open(&self.directory, Some(&enrolment), || Ok(open))
-                .map_err(|_| TunnelError::Runtime)?;
-            let flow = DevicePacketFlow::from_registered(ready)?;
-            state.active = Some(ActiveNode {
-                mesh: MobileNode {
-                    node,
-                    directory: self.directory.clone(),
-                },
-                flow,
-            });
-        }
-        if let Some(active) = &mut state.active {
-            active.mesh.node.discard_pending_snapshot();
         }
         state.generation = state
             .generation
             .checked_add(1)
             .ok_or(TunnelError::Runtime)?;
         Ok(state.generation)
+    }
+
+    /// Refuse a retired or expired enrollment.
+    fn check_live(&self) -> Result<(), TunnelError> {
+        let state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
+        if state.retired || SystemTime::now() >= self.expires {
+            return Err(TunnelError::Join);
+        }
+        Ok(())
+    }
+
+    /// Restore the node from its private directory and start its packet worker.
+    fn start_node(&self) -> Result<(MobileNode, Arc<DevicePacketFlow>), TunnelError> {
+        let enrolment = Enrolment::new(
+            &self.joined.ca,
+            &self.joined.host_id.to_string(),
+            &self.joined.identity.signer.public_key_spki(),
+        );
+        let (open, ready) =
+            DevicePacketFlow::prepare(Arc::clone(&self.settings), self.stopped.subscribe());
+        let node = Node::restore_with_open(&self.directory, Some(&enrolment), || Ok(open))
+            .map_err(|_| TunnelError::Runtime)?;
+        let flow = DevicePacketFlow::from_registered(ready)?;
+        let mesh = MobileNode {
+            node,
+            directory: self.directory.clone(),
+        };
+        Ok((mesh, flow))
     }
 
     /// Limit detached packet delivery by the same certificate validity as a connected device.
@@ -142,23 +161,29 @@ impl DeviceMeshSession {
         self.retire(None);
     }
 
-    /// End plaintext delivery immediately and release the worker outside the shared lock.
+    /// End plaintext delivery immediately and release the worker on its own thread.
+    /// Returns without waiting for the node or the OS.
     fn retire(&self, generation: Option<u64>) {
-        let active = {
+        let flow = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
-            if generation.is_some_and(|generation| generation != state.generation) {
+            if state.retired || generation.is_some_and(|generation| generation != state.generation)
+            {
                 return;
             }
             state.retired = true;
             self.stopped.send_replace(true);
-            state.active.take()
+            state.flow.take()
         };
-        if let Some(active) = active {
-            active.flow.admit_packets(false);
-            std::thread::spawn(move || drop(active));
+        if let Some(flow) = flow {
+            flow.admit_packets(false);
         }
+        let node = Arc::clone(&self.node);
+        std::thread::spawn(move || {
+            let retired = node.lock().unwrap_or_else(PoisonError::into_inner).take();
+            drop(retired);
+        });
     }
 
     /// Authenticate this attempt and dispatch only while it owns the current generation.
@@ -232,6 +257,11 @@ impl DeviceMeshSession {
         }
     }
 
+    /// Whether `generation` still names the live, unexpired authenticated stream.
+    fn is_current(&self, state: &SessionState, generation: u64) -> bool {
+        !state.retired && generation == state.generation && SystemTime::now() < self.expires
+    }
+
     /// Apply a call only if it belongs to the current authenticated stream.
     fn dispatch(
         &self,
@@ -239,14 +269,19 @@ impl DeviceMeshSession {
         action: DeviceMeshAction,
         input: &[u8],
     ) -> Option<(Vec<u8>, bool)> {
-        let mut state = self.state.lock().ok()?;
-        if state.retired || generation != state.generation || SystemTime::now() >= self.expires {
+        let mut node = self.node.lock().ok()?;
+        if !self.is_current(&*self.state.lock().ok()?, generation) {
             return None;
         }
-        let active = state.active.as_mut()?;
-        let result = active.mesh.action(action, input)?;
+        let result = node.as_mut()?.action(action, input)?;
         if result.1 {
-            active.flow.admit_packets(true);
+            // Retirement may have arrived while the node worked. Admit under the
+            // state lock so a retirement can only follow, and stop delivery.
+            let state = self.state.lock().ok()?;
+            if !self.is_current(&state, generation) {
+                return None;
+            }
+            state.flow.as_ref()?.admit_packets(true);
         }
         Some(result)
     }
@@ -274,11 +309,7 @@ impl DeviceMeshSession {
     /// Reports a retired session or a node that has not yet authenticated.
     pub fn packet_flow(&self) -> Result<Arc<DevicePacketFlow>, TunnelError> {
         let state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
-        state
-            .active
-            .as_ref()
-            .map(|active| Arc::clone(&active.flow))
-            .ok_or(TunnelError::Join)
+        state.flow.as_ref().map(Arc::clone).ok_or(TunnelError::Join)
     }
 
     /// Report terminal authentication loss and enforce expiry between carriers.

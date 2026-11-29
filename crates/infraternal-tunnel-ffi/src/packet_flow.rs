@@ -1,6 +1,7 @@
 //! Let the Swift provider exchange bounded packet batches with the shared mesh worker.
 
 use crate::{TunnelError, mesh_engine};
+use infraternal_link::device::REPLY_DEADLINE;
 use mesh_engine::{
     packet_flow::PacketFlow,
     packet_flow_host::{NetworkSettings, OpenPacketFlow, SettingsOwner, SettingsUpdate},
@@ -10,7 +11,10 @@ use std::{
     net::IpAddr,
     sync::{Arc, Mutex},
 };
-use tokio::sync::oneshot;
+use tokio::{
+    sync::{oneshot, watch},
+    time::timeout,
+};
 
 /// One Network Extension settings update from an accepted coordinator snapshot.
 #[derive(uniffi::Record)]
@@ -80,28 +84,50 @@ impl DevicePacketSettingsCompletion {
 }
 
 /// Adapts the platform callback to the shared Rust worker's settings boundary.
-struct ForeignSettings(Arc<dyn DevicePacketSettingsOwner>);
+struct ForeignSettings {
+    /// The provider that applies settings.
+    owner: Arc<dyn DevicePacketSettingsOwner>,
+    /// Becomes true once the owning enrollment ends.
+    retired: watch::Receiver<bool>,
+}
 
 impl SettingsOwner for ForeignSettings {
     /// Pass only the local settings plan to the platform and await its acknowledgement.
+    ///
+    /// The platform gives no deadline of its own, so the wait is bounded. A retired
+    /// enrollment installs nothing new and abandons an install in progress, which
+    /// lets its teardown proceed. Clearing the settings is still attempted.
     fn install(&self, settings: Option<NetworkSettings>) -> SettingsUpdate<'_> {
         Box::pin(async move {
+            let clearing = settings.is_none();
+            let mut retired = self.retired.clone();
+            if !clearing && *retired.borrow() {
+                return Err(settings_refused());
+            }
             let (reply, result) = oneshot::channel();
-            self.0.install_settings(
+            self.owner.install_settings(
                 settings.map(DevicePacketSettings::from),
                 Arc::new(DevicePacketSettingsCompletion {
                     reply: Mutex::new(Some(reply)),
                 }),
             );
-            if matches!(result.await, Ok(true)) {
+            let installed = tokio::select! {
+                biased;
+                result = timeout(REPLY_DEADLINE, result) => matches!(result, Ok(Ok(true))),
+                _ = retired.wait_for(|retired| *retired), if !clearing => false,
+            };
+            if installed {
                 Ok(())
             } else {
-                Err(io::Error::other(
-                    "The packet provider rejected its network settings.",
-                ))
+                Err(settings_refused())
             }
         })
     }
+}
+
+/// The platform did not confirm a settings update.
+fn settings_refused() -> io::Error {
+    io::Error::other("The packet provider did not apply its network settings.")
 }
 
 /// The platform endpoint transferred once the worker has registered its `GotaTun` adapters.
@@ -118,11 +144,16 @@ impl DevicePacketFlow {
     }
 
     /// Give the worker its open flow and reserve the platform endpoint for the provider.
+    /// `retired` ends this worker's settings installs when its enrollment ends.
     #[must_use]
     pub fn prepare(
         settings: Arc<dyn DevicePacketSettingsOwner>,
+        retired: watch::Receiver<bool>,
     ) -> (OpenPacketFlow, oneshot::Receiver<Arc<PacketFlow>>) {
-        OpenPacketFlow::new(Arc::new(ForeignSettings(settings)))
+        OpenPacketFlow::new(Arc::new(ForeignSettings {
+            owner: settings,
+            retired,
+        }))
     }
 
     /// Take the endpoint registered by the successfully started worker.

@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use crate::{DeviceSigner, ForeignSigner};
+use crate::{DeviceSigner, ForeignSigner, packet_flow::DevicePacketSettingsCompletion};
 use infraternal_link::{
     device::DEVICE_MESH_CAP,
     enrollment::Mode,
@@ -385,6 +385,98 @@ async fn deliver(sender: &DevicePacketFlow, receiver: &DevicePacketFlow, packet:
         .await
         .unwrap();
     assert_eq!(packets, vec![packet]);
+}
+
+/// A provider whose first real settings install never completes on its own.
+#[derive(Default)]
+struct StalledSettings {
+    /// Hands the held completion to the test.
+    held: Mutex<Option<tokio::sync::oneshot::Sender<Arc<DevicePacketSettingsCompletion>>>>,
+    /// Signal the worker's final settings cleanup.
+    cleared: tokio::sync::Notify,
+}
+
+impl DevicePacketSettingsOwner for StalledSettings {
+    /// Keep the first install pending, and finish everything else at once.
+    fn install_settings(
+        &self,
+        settings: Option<crate::packet_flow::DevicePacketSettings>,
+        completion: Arc<DevicePacketSettingsCompletion>,
+    ) {
+        if settings.is_none() {
+            self.cleared.notify_one();
+        } else if let Some(held) = self.held.lock().unwrap().take() {
+            let _ = held.send(completion);
+            return;
+        }
+        completion.finish(true);
+    }
+}
+
+/// Closing a session never waits for an OS settings call, and the stalled node is
+/// still torn down (J1400 P1-2).
+#[tokio::test]
+async fn close_does_not_wait_for_a_stalled_settings_install() {
+    let directory = FixtureDirectory::new();
+    let (joined, acceptor) = identities();
+    let (held, stalled) = tokio::sync::oneshot::channel();
+    let settings = Arc::new(StalledSettings {
+        held: Mutex::new(Some(held)),
+        ..StalledSettings::default()
+    });
+    let session = DeviceMeshSession::new(
+        directory.0.clone(),
+        settings.clone(),
+        joined,
+        Arc::default(),
+    )
+    .unwrap();
+    let (control, worker) = Control::open(Arc::clone(&session), &acceptor).await;
+    let identity: PeerIdentity =
+        serde_json::from_value(control.call(DeviceMeshAction::Identity, b"{}").await).unwrap();
+    let other = PeerIdentity {
+        public_key: PublicKey([7; 32]),
+        port: 9,
+    };
+    let configuration = snapshot(
+        &identity,
+        &other,
+        true,
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+    );
+    Transmit::default()
+        .send(
+            &control,
+            0,
+            &Frame::Call {
+                call_id: 9,
+                action_id: DeviceMeshAction::Configure.name(),
+                input_json: &configuration,
+            },
+        )
+        .await
+        .unwrap();
+    // Held for the whole test: the platform never answers this install.
+    let completion = tokio::time::timeout(WAIT, stalled).await.unwrap().unwrap();
+
+    let (closed, wait_closed) = tokio::sync::oneshot::channel();
+    let closing = Arc::clone(&session);
+    std::thread::spawn(move || {
+        closing.close();
+        let _ = closed.send(());
+    });
+    let returned = tokio::time::timeout(Duration::from_secs(1), wait_closed).await;
+    if returned.is_err() {
+        // Release a blocked close so the failing test can end.
+        completion.finish(true);
+    }
+    assert!(returned.is_ok(), "close waited for the settings install");
+    assert!(session.is_retired());
+    assert!(session.packet_flow().is_err());
+    let torn_down = tokio::time::timeout(Duration::from_secs(2), settings.cleared.notified()).await;
+    assert!(torn_down.is_ok(), "the stalled node was not torn down");
+    drop(control);
+    worker.await.unwrap();
 }
 
 /// An existing TCP flow survives EOF and an authenticated replacement with a new server epoch.
