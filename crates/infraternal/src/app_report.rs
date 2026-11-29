@@ -28,7 +28,7 @@ pub(crate) struct Mesh {
     pub peers: u64,
     /// How many of those peers completed a handshake recently.
     pub answering: u64,
-    /// How many peers are reached through a relay right now.
+    /// How many of the answering peers are reached through a relay.
     pub relayed: u64,
 }
 
@@ -45,12 +45,28 @@ pub(crate) fn summarize(status: &Value, pages: &[Value], now: u64) -> Mesh {
         .filter_map(|page| page["peers"].as_array())
         .flatten()
         .collect();
-    let answering = peers
+    let answering: Vec<&&Value> = peers
         .iter()
         .filter(|peer| {
             peer["counters"]["handshake_secs"]
                 .as_u64()
                 .is_some_and(|at| at > 0 && now.saturating_sub(at) <= FRESH_HANDSHAKE_SECS)
+        })
+        .collect();
+    // The node lists every pair it has put on a relay, answered or not. Only a pair
+    // that also answers carries anything, so only those are shown as relayed.
+    let relayed_pairs: Vec<u64> = status["relay"]["relayed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| pair["node"].as_u64())
+        .collect();
+    let relayed = answering
+        .iter()
+        .filter(|peer| {
+            peer["node"]
+                .as_u64()
+                .is_some_and(|node| relayed_pairs.contains(&node))
         })
         .count();
     Mesh {
@@ -61,10 +77,8 @@ pub(crate) fn summarize(status: &Value, pages: &[Value], now: u64) -> Mesh {
             Some("Local" | "Fallback" | "Mesh")
         ),
         peers: peers.len() as u64,
-        answering: answering as u64,
-        relayed: status["relay"]["relayed"]
-            .as_array()
-            .map_or(0, |pairs| pairs.len() as u64),
+        answering: answering.len() as u64,
+        relayed: relayed as u64,
     }
 }
 
@@ -76,7 +90,12 @@ mod tests {
 
     /// One peer row in the shape `mesh.peers` returns without presence.
     fn peer(handshake_secs: u64) -> serde_json::Value {
-        json!({"node": 1, "counters": {"handshake_secs": handshake_secs}, "path": "Unproven"})
+        node(1, handshake_secs)
+    }
+
+    /// A row for the peer with this node number.
+    fn node(number: u64, handshake_secs: u64) -> serde_json::Value {
+        json!({"node": number, "counters": {"handshake_secs": handshake_secs}, "path": "Unproven"})
     }
 
     #[test]
@@ -124,9 +143,18 @@ mod tests {
     }
 
     #[test]
-    fn relayed_peers_are_counted_and_bad_shapes_add_nothing() {
+    fn only_a_relayed_pair_that_answers_counts_as_relayed() {
+        // Peers 2 and 3 sit on a relay; only 2 has answered. Peer 1 answers directly.
+        let status = json!({"relay": {"relayed": [{"node": 2}, {"node": 3}]}});
+        let page = json!({"peers": [node(1, 90), node(2, 90), node(3, 0)]});
+        let mesh = summarize(&status, &[page], 100);
+        assert_eq!((mesh.answering, mesh.relayed, mesh.peers), (2, 1, 3));
+    }
+
+    #[test]
+    fn bad_shapes_add_nothing() {
         let status = json!({"relay": {"relayed": [{"node": 2}]}, "state": 4});
         let mesh = summarize(&status, &[json!({"peers": "none"}), json!({})], 1);
-        assert_eq!((mesh.relayed, mesh.peers, mesh.state), (1, 0, None));
+        assert_eq!((mesh.relayed, mesh.peers, mesh.state), (0, 0, None));
     }
 }
