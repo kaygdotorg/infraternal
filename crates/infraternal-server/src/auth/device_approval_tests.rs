@@ -1,6 +1,9 @@
 //! Approving a waiting device: who sees it, how it is named, and what is recorded (#580).
 use super::*;
-use crate::auth::{device_approval::ApprovalTarget, devices::JoinMachineRequest};
+use crate::auth::{
+    device_approval::ApprovalTarget,
+    devices::{JoinMachineRequest, spend_inspection},
+};
 
 /// One started join: its polling token, its user code and its key fingerprint.
 struct Started {
@@ -173,6 +176,34 @@ async fn a_waiting_phone_is_listed_with_the_words_it_shows() {
         f.auth.device_waiting(&f.session, NOW + 600).await.unwrap(),
         json!({"devices": []})
     );
+}
+
+/// A look is spent only while the request waits: the counting write itself
+/// refuses an approved request, whatever an earlier read saw (J1427 P2).
+#[tokio::test]
+async fn an_approved_request_has_no_look_left_to_spend() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let waiting = phone(&f).await;
+    let mut transaction = f.auth.pool.begin().await.unwrap();
+    assert!(
+        spend_inspection(&mut transaction, &waiting.entry(), NOW)
+            .await
+            .unwrap()
+    );
+    transaction.commit().await.unwrap();
+    f.auth
+        .approve_without_passkey_for_tests(&f.session, &waiting.code, NOW)
+        .await
+        .unwrap();
+    let mut transaction = f.auth.pool.begin().await.unwrap();
+    assert!(
+        !spend_inspection(&mut transaction, &waiting.entry(), NOW)
+            .await
+            .unwrap()
+    );
+    transaction.commit().await.unwrap();
+    assert_eq!(inspections(&f.auth, &waiting.code).await, 1);
 }
 
 /// An entry of the list is approved only by a passkey proof, once, and the

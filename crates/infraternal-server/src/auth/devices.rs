@@ -245,6 +245,31 @@ impl JoinMachineRequest {
     }
 }
 
+/// Count one look at a waiting join request. `false` means none is left to spend,
+/// or the request no longer waits: the write checks that itself, as the approval
+/// does, instead of trusting an earlier read.
+///
+/// # Errors
+/// A database failure.
+pub(super) async fn spend_inspection(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    code_hash: &str,
+    now: i64,
+) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE approvals SET inspect_attempts=inspect_attempts+1 \
+         WHERE code_hash=? AND expires>? AND kind='join_machine' AND user_id IS NULL \
+         AND inspect_attempts<?",
+    )
+    .bind(code_hash)
+    .bind(now)
+    .bind(JOIN_INSPECTIONS)
+    .execute(&mut **transaction)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 /// Fuzz hook: a machine-join approval request either fails validation or
 /// carries exactly the facts the approval page may show, and its receipt is
 /// a pure function of the request and a canonical 32-byte poll token.
@@ -738,19 +763,7 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
-        if kind == "join_machine"
-            && sqlx::query(
-                "UPDATE approvals SET inspect_attempts=inspect_attempts+1 \
-                 WHERE code_hash=? AND expires>? AND kind='join_machine' AND inspect_attempts<?",
-            )
-            .bind(&code_hash)
-            .bind(now)
-            .bind(JOIN_INSPECTIONS)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-                != 1
-        {
+        if kind == "join_machine" && !spend_inspection(&mut tx, &code_hash, now).await? {
             return Err(Error::Denied);
         }
         let value = match kind.as_str() {
