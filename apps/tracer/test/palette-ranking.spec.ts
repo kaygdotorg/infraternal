@@ -70,8 +70,10 @@ for (const size of SIZES) {
     });
 
     test("search matches every word in any order and ignores punctuation", async ({ page }) => {
-      await page.goto("/?mock=1&proto=clusters&scene=3&theme=ink&bg=plain&version=1");
+      await page.goto("/?mock=1&proto=clusters&scene=3&bg=none&theme=ink&version=1");
       await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
+      await page.locator("#sidebar-toggle").click();
+      await expect(page.locator("#sidebar")).toBeVisible();
       await expect(page.locator(".ui-version-pill")).toBeVisible({ timeout: 15_000 });
       await openPalette(page, "mockup people");
       const rows = page.locator("#palette-results .result");
