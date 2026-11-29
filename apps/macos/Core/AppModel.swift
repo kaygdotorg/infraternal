@@ -130,6 +130,8 @@ final class AppModel: ObservableObject {
             default: break
             }
         }
+        // A read nobody waits for any more reports nothing.
+        guard !Task.isCancelled else { return }
         if let read {
             status = read
             if let joined = read.server { server = joined }

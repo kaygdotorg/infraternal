@@ -318,5 +318,44 @@ await checks.asyncTest("a good status read keeps the error of an action") {
     checks.equal(app.message, "An action failed.")
 }
 
+/// Waits up to five seconds for `condition`.
+@MainActor
+func eventually(_ condition: () -> Bool) async -> Bool {
+    for _ in 0..<100 {
+        if condition() { return true }
+        // sleep: the other side is a separate process.
+        try? await Task.sleep(for: .milliseconds(50))
+    }
+    return condition()
+}
+
+/// A command that answers once, then lingers until it is terminated.
+let lingering = """
+trap ': > "$here/terminated"; exit 0' TERM
+echo '{"event":"step","step":"requesting"}'
+i=0; while [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done
+"""
+
+await checks.asyncTest("cancelling the reader of a run stops its process") {
+    let command = try FakeCommand(lingering)
+    let reader = Task {
+        for await _ in try BridgeRun.app(command: command.url, ["status"]).lines() {}
+    }
+    checks.expect(await eventually { command.calls.count == 1 }, "the command started")
+    try? await Task.sleep(for: .milliseconds(300))
+    reader.cancel()
+    checks.expect(await eventually { command.has("terminated") }, "the process was left running")
+}
+
+await checks.asyncTest("a cancelled status read changes nothing") {
+    let command = try FakeCommand(lingering)
+    let app = model(command, FakeMac(home: command.folder))
+    let reading = Task { await app.refresh() }
+    checks.expect(await eventually { command.calls.count == 1 }, "the command started")
+    reading.cancel()
+    await reading.value
+    checks.equal(app.message, nil)
+}
+
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
 exit(checks.failed == 0 ? 0 : 1)

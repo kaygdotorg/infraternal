@@ -34,6 +34,12 @@ final class BridgeRun: @unchecked Sendable {
     func lines() throws -> AsyncStream<Data> {
         let reading = output.fileHandleForReading
         let (stream, continuation) = AsyncStream<Data>.makeStream()
+        // A reader that is cancelled, such as a view that went away, stops the
+        // process: nobody is left to hear it. The caller may hold only the stream,
+        // so this keeps the process and its pipe rather than the run.
+        continuation.onTermination = { [process, input] end in
+            if case .cancelled = end { BridgeRun.stop(process, input) }
+        }
         var splitter = LineSplitter()
         reading.readabilityHandler = { handle in
             let bytes = handle.availableData
@@ -57,6 +63,11 @@ final class BridgeRun: @unchecked Sendable {
     /// Asks the run to stop by closing its input and sending the ordinary
     /// termination signal; it rolls back before it exits.
     func cancel() {
+        BridgeRun.stop(process, input)
+    }
+
+    /// Closes the input of `process` and asks it to terminate.
+    private static func stop(_ process: Process, _ input: Pipe) {
         try? input.fileHandleForWriting.close()
         if process.isRunning { process.terminate() }
     }
