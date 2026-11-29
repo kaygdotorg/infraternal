@@ -1,8 +1,8 @@
 # Managed edge follow-up grill
 
-On 2026-11-29, the owner approved the split outage policy in E2 and an
-active-active design with health checks and separate edge certificates in
-E3. E4 asks who can change DNS in the untrusted-server model.
+On 2026-11-29, the owner approved the split outage policy in E2, the
+active-active design in E3, and the DNS authority in E4. The public lease
+length is still open.
 [Owner discussion on #640](https://git.kayg.org/kayg/infraternal/issues/640) · [Earlier grill](proxy-and-hosted-grill.md)
 
 ## E1. How does the edge reach a service on localhost?
@@ -222,14 +222,17 @@ changing the whole set. They also describe access rules by name and record
 type. Check the provider's permissions before giving any edge a token.
 [DNS UPDATE](https://www.rfc-editor.org/rfc/rfc2136.html#section-2.5) · [Secure DNS UPDATE](https://www.rfc-editor.org/rfc/rfc3007.html#section-3)
 
-**Recommendation.** Use an owner-signed standing DNS policy. The owner
-device signs the exact hostname, the approved addresses and their edge
-identities, and the rule for withdrawing and restoring them. An independent
-health checker sends results to a DNS updater outside the infraternal
-server. That updater uses the policy to publish only approved healthy
-addresses. It can act on a failed edge while the owner device is offline.
-New addresses need a fresh owner signature. The updater rejects older or
-expired policy and needs a way for the owner to withdraw a lost edge or key.
+**Approved decision (D403, owner, 2026-11-29, #640).** The owner device
+signs the standing DNS policy for the hostname and its approved edge
+addresses. An independent DNS updater verifies the policy. It uses health
+checks to remove failed addresses and restore them when they recover.
+New addresses need a fresh owner signature. The updater can act while the
+owner device is offline. The infraternal server holds no DNS credential.
+[Decision record](../../DECISIONS.md)
+
+The proposed policy also binds the addresses to their edge identities.
+The updater rejects older or expired policy and needs a way for the
+owner to withdraw a lost edge or key.
 
 The updater and its DNS provider are part of the trusted system. Prefer
 provider-enforced scope for the publication records. If the provider only
@@ -239,10 +242,6 @@ accept the remaining credential scope, use manual DNS removal. Keep local
 route cutoff and grant revocation even after a DNS edit. Clients can still
 use cached addresses. [Stale DNS](https://www.rfc-editor.org/rfc/rfc8767.html) · [Client retry](https://www.rfc-editor.org/rfc/rfc8305.html)
 
-**Question for kayg.** Should an owner-signed standing policy authorize an
-independent updater to remove and restore approved addresses automatically?
-The recommendation is yes, with manual DNS removal for installs that
-cannot run a separate updater with acceptable DNS scope. Also choose the
-maximum public lease and whether a public route can require immediate
-cutoff. Measure reconnect time, cached DNS behavior, false removals, and
-open-stream cutoff in a fixture.
+**Open.** The maximum public lease still needs an owner decision. Whether
+a public route can require immediate cutoff is also open. Measure reconnect
+time, cached DNS behavior, false removals, and open-stream cutoff in a fixture.

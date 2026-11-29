@@ -5297,3 +5297,17 @@ access (#341 B19).
        is measured against an in-process hand-off on the perf VM; the data
        path goes in-process only if the hop costs something noticeable.
        `relay_path` must build on macOS in slice 1.
+
+403. **The owner authorizes managed edge DNS failover (owner, 2026-11-29,
+     #640):**
+     - **DNS authority:** an owner device signs the DNS policy for each
+       hostname. The policy lists the approved edge addresses and the rules
+       for removing and restoring them. A new address needs a new owner
+       signature.
+     - **Failover:** an independent updater verifies the policy and removes
+       failed A or AAAA addresses based on health checks. It can restore
+       approved addresses when they recover. The infraternal server holds
+       no DNS credential.
+     - **Open:** the owner has yet to choose how long a public route can
+       stay open after the edge loses contact with the server.
+       [Managed edge grill](docs/design/managed-edge-grill.md)
