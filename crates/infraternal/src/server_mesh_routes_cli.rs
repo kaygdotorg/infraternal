@@ -19,6 +19,10 @@
 //! before anything is sent. A refused approval (an overlap, an unroutable network) prints the
 //! server's sentence and exits with a usage error.
 use crate::cli::output::{CommandResult, CommandState, Exit, emit};
+use infraternal_plugin_api::ActionPermission;
+use infraternal_plugin_mesh::publish_node_api::{
+    LIST as PUBLISH_LIST, MARK, UNMARK, valid_selector,
+};
 use infraternal_server::release_control::{CallError, call};
 use serde_json::{Value, json};
 use std::{path::Path, process::ExitCode};
@@ -46,15 +50,18 @@ pub(crate) fn run(
             Exit::Failed,
         );
     };
-    let name = definition.command.last().map_or("", String::as_str);
+    let action = match &definition.contract.permission {
+        ActionPermission::One(action) => action.as_str(),
+        ActionPermission::Any { .. } => "",
+    };
     let result = crate::block_on(&runtime, async {
-        match name {
-            "list" => publish_nodes(&data).await,
-            "mark" | "unmark" => {
+        match action {
+            PUBLISH_LIST => publish_nodes(&data).await,
+            MARK | UNMARK => {
                 let node = matches.get_one::<String>("node").map_or("", String::as_str);
-                change_publish_node(&data, name, node).await
+                change_publish_node(&data, action, node).await
             }
-            "approve" => {
+            "mesh.route.approve" => {
                 let node = matches
                     .get_one::<String>("node")
                     .map(String::as_str)
@@ -71,11 +78,16 @@ pub(crate) fn run(
                 )
                 .await
             }
-            "revoke" => {
+            "mesh.route.revoke" => {
                 let route = matches.get_one::<i64>("route").copied().unwrap_or(0);
                 revoke(&data, route).await
             }
-            _ => list(&data).await,
+            "mesh.route.list" => list(&data).await,
+            _ => Err((
+                "The command has no local server action.".into(),
+                "",
+                Exit::Failed,
+            )),
         }
     });
     match result {
@@ -286,7 +298,7 @@ async fn publish_nodes(data: &Path) -> Answer {
     let mut publish_nodes = Vec::new();
     let mut after = 0;
     loop {
-        let mut page = call(data, "publish.node.list", &json!({"after": after}))
+        let mut page = call(data, PUBLISH_LIST, &json!({"after": after}))
             .await
             .map_err(from_publish_node_call)?;
         let Value::Array(mut page_nodes) = page["publish_nodes"].take() else {
@@ -326,17 +338,12 @@ async fn publish_nodes(data: &Path) -> Answer {
 }
 
 /// Change one assignment using the same resolved node identity for reads and writes.
-async fn change_publish_node(data: &Path, verb: &str, node: &str) -> Answer {
-    if !infraternal_plugin_mesh::publish_node_api::valid_selector(node) {
+async fn change_publish_node(data: &Path, action: &str, node: &str) -> Answer {
+    if !valid_selector(node) {
         return Err(from_publish_node_call(CallError::Refused(
             "invalid input".into(),
         )));
     }
-    let action = if verb == "mark" {
-        "publish.node.mark"
-    } else {
-        "publish.node.unmark"
-    };
     let value = call(data, action, &json!({"node":node}))
         .await
         .map_err(from_publish_node_call)?;
@@ -410,7 +417,7 @@ mod publish_tests {
     /// A selector larger than the server frame fails as usage even with the server off.
     #[tokio::test]
     async fn publish_node_rejects_oversized_selector_before_contacting_the_server() {
-        let result = change_publish_node(Path::new("/"), "mark", &"x".repeat(4096)).await;
+        let result = change_publish_node(Path::new("/"), MARK, &"x".repeat(4096)).await;
         assert!(matches!(result, Err((_, _, Exit::Usage))));
     }
 
