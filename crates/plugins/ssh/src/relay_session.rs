@@ -211,7 +211,7 @@ impl RelaySession {
                 Ok(())
             }
             GuardState::SystemdUnavailable => Err(Failure::install(
-                "This host needs a working systemd system manager for a safe root upgrade.",
+                "This host must run the infraternal agent as a system service before an upgrade can finish safely.",
             )),
             GuardState::ArmFailed => Err(Failure::install(
                 "The host could not verify its rollback guard; root promotion was not started.",

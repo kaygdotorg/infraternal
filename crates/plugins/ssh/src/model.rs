@@ -239,21 +239,71 @@ pub enum InstallStep {
     Readiness,
 }
 
-/// Authored setup messages that may cross the SSH join boundary without exposing remote output.
-pub(super) const JOIN_DIAGNOSTICS: &[&str] = &[
-    "Join DNS lookup failed: Temporary failure in name resolution.",
-    "Join DNS lookup failed: Name or service not known.",
-    "Join DNS lookup failed.",
-    "Join connection failed.",
-    "Join TLS verification failed.",
-    "The infraternal agent on this host cannot resolve the server's HTTPS origin. Check DNS for the public origin and allow outbound TCP 443.",
-    "The infraternal agent on this host cannot reach the server over HTTPS. Allow outbound TCP 443 to the server's public origin, then try again.",
-    "The infraternal agent on this host could not verify the server's HTTPS certificate. Check the public certificate chain and server name, then try again.",
-    "The infraternal agent on this host reached the server over HTTPS, but the server did not accept its WebSocket. Deploy a server with the /remote/agent route and allow WebSocket upgrades through the proxy, then try again.",
-    "The server opened the WebSocket but did not send a valid infraternal agent challenge. Deploy a compatible server build and try again.",
-    "Failed to connect to bus: No medium found",
-    "Failed to connect to bus: No such file or directory",
+/// Authored join lines that may cross the SSH boundary without exposing remote output.
+///
+/// Each pair is (the exact remote line we match, the text we show). The match
+/// key stays the raw line because hosts with older agents still print it; the
+/// shown text is plain English so Details never shows a system error string.
+/// Entries whose shown text equals the key are shown as they are.
+pub(super) const JOIN_DIAGNOSTICS: &[(&str, &str)] = &[
+    (
+        "Join DNS lookup failed: Temporary failure in name resolution.",
+        JOIN_DNS_SHOWN,
+    ),
+    (
+        "Join DNS lookup failed: Name or service not known.",
+        JOIN_DNS_SHOWN,
+    ),
+    ("Join DNS lookup failed.", JOIN_DNS_SHOWN),
+    ("Join connection failed.", "Join connection failed."),
+    (
+        "Join TLS verification failed.",
+        "Join TLS verification failed.",
+    ),
+    (
+        "The infraternal agent on this host cannot resolve the server's HTTPS origin. Check DNS for the public origin and allow outbound TCP 443.",
+        "The infraternal agent on this host cannot resolve the server's HTTPS origin. Check DNS for the public origin and allow outbound TCP 443.",
+    ),
+    (
+        "The infraternal agent on this host cannot reach the server over HTTPS. Allow outbound TCP 443 to the server's public origin, then try again.",
+        "The infraternal agent on this host cannot reach the server over HTTPS. Allow outbound TCP 443 to the server's public origin, then try again.",
+    ),
+    (
+        "The infraternal agent on this host could not verify the server's HTTPS certificate. Check the public certificate chain and server name, then try again.",
+        "The infraternal agent on this host could not verify the server's HTTPS certificate. Check the public certificate chain and server name, then try again.",
+    ),
+    (
+        "The infraternal agent on this host reached the server over HTTPS, but the server did not accept its WebSocket. Deploy a server with the /remote/agent route and allow WebSocket upgrades through the proxy, then try again.",
+        "The infraternal agent on this host reached the server over HTTPS, but the server did not accept its WebSocket. Deploy a server with the /remote/agent route and allow WebSocket upgrades through the proxy, then try again.",
+    ),
+    (
+        "The server opened the WebSocket but did not send a valid infraternal agent challenge. Deploy a compatible server build and try again.",
+        "The server opened the WebSocket but did not send a valid infraternal agent challenge. Deploy a compatible server build and try again.",
+    ),
+    (
+        "Failed to connect to bus: No medium found",
+        "Failed to connect to bus: No medium found",
+    ),
+    (
+        "Failed to connect to bus: No such file or directory",
+        "Failed to connect to bus: No such file or directory",
+    ),
 ];
+
+/// What Details shows when the host could not look up the server's name.
+///
+/// One sentence in plain words: what happened, and the check to make. It
+/// replaces the resolver's own wording ("Name or service not known" and
+/// "Temporary failure in name resolution" are C library error strings).
+const JOIN_DNS_SHOWN: &str = "The host couldn't find the server's address. Check that the host can look up the server's name, then try again.";
+
+/// Whether `line` is an allow-listed join line already in its shown form.
+///
+/// `log_tail` only ever holds shown text (the classifier stores the shown
+/// sentence, never the raw remote line), so this is the test `at` needs.
+pub(super) fn is_shown_join_diagnostic(line: &str) -> bool {
+    JOIN_DIAGNOSTICS.iter().any(|(_, shown)| *shown == line)
+}
 
 /// Architecture and expected public path selected by the server's release bundle.
 #[derive(Clone, Debug, Serialize)]
@@ -505,11 +555,9 @@ impl Serialize for Failure {
 }
 
 impl Failure {
-    /// Explain how to enroll a Mac after its SSH system check succeeded.
+    /// Explain that a Mac must be enrolled from its own terminal.
     pub(crate) fn macos_join() -> Self {
-        let mut failure = Self::unsupported(
-            "The SSH system check found macOS. Installing over SSH requires Linux with systemd.",
-        );
+        let mut failure = Self::unsupported("Macs must be added from their own terminal.");
         failure.ids.get_or_insert_with(Box::default).macos_join = true;
         failure
     }
@@ -893,10 +941,14 @@ impl Failure {
             FailureKind::Unsupported => "unsupported",
             FailureKind::StalePreviousAttempt => "leftovers",
             FailureKind::SetupRunning => "setup-running",
-            FailureKind::Install if self.log_tail.contains(&"The SSH command channel failed.") => {
+            FailureKind::Install if self.log_tail.contains(&"The SSH command did not finish.") => {
                 "channel"
             }
-            FailureKind::Install if self.log_tail.contains(&"The SSH connection setup failed.") => {
+            FailureKind::Install
+                if self
+                    .log_tail
+                    .contains(&"The SSH connection could not be made.") =>
+            {
                 "transport"
             }
             FailureKind::Install => "setup",
@@ -916,12 +968,12 @@ impl Failure {
             // Authentication completed and the command returned a status. Its
             // refusal is setup evidence, not a broken SSH command channel.
             self.log_tail
-                .retain(|line| *line != "The SSH command channel failed.");
-            "The remote setup command returned a failure status."
+                .retain(|line| *line != "The SSH command did not finish.");
+            "The command on the host could not finish."
         } else if channel {
-            "The SSH command channel failed."
+            "The SSH command did not finish."
         } else {
-            "The SSH connection setup failed."
+            "The SSH connection could not be made."
         };
         if !self.log_tail.contains(&boundary) {
             self.log_tail.push(boundary);
@@ -944,7 +996,7 @@ impl Failure {
                 self.log_tail
                     .iter()
                     .copied()
-                    .find(|line| JOIN_DIAGNOSTICS.contains(line))
+                    .find(|line| is_shown_join_diagnostic(line))
             } else {
                 None
             };
@@ -1014,7 +1066,7 @@ impl Failure {
             // ACTIVATE could not give the root agent binary an SELinux type
             // that systemd may start (#401).
             (Some(78), _) => {
-                self.message = "SELinux would not let systemd start the infraternal agent: setup could not mark its binary in /var/lib/infraternal/bin as a program (bin_t). Check the host's SELinux policy, then try again.";
+                self.message = "The host's security policy blocked the infraternal agent from starting. Check that policy, then try again.";
             }
             (Some(76), _) => self.message = SOCKET_PROBE_UNAVAILABLE,
             (Some(77), _) => self.message = SOCKET_PROBE_UNCERTAIN,
@@ -1135,7 +1187,7 @@ mod failure_serialization_tests {
         assert!(
             failure
                 .message
-                .starts_with("SELinux would not let systemd start")
+                .starts_with("The host's security policy blocked the infraternal agent")
         );
     }
 

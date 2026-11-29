@@ -113,7 +113,7 @@ impl Check {
         match *init {
             "systemd" => Ok(check),
             "other" => Err(Failure::unsupported(
-                "Host provisioning requires systemd on this target. Use a supported systemd host or add this host for SSH access without installation.",
+                "This machine can't keep the infraternal agent running in the background, so it can't be added over SSH. Add a supported Linux machine instead.",
             )),
             _ => Err(invalid()),
         }
@@ -125,13 +125,13 @@ impl Check {
     pub fn authorize_mode(&self, mode: InstallMode) -> Result<(), Failure> {
         match mode {
             InstallMode::Rootless if self.uid == 0 => Err(Failure::unsupported(
-                "Choose a non-root SSH user for rootless installation.",
+                "Choose a non-root SSH account to install the infraternal agent for that account.",
             )),
             InstallMode::Rootless if !self.user_systemd => Err(Failure::unsupported(
-                "The user systemd manager is unavailable.",
+                "This account can't keep the infraternal agent running after you sign out. Use another Linux account that can run background services.",
             )),
             InstallMode::Root if self.uid != 0 && !self.sudo => Err(Failure::unsupported(
-                "Passwordless sudo is unavailable for this root installation.",
+                "Use a root SSH account or allow this account to install software for all users.",
             )),
             _ => Ok(()),
         }
@@ -148,6 +148,6 @@ fn flag(value: &str) -> Result<bool, Failure> {
 /// The user-facing error for any unparsable check; also hints at noisy shell startup files.
 fn invalid() -> Failure {
     Failure::unsupported(
-        "This host did not return a supported Linux system check. Check the SSH shell startup and run startup programs only in interactive shells, then try again.",
+        "This machine did not return the information needed to add it. Check that the SSH shell does not print messages when it starts, then try again.",
     )
 }
