@@ -12,10 +12,12 @@
 /// resize, 67 input result, 68 state, 69 error, 70 encoded video. Incoming packets are limited to
 /// 64 KiB (16 MiB for kind 101); outgoing ones to 64 KiB (4 MiB for video).
 ///
-/// At launch the file also runs three command-line modes before anything else is set up:
-/// `--check-permissions` prints the privacy state and exits, `--capture-still ID PID PATH.png`
-/// saves a screenshot of one window under this app's own permissions, and `--launch-pid-file`
-/// (see `recordLaunchPIDIfRequested`). Other flags: `--surface-capture`, `--encoder`, `--hevc`.
+/// At launch the file also runs command-line modes before anything else is set up:
+/// `--check-permissions` prints the privacy state and exits, `--launch-pid-file` (see
+/// `recordLaunchPIDIfRequested`), and, in the test build only, `--capture-still ID PID PATH.png`,
+/// which saves a screenshot of one window under this app's own permissions. Other flags:
+/// `--socket` (required outside the test build), `--peer-pid`, `--surface-capture`, `--encoder`,
+/// `--hevc`.
 import AppKit
 import Foundation
 import Darwin
@@ -42,7 +44,10 @@ if CommandLine.arguments.contains("--check-permissions") {
 }
 
 // A local diagnostic uses the same granted identity as streaming. A separate
-// shell-launched capture tool would be attributed to that shell instead.
+// shell-launched capture tool would be attributed to that shell instead. It runs
+// with this app's Screen Recording grant and checks no caller, so it exists only in
+// the test build (#615, J1413): a shipping app never captures for an unchecked process.
+#if INFRATERNAL_STDIO_COMPANION
 if let index = CommandLine.arguments.firstIndex(of: "--capture-still") {
     let arguments = CommandLine.arguments
     guard arguments.count > index + 3, let id = UInt32(arguments[index + 1]), id > 0,
@@ -59,6 +64,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--capture-still") {
     }
     catch { exit(1) }
 }
+#endif
 
 /// Opt-in timing output, enabled by the `INFRATERNAL_DESKTOP_MEASURE` environment variable.
 private let measureInputCommands = ProcessInfo.processInfo.environment["INFRATERNAL_DESKTOP_MEASURE"] != nil
@@ -79,13 +85,21 @@ enum HelperFailure: Error, Equatable { case invalid, permission(String), gone, u
 
 /// Connects to the Unix socket named by `--socket PATH` and uses it for all packets.
 ///
-/// Does nothing when the option is absent. Throws `HelperFailure.invalid` for a repeated option,
+/// A shipping app requires the option; only the test build (`INFRATERNAL_STDIO_COMPANION`) falls
+/// back to standard input and output when it is absent. Throws `HelperFailure.invalid` for a repeated option,
 /// a missing, relative or too long path, and a `POSIXError` when the connection fails. The peer
 /// must then pass `verifyCommandPeer` (the launching helper, by audit token and code signature)
 /// before anything is read; otherwise the connection is closed and this app exits.
 private func connectCompanionChannel() throws {
     let matches = CommandLine.arguments.indices.filter { CommandLine.arguments[$0] == "--socket" }
+    // Standard input and output name no caller that can be checked, and a process that starts this
+    // app owns both, so a shipping app refuses to run without its socket (#615, J1413). Only the
+    // test build, which unit tests drive over pipes, keeps that mode.
+    #if INFRATERNAL_STDIO_COMPANION
     guard !matches.isEmpty else { return }
+    #else
+    guard !matches.isEmpty else { throw HelperFailure.invalid }
+    #endif
     guard matches.count == 1, let index = matches.first,
           CommandLine.arguments.count > index + 1 else { throw HelperFailure.invalid }
     let path = CommandLine.arguments[index + 1]
