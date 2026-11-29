@@ -1203,6 +1203,28 @@ fn verify_client_certificate_classifies_clock_skew() {
     assert_eq!(verify_client_certificate(&backdated_leaf, ca), Ok(()));
 }
 
+/// #669 (J1449 P2-5): headerless 400/503 responses from `/remote/join` (such as a reverse
+/// proxy error) fall back to a generic refusal instead of inventing a specific reason code.
+#[test]
+fn headerless_join_400_and_503_fall_back_to_generic_refusal() {
+    for status in [
+        StatusCode::BAD_REQUEST,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::FORBIDDEN,
+    ] {
+        let error = classify_join_http_error(status, None);
+        assert_eq!(Failure::of(&error), Some(Failure::Refused), "{status}");
+    }
+    let explicit = classify_join_http_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some(JoinRefusalReason::RemoteUnavailable),
+    );
+    assert_eq!(
+        Failure::of(&explicit),
+        Some(Failure::JoinRefused(JoinRefusalReason::RemoteUnavailable))
+    );
+}
+
 /// A `test-trust-anchor` build trusts the one extra CA a live test names, and nothing else (#355,
 /// #483). The child gets the file only through `INFRATERNAL_TEST_TRUST_ANCHOR`: its own CA is
 /// accepted, an unrelated CA is still refused, and a missing file fails closed.

@@ -1114,7 +1114,11 @@ async fn wait_for_approval(
                     .min(remaining);
                 next = Instant::now() + delay;
             }
-            status if status.is_server_error() => {}
+            status if status.is_server_error() => {
+                if let Some(failure) = server_error_redeem_failure(response.join_reason) {
+                    return Err(failure);
+                }
+            }
             status => {
                 return Err(response
                     .join_reason
@@ -1149,6 +1153,20 @@ async fn post_json(
     {
         Ok(Ok(response)) => Ok(response),
         Ok(Err(_)) | Err(_) => Err(Failure::Unreachable),
+    }
+}
+
+/// Decide whether a 5xx `/auth/device-redeem` reply is a permanent refusal (#669 P2-4).
+///
+/// `RemoteUnavailable` means remote enrollment is not configured on the server, so
+/// continuing to poll until code expiry would hide the real cause behind a timeout.
+/// Transient server errors and headerless 5xx replies keep retrying until the deadline.
+const fn server_error_redeem_failure(join_reason: Option<JoinRefusalReason>) -> Option<Failure> {
+    match join_reason {
+        Some(JoinRefusalReason::RemoteUnavailable) => {
+            Some(Failure::Refused(JoinRefusalReason::RemoteUnavailable))
+        }
+        _ => None,
     }
 }
 
@@ -1400,7 +1418,9 @@ async fn invoke_sudo(
         if !installation_started {
             eprintln!("No system service was installed.");
         }
-        if let Some(reason) = parse_reason_marker(&output) {
+        if code == Failure::Permission.exit_code()
+            && let Some(reason) = parse_reason_marker(&output)
+        {
             return Err(Failure::Refused(reason));
         }
         return Err(Failure::from_code(code).unwrap_or(Failure::Partial));
@@ -1427,11 +1447,12 @@ fn parse_result_marker(output: &[u8]) -> Option<u8> {
         .find_map(|line| line.strip_prefix("UP_RESULT=")?.parse().ok())
 }
 
-/// Parse the bounded `UP_REASON=` marker emitted by the privileged install helper (#669).
+/// Parse the last bounded `UP_REASON=` marker emitted by the privileged install helper (#669).
 fn parse_reason_marker(output: &[u8]) -> Option<JoinRefusalReason> {
     std::str::from_utf8(output)
         .ok()?
         .lines()
+        .rev()
         .find_map(|line| JoinRefusalReason::parse(line.strip_prefix("UP_REASON=")?))
 }
 
@@ -2486,15 +2507,29 @@ mod tests {
             Err(Failure::Refused(JoinRefusalReason::InvitationMismatch))
         );
 
-        // Helper marker parsing preserves known codes and ignores unknown text.
+        // Helper marker parsing uses the last known code and ignores unknown text (J1449 Nit 9).
         assert_eq!(
-            parse_reason_marker(b"UP_STAGE=enrollment\nUP_REASON=ca_locked\nUP_RESULT=3\n"),
+            parse_reason_marker(
+                b"UP_REASON=invitation_invalid\nUP_STAGE=enrollment\nUP_REASON=ca_locked\nUP_RESULT=3\n"
+            ),
             Some(JoinRefusalReason::CaLocked)
         );
         assert_eq!(
             parse_reason_marker(b"UP_REASON=untrusted_free_text\nUP_RESULT=3\n"),
             None
         );
+
+        // Permanent 503 remote_unavailable stops approval polling immediately (J1449 P2-4);
+        // transient or headerless 503 continues polling.
+        assert_eq!(
+            super::server_error_redeem_failure(Some(JoinRefusalReason::RemoteUnavailable)),
+            Some(Failure::Refused(JoinRefusalReason::RemoteUnavailable))
+        );
+        assert_eq!(
+            super::server_error_redeem_failure(Some(JoinRefusalReason::StorageUnavailable)),
+            None
+        );
+        assert_eq!(super::server_error_redeem_failure(None), None);
 
         // Plain-language message includes the stable reason code and keeps D303 exit 3.
         let failure = Failure::Refused(JoinRefusalReason::CertificateNotYetValid);

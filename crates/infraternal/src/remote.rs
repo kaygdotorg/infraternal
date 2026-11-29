@@ -1112,19 +1112,32 @@ async fn redeem(url: &str, root: Option<&X509>, request: &JoinRequest) -> io::Re
     .await
     .map_err(client_failure_to_io)?;
     if response.status != StatusCode::OK {
-        if let Some(reason) = response.join_reason {
-            return Err(join_refused(reason));
-        }
-        return Err(match response.status {
-            StatusCode::TOO_MANY_REQUESTS => join_refused(JoinRefusalReason::RateLimited),
-            StatusCode::REQUEST_TIMEOUT => join_refused(JoinRefusalReason::RequestTimeout),
-            StatusCode::BAD_REQUEST => join_refused(JoinRefusalReason::InvalidCsrEncoding),
-            StatusCode::SERVICE_UNAVAILABLE => join_refused(JoinRefusalReason::RemoteUnavailable),
-            _ => refused(),
-        });
+        return Err(classify_join_http_error(
+            response.status,
+            response.join_reason,
+        ));
     }
     serde_json::from_slice(&response.body)
         .map_err(|_| join_refused(JoinRefusalReason::InvalidServerReply))
+}
+
+/// Map a non-200 `POST /remote/join` response to a refusal error (#669, J1449 P2-5).
+///
+/// When `infraternal-join-reason` is absent (for example a reverse-proxy 400 or 503,
+/// or an older server), headerless 400/503 responses fall back to a generic refusal
+/// rather than guessing a specific server-side reason.
+fn classify_join_http_error(
+    status: StatusCode,
+    join_reason: Option<JoinRefusalReason>,
+) -> io::Error {
+    if let Some(reason) = join_reason {
+        return join_refused(reason);
+    }
+    match status {
+        StatusCode::TOO_MANY_REQUESTS => join_refused(JoinRefusalReason::RateLimited),
+        StatusCode::REQUEST_TIMEOUT => join_refused(JoinRefusalReason::RequestTimeout),
+        _ => refused(),
+    }
 }
 
 /// Map an outbound HTTPS client failure to the corresponding public `io::Error` class.
