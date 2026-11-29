@@ -1967,11 +1967,13 @@ mod relay_tests {
         }
     }
 
+    /// Derive a deterministic WireGuard public key from `byte`.
     fn key(byte: u8) -> PublicKey {
         let secret = StaticSecret::from([byte; 32]);
         PublicKey(*X25519PublicKey::from(&secret).as_bytes())
     }
 
+    /// Build a single-peer mesh snapshot for `RuntimeState` relay tests.
     fn test_config(peer: Peer, version: u64, epoch: Option<&str>) -> Config {
         Config {
             version,
@@ -2005,6 +2007,7 @@ mod relay_tests {
         }
     }
 
+    /// Start an in-process `RuntimeState<TestHost>` with `config` installed.
     async fn start_runtime(config: Config) -> RuntimeState<TestHost> {
         let secret = StaticSecret::from([99; 32]);
         let filter = Arc::new(PacketFilter::new(&config, MeshProxyIngress::default()).unwrap());
