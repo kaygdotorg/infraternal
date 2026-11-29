@@ -55,12 +55,14 @@ pub(crate) fn summarize(status: &Value, pages: &[Value], now: u64) -> Mesh {
                 .is_some_and(|at| at > 0 && now.saturating_sub(at) <= FRESH_HANDSHAKE_SECS)
         })
         .collect();
-    // The node lists every pair it has put on a relay, answered or not. Only a pair
-    // that also answers carries anything, so only those are shown as relayed.
+    // The node lists every pair it ever put on the relay path. `via` names the relay
+    // that carries the pair now, and is null once it goes direct or before any relay
+    // takes it. Only a carried pair that also answers is shown as relayed.
     let relayed_pairs: Vec<u64> = status["relay"]["relayed"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|pair| pair["via"].is_string())
         .filter_map(|pair| pair["node"].as_u64())
         .collect();
     let relayed = answering
@@ -213,11 +215,16 @@ mod tests {
 
     #[test]
     fn only_a_relayed_pair_that_answers_counts_as_relayed() {
-        // Peers 2 and 3 sit on a relay; only 2 has answered. Peer 1 answers directly.
-        let status = json!({"relay": {"relayed": [{"node": 2}, {"node": 3}]}});
-        let page = json!({"peers": [node(1, 90), node(2, 90), node(3, 0)]});
+        // Peers 2 and 3 are carried by a relay; only 2 has answered. Peer 4 was put on the
+        // relay list but no relay carries it, so it answers directly. Peer 1 was never listed.
+        let status = json!({"relay": {"relayed": [
+            {"node": 2, "via": "relay.example"},
+            {"node": 3, "via": "relay.example"},
+            {"node": 4, "via": null},
+        ]}});
+        let page = json!({"peers": [node(1, 90), node(2, 90), node(3, 0), node(4, 90)]});
         let mesh = summarize(&status, &[page], 100);
-        assert_eq!((mesh.answering, mesh.relayed, mesh.peers), (2, 1, 3));
+        assert_eq!((mesh.answering, mesh.relayed, mesh.peers), (3, 1, 4));
     }
 
     /// A build with this version and commit time.
