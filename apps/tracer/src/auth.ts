@@ -19,6 +19,8 @@ export interface AuthSession {
   user_id: string;
   username: string;
   display_name: string;
+  /** Whether the server permits this person to manage People. */
+  people_admin?: boolean;
   device: string;
   fresh: number;
   passkey_provider?: string | null;
@@ -340,7 +342,37 @@ export async function registerOwner(
   showRecoveryWords: (words: string, finishRegistration: () => Promise<void>) => Promise<void>,
 ): Promise<string> {
   const start = await post<AuthStart>("setup-start", { token, username, display_name: displayName });
-  const userId = canonicalUuid(start.user_id, "setup user id");
+  return registerNewAccount(start, showRecoveryWords);
+}
+
+/** The account details a person can read by opening an unspent invite. */
+export interface InvitePreview {
+  username: string;
+  inviter: string;
+  admin: boolean;
+}
+
+/** Read an invite without consuming it or asking for a passkey. */
+export function previewInvite(token: string): Promise<InvitePreview> {
+  return post("people-invite-preview", { token });
+}
+
+/** Create an invited account with the same browser-made keys as first-run setup. */
+export async function registerInvitedPerson(
+  token: string,
+  displayName: string,
+  showRecoveryWords: (words: string, finishRegistration: () => Promise<void>) => Promise<void>,
+): Promise<string> {
+  const start = await post<AuthStart>("people-invite-start", { token, display_name: displayName });
+  return registerNewAccount(start, showRecoveryWords);
+}
+
+/** Register a new passkey and recovery key. Both secrets stay inside the browser. */
+async function registerNewAccount(
+  start: AuthStart,
+  showRecoveryWords: (words: string, finishRegistration: () => Promise<void>) => Promise<void>,
+): Promise<string> {
+  const userId = canonicalUuid(start.user_id, "new account id");
   const recoveryWords = await generateRecoveryWords();
   const publicKey = creationOptions(start.options.publicKey);
   const prfInput = prfInputFrom(publicKey);
@@ -404,7 +436,42 @@ export async function registerOwner(
 export type TapAction =
   | { kind: "passkey.add" }
   | { kind: "recovery.rotate" }
-  | { kind: "security.settings"; api_key_lifetime_days: number };
+  | { kind: "security.settings"; api_key_lifetime_days: number }
+  | { kind: "people.invite"; username: string; role: "admin" | "member" }
+  | { kind: "people.invite.rotate" | "people.invite.cancel"; id: string }
+  | { kind: "people.remove"; id: string }
+  | { kind: "people.role"; id: string; role: "admin" | "member" };
+
+/** A new link and the QR modules that encode it. The server returns these once. */
+export interface PeopleLink {
+  id: string;
+  expires: number;
+  link: string;
+  qr: string[];
+}
+
+/** The account and invite rows visible to administrators. */
+export interface PeopleRoster {
+  caller: string;
+  can_remove?: boolean;
+  people: { id: string; username: string; display_name: string; owner: boolean; admin: boolean }[];
+  invites: { id: string; username: string; admin: boolean; expires: number }[];
+  max: number;
+}
+
+/** Read People only with a live administrator session. */
+export function readPeople(): Promise<PeopleRoster> {
+  return post("people-list", {});
+}
+
+/** Tap with the current person's passkey before attempting the exact People change. */
+export async function changePeople<T>(user: string, device: string, action: Extract<TapAction, { kind: `people.${string}` }>): Promise<T> {
+  const { kind, ...body } = action;
+  const endpoint = kind.replaceAll(".", "-");
+  let result!: T;
+  await unlockWithPasskey(device, user, async () => { result = await post<T>(endpoint, body); }, action);
+  return result;
+}
 
 /** Completes a UV-required passkey login and verifies its DEK envelope locally. */
 export async function loginWithPasskey(device: string, action?: TapAction): Promise<string> {
@@ -537,6 +604,7 @@ async function post<Result = unknown>(action: string, body: unknown, headers: Re
       : action === "setup-check" && response.status === 401 ? "That token doesn't match. Run the command shown on the setup screen."
       : action === "setup-start" && response.status === 401 ? "The setup token is invalid or expired. Get the current token from the server."
       : action === "setup-start" && response.status === 409 ? "That username is already in use. Choose another username."
+      : action === "setup-start" && response.status === 400 ? "Choose a username that is not reserved by the system."
       : action === "login-finish" ? "This passkey didn't match your account. Try your registered passkey."
       : "Couldn't complete sign-in. Check your passkey or reload the page.";
     throw new AuthError(message, response.status,

@@ -54,8 +54,6 @@ import { createDataMode, mountDataToggle } from "./data-mode";
 import { DATA_IDS, type DataId } from "./data-ids";
 import type { AccountMock } from "./account/mount.on-demand";
 import { createStartupDemo } from "./startup-demo";
-import { installPeopleMock } from "./people";
-import { isJoinState, mountJoin } from "./people/join";
 import { buildSettingsMapView } from "../settings-rows/model";
 import { rebuildSettingsView } from "../settings-rows/rebuild";
 import { onRoutesSource } from "../mesh/networks";
@@ -72,10 +70,6 @@ interface Scene { name: string; hint: string; enter(): void }
 /** Mounts the clusters mockup on the core screen: the canvas on a test double, with the query switches the specs rely on (`?removal=1` and others). */
 export async function mountMockup(core: CoreScreen, options: MockupOptions = {}): Promise<MockupController> {
   const stage = core.stage;
-  // `?people=1&join=<state>` (#643): the invited person's screen. They are signed out, so there is no canvas behind it.
-  const invited = new URLSearchParams(location.search);
-  const join = invited.get("join");
-  if (invited.get("people") === "1" && isJoinState(join)) return { dispose: mountJoin(document.querySelector<HTMLElement>("#app")!, join) };
   const world = await createMockWorld(options.role ?? "operator", Boolean(options.role));
   const inventory = await createMockInventory(world);
   const mockSettings = createMockSettings(world);
@@ -133,9 +127,6 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
       }
     }
   }
-
-  // `?people=1&scenario=<id>` (#643): basic invites on a fixture, as a Settings row. Installed before the canvas draws Settings.
-  const people = query.get("people") === "1" ? installPeopleMock(core, mockSettings, query.get("scenario")) : undefined;
 
   const phoneContext = query.get("contextbar") === "1" ? await loadPhoneContext() : undefined;
   const canvas: CanvasController = createCanvas(core, {
@@ -285,7 +276,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
     void onDemand(() => import("./account/mount.on-demand")).then((m) => { if (!signal.aborted) account = m.createAccountMock(core, dataMode); });
   }
   const removeProvider = core.addPaletteProvider(() => {
-    const out: PaletteEntry[] = [...sessionScenes.entries(), ...connection.entries(), ...(version?.entries() ?? []), ...(updates?.entries() ?? []), ...(mesh.routes?.entries() ?? []), ...(account?.entries() ?? []), ...(startupDemo?.entries() ?? []), ...(people?.entries() ?? [])];
+    const out: PaletteEntry[] = [...sessionScenes.entries(), ...connection.entries(), ...(version?.entries() ?? []), ...(updates?.entries() ?? []), ...(mesh.routes?.entries() ?? []), ...(account?.entries() ?? []), ...(startupDemo?.entries() ?? [])];
     scenes.forEach((sc, i) => out.push({ group: "Mockup", glyph: "◇", label: `Mockup: scene ${i + 1} – ${sc.name.toLowerCase()}`, hint: "scenes", action: `proto:scene:${i + 1}` }));
     out.push({ group: "Mockup", glyph: "◇", label: "Mockup: transparency", hint: "all card and window levels side by side", action: "proto:transparency" });
     out.push({ group: "Mockup", glyph: "◇", label: "Mockup: simulate device switch", hint: "continue from another device", action: "proto:devicechip" });
@@ -306,7 +297,6 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
     if (kind === "conn" && value) { connection.run(value); return; }
     if (kind === "acct" && value) { account?.run(action.split(":").slice(2).join(":")); return; }
     if (kind === "startup") { startupDemo?.replay(); return; }
-    if (kind === "people" && value) { people?.run(value); return; }
     if (kind === "transparency") mountTransparencyCompare(core);
     else if (kind === "devicechip") showContinueChip();
     else if (kind === "scene" && value) goScene(Number(value) - 1);
@@ -428,7 +418,6 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
       version?.dispose();
       updates?.dispose();
       account?.dispose();
-      people?.dispose();
       stopToggle?.();
       toggleStyle?.remove();
       sessionScenes.dispose();

@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-/**
- * The few rules the basic-invites mockup adds (#643). They live in a string so the product's style sheets stay as they
- * are; the mockup puts them on the stage and removes them with itself. Colours, type, corners and timing are the shared
- * tokens (D372), so Ink and Paper need nothing of their own.
- */
-
-/** The text of the mockup's style element. */
+/** Styles for People and the invite card. The shared UI provides the tokens and controls. */
 export const PEOPLE_STYLES = `
   /* The People window. Rows reuse the signed-in devices list (ui-sp-*). */
   .pp-root { font-size: var(--ui-size-body); }
@@ -62,7 +56,7 @@ export const PEOPLE_STYLES = `
   .pp-mesh { margin-top: 0.5rem; }
   .pp-pane .ah-error { margin: 0.5rem 0 0; }
   .pp-qr { justify-self: center; width: 11rem; max-width: 100%; aspect-ratio: 1; overflow: hidden; border-radius: var(--r-md); }
-  .pp-qr svg { display: block; width: 100%; height: 100%; }
+  .pp-qr canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; }
   .pp-link .ui-kv { margin: 0; }
   .pp-link .ui-kv-value { overflow-wrap: anywhere; text-align: left; }
   .pp-copy-touch, .pp-flow .ui-button.pp-share { display: none; }
