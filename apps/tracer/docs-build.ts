@@ -38,7 +38,7 @@
 import { cp, mkdir, readdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { checkReferences, referencesInPage, referencesInTree } from "./docs-anchors";
-import { docsThemeCss } from "@infraternal/ui/docs-theme";
+import { docsThemeCss } from "../../packages/ui/src/docs-theme";
 import { citations, factsOf, readingAids, sourcesOf, type Facts } from "./docs-extras";
 import { figures, type FigureManifest, type FigureOptions } from "./docs-figure";
 import { searchPageOf } from "./docs-search-index";
