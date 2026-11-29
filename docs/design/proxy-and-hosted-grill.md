@@ -179,3 +179,9 @@ The user picks a machine, its service or port, and an audience. Mesh only keeps 
 ### Next approval artifact
 
 Under D171, the orchestrator should own the Add service mockup as a dedicated UI job. Build it inside the real product, behind the prototype flag and using the test double. Show the search palette entry, service or port selection, the three audiences, the single Publish confirmation with its grant and URL, and the service row after publishing. Include pending certificate or approval, ready, blocked or failed with retry, and cancel and unpublish on desktop and phone. The mockup goes to the owner for approval before production wiring. [Design taste](TASTE.md)
+
+## Managed edge follow-up on 2026-11-29
+
+The owner requires active-active service for a shared hostname. The follow-up
+covers the control and service paths, outage policies, and traffic and
+certificate choices. [Managed edge follow-up grill](managed-edge-grill.md)
