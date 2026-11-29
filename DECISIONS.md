@@ -2354,6 +2354,11 @@ access (#341 B19).
        The macOS app must include the CLI. This replaces the 2026-11-24
        decision on #580 to defer the macOS GUI. The Mac design questions
        still need the owner's answers and approval.
+     - **Follow-up (owner, 2026-11-29, #580):** Ship the bundled CLI and use
+       the signed release channel for Mac distribution. Turn automatic
+       updates on by default. The owner accepted the first slice and asked
+       to settle onboarding, the first window's canvas, and the Mac packet
+       path before implementation.
 239. **`infraternal up`: the CLI is a client through the canvas (owner grill, 2026-10-11; extends D235, D237):**
      - **Commands (Q31):** `infraternal up`, `down` and `status`; the
        installer also provides `infra` as a short alias.
