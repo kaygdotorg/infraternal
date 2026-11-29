@@ -8,7 +8,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     net::Ipv6Addr,
-    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -57,6 +57,9 @@ impl Listener {
             Err(error) => return Err(error),
         }
         let listener = UnixListener::bind(&path)?;
+        // Only the role's own account (the same UID as the HTTPS process) may connect. The
+        // directory is already 0700; this keeps the socket closed if it is ever moved.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let accept = tokio::spawn(accept(listener, relay));
         Ok(Self {
             path,
