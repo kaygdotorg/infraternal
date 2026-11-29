@@ -1,0 +1,60 @@
+/// The Console's canvas (D238, #580).
+///
+/// The native Metal canvas replaces this view. Its host (J1433's foundation) takes
+/// the same place with the same inputs: the signed-in server, filling the detail
+/// area. Until then the Console is opened in the browser. A web canvas inside the
+/// app is not used.
+
+import SwiftUI
+
+/// The area the canvas fills, over the product's dotted background.
+struct CanvasArea: View {
+    /// The server whose terminals and app windows belong here.
+    let server: String
+    /// Opens the server's web app.
+    let openInBrowser: () -> Void
+
+    var body: some View {
+        ZStack {
+            DottedBackground()
+            VStack(spacing: 12) {
+                Image(systemName: "terminal")
+                    .font(.system(size: 28, weight: .light))
+                    .foregroundStyle(Ink.secondary)
+                    .accessibilityHidden(true)
+                Text("Console")
+                    .font(TypeRole.title)
+                    .foregroundStyle(Ink.text)
+                Text("Your terminals and app windows on \(server.hostName) open in your browser.")
+                    .font(TypeRole.body)
+                    .foregroundStyle(Ink.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Open in browser", action: openInBrowser)
+                    .buttonStyle(PrimaryButtonStyle())
+                    .padding(.top, 8)
+                    .accessibilityIdentifier("open-in-browser")
+            }
+            .padding(32)
+        }
+    }
+}
+
+/// A still dot grid. It draws once per size change and costs nothing while idle.
+private struct DottedBackground: View {
+    var body: some View {
+        Canvas { context, size in
+            let spacing: CGFloat = 24
+            var dots = Path()
+            for x in stride(from: spacing / 2, to: size.width, by: spacing) {
+                for y in stride(from: spacing / 2, to: size.height, by: spacing) {
+                    dots.addEllipse(in: CGRect(x: x - 1, y: y - 1, width: 2, height: 2))
+                }
+            }
+            context.fill(dots, with: .color(Ink.secondary.opacity(0.25)))
+        }
+        .background(Ink.background)
+        .accessibilityHidden(true)
+    }
+}

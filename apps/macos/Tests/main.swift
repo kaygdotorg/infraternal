@@ -1,0 +1,254 @@
+/// Tests of the Mac app's platform-free logic, run by `scripts/macos-app-test` (#580).
+///
+/// They use only temporary folders, the system shell and `osascript` without any
+/// privilege, and send nothing to a network.
+
+import Foundation
+
+/// Counts checks and names each failure.
+final class Checks {
+    private(set) var passed = 0
+    private(set) var failed = 0
+    private var current = ""
+
+    func test(_ name: String, _ body: () throws -> Void) {
+        current = name
+        do {
+            try body()
+        } catch {
+            failed += 1
+            print("FAIL \(name): \(error)")
+        }
+    }
+
+    func expect(_ condition: Bool, _ what: String = "", line: Int = #line) {
+        if condition {
+            passed += 1
+        } else {
+            failed += 1
+            print("FAIL \(current) line \(line) \(what)")
+        }
+    }
+
+    func equal<T: Equatable>(_ left: T, _ right: T, line: Int = #line) {
+        expect(left == right, "\(left) != \(right)", line: line)
+    }
+}
+
+let checks = Checks()
+
+func event(_ json: String) -> BridgeEvent? { BridgeEvent(line: Data(json.utf8)) }
+
+func status(_ json: String) -> MacStatus? {
+    if case let .status(status)? = event(json) { return status }
+    return nil
+}
+
+/// A user-mode status with the given mesh facts.
+func joined(running: Bool = true, mesh: String) -> MacStatus {
+    status("""
+    {"event":"status","version":"0.1.0","install":"user","helper":"current","server":"https://w.example",
+     "host":"abc","agent":{"loaded":true,"running":\(running)},"current":true,"command":"/c","mesh":\(mesh),
+     "local_network":"allowed","detail":null}
+    """)!
+}
+
+func mesh(signedIn: Bool, peers: Int, answering: Int, relayed: Int = 0, state: String = "On") -> String {
+    """
+    {"state":"\(state)","address":"100.64.0.2","signed_in":\(signedIn),"peers":\(peers),
+     "answering":\(answering),"relayed":\(relayed)}
+    """
+}
+
+/// Runs a program and returns its exit status and output.
+func run(_ path: String, _ arguments: [String]) throws -> (Int32, String) {
+    let process = Process()
+    let output = Pipe()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = arguments
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+    let data = try output.fileHandleForReading.readToEnd() ?? Data()
+    process.waitUntilExit()
+    return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+}
+
+func temporaryFolder() throws -> URL {
+    let folder = FileManager.default.temporaryDirectory
+        .appendingPathComponent("infraternal-app-test-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    return folder
+}
+
+checks.test("events decode, and anything else is ignored") {
+    checks.equal(event(#"{"event":"step","step":"joining"}"#), .step("joining"))
+    checks.equal(
+        event(#"{"event":"done","result":"reachable","server":"https://w.example"}"#),
+        .done(result: "reachable", server: "https://w.example")
+    )
+    checks.equal(
+        event(#"{"event":"failed","code":"expired","detail":null}"#),
+        .failed(code: "expired", detail: nil)
+    )
+    for noise in ["", "{}", "infraternal: note", #"{"event":"other"}"#, #"{"ok":true}"#, #"{"event":"done"}"#] {
+        checks.equal(event(noise), nil)
+    }
+}
+
+checks.test("only an HTTPS approval page is accepted") {
+    let line = #"{"event":"approval","link":"https://w.example/a#c","machine_key":"ab cd","expires_in":600}"#
+    guard case let .approval(approval)? = event(line) else { return checks.expect(false) }
+    checks.equal(approval.machineKey, "ab cd")
+    checks.equal(approval.link.host, "w.example")
+    for link in ["http://w.example/a", "file:///tmp/x", "infraternal://x", "https:/nohost"] {
+        checks.equal(event(#"{"event":"approval","link":"\#(link)","machine_key":"a"}"#), nil)
+    }
+}
+
+checks.test("lines split across reads and overlong lines are dropped") {
+    var splitter = LineSplitter()
+    checks.equal(splitter.add(Data("one\ntw".utf8)), [Data("one".utf8)])
+    checks.equal(splitter.add(Data("o\n\n".utf8)), [Data("two".utf8)])
+    checks.equal(splitter.add(Data(repeating: 0x61, count: LineSplitter.longest + 10)), [])
+    checks.equal(splitter.add(Data("tail\nnext\n".utf8)), [Data("next".utf8)])
+}
+
+checks.test("only a recent handshake counts as connected") {
+    checks.equal(
+        Standing(joined(mesh: mesh(signedIn: true, peers: 2, answering: 0))).headline,
+        "Signed in · no peer path yet"
+    )
+    let connected = Standing(joined(mesh: mesh(signedIn: true, peers: 3, answering: 1, relayed: 1)))
+    checks.equal(connected.headline, "Connected · 1 of 3 peers")
+    checks.equal(connected.tone, .good)
+    checks.expect(connected.explanation.contains("1 through a relay"))
+    checks.equal(
+        Standing(joined(mesh: mesh(signedIn: false, peers: 3, answering: 3))).headline,
+        "Connecting to the server"
+    )
+    checks.equal(Standing(joined(mesh: "null")).headline, "Starting")
+    checks.equal(Standing(joined(running: false, mesh: "null")).headline, "Not running")
+    checks.equal(
+        Standing(joined(mesh: mesh(signedIn: true, peers: 1, answering: 1, state: "Off"))).headline,
+        "Mesh is off"
+    )
+}
+
+checks.test("installs without a user-mode receipt never look connected") {
+    for (install, headline) in [
+        ("none", "Not set up"), ("system", "Managed from the command line"),
+        ("removing", "Uninstall unfinished"), ("unfinished", "Setup unfinished"),
+        ("unreadable", "Couldn't read this Mac's setup"),
+    ] {
+        let value = status("""
+        {"event":"status","version":"1","install":"\(install)","helper":"none","server":null,"host":null,
+         "agent":null,"current":null,"command":null,"mesh":null,"local_network":null,"detail":null}
+        """)
+        checks.equal(value.map { Standing($0).headline }, headline)
+        checks.equal(value?.isJoined, false)
+    }
+}
+
+checks.test("a typed host name means HTTPS, and failures name the fix") {
+    checks.equal(Words.serverAddress(" workspace.example/ "), "https://workspace.example")
+    checks.equal(Words.serverAddress("http://workspace.example"), "http://workspace.example")
+    checks.equal(Words.serverAddress("   "), "")
+    checks.expect(
+        Words.failure(code: "joined_elsewhere", detail: "https://a", server: "https://b").contains("https://a")
+    )
+    checks.expect(Words.failure(code: "unreachable", detail: nil, server: "https://b").contains("https://b"))
+    checks.expect(!Words.failure(code: "new-code", detail: nil, server: "").isEmpty)
+}
+
+checks.test("the Mac name keeps the server's characters and falls back to Mac") {
+    checks.equal(DeviceName.suggested(from: "Kay’s MacBook Pro", fallback: "Mac"), "Kays-MacBook-Pro")
+    checks.equal(DeviceName.suggested(from: "💻", fallback: "Mac"), "Mac")
+}
+
+checks.test("shell words and AppleScript literals keep every character") {
+    let tricky = "/tmp/a 'b' \"c\" $(touch x) `y` \\ z;|&"
+    let (status, shell) = try run("/bin/sh", ["-c", "printf %s \(HelperInstall.quoted(tricky))"])
+    checks.equal(status, 0)
+    checks.equal(shell, tricky)
+    let (scriptStatus, script) = try run("/usr/bin/osascript", ["-e", "return \(HelperInstall.literal(tricky))"])
+    checks.equal(scriptStatus, 0)
+    checks.equal(script, tricky + "\n")
+}
+
+checks.test("the requirement accepts only a plain team identifier") {
+    checks.expect(HelperInstall.requirement(team: "ABCDE12345")?.contains("identifier \"kayg.infraternal\"") == true)
+    for team in ["", "AB\"CD", "A B", "x\\y", "é"] {
+        checks.equal(HelperInstall.requirement(team: team), nil)
+    }
+}
+
+checks.test("a copy that fails the signature check is never run") {
+    let folder = try temporaryFolder()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let marker = folder.appendingPathComponent("ran")
+    let command = folder.appendingPathComponent("it's a command")
+    try Data("#!/bin/sh\n: > '\(marker.path)'\n".utf8).write(to: command)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: command.path)
+    let requirement = HelperInstall.requirement(team: "ABCDE12345")!
+    let shell = HelperInstall.shell(command: command.path, uid: 501, requirement: requirement)
+    let (status, _) = try run("/bin/sh", ["-c", shell])
+    checks.expect(status != 0, "unsigned copy must fail")
+    checks.expect(!FileManager.default.fileExists(atPath: marker.path), "unsigned copy ran")
+}
+
+checks.test("the command link is created, repointed and removed only when it is ours") {
+    let home = try temporaryFolder()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let bundled = home.appendingPathComponent("Applications/Infraternal.app/Contents/Helpers/infraternal")
+    let link = CommandLink(home: home, bundled: bundled)
+    checks.equal(link.state(), .absent)
+    try link.create()
+    checks.equal(link.state(), .ours(bundled.path))
+    // A moved copy of the app is still ours; the installed command wins once present.
+    try FileManager.default.createDirectory(
+        at: link.installed.deletingLastPathComponent(), withIntermediateDirectories: true
+    )
+    try Data("#!/bin/sh\n".utf8).write(to: link.installed)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: link.installed.path)
+    try link.create()
+    checks.equal(link.state(), .ours(link.installed.path))
+    try link.removeIfOurs()
+    checks.equal(link.state(), .absent)
+}
+
+checks.test("someone else's file or link is left alone") {
+    let home = try temporaryFolder()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let link = CommandLink(home: home, bundled: home.appendingPathComponent("bundled"))
+    try FileManager.default.createDirectory(at: link.directory, withIntermediateDirectories: true)
+    try Data("mine".utf8).write(to: link.link)
+    checks.equal(link.state(), .foreign)
+    var refused = false
+    do { try link.create() } catch { refused = error as? CommandLinkError == .taken(link.link.path) }
+    checks.expect(refused)
+    try link.removeIfOurs()
+    checks.equal(try String(contentsOf: link.link, encoding: .utf8), "mine")
+    try FileManager.default.removeItem(at: link.link)
+    try FileManager.default.createSymbolicLink(atPath: link.link.path, withDestinationPath: "/usr/bin/true")
+    checks.equal(link.state(), .foreign)
+    try link.removeIfOurs()
+    checks.equal(try FileManager.default.destinationOfSymbolicLink(atPath: link.link.path), "/usr/bin/true")
+}
+
+checks.test("the PATH check finds the link, its absence and an earlier command") {
+    let home = try temporaryFolder()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let link = CommandLink(home: home, bundled: home.appendingPathComponent("bundled"))
+    let other = home.appendingPathComponent("bin")
+    try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+    let command = other.appendingPathComponent("infraternal")
+    try Data("#!/bin/sh\n".utf8).write(to: command)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: command.path)
+    checks.equal(link.reach(path: "/usr/bin:\(link.directory.path)"), .found)
+    checks.equal(link.reach(path: "/usr/bin:/bin"), .notOnPath)
+    checks.equal(link.reach(path: "\(other.path):\(link.directory.path)"), .shadowed(command.path))
+}
+
+print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
+exit(checks.failed == 0 ? 0 : 1)

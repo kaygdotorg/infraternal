@@ -1,0 +1,55 @@
+# infraternal for Mac (D238, #580)
+
+A SwiftUI app with one window. It sets this Mac up in one flow, shows an honest
+status, repairs and removes the install, and links the `infraternal` command into
+Terminal. The Console area opens the server's web app in the browser; the native
+Metal canvas replaces that area (`App/CanvasArea.swift`).
+
+## How it is put together
+
+The app bundles one copy of the command:
+
+```
+Infraternal.app/Contents/
+  MacOS/Infraternal                         the SwiftUI app
+  Helpers/infraternal                       the command, also used in Terminal
+  Helpers/infraternal-desktop-helper        app windows
+  Helpers/InfraternalCaptureHelper.app      screen capture and input
+```
+
+The app keeps no host record. It runs `Helpers/infraternal __app <verb>`, which
+prints one JSON event per line and uses the same user-mode install, receipt, lock
+and rollback as `infraternal up`
+(`crates/infraternal/src/up_macos_app.rs`). The app and Terminal are one host.
+
+| Step | What runs |
+|---|---|
+| Check the address | `__app check <server>` |
+| Administrator approval | root copies the bundled command, checks its signature, runs `__mesh-helper-install` |
+| Join | `__app join <server> <name>`; the passkey page opens in the system sign-in window |
+| Status | `__app status` every 5 seconds while the window can be seen |
+| Repair | `__app repair` (after the administrator step if the helper changed) |
+| Uninstall | `uninstall --yes --json` |
+
+"Connected" needs a peer handshake in the last three minutes. A server link alone
+shows "Signed in · no peer path yet", as on the iPhone.
+
+## Layout
+
+- `Core/`: Foundation-only logic with tests in `Tests/main.swift`.
+- `App/`: SwiftUI views and the macOS system calls.
+- `../../ios/Shared/DeviceName.swift`: the host-name rule shared with the iPhone app.
+
+## Build and test on a Mac
+
+```sh
+scripts/macos-app-test
+# The signed, notarized disk image, inside the Nix dev shell on the build Mac.
+# The certificate arrives on standard input; see docs/operations/release.md.
+nix develop -c scripts/release/macos-signed /absolute/output --asc-dir "$HOME/.config/asc" --app-dmg
+```
+
+## Not in this version
+
+The app does not update itself. A newer disk image replaces the app; **Repair**
+then updates the installed command and helper to the new build.

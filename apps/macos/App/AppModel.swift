@@ -1,0 +1,405 @@
+/// The app's one source of truth: which step is on screen and what this Mac reports (#580).
+
+import AppKit
+import SwiftUI
+
+/// Drives setup, status, repair, the command link and uninstall through the
+/// command bundled in the app. The app keeps no host record of its own: the
+/// command's install on disk is the only one, shared with Terminal.
+@MainActor
+final class AppModel: ObservableObject {
+    /// What fills the window.
+    enum Screen: Equatable {
+        /// Reading this Mac's install.
+        case loading
+        /// Asking for the server address.
+        case server
+        /// Naming this Mac before the administrator and passkey approvals.
+        case setup
+        /// Waiting for the passkey approval on the server's page.
+        case approving
+        /// Approved; enrolling and starting.
+        case joining
+        /// The main window.
+        case main
+    }
+
+    /// A section of the main window.
+    enum Section: Hashable {
+        /// Terminals and app windows.
+        case console
+        /// This Mac's status and actions.
+        case thisMac
+    }
+
+    /// The current screen.
+    @Published private(set) var screen: Screen = .loading
+    /// The selected main-window section.
+    @Published var section: Section = .console
+    /// The address as typed.
+    @Published var serverField = ""
+    /// The checked server origin, or the joined one.
+    @Published private(set) var server = ""
+    /// The name this Mac joins with.
+    @Published var name = ""
+    /// The latest status read.
+    @Published private(set) var status: MacStatus?
+    /// What went wrong, shown above the primary button.
+    @Published var message: String?
+    /// Words for the work in progress; `nil` when idle.
+    @Published private(set) var progress: String?
+    /// The approval being waited for.
+    @Published private(set) var approval: Approval?
+    /// Facts that stay true after an uninstall.
+    @Published private(set) var afterUninstall: [String] = []
+    /// What is at the command link's path.
+    @Published private(set) var linkState: CommandLink.State = .absent
+    /// Whether the person's shell would find the link.
+    @Published private(set) var linkReach: CommandLink.Reach?
+
+    /// The command inside this app, the one binary the app and Terminal share.
+    let command = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/infraternal")
+
+    /// Remembers the address, whether setup was skipped, and names given here.
+    private let defaults: UserDefaults
+    /// The join in progress.
+    private var join: BridgeRun?
+    /// The server's approval page.
+    private let approvalWindow = ApprovalWindow()
+
+    /// Preference keys.
+    private enum Key {
+        static let server = "server"
+        static let skipped = "setupSkipped"
+        static func name(_ server: String) -> String { "name." + server }
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    /// The command link for this account.
+    private var link: CommandLink {
+        CommandLink(home: FileManager.default.homeDirectoryForCurrentUser, bundled: command)
+    }
+
+    /// The name this app joined with, if it did the join.
+    var joinedName: String? { defaults.string(forKey: Key.name(server)) }
+
+    /// Reads this Mac once and picks the first screen.
+    func start() async {
+        guard screen == .loading else { return }
+        await refresh()
+        let remembered = defaults.string(forKey: Key.server) ?? ""
+        serverField = remembered
+        if let status, status.install != "none" {
+            server = status.server ?? remembered
+            section = .thisMac
+            screen = .main
+        } else if defaults.bool(forKey: Key.skipped), !remembered.isEmpty {
+            server = remembered
+            screen = .main
+        } else {
+            screen = .server
+        }
+    }
+
+    /// Reads the install, agent and mesh again.
+    func refresh() async {
+        var read: MacStatus?
+        var failure: String?
+        await events(["status"]) { event in
+            switch event {
+            case let .status(status): read = status
+            case let .failed(code, detail): failure = Words.failure(code: code, detail: detail, server: server)
+            default: break
+            }
+        }
+        if let read {
+            status = read
+            if let joined = read.server { server = joined }
+        } else {
+            message = failure ?? Words.failure(code: "bundle", detail: nil, server: server)
+        }
+        linkState = link.state()
+    }
+
+    /// Checks the typed address and moves on to setup, or straight to the main
+    /// window when this Mac already joined that server.
+    func continueFromServer() async {
+        guard progress == nil else { return }
+        message = nil
+        afterUninstall = []
+        let address = Words.serverAddress(serverField)
+        guard !address.isEmpty else {
+            message = Words.failure(code: "invalid_server", detail: nil, server: "")
+            return
+        }
+        progress = "Checking the server…"
+        defer { progress = nil }
+        var origin: String?
+        await events(["check", address]) { event in
+            switch event {
+            case let .done(_, checked): origin = checked
+            case let .failed(code, detail): message = Words.failure(code: code, detail: detail, server: address)
+            default: break
+            }
+        }
+        guard let origin else { return }
+        await refresh()
+        if let status, status.isJoined {
+            guard status.server == origin else {
+                message = Words.failure(code: "joined_elsewhere", detail: status.server, server: origin)
+                return
+            }
+            finishSetup(server: origin)
+            return
+        }
+        server = origin
+        serverField = origin
+        defaults.set(origin, forKey: Key.server)
+        if name.isEmpty {
+            name = DeviceName.suggested(from: Host.current().localizedName ?? "", fallback: "Mac")
+        }
+        screen = .setup
+    }
+
+    /// Returns to the address step.
+    func back() {
+        guard progress == nil else { return }
+        message = nil
+        screen = .server
+    }
+
+    /// The one continuous setup: administrator approval for the mesh helper, then
+    /// the passkey approval on the server's page, then the join.
+    func setUp() async {
+        guard progress == nil else { return }
+        message = nil
+        guard (1...DeviceName.longest).contains(name.count), name.allSatisfy(DeviceName.allowed.contains) else {
+            message = Words.failure(code: "invalid_name", detail: nil, server: server)
+            return
+        }
+        progress = "Waiting for administrator approval…"
+        defer {
+            progress = nil
+            join = nil
+            approval = nil
+        }
+        guard await installHelperIfNeeded() else { return }
+        progress = "Asking the server for an approval…"
+        let run = BridgeRun(command: command, arguments: ["join", server, name])
+        join = run
+        var finished = false
+        await events(of: run) { event in
+            switch event {
+            case let .approval(approval):
+                self.approval = approval
+                screen = .approving
+                openApproval()
+            case .step("joining"):
+                approvalWindow.close()
+                screen = .joining
+                progress = "Joining…"
+            case .done:
+                finished = true
+                defaults.set(name, forKey: Key.name(server))
+            case let .failed(code, detail):
+                message = Words.failure(code: code, detail: detail, server: server)
+            default:
+                break
+            }
+        }
+        approvalWindow.close()
+        if finished {
+            await refresh()
+            finishSetup(server: server)
+        } else {
+            if message == nil { message = Words.failure(code: "failed", detail: nil, server: server) }
+            screen = .setup
+        }
+    }
+
+    /// Opens, or reopens, the server's approval page.
+    func openApproval() {
+        guard let approval else { return }
+        if !approvalWindow.open(approval.link) {
+            // Without the sheet, the default browser reaches the same page.
+            NSWorkspace.shared.open(approval.link)
+        }
+    }
+
+    /// Puts the approval link on the pasteboard, to approve from another device.
+    func copyApprovalLink() {
+        guard let approval else { return }
+        Pasteboard.copy(approval.link.absoluteString)
+    }
+
+    /// Stops a join; it rolls back before it ends.
+    func cancelSetup() {
+        approvalWindow.close()
+        join?.cancel()
+    }
+
+    /// Leaves this Mac unjoined and opens the main window. A mesh helper that no
+    /// install uses is removed, without a prompt.
+    func notNow() async {
+        guard progress == nil else { return }
+        message = nil
+        progress = "Opening…"
+        defer { progress = nil }
+        await events(["cleanup"]) { _ in }
+        defaults.set(true, forKey: Key.skipped)
+        section = .console
+        screen = .main
+        await refresh()
+    }
+
+    /// Starts setup from the main window of an unjoined Mac.
+    func startSetup() {
+        guard progress == nil else { return }
+        message = nil
+        serverField = server
+        screen = .server
+    }
+
+    /// Opens the server's web app, where terminals and app windows live today.
+    func openInBrowser() {
+        guard let url = URL(string: server), url.scheme == "https" else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    /// Brings the install to this app's build and restarts the agent.
+    func repair() async {
+        guard progress == nil else { return }
+        message = nil
+        progress = "Repairing…"
+        defer { progress = nil }
+        await refresh()
+        guard await installHelperIfNeeded() else { return }
+        progress = "Repairing…"
+        await events(["repair"]) { event in
+            if case let .failed(code, detail) = event {
+                message = Words.failure(code: code, detail: detail, server: server)
+            }
+        }
+        await refresh()
+    }
+
+    /// Removes infraternal from this Mac through the ordinary uninstall command,
+    /// which also asks the server to retire this host.
+    func uninstall() async {
+        guard progress == nil else { return }
+        message = nil
+        progress = "Removing infraternal…"
+        defer { progress = nil }
+        let answer: CommandAnswer?
+        do {
+            let run = try await BridgeRun.capture(command: command, arguments: ["uninstall", "--yes", "--json"])
+            answer = try? JSONDecoder().decode(CommandAnswer.self, from: run.output)
+        } catch {
+            answer = nil
+        }
+        guard let answer, answer.ok else {
+            message = answer?.message ?? "Couldn't remove infraternal. Try again."
+            await refresh()
+            return
+        }
+        try? link.removeIfOurs()
+        defaults.removeObject(forKey: Key.name(server))
+        defaults.set(false, forKey: Key.skipped)
+        var facts = ["infraternal was removed from this Mac."]
+        if answer.data?.serverRetired == false {
+            facts.append("The server may still list this Mac. Remove it in the server's machine list.")
+        }
+        facts.append(
+            "macOS keeps any Screen Recording and Accessibility permission for InfraternalCaptureHelper. "
+                + "Turn them off in System Settings > Privacy & Security."
+        )
+        afterUninstall = facts
+        await refresh()
+        screen = .server
+    }
+
+    /// Creates the `infraternal` command link.
+    func addCommandLink() async {
+        message = nil
+        do {
+            try link.create()
+        } catch {
+            message = error.localizedDescription
+        }
+        linkState = link.state()
+        await readLinkReach()
+    }
+
+    /// Removes the app's own command link.
+    func removeCommandLink() {
+        message = nil
+        do {
+            try link.removeIfOurs()
+        } catch {
+            message = error.localizedDescription
+        }
+        linkState = link.state()
+        linkReach = nil
+    }
+
+    /// Asks the person's login shell for its PATH and checks it reaches the link.
+    func readLinkReach() async {
+        guard case .ours = linkState else { return }
+        if let path = await ShellPath.read() { linkReach = link.reach(path: path) }
+    }
+
+    /// Runs the administrator step unless the mesh helper is already this build.
+    /// Returns whether setup may continue.
+    private func installHelperIfNeeded() async -> Bool {
+        await refresh()
+        guard let status else { return false }
+        switch status.helper {
+        case "current":
+            return true
+        case "other_account":
+            message = "Another account on this Mac already runs infraternal. One account per Mac can use it."
+            return false
+        default:
+            break
+        }
+        // Let the window draw the progress line before macOS takes the foreground.
+        await Task.yield()
+        do {
+            try Administrator.installHelper(command: command)
+            return true
+        } catch {
+            message = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Records a finished setup and shows this Mac.
+    private func finishSetup(server: String) {
+        self.server = server
+        serverField = server
+        defaults.set(server, forKey: Key.server)
+        defaults.set(false, forKey: Key.skipped)
+        message = nil
+        section = .thisMac
+        screen = .main
+    }
+
+    /// Runs the command and hands each event to `handle`.
+    private func events(_ arguments: [String], _ handle: (BridgeEvent) -> Void) async {
+        await events(of: BridgeRun(command: command, arguments: arguments), handle)
+    }
+
+    /// Hands each event of a prepared run to `handle`.
+    private func events(of run: BridgeRun, _ handle: (BridgeEvent) -> Void) async {
+        do {
+            for await line in try run.lines() {
+                if let event = BridgeEvent(line: line) { handle(event) }
+            }
+        } catch {
+            handle(.failed(code: "bundle", detail: error.localizedDescription))
+        }
+    }
+}

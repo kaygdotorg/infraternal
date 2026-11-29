@@ -1,0 +1,96 @@
+/// Runs the command bundled in the app and reads its answers (#580).
+
+import Foundation
+
+/// One run of the bundled command.
+///
+/// The app keeps the run's input pipe open for as long as it wants the work done:
+/// a join stops and rolls back when that pipe closes, including when the app quits.
+final class BridgeRun: @unchecked Sendable {
+    /// The process, configured and not yet started.
+    private let process = Process()
+    /// Held open until `cancel` or exit.
+    private let input = Pipe()
+    /// The command's events or result.
+    private let output = Pipe()
+
+    /// Prepares a run of `command` with `arguments`. Arguments carry no secret.
+    init(command: URL, arguments: [String]) {
+        process.executableURL = command
+        process.arguments = arguments
+        process.standardInput = input
+        process.standardOutput = output
+        // The command explains itself in its events; its terminal notes are not kept.
+        process.standardError = FileHandle.nullDevice
+    }
+
+    /// Starts the run and yields its output lines until it exits.
+    func lines() throws -> AsyncStream<Data> {
+        let reading = output.fileHandleForReading
+        let (stream, continuation) = AsyncStream<Data>.makeStream()
+        var splitter = LineSplitter()
+        reading.readabilityHandler = { handle in
+            let bytes = handle.availableData
+            if bytes.isEmpty {
+                handle.readabilityHandler = nil
+                continuation.finish()
+                return
+            }
+            for line in splitter.add(bytes) { continuation.yield(line) }
+        }
+        do {
+            try process.run()
+        } catch {
+            reading.readabilityHandler = nil
+            continuation.finish()
+            throw error
+        }
+        return stream
+    }
+
+    /// Asks the run to stop by closing its input and sending the ordinary
+    /// termination signal; it rolls back before it exits.
+    func cancel() {
+        try? input.fileHandleForWriting.close()
+        if process.isRunning { process.terminate() }
+    }
+
+    /// Runs `command` to completion and returns its exit status and whole output.
+    /// For commands that print one result, such as `uninstall --json`.
+    static func capture(command: URL, arguments: [String]) async throws -> (status: Int32, output: Data) {
+        try await Task.detached {
+            let process = Process()
+            let output = Pipe()
+            process.executableURL = command
+            process.arguments = arguments
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = output
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            // Read to the end before waiting, so a long result cannot fill the pipe.
+            let data = try output.fileHandleForReading.readToEnd() ?? Data()
+            process.waitUntilExit()
+            return (process.terminationStatus, data)
+        }.value
+    }
+}
+
+/// The part of a command's JSON result that the app shows.
+struct CommandAnswer: Decodable, Equatable {
+    /// The part of `uninstall`'s data the app uses.
+    struct Details: Decodable, Equatable {
+        /// Whether the server retired this host.
+        let serverRetired: Bool?
+
+        enum CodingKeys: String, CodingKey { case serverRetired = "server_retired" }
+    }
+
+    /// Whether the command succeeded.
+    let ok: Bool
+    /// Its one-sentence result.
+    let message: String
+    /// Follow-ups that are true now.
+    let next: [String]?
+    /// Typed facts.
+    let data: Details?
+}
