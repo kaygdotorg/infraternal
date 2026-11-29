@@ -829,6 +829,43 @@ fn runs_executable(pid: u32, executable: &Path) -> io::Result<bool> {
         .is_ok_and(|path| path == executable))
 }
 
+/// A companion's named permission refusal, carried inside an [`io::Error`] so the
+/// helper can forward the exact reply to its client instead of a generic loss.
+/// The body is the companion's own error JSON (bounded by the packet limit).
+#[derive(Debug)]
+pub struct TypedRefusal(pub Vec<u8>);
+
+impl std::fmt::Display for TypedRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Desktop surface capture was refused for a missing permission.")
+    }
+}
+
+impl std::error::Error for TypedRefusal {}
+
+/// What one wait for surface video means: a frame, nothing yet (a timeout), or the
+/// end of capture. A companion error that names a missing permission (it starts
+/// capturing only after its Geometry reply, so Screen Recording can be refused
+/// then, `main.swift`) ends capture with that reply kept as a [`TypedRefusal`]
+/// (#615); every other reply or failure is the generic loss, which reconnects.
+fn surface_outcome(reply: Reply) -> io::Result<Option<Vec<u8>>> {
+    match reply {
+        Ok((Kind::Video, body)) => Ok(Some(body)),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
+        Ok((Kind::Error, body))
+            if serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|reply| {
+                reply["state"] == "permission_missing" && reply["permission"].is_string()
+            }) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                TypedRefusal(body),
+            ))
+        }
+        _ => Err(io::Error::other("Desktop surface capture unavailable.")),
+    }
+}
+
 /// Ends a `LaunchServices` launch and waits for it. Gives both processes up to 3
 /// seconds to exit on their own (they usually do once the channel is closed),
 /// then sends the companion SIGTERM and finally SIGKILL (only if it is still
@@ -1141,14 +1178,12 @@ impl Native {
         if let Some(video) = self.video.take() {
             return Ok(Some(video));
         }
-        match self.receive_response(Instant::now() + Duration::from_millis(100)) {
-            Ok((Kind::Video, body)) => Ok(Some(body)),
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
-            _ => {
-                self.stop_now();
-                Err(io::Error::other("Desktop surface capture unavailable."))
-            }
+        let outcome =
+            surface_outcome(self.receive_response(Instant::now() + Duration::from_millis(100)));
+        if outcome.is_err() {
+            self.stop_now();
         }
+        outcome
     }
     /// Takes the next message from the reader thread, waiting until `deadline`
     /// (in short slices, so cancellation is noticed within about 20 ms).
@@ -1506,6 +1541,54 @@ mod launch_tests {
         assert!(
             completed && companion_retired,
             "Native::drop must retire a stopped companion after its LaunchServices waiter exits"
+        );
+    }
+}
+
+#[cfg(test)]
+/// The surface worker keeps a companion's named refusal and still treats other loss as transient.
+mod surface_outcome_tests {
+    use super::*;
+
+    /// A Screen Recording refusal after Start reaches the caller with its body;
+    /// a generic error or a lost companion stays the reconnecting generic loss;
+    /// a timeout and a frame are ordinary (#615, J1405).
+    #[test]
+    fn a_named_refusal_is_kept_and_other_loss_stays_generic() {
+        let refusal = br#"{"error":"The desktop operation is unavailable.","state":"permission_missing","permission":"screen_recording"}"#;
+        let typed = surface_outcome(Ok((Kind::Error, refusal.to_vec()))).unwrap_err();
+        let carried = typed
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<TypedRefusal>())
+            .expect("the typed reason was lost");
+        assert_eq!(carried.0, refusal);
+        for loss in [
+            Ok((
+                Kind::Error,
+                br#"{"error":"The desktop operation is unavailable."}"#.to_vec(),
+            )),
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Desktop companion stopped.",
+            )),
+        ] {
+            let error = surface_outcome(loss).unwrap_err();
+            assert!(
+                error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<TypedRefusal>())
+                    .is_none(),
+                "ordinary helper loss must stay generic so the lane reconnects"
+            );
+        }
+        assert!(
+            surface_outcome(Err(io::ErrorKind::TimedOut.into()))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            surface_outcome(Ok((Kind::Video, vec![1]))).unwrap(),
+            Some(vec![1])
         );
     }
 }
