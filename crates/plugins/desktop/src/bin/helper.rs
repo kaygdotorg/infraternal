@@ -1,14 +1,23 @@
 //! Per-user desktop helper entrypoint; no daemon or server is created [D203,D201].
 //!
 //! Usage: `infraternal-desktop-helper <private-runtime-directory> [--json]
-//! [--once] [--companion-runtime <dir>] [--daemon-peer]`, or
-//! `--check-permissions` to test the macOS privacy permissions.
+//! [--once] [--companion-runtime <dir>] (--launcher-peer | --daemon-peer)`,
+//! or `--check-permissions` to test the macOS privacy permissions.
 //!
-//! `--daemon-peer` is set only by a root infraternal agent that started this
-//! helper as the console user (D203 C2, #146). The helper then reads a 32-byte
-//! token from standard input, admits only root as its client, and sends the
-//! token before anything else. It refuses to run as root itself: capture
-//! always runs as the person at the screen.
+//! Every run names who may use it, and both forms read a 32-byte one-time
+//! token from standard input (a pipe only the starting process wrote):
+//!
+//! - `--launcher-peer`: a rootless infraternal agent started this helper in
+//!   the person's login (#615). The helper admits only its parent process,
+//!   by the kernel's peer pid, and sends it the token before anything else.
+//!   Another program of the same login is refused.
+//! - `--daemon-peer`: a root infraternal agent started this helper as the
+//!   console user (D203 C2, #146). The helper admits only root as its client
+//!   and sends it the token first. It refuses to run as root itself: capture
+//!   always runs as the person at the screen.
+//!
+//! With neither, the helper does not start: the same uid alone names no
+//! particular program, so it is not a client identity.
 //!
 //! The helper binds a Unix socket in the runtime directory and serves one client
 //! at a time with `infraternal_plugin_desktop::helper::session`, using the
@@ -67,11 +76,7 @@ fn main() -> std::io::Result<()> {
 #[cfg(target_os = "macos")]
 #[tokio::main]
 async fn run() -> std::io::Result<()> {
-    use infraternal_plugin_desktop::{
-        helper,
-        native::Native,
-        socket::{Endpoint, Peer},
-    };
+    use infraternal_plugin_desktop::{helper, native::Native, socket::Endpoint};
     use std::{
         io,
         path::PathBuf,
@@ -82,16 +87,28 @@ async fn run() -> std::io::Result<()> {
     };
     let json = std::env::args_os().any(|arg| arg == "--json");
     let once = std::env::args_os().any(|arg| arg == "--once");
-    let peer = if std::env::args_os().any(|arg| arg == "--daemon-peer") {
-        daemon_peer()?
-    } else {
-        Peer::SameUser
+    let launcher = std::env::args_os().any(|arg| arg == "--launcher-peer");
+    let peer = match (
+        std::env::args_os().any(|arg| arg == "--daemon-peer"),
+        launcher,
+    ) {
+        (true, false) => daemon_peer()?,
+        (false, true) => launcher_peer()?,
+        _ => {
+            return Err(io::Error::other(
+                "Start the desktop helper with exactly one of --launcher-peer or --daemon-peer.",
+            ));
+        }
     };
     let mut args = std::env::args_os().skip(1);
     let mut runtime = None;
     let mut companion_runtime = None;
     while let Some(argument) = args.next() {
-        if argument == "--json" || argument == "--once" || argument == "--daemon-peer" {
+        if argument == "--json"
+            || argument == "--once"
+            || argument == "--daemon-peer"
+            || argument == "--launcher-peer"
+        {
             continue;
         }
         if argument == "--companion-runtime" {
@@ -125,7 +142,7 @@ async fn run() -> std::io::Result<()> {
         );
     } else {
         println!(
-            "Desktop helper\n  State   Ready\n  Socket  {}\n\nNext\n  List app windows with the local desktop client.",
+            "Desktop helper\n  State   Ready\n  Socket  {}",
             endpoint.path().display()
         );
     }
@@ -177,23 +194,57 @@ async fn run() -> std::io::Result<()> {
 /// and refuses to run as root, so capture never runs with root's rights.
 #[cfg(target_os = "macos")]
 fn daemon_peer() -> std::io::Result<infraternal_plugin_desktop::socket::Peer> {
-    use std::io::Read as _;
+    refuse_root()?;
+    Ok(infraternal_plugin_desktop::socket::Peer::Daemon(
+        read_token()?,
+    ))
+}
+
+/// The client policy for a helper a rootless infraternal agent started in the
+/// person's login (#615): reads the token from standard input and binds
+/// admission to the parent process, read before anything else can run. A
+/// helper whose parent already exited (adopted by launchd, pid 1) has no
+/// launcher left to serve and does not start.
+#[cfg(target_os = "macos")]
+fn launcher_peer() -> std::io::Result<infraternal_plugin_desktop::socket::Peer> {
+    refuse_root()?;
+    let launcher = nix::unistd::getppid().as_raw().cast_unsigned();
+    let token = read_token()?;
+    if launcher <= 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "The infraternal agent that started the desktop helper has exited.",
+        ));
+    }
+    Ok(infraternal_plugin_desktop::socket::Peer::Launcher { launcher, token })
+}
+
+/// Capture always runs as the person at the screen, never as root.
+#[cfg(target_os = "macos")]
+fn refuse_root() -> std::io::Result<()> {
     if nix::unistd::geteuid().is_root() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "The desktop helper does not capture as root.",
         ));
     }
+    Ok(())
+}
+
+/// Reads the agent's 32-byte one-time token from standard input: exactly 32
+/// bytes, then end of input (a longer stream is not the agent's).
+#[cfg(target_os = "macos")]
+fn read_token() -> std::io::Result<[u8; 32]> {
+    use std::io::Read as _;
     let mut token = [0_u8; 32];
     let mut input = std::io::stdin().lock();
     input.read_exact(&mut token)?;
-    // Exactly 32 bytes, then end of input: a longer stream is not the agent's.
     if input.read(&mut [0_u8; 1])? != 0 {
         return Err(std::io::Error::other(
             "The desktop helper token is malformed.",
         ));
     }
-    Ok(infraternal_plugin_desktop::socket::Peer::Daemon(token))
+    Ok(token)
 }
 
 /// Starts a new native companion on a blocking thread, replacing one that

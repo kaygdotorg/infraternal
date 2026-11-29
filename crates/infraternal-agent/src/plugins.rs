@@ -234,10 +234,14 @@ pub(crate) fn registry_at_with_mesh_state(
                 desktop_console_user(),
             )
         } else {
-            infraternal_plugin_desktop::source::SourceBridge::new(
+            // A rootless agent checks its own helper's signature too (#615):
+            // the helper is bound to this process, and this process to the
+            // signed helper it started.
+            infraternal_plugin_desktop::source::SourceBridge::new_verified(
                 runtime,
                 helper,
                 infraternal_plugin_api::channel::MAX_TERMINAL_STREAMS,
+                desktop_helper_check(),
             )
         };
         registry.register(Box::new(bridge))?;
@@ -752,35 +756,39 @@ fn retire_kernel_state(state: &std::path::Path) -> std::io::Result<Vec<&'static 
 pub use infraternal_plugin_remote::uninstall::decode_request as decode_uninstall_request;
 
 /// How the root agent starts and admits the console user's desktop helper
-/// (D203 C2, #146): the shim's `__desktop-user` placement entry, and a peer
-/// check that requires the helper's signing identifier from this agent's own
-/// signer. The helper resolves its capture app from the installed helper path.
-///
-/// An agent with no signing certificate (ad hoc or unsigned) has no signer to
-/// compare with. It still registers app windows, but every helper it starts
-/// is refused at admission, so nothing is ever trusted without a signature.
+/// (D203 C2, #146): the shim's `__desktop-user` placement entry, and the
+/// helper's code-signature check ([`desktop_helper_check`]). The helper
+/// resolves its capture app from the installed helper path.
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 fn desktop_console_user() -> infraternal_plugin_desktop::cross_user::CrossUser {
+    infraternal_plugin_desktop::cross_user::CrossUser::new(
+        std::sync::Arc::new(infraternal_shim::desktop_user::command),
+        desktop_helper_check(),
+    )
+}
+
+/// The desktop helper's code-signature check, for both a root and a rootless
+/// agent (#615): the peer's code, read by audit token, must be signed as
+/// `infraternal-desktop-helper` by this agent's own signer. An agent with no
+/// signing certificate refuses every helper, so an unsigned build has no app
+/// windows rather than trusting any peer.
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+fn desktop_helper_check() -> infraternal_plugin_desktop::cross_user::VerifyPeer {
     use infraternal_shim::code_identity::PeerRequirement;
     use std::sync::Arc;
-    let verify: infraternal_plugin_desktop::cross_user::VerifyPeer =
-        match PeerRequirement::for_identifier("infraternal-desktop-helper") {
-            Ok(requirement) => {
-                Arc::new(move |socket: std::os::fd::BorrowedFd<'_>| requirement.verify(&socket))
-            }
-            Err(error) => {
-                eprintln!(
-                    "Infraternal app windows: this infraternal agent has no signing certificate ({error}); its desktop helpers will be refused"
-                );
-                Arc::new(|_: std::os::fd::BorrowedFd<'_>| {
-                    Err(std::io::ErrorKind::PermissionDenied.into())
-                })
-            }
-        };
-    infraternal_plugin_desktop::cross_user::CrossUser::new(
-        Arc::new(infraternal_shim::desktop_user::command),
-        verify,
-    )
+    match PeerRequirement::for_identifier("infraternal-desktop-helper") {
+        Ok(requirement) => {
+            Arc::new(move |socket: std::os::fd::BorrowedFd<'_>| requirement.verify(&socket))
+        }
+        Err(error) => {
+            eprintln!(
+                "Infraternal app windows: this infraternal agent has no signing certificate ({error}); its desktop helpers will be refused"
+            );
+            Arc::new(|_: std::os::fd::BorrowedFd<'_>| {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            })
+        }
+    }
 }
 
 /// Names a private desktop runtime with room for source sockets under Darwin's 104-byte limit.

@@ -335,6 +335,11 @@ impl SourceBridge {
     /// Creates a disabled bridge. `runtime` is the base directory for helper
     /// sockets, `executable` is the helper binary, and `limit` caps prepared
     /// sessions (never more than the lane definition's maximum streams).
+    ///
+    /// Each helper is bound to this process and proves it with a one-time
+    /// token (#615); no code-signature check is made, so this is for test
+    /// fixtures and unsigned builds. A signed macOS agent uses
+    /// [`Self::new_verified`].
     #[must_use]
     pub fn new(runtime: PathBuf, executable: PathBuf, limit: usize) -> Self {
         Self::build(
@@ -342,6 +347,27 @@ impl SourceBridge {
                 runtime,
                 executable,
                 cross_user: None,
+                verify_helper: None,
+            },
+            limit,
+        )
+    }
+    /// A disabled same-user bridge that also checks each helper's code
+    /// signature with `verify` before reading its token (#615), as the root
+    /// path does for the console user's helper.
+    #[must_use]
+    pub fn new_verified(
+        runtime: PathBuf,
+        executable: PathBuf,
+        limit: usize,
+        verify: crate::cross_user::VerifyPeer,
+    ) -> Self {
+        Self::build(
+            Config {
+                runtime,
+                executable,
+                cross_user: None,
+                verify_helper: Some(verify),
             },
             limit,
         )
@@ -380,6 +406,7 @@ impl SourceBridge {
                 runtime,
                 executable,
                 cross_user: Some(cross_user),
+                verify_helper: None,
             },
             limit,
         )
