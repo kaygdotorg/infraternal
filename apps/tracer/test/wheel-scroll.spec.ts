@@ -109,6 +109,7 @@ for (const size of SIZES) {
       console.log(`SCROLL_END ${size.name} ${JSON.stringify({ canvasBefore: before, canvasAfter: await canvasState(page), pageTop: await pageTop(page), pageEnd: room })}`);
 
       // ---- sideways gestures over both the body and the header belong to the window --------------------------------------
+      // sleep: let the page-end gesture settle before starting a sideways gesture over the window
       await page.waitForTimeout(400);
       await page.mouse.wheel(300, 0);
       // sleep: let any wrongly started canvas move show itself; no event marks that something did not happen
@@ -187,6 +188,7 @@ test("desktop: with the canvas free, the page under the pointer scrolls and the 
       await page.keyboard.down("Alt");
       await page.mouse.wheel(0, 160);
       await page.keyboard.up("Alt");
+      // sleep: let the free-canvas camera spring settle after the modifier wheel
       await page.waitForTimeout(500);
       expect(await page.evaluate(() => document.querySelector<HTMLElement>(".cl-world")!.style.transform), "free canvas: Alt+wheel over bare canvas pans sideways").not.toBe(beforeModifier);
     await page.screenshot({ path: `${OUT}/desktop-free-pan.png` });
@@ -235,9 +237,9 @@ for (const size of SIZES) {
         if (size.touch) {
           const cdp = await context.newCDPSession(page);
           await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [at] });
-          // sleep: one touch move per frame, like a finger; there is no event to wait for
           for (let step = 1; step <= 8; step++) {
             await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: at.x, y: at.y - step * 18 }] });
+            // sleep: keep synthetic touch moves at a one-frame cadence
             await page.waitForTimeout(16);
           }
           await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });

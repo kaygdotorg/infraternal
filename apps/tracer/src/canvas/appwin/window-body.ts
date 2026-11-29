@@ -354,6 +354,7 @@ export class AppBinding implements SessionBinding {
     return release;
   }
 
+  /** Installs the app window's input handlers on its stage and records them so dispose can remove each listener. */
   private wireInput(): void {
     const s = this.stage;
     const on = <E extends keyof HTMLElementEventMap>(type: E, handler: (e: HTMLElementEventMap[E]) => void, options?: AddEventListenerOptions): void => {

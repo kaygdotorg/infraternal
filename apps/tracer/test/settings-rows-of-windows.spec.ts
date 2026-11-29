@@ -1058,6 +1058,7 @@ test("desktop: wheel input over a Settings window never moves the canvas", async
   const pill = await centreOf("s-terminal-typing", ".ui-window-pill");
   await page.mouse.move(pill.x, pill.y);
   await page.mouse.wheel(0, 200);
+  // sleep: let any camera spring settle after the header wheel; no event marks that the canvas stayed still
   await page.waitForTimeout(500);
   const next = await page.evaluate(windowBoxes);
   expect(movedTogether(scrolled, next, "a wheel over the header"), "the windows stayed in place").toBe(0);
@@ -1072,6 +1073,7 @@ test("desktop: wheel input over a Settings window never moves the canvas", async
   // sleep: wait beyond the router's gesture boundary so the next event starts a fresh gesture at the edge
   await page.waitForTimeout(200);
   await page.mouse.wheel(0, 120);
+  // sleep: let any wrongly started canvas spring show itself; no event marks that the camera stayed still
   await page.waitForTimeout(500);
   const end = await page.evaluate(windowBoxes);
   expect(movedTogether(atEndBefore, end, "scrolling at the pane's end"), "the canvas stayed still at the edge").toBe(0);
