@@ -159,7 +159,7 @@ mod tests {
     /// The fake source yields `ECONNABORTED` once, then the role end of a socket pair. The
     /// test keeps every role end it has not handed out, so a loop that gave up would leave
     /// the client end open forever. A served connection instead ends promptly, because the
-    /// relay refuses the junk that is not a TLS ClientHello.
+    /// relay refuses the junk that is not a TLS `ClientHello`.
     #[tokio::test]
     async fn a_transient_accept_error_does_not_end_the_entrance() {
         let mut ca = Authority::new();
