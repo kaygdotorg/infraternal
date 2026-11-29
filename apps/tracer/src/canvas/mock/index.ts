@@ -58,11 +58,19 @@ import { buildSettingsMapView } from "../settings-rows/model";
 import { rebuildSettingsView } from "../settings-rows/rebuild";
 import { onRoutesSource } from "../mesh/networks";
 import { createRowsDocs } from "../settings-rows/docs-adapter";
-import { loadPhoneContext } from "../toolbar/phone-context-loader";
+import type { loadPhoneContext } from "../toolbar/phone-context-loader";
 
 const CLOSE = '<path d="m7 7 10 10M17 7 7 17"/>';
 
-export interface MockupOptions { scene?: number; role?: Role }
+/** Controls the first scene and chrome of the test-double canvas. */
+export interface MockupOptions {
+  /** The numbered canvas scene to open. */
+  scene?: number;
+  /** The account role to keep across scene changes. */
+  role?: Role;
+  /** Shares the same phone toolbar loading path as the product. */
+  phoneContext?: ReturnType<typeof loadPhoneContext>;
+}
 export interface MockupController { dispose(): void }
 
 interface Scene { name: string; hint: string; enter(): void }
@@ -128,7 +136,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
     }
   }
 
-  const phoneContext = query.get("contextbar") === "1" ? await loadPhoneContext() : undefined;
+  const phoneContext = options.phoneContext ? await options.phoneContext : undefined;
   const canvas: CanvasController = createCanvas(core, {
     ...(phoneContext ? { phoneContext } : {}),
     float: true,
