@@ -15,6 +15,7 @@ import { COLUMN_GAP, drawnWidth } from "./geometry";
 import { columnEls, setColumnWidth } from "./column-els";
 import { bandHeights, copy, insertBand, insertSorted, locate, newRight, runOf, runsOf, settle, splitDown, splitRight, type Col, type ColIn, type Run, type Win } from "./grid";
 import { registerGroups } from "./groups-handle";
+import { createEdgeFade } from "../windows/edge-fade.on-demand";
 import type { Ctx, ViewRec } from "../context";
 import type { ColumnModel, WindowModel } from "../model/types";
 
@@ -424,9 +425,14 @@ function normalize(input: Col[], gap: number): Col[] {
       let crossed = false;
       for (let k = 0; k < j; k++) for (const v of c[k]!.wins) if (k + v.span > j) { crossed = true; v.span -= 1; }
       const gone = c[j]!;
-      const partner = gone.half !== undefined ? c.findIndex((x, k) => k !== j && x.half === gone.half) : -1;
-      // The width of a closed half goes back to its partner; a column that was crossed hands its width to a neighbour.
-      if (partner >= 0) c[partner]!.w += gone.w + gap;
+      const gonePair = topHalf(gone.half);
+      const partner = gonePair !== undefined ? c.findIndex((x, k) => k !== j && topHalf(x.half) === gonePair) : -1;
+      // The width of a closed half goes back to its partner (popping the matched pair from its stack); a column that was crossed hands its width to a neighbour.
+      if (partner >= 0) {
+        c[partner]!.w += gone.w + gap;
+        const remaining = popHalf(c[partner]!.half);
+        if (remaining) c[partner]!.half = remaining; else delete c[partner]!.half;
+      }
       else if (crossed && j > 0) c[j - 1]!.w += gone.w + gap;
       else if (crossed && j + 1 < c.length) c[j + 1]!.w += gone.w + gap;
       c.splice(j, 1);
@@ -452,6 +458,85 @@ function normalize(input: Col[], gap: number): Col[] {
 }
 
 
+/**
+ * Attaches the viewport edge-fade controller to `cx` once the on-demand chunk arrives, syncing any views already mounted
+ * and running an initial mask pass (#641, D188).
+ */
+export function mountEdgeFade(cx: Ctx): void {
+  if (cx.signal.aborted || cx.edgeFade) return;
+  const ef = createEdgeFade(cx);
+  cx.edgeFade = ef;
+  for (const c of cx.views.values()) ef.syncView(c);
+  const { cx: camX, cy: camY, z } = cx.camera.cam;
+  const vw = cx.viewport.clientWidth || innerWidth;
+  const vh = cx.viewport.clientHeight || innerHeight;
+  ef.update({ tx: vw / 2 - camX * z, ty: vh / 2 - camY * z, z, vw, vh });
+}
+
+/**
+ * Restores a split partner's width when one half of a plain-column split empties (#641). Matches the innermost pair on
+ * the `data-half` stack first, falling back to an adjacent un-resized half-width column after a page reload.
+ */
+export function reclaimHalf(cx: Ctx, c: ViewRec, colEl: HTMLElement): void {
+  const { metrics } = cx.state;
+  const allCols = columnEls(c.colsEl);
+  const colW = Number(colEl.dataset.w) || metrics.colW;
+  const pair = topHalf(colEl.dataset.half);
+  let partner = pair ? allCols.find((x) => topHalf(x.dataset.half) === pair && x !== colEl) ?? null : null;
+  if (!partner && !colEl.dataset.user && colW < metrics.colW * 0.75) {
+    const idx = allCols.indexOf(colEl);
+    for (const candidate of [allCols[idx - 1], allCols[idx + 1]]) {
+      if (!candidate || candidate.dataset.user) continue;
+      const cw = Number(candidate.dataset.w) || metrics.colW;
+      if (cw < metrics.colW * 0.75 && colW + COLUMN_GAP + cw <= metrics.colW + 4) { partner = candidate; break; }
+    }
+  }
+  if (!partner) return;
+  setColumnWidth(partner, (Number(partner.dataset.w) || metrics.colW) + COLUMN_GAP + colW, metrics);
+  const remaining = pair ? popHalf(partner.dataset.half) : undefined;
+  if (remaining) partner.dataset.half = remaining; else delete partner.dataset.half;
+}
+
+/** Returns the innermost (most recent) split-pair identifier from a column's split stack (#641). */
+function topHalf(stack: string | undefined): string | undefined {
+  if (!stack) return undefined;
+  const trimmed = stack.trim();
+  if (!trimmed) return undefined;
+  const at = trimmed.lastIndexOf(" ");
+  return at < 0 ? trimmed : trimmed.slice(at + 1);
+}
+
+/** Pops the innermost split-pair identifier from a column's split stack once its partner merges back (#641). */
+function popHalf(stack: string | undefined): string | undefined {
+  if (!stack) return undefined;
+  const trimmed = stack.trim();
+  const at = trimmed.lastIndexOf(" ");
+  return at < 0 ? undefined : trimmed.slice(0, at);
+}
+
+/**
+ * Carries surviving runtime split-pair stacks from `c` onto reconciled `columns` (#641): the canonical document stores
+ * column weights, not ephemeral pair ids, so without carrying them forward `applyCols` would wipe `data-half` after a
+ * split sync and closing one side would leave its partner stuck at half width.
+ */
+export function preserveHalf(c: ViewRec, columns: ColumnModel[]): void {
+  const priorHalf = new Map<string, string>();
+  for (const col of c.view.cols) if (col.half) priorHalf.set(col.id, col.half);
+  if (c.colsEl) for (const colEl of columnEls(c.colsEl)) if (colEl.dataset.id && colEl.dataset.half) priorHalf.set(colEl.dataset.id, colEl.dataset.half);
+  const pairCounts = new Map<string, number>();
+  for (const col of columns) {
+    const h = col.half ?? priorHalf.get(col.id);
+    if (!h) continue;
+    for (const id of h.trim().split(/\s+/)) if (id) pairCounts.set(id, (pairCounts.get(id) ?? 0) + 1);
+  }
+  const livePairs = new Set([...pairCounts.entries()].filter(([, n]) => n >= 2).map(([id]) => id));
+  for (const col of columns) {
+    const raw = col.half ?? priorHalf.get(col.id);
+    const kept = raw ? raw.trim().split(/\s+/).filter((id) => id && livePairs.has(id)).join(" ") : "";
+    if (kept) col.half = kept; else delete col.half;
+  }
+}
+
 /** The grouped layout's functions, as the caller sees them through `groupsLoaded()` / `loadGroups()`. */
-export const groups = { readColumns, arrange, applyCols, fromGrid, settle, runsOf, splitRight, splitDown, newRight, removeWin, landing, problems };
+export const groups = { readColumns, arrange, applyCols, fromGrid, settle, runsOf, splitRight, splitDown, newRight, removeWin, landing, problems, mountEdgeFade, reclaimHalf, preserveHalf };
 registerGroups(groups);
