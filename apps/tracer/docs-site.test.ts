@@ -78,11 +78,14 @@ test("every docs tree writes search.json, and every page of the site has the sea
 });
 
 test("/install serves the shell entry point and keeps the browser installer", async () => {
-  const { onRequestGet } = await import("../website/functions/install.js");
   const request = (path: string, accept: string) => ({
     request: new Request(`https://infraternal.com${path}`, { headers: { accept } }),
     next: () => new Response("Browser install page"),
   });
+  const route = new URL("../website/functions/install.js", import.meta.url);
+  const { onRequestGet } = await import(route.href) as {
+    onRequestGet(context: ReturnType<typeof request>): Response;
+  };
   const shell = onRequestGet(request("/install", "*/*"));
   expect(shell.status).toBe(307);
   expect(shell.headers.get("Location")).toBe("https://infraternal.com/install.sh");
