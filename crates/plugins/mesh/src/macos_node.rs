@@ -452,6 +452,10 @@ impl HostNet for MacHostNet {
     type OpenTunnel = OpenUtun;
     type Tunnel = MacUtun;
     type NetworkStatus = subnet::NetworkStatus;
+    /// Delivers incoming packets through the macOS utun.
+    type PacketTx = MacUtunTx;
+    /// Reads outgoing packets from the macOS utun.
+    type PacketRx = MacUtunRx;
 
     fn register(open: OpenUtun, filter: Arc<PacketFilter>) -> io::Result<MacUtun> {
         MacUtun::from_open(open, filter)
@@ -461,12 +465,8 @@ impl HostNet for MacHostNet {
         utun.name()
     }
 
-    fn sender(utun: &MacUtun) -> MacUtunTx {
-        utun.sender()
-    }
-
-    fn receiver(utun: &MacUtun) -> MacUtunRx {
-        utun.receiver()
+    fn packet_pair(utun: &MacUtun) -> io::Result<(MacUtunTx, MacUtunRx)> {
+        Ok((utun.sender(), utun.receiver()))
     }
 
     fn set_packet_mtu(utun: &MacUtun, mtu: u16) {
@@ -543,8 +543,13 @@ impl HostNet for MacHostNet {
         Ok(())
     }
 
-    fn configure_interface(utun: &MacUtun, config: Option<&Config>, mtu: u16) -> io::Result<()> {
-        configure_interface(utun, config, mtu)
+    /// Complete the existing synchronous macOS settings update on the worker.
+    fn configure_interface<'a>(
+        utun: &'a MacUtun,
+        config: Option<&'a Config>,
+        mtu: u16,
+    ) -> impl std::future::Future<Output = io::Result<()>> + Send + 'a {
+        std::future::ready(configure_interface(utun, config, mtu))
     }
 
     fn set_interface_mtu(utun: &MacUtun, mtu: u16) -> io::Result<()> {

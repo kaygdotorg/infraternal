@@ -1,4 +1,4 @@
-//! Admits D168 host links that arrive through the app listener's WebSocket [168,196], #291, #559.
+//! Admits host and device links through the app listener's WebSocket.
 //!
 //! `/remote/agent` upgrades to a WebSocket and then runs the server side of
 //! the leg-B mutual TLS session inside it, with the acceptor the QUIC and
@@ -9,7 +9,8 @@
 //! durable ledger admission as a TCP/TLS link, and the link runs as one.
 //!
 //! The recovery ALPN is not accepted here: certificate recovery uses the
-//! server's own port only.
+//! server's own port only. An enrolled device uses `/remote/device` and its
+//! separate authority ledger and link registry (#580).
 
 use crate::{
     enrollment::EnrollmentStore, remote_guard::AuthorityGuard, remote_runtime::RemoteHosts,
@@ -189,6 +190,7 @@ fn admission_phase<T>(phase: &'static str, result: io::Result<T>) -> io::Result<
 pub(crate) fn router(hosts: RemoteHosts, store: EnrollmentStore) -> Router {
     Router::new()
         .route("/remote/agent", get(upgrade))
+        .route("/remote/device", get(upgrade_device))
         .with_state(Api {
             hosts,
             store,
@@ -200,7 +202,26 @@ pub(crate) fn router(hosts: RemoteHosts, store: EnrollmentStore) -> Router {
 /// Accept the WebSocket upgrade by hand so the socket starts under a
 /// [`ProofBudget`]. The infraternal agent connects over HTTP/1.1 only, so
 /// this checks exactly the RFC 6455 opening handshake and answers 101.
-async fn upgrade(State(api): State<Api>, mut request: Request) -> Response {
+fn upgrade(State(api): State<Api>, request: Request) -> std::future::Ready<Response> {
+    std::future::ready(upgrade_carrier(api, request, AdmissionKind::Host))
+}
+
+/// Select the device-only ledger for this upgrade before accepting credentials.
+fn upgrade_device(State(api): State<Api>, request: Request) -> std::future::Ready<Response> {
+    std::future::ready(upgrade_carrier(api, request, AdmissionKind::Device))
+}
+
+/// Which ledger is allowed to authorize the authenticated carrier.
+#[derive(Clone, Copy)]
+enum AdmissionKind {
+    /// A regular infraternal agent.
+    Host,
+    /// A mobile device that can serve mesh control only.
+    Device,
+}
+
+/// Bound the unauthenticated upgrade work for either kind of dial.
+fn upgrade_carrier(api: Api, mut request: Request, kind: AdmissionKind) -> Response {
     let address = request
         .extensions()
         .get::<crate::runtime::ClientAddress>()
@@ -235,7 +256,13 @@ async fn upgrade(State(api): State<Api>, mut request: Request) -> Response {
         let (budgeted, lift) = ProofBudget::new(TokioIo::new(upgraded), PROOF_READ_BUDGET);
         let socket =
             WebSocketStream::from_raw_socket(budgeted, Role::Server, Some(carrier_config())).await;
-        let _ = admit(socket, lift, api, address, source, permit).await;
+        let device = matches!(kind, AdmissionKind::Device);
+        // The host path reports each admission phase itself; a device link's end is reported here.
+        if let Err(error) = admit(socket, lift, api, address, source, permit, kind).await
+            && device
+        {
+            eprintln!("Infraternal HTTPS link ended ({:?})", error.kind());
+        }
     });
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
@@ -299,6 +326,7 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     address: IpAddr,
     source: OwnedSemaphorePermit,
     permit: OwnedSemaphorePermit,
+    kind: AdmissionKind,
 ) -> io::Result<()> {
     // The acceptor current now, as on the TCP listener: a rotated leaf
     // applies from the next handshake (#559). Before the listeners start
@@ -308,6 +336,43 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         "mutual TLS",
         remote_tls::accept_over(WebSocketCarrier::new(socket).into_carrier(), &tls).await,
     )?;
+    if matches!(kind, AdmissionKind::Device) {
+        let links = api
+            .hosts
+            .device_links()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let authority =
+            match crate::remote_device_link::admit_within(&api.store, &connection.peer_fingerprint)
+                .await
+            {
+                Ok(authority) => authority,
+                Err(reason) => {
+                    crate::remote_device_link::send_stream_close(
+                        &connection.channel,
+                        reason.close_code(),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            };
+        let mesh = api
+            .hosts
+            .device_mesh_runtime()
+            .await
+            .filter(crate::plugins::PluginRuntime::device_mesh_available)
+            .map(|runtime| crate::remote_device_mesh::DeviceMeshContext { runtime, address });
+        lift.lift();
+        return crate::remote_device_link::serve_stream(
+            &connection.channel,
+            authority,
+            connection.peer_fingerprint,
+            api.store,
+            links,
+            (source, permit),
+            mesh,
+        )
+        .await;
+    }
     let ledger = ledger_lookup(AuthorityGuard::admit_transport(
         api.store.clone(),
         connection.peer_fingerprint,
