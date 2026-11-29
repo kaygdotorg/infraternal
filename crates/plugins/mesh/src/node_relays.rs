@@ -712,7 +712,7 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
                 open,
                 credentials: {
                     let credentials = credentials.clone();
-                    Arc::new(move || credentials().map(HostLeaf::credentials))
+                    Arc::new(move || credentials()?.credentials().try_into())
                 },
             });
         let source = credentials.clone();

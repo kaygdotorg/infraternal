@@ -14,7 +14,7 @@ engine = ["dep:bytes", "dep:foldhash", "dep:gotatun", "dep:nix", "dep:tokio", "d
 # Carries the same optional DNS fields as the mesh plugin.
 mesh-dns = ["dep:hickory-proto"]
 # Build relay paths and preserve the subsecond handshake counter they use.
-relay = ["engine", "dep:infraternal-plugin-relay", "dep:tracing", "dep:socket2", "infraternal-mesh/relay", "infraternal-plugin-relay/runtime"]
+relay = ["engine", "dep:infraternal-plugin-relay", "dep:tracing", "dep:socket2", "infraternal-mesh/relay", "infraternal-plugin-relay/client-runtime"]
 # Expose the node fixtures needed by the platform plugin's tests.
 test-support = ["infraternal-plugin-relay?/test-support"]
 

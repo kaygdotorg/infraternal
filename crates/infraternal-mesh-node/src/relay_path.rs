@@ -81,7 +81,7 @@ use infraternal_mesh::path_choice::{
 use infraternal_plugin_relay::{
     client::{Client, Notices},
     quinn, stream,
-    tls::Credentials,
+    tls::{ClientCredentials, Credentials},
     wire::{self, HostId, LinkId, Notice, Token},
 };
 use std::{
@@ -976,7 +976,7 @@ pub struct TcpFallback {
     /// Open the WebSocket on the enrolled server.
     pub open: stream::OpenCarrier,
     /// Load a fresh leaf and its deployment roots for the inner handshake.
-    pub credentials: Arc<dyn Fn() -> io::Result<Credentials> + Send + Sync>,
+    pub credentials: Arc<dyn Fn() -> io::Result<ClientCredentials> + Send + Sync>,
 }
 
 impl Shared {
@@ -2515,7 +2515,7 @@ async fn connect(
     let fallback = fallback?;
     let credentials = (fallback.credentials)().ok()?;
     let (client, notices) =
-        stream::Client::connect(&fallback.open, credentials, &spec.name, CONNECT)
+        stream::Client::connect_with_signer(&fallback.open, credentials, &spec.name, CONNECT)
             .await
             .ok()?;
     Some((Session::Tcp(client), SessionNotices::Tcp(notices)))
