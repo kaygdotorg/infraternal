@@ -74,7 +74,7 @@ async fn oversized_or_invalid_invitation_fails_before_local_state_is_created() {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "remote infraternal agent operation refused"
+            JoinRefusalReason::InvitationMismatch.plain_message()
         );
         assert!(!data.exists());
     }
@@ -1147,6 +1147,60 @@ fn environment_root_probe() {
         !accepted,
         "the OpenSSL environment path widened public HTTPS trust"
     );
+}
+
+/// #669: `verify_client_certificate` distinguishes future `notBefore` (client clock behind)
+/// and expired `notAfter` from chain mismatches, instead of collapsing them into a generic refusal.
+#[test]
+fn verify_client_certificate_classifies_clock_skew() {
+    let ca_key = PKey::generate_ed25519().unwrap();
+    let ca = environment_ca(&ca_key);
+    let leaf_key = PKey::generate_ed25519().unwrap();
+
+    let build_leaf = |not_before: i64, not_after: i64| {
+        let mut cert = X509::builder().unwrap();
+        cert.set_version(2).unwrap();
+        let mut subject = openssl::x509::X509NameBuilder::new().unwrap();
+        subject.append_entry_by_text("CN", "test-host").unwrap();
+        cert.set_subject_name(&subject.build()).unwrap();
+        cert.set_issuer_name(ca.subject_name()).unwrap();
+        cert.set_pubkey(&leaf_key).unwrap();
+        cert.set_not_before(&openssl::asn1::Asn1Time::from_unix(not_before).unwrap())
+            .unwrap();
+        cert.set_not_after(&openssl::asn1::Asn1Time::from_unix(not_after).unwrap())
+            .unwrap();
+        cert.append_extension(
+            openssl::x509::extension::ExtendedKeyUsage::new()
+                .client_auth()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        cert.sign(&ca_key, MessageDigest::null()).unwrap();
+        cert.build()
+    };
+
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    let future_leaf = build_leaf(now + 600, now + 604_800 + 600);
+    assert_eq!(
+        verify_client_certificate(&future_leaf, ca.clone()),
+        Err(JoinRefusalReason::CertificateNotYetValid)
+    );
+
+    let expired_leaf = build_leaf(now - 604_800 - 600, now - 600);
+    assert_eq!(
+        verify_client_certificate(&expired_leaf, ca.clone()),
+        Err(JoinRefusalReason::CertificateExpired)
+    );
+
+    let backdated_leaf = build_leaf(now - 300, now - 300 + 604_800);
+    assert_eq!(verify_client_certificate(&backdated_leaf, ca), Ok(()));
 }
 
 /// A `test-trust-anchor` build trusts the one extra CA a live test names, and nothing else (#355,

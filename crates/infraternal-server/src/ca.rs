@@ -22,6 +22,16 @@ use uuid::Uuid;
 /// Issuer primitive selected by the owner in D168.
 pub const CA_KEY_ALGORITHM: CaAlgorithm = CaAlgorithm::Ed25519;
 
+/// How far a newly issued or renewed host/device leaf's `notBefore` is backdated
+/// from server time: five minutes (#669).
+///
+/// A joining machine or iPhone whose wall clock trails the server by even a fraction
+/// of a second across a second boundary otherwise rejects its brand-new certificate
+/// with `CERT_NOT_YET_VALID` / `NotValidYet`. Backdating `notBefore` while keeping
+/// the exact 7-day (`604_800` s) validity window never extends `notAfter` beyond
+/// `now + 604_800` (D133).
+pub(crate) const HOST_CERT_BACKDATE: i64 = 300;
+
 /// The two issuer candidates proposed on #78; host keys stay Ed25519 in either case.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CaAlgorithm {
@@ -181,11 +191,38 @@ impl CertificateAuthority {
         csr: &ValidatedCsr,
         now: i64,
     ) -> Result<SignedCertificate, CaError> {
-        let end = now
-            .checked_add(604_800)
-            .filter(|_| now >= 0)
-            .ok_or(CaError)?;
-        let start_time = Asn1Time::from_unix(now).map_err(|_| CaError)?;
+        self.sign_host_with_backdate(host, csr, now, 0)
+    }
+
+    /// Issue a seven-day client-only identity with `notBefore` backdated by up to
+    /// `backdate` seconds from `now`, clamped to the issuer's own `notBefore` (#669).
+    ///
+    /// The leaf keeps an exact seven-day (`604_800` s) validity window from its
+    /// `notBefore`, so `notAfter` never exceeds `now + 604_800` and the certificate
+    /// is always valid at `now`.
+    /// # Errors
+    /// Refuses negative time/backdate, a leaf already expired at `now`, or an issuer
+    /// whose validity window does not cover the leaf.
+    pub(crate) fn sign_host_with_backdate(
+        &self,
+        host: Uuid,
+        csr: &ValidatedCsr,
+        now: i64,
+        backdate: i64,
+    ) -> Result<SignedCertificate, CaError> {
+        if now < 0 || backdate < 0 {
+            return Err(CaError);
+        }
+        let issuer_start = asn1_unix_seconds(self.0.issuer.not_before())?;
+        let start = now.saturating_sub(backdate).max(0).max(issuer_start);
+        if start > now {
+            return Err(CaError);
+        }
+        let end = start.checked_add(604_800).ok_or(CaError)?;
+        if end <= now {
+            return Err(CaError);
+        }
+        let start_time = Asn1Time::from_unix(start).map_err(|_| CaError)?;
         let end_time = Asn1Time::from_unix(end).map_err(|_| CaError)?;
         if self.0.issuer.not_before() > start_time || self.0.issuer.not_after() < end_time {
             return Err(CaError);
@@ -217,7 +254,7 @@ impl CertificateAuthority {
             fingerprint: Sha256::digest(&der).into(),
             issuer_fingerprint: Sha256::digest(&issuer_der).into(),
             public_key,
-            not_before: now,
+            not_before: start,
             not_after: end,
         };
         Ok(SignedCertificate { der, record })
@@ -471,6 +508,16 @@ impl CertificateAuthority {
         )?;
         Ok(builder.build())
     }
+}
+
+/// Convert an OpenSSL ASN.1 time to Unix seconds relative to the epoch.
+fn asn1_unix_seconds(time: &openssl::asn1::Asn1TimeRef) -> Result<i64, CaError> {
+    let epoch = Asn1Time::from_unix(0).map_err(|_| CaError)?;
+    let diff = epoch.diff(time).map_err(|_| CaError)?;
+    i64::from(diff.days)
+        .checked_mul(86_400)
+        .and_then(|days| days.checked_add(i64::from(diff.secs)))
+        .ok_or(CaError)
 }
 
 /// Signing tests, and the CA fixtures other modules' tests reuse.

@@ -230,8 +230,13 @@ fn generate_issuer(now: i64, end: i64) -> Result<(PKey<openssl::pkey::Private>, 
     issuer.set_subject_name(&subject).map_err(|_| CaError)?;
     issuer.set_issuer_name(&subject).map_err(|_| CaError)?;
     issuer.set_pubkey(&key).map_err(|_| CaError)?;
+    let issuer_start = now.saturating_sub(crate::ca::HOST_CERT_BACKDATE).max(0);
     issuer
-        .set_not_before(Asn1Time::from_unix(now).map_err(|_| CaError)?.as_ref())
+        .set_not_before(
+            Asn1Time::from_unix(issuer_start)
+                .map_err(|_| CaError)?
+                .as_ref(),
+        )
         .map_err(|_| CaError)?;
     issuer
         .set_not_after(Asn1Time::from_unix(end).map_err(|_| CaError)?.as_ref())
