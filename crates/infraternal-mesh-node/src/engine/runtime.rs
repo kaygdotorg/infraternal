@@ -2115,6 +2115,7 @@ mod relay_tests {
             noise::{Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter},
             packet::Packet,
         };
+        use std::time::Duration;
         use tokio::net::{UdpSocket, UnixDatagram as AsyncUnixDatagram};
 
         let peer_key = key(7);
