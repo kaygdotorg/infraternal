@@ -184,7 +184,8 @@ test("nothing approves by itself: loading, ticking and a cancelled passkey leave
   expect(mock.approvals()).toBe(0);
 });
 
-test("every machine needs its own passkey tap", async ({ page }) => {
+/** Sign a new owner up against the test double with a virtual passkey that counts its prompts. */
+async function signUpWithVirtualPasskey(page: Page): Promise<void> {
   const context = page.context();
   await context.request.post("/__mock/reset");
   const setup = await (await context.request.get("/__mock/setup-token")).json() as { setup_token: string };
@@ -216,6 +217,10 @@ test("every machine needs its own passkey tap", async ({ page }) => {
   await page.getByRole("button", { name: "Open infraternal" }).click();
   await expect(page.getByText("TEST DOUBLE")).toBeVisible();
 
+}
+
+test("every machine needs its own passkey tap", async ({ page }) => {
+  await signUpWithVirtualPasskey(page);
   const starts: Array<{ code: string; ceremony: string }> = [];
   const finishes: Array<{ code: string; ceremony: string }> = [];
   const requests: string[] = [];
@@ -448,5 +453,142 @@ for (const profile of [
       }
 
     });
+  });
+}
+
+/** A waiting phone as the server reviews it (#580). */
+const PHONE = { hostname: "iphone", mode: "device", match_words: ["unit", "shock", "unhappy"], account: "Fixture owner" };
+/** An entry of the waiting list: a 32-byte digest in unpadded base64url. */
+const ENTRY = "E".repeat(43);
+
+test("a phone is reviewed by its name, type, account and three words, from its link", async ({ page }) => {
+  const mock = await mockJoin(page, PHONE);
+  await page.goto(LINK);
+  await expect(page.getByRole("heading", { name: "Approve iphone?" })).toBeVisible();
+  await expect(page.getByRole("list", { name: "Match words" }).getByRole("listitem")).toHaveText(PHONE.match_words);
+  const facts = page.getByRole("list", { name: "Device to approve" });
+  await expect(facts.getByText("Phone or tablet", { exact: true })).toBeVisible();
+  await expect(facts.getByText("Fixture owner", { exact: true })).toBeVisible();
+  // A phone shows no code and no key, so the page asks for neither.
+  await expect(page.locator("#device-approval-code")).toHaveCount(0);
+  await expect(page.getByText("Machine key", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Back to infraternal" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Approve with passkey" })).toBeDisabled();
+  await page.getByText("The device shows the same words").click();
+  await page.getByRole("button", { name: "Approve with passkey" }).click();
+  await expect(page.getByRole("alert").filter({ hasText: "passkey prompt was cancelled" })).toBeVisible();
+  expect(mock.approvalStarts()).toBe(1);
+  expect(mock.approvals()).toBe(0);
+});
+
+test("a phone review without its three words or its account offers no approval", async ({ page }) => {
+  for (const bad of [{ match_words: ["unit", "shock"] }, { match_words: ["unit", "shock", "<b>"] }, { match_words: undefined }, { account: undefined }]) {
+    await mockJoin(page, { ...PHONE, ...bad });
+    await page.goto("about:blank");
+    await page.goto(LINK);
+    await expect(page.getByRole("heading", { name: "Can't add this machine" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Approve with passkey" })).toHaveCount(0);
+  }
+});
+
+test("a waiting-list entry is approved by one passkey tap and offers the way back", async ({ page }) => {
+  await signUpWithVirtualPasskey(page);
+  const bodies: Array<{ path: string; body: Record<string, unknown> }> = [];
+  await page.route("**/auth/device-inspect", async route => {
+    bodies.push({ path: "inspect", body: route.request().postDataJSON() as Record<string, unknown> });
+    await route.fulfill({ json: { kind: "join_machine", key_fingerprint: FINGERPRINT, ...PHONE } });
+  });
+  await page.route("**/auth/device-approve-start", async route => {
+    bodies.push({ path: "start", body: route.request().postDataJSON() as Record<string, unknown> });
+    const login = await route.fetch({ url: new URL("/auth/login-start", route.request().url()).href, postData: "{}" });
+    await route.fulfill({ json: { ...(await login.json() as object), ceremony: "approval" } });
+  });
+  await page.route("**/auth/device-approve-finish", async route => {
+    const { proof, ...body } = route.request().postDataJSON() as Record<string, unknown>;
+    expect(typeof proof).toBe("object");
+    bodies.push({ path: "finish", body });
+    await route.fulfill({ json: { ok: true } });
+  });
+  await page.goto("about:blank");
+  await page.goto(`/?mock=1#waiting=${ENTRY}`);
+  await expect(page.getByRole("heading", { name: "Approve iphone?" })).toBeVisible();
+  expect(await page.evaluate(() => location.hash)).toBe("");
+  await expect(page.getByRole("button", { name: "Back to infraternal" })).toBeVisible();
+  await page.getByText("The device shows the same words").click();
+  await page.getByRole("button", { name: "Approve with passkey" }).click();
+  await expect(page.getByRole("heading", { name: "Device approved" })).toBeVisible();
+  await expect(page.getByText("iphone connects by itself now.", { exact: true })).toBeVisible();
+  // The quiet action at the card's end leaves the same visible space under its text as above the mark.
+  const ends = await page.evaluate(() => {
+    const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+    const text = document.createRange();
+    text.selectNodeContents(document.querySelector("#device-approval-back")!);
+    return { top: rect(".auth-mark").top - rect(".auth-card").top, bottom: rect(".auth-card").bottom - text.getBoundingClientRect().bottom };
+  });
+  expect(Math.abs(ends.top - ends.bottom)).toBeLessThanOrEqual(3);
+  expect(bodies).toEqual([
+    { path: "inspect", body: { request: ENTRY } },
+    { path: "start", body: { request: ENTRY } },
+    { path: "finish", body: { request: ENTRY, ceremony: "approval" } },
+  ]);
+  const evidence = process.env.INFRATERAL_SIGNIN_EVIDENCE_DIR;
+  if (evidence) {
+    await mkdir(evidence, { recursive: true });
+    await page.screenshot({ path: join(evidence, "device-approved.png"), animations: "disabled" });
+  }
+  await page.getByRole("button", { name: "Back to infraternal" }).click();
+  await expect(page.getByText("TEST DOUBLE")).toBeVisible();
+});
+
+for (const profile of [
+  { name: "desktop", viewport: { width: 1440, height: 900 }, scale: 2, touch: false },
+  { name: "phone", viewport: { width: 393, height: 852 }, scale: 3, touch: true },
+  { name: "narrow", viewport: { width: 320, height: 700 }, scale: 2, touch: true },
+]) {
+  test.describe(`device approval layout, ${profile.name} ${profile.viewport.width}×${profile.viewport.height}`, () => {
+    test.use({ viewport: profile.viewport, deviceScaleFactor: profile.scale, hasTouch: profile.touch, isMobile: profile.touch });
+
+    for (const [label, hostname] of [["iphone", "iphone"], ["long", `ipad-${"studio".repeat(20)}`]] as const) {
+      test(`blocks share one left edge and nothing leaves the card (${label} name)`, async ({ page }) => {
+        await mockJoin(page, { ...PHONE, hostname, match_words: ["umbrella", "mountain", "discover"] });
+        await page.goto(`/#waiting=${ENTRY}`);
+        await expect(page.getByRole("heading", { name: `Approve ${hostname}?` })).toBeVisible();
+        const measured = await page.evaluate(() => {
+          const box = (selector: string) => {
+            const rect = document.querySelector<HTMLElement>(selector)!.getBoundingClientRect();
+            return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, centerY: rect.top + rect.height / 2 };
+          };
+          return {
+            blocks: ["#device-approval-title", ".auth-lede", ".auth-label", ".device-approval-words", ".device-approval-kv", ".auth-check", ".device-approval-note", "#device-approval-approve"].map(selector => ({ selector, ...box(selector) })),
+            words: [...document.querySelectorAll<HTMLElement>(".device-approval-words li")].map(word => { const rect = word.getBoundingClientRect(); return { left: rect.left, right: rect.right }; }),
+            field: box(".device-approval-words"),
+            tick: box("#device-approval-code-match"),
+            tickText: box(".auth-check span"),
+            card: box(".auth-card"),
+            scroll: document.documentElement.scrollWidth,
+          };
+        });
+        const edge = measured.blocks.find(block => block.selector === ".auth-label")!.left;
+        for (const block of measured.blocks) {
+          expect(Math.abs(block.left - edge), `${block.selector} left edge`).toBeLessThanOrEqual(0.5);
+          expect(block.right, `${block.selector} stays in the card`).toBeLessThanOrEqual(measured.card.right);
+        }
+        expect(measured.words).toHaveLength(3);
+        for (const word of measured.words) {
+          expect(word.left).toBeGreaterThanOrEqual(measured.field.left);
+          expect(word.right).toBeLessThanOrEqual(measured.field.right);
+        }
+        expect(Math.abs(measured.tick.centerY - measured.tickText.centerY)).toBeLessThanOrEqual(0.5);
+        expect(measured.scroll).toBeLessThanOrEqual(profile.viewport.width);
+        const evidence = process.env.INFRATERAL_SIGNIN_EVIDENCE_DIR;
+        if (evidence) {
+          await mkdir(evidence, { recursive: true });
+          for (const theme of ["dark", "light"] as const) {
+            await page.emulateMedia({ colorScheme: theme });
+            await page.screenshot({ path: join(evidence, `device-${label}-${profile.name}-${theme}.png`), animations: "disabled", fullPage: true });
+          }
+        }
+      });
+    }
   });
 }

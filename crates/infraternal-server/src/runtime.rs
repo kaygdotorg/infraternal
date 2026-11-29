@@ -1545,7 +1545,9 @@ fn browser_admission_token<'a>(
         | "/auth/security-settings"
         | "/auth/security-settings-update"
         | "/auth/api-list"
-        | "/auth/api-revoke" => BrowserSessionLane::Browser,
+        | "/auth/api-revoke"
+        // The signed-in page polls this while it is visible (#580).
+        | "/auth/device-waiting" => BrowserSessionLane::Browser,
         _ => return None,
     };
     auth::cookies::session(request.headers()).map(|cookie| (cookie.token, lane))
