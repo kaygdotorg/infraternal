@@ -7,25 +7,29 @@
  * The west edge holds the window's right edge: the free space on its left takes what the width gives up, and it cannot grow west past the
  * track's left edge (the windows above and below start there). The north edge works as everywhere: free space above, the bottom holds.
  */
-import type { ResizeFrame, ResizeStart } from "../../../../../packages/ui/src/window-resize";
+import type { ResizeEdge, ResizeFrame, ResizeStart } from "../../../../../packages/ui/src/window-resize";
 import { currentUiScale } from "../../../../../packages/ui/src/ui-scale";
 import type { Ctx, WinRec } from "../context";
 import { setColumnWidth } from "../layout/column-els";
 import { scrollerOf } from "../layout/columns";
-import { maxColumnWidth } from "../window-sizes";
+import { resizeMaxWidth } from "./resize-limit";
 
-export function rowsResize(cx: Ctx, rec: WinRec): { begin(colEl: HTMLElement): ResizeStart; apply(colEl: HTMLElement, f: ResizeFrame): void } {
+/** Creates the resize handlers for one window in a row group; the width limit is `resizeMaxWidth` (D195, phones also the screen). */
+export function rowsResize(cx: Ctx, rec: WinRec): { begin(colEl: HTMLElement, edge: ResizeEdge): ResizeStart; apply(colEl: HTMLElement, f: ResizeFrame): void } {
   const cam = cx.camera.cam;
   /** The free space left of the window when the gesture began. */
   let leftOrigin = 0;
   return {
-    begin(colEl) {
+    begin(colEl, edge) {
       // The windows of this column that still fill their track are pinned at the width they are drawn at, so the drag cannot move them.
       for (const n of colEl.querySelectorAll<HTMLElement>(":scope > .ui-window")) if (!n.style.width) n.style.width = `${n.offsetWidth}px`;
       const root = rec.card.root;
       leftOrigin = parseFloat(root.style.marginLeft) || 0;
       const top = (parseFloat(root.style.marginTop) || 0) * cam.z;
-      return { width: root.offsetWidth * cam.z, height: root.offsetHeight * cam.z, top, minWidth: 300 * currentUiScale() * cam.z, minHeight: 160 * currentUiScale() * cam.z, maxWidth: maxColumnWidth(cx.viewport.clientWidth) * cam.z, areaHeight: (scrollerOf(colEl).clientHeight - 28) * cam.z };
+      const width = root.offsetWidth * cam.z;
+      // D195's limit; on a phone also the screen edge on the dragged side (resize-limit.ts).
+      const maxWidth = resizeMaxWidth(cx, root, width, edge, cam.z);
+      return { width, height: root.offsetHeight * cam.z, top, minWidth: 300 * currentUiScale() * cam.z, minHeight: 160 * currentUiScale() * cam.z, maxWidth, areaHeight: (scrollerOf(colEl).clientHeight - 28) * cam.z };
     },
     apply(colEl, f) {
       const root = rec.card.root;

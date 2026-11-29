@@ -9,10 +9,11 @@
 //!
 //! A root infraternal agent starts its one-shot helpers as the console user
 //! ([`DesktopComponent::for_console_user`], D203 C2): through the shim's
-//! placement entry, with a cleared environment that carries only the capture
-//! app's path and the capture-callback timeout, and with the one-time token
-//! written to the helper's standard input. Root may signal that user's
-//! process group, so retirement is unchanged.
+//! placement entry, with a cleared environment carrying the capture-callback
+//! timeout, and with the one-time token written to the helper's standard input.
+//! The helper resolves the signed capture app beside its own installed
+//! executable, so TCC always sees the installed release bundle. Root may signal
+//! that user's process group, so retirement is unchanged.
 use crate::{cross_user::Launch, manifest::DESCRIPTOR};
 use infraternal_plugin_api::{
     ComponentPlugin, PluginDescriptor, PluginOperation, PluginState, PluginStatus,
@@ -40,6 +41,9 @@ pub struct DesktopComponent {
     companion_runtime: Option<PathBuf>,
     /// Set by a root agent: start the helper as the console user.
     console_user: Option<ConsoleLaunch>,
+    /// Set by a rootless agent: the one-time token for a launcher-bound helper
+    /// (`--launcher-peer`, #615), written to its standard input.
+    launcher_token: Option<[u8; 32]>,
 }
 /// What a root agent needs to start one helper as the console user.
 #[derive(Clone)]
@@ -50,8 +54,6 @@ struct ConsoleLaunch {
     uid: u32,
     /// The one-time token, written to the helper's standard input.
     token: [u8; 32],
-    /// The capture app's executable inside its signed bundle.
-    companion: PathBuf,
 }
 impl DesktopComponent {
     /// A long-running component: the helper serves connections until disabled.
@@ -66,6 +68,7 @@ impl DesktopComponent {
             once: false,
             companion_runtime: None,
             console_user: None,
+            launcher_token: None,
         }
     }
     /// A trusted per-source executable exits after its one owned IPC client.
@@ -84,6 +87,15 @@ impl DesktopComponent {
         self.companion_runtime = Some(runtime);
         self
     }
+    /// Start the helper bound to this process (a rootless agent, #615). The
+    /// helper is told `--launcher-peer`: it reads `token` from standard input,
+    /// admits only this process (its parent) as its client, and sends the
+    /// token first. A helper started with no peer policy refuses to run.
+    #[must_use]
+    pub fn for_launcher(mut self, token: [u8; 32]) -> Self {
+        self.launcher_token = Some(token);
+        self
+    }
     /// Start the helper as the console user `uid` (a root agent, D203 C2).
     /// The helper is told `--daemon-peer`: it reads `token` from standard
     /// input, admits only root as its client, and sends the token first.
@@ -99,7 +111,6 @@ impl DesktopComponent {
             launch: cross.launch.clone(),
             uid,
             token,
-            companion: cross.companion.clone(),
         });
         self
     }
@@ -145,6 +156,7 @@ impl ComponentPlugin for DesktopComponent {
         let once = self.once;
         let companion_runtime = self.companion_runtime.clone();
         let console_user = self.console_user.clone();
+        let launcher_token = self.launcher_token;
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 #[cfg(not(target_os = "macos"))]
@@ -165,19 +177,23 @@ impl ComponentPlugin for DesktopComponent {
                         retire(child)?;
                     }
                     guard.take();
-                    let mut command = match &console_user {
-                        Some(console) => {
-                            let mut command = (console.launch)(console.uid)
-                                .map_err(|_| "Desktop helper could not start.")?;
-                            command
-                                .arg(&executable)
-                                .env("INFRATERNAL_DESKTOP_COMPANION", &console.companion)
-                                // Set here so the helper never re-executes
-                                // itself to add it (helper.rs main).
-                                .env("SCREENCAPTUREKIT_COMPLETION_TIMEOUT_SECS", "3");
-                            command
+                    let mut command = if let Some(console) = &console_user {
+                        let mut command = (console.launch)(console.uid)
+                            .map_err(|_| "Desktop helper could not start.")?;
+                        command
+                            .arg(&executable)
+                            // Set here so the helper never re-executes
+                            // itself to add it (helper.rs main).
+                            .env("SCREENCAPTUREKIT_COMPLETION_TIMEOUT_SECS", "3");
+                        command
+                    } else {
+                        let mut command = Command::new(&executable);
+                        // Only the macOS helper reads it; a constant test keeps
+                        // `mut` used on every platform without a cfg'd statement.
+                        if cfg!(target_os = "macos") {
+                            command.env("SCREENCAPTUREKIT_COMPLETION_TIMEOUT_SECS", "3");
                         }
-                        None => Command::new(executable),
+                        command
                     };
                     command.arg(runtime);
                     if once {
@@ -186,12 +202,22 @@ impl ComponentPlugin for DesktopComponent {
                     if let Some(runtime) = companion_runtime {
                         command.arg("--companion-runtime").arg(runtime);
                     }
-                    if console_user.is_some() {
-                        command.arg("--daemon-peer");
-                    }
+                    // Every helper is told who may use it, with a token on its
+                    // standard input; with neither policy it would not start.
+                    let token = match (&console_user, launcher_token) {
+                        (Some(console), _) => {
+                            command.arg("--daemon-peer");
+                            Some(console.token)
+                        }
+                        (None, Some(token)) => {
+                            command.arg("--launcher-peer");
+                            Some(token)
+                        }
+                        (None, None) => None,
+                    };
                     let mut child = command
                         .process_group(0)
-                        .stdin(if console_user.is_some() {
+                        .stdin(if token.is_some() {
                             Stdio::piped()
                         } else {
                             Stdio::null()
@@ -200,11 +226,11 @@ impl ComponentPlugin for DesktopComponent {
                         .stderr(Stdio::null())
                         .spawn()
                         .map_err(|_| "Desktop helper could not start.")?;
-                    if let Some(console) = &console_user {
+                    if let Some(token) = token {
                         // 32 bytes fit any pipe buffer, so this never blocks;
                         // closing the pipe tells the helper the token is whole.
                         let written = child.stdin.take().ok_or(()).and_then(|mut input| {
-                            std::io::Write::write_all(&mut input, &console.token).map_err(|_| ())
+                            std::io::Write::write_all(&mut input, &token).map_err(|_| ())
                         });
                         if written.is_err() {
                             retire(&mut child)?;
