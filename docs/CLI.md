@@ -10,11 +10,13 @@ safety notes.
 ## Human and JSON output
 
 Commands lead with the answer and show details in short aligned blocks.
-Follow-up actions appear as bullets. UTF-8 terminals can draw table borders
-and frame related details. Redirected output uses plain separators.
-Colour is off when `NO_COLOR` is set to a nonempty value. Width comes from
-the terminal, then `$COLUMNS`, then 80, with a maximum of 100 columns. Long
-URLs and other unbroken values stay copyable. Failures go to standard error.
+Follow-up actions start with `→` on capable terminals and `->` in plain output.
+UTF-8 terminals can draw table borders and frame related details. Piped output
+uses plain ASCII and keeps the same words and values. `NO_COLOR` disables color
+and Unicode marks. Width comes from the terminal, then `$COLUMNS`, then 80,
+with a maximum of 100 columns. Long URLs and other unbroken values stay
+copyable. Failures go to standard error. See
+[`docs/design/CLI-STYLE.md`](design/CLI-STYLE.md) for the full terminal rules.
 
 Every command, including hidden internal ones, accepts `--json`. JSON is one
 compact line per result on standard output, also for failures and usage
