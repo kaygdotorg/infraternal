@@ -947,6 +947,15 @@ mod tests {
         }
     }
     /// An in-memory node channel whose identity, refusals and replies a test controls.
+    /// Which Publish control protocol the test receiver speaks.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PublishReceiver {
+        /// A current receiver understands the separate role action.
+        Current,
+        /// A previous release recognizes only the old mesh snapshot format.
+        Previous,
+    }
+
     struct Channel {
         server: bool,
         legacy_host_facts: bool,
@@ -998,7 +1007,7 @@ mod tests {
         /// Wake a test after the next independent assignment action.
         publish_received: tokio::sync::Semaphore,
         /// Enforce the strict pre-Publish exposure shape.
-        strict_before_publish: bool,
+        publish_receiver: PublishReceiver,
     }
     impl Channel {
         fn new() -> Arc<Self> {
@@ -1042,7 +1051,7 @@ mod tests {
                 side_port: Mutex::new(None),
                 publish_actions: Mutex::new(Vec::new()),
                 publish_received: tokio::sync::Semaphore::new(0),
-                strict_before_publish: false,
+                publish_receiver: PublishReceiver::Current,
             })
         }
         /// A test channel that presents the candidate key and advertises rotation support.
@@ -1257,7 +1266,7 @@ mod tests {
                     assert!(!self.frames.lock().unwrap().is_empty());
                     self.publish_actions.lock().unwrap().push(parsed.assigned);
                     self.publish_received.add_permits(1);
-                    if self.strict_before_publish {
+                    if self.publish_receiver == PublishReceiver::Previous {
                         return Err(infraternal_plugin_api::node_channel::CALL_REFUSED);
                     }
                     return Ok(br#"{"accepted":true}"#.to_vec());
@@ -1284,7 +1293,7 @@ mod tests {
                             .is_none()
                     );
                 }
-                if self.strict_before_publish {
+                if self.publish_receiver == PublishReceiver::Previous {
                     #[derive(serde::Deserialize)]
                     #[serde(deny_unknown_fields)]
                     #[allow(dead_code)]
@@ -1401,7 +1410,7 @@ mod tests {
         let service = service().await;
         let store = service.dataplane();
         let mut channel = Channel::new();
-        Arc::get_mut(&mut channel).unwrap().strict_before_publish = true;
+        Arc::get_mut(&mut channel).unwrap().publish_receiver = PublishReceiver::Previous;
         let (node, _) = store
             .attach(channel.id(), PublicKey([2; 32]), None, false)
             .await
