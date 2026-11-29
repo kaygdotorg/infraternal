@@ -1013,8 +1013,14 @@ fn print_approval(
         String::new()
     };
     let link = present::hyperlink_urls(link, options.hyperlinks);
+    let waiting = present::next_steps(
+        &["Waiting for approval".to_owned()],
+        0,
+        options.usable_width(),
+        options.terminal,
+    );
     let out = format!(
-        "Open this link to approve the machine with your passkey.\n{link}\n\n{codes}\n{qr}Waiting for approval.\n"
+        "Open this link to approve the machine with your passkey.\n{link}\n\n{codes}\n{qr}\n{waiting}"
     );
     let write = |stream: &mut dyn Write| {
         stream
