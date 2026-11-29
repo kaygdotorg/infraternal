@@ -91,7 +91,7 @@ main() {
       exit 1
     done
   }
-  require_tools awk cat cmp curl mktemp rm ssh-keygen tr uname wc
+  require_tools awk cat cmp curl fold mktemp rm sed ssh-keygen tr uname wc
 
   # Only a bare host and optional port may reach curl, the CLI or terminal output.
   # HTTP is only for the installer test mirror on IPv4 loopback.
@@ -227,32 +227,38 @@ EOF
     exit 1
   fi
 
-  # 2. Extract and validate the candidate version from the pointer JSON.
-  version="$(awk '
-    { raw = raw $0 "\n" }
-    END {
-      sub(/^[ \t\r\n]+/, "", raw)
-      if (substr(raw, 1, 1) != "{") exit 1
-      count = 0
-      rest = raw
-      while (match(rest, /"version"[ \t\r\n]*:[ \t\r\n]*"[^"]*"/)) {
-        count++
-        tok = substr(rest, RSTART, RLENGTH)
-        sub(/^"version"[ \t\r\n]*:[ \t\r\n]*"/, "", tok)
-        sub(/"$/, "", tok)
-        ver = tok
-        rest = substr(rest, RSTART + RLENGTH)
+  # Read one plain ASCII string field. Every value used here is also validated
+  # before use. The Worker writes the signature and version in one object.
+  pointer_field() {
+    awk -v field="$1" '
+      { raw = raw $0 "\n" }
+      END {
+        sub(/^[ \t\r\n]+/, "", raw)
+        if (substr(raw, 1, 1) != "{") exit 1
+        start = "\"" field "\"[ \t\r\n]*:[ \t\r\n]*\""
+        pattern = start "[A-Za-z0-9._+/=-]*\""
+        count = 0
+        while (match(raw, pattern)) {
+          count++
+          value = substr(raw, RSTART, RLENGTH)
+          sub("^" start, "", value)
+          sub(/"$/, "", value)
+          raw = substr(raw, RSTART + RLENGTH)
+        }
+        if (count != 1) exit 1
+        print value
       }
-      if (count != 1) exit 1
-      print ver
-    }
-  ' "$staging/pointer.json")" || {
+    ' "$staging/pointer.json"
+  }
+
+  # 2. Check the signed channel selection before downloading its manifest.
+  version="$(pointer_field version)" || {
     printf 'invalid release pointer\n' >&2
     exit 1
   }
 
   if [ "$channel" = "stable" ]; then
-    printf '%s\n' "$version" | awk '/^[0-9]+\.[0-9]+\.[0-9]+$/ { ok = 1 } END { exit(ok ? 0 : 1) }' || {
+    printf '%s\n' "$version" | awk 'length($0) <= 64 && /^[0-9]+\.[0-9]+\.[0-9]+$/ { ok = 1 } END { exit(ok ? 0 : 1) }' || {
       printf 'release pointer belongs to another channel\n' >&2
       exit 1
     }
@@ -261,6 +267,52 @@ EOF
       printf 'release pointer belongs to another channel\n' >&2
       exit 1
     }
+  fi
+
+  verify_pointer() {
+    [ "$(pointer_field channel)" = "$channel" ] || return 1
+    signature="$(pointer_field channel_signature)" || return 1
+    printf '%s\n' "$signature" | awk 'length($0) >= 80 && length($0) <= 512 && /^[A-Za-z0-9+/]+=?=?$/ { ok = 1 } END { exit(!ok) }' || return 1
+    {
+      printf '%s\n' '-----BEGIN SSH SIGNATURE-----'
+      printf '%s\n' "$signature" | fold -w 70
+      printf '%s\n' '-----END SSH SIGNATURE-----'
+    } > "$staging/pointer.sig"
+    sed 's/namespaces="infraternal-release"/namespaces="infraternal-channel"/' \
+      "$staging/allowed_signers" > "$staging/channel_signers"
+    printf '%s\n%s\n' "$channel" "$version" | ssh-keygen -Y verify \
+      -f "$staging/channel_signers" -I release@infraternal.com -n infraternal-channel \
+      -s "$staging/pointer.sig" >/dev/null 2>&1
+  }
+  if ! verify_pointer; then
+    printf 'channel pointer signature could not be verified\n' >&2
+    exit 1
+  fi
+
+  # These are floors for fresh installs. Keep integer comparison exact even
+  # for a stable version component with more digits than awk can represent.
+  meets_floor() {
+    if [ "$channel" = "edge" ]; then
+      printf '%s\n' "$version" | awk '$0 >= "edge-20261129T000000Z" { ok = 1 } END { exit(!ok) }'
+    else
+      printf '%s\n' "$version" | awk -v minimum=0.1.0 '
+        {
+          split($0, got, /\./)
+          split(minimum, want, /\./)
+          for (i = 1; i <= 3; i++) {
+            sub(/^0+/, "", got[i])
+            sub(/^0+/, "", want[i])
+            if (length(got[i]) != length(want[i])) exit(length(got[i]) < length(want[i]))
+            if (got[i] != want[i]) exit(("v" got[i]) < ("v" want[i]))
+          }
+          exit 0
+        }
+      '
+    fi
+  }
+  if ! meets_floor; then
+    printf 'release pointer is older than the minimum supported version\n' >&2
+    exit 1
   fi
 
   # 3. Fetch signed metadata and verify the OpenSSH signature.

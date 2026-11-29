@@ -1,5 +1,8 @@
 /** Tests the owner-authored channel Worker with an in-memory bucket and ephemeral in-memory signing key [224,226]. */
 import { expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import worker from "../../apps/release-signer/src/index.js";
 const enc = new TextEncoder();
 /** The complete set of human-readable notices covered by every new signature. */
@@ -19,7 +22,33 @@ const licenseNotices=[
 ];
 // The Worker runtime supplies this method; the local stand-in compares digests only.
 Object.defineProperty(crypto.subtle,"timingSafeEqual", { value: (a: Uint8Array,b: Uint8Array) => a.length===b.length && a.every((v,i)=>v===b[i]) });
-function object(bytes: Uint8Array) { return { arrayBuffer:async()=>bytes.buffer,text:async()=>new TextDecoder().decode(bytes) }; }
+/** Carry a distinct tag for each fixture body so a conditional put can detect a change. */
+function object(bytes: Uint8Array) {
+ return {
+  arrayBuffer: async () => bytes.buffer,
+  text: async () => new TextDecoder().decode(bytes),
+  httpEtag: `"${Buffer.from(bytes).toString("base64")}"`,
+ };
+}
+/** Verify the actual Worker bytes with the same OpenSSH verifier as the installer. */
+function checkPointer(pointer: { version: string; channel: string; channel_signature: string }, publicKey: string) {
+ const directory = mkdtempSync(join(tmpdir(), "signed-pointer-"));
+ try {
+  const signer = join(directory, "allowed_signers");
+  const signature = join(directory, "pointer.sig");
+  writeFileSync(signer, `release@infraternal.com namespaces="infraternal-channel" ${publicKey}\n`);
+  const body = pointer.channel_signature.match(/.{1,70}/g)?.join("\n");
+  expect(body).toBeDefined();
+  writeFileSync(signature, `-----BEGIN SSH SIGNATURE-----\n${body}\n-----END SSH SIGNATURE-----\n`);
+  const check = Bun.spawnSync([
+   "ssh-keygen", "-Y", "verify", "-f", signer, "-I", "release@infraternal.com",
+   "-n", "infraternal-channel", "-s", signature,
+  ], { stdin: enc.encode(`${pointer.channel}\n${pointer.version}\n`), stdout: "pipe", stderr: "pipe" });
+  expect(check.exitCode).toBe(0);
+ } finally {
+  rmSync(directory, { recursive: true, force: true });
+ }
+}
 /** Builds the in-memory release bucket and signing key used by these tests. */
 async function fixture(version: string) {
  const pair=await crypto.subtle.generateKey({name:"Ed25519"},true,["sign","verify"]);
@@ -38,7 +67,23 @@ async function fixture(version: string) {
  }
  store.set(`releases/${version}/MACOS-BUILD`, enc.encode(`source ${"a".repeat(40)}\nversion ${version}\nnotarization Accepted\n`));
  const env={ CALLER_TOKEN:"fixture",SIGNING_KEY:`-----BEGIN PRIVATE KEY-----\n${Buffer.from(der).toString("base64")}\n-----END PRIVATE KEY-----`,PUBLIC_KEY:`ssh-ed25519 ${Buffer.from(blob).toString("base64")}`,
- BUILDS:{head:async(name:string)=>store.has(name),get:async(name:string)=>store.has(name)?object(store.get(name)!):null,list:async({prefix}:{prefix:string})=>({objects:[...store.keys()].filter(k=>k.startsWith(prefix)).map(key=>({key})),truncated:false}),put:async(name:string,body:string)=>{store.set(name,enc.encode(body));}} };
+ BUILDS: {
+  head: async (name: string) => store.has(name),
+  get: async (name: string) => store.has(name) ? object(store.get(name)!) : null,
+  list: async ({ prefix }: { prefix: string }) => ({
+   objects: [...store.keys()].filter((key) => key.startsWith(prefix)).map((key) => ({ key })),
+   truncated: false,
+  }),
+  async put(name: string, body: string, options?: { onlyIf?: Headers }) {
+   const before = store.get(name);
+   const expected = options?.onlyIf?.get("If-Match");
+   if (expected && (!before || object(before).httpEtag !== expected)) return null;
+   if (before && options?.onlyIf?.get("If-None-Match") === "*") return null;
+   const bytes = enc.encode(body);
+   store.set(name, bytes);
+   return object(bytes);
+  },
+ } };
  for (const name of licenseNotices) store.set("releases/" + version + "/" + name,enc.encode("license fixture: " + name));
  return {env,store};
 }
@@ -50,6 +95,7 @@ for(const [version,channel] of [["0.1.0","stable"],["edge-20261011T071500Z","edg
   const entry=await response.json();expect(entry.channel).toBe(channel);expect(entry.version).toBe(version);
   const pointer=JSON.parse(new TextDecoder().decode(store.get(`releases/channels/${channel}.json`)));
   expect(pointer).toEqual(entry);
+  checkPointer(pointer, env.PUBLIC_KEY);
   expect(store.has(`releases/${version}/SHA256SUMS.sig`)).toBe(true);
   const sums=new TextDecoder().decode(store.get(`releases/${version}/SHA256SUMS`));
   for (const arch of ["x86_64", "aarch64"]) {
@@ -80,15 +126,17 @@ test("leaves the old channel pointer in place when the Mac bundle or receipt is 
  for (const missing of [true, false]) {
   const { env, store } = await fixture(version);
   const pointer = "releases/channels/edge.json";
-  store.set(pointer, enc.encode("previous release"));
+  const previous = JSON.stringify({ version: "edge-20261010T071500Z", channel: "edge" });
+  store.set(pointer, enc.encode(previous));
   if (missing) store.delete(`releases/${version}/infraternal-macos-arm64.zip`);
   else store.set(`releases/${version}/MACOS-BUILD`, enc.encode("notarization Invalid\n"));
   const response = await worker.fetch(new Request("http://127.0.0.1/sign", {
    method: "POST", headers: { authorization: "Bearer fixture" }, body: JSON.stringify({ version }),
   }), env);
   expect(response.status).toBe(409);
+  expect(await response.text()).toContain(missing ? "missing required payloads" : "no matching notarized macOS receipt");
   expect(store.has(`releases/${version}/SHA256SUMS.sig`)).toBe(false);
-  expect(new TextDecoder().decode(store.get(pointer))).toBe("previous release");
+  expect(new TextDecoder().decode(store.get(pointer))).toBe(previous);
  }
 });
 test("refuses versions outside stable and UTC edge forms before bucket work",async()=>{
@@ -115,6 +163,44 @@ test("only accepts the Bearer scheme and compares fixed-width digests for any to
   expect(digest).toHaveBeenCalledTimes(2);
  } finally {
   digest.mockRestore();
+ }
+});
+
+test("refuses to sign a version older than the channel head", async () => {
+ for (const [version, head, channel] of [
+  ["0.9.0", "0.10.0", "stable"],
+  ["edge-20261128T090000Z", "edge-20261129T000000Z", "edge"],
+ ]) {
+  const { env, store } = await fixture(version!);
+  const pointer = `releases/channels/${channel}.json`;
+  const current = JSON.stringify({ version: head, channel });
+  store.set(pointer, enc.encode(current));
+  const response = await worker.fetch(request("/sign", { version }), env);
+  expect(response.status).toBe(409);
+  expect(new TextDecoder().decode(store.get(pointer))).toBe(current);
+  expect(store.has(`releases/${version}/SHA256SUMS.sig`)).toBe(false);
+ }
+});
+
+test("requires a separate owner credential and records an authorised rollback", async () => {
+ const version = "0.9.0";
+ const { env, store } = await fixture(version);
+ const ownerEnv = { ...env, ROLLBACK_TOKEN: "test-owner-rollback" };
+ expect((await worker.fetch(request("/sign", { version }), ownerEnv)).status).toBe(200);
+ const pointer = "releases/channels/stable.json";
+ store.set(pointer, enc.encode(JSON.stringify({ version: "0.10.0", channel: "stable" })));
+ const rollback = { version, reason: "Release health check failed" };
+ const index = store.get("releases/index.json");
+ expect((await worker.fetch(request("/rollback", rollback), ownerEnv)).status).toBe(401);
+ const audit = spyOn(console, "warn").mockImplementation(() => {});
+ try {
+  const response = await worker.fetch(request("/rollback", rollback, "Bearer test-owner-rollback"), ownerEnv);
+  expect(response.status).toBe(200);
+  expect(JSON.parse(new TextDecoder().decode(store.get(pointer))).version).toBe(version);
+  expect(store.get("releases/index.json")).toBe(index);
+  expect(audit).toHaveBeenCalled();
+ } finally {
+  audit.mockRestore();
  }
 });
 

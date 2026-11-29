@@ -30,7 +30,7 @@ const sha256 = (text: string): string => createHash("sha256").update(text).diges
 /** Generates an ephemeral Ed25519 keypair using `ssh-keygen` and signs a release manifest. */
 async function createFixture(dir: string): Promise<{
   allowedSignersLine: string;
-  sign(sumsPath: string): Promise<string>;
+  sign(path: string, namespace?: string): Promise<string>;
 }> {
   const keyPath = join(dir, "release_key");
   execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", keyPath], { stdio: "pipe" });
@@ -38,11 +38,11 @@ async function createFixture(dir: string): Promise<{
   const allowedSignersLine = `release@infraternal.com namespaces="infraternal-release" ${pub[0]} ${pub[1]} fixture-key`;
   return {
     allowedSignersLine,
-    async sign(sumsPath: string): Promise<string> {
-      execFileSync("ssh-keygen", ["-q", "-Y", "sign", "-f", keyPath, "-n", "infraternal-release", sumsPath], {
+    async sign(path: string, namespace = "infraternal-release"): Promise<string> {
+      execFileSync("ssh-keygen", ["-q", "-Y", "sign", "-f", keyPath, "-n", namespace, path], {
         stdio: "pipe",
       });
-      return readFile(`${sumsPath}.sig`, "utf8");
+      return readFile(`${path}.sig`, "utf8");
     },
   };
 }
@@ -102,7 +102,7 @@ test("install.sh resolves stable/edge pointers, verifies signatures and checksum
     await writeFile(testScript, replaced, { mode: 0o755 });
 
     const stableVersion = "1.4.0";
-    const edgeVersion = "edge-20261125T050000Z";
+    const edgeVersion = "edge-20261129T050000Z";
     const binaryPayload = "#!/bin/sh\necho infraternal-test-binary\n";
 
     /** Builds signed release files on disk and returns a pathname-to-body map. */
@@ -112,8 +112,12 @@ test("install.sh resolves stable/edge pointers, verifies signatures and checksum
       const sumsPath = join(dir, `${version}.SHA256SUMS`);
       await writeFile(sumsPath, sumsText);
       const sigText = await fixture.sign(sumsPath);
+      const pointerPath = join(dir, `${version}.pointer`);
+      await writeFile(pointerPath, `${channel}\n${version}\n`);
+      const signature = await fixture.sign(pointerPath, "infraternal-channel");
+      const channel_signature = signature.trim().split("\n").slice(1, -1).join("");
       return new Map<string, string>([
-        [`/releases/channels/${channel}.json`, JSON.stringify({ version, channel })],
+        [`/releases/channels/${channel}.json`, JSON.stringify({ version, channel, channel_signature })],
         [`/releases/${version}/SHA256SUMS`, sumsText],
         [`/releases/${version}/SHA256SUMS.sig`, sigText],
         [`/releases/${version}/VERSION`, versionText],
@@ -207,6 +211,33 @@ test("install.sh resolves stable/edge pointers, verifies signatures and checksum
       expect(atomicRes.code).toBe(0);
       expect(await readFile(atomicOut, "utf8")).toBe(binaryPayload);
       expect(await readdir(atomicDir)).toEqual(["infraternal"]);
+
+      // The manifest alone cannot authorize an unsigned or edited channel pointer.
+      files = await makeRelease(stableVersion, "stable");
+      const pointer = files.get("/releases/channels/stable.json")!;
+      const signedPointer = JSON.parse(pointer);
+      for (const channel_signature of [undefined, "A" + signedPointer.channel_signature.slice(1)]) {
+        files.set("/releases/channels/stable.json", JSON.stringify({ ...signedPointer, channel_signature }));
+        requested.length = 0;
+        const out = join(dir, "out-refused-pointer");
+        const result = await runInstall(testScript, ["--output", out], origin);
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toContain("channel pointer signature");
+        expect(requested).toEqual(["/releases/channels/stable.json"]);
+        await expect(stat(out)).rejects.toThrow();
+      }
+
+      // A complete, correctly signed old release is still below the installer floor.
+      for (const [version, channel] of [["0.0.9", "stable"], ["edge-20261128T235959Z", "edge"]] as const) {
+        files = await makeRelease(version, channel);
+        requested.length = 0;
+        const out = join(dir, "out-below-floor");
+        const result = await runInstall(testScript, ["--channel", channel, "--output", out], origin);
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toContain("older than the minimum");
+        expect(requested).toEqual([`/releases/channels/${channel}.json`]);
+        await expect(stat(out)).rejects.toThrow();
+      }
     } finally {
       server.stop(true);
     }

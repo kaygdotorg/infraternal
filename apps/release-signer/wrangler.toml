@@ -13,5 +13,6 @@ bucket_name = "infraternal-builds"
 # Set in the dashboard or with `wrangler secret put` — never in this file:
 #   SIGNING_KEY  (secret)  Ed25519 private key, PKCS#8 PEM, exported from 1Password
 #   CALLER_TOKEN (secret)  shared with the release pipeline
+#   ROLLBACK_TOKEN (secret, optional)  a separate owner-only token for channel rollback
 #   PUBLIC_KEY   (text)    the signing key's "ssh-ed25519 AAAA…" line
 #   NOTIFY_URL   (text, optional)

@@ -31,12 +31,15 @@
  * Errors name the problem (format, mismatch, storage) but never key material.
  *
  * Bindings: BUILDS (R2 bucket). Secrets: SIGNING_KEY, CALLER_TOKEN.
+ * Optional owner-only secret: ROLLBACK_TOKEN, for POST /rollback {version, reason}.
  * Variables: PUBLIC_KEY (the "ssh-ed25519 AAAA…" line of the signing key).
  * Optional variable: NOTIFY_URL.
  */
 
 /** SSH signature namespace; a verifier must pass the same `-n` value or the signature is rejected. */
 const NAMESPACE = "infraternal-release";
+/** Keep a channel selection signature separate from a release manifest signature. */
+const CHANNEL_NAMESPACE = "infraternal-channel";
 /** Accepted version strings. Stable: x.y.z. Edge: edge-YYYYMMDDTHHMMSSZ (UTC; sorts by time as text). */
 const VERSION_RE = /^(?:[0-9]+\.[0-9]+\.[0-9]+|edge-[0-9]{8}T[0-9]{6}Z)$/;
 /** The release channel ("edge" or "stable") a validated version string belongs to. */
@@ -80,13 +83,21 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/pubkey") return text(env.PUBLIC_KEY ?? "");
-    if (request.method !== "POST" || url.pathname !== "/sign") return text("not found", 404);
-    if (!(await authorised(request, env.CALLER_TOKEN))) return text("unauthorised", 401);
+    const rollback = url.pathname === "/rollback";
+    if (request.method !== "POST" || (!rollback && url.pathname !== "/sign")) return text("not found", 404);
+    const token = rollback ? env.ROLLBACK_TOKEN : env.CALLER_TOKEN;
+    if ((rollback && token === env.CALLER_TOKEN) || !(await authorised(request, token))) {
+      return text("unauthorised", 401);
+    }
     let body;
     try { body = await request.json(); } catch { return text("bad request", 400); }
     const version = String(body?.version ?? "");
-    if (!VERSION_RE.test(version)) return text("bad version", 400);
-    try { return json(await signRelease(env, version)); }
+    if (version.length > 64 || !VERSION_RE.test(version)) return text("bad version", 400);
+    const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+    if (rollback && (!reason || reason.length > 240 || /[\u0000-\u001f\u007f]/.test(reason))) {
+      return text("rollback needs a short reason", 400);
+    }
+    try { return json(rollback ? await rollbackRelease(env, version, reason) : await signRelease(env, version)); }
     catch (e) {
       if (e instanceof Refusal) return text(e.message, 409);
       if (e instanceof KeyProblem) return text(`signing key: ${e.message}`, 500);
@@ -124,6 +135,9 @@ async function authorised(request, want) {
 async function signRelease(env, version) {
   const prefix = `releases/${version}/`;
   if (await env.BUILDS.head(`${prefix}SHA256SUMS.sig`)) throw new Refusal("already signed");
+  const channel = channelOf(version);
+  const current = await readChannel(env.BUILDS, channel);
+  checkChannelMove(current, version, false);
   const index = await readIndex(env);
   checkSigningRate(index.entries);
 
@@ -157,17 +171,89 @@ async function signRelease(env, version) {
     const obj = await env.BUILDS.get(prefix + name);
     sums += `${hex(await digest(await obj.arrayBuffer()))}  ${name}\n`;
   }
-  const signature = await sshsig(key, publicBlob(env.PUBLIC_KEY), enc.encode(sums));
+  const pub = publicBlob(env.PUBLIC_KEY);
+  const signature = await sshsig(key, pub, enc.encode(sums));
   await env.BUILDS.put(`${prefix}SHA256SUMS`, sums, { httpMetadata: { contentType: "text/plain" } });
   await env.BUILDS.put(`${prefix}SHA256SUMS.sig`, signature, { httpMetadata: { contentType: "text/plain" } });
 
-  const entry = { version, channel: channelOf(version), files: names, sums_sha256: hex(await digest(enc.encode(sums))), signed_at: new Date().toISOString() };
+  const entry = { version, channel, files: names, sums_sha256: hex(await digest(enc.encode(sums))), signed_at: new Date().toISOString() };
+  const pointer = await signedPointer(key, pub, entry);
   await appendIndex(env, index, entry);
-  await env.BUILDS.put(`releases/channels/${entry.channel}.json`, JSON.stringify(entry, null, 2), { httpMetadata: { contentType: "application/json" } });
+  await moveChannel(env.BUILDS, current, pointer, false);
   if (env.NOTIFY_URL) {
     try { await fetch(env.NOTIFY_URL, { method: "POST", body: `infraternal ${version} signed (${names.length} files)` }); } catch { /* notification is best effort */ }
   }
-  return entry;
+  return pointer;
+}
+
+/** Sign the canonical channel and version. Store the signature in the same JSON object. */
+async function signedPointer(key, pub, entry) {
+  const message = enc.encode(`${entry.channel}\n${entry.version}\n`);
+  const signature = await sshsig(key, pub, message, CHANNEL_NAMESPACE);
+  const channel_signature = signature.trimEnd().split("\n").slice(1, -1).join("");
+  return { ...entry, channel_signature };
+}
+
+/** Compare valid versions of the same channel, using integer order for stable components. */
+function compareVersions(left, right) {
+  if (channelOf(left) === "edge") return left < right ? -1 : left > right ? 1 : 0;
+  const a = left.split(".");
+  const b = right.split(".");
+  for (let i = 0; i < 3; i++) {
+    const difference = BigInt(a[i]) - BigInt(b[i]);
+    if (difference !== 0n) return difference < 0n ? -1 : 1;
+  }
+  return 0;
+}
+
+/** Read the existing channel and its storage tag. A damaged pointer cannot authorize a move. */
+async function readChannel(bucket, channel) {
+  const obj = await bucket.get(`releases/channels/${channel}.json`);
+  if (!obj) return {};
+  let entry;
+  try { entry = JSON.parse(await obj.text()); } catch { throw new Refusal("invalid channel pointer"); }
+  if (entry?.channel !== channel || typeof entry.version !== "string" || entry.version.length > 64 ||
+      !VERSION_RE.test(entry.version) || channelOf(entry.version) !== channel) {
+    throw new Refusal("invalid channel pointer");
+  }
+  return { version: entry.version, etag: obj.httpEtag };
+}
+
+/** The pipeline moves forward. Only an explicit owner rollback can move back. */
+function checkChannelMove(current, version, rollback) {
+  const order = current.version ? compareVersions(version, current.version) : 1;
+  if (rollback && order >= 0) throw new Refusal("rollback target must be older than the channel pointer");
+  if (!rollback && order <= 0) throw new Refusal("version must be newer than the channel pointer");
+}
+
+/** Advance or roll back one channel only if its pointer still matches the checked version. */
+async function moveChannel(bucket, current, entry, rollback) {
+  const path = `releases/channels/${entry.channel}.json`;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    checkChannelMove(current, entry.version, rollback);
+    const result = await putJson(bucket, path, entry, current.etag);
+    if (result !== null) return current.version;
+    // A rollback request names one current transition. It never overrides a concurrent move.
+    if (rollback) break;
+    current = await readChannel(bucket, entry.channel);
+  }
+  throw new Refusal("channel pointer changed during publication");
+}
+
+/** Point a channel at an already signed release and record who authorised the move and why. */
+async function rollbackRelease(env, version, reason) {
+  const channel = channelOf(version);
+  const current = await readChannel(env.BUILDS, channel);
+  checkChannelMove(current, version, true);
+  const index = await readIndex(env);
+  const entry = index.entries.find((candidate) => candidate.version === version && candidate.channel === channel);
+  if (!entry || !(await env.BUILDS.head(`releases/${version}/SHA256SUMS.sig`))) {
+    throw new Refusal("rollback target is not a published release");
+  }
+  const pointer = await signedPointer(await signingKey(env), publicBlob(env.PUBLIC_KEY), entry);
+  const from = await moveChannel(env.BUILDS, current, pointer, true);
+  console.warn("release channel rollback", { channel, from, to: version, reason, actor: "owner" });
+  return pointer;
 }
 
 /** The public release list and its storage tag, empty before the first release. */
@@ -228,12 +314,12 @@ async function signingKey(env) {
  * @param message the bytes being signed (the SHA256SUMS text)
  * @returns the `-----BEGIN SSH SIGNATURE-----` text that `ssh-keygen -Y verify` reads
  */
-async function sshsig(key, pub, message) {
+async function sshsig(key, pub, message, namespace = NAMESPACE) {
   const h = new Uint8Array(await crypto.subtle.digest("SHA-512", message));
-  const signed = concat(enc.encode("SSHSIG"), str(enc.encode(NAMESPACE)), str(new Uint8Array(0)), str(enc.encode("sha512")), str(h));
+  const signed = concat(enc.encode("SSHSIG"), str(enc.encode(namespace)), str(new Uint8Array(0)), str(enc.encode("sha512")), str(h));
   const raw = new Uint8Array(await crypto.subtle.sign("Ed25519", key, signed));
   const sigBlob = concat(str(enc.encode("ssh-ed25519")), str(raw));
-  const blob = concat(enc.encode("SSHSIG"), u32(1), str(pub), str(enc.encode(NAMESPACE)), str(new Uint8Array(0)), str(enc.encode("sha512")), str(sigBlob));
+  const blob = concat(enc.encode("SSHSIG"), u32(1), str(pub), str(enc.encode(namespace)), str(new Uint8Array(0)), str(enc.encode("sha512")), str(sigBlob));
   const b64 = btoa(String.fromCharCode(...blob)).replace(/(.{70})/g, "$1\n").replace(/\n$/, "");
   return `-----BEGIN SSH SIGNATURE-----\n${b64}\n-----END SSH SIGNATURE-----\n`;
 }

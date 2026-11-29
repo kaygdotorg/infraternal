@@ -9,13 +9,23 @@ payloads, without a `server` command), the initial-shell
 `infraternal-{x86_64,aarch64}-session-musl` images, the x86_64 server image
 `infraternal` (the only file a server's updater stages, J1134), the web app `infraternal-web.tar` (#211 S6), `VERSION`, `SHA256SUMS`, `SHA256SUMS.sig`, `releases/index.json`, and `releases/channels/<channel>.json`.
 The release-signer Worker hashes R2 objects itself, signs the manifest and adds
-the index entry and channel pointer. The pipeline never holds the signing private key [224]. The signed `VERSION`
+the index entry and signed channel pointer. The pipeline never holds the signing private key [224]. The signed `VERSION`
 file contains the build version followed by a newline. The channel comes from
 that signed version, never from a separate unsigned metadata field. `infraternal
 --version` shows the version and channel. Both the downloader
 and public verification compare it with the requested version: the signature
 on SHA256SUMS alone does not authenticate the URL and cannot prevent replay
 of a valid older release under another version path.
+
+The install script checks the channel pointer before it fetches the release
+manifest. The Worker signs the channel name and version, each followed by a
+newline, in the `infraternal-channel` OpenSSH namespace. It embeds the
+signature in the same JSON object as the version. Both fields must match
+the installer's requested channel and the signed version. The script
+requires stable `0.1.0` or later, or edge `edge-20261129T000000Z` or later.
+That floor rejects releases older than the install path. It still allows
+a previously signed pointer above the floor. Deploy the new script only
+after the signer has written a signed pointer for the channel.
 
 Build on Linux with the pinned Rust toolchain and both musl targets installed:
 
@@ -190,6 +200,22 @@ bundle, asks the Worker to sign, downloads the manifest, signature and payloads,
 and verifies the signature and all hashes before reporting success. Interrupted
 publication leaves an immutable partial release; investigate it rather than
 repeating uploads over existing objects.
+
+The Worker signs a new release only if its version is newer than the current
+pointer. It uses conditional R2 writes for the index and the pointer so
+concurrent requests cannot lose an index entry or move a channel backward.
+A race can leave signed objects without a channel move. Check the index
+and the pointer before you retry a failed publication.
+
+For a release rollback, the owner first verifies the target with
+`scripts/release/verify VERSION`. The owner then sends
+`POST /rollback` to the signer with a JSON body containing `version` and
+a short `reason`. Use `Authorization: Bearer …` with the owner-only
+`ROLLBACK_TOKEN` secret. Keep it distinct from the runner's `CALLER_TOKEN`.
+The Worker requires an older release in the same channel and an existing
+signature. It signs the new pointer and logs the previous version, target
+version and reason. The public release index stays intact.
+The installer's built-in floor still applies after a rollback.
 
 Admission and uploads work like this:
 
