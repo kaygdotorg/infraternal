@@ -204,8 +204,14 @@ final class ReconnectBackoff: @unchecked Sendable {
     /// Whether an attempt now could not reach anything.
     var isOffline: Bool { lock.withLock { offline } }
 
-    /// Holds attempts back until `reset` reports a usable path.
-    func suspend() { lock.withLock { offline = true } }
+    /// Holds attempts back until `reset` reports a usable path. An attempt already
+    /// begun was made on the path that has gone.
+    func suspend() {
+        lock.withLock {
+            offline = true
+            path += 1
+        }
+    }
 
     /// Marks the start of an attempt. Pass the result to `failed` or `moved`.
     func begin() -> Int { lock.withLock { path } }
@@ -317,15 +323,15 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
     }
 
     /// When the preferred interface changes or becomes usable again, closes the
-    /// connection and lets its replacement start at once. Without a usable path,
-    /// replacements wait.
+    /// connection and lets its replacement start at once. When no path is usable,
+    /// closes the connection, live or still opening, and replacements wait.
     func pathChanged(to path: Underlay) {
         let stale: Connection? = lock.withLock {
             let old = previous
             previous = path
             guard path.isUsable else {
                 backoff.suspend()
-                return nil
+                return current
             }
             guard let old, old != path else { return nil }
             backoff.reset()

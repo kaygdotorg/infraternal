@@ -664,6 +664,43 @@ func anUnansweredClearAsksForAReset() async {
     report.expect(await eventually { asked.value == 1 }, "no reset was asked for")
 }
 
+/// Losing the network while a replacement waits for its policy closes it at once
+/// (J1409 P2).
+func losingTheNetworkClosesAnOpeningConnection() async {
+    let fixture = KeeperFixture { _, _ in FakeConnection(ready: false) }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(await eventually { fixture.opened.value.count == 1 }, "no replacement was opened")
+    fixture.keeper.pathChanged(to: offline)
+    report.expect(
+        await eventually { fixture.opened.value.first?.closed.value == true },
+        "the connection on the lost path stayed open"
+    )
+    // sleep: another attempt would start well within this.
+    try? await Task.sleep(for: .milliseconds(100))
+    report.expect(fixture.opens.value == 1, "an attempt was made without a path")
+    running.cancel()
+    _ = await running.value
+}
+
+/// Losing the network while a connection is being opened discards that connection.
+func losingTheNetworkDuringOpenDiscardsTheConnection() async {
+    let fixture = KeeperFixture { _, fixture in
+        fixture.keeper.pathChanged(to: offline)
+        return FakeConnection(ready: false)
+    }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.first.close()
+    report.expect(
+        await eventually { fixture.opened.value.first?.closed.value == true },
+        "the connection opened on the lost path stayed open"
+    )
+    running.cancel()
+    _ = await running.value
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -676,6 +713,8 @@ let tests: [(String, () async -> Void)] = [
     ("a stale reason is not shown", aStaleReasonIsNotShown),
     ("a stop waits for a session that retired itself", aStopWaitsForASessionThatRetiredItself),
     ("a stop answers waiting clears", aStopAnswersWaitingClears),
+    ("losing the network closes an opening connection", losingTheNetworkClosesAnOpeningConnection),
+    ("losing the network during open discards the connection", losingTheNetworkDuringOpenDiscardsTheConnection),
     ("an unanswered clear asks for a reset", anUnansweredClearAsksForAReset),
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
     ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),
