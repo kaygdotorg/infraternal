@@ -66,6 +66,39 @@ struct Underlay: Equatable {
     let interface: String?
 }
 
+/// Track which physical path the relay has already seen in this provider run.
+struct RelayUnderlayState {
+    /// The last report sent to the relay.
+    private var current: Underlay?
+    /// The relay stays paused while the system suspends this provider.
+    private var sleeping = false
+
+    /// Send changes while awake. A repeated report cannot restart the relay.
+    mutating func observe(_ path: Underlay) -> Bool? {
+        guard !sleeping, current != path else { return nil }
+        current = path
+        return path.isUsable
+    }
+
+    /// Forget a stopped run's path and sleep state before the provider starts again.
+    mutating func reset() {
+        self = Self()
+    }
+
+    /// Ignore physical path reports until the system wakes the provider.
+    mutating func suspend() {
+        current = nil
+        sleeping = true
+    }
+
+    /// Report the current path on wake, even if the interface stayed the same.
+    mutating func resume(on path: Underlay?) -> Bool? {
+        reset()
+        guard let path else { return nil }
+        return observe(path)
+    }
+}
+
 /// One binary message transport, as the ciphertext bridge sees it.
 protocol MessageSocket: AnyObject {
     /// The next binary message, or nil for a message of any other kind.

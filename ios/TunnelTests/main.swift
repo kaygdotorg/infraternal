@@ -1381,8 +1381,23 @@ func peerFactsKeepTheirUnits() async {
     report.expect(direct.trafficSummary.contains("148\u{00a0}B"), "show small byte counts exactly")
 }
 
+/// A provider stopped in its sleep callback starts with a fresh relay path.
+func aRestartedRelayAcceptsItsFirstPath() async {
+    var relay = RelayUnderlayState()
+    report.expect(relay.observe(wifi) == true, "send the first usable path")
+    report.expect(relay.observe(wifi) == nil, "ignore repeated notifications")
+    relay.suspend()
+    report.expect(relay.observe(cellular) == nil, "keep the relay paused during sleep")
+    relay.reset()
+    report.expect(relay.observe(wifi) == true, "restart without waiting for an old wake callback")
+    relay.suspend()
+    report.expect(relay.resume(on: wifi) == true, "tell the relay to recheck the same path on wake")
+    report.expect(relay.observe(offline) == false, "pause on loss of the physical path")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
+    ("a restarted relay accepts its first path", aRestartedRelayAcceptsItsFirstPath),
     ("peer facts keep their units", peerFactsKeepTheirUnits),
     ("diagnostics reports the idle interval", diagnosticsReportsTheIdleInterval),
     ("diagnostics rejects stale counters", diagnosticsRejectsStaleCounters),

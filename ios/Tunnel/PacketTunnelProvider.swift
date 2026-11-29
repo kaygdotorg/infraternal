@@ -47,10 +47,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var reconnect: Task<Void, Never>?
     /// Watches the default network so a usable replacement need not wait for a keepalive timeout.
     private var pathMonitor: NWPathMonitor?
-    /// Deduplicate path reports so a repeated monitor event cannot restart the relay.
-    private var relayUnderlay: Underlay?
-    /// The system suspended the provider's relay until it wakes.
-    private var relaySleeping = false
+    /// Relay path and sleep state for this provider run.
+    private var relayUnderlay = RelayUnderlayState()
     /// The readable device label sent to the server for owner approval.
     private var hostname = "iPhone"
 #if INFRATERNAL_RELAY_DIAGNOSTICS
@@ -73,6 +71,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.profile = profile
             stopping = false
             enrolled = nil
+            relayUnderlay.reset()
         }
         let forget = (options?["forget"] as? NSNumber)?.boolValue ?? false
         let join = (options?["join"] as? NSNumber)?.boolValue ?? false
@@ -523,10 +522,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             keeper?.pathChanged(to: underlay)
             guard let self, let mesh else { return }
             self.sessionLock.withLock {
-                guard self.meshSession === mesh, !self.relaySleeping,
-                      self.relayUnderlay != underlay else { return }
-                self.relayUnderlay = underlay
-                mesh.setRelayUnderlay(available: underlay.isUsable)
+                guard self.meshSession === mesh,
+                      let available = self.relayUnderlay.observe(underlay) else { return }
+                mesh.setRelayUnderlay(available: available)
             }
         }
         pathMonitor = monitor
@@ -537,14 +535,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func stopWatchingUnderlay() {
         pathMonitor?.cancel()
         pathMonitor = nil
-        relayUnderlay = nil
+        relayUnderlay.reset()
     }
 
     /// End relay dials and sockets while the system suspends the provider.
     override func sleep(completionHandler: @escaping () -> Void) {
         sessionLock.withLock {
-            relaySleeping = true
-            relayUnderlay = nil
+            relayUnderlay.suspend()
             meshSession?.setRelayUnderlay(available: false)
         }
         completionHandler()
@@ -553,11 +550,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Recheck the physical network after sleep even when the interface stayed the same.
     override func wake() {
         sessionLock.withLock {
-            relaySleeping = false
-            if let path = pathMonitor?.currentPath {
-                let underlay = Underlay(path)
-                relayUnderlay = underlay
-                meshSession?.setRelayUnderlay(available: underlay.isUsable)
+            let path = pathMonitor.map { Underlay($0.currentPath) }
+            if let available = relayUnderlay.resume(on: path) {
+                meshSession?.setRelayUnderlay(available: available)
             }
         }
     }
