@@ -3,11 +3,9 @@
  * numbers come from, never in how the facts are named. Plain wording (#112): "Connection delay", not "round trip"; the
  * technical name is a subtitle on the row. A value that is not known is left out, never shown as a dash or "unknown".
  */
-import { hostPlatformFromOs, type HostPlatform } from "../../../../../packages/ui/src/host-icons";
+import { hostPlatformFromOs, hostPlatformName, type HostPlatform } from "../../../../../packages/ui/src/host-icons";
 import { ICON } from "../views/icons";
 import type { DetailsFacts, HostFactsSnapshot, MeshProtectionSnapshot } from "./details-source";
-
-const OS_NAME: Record<HostPlatform, string> = { ubuntu: "Ubuntu", debian: "Debian", redhat: "Red Hat", proxmox: "Proxmox", nixos: "NixOS", apple: "macOS", unknown: "" };
 
 const ICON_HOST = ICON.host;
 const ICON_CONNECTION = '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>';
@@ -72,7 +70,7 @@ export function detailsFacts(input: DetailsInput): DetailsFacts {
   // before the facts arrive. Title, mark and subtitle must agree with the System row.
   const platform = facts ? hostPlatformFromOs(facts.os) : host.os;
   const os = platform && platform !== "unknown" ? platform : undefined;
-  const osName = (platform ? OS_NAME[platform] : "") || (facts ? facts.os : "");
+  const osName = hostPlatformName(platform) || (facts ? facts.os : "");
   // D126: the default facts always show, under titled sections (no "More" control, TASTE). The rest are cheap but
   // technical, so only the device-local extended switch adds them (D156: opt-in for the noisier facts). A fact the
   // host did not report has an empty value and the popover omits the row.

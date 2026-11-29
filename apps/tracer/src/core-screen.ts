@@ -284,6 +284,8 @@ export interface PaletteEntry {
   title?: string;
   /** A line of text under the label with the matched words highlighted (`marks` are `[start, end)` offsets into `text`). */
   snippet?: { text: string; marks: [number, number][] };
+  /** Places the hint on its own left-aligned line beneath the label so distinguishing metadata never truncates (#628). */
+  detail?: boolean;
 }
 
 /** The name of a modifier key on this platform: Option is the Mac key, Alt the PC one (Control is the same word everywhere). */
@@ -771,7 +773,10 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
           text.append(head, line);
           result.classList.add("has-snippet");
           result.append(icon, text);
-        } else result.append(icon, label, hint);
+        } else {
+          if (entry.detail) result.classList.add("has-detail");
+          result.append(icon, label, hint);
+        }
         rowCache.set(entry, result);
       }
       result.setAttribute("aria-selected", String(index === selected));
