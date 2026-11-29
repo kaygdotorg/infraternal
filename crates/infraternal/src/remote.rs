@@ -6,7 +6,9 @@ use infraternal_agent::{
     remote_client::{self, RemoteIdentity},
     remote_tls::Identity,
 };
-use infraternal_plugin_remote::enrollment::{JoinInvitation, JoinRequest, JoinResponse, Mode};
+use infraternal_plugin_remote::enrollment::{
+    JOIN_REASON_HEADER, JoinInvitation, JoinRefusalReason, JoinRequest, JoinResponse, Mode,
+};
 use openssl::{
     hash::MessageDigest,
     pkey::PKey,
@@ -155,6 +157,8 @@ const PENDING_JOIN_KEY: &str = "join-key.pk8";
 pub(crate) enum Failure {
     /// The invitation or the answer was not accepted; the reason is deliberately not detailed.
     Refused,
+    /// A join refusal carrying a stable, content-free reason code from the server or local checks (#669).
+    JoinRefused(JoinRefusalReason),
     /// The server's name could not be resolved.
     Dns(&'static str),
     /// The server could not be reached.
@@ -191,6 +195,7 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Refused => "remote infraternal agent operation refused",
+            Self::JoinRefused(reason) => reason.plain_message(),
             Self::Dns(sentence) => sentence,
             Self::Connect => "The infraternal agent on this host cannot reach the server over HTTPS. Allow outbound TCP 443 to the server's public origin, then try again.",
             Self::Tls => "The infraternal agent on this host could not verify the server's HTTPS certificate. Check the public certificate chain and server name, then try again.",
@@ -226,6 +231,11 @@ impl Failure {
 /// The plain, detail-free refusal: the reason is deliberately not reported.
 fn refused() -> io::Error {
     Failure::Refused.error(io::ErrorKind::PermissionDenied)
+}
+
+/// A join refusal carrying a stable, content-free reason code (#669).
+fn join_refused(reason: JoinRefusalReason) -> io::Error {
+    Failure::JoinRefused(reason).error(io::ErrorKind::PermissionDenied)
 }
 
 /// The refusal for a file or directory that is not private to its owner.
@@ -301,15 +311,16 @@ async fn join_with_key_inner(
     admit: impl FnOnce(uuid::Uuid, u32) -> io::Result<()>,
 ) -> io::Result<()> {
     if input.len() > 8192 {
-        return Err(refused());
+        return Err(join_refused(JoinRefusalReason::InvitationMismatch));
     }
     if key_pkcs8.is_some_and(|bytes| bytes.is_empty() || bytes.len() > 4096) {
-        return Err(refused());
+        return Err(join_refused(JoinRefusalReason::HandoffInvalid));
     }
-    let invitation: JoinInvitation = serde_json::from_slice(input).map_err(|_| refused())?;
+    let invitation: JoinInvitation = serde_json::from_slice(input)
+        .map_err(|_| join_refused(JoinRefusalReason::InvitationMismatch))?;
     let (public_origin, server_name) = invitation_origin(&invitation)?;
     if !invitation.public_origin.is_empty() && join_origin(url)? != public_origin {
-        return Err(refused());
+        return Err(join_refused(JoinRefusalReason::InvitationMismatch));
     }
     let uid = nix::unistd::Uid::effective().as_raw();
     // A `device` invitation is for a phone's own client, never for this command:
@@ -318,7 +329,7 @@ async fn join_with_key_inner(
         || uid != invitation.execution_uid
         || (invitation.mode == Mode::Rootless) == (uid == 0)
     {
-        return Err(refused());
+        return Err(join_refused(JoinRefusalReason::InvitationMismatch));
     }
     admit(invitation.host_id, uid)?;
     // The host key is immutable (#78): SSH setup copies an enrolled identity
@@ -333,13 +344,18 @@ async fn join_with_key_inner(
     // replaced only after that.
     let previous = enrolled_key(data, &invitation, uid, &server_name)?;
     let supplied_key = key_pkcs8
-        .map(|bytes| PKey::private_key_from_pkcs8(bytes).map_err(|_| refused()))
+        .map(|bytes| {
+            PKey::private_key_from_pkcs8(bytes)
+                .map_err(|_| join_refused(JoinRefusalReason::HandoffInvalid))
+        })
         .transpose()?;
     let (key, snapshot) = match (previous, supplied_key) {
         (Some((key, snapshot)), Some(supplied)) if key.public_eq(&supplied) => {
             (key, Some(snapshot))
         }
-        (Some(_), Some(_)) => return Err(refused()),
+        (Some(_), Some(_)) => {
+            return Err(join_refused(JoinRefusalReason::ExistingIdentityMismatch));
+        }
         (Some((key, snapshot)), None) => (key, Some(snapshot)),
         (None, Some(key)) => (key, None),
         (None, None) => (prepared_key(data)?, None),
@@ -350,19 +366,25 @@ async fn join_with_key_inner(
         token: invitation.token,
         csr_der: join_csr_der(&key)?,
     };
-    let root = X509::from_der(&B64.decode(&invitation.ca_der).map_err(|_| refused())?)
-        .map_err(|_| refused())?;
+    let root = X509::from_der(
+        &B64.decode(&invitation.ca_der)
+            .map_err(|_| join_refused(JoinRefusalReason::InvitationMismatch))?,
+    )
+    .map_err(|_| join_refused(JoinRefusalReason::InvitationMismatch))?;
     let https = invitation
         .https_der
         .as_ref()
         .map(|der| {
             B64.decode(der)
-                .map_err(|_| refused())
-                .and_then(|der| X509::from_der(&der).map_err(|_| refused()))
+                .map_err(|_| join_refused(JoinRefusalReason::InvitationMismatch))
+                .and_then(|der| {
+                    X509::from_der(&der)
+                        .map_err(|_| join_refused(JoinRefusalReason::InvitationMismatch))
+                })
         })
         .transpose()?;
     if invitation.https_system_roots && https.is_some() {
-        return Err(refused());
+        return Err(join_refused(JoinRefusalReason::InvitationMismatch));
     }
     let https_root = if invitation.https_system_roots {
         None
@@ -372,25 +394,23 @@ async fn join_with_key_inner(
     preflight(&public_origin, https_root, invitation.https_system_roots).await?;
     let response = tokio::time::timeout(Duration::from_secs(10), redeem(url, https_root, &request))
         .await
-        .map_err(|_| refused())??;
+        .map_err(|_| join_refused(JoinRefusalReason::RequestTimeout))??;
     if response.execution_uid != uid {
-        return Err(refused());
+        return Err(join_refused(JoinRefusalReason::UidMismatch));
     }
     let certificate = X509::from_der(
         &B64.decode(&response.certificate_der)
-            .map_err(|_| refused())?,
+            .map_err(|_| join_refused(JoinRefusalReason::InvalidServerReply))?,
     )
-    .map_err(|_| refused())?;
+    .map_err(|_| join_refused(JoinRefusalReason::InvalidServerReply))?;
     if !certificate
         .public_key()
-        .map_err(|_| refused())?
+        .map_err(|_| join_refused(JoinRefusalReason::CertificateKeyMismatch))?
         .public_eq(&key)
     {
-        return Err(refused());
+        return Err(join_refused(JoinRefusalReason::CertificateKeyMismatch));
     }
-    if !chains_to(&certificate, root)? {
-        return Err(refused());
-    }
+    verify_client_certificate(&certificate, root).map_err(join_refused)?;
     let stored = StoredIdentity {
         host_id: invitation.host_id,
         execution_uid: uid,
@@ -608,25 +628,48 @@ fn join_origin(value: &str) -> io::Result<String> {
     Ok(parsed.origin().ascii_serialization())
 }
 
-/// Verify `certificate` as a client certificate issued under `root` alone.
-fn chains_to(certificate: &X509, root: X509) -> io::Result<bool> {
-    let mut trust = X509StoreBuilder::new().map_err(|_| refused())?;
-    trust.add_cert(root).map_err(|_| refused())?;
-    let mut parameters = openssl::x509::verify::X509VerifyParam::new().map_err(|_| refused())?;
+/// Verify `certificate` as a client certificate issued under `root` alone,
+/// classifying clock-skew failures separately from chain mismatches (#669).
+fn verify_client_certificate(certificate: &X509, root: X509) -> Result<(), JoinRefusalReason> {
+    /// OpenSSL `X509_V_ERR_CERT_NOT_YET_VALID` (`x509_vfy.h`).
+    const X509_V_ERR_CERT_NOT_YET_VALID: i32 = 9;
+    /// OpenSSL `X509_V_ERR_CERT_HAS_EXPIRED` (`x509_vfy.h`).
+    const X509_V_ERR_CERT_HAS_EXPIRED: i32 = 10;
+    let mut trust =
+        X509StoreBuilder::new().map_err(|_| JoinRefusalReason::CertificateChainInvalid)?;
+    trust
+        .add_cert(root)
+        .map_err(|_| JoinRefusalReason::CertificateChainInvalid)?;
+    let mut parameters = openssl::x509::verify::X509VerifyParam::new()
+        .map_err(|_| JoinRefusalReason::CertificateChainInvalid)?;
     parameters
         .set_purpose(openssl::x509::X509PurposeId::SSL_CLIENT)
-        .map_err(|_| refused())?;
-    trust.set_param(&parameters).map_err(|_| refused())?;
-    let chain = openssl::stack::Stack::new().map_err(|_| refused())?;
-    X509StoreContext::new()
-        .map_err(|_| refused())?
-        .init(
-            &trust.build(),
-            certificate,
-            &chain,
-            openssl::x509::X509StoreContextRef::verify_cert,
-        )
-        .map_err(|_| refused())
+        .map_err(|_| JoinRefusalReason::CertificateChainInvalid)?;
+    trust
+        .set_param(&parameters)
+        .map_err(|_| JoinRefusalReason::CertificateChainInvalid)?;
+    let chain =
+        openssl::stack::Stack::new().map_err(|_| JoinRefusalReason::CertificateChainInvalid)?;
+    let verify_result = X509StoreContext::new()
+        .map_err(|_| JoinRefusalReason::CertificateChainInvalid)?
+        .init(&trust.build(), certificate, &chain, |context| {
+            if context.verify_cert()? {
+                Ok(Ok(()))
+            } else {
+                Ok(Err(context.error()))
+            }
+        })
+        .map_err(|_| JoinRefusalReason::CertificateChainInvalid)?;
+    verify_result.map_err(|code| match code.as_raw() {
+        X509_V_ERR_CERT_NOT_YET_VALID => JoinRefusalReason::CertificateNotYetValid,
+        X509_V_ERR_CERT_HAS_EXPIRED => JoinRefusalReason::CertificateExpired,
+        _ => JoinRefusalReason::CertificateChainInvalid,
+    })
+}
+
+/// Verify `certificate` as a client certificate issued under `root` alone.
+fn chains_to(certificate: &X509, root: X509) -> bool {
+    verify_client_certificate(certificate, root).is_ok()
 }
 
 /// Return the key of an identity this invitation may re-enroll, and the file
@@ -662,7 +705,7 @@ fn enrolled_key(
     if stored_ca != invited_ca {
         let certificate = X509::from_der(&der(&stored.certificate_der)?).map_err(|_| refused())?;
         let root = X509::from_der(&invited_ca).map_err(|_| refused())?;
-        if !chains_to(&certificate, root)? {
+        if !chains_to(&certificate, root) {
             return Err(refused());
         }
     }
@@ -751,6 +794,8 @@ pub(crate) enum ClientFailure {
 pub(crate) struct ClientResponse {
     pub(crate) status: StatusCode,
     pub(crate) retry_after: Option<Duration>,
+    /// Stable, content-free refusal reason from [`JOIN_REASON_HEADER`], when present (#669).
+    pub(crate) join_reason: Option<JoinRefusalReason>,
     /// A current approval proved this caller owns the earlier local install.
     #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
     pub(crate) retirement_authorized: bool,
@@ -899,6 +944,11 @@ async fn send_json(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map(Duration::from_secs);
+    let join_reason = response
+        .headers()
+        .get(JOIN_REASON_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(JoinRefusalReason::parse);
     #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
     let retirement_authorized = response
         .headers()
@@ -924,6 +974,7 @@ async fn send_json(
     Ok(ClientResponse {
         status,
         retry_after,
+        join_reason,
         #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
         retirement_authorized,
         body,
@@ -1051,12 +1102,16 @@ pub(crate) fn public_error(error: &io::Error) -> &'static str {
         Some(Failure::NoLocalAccount) => NO_LOCAL_ACCOUNT,
         #[cfg(target_os = "linux")]
         Some(Failure::UnsafeRuntime) => UNSAFE_RUNTIME,
+        Some(Failure::JoinRefused(reason)) => reason.plain_message(),
         Some(Failure::Refused) | None => "Remote infraternal agent operation failed",
     }
 }
 
 /// Supply a generic retry hint only when the refusal has no runtime instructions of its own.
 pub(crate) fn public_recovery(error: &io::Error) -> &'static str {
+    if let Some(Failure::JoinRefused(reason)) = Failure::of(error) {
+        return reason.recovery_hint();
+    }
     #[cfg(target_os = "linux")]
     match Failure::of(error) {
         Some(Failure::JoinPaths) => return JOIN_PATHS_RECOVERY,
@@ -1102,11 +1157,35 @@ async fn redeem(url: &str, root: Option<&X509>, request: &JoinRequest) -> io::Re
     .await
     .map_err(client_failure_to_io)?;
     if response.status != StatusCode::OK {
-        return Err(refused());
+        return Err(classify_join_http_error(
+            response.status,
+            response.join_reason,
+        ));
     }
-    serde_json::from_slice(&response.body).map_err(|_| refused())
+    serde_json::from_slice(&response.body)
+        .map_err(|_| join_refused(JoinRefusalReason::InvalidServerReply))
 }
 
+/// Map a non-200 `POST /remote/join` response to a refusal error (#669, J1449 P2-5).
+///
+/// When `infraternal-join-reason` is absent (for example a reverse-proxy 400 or 503,
+/// or an older server), headerless 400/503 responses fall back to a generic refusal
+/// rather than guessing a specific server-side reason.
+fn classify_join_http_error(
+    status: StatusCode,
+    join_reason: Option<JoinRefusalReason>,
+) -> io::Error {
+    if let Some(reason) = join_reason {
+        return join_refused(reason);
+    }
+    match status {
+        StatusCode::TOO_MANY_REQUESTS => join_refused(JoinRefusalReason::RateLimited),
+        StatusCode::REQUEST_TIMEOUT => join_refused(JoinRefusalReason::RequestTimeout),
+        _ => refused(),
+    }
+}
+
+/// Map an outbound HTTPS client failure to the corresponding public `io::Error` class.
 fn client_failure_to_io(failure: ClientFailure) -> io::Error {
     match failure {
         ClientFailure::Dns(message, kind) => Failure::Dns(message).error(kind),
@@ -1116,7 +1195,7 @@ fn client_failure_to_io(failure: ClientFailure) -> io::Error {
         ClientFailure::TlsConfiguration
         | ClientFailure::HttpHandshake
         | ClientFailure::Request
-        | ClientFailure::ResponseBody => refused(),
+        | ClientFailure::ResponseBody => join_refused(JoinRefusalReason::HttpExchangeFailed),
     }
 }
 

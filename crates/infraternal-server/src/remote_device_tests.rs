@@ -133,7 +133,11 @@ async fn a_device_certificate_is_admitted_only_as_a_device_and_only_while_live()
     let device = RingDevice::new();
     let (store, pool, host, fingerprint) = joined(&device).await;
     let admitted = store.admit_device(&fingerprint, NOW).await.unwrap();
-    assert_eq!((admitted.host, admitted.not_after), (host, NOW + 604_800));
+    let expected_start = NOW - crate::ca::HOST_CERT_BACKDATE;
+    assert_eq!(
+        (admitted.host, admitted.not_after),
+        (host, expected_start + 604_800)
+    );
     assert!(
         store.admit(&fingerprint, NOW).await.is_err(),
         "no terminals"
@@ -143,12 +147,19 @@ async fn a_device_certificate_is_admitted_only_as_a_device_and_only_while_live()
         "no cleanup link: a device has nothing to uninstall"
     );
     assert!(
-        store.admit_device(&fingerprint, NOW - 1).await.is_err(),
+        store.admit_device(&fingerprint, NOW - 1).await.is_ok(),
+        "small client clock lag behind the server is admitted (#669)"
+    );
+    assert!(
+        store
+            .admit_device(&fingerprint, expected_start - 1)
+            .await
+            .is_err(),
         "not before its window"
     );
     assert!(
         store
-            .admit_device(&fingerprint, NOW + 604_800)
+            .admit_device(&fingerprint, expected_start + 604_800)
             .await
             .is_err(),
         "not after its window"
