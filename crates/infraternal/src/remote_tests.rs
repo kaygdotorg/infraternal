@@ -74,7 +74,7 @@ async fn oversized_or_invalid_invitation_fails_before_local_state_is_created() {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "remote infraternal agent operation refused"
+            JoinRefusalReason::InvitationMismatch.plain_message()
         );
         assert!(!data.exists());
     }
@@ -1132,13 +1132,17 @@ fn client_certificate_not_yet_valid_names_clock_skew() {
     let issuer = environment_ca(&issuer_key);
     let certificate = future_client_certificate(&issuer, &issuer_key);
 
-    let error = chains_to(&certificate, issuer).unwrap_err();
+    let reason = verify_client_certificate(&certificate, issuer.clone()).unwrap_err();
+    let error = join_refused(reason);
 
-    assert_eq!(Failure::of(&error), Some(Failure::ClockSkew));
+    assert_eq!(
+        Failure::of(&error),
+        Some(Failure::JoinRefused(JoinRefusalReason::CertificateNotYetValid))
+    );
     assert!(public_error(&error).contains("clock"));
     assert_eq!(
         public_recovery(&error),
-        "Check this machine's clock, sync it, and retry the join."
+        JoinRefusalReason::CertificateNotYetValid.recovery_hint()
     );
 }
 
@@ -1227,6 +1231,82 @@ fn environment_root_probe() {
     assert!(
         !accepted,
         "the OpenSSL environment path widened public HTTPS trust"
+    );
+}
+
+/// #669: `verify_client_certificate` distinguishes future `notBefore` (client clock behind)
+/// and expired `notAfter` from chain mismatches, instead of collapsing them into a generic refusal.
+#[test]
+fn verify_client_certificate_classifies_clock_skew() {
+    let ca_key = PKey::generate_ed25519().unwrap();
+    let ca = environment_ca(&ca_key);
+    let leaf_key = PKey::generate_ed25519().unwrap();
+
+    let build_leaf = |not_before: i64, not_after: i64| {
+        let mut cert = X509::builder().unwrap();
+        cert.set_version(2).unwrap();
+        let mut subject = openssl::x509::X509NameBuilder::new().unwrap();
+        subject.append_entry_by_text("CN", "test-host").unwrap();
+        cert.set_subject_name(&subject.build()).unwrap();
+        cert.set_issuer_name(ca.subject_name()).unwrap();
+        cert.set_pubkey(&leaf_key).unwrap();
+        cert.set_not_before(&openssl::asn1::Asn1Time::from_unix(not_before).unwrap())
+            .unwrap();
+        cert.set_not_after(&openssl::asn1::Asn1Time::from_unix(not_after).unwrap())
+            .unwrap();
+        cert.append_extension(
+            openssl::x509::extension::ExtendedKeyUsage::new()
+                .client_auth()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        cert.sign(&ca_key, MessageDigest::null()).unwrap();
+        cert.build()
+    };
+
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    let future_leaf = build_leaf(now + 600, now + 604_800 + 600);
+    assert_eq!(
+        verify_client_certificate(&future_leaf, ca.clone()),
+        Err(JoinRefusalReason::CertificateNotYetValid)
+    );
+
+    let expired_leaf = build_leaf(now - 604_800 - 600, now - 600);
+    assert_eq!(
+        verify_client_certificate(&expired_leaf, ca.clone()),
+        Err(JoinRefusalReason::CertificateExpired)
+    );
+
+    let backdated_leaf = build_leaf(now - 300, now - 300 + 604_800);
+    assert_eq!(verify_client_certificate(&backdated_leaf, ca), Ok(()));
+}
+
+/// #669 (J1449 P2-5): headerless 400/503 responses from `/remote/join` (such as a reverse
+/// proxy error) fall back to a generic refusal instead of inventing a specific reason code.
+#[test]
+fn headerless_join_400_and_503_fall_back_to_generic_refusal() {
+    for status in [
+        StatusCode::BAD_REQUEST,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::FORBIDDEN,
+    ] {
+        let error = classify_join_http_error(status, None);
+        assert_eq!(Failure::of(&error), Some(Failure::Refused), "{status}");
+    }
+    let explicit = classify_join_http_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some(JoinRefusalReason::RemoteUnavailable),
+    );
+    assert_eq!(
+        Failure::of(&explicit),
+        Some(Failure::JoinRefused(JoinRefusalReason::RemoteUnavailable))
     );
 }
 

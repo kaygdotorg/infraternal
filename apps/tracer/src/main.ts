@@ -1,5 +1,5 @@
 /** Starts auth and the terminal, keeping the terminal bundle off the unauthenticated path. */
-import { AuthError, checkStatus, checkSession, countDownToRetry, recoveryAuth, isDeviceUserCode, type AuthSession, type AuthStatus } from "./auth";
+import { AuthError, checkStatus, checkSession, countDownToRetry, recoveryAuth, isApprovalName, type AuthSession, type AuthStatus } from "./auth";
 import { readApprovalLink, type ApprovalKind, type ApprovalLink } from "./approval-link";
 import { registerSignOut } from "./sign-out";
 import { warmOfflineShell } from "./offline-cache";
@@ -121,7 +121,8 @@ declare global {
 
 const app = document.querySelector<HTMLElement>("#app") ?? missingMount();
 let deviceApprovalLink: ApprovalLink = consumeDeviceApprovalLink();
-let deviceApprovalComplete = false;
+/** Set once the server accepted an approval, so a resumed page shows its success screen again. */
+let deviceApprovalComplete: import("./device-approval.on-demand").Approved | undefined;
 type UiFont = "sans" | "mono";
 
 /** UI font chosen for the signed-out authentication flow. */
@@ -241,16 +242,17 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
   }
   if (deviceApprovalLink && "code" in deviceApprovalLink) {
     const { code, kind } = deviceApprovalLink;
-    if (!isDeviceUserCode(code)) {
+    const { listed } = deviceApprovalLink;
+    if (!isApprovalName(code, listed)) {
       await fontsReady;
-      await showDeviceApproval(kind, code);
+      await showDeviceApproval(kind, code, undefined, listed);
       return;
     }
     const session = status.setupRequired ? undefined : await (probe ?? checkSession());
     await fontsReady;
     if (session) {
       activeUserId = session.user_id;
-      await showDeviceApproval(kind, code);
+      await showDeviceApproval(kind, code, undefined, listed);
     } else {
       renderAuth(status.setupRequired, "", status.setupTokenCommand);
     }
@@ -345,6 +347,7 @@ function renderUnavailable(message: string, retryAt?: number): void {
   scheduleBackdrop();
 }
 
+/** The sign-in or first-run card; after a sign-in it opens the approval the page was reached for, if any. */
 function renderAuth(
   setupRequired: boolean,
   message = "",
@@ -357,7 +360,7 @@ function renderAuth(
     peerSessions.forget(userId);
     activeUserId = userId;
     if (deviceApprovalLink && "code" in deviceApprovalLink) {
-      void showDeviceApproval(deviceApprovalLink.kind, deviceApprovalLink.code);
+      void showDeviceApproval(deviceApprovalLink.kind, deviceApprovalLink.code, undefined, deviceApprovalLink.listed);
       return;
     }
     if (firstSetup) showWelcome(welcomeName ?? "", instant);
@@ -367,19 +370,20 @@ function renderAuth(
 }
 
 /** Shows the request and requires a separate, user-initiated fresh passkey tap to approve it. */
-async function showDeviceApproval(kind: ApprovalKind, code?: string, error?: string): Promise<void> {
+async function showDeviceApproval(kind: ApprovalKind, code?: string, error?: string, listed?: boolean): Promise<void> {
   authLight();
   document.documentElement.removeAttribute("data-ui-font");
   try {
     const { mountDeviceApproval } = await onDemand(() => import("./device-approval.on-demand"));
     await mountDeviceApproval(app, kind, code ?? null, error, {
-      onApproved: () => { deviceApprovalComplete = true; },
+      onApproved: (approved) => { deviceApprovalComplete = approved; },
       // Leaving a pending request is not a decision: it stays unapproved until it expires, and the person lands in the app.
       onCancel: () => {
         deviceApprovalLink = undefined;
+        deviceApprovalComplete = undefined;
         void showTerminal(undefined, true);
       },
-    });
+    }, listed);
   } catch {
     renderUnavailable("Could not load device sign-in. Check your connection and reopen the link.");
     return;
@@ -387,12 +391,13 @@ async function showDeviceApproval(kind: ApprovalKind, code?: string, error?: str
   scheduleBackdrop();
 }
 
+/** The success screen of the approval this page just made, drawn again when the page resumes. */
 async function showDeviceApprovalSuccess(): Promise<void> {
   authLight();
   document.documentElement.removeAttribute("data-ui-font");
   try {
     const { mountDeviceApprovalSuccess } = await onDemand(() => import("./device-approval.on-demand"));
-    mountDeviceApprovalSuccess(app);
+    mountDeviceApprovalSuccess(app, deviceApprovalComplete);
   } catch {
     renderUnavailable("The device was approved. Return to the terminal to finish sign-in.");
     return;

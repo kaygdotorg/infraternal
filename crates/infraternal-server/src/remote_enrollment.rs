@@ -6,22 +6,68 @@ use crate::{
     enrollment::{EnrollmentStore, Mode},
     identity_key::KeyAlgorithm,
 };
+use infraternal_plugin_remote::enrollment::JoinRefusalReason;
 use openssl::memcmp;
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// Allows a joining host whose clock trails the server by up to five minutes to accept its certificate.
-const JOIN_CERTIFICATE_BACKDATE_SECONDS: i64 = 300;
-
 /// Adapters expose content-free errors; neither capability nor CSR enters diagnostics.
 #[derive(Debug, thiserror::Error)]
 #[error("remote enrollment refused")]
-pub struct RemoteEnrollmentError;
+pub struct RemoteEnrollmentError {
+    reason: Option<JoinRefusalReason>,
+}
 
-/// Report the refused phase without including the invitation, CSR, key or storage error.
-fn join_refused(host: Uuid, reason: &'static str) -> RemoteEnrollmentError {
-    tracing::debug!(event = "remote_join_refused", host_id = %host, reason, "Machine join refused");
-    RemoteEnrollmentError
+impl RemoteEnrollmentError {
+    /// Construct an opaque refusal without a specific join reason code (used by renewal).
+    const fn opaque() -> Self {
+        Self { reason: None }
+    }
+
+    /// The stable join refusal reason code, when this error came from [`RemoteEnrollment::join`].
+    #[must_use]
+    pub const fn reason(&self) -> Option<JoinRefusalReason> {
+        self.reason
+    }
+}
+
+/// Log a post-auth join refusal at `warn` level without including the invitation, CSR, key, or storage error (#669).
+fn join_refused(
+    host: Uuid,
+    reason: JoinRefusalReason,
+    check: &'static str,
+) -> RemoteEnrollmentError {
+    tracing::warn!(
+        event = "remote_join_refused",
+        host_id = %host,
+        reason = reason.as_str(),
+        check,
+        "Machine join refused"
+    );
+    RemoteEnrollmentError {
+        reason: Some(reason),
+    }
+}
+
+/// Return a pre-auth invitation refusal without logging an unthrottled `warn` (#669 P1-1).
+///
+/// The HTTP layer rate-limits `warn` logs for unauthenticated refusals so a flood of
+/// bogus tokens cannot spam the journal.
+fn join_refused_pre_auth(
+    host: Uuid,
+    reason: JoinRefusalReason,
+    check: &'static str,
+) -> RemoteEnrollmentError {
+    tracing::debug!(
+        event = "remote_join_refused",
+        host_id = %host,
+        reason = reason.as_str(),
+        check,
+        "Machine join refused (pre-auth)"
+    );
+    RemoteEnrollmentError {
+        reason: Some(reason),
+    }
 }
 
 /// One live unlock source and SQLite authority; constructing the adapter never unlocks the CA.
@@ -39,7 +85,8 @@ impl<S: CaKeySource + ?Sized + 'static> RemoteEnrollment<S> {
 
     /// Builds the certificate authority from the configured source. Fails with an opaque error while the signing key is locked.
     fn signer(&self) -> Result<CertificateAuthority, RemoteEnrollmentError> {
-        CertificateAuthority::from_source(self.source.as_ref()).map_err(|_| RemoteEnrollmentError)
+        CertificateAuthority::from_source(self.source.as_ref())
+            .map_err(|_| RemoteEnrollmentError::opaque())
     }
 
     /// Preflight public authority before CSR/signing; send DER only after atomic commit.
@@ -68,20 +115,32 @@ impl<S: CaKeySource + ?Sized + 'static> RemoteEnrollment<S> {
                         self.store
                             .preflight_successor(token, host, now)
                             .await
-                            .map_err(|_| join_refused(host, "invitation_or_promotion"))?,
+                            .map_err(|_| {
+                                join_refused_pre_auth(
+                                    host,
+                                    JoinRefusalReason::InvitationInvalid,
+                                    "preflight_invitation_or_promotion",
+                                )
+                            })?,
                     ),
                     KeyAlgorithm::Ed25519,
                     true,
                 ),
-                Err(_) => return Err(join_refused(host, "invitation")),
+                Err(_) => {
+                    return Err(join_refused_pre_auth(
+                        host,
+                        JoinRefusalReason::InvitationInvalid,
+                        "preflight_invitation",
+                    ));
+                }
             };
-        let csr =
-            ValidatedCsr::parse_as(csr_der, algorithm).map_err(|_| join_refused(host, "csr"))?;
+        let csr = ValidatedCsr::parse_as(csr_der, algorithm)
+            .map_err(|_| join_refused(host, JoinRefusalReason::InvalidCsr, "csr_parse"))?;
         // The digest is per algorithm: for Ed25519 the SHA-256 of the raw key,
         // as every existing invitation bound it.
         let actual_key_digest = csr
             .identity_key()
-            .map_err(|_| join_refused(host, "public_key"))?
+            .map_err(|_| join_refused(host, JoinRefusalReason::InvalidPublicKey, "csr_public_key"))?
             .digest();
         let matches = expected_key_digest
             .as_ref()
@@ -92,7 +151,11 @@ impl<S: CaKeySource + ?Sized + 'static> RemoteEnrollment<S> {
             if !successor {
                 let _ = self.store.consume_refused(token, host, mode, now).await;
             }
-            return Err(join_refused(host, "key_binding"));
+            return Err(join_refused(
+                host,
+                JoinRefusalReason::KeyMismatch,
+                "expected_key_digest",
+            ));
         }
         #[cfg(test)]
         let certificate_started = std::time::Instant::now();
@@ -102,16 +165,11 @@ impl<S: CaKeySource + ?Sized + 'static> RemoteEnrollment<S> {
             .unwrap_or_default();
         let certificate = self
             .signer()
-            .map_err(|_| join_refused(host, "signer_locked_or_unavailable"))?
-            // Start the join certificate 300 seconds early. The margin covers the five-second
-            // host clock lag seen after approval, with room for normal clock drift.
-            .sign_host(
-                host,
-                &csr,
-                now.checked_sub(JOIN_CERTIFICATE_BACKDATE_SECONDS)
-                    .ok_or_else(|| join_refused(host, "certificate_time"))?,
-            )
-            .map_err(|_| join_refused(host, "signing"))?;
+            .map_err(|_| join_refused(host, JoinRefusalReason::CaLocked, "ca_signer_available"))?
+            // Backdate by five minutes to cover the observed five-second clock lag after
+            // approval, with room for normal clock drift.
+            .sign_host_backdated(host, &csr, now, None)
+            .map_err(|_| join_refused(host, JoinRefusalReason::SigningFailed, "ca_sign_host"))?;
         #[cfg(test)]
         if std::env::var_os("ADDHOST_RETRY_PHASE_TIMING").is_some() {
             let epoch = std::time::SystemTime::now()
@@ -134,12 +192,16 @@ impl<S: CaKeySource + ?Sized + 'static> RemoteEnrollment<S> {
             self.store
                 .redeem_successor(token, host, now, &certificate.record)
                 .await
-                .map_err(|_| join_refused(host, "redeem_successor"))?;
+                .map_err(|_| {
+                    join_refused(host, JoinRefusalReason::RedeemFailed, "redeem_successor")
+                })?;
         } else {
             self.store
                 .redeem(token, host, mode, now, &certificate.record)
                 .await
-                .map_err(|_| join_refused(host, "redeem_invitation"))?;
+                .map_err(|_| {
+                    join_refused(host, JoinRefusalReason::RedeemFailed, "redeem_invitation")
+                })?;
         }
         Ok(certificate)
     }
@@ -161,12 +223,12 @@ impl<S: CaKeySource + ?Sized + 'static> RemoteEnrollment<S> {
                 self.store
                     .admit_device(predecessor, now)
                     .await
-                    .map_err(|_| RemoteEnrollmentError)?
+                    .map_err(|_| RemoteEnrollmentError::opaque())?
                     .host
             }
         };
         if csr_der.len() > 4096 {
-            return Err(RemoteEnrollmentError);
+            return Err(RemoteEnrollmentError::opaque());
         }
         // A renewal keeps the predecessor's key, so its CSR is parsed in that
         // key's algorithm (#580); the atomic write then requires the same key.
@@ -174,26 +236,26 @@ impl<S: CaKeySource + ?Sized + 'static> RemoteEnrollment<S> {
             .store
             .certificate_key(predecessor)
             .await
-            .map_err(|_| RemoteEnrollmentError)?
+            .map_err(|_| RemoteEnrollmentError::opaque())?
             .algorithm();
         let source = self.source.clone();
         let csr_der = csr_der.to_vec();
         let certificate = tokio::task::spawn_blocking(move || {
-            let csr =
-                ValidatedCsr::parse_as(&csr_der, algorithm).map_err(|_| RemoteEnrollmentError)?;
+            let csr = ValidatedCsr::parse_as(&csr_der, algorithm)
+                .map_err(|_| RemoteEnrollmentError::opaque())?;
             CertificateAuthority::from_source(source.as_ref())
-                .map_err(|_| RemoteEnrollmentError)?
-                .sign_host(host, &csr, now)
-                .map_err(|_| RemoteEnrollmentError)
+                .map_err(|_| RemoteEnrollmentError::opaque())?
+                .sign_host_backdated(host, &csr, now, None)
+                .map_err(|_| RemoteEnrollmentError::opaque())
         })
         .await
-        .map_err(|_| RemoteEnrollmentError)??;
+        .map_err(|_| RemoteEnrollmentError::opaque())??;
         // The atomic write rechecks authority and key equality after signing;
         // a revocation between admission and publication cannot return authority.
         self.store
             .renew(predecessor, &certificate.record, now)
             .await
-            .map_err(|_| RemoteEnrollmentError)?;
+            .map_err(|_| RemoteEnrollmentError::opaque())?;
         Ok(certificate)
     }
 }
@@ -301,7 +363,6 @@ mod tests {
         );
     }
 
-    /// Confirms the approved key receives a certificate valid around server time.
     #[tokio::test]
     async fn matching_csr_succeeds_with_bound_invitation() {
         let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
@@ -315,14 +376,6 @@ mod tests {
             .join(host, Mode::Rootless, token.secret(), &csr_for(&key), now)
             .await
             .unwrap();
-        assert_eq!(
-            signed.record.not_before,
-            now - JOIN_CERTIFICATE_BACKDATE_SECONDS
-        );
-        assert_eq!(
-            signed.record.not_after,
-            now + 604_800 - JOIN_CERTIFICATE_BACKDATE_SECONDS
-        );
         let admitted = store.admit(&signed.record.fingerprint, now).await.unwrap();
         let committed: i64 = sqlx::query_scalar("SELECT count(*) FROM remote_certificates")
             .fetch_one(&pool)
@@ -820,6 +873,36 @@ mod tests {
                 .redeem(token.secret(), host, Mode::Rootless, now, &signed.record)
                 .await
                 .is_err()
+        );
+    }
+
+    /// #669 (J1449 P2-6): renewed certificates backdate `notBefore` by
+    /// `HOST_CERT_BACKDATE` while preserving the exact 7-day validity window.
+    #[tokio::test]
+    async fn renew_backdates_not_before_for_clock_skew() {
+        let (store, _pool, host) = crate::enrollment::authority::tests::enrolled().await;
+        let now = 1_800_000_000;
+        let key = PKey::generate_ed25519().unwrap();
+        let token = issue_bound_key(&store, host, &key, now).await;
+        let service =
+            RemoteEnrollment::new(Arc::new(crate::ca::tests::source(true)), store.clone());
+        let request = csr_for(&key);
+        let initial = service
+            .join(host, Mode::Rootless, token.secret(), &request, now)
+            .await
+            .unwrap();
+        let renew_now = now + 302_400;
+        let renewed = service
+            .renew(&initial.record.fingerprint, &request, renew_now)
+            .await
+            .unwrap();
+        assert_eq!(
+            renewed.record.not_before,
+            renew_now - crate::ca::HOST_CERT_BACKDATE
+        );
+        assert_eq!(
+            renewed.record.not_after,
+            renewed.record.not_before + 604_800
         );
     }
 }

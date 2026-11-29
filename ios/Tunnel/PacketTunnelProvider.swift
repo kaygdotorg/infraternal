@@ -1,11 +1,15 @@
-/// Packet Tunnel provider for the Simulator device-join spike (#580).
+/// The Packet Tunnel provider: device join, saved enrollment and mesh tunnel (#580).
 
 import Foundation
 import Darwin
+import Network
 import NetworkExtension
+import os
 
-/// Owns the Rust join key and QUIC link for the lifetime of the extension.
+/// Owns the Rust join key and authenticated control connection.
 final class PacketTunnelProvider: NEPacketTunnelProvider {
+    /// Records why a join stopped, in the words the app shows.
+    private let logger = Logger(subsystem: "org.kayg.infraternal.ios", category: "join")
     /// Rejects redirects so the one-time invitation stays on its approved origin.
     private let redirectDelegate = NoHTTPRedirects()
     /// Uses temporary networking state without inheriting app or browser cookies.
@@ -14,41 +18,156 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         delegate: redirectDelegate,
         delegateQueue: nil
     )
-    /// Rust identity and link state scoped to this extension process.
-    private var join: DeviceJoin?
+    /// The enrollment in charge: a new join once the app asks for one, otherwise a
+    /// restored one.
+    private var enrolled: Enrolled?
+    /// The enrollment whose node is installed.
+    private var meshEnrolment: Enrolled?
+    /// The saved enrollment, in this extension's own keychain item.
+    private let vault = EnrolmentVault(store: KeychainStore())
+    /// The VPN profile this tunnel serves. A saved enrollment belongs to one profile.
+    private var profile = ""
+    /// Set by a stop, so work still starting installs nothing.
+    private var stopping = false
+    /// Serializes session publication against an asynchronous tunnel stop.
+    private let sessionLock = NSLock()
+    /// The active public HTTPS carrier and its encrypted byte pumps.
+    private var control: HTTPSDeviceControl?
+    /// The mesh worker belongs to the provider and persists across control carriers.
+    private var meshSession: DeviceMeshSession?
+    /// Retired mesh workers that may still be stopping.
+    private let teardowns = Teardowns()
+    /// Settings clears waiting for the system.
+    fileprivate lazy var settingsClears = SettingsClears(unconfirmed: { [weak self] in
+        self?.cancelTunnelWithError(TunnelEnd.settingsUnconfirmed)
+    })
+    /// One packet pump for the lifetime of the mesh interface.
+    private var packetPump: PacketPump?
+    /// Reconnects the device control stream after a transport loss.
+    private var reconnect: Task<Void, Never>?
+    /// Watches the default network so a usable replacement need not wait for a keepalive timeout.
+    private var pathMonitor: NWPathMonitor?
     /// The readable device label sent to the server for owner approval.
-    private var hostname = "iPhone Simulator"
+    private var hostname = "iPhone"
 
-    /// Starts a route-free tunnel fixture and creates the Simulator identity.
+    /// Brings up a route-free tunnel, then resumes the saved enrollment unless the
+    /// app started the tunnel to join anew.
     override func startTunnel(
         options: [String: NSObject]?,
         completionHandler: @escaping (Error?) -> Void
     ) {
-        hostname = (protocolConfiguration as? NETunnelProviderProtocol)?
-            .providerConfiguration?["hostname"] as? String ?? hostname
-        do {
-            join = try DeviceJoin(signer: DeviceIdentity())
-        } catch {
-            completionHandler(error)
-            return
+        let configuration = (protocolConfiguration as? NETunnelProviderProtocol)?
+            .providerConfiguration
+        hostname = configuration?["hostname"] as? String ?? hostname
+        settingsClears.tunnelStarting()
+        let profile = configuration?["profile"] as? String ?? ""
+        sessionLock.withLock {
+            self.profile = profile
+            stopping = false
+            enrolled = nil
+        }
+        let forget = (options?["forget"] as? NSNumber)?.boolValue ?? false
+        let join = (options?["join"] as? NSNumber)?.boolValue ?? false
+        let plan = StartPlan.of(join: join, forget: forget, savedHere: !forget && holdsSavedJoin(profile))
+        if plan == .joinFresh {
+            do {
+                try vault.eraseJoin(meshDirectory: Self.meshDirectoryURL)
+            } catch {
+                completionHandler(error)
+                return
+            }
         }
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
         let ipv4 = NEIPv4Settings(addresses: ["10.7.0.2"], subnetMasks: ["255.255.255.0"])
         ipv4.includedRoutes = []
         settings.ipv4Settings = ipv4
-        setTunnelNetworkSettings(settings) { error in
+        setTunnelNetworkSettings(settings) { [weak self] error in
             completionHandler(error)
+            if error == nil && plan == .resume { self?.resumeSavedEnrolment() }
         }
     }
 
-    /// Closes the extension's QUIC endpoint when the app stops the tunnel.
+    /// Starts the saved enrollment's node and keeps trying to reach the server. No
+    /// packet moves until the server's policy arrives, as after a first join.
+    private func resumeSavedEnrolment() {
+        let profile = sessionLock.withLock { self.profile }
+        Task {
+            let saved: SavedEnrolment
+            do {
+                guard !profile.isEmpty, let found = try vault.load(profile: profile) else {
+                    endResume(.notJoined, keyHandle: nil)
+                    return
+                }
+                saved = found
+            } catch {
+                endResume(.savedEnrolmentUnreadable, keyHandle: nil)
+                return
+            }
+            let restored: Enrolled
+            do {
+                let join = try DeviceJoin.restore(
+                    signer: DeviceIdentity(handle: saved.keyHandle),
+                    record: saved.enrolment,
+                    serverLeaf: saved.serverLeaf,
+                    memory: SavedLeaf(vault: vault, keyHandle: saved.keyHandle)
+                )
+                restored = Enrolled(join: join, keyHandle: saved.keyHandle)
+            } catch TunnelError.Join {
+                // Expired, altered or issued to another key: it can never work again.
+                vault.forget(keyHandle: saved.keyHandle)
+                endResume(.savedEnrolmentUnusable, keyHandle: saved.keyHandle)
+                return
+            } catch {
+                // The key or runtime failed this time. Keep the record; a new join
+                // replaces it if the failure lasts.
+                endResume(.savedEnrolmentUnreadable, keyHandle: saved.keyHandle)
+                return
+            }
+            let wanted = sessionLock.withLock {
+                guard !stopping, enrolled == nil else { return false }
+                enrolled = restored
+                return true
+            }
+            guard wanted else { return }
+            do {
+                let mesh = try restored.join.meshSession(
+                    directory: Self.meshDirectory(),
+                    settings: PacketFlowSettings(provider: self)
+                )
+                guard installMesh(mesh, for: restored), startControl(mesh, connection: nil) else {
+                    teardowns.begin(mesh)
+                    return
+                }
+            } catch {
+                endResume(.savedEnrolmentUnreadable, keyHandle: saved.keyHandle)
+            }
+        }
+    }
+
+    /// Takes the tunnel down for a failed resume, unless it was stopped or a new
+    /// join has taken over meanwhile.
+    private func endResume(_ reason: TunnelEnd, keyHandle: Data?) {
+        let current = sessionLock.withLock {
+            !stopping && (enrolled == nil || enrolled?.keyHandle == keyHandle)
+        }
+        if current { cancelTunnelWithError(reason) }
+    }
+
+    /// Closes the connection and interrupts both byte pumps on tunnel stop.
     override func stopTunnel(
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
-        join = nil
-        completionHandler()
+        // Stopping removes the settings, so no worker needs to wait for a clear.
+        settingsClears.tunnelStopping()
+        sessionLock.withLock { endSession() }?.close()
+        // The system may end the process once this reports back, so wait until
+        // every worker, including one that retired itself, has released its state.
+        Task { [teardowns] in
+            await teardowns.finished()
+            completionHandler()
+        }
     }
 
     /// Handles enrollment facts and a single URLSession-backed Rust join.
@@ -57,23 +176,43 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler: ((Data?) -> Void)?
     ) {
         guard let completionHandler else { return }
-        guard let message = try? JSONDecoder().decode(ProviderCommand.self, from: messageData),
-              let join else {
+        guard let message = try? JSONDecoder().decode(ProviderCommand.self, from: messageData) else {
             completionHandler(nil)
             return
         }
 
+        if message.command == "forget" {
+            Task { [weak self] in
+                let erased = await self?.eraseEverything() ?? false
+                completionHandler(try? JSONEncoder().encode(["erased": erased]))
+            }
+            return
+        }
+        if message.command == "report" {
+            answerReport(completionHandler)
+            return
+        }
         if message.command == "enrolment" {
+            // An installed node means the server accepted a join. Another key now
+            // would add a second device and drop this one.
+            let (installed, profile) = sessionLock.withLock { (meshSession != nil, self.profile) }
+            if installed || holdsSavedJoin(profile) {
+                completionHandler(try? JSONEncoder().encode(["error": MeshReport.alreadyJoined]))
+                return
+            }
             do {
-                completionHandler(try join.enrolmentRequest(hostname: hostname))
+                completionHandler(try beginEnrolment())
             } catch {
                 completionHandler(errorReply())
             }
             return
         }
         if message.command == "memory" {
+            let (connected, link) = sessionLock.withLock {
+                (control?.isReady ?? false, enrolled?.join.status() ?? .notJoined)
+            }
             let reply = JoinStatusReply(
-                status: join.status().description,
+                status: connected ? "Connected" : link.description,
                 rttMilliseconds: nil,
                 joinElapsedMilliseconds: nil,
                 memorySamples: [MemorySample(phase: "idle", bytes: processFootprint())]
@@ -81,18 +220,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             completionHandler(try? JSONEncoder().encode(reply))
             return
         }
-        guard let invitation = message.invitation else {
+        guard let invitation = message.invitation,
+              let attempt = sessionLock.withLock({ enrolled }) else {
             completionHandler(errorReply())
             return
         }
+        let join = attempt.join
         Task {
             let startedAt = ProcessInfo.processInfo.systemUptime
             var samples = [MemorySample(phase: "join_start", bytes: processFootprint())]
+            var startedConnection: HTTPSDeviceControl?
+            var startedMesh: DeviceMeshSession?
+            var step = JoinStop.Step.request
             do {
                 let request = try join.prepareJoin(invitationJson: invitation)
                 samples.append(MemorySample(phase: "csr_ready", bytes: processFootprint()))
                 guard let url = URL(string: request.url) else {
-                    completionHandler(errorReply())
+                    completionHandler(errorReply(JoinStop.failed(at: step, by: TunnelError.Join)))
                     return
                 }
                 var urlRequest = URLRequest(url: url)
@@ -101,17 +245,63 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
                 urlRequest.httpBody = request.body
                 urlRequest.httpShouldHandleCookies = false
+                step = .server
                 let (body, response) = try await httpSession.data(for: urlRequest)
                 guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                    completionHandler(errorReply())
+                    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    completionHandler(errorReply(JoinStop.refused(status: status)))
                     return
                 }
                 samples.append(MemorySample(phase: "http_reply", bytes: processFootprint()))
+                step = .certificate
                 try join.finishJoin(response: body)
                 samples.append(MemorySample(phase: "certificate_verified", bytes: processFootprint()))
-                _ = try join.connect()
-                samples.append(MemorySample(phase: "quic_connected", bytes: processFootprint()))
-                let rtt = try join.pingMillis()
+#if targetEnvironment(simulator)
+                let carrier = try join.startHttpsCarrier()
+#else
+                step = .mesh
+                let mesh = try join.meshSession(
+                    directory: Self.meshDirectory(),
+                    settings: PacketFlowSettings(provider: self)
+                )
+                startedMesh = mesh
+                guard installMesh(mesh, for: attempt) else {
+                    throw TunnelError.Network
+                }
+                let carrier = try mesh.startHttps()
+#endif
+                step = .link
+                let connection = try openControl(carrier)
+                startedConnection = connection
+                let replaced = sessionLock.withLock {
+                    guard enrolled === attempt else { return false }
+                    control?.close()
+                    control = connection
+                    return true
+                }
+                guard replaced else {
+                    connection.close()
+                    completionHandler(errorReply())
+                    return
+                }
+#if targetEnvironment(simulator)
+                let rtt: UInt64? = try await carrier.firstPingMillis()
+#else
+                try await carrier.waitForMesh()
+                step = .packets
+                _ = try mesh.packetFlow()
+                guard startControl(mesh, connection: connection) else {
+                    throw TunnelError.Network
+                }
+                // The server has accepted this enrollment, so it is worth keeping.
+                save(attempt)
+                let rtt: UInt64? = nil
+#endif
+                guard sessionLock.withLock({ control === connection }) else {
+                    completionHandler(errorReply())
+                    return
+                }
+                samples.append(MemorySample(phase: "control_connected", bytes: processFootprint()))
                 let reply = JoinStatusReply(
                     status: "Connected",
                     rttMilliseconds: rtt,
@@ -120,18 +310,262 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 )
                 completionHandler(try JSONEncoder().encode(reply))
             } catch {
-                completionHandler(errorReply())
+                if let connection = startedConnection {
+                    sessionLock.withLock {
+                        if control === connection { control = nil }
+                    }
+                    connection.close()
+                }
+                // Answer the app first: retiring a revoked enrolment takes the tunnel down.
+                completionHandler(errorReply(JoinStop.failed(at: step, by: error)))
+                if let mesh = startedMesh { retireMesh(mesh) }
             }
         }
     }
 
-    /// Encodes a generic error without leaking response text or join bytes.
-    private func errorReply() -> Data? {
-        try? JSONEncoder().encode(JoinStatusReply(
+    /// Answer the app's question about the server link and the mesh peers. Asking
+    /// the engine can wait for its worker, so it happens off the message queue.
+    private func answerReport(_ completionHandler: @escaping (Data?) -> Void) {
+        let (mesh, signedIn) = sessionLock.withLock { (meshSession, control?.isReady ?? false) }
+        Task.detached {
+            let peers = mesh?.peerPaths()?.map { path in
+                PeerLine(
+                    address: path.address,
+                    endpoint: path.endpoint,
+                    handshakeAgeSeconds: path.handshakeAgeSecs,
+                    receivedBytes: path.receivedBytes,
+                    sentBytes: path.sentBytes
+                )
+            }
+            completionHandler(try? JSONEncoder().encode(
+                MeshReport(keepsJoin: mesh != nil, signedIn: signedIn, peers: peers)
+            ))
+        }
+    }
+
+    /// Whether a join is saved for `profile`, or the store cannot say: either way
+    /// another join would add a second device.
+    private func holdsSavedJoin(_ profile: String) -> Bool {
+        guard !profile.isEmpty else { return false }
+        do {
+            return try vault.load(profile: profile) != nil
+        } catch {
+            return true
+        }
+    }
+
+    /// Drop the session and its enrollment, so nothing can publish, reconnect or
+    /// save for them. Returns the connection to close. The caller holds the lock.
+    private func endSession() -> HTTPSDeviceControl? {
+        stopping = true
+        enrolled = nil
+        meshEnrolment = nil
+        reconnect?.cancel()
+        reconnect = nil
+        stopWatchingUnderlay()
+        packetPump?.stop()
+        packetPump = nil
+        if let mesh = meshSession { teardowns.begin(mesh) }
+        meshSession = nil
+        let previous = control
+        control = nil
+        return previous
+    }
+
+    /// End any session, wait until its node has released its files, then erase the
+    /// saved join and the node's directory. Reports whether both are gone.
+    private func eraseEverything() async -> Bool {
+        sessionLock.withLock { endSession() }?.close()
+        await teardowns.finished()
+        do {
+            try vault.eraseJoin(meshDirectory: Self.meshDirectoryURL)
+            return true
+        } catch {
+            logger.error("J580_FORGET_FAILED \(String(describing: type(of: error)), privacy: .public)")
+            return false
+        }
+    }
+
+    /// Open a platform-trusted WebSocket for the enrolled origin.
+    private func openControl(_ carrier: DeviceHttpsCarrier) throws -> HTTPSDeviceControl {
+        guard let address = URL(string: carrier.websocketUrl()) else {
+            carrier.close()
+            throw TunnelError.Network
+        }
+        return HTTPSDeviceControl(socket: httpSession.webSocketTask(with: address), carrier: carrier)
+    }
+
+    /// Start a join under a new identity key. The saved enrollment stays until this
+    /// one has been accepted.
+    private func beginEnrolment() throws -> Data {
+        let identity = try DeviceIdentity()
+        let join = try DeviceJoin(signer: identity)
+        try join.rememberServerLeaves(memory: SavedLeaf(vault: vault, keyHandle: identity.handle))
+        let request = try join.enrolmentRequest(hostname: hostname)
+        sessionLock.withLock { enrolled = Enrolled(join: join, keyHandle: identity.handle) }
+        return request
+    }
+
+    /// Keep an accepted enrollment for the next tunnel start. A failure leaves this
+    /// tunnel working and only means a new approval later.
+    private func save(_ attempt: Enrolled) {
+        do {
+            // Under the lock, so an erase that has ended this session cannot be
+            // followed by a save of it.
+            try sessionLock.withLock {
+                guard !stopping, enrolled === attempt, !profile.isEmpty else { return }
+                try vault.save(SavedEnrolment(
+                    profile: profile,
+                    keyHandle: attempt.keyHandle,
+                    enrolment: attempt.join.storedEnrolment(),
+                    serverLeaf: attempt.join.serverLeaf()
+                ))
+            }
+        } catch {
+            Logger(subsystem: "InfraternalTunnel", category: "enrolment")
+                .error("The enrollment could not be saved: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    /// Make the new enrollment the only one that can publish packets or reconnect.
+    private func installMesh(_ mesh: DeviceMeshSession, for attempt: Enrolled) -> Bool {
+        sessionLock.withLock {
+            guard !stopping, enrolled === attempt else { return false }
+            reconnect?.cancel()
+            reconnect = nil
+            stopWatchingUnderlay()
+            packetPump?.stop()
+            packetPump = nil
+            if let previous = meshSession { teardowns.begin(previous) }
+            control?.close()
+            control = nil
+            meshSession = mesh
+            meshEnrolment = attempt
+            return true
+        }
+    }
+
+    /// Keep one control connection for the installed node, making the first one when
+    /// given none. Packet delivery starts once a connection carries the policy, and
+    /// the interface stays in place as connections change.
+    private func startControl(_ mesh: DeviceMeshSession, connection: HTTPSDeviceControl?) -> Bool {
+        sessionLock.withLock {
+            guard meshSession === mesh, control === connection, reconnect == nil else { return false }
+            let keeper = ControlKeeper(
+                enrolment: mesh,
+                current: connection,
+                open: { [weak self] in
+                    guard let self else { throw TunnelError.Network }
+                    return try self.openControl(mesh.startHttps())
+                },
+                adopt: { [weak self] replacement in
+                    self?.adopt(replacement, for: mesh) ?? false
+                },
+                connected: { [weak self] _ in
+                    guard let self else { return }
+                    self.sessionLock.withLock { self.startPackets(for: mesh) }
+                }
+            )
+            watchUnderlay(for: keeper)
+            reconnect = Task { [weak self] in
+                if await keeper.run() { self?.retireMesh(mesh) }
+            }
+            if connection != nil { startPackets(for: mesh) }
+            return true
+        }
+    }
+
+    /// Start packet delivery once for the installed node. The caller holds the
+    /// session lock.
+    private func startPackets(for mesh: DeviceMeshSession) {
+        guard meshSession === mesh, packetPump == nil, let endpoint = try? mesh.packetFlow() else {
+            return
+        }
+        packetPump = PacketPump(system: packetFlow, endpoint: endpoint, refused: { [weak self, weak mesh] in
+            guard let mesh else { return }
+            self?.retireMesh(mesh, because: .packetsRefused)
+        })
+    }
+
+    /// Publish a replacement carrier only while its enrollment still owns the provider.
+    private func adopt(_ replacement: HTTPSDeviceControl, for mesh: DeviceMeshSession) -> Bool {
+        sessionLock.withLock {
+            guard meshSession === mesh, !Task.isCancelled else { return false }
+            control = replacement
+            return true
+        }
+    }
+
+    /// Start watching after the interface is installed. The caller holds the session lock.
+    private func watchUnderlay(for keeper: ControlKeeper<HTTPSDeviceControl>) {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak keeper] path in
+            keeper?.pathChanged(to: Underlay(path))
+        }
+        pathMonitor = monitor
+        monitor.start(queue: DispatchQueue(label: "infraternal.tunnel.underlay"))
+    }
+
+    /// Cancel the observation before the provider installs a new mesh.
+    private func stopWatchingUnderlay() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
+    /// Tear down only this enrollment so a stale attempt cannot clear a newer provider session.
+    private func retireMesh(_ mesh: DeviceMeshSession, because failure: TunnelEnd? = nil) {
+        let keyHandle = sessionLock.withLock {
+            meshSession === mesh ? meshEnrolment?.keyHandle : nil
+        }
+        retireEnrolment(mesh, because: failure, teardowns: teardowns, detach: {
+            sessionLock.withLock {
+                guard meshSession === mesh else { return false }
+                reconnect?.cancel()
+                reconnect = nil
+                stopWatchingUnderlay()
+                packetPump?.stop()
+                packetPump = nil
+                control?.close()
+                control = nil
+                meshSession = nil
+                meshEnrolment = nil
+                return true
+            }
+        }, forget: { [vault] in
+            if let keyHandle { vault.forget(keyHandle: keyHandle) }
+        }, cancelTunnel: { [weak self] end in
+            self?.cancelTunnelWithError(end)
+        })
+    }
+
+    /// Where the mesh node keeps its `WireGuard` key, policy and peer state.
+    private static var meshDirectoryURL: URL {
+        URL.applicationSupportDirectory.appending(path: "MeshNode", directoryHint: .isDirectory)
+    }
+
+    /// Prepare extension-owned WireGuard state that remains readable after the first device unlock.
+    private static func meshDirectory() throws -> String {
+        var directory = meshDirectoryURL
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [
+            .posixPermissions: 0o700,
+            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+        ])
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try directory.setResourceValues(values)
+        return directory.path(percentEncoded: false)
+    }
+
+    /// Encodes a failure without leaking response text or join bytes. `failure`
+    /// comes from ``JoinStop``, and is also logged.
+    private func errorReply(_ failure: String? = nil) -> Data? {
+        if let failure { logger.error("J580_JOIN_STOPPED \(failure, privacy: .public)") }
+        return try? JSONEncoder().encode(JoinStatusReply(
             status: "Join failed",
             rttMilliseconds: nil,
             joinElapsedMilliseconds: nil,
-            memorySamples: [MemorySample(phase: "join_failed", bytes: processFootprint())]
+            memorySamples: [MemorySample(phase: "join_failed", bytes: processFootprint())],
+            failure: failure
         ))
     }
 
@@ -147,6 +581,176 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return result == KERN_SUCCESS ? info.phys_footprint : nil
     }
 }
+
+/// A Rust join and the identity key it was approved for.
+private final class Enrolled {
+    /// The enrollment's Rust state.
+    let join: DeviceJoin
+    /// The key's handle, which names the saved record.
+    let keyHandle: Data
+
+    /// Pairs `join` with the key it uses.
+    init(join: DeviceJoin, keyHandle: Data) {
+        self.join = join
+        self.keyHandle = keyHandle
+    }
+}
+
+/// Saves a rise of the server-certificate floor with the enrollment that saw it.
+private final class SavedLeaf: ServerLeafMemory, @unchecked Sendable {
+    /// Where the enrollment is kept.
+    private let vault: EnrolmentVault
+    /// The enrollment's key handle.
+    private let keyHandle: Data
+
+    /// Reports rises for the enrollment using `keyHandle`.
+    init(vault: EnrolmentVault, keyHandle: Data) {
+        self.vault = vault
+        self.keyHandle = keyHandle
+    }
+
+    /// Records the newest accepted server certificate time.
+    func rememberServerLeaf(notBefore: Int64) {
+        vault.raiseServerLeaf(notBefore, for: keyHandle)
+    }
+}
+
+/// Reads the facts the reconnect loop compares from a system path.
+private extension Underlay {
+    /// Capture only the parts relevant to replacing a TCP carrier.
+    init(_ path: Network.NWPath) {
+        let preferred = path.availableInterfaces.first { interface in
+            switch interface.type {
+            case .wifi, .cellular, .wiredEthernet:
+                path.usesInterfaceType(interface.type)
+            default:
+                false
+            }
+        }
+        self.init(
+            isUsable: path.status == .satisfied,
+            interface: preferred.map { "\($0.name)/\($0.index)" }
+        )
+    }
+}
+
+/// Adapts the provider's documented packet flow to the shared pump.
+extension NEPacketTunnelFlow: PacketSystem {
+    /// Reads one batch. The pump asks again after handing it on.
+    func readBatch(_ deliver: @escaping ([Data]) -> Void) {
+        readPackets { packets, _ in deliver(packets) }
+    }
+
+    /// Restore the platform's address-family metadata from validated IP bytes.
+    func writeBatch(_ packets: [Data]) -> Bool {
+        let families = packets.map { packet in
+            NSNumber(value: (packet.first ?? 0) >> 4 == 6 ? AF_INET6 : AF_INET)
+        }
+        return writePackets(packets, withProtocols: families)
+    }
+}
+
+/// The Rust packet pair is the pump's mesh side.
+extension DevicePacketFlow: PacketEndpoint {}
+
+/// The Rust mesh session is the enrolment the reconnect loop authenticates as.
+extension DeviceMeshSession: TunnelEnrolment {}
+
+/// Installs one complete snapshot using the provider's documented settings API.
+final class PacketFlowSettings: DevicePacketSettingsOwner, @unchecked Sendable {
+    /// Settings are scoped to this provider instance, even after it stops.
+    private weak var provider: PacketTunnelProvider?
+
+    /// Bind the Rust worker's settings callback to its originating provider.
+    init(provider: PacketTunnelProvider) { self.provider = provider }
+
+    /// Reports the OS callback to Rust so the worker can commit or restore its snapshot.
+    func installSettings(
+        settings: DevicePacketSettings?,
+        completion: DevicePacketSettingsCompletion
+    ) {
+        guard let provider else {
+            // With the provider gone there are no settings left to clear.
+            completion.finish(installed: settings == nil)
+            return
+        }
+        guard let settings else {
+            provider.settingsClears.clear(submit: { done in
+                provider.setTunnelNetworkSettings(nil) { error in done(error == nil) }
+            }, answer: { cleared in
+                completion.finish(installed: cleared)
+            })
+            return
+        }
+        provider.setTunnelNetworkSettings(Self.makeSettings(settings)) { error in
+            completion.finish(installed: error == nil)
+        }
+    }
+
+    /// Applies exact routes to each mesh peer in its own address family.
+    private static func makeSettings(_ plan: DevicePacketSettings) -> NEPacketTunnelNetworkSettings {
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+        let hostMask = "255.255.255.255"
+        let hostPrefix = NSNumber(value: 128)
+        let ipv4 = NEIPv4Settings(addresses: [plan.ipv4], subnetMasks: [hostMask])
+        let ipv6 = NEIPv6Settings(addresses: [plan.ipv6], networkPrefixLengths: [hostPrefix])
+        ipv4.includedRoutes = plan.ipv4Peers.map {
+            NEIPv4Route(destinationAddress: $0, subnetMask: hostMask)
+        }
+        ipv6.includedRoutes = plan.ipv6Peers.map {
+            NEIPv6Route(destinationAddress: $0, networkPrefixLength: hostPrefix)
+        }
+        settings.ipv4Settings = ipv4
+        settings.ipv6Settings = ipv6
+        settings.mtu = NSNumber(value: plan.mtu)
+        return settings
+    }
+}
+
+/// One control connection: inner TLS ciphertext over the system-validated public WebSocket.
+private final class HTTPSDeviceControl: ControlConnection {
+    /// Rust's bounded inner TLS carrier.
+    private let carrier: DeviceHttpsCarrier
+    /// Moves ciphertext both ways.
+    private let bridge: CiphertextBridge
+    /// Whether the device has seen an authenticated Pong and the worker is still live.
+    var isReady: Bool { carrier.isReady() }
+
+    /// Start both directions. The platform WebSocket validates the invitation's HTTPS origin.
+    init(socket: URLSessionWebSocketTask, carrier: DeviceHttpsCarrier) {
+        self.carrier = carrier
+        socket.maximumMessageSize = 64 * 1024
+        socket.resume()
+        bridge = CiphertextBridge(socket: socket, carrier: carrier)
+    }
+
+    /// Wait until the control worker has processed any final authenticated message.
+    func waitForEnd() async { await carrier.waitForEnd() }
+
+    /// Wait for an authenticated policy update on this connection.
+    func waitForMesh() async throws { try await carrier.waitForMesh() }
+
+    /// Cancel both ciphertext pumps and close their transports.
+    func close() { bridge.close() }
+}
+
+/// The platform WebSocket is the bridge's transport.
+extension URLSessionWebSocketTask: MessageSocket {
+    /// The next binary message. The device route sends no other kind.
+    func receiveData() async throws -> Data? {
+        guard case .data(let bytes) = try await receive() else { return nil }
+        return bytes
+    }
+
+    /// Sends one binary message.
+    func sendData(_ data: Data) async throws { try await send(.data(data)) }
+
+    /// Closes the WebSocket.
+    func shut() { cancel(with: .goingAway, reason: nil) }
+}
+
+/// The Rust TLS worker is the bridge's other side.
+extension DeviceHttpsCarrier: CiphertextCarrier {}
 
 /// Gives the UniFFI link state a stable string for the app's status line.
 private extension LinkStatus {
@@ -172,12 +776,14 @@ private struct ProviderCommand: Decodable {
 private struct JoinStatusReply: Encodable {
     /// Human-readable state for the app's status label.
     let status: String
-    /// QUIC ping time after a successful Hello exchange.
+    /// Control ping time after a successful Hello exchange.
     let rttMilliseconds: UInt64?
     /// Duration from join message receipt through the first link ping.
     let joinElapsedMilliseconds: UInt64?
     /// Extension physical-footprint samples taken across the join.
     let memorySamples: [MemorySample]
+    /// Where a failed join stopped; absent otherwise.
+    var failure: String?
 }
 
 /// One sample of the memory number used by iOS to enforce the extension limit.

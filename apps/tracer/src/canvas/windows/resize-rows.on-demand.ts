@@ -1,51 +1,60 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Resizing a window of a row group on its own (D212 amendment, D323; issue #304), on demand (D188). A window of a row group has its own
- * width and height: a drag changes this window and no other. The track (the column) is as wide as its widest window, the band as tall as
- * its tallest, and the windows that still filled their track are pinned at the width they are drawn at when a drag begins.
+ * width and height. A drag changes only its size, and the windows in the same row stay one gap apart.
  *
- * The west edge holds the window's right edge: the free space on its left takes what the width gives up, and it cannot grow west past the
- * track's left edge (the windows above and below start there). The north edge works as everywhere: free space above, the bottom holds.
+ * The west edge holds the window's right edge by shifting the start of its row. It stops growing when
+ * the first card reaches the view's left edge. The north edge keeps the window's bottom in place.
  */
 import type { ResizeEdge, ResizeFrame, ResizeStart } from "../../../../../packages/ui/src/window-resize";
 import { currentUiScale } from "../../../../../packages/ui/src/ui-scale";
 import type { Ctx, WinRec } from "../context";
+import type { WindowModel } from "../model/types";
 import { setColumnWidth } from "../layout/column-els";
 import { scrollerOf } from "../layout/columns";
 import { resizeMaxWidth } from "./resize-limit";
 
-/** Creates the resize handlers for one window in a row group; the width limit is `resizeMaxWidth` (D195, phones also the screen). */
-export function rowsResize(cx: Ctx, rec: WinRec): { begin(colEl: HTMLElement, edge: ResizeEdge): ResizeStart; apply(colEl: HTMLElement, f: ResizeFrame): void } {
+/** Resizes a card in a row group. The dragged edge sets the D195 width limit. */
+export function rowsResize(cx: Ctx, rec: WinRec): { begin(colEl: HTMLElement, edge: ResizeEdge): ResizeStart; apply(f: ResizeFrame): void } {
   const cam = cx.camera.cam;
-  /** The free space left of the window when the gesture began. */
-  let leftOrigin = 0;
+  let first: WindowModel = rec.model;
+  let inset = 0;
+  let track: { el: HTMLElement; windows: WindowModel[] } | undefined;
   return {
     begin(colEl, edge) {
-      // The windows of this column that still fill their track are pinned at the width they are drawn at, so the drag cannot move them.
-      for (const n of colEl.querySelectorAll<HTMLElement>(":scope > .ui-window")) if (!n.style.width) n.style.width = `${n.offsetWidth}px`;
+      const group = scrollerOf(colEl);
+      if (rec.model.rowX === undefined) {
+        // Spanning cells still share tracks. Keep their sizes when the resized card widens its track.
+        const windows = [...colEl.querySelectorAll<HTMLElement>(":scope > .ui-window")].flatMap((card) => {
+          const win = rec.owner.wins.get(card.dataset.windowId ?? "")?.model;
+          if (!win) return [];
+          win.w ??= card.offsetWidth;
+          return [win];
+        });
+        track = { el: colEl, windows };
+        first = rec.model;
+      } else {
+        track = undefined;
+        const rowStart = group.querySelector<HTMLElement>(`:scope > .cl-col > .ui-window[data-row="${rec.model.row}"]`);
+        first = rec.owner.wins.get(rowStart?.dataset.windowId ?? "")?.model ?? rec.model;
+      }
+      inset = first.rowInset ?? 0;
       const root = rec.card.root;
-      leftOrigin = parseFloat(root.style.marginLeft) || 0;
       const top = (parseFloat(root.style.marginTop) || 0) * cam.z;
       const width = root.offsetWidth * cam.z;
-      // D195's limit; on a phone also the screen edge on the dragged side (resize-limit.ts).
       const maxWidth = resizeMaxWidth(cx, root, width, edge, cam.z);
-      return { width, height: root.offsetHeight * cam.z, top, minWidth: 300 * currentUiScale() * cam.z, minHeight: 160 * currentUiScale() * cam.z, maxWidth, areaHeight: (scrollerOf(colEl).clientHeight - 28) * cam.z };
+      return { width, height: root.offsetHeight * cam.z, top, minWidth: 300 * currentUiScale() * cam.z, minHeight: 160 * currentUiScale() * cam.z, maxWidth, areaHeight: (group.clientHeight - 28) * cam.z };
     },
-    apply(colEl, f) {
+    apply(f) {
       const root = rec.card.root;
-      let w = Math.round(f.width / cam.z);
-      // West edge: the right edge holds, so the free space on the left takes what the width gives up. It cannot grow west past the
-      // track's left edge (the neighbours above and below start there): the width stops where the space runs out.
-      const room = f.shiftX ? leftOrigin + Math.round(f.shiftX / cam.z) : leftOrigin;
-      if (room < 0) w += room;
-      root.style.width = `${w}px`;
-      const left = f.shiftX ? Math.max(0, room) : leftOrigin;
-      root.style.marginLeft = left > 0 ? `${left}px` : "";
-      // The track is as wide as its widest window; the others keep the width they have.
-      let track = 0;
-      for (const n of colEl.querySelectorAll<HTMLElement>(":scope > .ui-window")) track = Math.max(track, (parseFloat(n.style.marginLeft) || 0) + (parseFloat(n.style.width) || 0));
-      setColumnWidth(colEl, Math.round(track), cx.state.metrics);
-      colEl.dataset.user = "1";
+      const room = inset + Math.round(f.shiftX / cam.z);
+      rec.model.w = Math.round(f.width / cam.z) + Math.min(0, room);
+      if (room > 0) first.rowInset = room; else delete first.rowInset;
+      if (track) {
+        const width = Math.max(rec.model.w, ...track.windows.map((win) => (win.w ?? 0) + (win.rowInset ?? 0)));
+        setColumnWidth(track.el, width, cx.state.metrics);
+        track.el.dataset.user = "1";
+      }
       root.style.height = `${Math.round(f.height / cam.z)}px`;
       root.style.marginTop = f.top > 0 ? `${Math.round(f.top / cam.z)}px` : "";
       root.style.flex = "none";

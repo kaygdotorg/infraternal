@@ -134,6 +134,7 @@ async fn a_device_certificate_is_admitted_only_as_a_device_and_only_while_live()
     let device = RingDevice::new();
     let (store, pool, host, fingerprint) = joined(&device).await;
     let admitted = store.admit_device(&fingerprint, NOW).await.unwrap();
+    let expected_start = NOW - crate::ca::HOST_CERT_BACKDATE;
     let (not_before, not_after): (i64, i64) =
         sqlx::query_as("SELECT not_before, not_after FROM remote_certificates WHERE fingerprint=?")
             .bind(fingerprint.as_slice())
@@ -141,8 +142,8 @@ async fn a_device_certificate_is_admitted_only_as_a_device_and_only_while_live()
             .await
             .unwrap();
     assert_eq!(admitted.host, host);
-    assert_eq!(not_before, NOW - 300);
-    assert_eq!(not_after, not_before + 604_800);
+    assert_eq!(not_before, expected_start);
+    assert_eq!(not_after, expected_start + 604_800);
     assert_eq!(admitted.not_after, not_after);
     assert!(
         store.admit(&fingerprint, NOW).await.is_err(),
@@ -153,16 +154,19 @@ async fn a_device_certificate_is_admitted_only_as_a_device_and_only_while_live()
         "no cleanup link: a device has nothing to uninstall"
     );
     assert!(
-        store.admit_device(&fingerprint, NOW - 301).await.is_err(),
-        "not before its window"
-    );
-    assert!(
         store.admit_device(&fingerprint, NOW - 1).await.is_ok(),
-        "the five-minute backdate admits a slightly slow clock"
+        "small client clock lag behind the server is admitted (#669)"
     );
     assert!(
         store
-            .admit_device(&fingerprint, NOW + 604_500)
+            .admit_device(&fingerprint, expected_start - 1)
+            .await
+            .is_err(),
+        "not before its window"
+    );
+    assert!(
+        store
+            .admit_device(&fingerprint, expected_start + 604_800)
             .await
             .is_err(),
         "not after its window"

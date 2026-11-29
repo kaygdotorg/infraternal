@@ -1,5 +1,5 @@
 //! Same-origin HTTP adapter. Cookies are capabilities; mutation requests require the pinned Origin.
-use super::{Auth, Error, Wrap};
+use super::{Auth, Error, Wrap, device_approval::ApprovalTarget};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Extension, Path, State},
@@ -139,18 +139,41 @@ struct DeviceStart {
     #[serde(default)]
     request: Option<super::devices::JoinMachineRequest>,
 }
+/// One approval request, named by its code or by its entry in the waiting list.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Code {
-    code: String,
+struct Target {
+    /// The user code of an approval link.
+    #[serde(default)]
+    code: Option<String>,
+    /// An entry of the list of waiting devices.
+    #[serde(default)]
+    request: Option<String>,
 }
-/// A passkey proof for the join-approval ceremony started for `code`.
+/// A passkey proof for the approval ceremony started for one request, named as
+/// in [`Target`].
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApproveJoin {
-    code: String,
+    /// The user code of an approval link.
+    #[serde(default)]
+    code: Option<String>,
+    /// An entry of the list of waiting devices.
+    #[serde(default)]
+    request: Option<String>,
     ceremony: String,
     proof: Value,
+}
+/// The one way a body names its request: a code or a list entry, never both or neither.
+fn approval_target<'a>(
+    code: Option<&'a str>,
+    request: Option<&'a str>,
+) -> super::Result<ApprovalTarget<'a>> {
+    match (code, request) {
+        (Some(code), None) => Ok(ApprovalTarget::Link(code)),
+        (None, Some(entry)) => Ok(ApprovalTarget::Waiting(entry)),
+        _ => Err(Error::Invalid),
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -536,18 +559,25 @@ async fn execute(
             }
         }
         "device-inspect" => {
-            let b: Code = body(value)?;
-            auth.device_inspect(cookie(headers)?, &b.code, now).await?
+            let b: Target = body(value)?;
+            let target = approval_target(b.code.as_deref(), b.request.as_deref())?;
+            auth.device_inspect(cookie(headers)?, target, now).await?
+        }
+        "device-waiting" => {
+            let _: Empty = body(value)?;
+            auth.device_waiting(cookie(headers)?, now).await?
         }
         // Every approval (CLI sign-in, machine join) is a passkey ceremony bound to its code.
         "device-approve-start" => {
-            let b: Code = body(value)?;
-            auth.device_approve_start(cookie(headers)?, &b.code, now)
+            let b: Target = body(value)?;
+            let target = approval_target(b.code.as_deref(), b.request.as_deref())?;
+            auth.device_approve_start(cookie(headers)?, target, now)
                 .await?
         }
         "device-approve-finish" => {
             let b: ApproveJoin = body(value)?;
-            auth.device_approve_finish(cookie(headers)?, &b.code, &b.ceremony, b.proof, now)
+            let target = approval_target(b.code.as_deref(), b.request.as_deref())?;
+            auth.device_approve_finish(cookie(headers)?, target, &b.ceremony, b.proof, now)
                 .await?;
             json!({"ok":true})
         }
@@ -694,7 +724,24 @@ async fn redeem_machine_join(
     preference: &str,
 ) -> super::Result<Response> {
     let approval = auth.approved_device_join(token, now).await?;
-    let issuer = issuer.ok_or(Error::RemoteUnavailable)?;
+    let Some(issuer) = issuer else {
+        tracing::warn!(
+            event = "remote_join_refused",
+            host_id = %approval.request.host_id,
+            reason = crate::remote_http::JoinRefusalReason::RemoteUnavailable.as_str(),
+            check = "invitation_issuer_configured",
+            "Machine join refused"
+        );
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(
+                crate::remote_http::JOIN_REASON_HEADER,
+                crate::remote_http::JoinRefusalReason::RemoteUnavailable.as_str(),
+            )],
+            Json(json!({"error":"enrollment unavailable"})),
+        )
+            .into_response());
+    };
     // The old host's owner is the person who approved this join with a passkey.
     // The hint grants no deletion authority on the server and no host details.
     let allow_retirement = if approval.request.mode == "system"
@@ -708,14 +755,27 @@ async fn redeem_machine_join(
     } else {
         false
     };
-    let invitation = issuer
+    let invitation = match issuer
         .issue_approved_machine_join(token, approval, now)
         .await
-        .map_err(|status| match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Error::Denied,
-            StatusCode::BAD_REQUEST => Error::Invalid,
-            _ => Error::RemoteUnavailable,
-        })?;
+    {
+        Ok(invitation) => invitation,
+        Err((status, reason)) => {
+            let (http_status, message) = match status {
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                    (StatusCode::UNAUTHORIZED, "authorization failed")
+                }
+                StatusCode::BAD_REQUEST => (StatusCode::BAD_REQUEST, "invalid request"),
+                _ => (StatusCode::SERVICE_UNAVAILABLE, "enrollment unavailable"),
+            };
+            return Ok((
+                http_status,
+                [(crate::remote_http::JOIN_REASON_HEADER, reason.as_str())],
+                Json(json!({"error": message})),
+            )
+                .into_response());
+        }
+    };
     let mut response = Json(invitation).into_response();
     if allow_retirement {
         response.headers_mut().insert(

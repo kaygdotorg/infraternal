@@ -1,0 +1,546 @@
+//! Start the shared mobile mesh node from an admitted, scoped control stream.
+
+use crate::{
+    TunnelError,
+    https_carrier::DeviceHttpsCarrier,
+    packet_flow::{DevicePacketFlow, DevicePacketSettingsOwner},
+};
+use infraternal_link::{
+    device::{REPLY_DEADLINE, close},
+    device_stream::{DeviceMeshAction, DeviceStream, admission_close_code},
+    join::Joined,
+    server_leaf_floor::{ServerLeafFloor, validity_seconds},
+};
+use infraternal_mesh_node::{
+    engine::{
+        node::Node,
+        packet_flow_host::{PacketFlowHost, ProviderStore},
+    },
+    enrolment::Enrolment,
+    node_actions::{Request, parse_action},
+    peer_stats::peer_paths,
+};
+use serde_json::json;
+use std::{
+    io,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{io::DuplexStream, sync::watch, task::spawn_blocking};
+
+/// How long a new node waits for a replaced one to release the state directory.
+/// That covers one unanswered settings call and the worker's own shutdown.
+const LEASE_DEADLINE: Duration = REPLY_DEADLINE.saturating_mul(2);
+/// The pause between attempts to take the directory lease.
+const LEASE_RETRY: Duration = Duration::from_millis(20);
+/// The longest wait before the expiry timer reads the wall clock again. The
+/// runtime's timer does not advance while the device sleeps.
+const EXPIRY_RECHECK: Duration = Duration::from_secs(30);
+
+/// One tunnel and enrollment, held by the provider across control connections.
+#[derive(uniffi::Object)]
+pub struct DeviceMeshSession {
+    /// The extension's backup-excluded state directory.
+    directory: PathBuf,
+    /// Network settings operations scoped to this provider.
+    settings: Arc<dyn DevicePacketSettingsOwner>,
+    /// This provider session can reconnect only as the same enrolled identity.
+    joined: Arc<Joined>,
+    /// Share the verified server-leaf floor across all carrier attempts.
+    floor: Arc<ServerLeafFloor>,
+    /// End packet delivery when this device's admission certificate expires.
+    expires: SystemTime,
+    /// The authenticated generation and retirement. Held only for short reads and
+    /// writes, so closing the session never waits for the node or the OS.
+    state: Mutex<SessionState>,
+    /// The running node, kept across transient control losses. Node creation and
+    /// policy changes hold this lock while they wait for the OS. Take it before
+    /// `state`, never while holding `state`.
+    node: Arc<Mutex<Option<MobileNode>>>,
+    /// Wake any active control worker after this provider session ends.
+    stopped: watch::Sender<bool>,
+    /// Becomes true once a retired session's node has stopped and let go of its state.
+    torn_down: Arc<watch::Sender<bool>>,
+}
+
+/// The authenticated generation and the platform's view of the running node.
+#[derive(Default)]
+struct SessionState {
+    /// Only the most recently authenticated carrier can dispatch coordinator actions.
+    generation: u64,
+    /// The newest claim handed to a carrier that has authenticated.
+    claims: u64,
+    /// The same plaintext endpoint is returned across control reconnections.
+    flow: Option<Arc<DevicePacketFlow>>,
+    /// Once retired, this enrollment cannot publish another worker.
+    retired: bool,
+}
+
+/// One authenticated carrier's claim to be the session's next generation.
+struct Claim {
+    /// Later claims are newer carriers.
+    number: u64,
+    /// Set once the carrier's task is gone.
+    lapsed: Arc<AtomicBool>,
+}
+
+impl Claim {
+    /// Whether this carrier is still there and nothing newer has attached. Read it
+    /// under the session's state lock.
+    fn holds(&self, state: &SessionState) -> bool {
+        !state.retired && !self.lapsed.load(Ordering::Acquire) && self.number > state.generation
+    }
+}
+
+/// Lapses a claim when its carrier's task ends or is dropped. Attaching runs on
+/// a blocking thread that outlives a dropped task, so it must be told.
+struct ClaimGuard {
+    /// The session whose state lock orders a lapse against an attach.
+    session: Arc<DeviceMeshSession>,
+    /// Shared with the claim.
+    lapsed: Arc<AtomicBool>,
+}
+
+impl Drop for ClaimGuard {
+    /// Lapse under the state lock, so an attach sees it or has already finished.
+    fn drop(&mut self) {
+        let _state = self
+            .session
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.lapsed.store(true, Ordering::Release);
+    }
+}
+
+/// Apply only the admitted device's coordinator actions on its private node.
+struct MobileNode {
+    /// `WireGuard` runtime and durable policy from the shared Apple core.
+    node: Node<PacketFlowHost>,
+    /// Same private state directory protected by the node's store lease.
+    directory: PathBuf,
+}
+
+impl DeviceMeshSession {
+    /// Capture one verified enrollment before making any transport attempt.
+    pub(crate) fn new(
+        directory: PathBuf,
+        settings: Arc<dyn DevicePacketSettingsOwner>,
+        joined: Arc<Joined>,
+        floor: Arc<ServerLeafFloor>,
+    ) -> Result<Arc<Self>, TunnelError> {
+        let leaf = joined.identity.chain.first().ok_or(TunnelError::Join)?;
+        let (_, seconds) = validity_seconds(leaf).map_err(|_| TunnelError::Join)?;
+        let seconds = u64::try_from(seconds).map_err(|_| TunnelError::Join)?;
+        let expires = UNIX_EPOCH
+            .checked_add(Duration::from_secs(seconds))
+            .ok_or(TunnelError::Join)?;
+        Ok(Arc::new(Self {
+            directory,
+            settings,
+            joined,
+            floor,
+            expires,
+            state: Mutex::default(),
+            node: Arc::default(),
+            stopped: watch::channel(false).0,
+            torn_down: Arc::new(watch::channel(false).0),
+        }))
+    }
+
+    /// Claim the next generation for a carrier that has just authenticated. The
+    /// claim lapses when the returned guard is dropped.
+    fn claim(self: &Arc<Self>) -> Option<(ClaimGuard, Claim)> {
+        let number = {
+            let mut state = self.state.lock().ok()?;
+            state.claims = state.claims.checked_add(1)?;
+            state.claims
+        };
+        let lapsed = Arc::new(AtomicBool::new(false));
+        let guard = ClaimGuard {
+            session: Arc::clone(self),
+            lapsed: Arc::clone(&lapsed),
+        };
+        Some((guard, Claim { number, lapsed }))
+    }
+
+    /// Install a generation only after its independent TLS and device Hello have
+    /// succeeded, and only for a carrier whose claim still holds.
+    fn attach(&self, claim: &Claim) -> Result<u64, TunnelError> {
+        let mut node = self.node.lock().map_err(|_| TunnelError::Runtime)?;
+        self.check_live()?;
+        if !claim.holds(&*self.state.lock().map_err(|_| TunnelError::Runtime)?) {
+            return Err(TunnelError::Join);
+        }
+        if node.is_none() {
+            let (mesh, flow) = self.start_node()?;
+            let mut state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
+            if state.retired {
+                return Err(TunnelError::Join);
+            }
+            *node = Some(mesh);
+            state.flow = Some(flow);
+        }
+        let mut state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
+        if !claim.holds(&state) {
+            return Err(TunnelError::Join);
+        }
+        if let Some(mesh) = node.as_mut() {
+            mesh.node.discard_pending_snapshot();
+        }
+        state.generation = claim.number;
+        Ok(state.generation)
+    }
+
+    /// Refuse a retired or expired enrollment.
+    fn check_live(&self) -> Result<(), TunnelError> {
+        let state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
+        if state.retired || SystemTime::now() >= self.expires {
+            return Err(TunnelError::Join);
+        }
+        Ok(())
+    }
+
+    /// Restore the node from its private directory and start its packet worker.
+    ///
+    /// A session replaced a moment ago may still hold the directory while its
+    /// worker clears its settings. The lease is released only after that, so waiting
+    /// for it also orders the old settings update before any new one.
+    fn start_node(&self) -> Result<(MobileNode, Arc<DevicePacketFlow>), TunnelError> {
+        let enrolment = Enrolment::new(
+            &self.joined.ca,
+            &self.joined.host_id.to_string(),
+            &self.joined.identity.signer.public_key_spki(),
+        );
+        let deadline = Instant::now() + LEASE_DEADLINE;
+        loop {
+            let (open, ready) =
+                DevicePacketFlow::prepare(Arc::clone(&self.settings), self.stopped.subscribe());
+            match Node::restore_with_open(&self.directory, Some(&enrolment), || Ok(open)) {
+                Ok(node) => {
+                    let flow = DevicePacketFlow::from_registered(ready)?;
+                    let mesh = MobileNode {
+                        node,
+                        directory: self.directory.clone(),
+                    };
+                    return Ok((mesh, flow));
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline
+                        && !*self.stopped.borrow() =>
+                {
+                    std::thread::sleep(LEASE_RETRY);
+                }
+                Err(_) => return Err(TunnelError::Runtime),
+            }
+        }
+    }
+
+    /// Limit detached packet delivery by the same certificate validity as a connected device.
+    async fn wait_for_expiry(&self) {
+        while let Ok(remaining) = self.expires.duration_since(SystemTime::now()) {
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(remaining.min(EXPIRY_RECHECK)).await;
+        }
+        self.retire(None);
+    }
+
+    /// End plaintext delivery immediately and release the worker on its own thread.
+    /// Returns without waiting for the node or the OS.
+    fn retire(&self, generation: Option<u64>) {
+        let flow = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if state.retired || generation.is_some_and(|generation| generation != state.generation)
+            {
+                return;
+            }
+            state.retired = true;
+            self.stopped.send_replace(true);
+            state.flow.take()
+        };
+        if let Some(flow) = flow {
+            flow.admit_packets(false);
+        }
+        let node = Arc::clone(&self.node);
+        let torn_down = Arc::clone(&self.torn_down);
+        std::thread::spawn(move || {
+            let retired = node.lock().unwrap_or_else(PoisonError::into_inner).take();
+            drop(retired);
+            torn_down.send_replace(true);
+        });
+    }
+
+    /// Authenticate this attempt and dispatch only while it owns the current generation.
+    pub(crate) async fn run(
+        self: Arc<Self>,
+        carrier: DuplexStream,
+        on_policy: impl Fn() + Send + Sync + 'static,
+    ) {
+        let mut stopped = self.stopped.subscribe();
+        if *stopped.borrow_and_update() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = stopped.changed() => {}
+            () = self.wait_for_expiry() => {}
+            () = Arc::clone(&self).serve(carrier, on_policy) => {}
+        }
+    }
+
+    /// Keep the current worker when an authenticated carrier drops or is replaced.
+    async fn serve(
+        self: Arc<Self>,
+        carrier: DuplexStream,
+        on_policy: impl Fn() + Send + Sync + 'static,
+    ) {
+        let Ok(attempt_generation) = self.state.lock().map(|state| state.generation) else {
+            return;
+        };
+        let mut control = match DeviceStream::connect_mesh(
+            carrier,
+            &self.joined,
+            &self.floor,
+            "infraternal-ios/1",
+        )
+        .await
+        {
+            Ok(control) => control,
+            Err(error) => {
+                if admission_close_code(&error).is_some_and(ends_enrollment) {
+                    self.retire(Some(attempt_generation));
+                }
+                return;
+            }
+        };
+        // Held until this task ends: dropping it lapses the claim.
+        let Some((_guard, claim)) = self.claim() else {
+            return;
+        };
+        let session = Arc::clone(&self);
+        let Ok(Ok(generation)) = spawn_blocking(move || session.attach(&claim)).await else {
+            return;
+        };
+        let on_policy = Arc::new(on_policy);
+        if let Ok(code) = control
+            .run_mesh(|action, input| {
+                let session = Arc::clone(&self);
+                let on_policy = Arc::clone(&on_policy);
+                async move {
+                    let (reply, policy_applied) =
+                        spawn_blocking(move || session.dispatch(generation, action, &input))
+                            .await
+                            .ok()
+                            .flatten()?;
+                    if policy_applied {
+                        on_policy();
+                    }
+                    Some(reply)
+                }
+            })
+            .await
+            && ends_enrollment(code)
+        {
+            self.retire(Some(generation));
+        }
+    }
+
+    /// Whether `generation` still names the live, unexpired authenticated stream.
+    fn is_current(&self, state: &SessionState, generation: u64) -> bool {
+        !state.retired && generation == state.generation && SystemTime::now() < self.expires
+    }
+
+    /// Apply a call only if it belongs to the current authenticated stream.
+    fn dispatch(
+        &self,
+        generation: u64,
+        action: DeviceMeshAction,
+        input: &[u8],
+    ) -> Option<(Vec<u8>, bool)> {
+        let mut node = self.node.lock().ok()?;
+        if !self.is_current(&*self.state.lock().ok()?, generation) {
+            return None;
+        }
+        let result = node.as_mut()?.action(action, input)?;
+        if result.1 {
+            // Retirement may have arrived while the node worked. Admit under the
+            // state lock so a retirement can only follow, and stop delivery.
+            let state = self.state.lock().ok()?;
+            if !self.is_current(&state, generation) {
+                return None;
+            }
+            state.flow.as_ref()?.admit_packets(true);
+        }
+        Some(result)
+    }
+}
+
+/// Only a confirmed revocation or expiry ends the provider's enrollment.
+fn ends_enrollment(code: u16) -> bool {
+    matches!(u32::from(code), close::REVOKED | close::EXPIRED)
+}
+
+/// One installed peer's direct path, for the phone's diagnostic list.
+#[derive(uniffi::Record)]
+pub struct DevicePeerPath {
+    /// The peer's mesh IPv4 address.
+    pub address: String,
+    /// Where packets are sent; absent while this node waits to hear from the peer.
+    pub endpoint: Option<String>,
+    /// Seconds since the last handshake; absent before the first one.
+    pub handshake_age_secs: Option<u64>,
+    /// Bytes received from the peer.
+    pub received_bytes: u64,
+    /// Bytes sent to the peer.
+    pub sent_bytes: u64,
+}
+
+#[uniffi::export]
+impl DeviceMeshSession {
+    /// The paths to the node's peers, or nothing while the node is busy applying a
+    /// change, is gone, or has no policy yet. It never waits for the node, whose
+    /// change may be waiting for the provider that asks.
+    pub fn peer_paths(&self) -> Option<Vec<DevicePeerPath>> {
+        let node = self.node.try_lock().ok()?;
+        let node = &node.as_ref()?.node;
+        let counters = node.counters().ok()?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        Some(
+            peer_paths(node.config()?, &counters, now)
+                .into_iter()
+                .map(|path| DevicePeerPath {
+                    address: path.address.to_string(),
+                    endpoint: path.endpoint.map(|endpoint| endpoint.to_string()),
+                    handshake_age_secs: path.handshake_age_secs,
+                    received_bytes: path.received_bytes,
+                    sent_bytes: path.sent_bytes,
+                })
+                .collect(),
+        )
+    }
+
+    /// Open a new bounded control carrier for the same provider-owned node.
+    /// # Errors
+    /// Reports an unavailable worker or a retired enrollment.
+    pub fn start_https(self: Arc<Self>) -> Result<Arc<DeviceHttpsCarrier>, TunnelError> {
+        if self.is_retired() {
+            return Err(TunnelError::Join);
+        }
+        DeviceHttpsCarrier::start_mesh(Arc::clone(&self.joined), Arc::clone(&self.floor), self)
+    }
+
+    /// Return the plaintext endpoint while the provider owns the admitted node.
+    /// # Errors
+    /// Reports a retired session or a node that has not yet authenticated.
+    pub fn packet_flow(&self) -> Result<Arc<DevicePacketFlow>, TunnelError> {
+        let state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
+        state.flow.as_ref().map(Arc::clone).ok_or(TunnelError::Join)
+    }
+
+    /// Report terminal authentication loss and enforce expiry between carriers.
+    pub fn is_retired(&self) -> bool {
+        if SystemTime::now() >= self.expires {
+            self.retire(None);
+        }
+        *self.stopped.borrow()
+    }
+
+    /// End the provider-owned node and reject subsequent control attempts.
+    pub fn close(&self) {
+        self.retire(None);
+    }
+
+    /// Close, then wait until the node has stopped, cleared its settings and
+    /// released its state. The provider waits for this before it reports a stop.
+    pub async fn shutdown(&self) {
+        self.retire(None);
+        let mut done = self.torn_down.subscribe();
+        let _ = done.wait_for(|done| *done).await;
+    }
+}
+
+impl Drop for DeviceMeshSession {
+    /// Drop the worker once the provider and all control attempts have released it.
+    fn drop(&mut self) {
+        self.retire(None);
+    }
+}
+
+impl MobileNode {
+    /// Dispatch only the strict shared parser's device-compatible mesh operations.
+    fn action(&mut self, action: DeviceMeshAction, input: &[u8]) -> Option<(Vec<u8>, bool)> {
+        let (reply, applied) = match parse_action(action.name(), input).ok()? {
+            Request::Identity {
+                routes: false,
+                compact_access,
+                key_rotation,
+                authority_epoch,
+                rotation_continuity,
+                ..
+            } => (
+                json!({
+                    "public_key": self.node.interface_key()?,
+                    "port": self.node.listen_port()?,
+                    "compact_access": compact_access,
+                    "key_rotation": key_rotation,
+                    "authority_epoch": authority_epoch,
+                    "rotation_continuity": rotation_continuity,
+                }),
+                false,
+            ),
+            Request::Configure(chunk) => {
+                let applied = self.node.chunk(*chunk).ok()?;
+                let version = self.node.config().map(|config| config.version);
+                (json!({"applied":applied,"version":version}), applied)
+            }
+            Request::Status => {
+                let config = self.node.config();
+                let state = if config.is_some() { "On" } else { "Waiting" };
+                (
+                    json!({"state":state,"peer_count":config.map_or(0, |config| config.peers.len())}),
+                    false,
+                )
+            }
+            Request::RotationPrepare(operation) => {
+                let public_key = self
+                    .node
+                    .prepare_rotation(&operation.operation_id, operation.sequence)
+                    .ok()?;
+                (json!({"public_key":public_key}), false)
+            }
+            Request::RotationCommit(operation) => {
+                let identity = self
+                    .node
+                    .commit_rotation(&operation.operation_id, operation.sequence)
+                    .ok()?;
+                (json!({"public_key":identity.public_key}), false)
+            }
+            Request::RotationFinish(operation) => {
+                self.node
+                    .finish_rotation(&operation.operation_id, operation.sequence)
+                    .ok()?;
+                (json!({}), false)
+            }
+            Request::Relays(relays) => {
+                ProviderStore::save_relays(&self.directory, &relays).ok()?;
+                (json!({"accepted":true}), false)
+            }
+            _ => return None,
+        };
+        Some((serde_json::to_vec(&reply).ok()?, applied))
+    }
+}
+
+/// The Apple host regression uses only loopback and a fixture settings callback.
+#[cfg(all(test, target_os = "macos"))]
+#[path = "mobile_mesh_tests.rs"]
+mod tests;

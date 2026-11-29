@@ -2400,6 +2400,7 @@ fn run_server_foreground(
     }
 }
 
+/// Run the embedded infraternal agent on its inherited authenticated channel.
 #[cfg(feature = "plugin-agent")]
 fn run_embedded_agent(
     registry: &ActionRegistry,
@@ -2427,6 +2428,8 @@ fn run_embedded_agent(
         );
     };
     let state = matches.get_one::<String>("state").map(PathBuf::from);
+    #[cfg(all(feature = "mesh-transport-proof", target_os = "linux"))]
+    remote::enable_fixture_relay_websocket();
     match infraternal_agent::run_embedded(fd, state) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => report_failure(
@@ -3539,6 +3542,7 @@ fn run_remote_agent(
                     None if remote::mesh_restore_failure(error).is_some() => Exit::NotAllowed,
                     Some(
                         remote::Failure::Refused
+                        | remote::Failure::JoinRefused(_)
                         | remote::Failure::SharedFile
                         | remote::Failure::Upgrade
                         | remote::Failure::AgentLink,

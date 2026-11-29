@@ -57,7 +57,12 @@ export function createNav(cx: Ctx): Nav {
     viewport.toggleAttribute("data-snap", state.canvasLock);
     for (const l of listeners) l();
   };
-  const stopsFor = (c: ViewRec): Stops => stops(c.view, cx.view.contentRect(c), camera.vw, camera.vh, state.metrics.narrow, state.metrics.minW, state.metrics.maxW);
+  const baseStops = (c: ViewRec): Stops => stops(c.view, cx.view.contentRect(c), camera.vw, camera.vh, state.metrics.narrow, state.metrics.minW, state.metrics.maxW);
+  const stopsFor = (c: ViewRec): Stops => {
+    const base = baseStops(c);
+    const active = state.activeWin;
+    return (active?.owner === c ? rows?.resizedStops(c, base, active.model.row) : undefined) ?? base;
+  };
   const nearestStop = (c: ViewRec, x: number): number => nearest(stopsFor(c), x);
   const rowGroups = (c: ViewRec): boolean => c.view.layout === "tiled" && c.view.cols.some((col) => col.group !== undefined);
   // The rules for a view of rows of windows (Settings) load once such a view exists (D188): `camera/rows.on-demand.ts`.
@@ -65,15 +70,18 @@ export function createNav(cx: Ctx): Nav {
   const ensureRows = (c: ViewRec): void => {
     if (rows || rowsLoading || !rowGroups(c)) return;
     rowsLoading = true;
-    void onDemand(() => import("./rows.on-demand")).then((m) => { rows = m.createRows(cx, stopsFor, (v, i) => { goStop(v, i); }); }, () => { rowsLoading = false; });
+    void onDemand(() => import("./rows.on-demand")).then((m) => { rows = m.createRows(cx, baseStops, (v, i) => { goStop(v, i); }); }, () => { rowsLoading = false; });
   };
+  /** Resolves the next stop in the band the camera will show. */
   const snapCam = (c: ViewRec, i: number, band?: number): Cam => {
-    const st = stopsFor(c);
+    const st = baseStops(c);
     ensureRows(c);
+    const row = band ?? rows?.bandInView(c);
+    const resized = rows?.resizedStops(c, st, row);
     // In a view of rows the stops are the columns' up to the end of the row being shown, and then the end itself (the last window,
     // whole on screen) if no column's stop reaches it. Stepping past it stays there.
-    const limit = rows?.limit(c, st, band);
-    const stops = limit === undefined ? st.lefts : [...st.lefts.filter((l) => l <= limit), ...(st.lefts.some((l) => Math.abs(l - limit) < 2) ? [] : [limit])];
+    const limit = resized ? undefined : rows?.limit(c, st, row);
+    const stops = resized?.lefts ?? (limit === undefined ? st.lefts : [...st.lefts.filter((l) => l <= limit), ...(st.lefts.some((l) => Math.abs(l - limit) < 2) ? [] : [limit])]);
     const idx = clamp(i, 0, stops.length - 1), left = stops[idx]!;
     state.snapIdx = idx;
     return { cx: left + st.view / 2, cy: st.cy, z: st.z };
@@ -135,14 +143,18 @@ export function createNav(cx: Ctx): Nav {
       // NEXT column's stop on a wide viewport, which left the window at the screen's left edge, or off it, with its
       // neighbour out of view (#141).
       const colW = drawnWidthOf(colEl) || state.metrics.colW;
-      const st = stopsFor(c);
+      const st = baseStops(c);
       const content = cx.view.contentRect(c).x;
       // A window of a group (D212): when the whole group fits the viewport, the camera rests on the group's middle, so a
       // half is never framed with the other half and the spanning window's header cut off the screen (the minimum shift).
       const group = colEl.parentElement?.classList.contains("cl-group") ? colEl.parentElement : undefined;
       const members = group ? [...group.querySelectorAll<HTMLElement>(":scope > .cl-col")] : [];
       const gw = members.reduce((sum, col) => sum + drawnWidthOf(col), 0) + COLUMN_GAP * Math.max(0, members.length - 1);
-      if (group && gw <= st.view) {
+      const resized = rows?.resizedStops(c, st, rec.model.row);
+      if (resized && rec.model.rowX !== undefined) {
+        const centre = content + rec.model.rowX + (rec.model.w ?? colW) / 2;
+        goStop(c, nearest(resized, centre), instant, rec.model.row);
+      } else if (group && gw <= st.view) {
         const first = members[0]!;
         let gLeft = 0;
         for (const col of cols) { if (col === first) break; gLeft += (drawnWidthOf(col) || state.metrics.colW) + COLUMN_GAP; }
