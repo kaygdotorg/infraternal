@@ -22,12 +22,15 @@ impl Fixture {
     }
 
     /// Session shims bind `base/sessions/sessions/<32 hex>.sock`, which is
-    /// longer than the shared fixture's `AF_UNIX` budget allows for, so these
-    /// tests take a private directory directly under /tmp.
+    /// longer than the shared fixture's `AF_UNIX` budget allows. Keep these
+    /// fixtures under `/tmp` even when a job sets a private `TMPDIR`: the
+    /// explicit-runtime test must still see `/tmp` as a shared ancestor.
     fn short() -> Self {
-        let socket_directory =
-            SocketTempDir::new("base/sessions/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sock")
-                .unwrap();
+        let socket_directory = SocketTempDir::in_root(
+            "/tmp",
+            "base/sessions/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sock",
+        )
+        .unwrap();
         Self::prepare(
             socket_directory.path().to_path_buf(),
             None,
