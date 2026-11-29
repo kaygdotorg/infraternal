@@ -3,7 +3,8 @@
 /// The native Metal canvas replaces this view. Its host (J1433's foundation) takes
 /// the same place with the same inputs: the signed-in server, filling the detail
 /// area. Until then the Console is opened in the browser. A web canvas inside the
-/// app is not used.
+/// app is not used. Check the sidebar after the replacement: on macOS 26 its rows
+/// disappeared next to a detail view that did not scroll.
 
 import SwiftUI
 
@@ -15,8 +16,9 @@ struct CanvasArea: View {
     let openInBrowser: () -> Void
 
     var body: some View {
-        ZStack {
-            DottedBackground()
+        // The detail area is a scroll view like This Mac's. With a plain stack here,
+        // macOS 26 drew the sidebar without its rows (found on the test Mac).
+        ScrollView {
             VStack(spacing: 12) {
                 Image(systemName: "terminal")
                     .font(.system(size: 28, weight: .light))
@@ -37,7 +39,11 @@ struct CanvasArea: View {
                     .accessibilityIdentifier("open-in-browser")
             }
             .padding(32)
+            .frame(maxWidth: .infinity)
+            .containerRelativeFrame(.vertical)
         }
+        .scrollBounceBehavior(.basedOnSize)
+        .background { DottedBackground() }
     }
 }
 
@@ -45,6 +51,7 @@ struct CanvasArea: View {
 private struct DottedBackground: View {
     var body: some View {
         Canvas { context, size in
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Ink.background))
             let spacing: CGFloat = 24
             var dots = Path()
             for x in stride(from: spacing / 2, to: size.width, by: spacing) {
@@ -54,7 +61,6 @@ private struct DottedBackground: View {
             }
             context.fill(dots, with: .color(Ink.secondary.opacity(0.25)))
         }
-        .background(Ink.background)
         .accessibilityHidden(true)
     }
 }
