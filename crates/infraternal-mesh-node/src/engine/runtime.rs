@@ -2217,6 +2217,43 @@ mod relay_tests {
         state.stop().await.unwrap();
     }
 
+    /// A passive direct peer has no endpoint yet, but a fresh snapshot must retain its
+    /// negotiated side socket. Only the relay handshake callbacks suppress that setting.
+    #[tokio::test]
+    async fn passive_direct_peer_keeps_its_negotiated_side_socket() {
+        let peer = Peer {
+            key: key(8),
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 2),
+                ipv6: "fd01::2".parse().unwrap(),
+            },
+            endpoint: None,
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: true,
+        };
+        let mut state = start_runtime(test_config(peer.clone(), 1, Some("epoch-1"))).await;
+        let mut changed = peer;
+        changed.ipv4_only = true;
+        let next = test_config(changed, 2, Some("epoch-1"));
+        let budgets = TestHost::probe_paths(Some(&next));
+        let before = state.engine_addresses(&next).await;
+        state.apply(next, budgets, &before).await.unwrap();
+
+        assert!(state.relayed.is_empty());
+        let peers = state
+            .device
+            .as_ref()
+            .unwrap()
+            .read(async |reader| reader.peers().await)
+            .await;
+        assert_eq!(peers[0].peer.endpoint, None);
+        assert_eq!(peers[0].peer.side_port, Some(true));
+        state.stop().await.unwrap();
+    }
+
     /// Key overlap (`previous_active == true`) routes relay operations to `active_peer_key`
     /// (`previous_key`), and a failed `set_endpoint` never pollutes `self.relayed`.
     #[tokio::test]
