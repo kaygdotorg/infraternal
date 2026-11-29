@@ -259,7 +259,7 @@ test("desktop palette keyboard selection reaches the stable build shell row", as
   await expect(page.locator("#palette")).toBeVisible();
   await page.keyboard.type("shell", { delay: 0 });
   await expect(page.locator(`#palette-results .result[data-action="${shellAction}"]`)).toBeVisible();
-  // Let any on-demand search reply land before measuring row positions.
+  // sleep: let the on-demand search reply land before measuring row positions.
   await page.waitForTimeout(350);
   const actions = await page.locator("#palette-results .result").evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.action ?? ""));
   const targetIndex = actions.indexOf(shellAction);
