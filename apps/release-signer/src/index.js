@@ -125,8 +125,7 @@ async function signRelease(env, version) {
   const prefix = `releases/${version}/`;
   if (await env.BUILDS.head(`${prefix}SHA256SUMS.sig`)) throw new Refusal("already signed");
   const index = await readIndex(env);
-  const last = index.at(-1);
-  if (last && Date.now() - Date.parse(last.signed_at) < 60_000) throw new Refusal("one signature per minute");
+  checkSigningRate(index.entries);
 
   const names = [];
   let cursor;
@@ -163,8 +162,7 @@ async function signRelease(env, version) {
   await env.BUILDS.put(`${prefix}SHA256SUMS.sig`, signature, { httpMetadata: { contentType: "text/plain" } });
 
   const entry = { version, channel: channelOf(version), files: names, sums_sha256: hex(await digest(enc.encode(sums))), signed_at: new Date().toISOString() };
-  index.push(entry);
-  await env.BUILDS.put("releases/index.json", JSON.stringify(index, null, 2), { httpMetadata: { contentType: "application/json" } });
+  await appendIndex(env, index, entry);
   await env.BUILDS.put(`releases/channels/${entry.channel}.json`, JSON.stringify(entry, null, 2), { httpMetadata: { contentType: "application/json" } });
   if (env.NOTIFY_URL) {
     try { await fetch(env.NOTIFY_URL, { method: "POST", body: `infraternal ${version} signed (${names.length} files)` }); } catch { /* notification is best effort */ }
@@ -172,10 +170,35 @@ async function signRelease(env, version) {
   return entry;
 }
 
-/** The public append-only release list from `releases/index.json`; empty before the first release. */
+/** The public release list and its storage tag, empty before the first release. */
 async function readIndex(env) {
   const obj = await env.BUILDS.get("releases/index.json");
-  return obj ? JSON.parse(await obj.text()) : [];
+  return obj ? { entries: JSON.parse(await obj.text()), etag: obj.httpEtag } : { entries: [] };
+}
+
+/** Reject a burst of signatures from any release channel. */
+function checkSigningRate(entries) {
+  const last = entries.at(-1);
+  if (last && Date.now() - Date.parse(last.signed_at) < 60_000) throw new Refusal("one signature per minute");
+}
+
+/** Create a metadata object or replace the exact R2 object we read. */
+function putJson(bucket, path, value, etag) {
+  const onlyIf = etag ? new Headers({ "If-Match": etag }) : new Headers({ "If-None-Match": "*" });
+  return bucket.put(path, JSON.stringify(value, null, 2), {
+    onlyIf, httpMetadata: { contentType: "application/json" },
+  });
+}
+
+/** Keep any concurrent additions to the public index and recheck the rate limit before a retry. */
+async function appendIndex(env, index, entry) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    checkSigningRate(index.entries);
+    const result = await putJson(env.BUILDS, "releases/index.json", [...index.entries, entry], index.etag);
+    if (result !== null) return;
+    index = await readIndex(env);
+  }
+  throw new Refusal("release index changed during publication");
 }
 
 /**

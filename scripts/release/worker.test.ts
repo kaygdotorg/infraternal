@@ -117,3 +117,42 @@ test("only accepts the Bearer scheme and compares fixed-width digests for any to
   digest.mockRestore();
  }
 });
+
+test("uses a conditional ETag write when appending to the public index", async () => {
+ const version = "0.2.0";
+ const index = "releases/index.json";
+ const { env, store } = await fixture(version);
+ const former = { version: "0.1.0", signed_at: "2026-11-01T00:00:00.000Z" };
+ const concurrent = { version: "edge-20261101T000000Z", signed_at: "2026-11-01T00:00:00.000Z" };
+ store.set(index, enc.encode(JSON.stringify([former])));
+ let etag = "original";
+ let writes = 0;
+ const get = env.BUILDS.get;
+ const put = env.BUILDS.put;
+ const builds = {
+  ...env.BUILDS,
+  async get(name: string) {
+   const data = await get(name);
+   return data && name === index ? { ...data, etag, httpEtag: `"${etag}"` } : data;
+  },
+  async put(name: string, body: string, options?: { onlyIf?: Headers }) {
+   if (name !== index) {
+    await put(name, body);
+    return { etag: "other" };
+   }
+   if (++writes === 1) {
+    await put(index, JSON.stringify([former, concurrent]));
+    etag = "changed";
+   }
+   const match = options?.onlyIf?.get("If-Match");
+   if (match && match !== `"${etag}"`) return null;
+   await put(name, body);
+   return { etag: "latest" };
+  },
+ };
+ const response = await worker.fetch(request("/sign", { version }), { ...env, BUILDS: builds });
+ expect(response.status).toBe(200);
+ expect(writes).toBe(2);
+ const entries = JSON.parse(new TextDecoder().decode(store.get(index)));
+ expect(entries.map((entry: { version: string }) => entry.version)).toEqual([former.version, concurrent.version, version]);
+});
