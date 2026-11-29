@@ -49,17 +49,17 @@ const FAMILY_ALL = 10;
 type Finding = string;
 
 /**
- * Loads a fresh clusters mockup with a second terminal window active (so window actions and the session manager have a target),
- * and installs the watcher in the page.
+ * Loads a fresh clusters mockup and installs the watcher in the page. Normal sweeps add a window so window actions have a target.
+ * `stableShell` uses the mock inventory's seeded shell, because a newly created shell changes its name after two seconds.
  */
-async function fresh(page: Page, size: { width: number; height: number }): Promise<void> {
+async function fresh(page: Page, size: { width: number; height: number }, stableShell = false): Promise<void> {
   await page.setViewportSize({ width: size.width, height: size.height });
-  await page.goto(OPEN);
+  await page.goto(stableShell ? `${OPEN}&shells=1` : OPEN);
   await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
   // sleep: let the mockup's opening motion finish before the camera is sent to the Console view
   await page.waitForTimeout(1200);
   await page.evaluate(() => (window as unknown as { __tracerClusters: { flyView(id: string, instant?: boolean): void } }).__tracerClusters.flyView("console", true));
-  await page.evaluate(() => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: "canvas:new:right", source: "pointer" } })));
+  if (!stableShell) await page.evaluate(() => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: "canvas:new:right", source: "pointer" } })));
   // sleep: the new window is placed and the opening motion of the page is over, before the idle baseline is taken
   await page.waitForTimeout(1500);
   await page.evaluate(() => {
@@ -229,14 +229,17 @@ for (const size of SIZES) {
         await expect(page.locator("#palette-results .result").first()).toBeVisible();
         // sleep: the filtered list is rendered and the palette's own open has finished, so only the Enter is measured
         await page.waitForTimeout(300);
-        // The label can match another row first ("Ink" matches a settings row whose action ends in add-link): walk down to the wanted
-        // row, and fail the row if it cannot be selected, rather than pressing Enter on the wrong one.
+        // A late provider can insert a row before the current selection. Walk from the selected row, not from index zero.
         const actions = await page.locator("#palette-results .result").evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.action ?? ""));
         const at = actions.indexOf(action);
         if (at < 0) { failures.push(`${label}: the row ${action} is not in the list the label filters to`); continue; }
-        for (let step = 0; step < at; step++) await page.keyboard.press("ArrowDown");
         const chosen = await page.locator('#palette-results .result[aria-selected="true"]').getAttribute("data-action");
-        if (chosen !== action) { failures.push(`${label}: Enter would press ${chosen}, not ${action}`); continue; }
+        const from = actions.indexOf(chosen ?? "");
+        if (from < 0) { failures.push(`${label}: selected row ${chosen} is not in the filtered list`); continue; }
+        const key = at < from ? "ArrowUp" : "ArrowDown";
+        for (let step = 0; step < Math.abs(at - from); step++) await page.keyboard.press(key);
+        const afterWalk = await page.locator('#palette-results .result[aria-selected="true"]').getAttribute("data-action");
+        if (afterWalk !== action) { failures.push(`${label}: Enter would press ${afterWalk}, not ${action}`); continue; }
         const found = await sweep(page, () => page.keyboard.press("Enter"));
         if (found.length) failures.push(`${label} (${action}): ${found.join("; ")}`);
       }
@@ -244,3 +247,46 @@ for (const size of SIZES) {
     });
   });
 }
+
+/** Arrow navigation starts from the selected result when providers insert rows ahead of it. */
+test("desktop palette keyboard selection reaches the stable build shell row", async ({ page }) => {
+  test.setTimeout(60_000);
+  await fresh(page, { width: 1440, height: 900 }, true);
+  const shell = await page.evaluate(() => (window as unknown as { __tracerClusters: { sessions(): { hosts: Array<{ host: string; sessions: Array<{ id: string; name: string }> }> } } }).__tracerClusters.sessions().hosts.flatMap(({ host, sessions }) => sessions.map((session) => ({ host, ...session }))).find((session) => session.id === "shell-x1"));
+  expect(shell?.name).toBe("shell");
+  const shellAction = `canvas:session:${shell!.host}/${shell!.id}`;
+  await page.keyboard.press(PALETTE);
+  await expect(page.locator("#palette")).toBeVisible();
+  await page.keyboard.type("shell", { delay: 0 });
+  await expect(page.locator(`#palette-results .result[data-action="${shellAction}"]`)).toBeVisible();
+  // Let any on-demand search reply land before measuring row positions.
+  await page.waitForTimeout(350);
+  const actions = await page.locator("#palette-results .result").evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.action ?? ""));
+  const targetIndex = actions.indexOf(shellAction);
+  expect(targetIndex, "the build shell row is in the filtered list").toBeGreaterThanOrEqual(0);
+  const selected = page.locator('#palette-results .result[aria-selected="true"]');
+  const selectedBeforeWalk = await selected.getAttribute("data-action");
+  const selectedIndex = actions.indexOf(selectedBeforeWalk ?? "");
+  expect(selectedIndex, "the selected row is in the filtered list").toBeGreaterThanOrEqual(0);
+  const selectedIdBeforeWalk = await selected.getAttribute("id");
+  await expect(page.locator("#palette-input")).toHaveAttribute("aria-activedescendant", selectedIdBeforeWalk!);
+  const selectionTrace = [selectedBeforeWalk ?? ""];
+  const key = targetIndex < selectedIndex ? "ArrowUp" : "ArrowDown";
+  for (let step = 0; step < Math.abs(targetIndex - selectedIndex); step += 1) {
+    await page.locator("#palette-input").press(key);
+    selectionTrace.push((await selected.getAttribute("data-action")) ?? "");
+  }
+
+  await expect(selected, `filtered actions: ${actions.join(" | ")}; selected before arrows: ${selectedBeforeWalk}; trace: ${selectionTrace.join(" | ")}; target index: ${targetIndex}`).toHaveAttribute("data-action", shellAction);
+  const selectedId = await selected.getAttribute("id");
+  expect(selectedId).toBeTruthy();
+  await expect(page.locator("#palette-input")).toHaveAttribute("aria-activedescendant", selectedId!);
+  await page.evaluate(() => {
+    const tracked = window as Window & { __selectedPaletteAction?: string };
+    tracked.addEventListener("tracer:canvas-action", (event) => {
+      tracked.__selectedPaletteAction = (event as CustomEvent<{ action: string }>).detail.action;
+    }, { once: true });
+  });
+  await page.locator("#palette-input").press("Enter");
+  await expect.poll(() => page.evaluate(() => (window as Window & { __selectedPaletteAction?: string }).__selectedPaletteAction)).toBe(shellAction);
+});
