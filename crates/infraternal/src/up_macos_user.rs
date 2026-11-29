@@ -371,7 +371,7 @@ pub(crate) async fn run(
     if let Some(outcome) =
         refresh_existing(&paths, uid, &sudo, &executable, json_output, cancelled).await
     {
-        return outcome;
+        return outcome.map(|refreshed| emit(refreshed.result(&paths), json_output, Exit::Ok));
     }
     let helper_existed = preflight(&paths, uid).map_err(|error| {
         eprintln!("{error}");
@@ -395,7 +395,15 @@ pub(crate) async fn run(
         &origin,
         &hostname,
         &executable,
-        json_output,
+        |approval| {
+            print_approval(
+                json_output,
+                approval.machine_key,
+                approval.user_code,
+                approval.link,
+            )
+        },
+        || {},
         cancelled,
     )
     .await?;
@@ -519,7 +527,7 @@ async fn refresh_existing(
     executable: &Path,
     json_output: bool,
     cancelled: &Cancellation,
-) -> Option<Result<ExitCode, Failure>> {
+) -> Option<Result<Refreshed, Failure>> {
     if !exists(&paths.receipt()).ok()? || macos_helper::registered_uid().ok()? != Some(uid) {
         return None;
     }
@@ -631,31 +639,13 @@ async fn refresh_existing(
         None
     };
     Some(match refreshed {
-        Ok(()) => Ok(emit(
-            CommandResult::new(
-                "up",
-                CommandState::Ready,
-                "This Mac's user-mode install now runs this build; its enrollment is unchanged.",
-                json!({
-                    "mode": "user",
-                    "refreshed": true,
-                    "helper_refreshed": !mesh_helper_current,
-                    "agent_refreshed": !agent_current,
-                    "desktop_refreshed": !desktop_current,
-                    "service": AGENT_LABEL,
-                    "status": "active",
-                    "path": paths.binary.display().to_string(),
-                    "migrated_names": moving,
-                    "local_network": local_network.map(LocalNetwork::word),
-                }),
-            )
-            .with_body(format!(
-                "User mode updated to this build.\nService: active ({AGENT_LABEL})\nCommand: {}",
-                paths.binary.display()
-            )),
-            json_output,
-            Exit::Ok,
-        )),
+        Ok(()) => Ok(Refreshed {
+            helper: !mesh_helper_current,
+            agent: !agent_current,
+            desktop: !desktop_current,
+            migrated_names: moving,
+            local_network,
+        }),
         Err(error) => {
             eprintln!("{error}");
             eprintln!(
@@ -664,6 +654,51 @@ async fn refresh_existing(
             Err(Failure::Partial)
         }
     })
+}
+
+/// What a refresh of an existing user-mode install replaced.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one field of the `up` result"
+)]
+struct Refreshed {
+    /// The root mesh helper was replaced.
+    helper: bool,
+    /// The infraternal agent's binary was replaced.
+    agent: bool,
+    /// The app-window helper or capture app was replaced.
+    desktop: bool,
+    /// The install moved from the pre-#580 names.
+    migrated_names: bool,
+    /// The Local Network answer read after a move of names.
+    local_network: Option<LocalNetwork>,
+}
+
+impl Refreshed {
+    /// The `up` command's result for a refresh that finished.
+    fn result(&self, paths: &Paths) -> CommandResult<serde_json::Value> {
+        CommandResult::new(
+            "up",
+            CommandState::Ready,
+            "This Mac's user-mode install now runs this build; its enrollment is unchanged.",
+            json!({
+                "mode": "user",
+                "refreshed": true,
+                "helper_refreshed": self.helper,
+                "agent_refreshed": self.agent,
+                "desktop_refreshed": self.desktop,
+                "service": AGENT_LABEL,
+                "status": "active",
+                "path": paths.binary.display().to_string(),
+                "migrated_names": self.migrated_names,
+                "local_network": self.local_network.map(LocalNetwork::word),
+            }),
+        )
+        .with_body(format!(
+            "User mode updated to this build.\nService: active ({AGENT_LABEL})\nCommand: {}",
+            paths.binary.display()
+        ))
+    }
 }
 
 /// One staged replacement in the signed user-mode release set.
@@ -1078,14 +1113,33 @@ fn migrate_agent(paths: &Paths, uid: u32) -> io::Result<()> {
     }
 }
 
+/// What a person needs in order to approve this Mac: the server's page and the two
+/// values to compare there. The link is a live approval capability, so whoever
+/// presents it must show it only to the person at this Mac (#263).
+struct ApprovalView<'a> {
+    /// The first sixteen characters of the machine key, grouped as the page shows them.
+    machine_key: &'a str,
+    /// The code in the approval link.
+    user_code: &'a str,
+    /// The server page that approves this Mac after a passkey.
+    link: &'a str,
+    /// How long the server keeps this approval.
+    lifetime: Duration,
+}
+
 /// The approval, enrollment and activation, all under the install's rollback.
+///
+/// `present` shows the approval to the person (a terminal block, or an event for
+/// the app); a refusal there stops the join before anything is written. `approved`
+/// runs once the server accepted the person's passkey, before enrollment.
 async fn enroll_and_start(
     install: &mut Install,
     server: &url::Url,
     origin: &str,
     hostname: &str,
     executable: &Path,
-    json_output: bool,
+    present: impl FnOnce(&ApprovalView<'_>) -> Result<(), Failure>,
+    approved: impl FnOnce(),
     cancelled: &Cancellation,
 ) -> Result<(String, String), Failure> {
     let host_id = uuid::Uuid::new_v4();
@@ -1099,7 +1153,12 @@ async fn enroll_and_start(
         let body = machine_start_body(host_id, hostname, &fingerprint, join)?;
         let approval = start_approval(server, &body).await?;
         let link = join_approval_link(server, &approval.user_code);
-        print_approval(json_output, &short_key, &approval.user_code, &link)?;
+        present(&ApprovalView {
+            machine_key: &short_key,
+            user_code: &approval.user_code,
+            link: &link,
+            lifetime: approval.lifetime,
+        })?;
         let invitation = wait_for_approval(server, &approval, host_id, origin, join, None).await?;
         Ok::<_, Failure>((invitation, key_pkcs8, fingerprint, short_key))
     };
@@ -1107,6 +1166,7 @@ async fn enroll_and_start(
         .during(approval)
         .await
         .map_err(|_| Failure::Failed)??;
+    approved();
     let invitation_bytes =
         Zeroizing::new(serde_json::to_vec(&invitation.0).map_err(|_| Failure::Failed)?);
     invitation.wipe();
