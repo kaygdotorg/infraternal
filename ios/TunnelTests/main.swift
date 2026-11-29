@@ -765,6 +765,61 @@ func aHalfOpenSocketIsCutOff() async {
     bridge.close()
 }
 
+/// A silent relay that either takes sends or rejects them immediately.
+final class SilentRelaySocket: RelayPingSocket, @unchecked Sendable {
+    /// Whether the socket was canceled.
+    let isShut = Shared(false)
+    /// Count Pings the remote end deliberately leaves unanswered.
+    let probes = Shared(0)
+    /// Whether writes fail before the socket reports closure.
+    let rejectWrites: Bool
+
+    /// Create a socket that leaves its receive pending until closed.
+    init(rejectWrites: Bool) { self.rejectWrites = rejectWrites }
+
+    /// Await simulated input that never arrives.
+    func receiveData() async throws -> Data? {
+        while !isShut.value && !Task.isCancelled {
+            // sleep: wait for cancellation of the fake socket.
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        return nil
+    }
+
+    /// Accept bytes without delivering them anywhere.
+    func sendData(_ data: Data) async throws {
+        if rejectWrites { throw URLError(.networkConnectionLost) }
+    }
+
+    /// Simulate a WebSocket that never returns a Pong.
+    func probe(_ completion: @escaping @Sendable (Bool) -> Void) {
+        probes.update { $0 += 1 }
+    }
+
+    /// Record cancellation for both byte pumps.
+    func shut() { isShut.update { $0 = true } }
+}
+
+/// A relay can finish immediately on a failed send.
+func aRelayWriteErrorClosesTheSocket() async {
+    let socket = SilentRelaySocket(rejectWrites: true)
+    let worker = FakeWorker()
+    let relay = RelaySocketKeeper(socket: socket, carrier: worker)
+    report.expect(await eventually { socket.isShut.value && worker.stopped.value }, "relay send error kept the socket open")
+    relay.close()
+}
+
+/// A blackholed relay must close when no pong arrives.
+func aRelayThatMissesAPongIsClosed() async {
+    let socket = SilentRelaySocket(rejectWrites: false)
+    let worker = FakeWorker()
+    let relay = RelaySocketKeeper(socket: socket, carrier: worker,
+        pingInterval: .milliseconds(20), pongDeadline: .milliseconds(30))
+    report.expect(await eventually { socket.isShut.value && worker.stopped.value }, "a silent relay stayed open")
+    report.expect(socket.probes.value == 1, "the silent relay did not get exactly one probe")
+    relay.close()
+}
+
 /// The verdicts for a run of statuses.
 func verdicts(_ statuses: [TunnelStart.Status]) -> [TunnelStart.Verdict] {
     var start = TunnelStart()
@@ -1279,6 +1334,8 @@ let tests: [(String, () async -> Void)] = [
     ("losing the network during open discards the connection", losingTheNetworkDuringOpenDiscardsTheConnection),
     ("a slow call does not lose the final message", aSlowCallDoesNotLoseTheFinalMessage),
     ("a half-open socket is cut off", aHalfOpenSocketIsCutOff),
+    ("a relay write error closes its socket", aRelayWriteErrorClosesTheSocket),
+    ("a relay that misses a pong is closed", aRelayThatMissesAPongIsClosed),
     ("a start not yet begun is not a failure", aStartNotYetBegunIsNotAFailure),
     ("a start that falls back has failed", aStartThatFallsBackHasFailed),
     ("the device suggests its own name", theDeviceSuggestsItsOwnName),

@@ -67,6 +67,8 @@ pub struct DeviceMeshSession {
     node: Arc<Mutex<Option<MobileNode>>>,
     /// Signal an applied snapshot, a changed relay list, or a committed mesh key.
     relay_updated: watch::Sender<()>,
+    /// The platform marks the relay offline during sleep and when no underlay is usable.
+    relay_underlay: watch::Sender<bool>,
     /// The relay worker stays with this node across control connection replacements.
     relay_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// A live view for the peer report. It holds no path-event queue.
@@ -162,6 +164,7 @@ impl DeviceMeshSession {
             state: Mutex::default(),
             node: Arc::default(),
             relay_updated: watch::channel(()).0,
+            relay_underlay: watch::channel(false).0,
             relay_worker: Mutex::default(),
             relay_report: Arc::default(),
             stopped: watch::channel(false).0,
@@ -487,6 +490,11 @@ impl DeviceMeshSession {
         )
     }
 
+    /// Discard stale sockets on an underlay change and freeze dial retries while offline.
+    pub fn set_relay_underlay(&self, available: bool) {
+        self.relay_underlay.send_replace(available);
+    }
+
     /// Give the admitted provider one platform relay transport.
     /// # Errors
     /// The enrollment has retired or the platform worker could not start.
@@ -503,6 +511,7 @@ impl DeviceMeshSession {
                 Arc::clone(&self.joined),
                 open,
                 self.relay_updated.subscribe(),
+                self.relay_underlay.subscribe(),
                 self.stopped.subscribe(),
                 Arc::clone(&self.relay_report),
             )

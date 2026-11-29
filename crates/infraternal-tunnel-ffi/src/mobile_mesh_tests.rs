@@ -36,7 +36,7 @@ use quinn::rustls::{
 use std::{
     fs::{self, DirBuilder},
     io,
-    net::{Ipv4Addr, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
     os::unix::fs::DirBuilderExt,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -961,8 +961,37 @@ impl DeviceRelayWebSocket for LocalRelayWebSocket {
     }
 }
 
-/// Build an installed pair with no direct endpoint on either node.
-fn relay_snapshot(a: &PeerIdentity, b: &PeerIdentity, left: bool) -> Vec<u8> {
+/// Put both direct paths through a disposable loopback socket.
+async fn direct_proxy(a: u16, b: u16) -> (SocketAddr, JoinHandle<()>) {
+    let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = socket.local_addr().unwrap();
+    let driver = tokio::spawn(async move {
+        let mut packet = [0; 2_048];
+        while let Ok((size, from)) = socket.recv_from(&mut packet).await {
+            let other = if from.port() == a {
+                b
+            } else if from.port() == b {
+                a
+            } else {
+                continue;
+            };
+            let _ = socket
+                .send_to(&packet[..size], (Ipv4Addr::LOCALHOST, other))
+                .await;
+        }
+    });
+    (address, driver)
+}
+
+/// Build a policy in which the direct link can be cut without host routes.
+fn snapshot_through_proxy(
+    a: &PeerIdentity,
+    b: &PeerIdentity,
+    left: bool,
+    endpoint: SocketAddr,
+) -> Vec<u8> {
     let mut policy: serde_json::Value = serde_json::from_slice(&snapshot(
         a,
         b,
@@ -971,10 +1000,7 @@ fn relay_snapshot(a: &PeerIdentity, b: &PeerIdentity, left: bool) -> Vec<u8> {
     ))
     .unwrap();
     let peer = if left { "2" } else { "1" };
-    policy["upserted"][peer]["peer"]
-        .as_object_mut()
-        .unwrap()
-        .remove("endpoint");
+    policy["upserted"][peer]["peer"]["endpoint"] = json!(endpoint);
     serde_json::to_vec(&policy).unwrap()
 }
 
@@ -998,7 +1024,7 @@ async fn wait_for_relay(session: &DeviceMeshSession) {
     .unwrap();
 }
 
-/// Two scoped devices exchange live packets through the relay with no direct path.
+/// A live direct flow survives a network change, a relay disconnect and a control disconnect.
 #[tokio::test]
 async fn device_packet_flows_keep_their_relay_when_control_disconnects() {
     use infraternal_plugin_relay::relay::{Limits, Relay};
@@ -1033,21 +1059,23 @@ async fn device_packet_flows_keep_their_relay_when_control_disconnects() {
         Arc::default(),
     )
     .unwrap();
+    left.set_relay_underlay(true);
+    right.set_relay_underlay(true);
     left.start_relay(platform.clone()).unwrap();
     right.start_relay(platform).unwrap();
     let (a, a_worker) = Control::open(Arc::clone(&left), &left_control).await;
     let (b, b_worker) = Control::open(Arc::clone(&right), &right_control).await;
-    let a_identity =
+    let a_identity: PeerIdentity =
         serde_json::from_value(a.call(DeviceMeshAction::Identity, b"{}").await).unwrap();
-    let b_identity =
+    let b_identity: PeerIdentity =
         serde_json::from_value(b.call(DeviceMeshAction::Identity, b"{}").await).unwrap();
-    let started = Instant::now();
+    let (proxy, direct) = direct_proxy(a_identity.port, b_identity.port).await;
     for (control, local) in [(&a, true), (&b, false)] {
         assert_eq!(
             control
                 .call(
                     DeviceMeshAction::Configure,
-                    &relay_snapshot(&a_identity, &b_identity, local)
+                    &snapshot_through_proxy(&a_identity, &b_identity, local, proxy)
                 )
                 .await["applied"],
             true
@@ -1062,20 +1090,49 @@ async fn device_packet_flows_keep_their_relay_when_control_disconnects() {
             true
         );
     }
-    tokio::join!(wait_for_relay(&left), wait_for_relay(&right));
-    let ready = started.elapsed();
     let a_flow = left.packet_flow().unwrap();
     let b_flow = right.packet_flow().unwrap();
     deliver(&a_flow, &b_flow, tcp(true, 0x02, 100, 0, b"")).await;
     deliver(&b_flow, &a_flow, tcp(false, 0x12, 200, 101, b"")).await;
     deliver(&a_flow, &b_flow, tcp(true, 0x10, 101, 201, b"")).await;
 
+    // sleep: let the first one-shot decision keep the now-proven direct path.
+    tokio::time::sleep(infraternal_mesh_node::relay_peers::GRACE + Duration::from_millis(100))
+        .await;
+    assert_eq!(relay.stats().hosts, 0);
+
+    let began = Instant::now();
+    direct.abort();
+    let _ = direct.await;
+    left.set_relay_underlay(true);
+    right.set_relay_underlay(true);
+    tokio::join!(wait_for_relay(&left), wait_for_relay(&right));
+    let ready = began.elapsed();
+    deliver(
+        &a_flow,
+        &b_flow,
+        tcp(true, 0x18, 101, 201, b"after path change"),
+    )
+    .await;
+
+    left.set_relay_underlay(false);
+    tokio::time::timeout(WAIT, async {
+        while relay.stats().hosts != 1 {
+            // sleep: wait for relay registration cleanup, with a bounded deadline.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    left.set_relay_underlay(true);
+    tokio::join!(wait_for_relay(&left), wait_for_relay(&right));
+
     drop(a);
     a_worker.await.unwrap();
     deliver(
         &a_flow,
         &b_flow,
-        tcp(true, 0x18, 101, 201, b"relayed after control ended"),
+        tcp(true, 0x18, 118, 201, b"relayed after control ended"),
     )
     .await;
     let stats = relay.stats();

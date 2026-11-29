@@ -5,6 +5,7 @@ use infraternal_link::join::Joined;
 use infraternal_mesh_node::{
     candidate_walks::active_peer_key,
     dataplane::Peer,
+    direct_probe::Answer,
     policy::model::{NodeId, PublicKey},
     relay_path::{
         EndpointUpdater, PairSecret, RelayPaths, RouteMtuUpdater, TcpFallback, direct_failed,
@@ -77,6 +78,8 @@ struct Driver {
     engine: Engine,
     /// The signer and deployment root pinned at enrollment.
     joined: Arc<Joined>,
+    /// Changes when the platform replaces its physical path, sleeps, or wakes.
+    underlay: watch::Receiver<bool>,
     /// Opens the platform's WebSocket on the same enrollment's public origin.
     open: OpenCarrier,
     /// Wake once when a peer's direct-path grace period ends.
@@ -87,6 +90,8 @@ struct Driver {
     desired: Option<(String, PublicKey)>,
     /// Relay paths and their shims, only after a peer actually needs them.
     paths: Option<Arc<RelayPaths>>,
+    /// The engine gives out its probe-answer queue once. Keep it across relay replacements.
+    direct_answers: Option<Arc<tokio::sync::Mutex<mpsc::Receiver<Answer>>>>,
     /// Current paths available to a diagnostic report without an event backlog.
     report: Arc<Mutex<Option<ActiveRelay>>>,
 }
@@ -99,6 +104,7 @@ pub(crate) fn start(
     joined: Arc<Joined>,
     open: OpenCarrier,
     updated: watch::Receiver<()>,
+    underlay: watch::Receiver<bool>,
     stopped: watch::Receiver<bool>,
     report: Arc<Mutex<Option<ActiveRelay>>>,
 ) -> io::Result<std::thread::JoinHandle<()>> {
@@ -106,10 +112,12 @@ pub(crate) fn start(
         engine: Engine(node),
         joined,
         open,
+        underlay,
         deadlines: BTreeMap::new(),
         schedule: Schedule::default(),
         desired: None,
         paths: None,
+        direct_answers: None,
         report,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -127,7 +135,11 @@ impl Driver {
             self.refresh().await;
         }
         while !*stopped.borrow_and_update() {
-            let next = self.deadlines.values().map(|(due, _, _)| *due).min();
+            let next = if *self.underlay.borrow() {
+                self.deadlines.values().map(|(due, _, _)| *due).min()
+            } else {
+                None
+            };
             tokio::select! {
                 biased;
                 _ = stopped.changed() => break,
@@ -135,10 +147,33 @@ impl Driver {
                     if changed.is_err() { break; }
                     self.refresh().await;
                 }
+                changed = self.underlay.changed() => {
+                    if changed.is_err() { break; }
+                    self.recheck_direct();
+                }
                 () = wake_at(next) => self.judge_due().await,
             }
         }
         self.stop_paths(false).await;
+    }
+
+    /// Give direct peers a fresh grace window on the new physical path.
+    fn recheck_direct(&mut self) {
+        if !*self.underlay.borrow_and_update() || self.desired.is_none() {
+            return;
+        }
+        let wall = SystemTime::now();
+        let due = Instant::now() + GRACE;
+        for (&node, pair) in &mut self.schedule.pairs {
+            let direct = self
+                .paths
+                .as_ref()
+                .and_then(|paths| paths.direct(label(node)));
+            if pair.relayed.is_none() || direct.is_some_and(|(_, used)| used) {
+                pair.installed = wall;
+                self.deadlines.insert(node, (due, pair.generation, false));
+            }
+        }
     }
 
     /// Reconcile installed peers and preserve working paths across harmless snapshots.
@@ -286,10 +321,24 @@ impl Driver {
             .ok()?;
         // Reports look at the current paths directly. They need no backlog of path events.
         let (events, _discard) = mpsc::channel(1);
-        let paths = RelayPaths::start_stream(secret, port, name.clone(), carrier, events);
-        let paths = Arc::new(match probes {
-            Some((probes, Some(answers))) => paths.with_direct_probes(probes, answers),
-            _ => paths,
+        let paths = RelayPaths::start_stream(
+            secret,
+            port,
+            name.clone(),
+            carrier,
+            events,
+            self.underlay.clone(),
+        );
+        let paths = Arc::new(if let Some((probes, answers)) = probes {
+            if let Some(answers) = answers {
+                self.direct_answers = Some(Arc::new(tokio::sync::Mutex::new(answers)));
+            }
+            match &self.direct_answers {
+                Some(answers) => paths.with_retained_direct_probes(probes, Arc::clone(answers)),
+                None => paths,
+            }
+        } else {
+            paths
         });
         if let Ok(mut report) = self.report.lock() {
             *report = Some(ActiveRelay {

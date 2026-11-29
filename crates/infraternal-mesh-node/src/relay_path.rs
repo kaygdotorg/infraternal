@@ -86,6 +86,7 @@ use infraternal_plugin_relay::{
 };
 use std::{
     collections::HashMap,
+    future::pending,
     io,
     net::{Ipv4Addr, SocketAddr},
     sync::{
@@ -95,7 +96,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::{AbortHandle, JoinHandle},
 };
 
@@ -105,6 +106,8 @@ const PACKET: usize = 1_500;
 const BACKOFF: Duration = Duration::from_millis(250);
 /// Maximum wait between attempts after a prolonged outage.
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// Give an unreachable mobile relay a longer break between online dial attempts.
+const MOBILE_BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// Maximum wait between attempts after a recent healthy connection.
 const BACKOFF_RECENT_MAX: Duration = Duration::from_millis(250);
 /// Longest wait between QUIC attempts while this relay's TCP standby is up. On a network that
@@ -950,6 +953,8 @@ struct Shared {
     by_token: RwLock<HashMap<Token, HostId>>,
     wg_port: u16,
     quic: Option<QuicDial>,
+    /// Phones pause relay traffic offline and discard a carrier on every underlay change.
+    underlay: Option<watch::Receiver<bool>>,
     fallback: Option<TcpFallback>,
     relays: Vec<RelaySpec>,
     /// For an extra TCP slot, the index of its QUIC sibling among the listed relays.
@@ -1175,6 +1180,7 @@ impl RelayPaths {
             Some(quic),
             fallback,
             events,
+            None,
         ))
     }
 
@@ -1187,13 +1193,22 @@ impl RelayPaths {
         name: String,
         carrier: TcpFallback,
         events: mpsc::Sender<Event>,
+        underlay: watch::Receiver<bool>,
     ) -> Self {
         let relays = vec![RelaySpec {
             address: None,
             websocket: true,
             name,
         }];
-        Self::spawn(secret, wg_port, relays, None, Some(carrier), events)
+        Self::spawn(
+            secret,
+            wg_port,
+            relays,
+            None,
+            Some(carrier),
+            events,
+            Some(underlay),
+        )
     }
 
     /// Start the configured paths and create a standby slot for dual-carrier relays.
@@ -1204,6 +1219,7 @@ impl RelayPaths {
         quic: Option<QuicDial>,
         fallback: Option<TcpFallback>,
         events: mpsc::Sender<Event>,
+        underlay: Option<watch::Receiver<bool>>,
     ) -> Self {
         let mut relays = relays;
         let mut standby_for = vec![None; relays.len()];
@@ -1229,6 +1245,7 @@ impl RelayPaths {
             by_token: RwLock::new(HashMap::new()),
             wg_port,
             quic,
+            underlay,
             fallback,
             standby_for: standby_for.into(),
             live: relays.iter().map(|_| RwLock::new(None)).collect(),
@@ -1384,10 +1401,17 @@ impl RelayPaths {
     /// them: one starts rounds when inbound traffic says one is due, the other turns finished
     /// probes into samples for the path rule. Without this call pairs choose between relays only.
     #[must_use]
-    pub fn with_direct_probes(
+    pub fn with_direct_probes(self, probes: DirectProbes, answers: mpsc::Receiver<Answer>) -> Self {
+        self.with_retained_direct_probes(probes, Arc::new(tokio::sync::Mutex::new(answers)))
+    }
+
+    /// Use the engine's stable answer queue when the provider replaces its relay paths.
+    /// An old reader releases the queue when its relay paths shut down.
+    #[must_use]
+    pub fn with_retained_direct_probes(
         mut self,
         probes: DirectProbes,
-        answers: mpsc::Receiver<Answer>,
+        answers: Arc<tokio::sync::Mutex<mpsc::Receiver<Answer>>>,
     ) -> Self {
         if self.shared.probes.set(probes.clone()).is_err() {
             return self;
@@ -2115,8 +2139,9 @@ async fn direct_rounds(shared: Arc<Shared>, probes: DirectProbes) {
 async fn direct_answers(
     shared: Arc<Shared>,
     probes: DirectProbes,
-    mut answers: mpsc::Receiver<Answer>,
+    answers: Arc<tokio::sync::Mutex<mpsc::Receiver<Answer>>>,
 ) {
+    let mut answers = answers.lock().await;
     loop {
         let answer = if let Some(delay) = probes.expire() {
             tokio::select! {
@@ -2477,7 +2502,14 @@ async fn drive(shared: Arc<Shared>, index: usize) {
     let mut failures = 0_u32;
     let mut last_healthy = None;
     let mut udp_unreachable_until = None;
+    let mut underlay = shared.underlay.clone();
     loop {
+        if let Some(underlay) = &mut underlay
+            && (underlay.has_changed().is_err()
+                || underlay.wait_for(|available| *available).await.is_err())
+        {
+            return;
+        }
         let spec = &shared.relays[index];
         let recently_healthy =
             last_healthy.is_some_and(|healthy: Instant| healthy.elapsed() < RECENT_HEALTH);
@@ -2487,19 +2519,42 @@ async fn drive(shared: Arc<Shared>, index: usize) {
             CONNECT
         };
         let try_udp = udp_unreachable_until.is_none_or(|until| Instant::now() >= until);
-        let connection = connect(&shared, spec, connect_deadline, try_udp).await;
+        let connection = tokio::select! {
+            biased;
+            () = underlay_changed(&mut underlay) => {
+                failures = 0;
+                continue;
+            }
+            connection = connect(&shared, spec, connect_deadline, try_udp) => connection,
+        };
         if let Some((client, notices)) = connection {
             if matches!(client, Session::Tcp(_)) && try_udp {
                 udp_unreachable_until = Some(Instant::now() + RECENT_HEALTH);
             }
-            serve(&shared, index, client, notices).await;
+            serve(&shared, index, client, notices, &mut underlay).await;
             last_healthy = Some(Instant::now());
             failures = 0;
             continue;
         }
         failures = failures.saturating_add(1);
-        let backoff = retry_after(failures, recently_healthy, standby_live(&shared, index));
-        tokio::time::sleep(backoff).await;
+        let backoff = if underlay.is_some() {
+            exponential_backoff(failures, MOBILE_BACKOFF_MAX)
+        } else {
+            retry_after(failures, recently_healthy, standby_live(&shared, index))
+        };
+        tokio::select! {
+            () = underlay_changed(&mut underlay) => failures = 0,
+            () = tokio::time::sleep(backoff) => {}
+        }
+    }
+}
+
+/// Wake on an underlay change or when the provider retires. Desktop relays have no monitor.
+async fn underlay_changed(underlay: &mut Option<watch::Receiver<bool>>) {
+    if let Some(underlay) = underlay {
+        let _ = underlay.changed().await;
+    } else {
+        pending::<()>().await;
     }
 }
 
@@ -2509,7 +2564,6 @@ async fn drive(shared: Arc<Shared>, index: usize) {
 /// healthy session (fast failover), at [`BACKOFF_WITH_STANDBY_MAX`] while the slot's TCP
 /// standby already carries its pairs, and at [`BACKOFF_MAX`] otherwise.
 fn retry_after(failures: u32, recently_healthy: bool, standby_live: bool) -> Duration {
-    let exponent = failures.saturating_sub(1).min(8);
     let cap = if recently_healthy {
         BACKOFF_RECENT_MAX
     } else if standby_live {
@@ -2517,6 +2571,12 @@ fn retry_after(failures: u32, recently_healthy: bool, standby_live: bool) -> Dur
     } else {
         BACKOFF_MAX
     };
+    exponential_backoff(failures, cap)
+}
+
+/// Double the retry delay until the chosen transport's maximum wait.
+fn exponential_backoff(failures: u32, cap: Duration) -> Duration {
+    let exponent = failures.saturating_sub(1).min(8);
     (BACKOFF * 2_u32.pow(exponent)).min(cap)
 }
 
@@ -2565,21 +2625,9 @@ async fn connect(
     Some((Session::Tcp(client), SessionNotices::Tcp(notices)))
 }
 
-/// Serve one relay connection until its control stream closes, watching path MTU changes too.
-async fn serve(shared: &Arc<Shared>, index: usize, client: Session, mut notices: SessionNotices) {
-    let live = Arc::new(Live {
-        index,
-        client,
-        links: RwLock::new(HashMap::new()),
-    });
-    *write(&shared.live[index]) = Some(live.clone());
-    emit(shared, Event::RelayUp { relay: index });
-    let reader = tokio::spawn(inbound(shared.clone(), live.clone()));
-    let mtu_watcher = tokio::spawn(watch_relay_mtu(shared.clone(), live.clone()));
-    let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
-    for peer in &peers {
-        request_everywhere(shared, peer).await;
-    }
+/// Apply control notices until the stream ends or its underlay is replaced.
+async fn receive_notices(shared: &Arc<Shared>, live: &Live, mut notices: SessionNotices) {
+    let index = live.index;
     while let Some(notice) = notices.next().await {
         let (token, link) = match notice {
             Notice::Linked { token, id } => (token, Some(id)),
@@ -2624,6 +2672,35 @@ async fn serve(shared: &Arc<Shared>, index: usize, client: Session, mut notices:
         }
         settle(shared, &peer).await;
     }
+}
+
+/// Serve one relay connection until its control stream closes, watching path MTU changes too.
+async fn serve(
+    shared: &Arc<Shared>,
+    index: usize,
+    client: Session,
+    notices: SessionNotices,
+    underlay: &mut Option<watch::Receiver<bool>>,
+) {
+    let live = Arc::new(Live {
+        index,
+        client,
+        links: RwLock::new(HashMap::new()),
+    });
+    *write(&shared.live[index]) = Some(live.clone());
+    emit(shared, Event::RelayUp { relay: index });
+    let reader = tokio::spawn(inbound(shared.clone(), live.clone()));
+    let mtu_watcher = tokio::spawn(watch_relay_mtu(shared.clone(), live.clone()));
+    let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
+    for peer in &peers {
+        request_everywhere(shared, peer).await;
+    }
+    tokio::select! {
+        biased;
+        () = underlay_changed(underlay) => {}
+        () = receive_notices(shared, &live, notices) => {}
+    }
+    live.client.close();
     reader.abort();
     mtu_watcher.abort();
     *write(&shared.live[index]) = None;
@@ -3842,6 +3919,86 @@ mod relay_identity_refresh_tests {
         );
         endpoint.close(0u32.into(), b"done");
         relay.close().await;
+        paths.shutdown(false).await;
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod mobile_retry_tests {
+    //! Keep relay work bounded while a phone changes networks or cannot get online.
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use infraternal_plugin_relay::testing::{Authority, Purpose};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::watch;
+
+    /// Count real stream open calls. Each attempt fails immediately.
+    fn failing_carrier(attempts: Arc<AtomicUsize>) -> TcpFallback {
+        let authority = Mutex::new(Authority::new());
+        TcpFallback {
+            open: Arc::new(move || {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Err(io::ErrorKind::ConnectionRefused.into()) })
+            }),
+            credentials: Arc::new(move || {
+                authority
+                    .lock()
+                    .unwrap()
+                    .issue(Purpose::Host(HostId([3; 16])))
+                    .try_into()
+            }),
+        }
+    }
+
+    /// An offline phone opens no carrier, and recovery starts a dial without waiting for backoff.
+    #[tokio::test(start_paused = true)]
+    async fn mobile_relay_waits_for_the_underlay() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (available, network) = watch::channel(false);
+        let (events, _) = mpsc::channel(1);
+        let paths = RelayPaths::start_stream(
+            PairSecret::from_private(&[1; 32]).unwrap(),
+            9,
+            "localhost".into(),
+            failing_carrier(attempts.clone()),
+            events,
+            network,
+        );
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(300)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.load(Ordering::Relaxed), 0);
+        available.send_replace(true);
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        paths.shutdown(false).await;
+    }
+
+    /// A reachable network with an unreachable relay ramps out to at least one minute.
+    #[tokio::test(start_paused = true)]
+    async fn mobile_relay_stops_retrying_every_five_seconds() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (_available, network) = watch::channel(true);
+        let (events, _) = mpsc::channel(1);
+        let paths = RelayPaths::start_stream(
+            PairSecret::from_private(&[1; 32]).unwrap(),
+            9,
+            "localhost".into(),
+            failing_carrier(attempts.clone()),
+            events,
+            network,
+        );
+        tokio::task::yield_now().await;
+        for _ in 0..60 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+        }
+        let total = attempts.load(Ordering::Relaxed);
+        assert!(
+            (5..=16).contains(&total),
+            "{total} attempts in five minutes"
+        );
         paths.shutdown(false).await;
     }
 }

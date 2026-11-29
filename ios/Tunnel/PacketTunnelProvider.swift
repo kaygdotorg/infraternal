@@ -47,6 +47,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var reconnect: Task<Void, Never>?
     /// Watches the default network so a usable replacement need not wait for a keepalive timeout.
     private var pathMonitor: NWPathMonitor?
+    /// Deduplicate path reports so a repeated monitor event cannot restart the relay.
+    private var relayUnderlay: Underlay?
+    /// The system suspended the provider's relay until it wakes.
+    private var relaySleeping = false
     /// The readable device label sent to the server for owner approval.
     private var hostname = "iPhone"
 
@@ -466,7 +470,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.sessionLock.withLock { self.startPackets(for: mesh) }
                 }
             )
-            watchUnderlay(for: keeper)
+            watchUnderlay(for: keeper, mesh: mesh)
             reconnect = Task { [weak self] in
                 if await keeper.run() { self?.retireMesh(mesh) }
             }
@@ -502,10 +506,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     /// Start watching after the interface is installed. The caller holds the session lock.
-    private func watchUnderlay(for keeper: ControlKeeper<HTTPSDeviceControl>) {
+    private func watchUnderlay(for keeper: ControlKeeper<HTTPSDeviceControl>, mesh: DeviceMeshSession) {
         let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak keeper] path in
-            keeper?.pathChanged(to: Underlay(path))
+        monitor.pathUpdateHandler = { [weak self, weak keeper, weak mesh] path in
+            let underlay = Underlay(path)
+            keeper?.pathChanged(to: underlay)
+            guard let self, let mesh else { return }
+            self.sessionLock.withLock {
+                guard self.meshSession === mesh, !self.relaySleeping,
+                      self.relayUnderlay != underlay else { return }
+                self.relayUnderlay = underlay
+                mesh.setRelayUnderlay(available: underlay.isUsable)
+            }
         }
         pathMonitor = monitor
         monitor.start(queue: DispatchQueue(label: "infraternal.tunnel.underlay"))
@@ -515,6 +527,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func stopWatchingUnderlay() {
         pathMonitor?.cancel()
         pathMonitor = nil
+        relayUnderlay = nil
+    }
+
+    /// End relay dials and sockets while the system suspends the provider.
+    override func sleep(completionHandler: @escaping () -> Void) {
+        sessionLock.withLock {
+            relaySleeping = true
+            relayUnderlay = nil
+            meshSession?.setRelayUnderlay(available: false)
+        }
+        completionHandler()
+    }
+
+    /// Recheck the physical network after sleep even when the interface stayed the same.
+    override func wake() {
+        sessionLock.withLock {
+            relaySleeping = false
+            if let path = pathMonitor?.currentPath {
+                let underlay = Underlay(path)
+                relayUnderlay = underlay
+                meshSession?.setRelayUnderlay(available: underlay.isUsable)
+            }
+        }
     }
 
     /// Tear down only this enrollment so a stale attempt cannot clear a newer provider session.
@@ -756,9 +791,9 @@ private final class PlatformRelayWebSocket: DeviceRelayWebSocket, @unchecked Sen
         socket.maximumMessageSize = 64 * 1024
         socket.resume()
         Task {
-            let bridge = CiphertextBridge(socket: socket, carrier: carrier)
+            let connection = RelaySocketKeeper(socket: socket, carrier: carrier)
             await carrier.waitForEnd()
-            bridge.close()
+            connection.close()
         }
     }
 }
@@ -767,7 +802,13 @@ private final class PlatformRelayWebSocket: DeviceRelayWebSocket, @unchecked Sen
 extension RelayHttpsCarrier: CiphertextCarrier {}
 
 /// The platform WebSocket is the bridge's transport.
-extension URLSessionWebSocketTask: MessageSocket {
+extension URLSessionWebSocketTask: RelayPingSocket {
+    /// Ask the current WebSocket for a Pong.
+    func probe(_ completion: @escaping @Sendable (Bool) -> Void) {
+        sendPing { error in completion(error == nil) }
+    }
+
+
     /// The next binary message. The device route sends no other kind.
     func receiveData() async throws -> Data? {
         guard case .data(let bytes) = try await receive() else { return nil }
