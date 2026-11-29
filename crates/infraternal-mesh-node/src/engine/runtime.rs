@@ -1796,8 +1796,10 @@ mod relay_tests {
             rules::TrafficPolicy,
         },
     };
+    #[cfg(feature = "mesh-dns")]
+    use std::net::Ipv6Addr;
     use std::{
-        net::{Ipv4Addr, Ipv6Addr},
+        net::Ipv4Addr,
         os::{fd::OwnedFd, unix::net::UnixDatagram},
         sync::atomic::{AtomicBool, Ordering},
     };

@@ -3699,6 +3699,7 @@ mod review_j375_tests {
                 endpoint,
                 config: Arc::new(move || Ok(client_config.clone())),
             }),
+            underlay: None,
             fallback: None,
             standby_for: Arc::from([]),
             relays: vec![],
