@@ -811,7 +811,8 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
     await addTyped(page, "mac-ssh.lab");
     const failure = onScreen(page, "failure");
     await expect(failure.getByRole("heading", { name: "Add mac-ssh.lab from the Mac" })).toBeVisible();
-    await expect(failure).toContainText("SSH sign-in worked.");
+    await expect(failure).toContainText("SSH sign-in worked, but Macs join from their own terminal.");
+    await expect(failure).toContainText("Run infraternal up on mac-ssh.lab to add it.");
     const details = failure.locator(".ah-details");
     await details.locator("summary").click();
     await expect(details).toContainText("The SSH system check found macOS.");

@@ -604,3 +604,148 @@
 .cl-field-label { display: block; padding-bottom: 0.125rem; color: var(--fg-2); font-size: var(--text-secondary); line-height: 1.25; letter-spacing: var(--ui-tracking); }
 .cl-triple-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.875rem; }
 @container (min-width: 34rem) { .cl-triple-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 1.5rem; } }
+
+/* #611. One safe-area-aware card shares the original tray and preserves its input focus and bindings. */
+.terminal-screen[data-phone-context] {
+  --phone-target: max(44px, var(--ui-control-h));
+  --phone-card-height: calc(2 * var(--phone-target) + 3px);
+  --phone-card-gap: calc(8px + env(safe-area-inset-bottom));
+  height: var(--phone-visible-height, 100%);
+  translate: 0 var(--phone-visible-offset, 0px);
+}
+.terminal-screen[data-phone-context] .top,
+.terminal-screen[data-phone-context]:not([data-sidebar-open]) #sidebar-toggle,
+.terminal-screen[data-phone-context] .keyblur { display: none; }
+/* Reserve the card's space explicitly. The compact row is flush with the visual viewport, above the keyboard. */
+.terminal-screen[data-phone-context][data-phone-typing] {
+  --phone-card-height: calc(var(--phone-target) + 2px);
+  --phone-card-gap: 0px;
+}
+.terminal-screen[data-phone-context][data-clusters] .panes {
+  top: calc(env(safe-area-inset-top) + 8px);
+  bottom: calc(var(--phone-card-height) + var(--phone-card-gap) + 8px);
+}
+.terminal-screen[data-phone-context] .sidebar {
+  bottom: calc(var(--phone-card-height) + var(--phone-card-gap) + 8px);
+}
+.terminal-screen[data-phone-context] .test-double-badge {
+  bottom: calc(var(--phone-card-height) + var(--phone-card-gap) + 8px);
+}
+/* Keep screen notices and the paste field in reach without covering any part of the card. */
+.terminal-screen[data-phone-context] > .ui-toast-stack {
+  bottom: calc(var(--phone-card-height) + var(--phone-card-gap) + 10px + var(--ui-toast-stack-offset, 0px));
+}
+.terminal-screen[data-phone-context] > .paste-target {
+  bottom: calc(var(--phone-card-height) + var(--phone-card-gap) + 8px);
+}
+.terminal-screen[data-phone-context] #keybar {
+  display: block;
+  left: max(12px, env(safe-area-inset-left));
+  right: max(12px, env(safe-area-inset-right));
+  bottom: var(--phone-card-gap);
+  padding: 0;
+  border-radius: var(--r-lg);
+  transform: none;
+  opacity: 1;
+  pointer-events: auto;
+  transition: none;
+}
+.terminal-screen[data-phone-context][data-phone-typing] #keybar { border-radius: var(--r-pill); }
+.phone-context-actions, .phone-context-nav, .phone-context-compact-actions {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.phone-context-actions, .phone-context-nav { padding-inline: 4px; }
+.phone-context-actions { min-height: var(--phone-target); border-bottom: 1px solid var(--overlay-line); }
+.phone-context-nav { justify-content: space-between; }
+.phone-context-actions [hidden], .phone-context-nav [hidden] { display: none !important; }
+.phone-context-section, .phone-context-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone-context-section { margin-inline: 8px; color: var(--fg-2); font: var(--ui-type-label); }
+#keybar .phone-context-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: auto;
+  min-width: var(--phone-target);
+  height: var(--phone-target);
+  padding: 0 4px;
+  border: 0 !important;
+  border-radius: var(--r-pill);
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  color: var(--fg);
+  font: var(--ui-type-label);
+}
+#keybar .phone-context-button svg { flex: none; width: var(--ui-icon); height: var(--ui-icon); }
+#keybar .phone-context-button::before { border-radius: var(--r-pill); }
+#keybar .phone-context-button:is([aria-current="page"], [aria-pressed="true"]) { color: var(--accent); }
+#keybar .phone-context-button:is([aria-current="page"], [aria-pressed="true"])::before { background: var(--accent-soft); }
+#keybar .phone-context-button:is([data-context-action="host"], [data-context-action="back"]) { justify-content: flex-start; }
+/* This is the window's own pill, so its setup ring and link indicator keep their behavior in the dock. */
+.phone-context-host { flex: 1; min-width: 0; }
+#keybar .phone-context-host .ui-window-pill {
+  gap: 6px;
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  padding-inline: 8px;
+  text-align: left;
+}
+.phone-context-host .ui-window-pill::after,
+.phone-context-host .ui-window-user { display: none; }
+.phone-context-host .ui-window-mark { flex: none; }
+#keybar .phone-context-host .ui-window-mark svg { width: var(--ui-icon-sm); height: var(--ui-icon-sm); }
+#keybar .phone-context-host .ui-window-conn svg { width: 100%; height: 100%; }
+#keybar .phone-context-button[data-context-action="close"] { color: var(--danger); }
+#keybar .phone-context-button:disabled { opacity: 0.5; }
+.phone-context-nav .phone-context-button { flex: 1; }
+.phone-context-nav .phone-context-button:not([aria-current]) .phone-context-text { display: none; }
+.phone-context-compact-actions, .phone-context-actions #keytray { display: none; }
+[data-phone-typing] .phone-context-actions { border-bottom: 0; }
+[data-phone-typing] .phone-context-nav,
+[data-phone-typing] .phone-context-actions > :is(button, .phone-context-section, .phone-context-host) { display: none !important; }
+[data-phone-typing] .phone-context-compact-actions { display: flex; flex: none; }
+[data-phone-typing] .phone-context-actions #keytray {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  height: var(--phone-target);
+  margin: 0;
+  padding: 0;
+  border: 0 !important;
+  background: none;
+  box-shadow: none;
+  backdrop-filter: none;
+  transform: none;
+  transition: none;
+}
+[data-phone-typing] .phone-context-actions #keyrows { transform: none !important; opacity: 1; }
+[data-phone-typing] .phone-context-actions :is(#keyrow-canvas, .keydots) { display: none; }
+[data-phone-typing] .phone-context-actions #keyrow-keys {
+  height: var(--phone-target);
+  padding-inline: 0;
+  mask-image: linear-gradient(to right, #000 calc(100% - 12px), transparent);
+}
+[data-phone-typing] .phone-context-actions #keyrow-keys button { width: var(--phone-target); height: var(--phone-target); }
+/* The dock carries the focused terminal's machine and window actions. Thumbnail headers still identify the windows. */
+[data-phone-context] .cl-world[data-snap] :is(.ui-window[data-kind="terminal"][data-active]) .ui-window-head,
+[data-phone-context] .cl-world[data-snap] .ui-window[data-active] [data-action="close"] { display: none; }
+[data-phone-context] .cl-world[data-snap] .ui-window[data-kind="terminal"][data-active] .ui-window-body { border-radius: inherit; }
+/* Fixed positioning uses the transformed world as its containing block. The inverse camera transform
+   keeps the original card at screen scale while its input and stream stay attached. */
+[data-phone-context] .cl-world .ui-window[data-phone-expanded] {
+  position: fixed;
+  left: var(--phone-window-x);
+  top: var(--phone-window-y);
+  width: var(--phone-window-w);
+  height: var(--phone-window-h) !important;
+  scale: var(--phone-window-scale);
+  transform-origin: top left;
+  z-index: var(--z-sidebar);
+  box-sizing: border-box;
+}
+[data-phone-fullscreen] .cl-world .ui-window:not([data-phone-expanded]) { visibility: hidden; }

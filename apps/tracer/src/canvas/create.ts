@@ -32,6 +32,7 @@ import { createDocumentSync } from "./model/sync";
 import type { ViewModel } from "./model/types";
 import { createPill } from "./toolbar/pill";
 import { installPalette } from "./toolbar/palette";
+import type { createPhoneContextBar } from "./toolbar/phone-context-bar";
 import { createToolbar } from "./toolbar/row";
 import { installShortcuts } from "./toolbar/shortcuts";
 import { createTree } from "./toolbar/tree";
@@ -48,8 +49,11 @@ import { setPerfProbe } from "../perf-activity";
 import { loadGroups } from "./layout/groups-handle";
 import { createVisibility } from "./windows/visibility";
 
+/** Supplies product or preview services and selects the optional Canvas surfaces. */
 export interface CanvasOptions {
   adapters: Adapters;
+  /** Mounts the optional phone card before the Canvas's first layout. */
+  phoneContext?: typeof createPhoneContextBar;
   /** The floating terminal; off until a session binding can mirror itself. */
   float?: boolean;
   /** Draw the dotted backdrop (default true). */
@@ -106,7 +110,7 @@ export function createCanvas(core: CoreScreen, options: CanvasOptions): CanvasCo
   let terminalsFrozen = false;
   const freezeTerminals = (frozen: boolean): void => { if (frozen === terminalsFrozen) return; terminalsFrozen = frozen; options.adapters.sessions.freeze?.(frozen); };
   (cx as { camera: Camera }).camera = new Camera(viewport, world, {
-    onTransform: (t) => { backdrop?.update(t); cx.edgeFade?.update(t); },
+    onTransform: (t) => { backdrop?.update(t); cx.toolbar?.phone?.frame(t); cx.edgeFade?.update(t); },
     onLabelScale: (inv) => { for (const c of cx.views.values()) c.label.style.setProperty("--label-inv", inv); },
     onLod: () => { cx.pill.paint(); cx.visibility.lodChanged(); },
     onBand: () => cx.view.hideSummary(),
@@ -171,7 +175,7 @@ export function createCanvas(core: CoreScreen, options: CanvasOptions): CanvasCo
     };
     warmAppWindows();
   }
-  cx.toolbar = createToolbar(cx);
+  cx.toolbar = createToolbar(cx, options.phoneContext);
   installGestures(cx);
   const removeShortcuts = installShortcuts(cx);
   const removePalette = installPalette(cx);

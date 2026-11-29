@@ -1,5 +1,5 @@
 /** Starts auth and the terminal, keeping the terminal bundle off the unauthenticated path. */
-import { AuthError, checkStatus, checkSession, recoveryAuth, isDeviceUserCode, type AuthStatus } from "./auth";
+import { AuthError, checkStatus, checkSession, countDownToRetry, recoveryAuth, isDeviceUserCode, type AuthSession, type AuthStatus } from "./auth";
 import { readApprovalLink, type ApprovalKind, type ApprovalLink } from "./approval-link";
 import { registerSignOut } from "./sign-out";
 import { warmOfflineShell } from "./offline-cache";
@@ -23,6 +23,7 @@ import { recoveryUiEnabled } from "./recovery-ui";
 import type { HumanTrace, PerformanceProbe, ProbeTraceSample } from "./perf-probe.on-demand";
 import { onDemand } from "./on-demand";
 import { deferredStylesReady } from "./deferred-styles";
+import { loadPhoneContext } from "./canvas/toolbar/phone-context-loader";
 // Ghostty and its WASM are fetched only once an authenticated user reaches the terminal.
 import type { TerminalClient } from "./terminal";
 import { predictiveEchoEnabled } from "./host-echo-signal";
@@ -199,15 +200,16 @@ async function start(): Promise<void> {
   } catch (error: unknown) {
     await fontsReady;
     installTooltips();
-    renderUnavailable(safeMessage(error));
+    renderAuthFailure(error);
   }
 }
 
+/** Retry startup with fresh auth requests after a connection failure or cooldown. */
 async function refreshAuth(): Promise<void> {
   try {
     await showAuthState(await checkStatus());
   } catch (error: unknown) {
-    renderUnavailable(safeMessage(error));
+    renderAuthFailure(error);
   }
 }
 
@@ -304,29 +306,42 @@ function healPreview(): void {
 /** Applies the sign-in scheme (light or dark); the backdrop follows later scheme changes live. */
 const authLight = (): boolean => useAuthScheme((light) => backdrop?.setLight(light));
 
+/** Discard a speculative session result when startup failed before consuming it. */
+function renderAuthFailure(error: unknown): void {
+  sessionProbe = undefined;
+  const retryAt = error instanceof AuthError ? error.retryAt : undefined;
+  renderUnavailable(retryAt === undefined ? safeMessage(error) : "Your layout will load when the connection is ready.", retryAt);
+}
+
 /**
- * The access card for a server that cannot be reached. It is the sign-in card with different words:
- * the same mark, title, lede and full-width primary, through the sign-in card's own classes, so the
- * mark, the lede-to-action gap and the padding cannot drift from it. The explanation is the lede (it is
- * what the person reads next); pressing "Try again" shows the shared wait counter on the button.
+ * Reuse the sign-in card for an unavailable layout. During a server cooldown the lede shows
+ * when the page will retry. For other connection failures, the usual action lets the person retry.
  */
-function renderUnavailable(message: string): void {
+function renderUnavailable(message: string, retryAt?: number): void {
   authLight();
   document.documentElement.removeAttribute("data-ui-font");
   app.innerHTML = `<section class="auth-screen" aria-label="Server unavailable"><section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="unavailable-title">
     <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
     <h1 id="unavailable-title">Connect to load your layout</h1>
-    <p id="status-error" class="auth-lede" role="alert"></p>
-    <button id="retry-status" class="auth-primary auth-login" type="button"><span>Try again</span><span class="busy-count" hidden></span></button></section></section>`;
-  mustGet<HTMLElement>("#status-error").textContent = message;
-  const retry = mustGet<HTMLButtonElement>("#retry-status");
-  retry.addEventListener("click", () => {
-    if (previewProto()) { location.reload(); return; }
-    retry.disabled = true;
-    loading(retry.querySelector<HTMLElement>(".busy-count")!, 400);
-    void refreshAuth();
-  }, { once: true });
-  healPreview();
+    <p id="status-error" class="auth-lede" role="${retryAt === undefined ? "alert" : "status"}"></p>
+    ${retryAt === undefined ? '<button id="retry-status" class="auth-primary auth-login" type="button"><span>Try again</span><span class="busy-count" hidden></span></button>' : ""}</section></section>`;
+  const lede = mustGet<HTMLElement>("#status-error");
+  lede.textContent = message;
+  if (retryAt !== undefined) {
+    const countdown = document.createElement("span");
+    countdown.setAttribute("role", "timer");
+    lede.append(" ", countdown);
+    countDownToRetry(countdown, retryAt, () => { void refreshAuth(); });
+  } else {
+    const retry = mustGet<HTMLButtonElement>("#retry-status");
+    retry.addEventListener("click", () => {
+      if (previewProto()) { location.reload(); return; }
+      retry.disabled = true;
+      loading(retry.querySelector<HTMLElement>(".busy-count")!, 400);
+      void refreshAuth();
+    }, { once: true });
+    healPreview();
+  }
   scheduleBackdrop();
 }
 
@@ -489,7 +504,13 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   // another network round trip; the socket still checks authority on connection.
   const generation = ++sessionGeneration;
   sessionStarted = performance.timeOrigin + performance.now();
-  const identity = knownSession ?? await checkSession();
+  let identity: DrawingIdentity | AuthSession | undefined;
+  try {
+    identity = knownSession ?? await checkSession();
+  } catch (error: unknown) {
+    if (generation === sessionGeneration) renderAuthFailure(error);
+    return;
+  }
   if (generation !== sessionGeneration) return;
   // No session at all is a 401: the cookie is gone or no longer valid (another sign-in, a server restart). That sends the
   // person to sign-in, exactly as the background session check does; it is not a server whose name could not be read.
@@ -541,6 +562,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   // Start every signed-in module, the terminal engine and the deferred canvas styles in parallel instead of chaining them (#573).
   const coreScreenPromise = import("./core-screen");
   const productCanvasPromise = useCanvas ? import("./canvas/product") : undefined;
+  const phoneContextPromise = useCanvas ? loadPhoneContext() : undefined;
   const terminalPromise = import("./terminal");
   void terminalPromise.then(({ TerminalClient }) => TerminalClient.warmEngine()).catch(() => undefined);
   const font = initialFont(activeUserId);
@@ -615,7 +637,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   if (useCanvas) {
     screen.setRecoveryPending(identity?.recovery_pending?.ready_at);
     try {
-      const { mountProductCanvas } = await productCanvasPromise!;
+      const [{ mountProductCanvas }, phoneContext] = await Promise.all([productCanvasPromise!, phoneContextPromise]);
       const layoutReview = reviewLayout
         ? await import("./canvas/model/layout-review-double").then(({ createLayoutReviewDouble }) => createLayoutReviewDouble(
           activeUserId ?? "account", hostName, query.get("reviewSession") ?? "review-session", query.get("reviewWide") === "1",
@@ -623,6 +645,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         : undefined;
       if (generation !== sessionGeneration) return;
       const mounted = await mountProductCanvas(screen, {
+        ...(phoneContext ? { phoneContext } : {}),
         host: { name: hostName },
         accountId: activeUserId ?? "account",
         ...(identity && "session_incarnation" in identity && identity.session_incarnation ? { sessionIncarnation: identity.session_incarnation } : {}),

@@ -7,6 +7,7 @@
  */
 import { resolve } from "node:path";
 import { expect, test, type Page } from "playwright/test";
+import { machinePill } from "./phone-controls";
 import { decodeMuxedFrame, encodeMuxedFrame } from "../../../packages/protocol/src/codec";
 import { tracerEvidencePath } from "./evidence-path";
 
@@ -110,24 +111,24 @@ for (const [name, viewport, scale] of SIZES) {
       const { asked } = await serve(page, worker);
       await page.request.post("/__mock/reset");
       await page.goto(`/?mock=1&proto=product&fresh=1&bg=none&theme=${theme}`);
-      const first = page.locator(".ui-window").first();
+      const first = machinePill(page, page.locator(".ui-window").first());
       await expect(first.locator(".ui-window-host")).toHaveText(/\S/, slow);
       const serverHost = (await first.locator(".ui-window-host").innerText()).trim();
 
       // The server's own window: the server's machine.
-      await first.locator(".ui-window-pill").click();
+      await first.click();
       await expect(value(page, "System")).toHaveText("AlmaLinux 10.2", slow);
       await expect(value(page, "CPU")).toHaveText("4 logical cores · Intel N100");
       await expect(value(page, "Infraternal agent")).toHaveText("Embedded · root");
       await settle(page);
       await page.screenshot({ path: resolve(OUT, `server-host-${name}-${theme}.png`) });
-      await first.locator(".ui-window-pill").click();
+      await first.click();
       await expect(page.locator(".canvas-popover")).toHaveCount(0);
 
       // An added host's window: that host's machine, its address, and its kind.
       await openWorker(page);
-      const added = windowOf(page, "worker");
-      await added.locator(".ui-window-pill").click();
+      const added = name === "phone" ? page.locator('[data-context-action="host"]').filter({ hasText: "worker" }) : windowOf(page, "worker").locator(".ui-window-pill");
+      await added.click();
       await expect(value(page, "System")).toHaveText("Debian GNU/Linux 13", slow);
       await expect(value(page, "CPU")).toHaveText("8 logical cores · Neoverse N1");
       await expect(value(page, "Infraternal agent")).toHaveText("Remote · user");
@@ -147,10 +148,10 @@ for (const [name, viewport, scale] of SIZES) {
       expect(serverHost).not.toBe("worker");
 
       // The same host once it goes offline: said in plain words, with nothing from the server in its place.
-      await added.locator(".ui-window-pill").click();
+      await added.click();
       await expect(page.locator(".canvas-popover")).toHaveCount(0);
       worker.online = false;
-      await added.locator(".ui-window-pill").click();
+      await added.click();
       await expect(value(page, "System")).toHaveText("Can't be read while this machine is offline", slow);
       await expect(page.locator(".canvas-popover")).not.toContainText("AlmaLinux");
       await expect(page.locator(".canvas-popover")).not.toContainText("Intel N100");
@@ -171,9 +172,9 @@ for (const [name, viewport, scale] of SIZES) {
       const { asked } = await serve(page, { online: true });
       await page.request.post("/__mock/reset");
       await page.goto(`/?mock=1&proto=product&fresh=1&bg=none&theme=${theme}`);
-      const first = page.locator(".ui-window").first();
+      const first = machinePill(page, page.locator(".ui-window").first());
       await expect(first.locator(".ui-window-host")).toHaveText(/\S/, slow);
-      await first.locator(".ui-window-pill").click();
+      await first.click();
       await page.locator(".canvas-popover").getByRole("tab", { name: "Connection" }).click();
 
       await expect(value(page, "Mesh access rules")).toHaveText("Userspace packet filter", slow);

@@ -19,7 +19,7 @@ pub(crate) use devices::ApprovedMachineJoin;
 #[cfg(all(feature = "remote", any(test, feature = "parser-checks")))]
 pub(crate) use devices::check_join_machine_sample;
 mod http;
-pub(crate) use http::refresh_api_cookie;
+pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
 mod recovery;
 mod recovery_rotation;
 mod security_settings;
@@ -392,7 +392,7 @@ impl Auth {
 
     /// Return the opted-in test time, if a test has installed one.
     #[cfg(test)]
-    pub(super) fn test_http_time(&self) -> Option<i64> {
+    pub(crate) fn test_http_time(&self) -> Option<i64> {
         let now = self
             .test_http_time
             .load(std::sync::atomic::Ordering::Relaxed);
