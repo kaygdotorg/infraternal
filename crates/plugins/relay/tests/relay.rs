@@ -594,3 +594,36 @@ async fn device_tcp_pair_survives_quic_loss_and_ends_on_revocation() {
     );
     relay.close().await;
 }
+
+/// A valid DNS leaf proves the relay role only with a sole valid relay URI.
+#[test]
+fn relay_uri_requires_one_valid_uuid() {
+    let mut ca = Authority::new();
+    let first = "urn:infraternal:relay:00000000-0000-0000-0000-000000000001";
+    let second = "urn:infraternal:relay:00000000-0000-0000-0000-000000000002";
+    for (uris, accepted) in [
+        (&[][..], false),
+        (&["urn:infraternal:relay:malformed"][..], false),
+        (&[first][..], true),
+        (&[first, second][..], false),
+    ] {
+        let leaf = ca.issue(Purpose::ServerUris(NAME, uris));
+        assert_eq!(tls::is_relay_leaf(&leaf.chain[0]), accepted);
+    }
+    let server = ca.issue(Purpose::Server(NAME));
+    assert!(!tls::is_relay_leaf(&server.chain[0]));
+}
+
+/// A foreign signing key must match its leaf and carry enrolled trust roots.
+#[test]
+fn relay_signer_refuses_a_mismatch_and_missing_roots() {
+    let mut ca = Authority::new();
+    let device = ca.issue(Purpose::Device(host(1)));
+    let another = ca.issue(Purpose::Device(host(2)));
+    let provider = rustls::crypto::ring::default_provider();
+    let wrong = provider.key_provider.load_private_key(another.key).unwrap();
+    let wrong = rustls::sign::CertifiedKey::new(device.chain.clone(), wrong);
+    assert!(tls::ClientCredentials::with_signer(wrong, device.roots).is_err());
+    let right = rustls::sign::CertifiedKey::from_der(device.chain, device.key, &provider).unwrap();
+    assert!(tls::ClientCredentials::with_signer(right, Vec::new()).is_err());
+}

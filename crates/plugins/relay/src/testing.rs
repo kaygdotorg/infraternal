@@ -36,6 +36,8 @@ pub enum Purpose<'a> {
     Device(HostId),
     /// A relay: server purpose, this DNS name and a relay URI (D402 Q3).
     Relay(&'a str),
+    /// A TLS server fixture with specified URI SANs, including invalid relay identities.
+    ServerUris(&'a str, &'a [&'a str]),
     /// A plain server leaf (the leg-B kind): server purpose, this DNS name, no relay URI.
     Server(&'a str),
 }
@@ -154,6 +156,17 @@ impl Authority {
                     .build(&context)
                     .unwrap(),
             ),
+            Purpose::ServerUris(dns, uris) => {
+                let mut names = SubjectAlternativeName::new();
+                names.dns(dns);
+                for uri in uris {
+                    names.uri(uri);
+                }
+                (
+                    ExtendedKeyUsage::new().server_auth().build().unwrap(),
+                    names.build(&context).unwrap(),
+                )
+            }
             Purpose::Server(dns) => (
                 ExtendedKeyUsage::new().server_auth().build().unwrap(),
                 SubjectAlternativeName::new()

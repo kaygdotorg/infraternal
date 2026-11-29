@@ -143,11 +143,14 @@ impl ClientCredentials {
     /// Use an existing signing key, including a device key that cannot be exported.
     ///
     /// # Errors
-    /// Returns an error for an empty chain, an unreadable leaf, or a key mismatch.
+    /// Returns an error for empty roots, an empty chain, an unreadable leaf, or a key mismatch.
     pub fn with_signer(
         identity: CertifiedKey,
         roots: Vec<CertificateDer<'static>>,
     ) -> io::Result<Self> {
+        if roots.is_empty() {
+            return Err(denied());
+        }
         match identity.keys_match() {
             Ok(()) | Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => {
                 Ok(Self { identity, roots })
