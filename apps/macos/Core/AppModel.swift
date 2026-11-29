@@ -68,6 +68,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var addedPathFile: URL?
     /// What the capture app may do; `nil` without app windows on this Mac.
     @Published private(set) var permissions: Permissions?
+    /// Set when the capture app did not answer the last question about permissions.
+    @Published private(set) var permissionsUnanswered = false
     /// The permission the app is waiting to see granted.
     @Published private(set) var waitingFor: Permission?
     /// The permission just confirmed.
@@ -491,6 +493,7 @@ final class AppModel: ObservableObject {
         }
         guard !Task.isCancelled else { return }
         permissions = read
+        permissionsUnanswered = read == nil
         if let granted, read?.has(granted) == false { self.granted = nil }
     }
 
@@ -511,10 +514,19 @@ final class AppModel: ObservableObject {
             granted = permission
             return
         }
+        // A capture app that does not answer is shown on the row; there is nothing
+        // to wait for.
+        if unanswered(permission) { return }
         if let request = permission.request {
+            var answered = false
             await events(["request", request]) { event in
-                if case let .permissions(permissions) = event { self.permissions = permissions }
+                if case let .permissions(permissions) = event {
+                    self.permissions = permissions
+                    answered = true
+                }
             }
+            permissionsUnanswered = !answered
+            if !answered { return }
         }
         platform.openSettingsPane(permission.pane)
         let clock = ContinuousClock()
@@ -524,6 +536,7 @@ final class AppModel: ObservableObject {
                 granted = permission
                 return
             }
+            if unanswered(permission) { return }
             // sleep: macOS announces no grant to another app.
             try? await Task.sleep(for: pollEvery)
         }
@@ -537,12 +550,19 @@ final class AppModel: ObservableObject {
     /// What the row of one permission shows.
     func row(for permission: Permission) -> PermissionRow {
         if waitingFor == permission { return .waiting }
+        if unanswered(permission) { return .unanswered }
         // What the process that uses it says now comes before what was confirmed.
         let on = permission == .localNetwork
             ? status?.localNetwork == "allowed"
             : permissions?.has(permission) == true
         guard on else { return .off }
         return granted == permission ? .justGranted : .allowed
+    }
+
+    /// Whether the process that holds this permission failed to answer. The
+    /// infraternal agent answers for Local Network, with the status.
+    private func unanswered(_ permission: Permission) -> Bool {
+        permission != .localNetwork && permissionsUnanswered
     }
 
     /// The person came back to the app, often from System Settings: read again

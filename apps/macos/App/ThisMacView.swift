@@ -153,14 +153,21 @@ struct ThisMacView: View {
         case .allowed:
             FactRow(label: permission.name, value: "Allowed")
         case .off:
-            ActionRow(
-                title: "Allow \(permission.name)",
-                detail: permission.why,
-                symbol: permission.symbol,
-                identifier: "allow-\(permission.pane.rawValue)"
-            ) { Task { await model.allow(permission) } }
-            .disabled(model.waitingFor != nil)
+            allowRow(permission, detail: permission.why)
+        case .unanswered:
+            allowRow(permission, detail: "Couldn't check: \(permission.entry) didn't answer. Choose to try again.")
         }
+    }
+
+    /// The step that starts the guided grant.
+    private func allowRow(_ permission: Permission, detail: String) -> some View {
+        ActionRow(
+            title: "Allow \(permission.name)",
+            detail: detail,
+            symbol: permission.symbol,
+            identifier: "allow-\(permission.pane.rawValue)"
+        ) { Task { await model.allow(permission) } }
+        .disabled(model.waitingFor != nil)
     }
 
     /// Offer, show or remove the `infraternal` link.

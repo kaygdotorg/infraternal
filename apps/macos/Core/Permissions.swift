@@ -78,6 +78,8 @@ enum PermissionRow: Equatable {
     case allowed
     /// It is off, as far as the app knows: offer the step.
     case off
+    /// The capture app did not answer the last question.
+    case unanswered
 }
 
 /// What the capture app says it may do.

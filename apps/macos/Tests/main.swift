@@ -919,5 +919,32 @@ await checks.asyncTest("a Local Network grant that was turned off is no longer s
     checks.equal(app.row(for: .localNetwork), .off)
 }
 
+await checks.asyncTest("a capture app that does not answer is said so, and the wait ends") {
+    let command = try FakeCommand("""
+    case "$2" in
+    status) echo '\(statusLine(install: "user", helper: "current", server: "https://w.example", agentRunning: true))' ;;
+    permissions)
+      if [ -e "$here/answers" ]; then echo '{"event":"permissions","screen_recording":false,"accessibility":false}'
+      else echo '{"event":"failed","code":"permissions","detail":null}'; fi ;;
+    esac
+    """)
+    let mac = FakeMac(home: command.folder)
+    let app = model(command, mac)
+    app.pollEvery = .milliseconds(20)
+    let allowing = Task { await app.allow(.screenRecording) }
+    checks.expect(
+        await eventually { app.waitingFor == nil && app.row(for: .screenRecording) == .unanswered },
+        "the row is \(app.row(for: .screenRecording))"
+    )
+    app.stopWaiting()
+    await allowing.value
+    checks.equal(mac.calls, [])
+    checks.equal(command.calls, ["__app permissions"])
+    checks.equal(app.row(for: .localNetwork), .off)
+    try Data().write(to: command.folder.appendingPathComponent("answers"))
+    await app.readPermissions()
+    checks.equal(app.row(for: .screenRecording), .off)
+}
+
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
 exit(checks.failed == 0 ? 0 : 1)
