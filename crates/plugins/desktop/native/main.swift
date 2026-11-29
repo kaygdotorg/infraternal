@@ -22,6 +22,14 @@ import AppKit
 import Foundation
 import Darwin
 
+#if INFRATERNAL_STDIO_COMPANION
+// The test build says what it is on every start, and this sentence is also the marker the release
+// scripts look for in the binary (scripts/desktop-helper-bundle): a build with the unchecked stdin
+// and --capture-still modes must never be bundled (#615). It is longer than 15 bytes on purpose,
+// so Swift stores it as bytes in the binary rather than inline in an instruction.
+FileHandle.standardError.write(Data("INFRATERNAL CAPTURE APP TEST BUILD: unchecked stdin and capture-still modes compiled in\n".utf8))
+#endif
+
 // Privacy preflights and every framework object must be created only after
 // responsibility changes. The same entry path serves production and diagnostics.
 do { try establishResponsibility() }
