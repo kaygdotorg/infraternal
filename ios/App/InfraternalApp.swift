@@ -383,15 +383,6 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     }
 }
 
-/// A request that waits for approval: its link and the words that identify it.
-struct WaitingApproval {
-    /// The server's approval page for this one request. It approves nothing
-    /// without the owner's passkey.
-    let link: URL
-    /// The words the approval page must show.
-    let words: [String]
-}
-
 /// One command that the app sends to its packet tunnel provider.
 private struct ProviderMessage: Encodable {
     /// A control request for enrollment facts or the extension's idle footprint.
@@ -549,7 +540,7 @@ private struct ApprovalSections: View {
             ShareLink(item: waiting.link) {
                 Label("Share approval link", systemImage: "square.and.arrow.up")
             }
-            if let code = QRCode.image(for: waiting.link.absoluteString) {
+            if let code = waiting.code {
                 Image(decorative: code, scale: 1)
                     .interpolation(.none)
                     .resizable()

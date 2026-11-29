@@ -888,6 +888,13 @@ func theQRCodeReadsAsTheLink() async {
     report.expect(image.width == image.height && image.width % Int(QRCode.moduleSize) == 0, "odd size \(image.width)")
 }
 
+/// A waiting request draws its code when it is made, once.
+func aWaitingRequestCarriesItsCode() async {
+    guard let link = URL(string: "https://mesh.example/#join=AbCdEfGhIjKlMnOp") else { return }
+    let waiting = WaitingApproval(link: link, words: ["unit", "shock", "unhappy"])
+    report.expect(waiting.code != nil && waiting.code === waiting.code, "no stored code")
+}
+
 /// An error that carries text which must never be shown or logged.
 enum TalkativeError: Error {
     /// A failure with a message of its own.
@@ -1060,6 +1067,7 @@ let tests: [(String, () async -> Void)] = [
     ("a real failure ends the wait", aRealFailureEndsTheWait),
     ("an expired request ends the wait", anExpiredRequestEndsTheWait),
     ("the QR code reads as the link", theQRCodeReadsAsTheLink),
+    ("a waiting request carries its code", aWaitingRequestCarriesItsCode),
     ("a stopped join names its step only", aStoppedJoinNamesItsStepOnly),
     ("an unanswered clear asks for a reset", anUnansweredClearAsksForAReset),
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
