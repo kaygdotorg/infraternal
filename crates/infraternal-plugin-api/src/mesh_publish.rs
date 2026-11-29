@@ -27,5 +27,5 @@ pub fn is_assigned(mut file: &std::fs::File) -> bool {
     file.metadata()
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() == ASSIGNED.len() as u64)
         && file.read_exact(&mut marker).is_ok()
-        && &marker == ASSIGNED
+        && marker == *ASSIGNED
 }

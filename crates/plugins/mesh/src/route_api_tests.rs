@@ -476,7 +476,7 @@ async fn publish_assignments_reach_only_the_selected_node() {
         .bind(remote.as_bytes().as_slice()).execute(&pool).await.unwrap();
     sqlx::query("UPDATE mesh_nodes SET dataplane_host=? WHERE id=?")
         .bind(remote.to_string())
-        .bind(selected.0)
+        .bind(i64::try_from(selected.0).unwrap())
         .execute(&pool)
         .await
         .unwrap();
@@ -625,7 +625,7 @@ async fn publish_node_mark_requires_a_rootful_linux_host() {
             .execute(&pool).await.unwrap();
         sqlx::query("UPDATE mesh_nodes SET dataplane_host=? WHERE id=?")
             .bind(host.to_string())
-            .bind(selected.0)
+            .bind(i64::try_from(selected.0).unwrap())
             .execute(&pool)
             .await
             .unwrap();
@@ -642,7 +642,7 @@ async fn publish_node_mark_requires_a_rootful_linux_host() {
         .unwrap();
     assert_eq!(listed["publish_nodes"].as_array().unwrap().len(), 1);
     sqlx::query("UPDATE mesh_nodes SET dataplane_host=NULL WHERE id=?")
-        .bind(selected.0)
+        .bind(i64::try_from(selected.0).unwrap())
         .execute(&pool)
         .await
         .unwrap();
