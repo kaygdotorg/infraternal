@@ -108,6 +108,18 @@ final class FakeEnrolment: TunnelEnrolment, @unchecked Sendable {
 
     /// Closing ends access too, as the Rust session does.
     func close() { retired.update { $0 = true } }
+
+    /// While true, the worker has not finished stopping.
+    let stillStopping = Shared(false)
+
+    /// Closes, then waits while the test holds the worker back.
+    func shutdown() async {
+        close()
+        while stillStopping.value {
+            // sleep: polling step for the test to finish the worker's stop.
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+    }
 }
 
 /// An OS packet flow whose reads and writes the test drives.
@@ -277,7 +289,7 @@ func aLongReadBatchIsKeptWhole() async {
 /// Retires `enrolment` as the provider does and returns the reasons it cancelled with.
 func retire(_ enrolment: FakeEnrolment, current: Bool = true) -> [TunnelEnd] {
     let cancelled = Shared<[TunnelEnd]>([])
-    retireEnrolment(enrolment, detach: { current }, cancelTunnel: { end in
+    retireEnrolment(enrolment, teardowns: Teardowns(), detach: { current }, cancelTunnel: { end in
         cancelled.update { $0.append(end) }
     })
     return cancelled.value
@@ -393,7 +405,7 @@ func aStoppedPumpReportsNoRefusal() async {
 func aReportedRefusalCancelsTheTunnel() async {
     let enrolment = FakeEnrolment()
     let cancelled = Shared<[TunnelEnd]>([])
-    retireEnrolment(enrolment, because: .packetsRefused, detach: { true }, cancelTunnel: { end in
+    retireEnrolment(enrolment, because: .packetsRefused, teardowns: Teardowns(), detach: { true }, cancelTunnel: { end in
         cancelled.update { $0.append(end) }
     })
     report.expect(cancelled.value == [.packetsRefused], "cancelled with \(cancelled.value)")
@@ -591,6 +603,32 @@ func aRefusedSendStillDeliversTheLastMessage() async {
     bridge.close()
 }
 
+/// When a session retires itself, the provider forgets it before the system asks
+/// the tunnel to stop. The stop still waits for that worker (J1409 P1).
+func aStopWaitsForASessionThatRetiredItself() async {
+    let teardowns = Teardowns()
+    let enrolment = FakeEnrolment()
+    enrolment.stillStopping.update { $0 = true }
+    enrolment.retired.update { $0 = true }
+    let reasons = Shared<[TunnelEnd]>([])
+    retireEnrolment(enrolment, teardowns: teardowns, detach: { true }, cancelTunnel: { end in
+        reasons.update { $0.append(end) }
+    })
+    report.expect(reasons.value == [.accessEnded], "cancelled with \(reasons.value)")
+    // The system now stops the tunnel, which has no current session left.
+    let stopped = Shared(false)
+    let stop = Task {
+        await teardowns.finished()
+        stopped.update { $0 = true }
+    }
+    // sleep: a stop that did not wait would report done well within this.
+    try? await Task.sleep(for: .milliseconds(100))
+    report.expect(!stopped.value, "the stop reported done while the worker was stopping")
+    enrolment.stillStopping.update { $0 = false }
+    report.expect(await eventually { stopped.value }, "the stop never reported done")
+    await stop.value
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -601,6 +639,7 @@ let tests: [(String, () async -> Void)] = [
     ("a stale enrolment cannot cancel the tunnel", aStaleEnrolmentCannotCancelTheTunnel),
     ("the app recognises tunnel reasons", theAppRecognisesTunnelReasons),
     ("a stale reason is not shown", aStaleReasonIsNotShown),
+    ("a stop waits for a session that retired itself", aStopWaitsForASessionThatRetiredItself),
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
     ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),
     ("a refused send still delivers the last message", aRefusedSendStillDeliversTheLastMessage),

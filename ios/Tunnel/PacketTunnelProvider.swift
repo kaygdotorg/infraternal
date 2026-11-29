@@ -23,6 +23,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var control: HTTPSDeviceControl?
     /// The mesh worker belongs to the provider and persists across control carriers.
     private var meshSession: DeviceMeshSession?
+    /// Retired mesh workers that may still be stopping.
+    private let teardowns = Teardowns()
     /// One packet pump for the lifetime of the mesh interface.
     private var packetPump: PacketPump?
     /// Reconnects the device control stream after a transport loss.
@@ -61,28 +63,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
-        let (retired, mesh) = sessionLock.withLock {
+        let retired = sessionLock.withLock {
             join = nil
             reconnect?.cancel()
             reconnect = nil
             stopWatchingUnderlay()
             packetPump?.stop()
             packetPump = nil
-            let previousMesh = meshSession
+            if let mesh = meshSession { teardowns.begin(mesh) }
             meshSession = nil
             let previous = control
             control = nil
-            return (previous, previousMesh)
+            return previous
         }
         retired?.close()
-        guard let mesh else {
-            completionHandler()
-            return
-        }
-        // The system may end the process once this reports back, so wait for the
-        // node to stop and release its state first.
-        Task {
-            await mesh.shutdown()
+        // The system may end the process once this reports back, so wait until
+        // every worker, including one that retired itself, has released its state.
+        Task { [teardowns] in
+            await teardowns.finished()
             completionHandler()
         }
     }
@@ -228,7 +226,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             stopWatchingUnderlay()
             packetPump?.stop()
             packetPump = nil
-            meshSession?.close()
+            if let previous = meshSession { teardowns.begin(previous) }
             control?.close()
             control = nil
             meshSession = mesh
@@ -294,7 +292,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// Tear down only this enrollment so a stale attempt cannot clear a newer provider session.
     private func retireMesh(_ mesh: DeviceMeshSession, because failure: TunnelEnd? = nil) {
-        retireEnrolment(mesh, because: failure, detach: {
+        retireEnrolment(mesh, because: failure, teardowns: teardowns, detach: {
             sessionLock.withLock {
                 guard meshSession === mesh else { return false }
                 reconnect?.cancel()

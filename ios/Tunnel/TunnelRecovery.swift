@@ -22,6 +22,40 @@ protocol TunnelEnrolment: AnyObject {
     func isRetired() -> Bool
     /// Ends packet delivery and refuses further connections.
     func close()
+    /// Closes, then returns once its worker has stopped, cleared its network
+    /// settings and released its state.
+    func shutdown() async
+}
+
+/// The sessions on their way down.
+///
+/// The provider forgets a session as soon as it retires it, but the session's
+/// worker takes longer to stop. A tunnel stop waits here, so it never reports done
+/// while a worker still holds the state directory.
+final class Teardowns: @unchecked Sendable {
+    /// Protects the list.
+    private let lock = NSLock()
+    /// One task for each teardown begun.
+    private var begun: [Task<Void, Never>] = []
+
+    /// Closes `enrolment` at once and tracks its shutdown.
+    func begin(_ enrolment: TunnelEnrolment) {
+        lock.withLock {
+            enrolment.close()
+            begun.append(Task { await enrolment.shutdown() })
+        }
+    }
+
+    /// Returns once every teardown has finished, including any begun meanwhile.
+    func finished() async {
+        var waited = 0
+        while true {
+            let tasks = lock.withLock { begun }
+            guard tasks.count > waited else { return }
+            for task in tasks[waited...] { await task.value }
+            waited = tasks.count
+        }
+    }
 }
 
 /// The network facts that decide whether the control connection should move.
@@ -312,13 +346,15 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
 func retireEnrolment(
     _ enrolment: TunnelEnrolment,
     because failure: TunnelEnd? = nil,
+    teardowns: Teardowns,
     detach: () -> Bool,
     cancelTunnel: (TunnelEnd) -> Void
 ) {
     // Read this first: closing the enrolment below retires it too.
     let accessEnded = enrolment.isRetired()
+    // Tracked before the provider forgets it, so a stop in between still waits.
+    teardowns.begin(enrolment)
     let wasCurrent = detach()
-    enrolment.close()
     guard wasCurrent, let reason = failure ?? (accessEnded ? .accessEnded : nil) else { return }
     cancelTunnel(reason)
 }
