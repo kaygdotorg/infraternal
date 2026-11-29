@@ -111,11 +111,14 @@ final class RemoteControl {
     }
 
     // Reading priority never acquires control, posts an event or starts a timer.
-    /// Reports `pause_remaining_ms` (0 to 2000) and `control_visible`. Only reads state; never takes
-    /// control or posts events.
+    /// Reports `pause_remaining_ms` (0 to 2000), `control_visible`, and `accessibility`: whether
+    /// remote input is allowed now (Accessibility plus event posting, read without a prompt), so a
+    /// window refused for want of it learns the grant without opening a new stream (#615). Only
+    /// reads state; never takes control or posts events.
     func status() -> [String: Any] {
         ["pause_remaining_ms": min(2000, max(0, 2-localIdleSeconds())*1000),
-         "control_visible": indicator?.isVisible == true]
+         "control_visible": indicator?.isVisible == true,
+         "accessibility": canControlDesktop()]
     }
 
     /// Maps the wire modifier bits (1 shift, 2 control, 4 option, 8 command) to event flags.

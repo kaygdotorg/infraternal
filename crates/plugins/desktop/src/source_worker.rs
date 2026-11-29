@@ -279,7 +279,7 @@ async fn pump(helper: &mut Helper, leg: &mut Leg) -> Result<(), PluginError> {
                     }
                     else if pending.front().is_some_and(|response| response.expected == kind) {
                         if kind == Kind::InputResult {
-                            remember_missing_permission(&leg.metadata, &body);
+                            note_input_result(&leg.metadata, &body);
                         }
                         crate::measurement::control("source_control_ack", kind);
                         let response = pending.pop_front().ok_or(PluginError::Rejected)?;
@@ -308,7 +308,25 @@ fn remember_closed_window(metadata: &Metadata, body: &[u8]) {
         metadata.latch_gone(EndReason::from_helper_word(reply["reason"].as_str()));
     }
 }
-/// Keeps an explicit helper permission refusal so lane reconnects stop or status replies can explain it.
+/// Records what an input result says about Accessibility (#615): a refusal is noted for the
+/// browser's status, and any other result (the input reached the Mac, or was held for local
+/// priority) clears an earlier refusal, so a grant made since is seen on the next input.
+fn note_input_result(metadata: &Metadata, body: &[u8]) {
+    remember_missing_permission(metadata, body);
+    if let Ok(reply) = serde_json::from_slice::<Value>(body)
+        && reply["reason"] != "permission_missing"
+        && reply["state"] != "permission_missing"
+    {
+        metadata.clear_input_refusal();
+    }
+}
+/// [`note_input_result`] for the bridge's tests, which have no live helper to send results.
+#[cfg(test)]
+pub(super) fn note_input_result_for_test(metadata: &Metadata, body: &[u8]) {
+    note_input_result(metadata, body);
+}
+/// Keeps an explicit helper permission refusal: a Screen Recording refusal stops lane reconnects,
+/// an Accessibility refusal is noted for status replies only ([`Metadata::latch_missing_permission`]).
 fn remember_missing_permission(metadata: &Metadata, body: &[u8]) {
     if let Ok(reply) = serde_json::from_slice::<Value>(body)
         && (reply["state"] == "permission_missing" || reply["reason"] == "permission_missing")
@@ -343,9 +361,9 @@ mod permission_tests {
 
         remember_missing_permission(
             &metadata,
-            br#"{"state":"permission_missing","permission":"accessibility"}"#,
+            br#"{"state":"permission_missing","permission":"screen_recording"}"#,
         );
-        assert_eq!(metadata.missing_permission(), Some("accessibility"));
+        assert_eq!(metadata.missing_permission(), Some("screen_recording"));
 
         let input_result = Metadata::new(
             Start {
@@ -361,11 +379,18 @@ mod permission_tests {
             },
             0,
         );
-        remember_missing_permission(
+        note_input_result(
             &input_result,
             br#"{"accepted":false,"reason":"permission_missing","permission":"accessibility"}"#,
         );
-        assert_eq!(input_result.missing_permission(), Some("accessibility"));
+        // An input refusal never becomes a capture failure (#615).
+        assert_eq!(input_result.missing_permission(), None);
+        assert!(input_result.input_refused());
+        note_input_result(&input_result, br#"{"accepted":true}"#);
+        assert!(
+            !input_result.input_refused(),
+            "an accepted input clears the refusal"
+        );
 
         let untouched = Metadata::new(
             Start {
