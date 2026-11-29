@@ -76,6 +76,7 @@ required-features = ["desktop"]
 workspace = true
 
 [dev-dependencies]
+infraternal-test-support.workspace = true
 # Frozen extension vectors remain covered without adding them to shipping terminals.
 infraternal-protocol = { workspace = true, features = ["desktop"] }
 # Safe monotonic timestamps align opt-in test diagnostics with external profiles.

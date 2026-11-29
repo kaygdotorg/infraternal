@@ -48,10 +48,10 @@ test("393 px phone contains a desktop's wide window through reload and rotation"
     const restored = await frame(f.mobile);
     expect(restored.right).toBeLessThanOrEqual(394);
     expect((await cache(f.mobile)).canonical).toEqual(saved);
-    // Header neighbours keep their shared centre line after the narrower fit.
-    const alignment = await windows(f.mobile).first().evaluate((window) => {
-      const title = window.querySelector<HTMLElement>(".ui-window-pill")?.getBoundingClientRect();
-      const close = window.querySelector<HTMLElement>('[data-action="close"]')?.getBoundingClientRect();
+    // The phone dock keeps its machine pill and Close on one centre line after the narrower fit.
+    const alignment = await f.mobile.locator("#keybar").evaluate((bar) => {
+      const title = bar.querySelector<HTMLElement>('[data-context-action="host"]')?.getBoundingClientRect();
+      const close = bar.querySelector<HTMLElement>('[data-context-action="close"]')?.getBoundingClientRect();
       return title && close ? Math.abs(title.top + title.height / 2 - close.top - close.height / 2) : null;
     });
     expect(alignment).not.toBeNull();

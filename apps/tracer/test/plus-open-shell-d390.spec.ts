@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * D390 (#500, #194): the "+" beside the top pill. With exactly one admitted host it opens that host's shell straight away; with several it opens
+ * D390 (#500, #194): Add with either the desktop header or the phone Canvas card. With exactly one admitted host it opens that host's shell straight away; with several it opens
  * the command palette showing only the "Open shell on <host>" rows, one per admitted host, offline ones included. Checked in a production
  * build at a desktop width and at the two iPhone widths.
  */
@@ -43,6 +43,12 @@ const shellRows = (page: Page) => page.getByRole("option").filter({ hasText: /^\
 /** The palette's visible options. */
 const options = (page: Page) => page.locator("#palette-results [role=option]");
 
+/** The phone's Add button lives in Canvas. Desktop keeps its New window button in the header. */
+async function selectAdd(page: Page, phone: boolean): Promise<void> {
+  if (phone) await page.locator('[data-context-action="console"]').click();
+  await page.getByRole("button", { name: phone ? "Add window" : "New window", exact: true }).click();
+}
+
 for (const size of SIZES) {
   test.describe(`+ at ${size.name}`, () => {
     test.use({ viewport: size.viewport, hasTouch: size.touch, isMobile: size.touch });
@@ -63,7 +69,7 @@ for (const size of SIZES) {
       await page.keyboard.press("Escape");
       await expect(page.locator("#palette")).toBeHidden();
 
-      await page.getByRole("button", { name: "New window", exact: true }).click();
+      await selectAdd(page, size.touch);
       await expect(page.locator("#palette")).toBeVisible();
       await expect(options(page)).toHaveCount(everyHost);
       const labels = await options(page).allInnerTexts();
@@ -87,7 +93,7 @@ for (const size of SIZES) {
       await expect(shellRows(page), "the guard: this page has exactly one admitted host").toHaveCount(1);
       await page.keyboard.press("Escape");
       const before = await page.locator("[data-view='console'] .ui-window").count();
-      await page.getByRole("button", { name: "New window", exact: true }).click();
+      await selectAdd(page, size.touch);
       await expect(page.locator("[data-view='console'] .ui-window")).toHaveCount(before + 1);
       await expect(page.locator("#palette")).toBeHidden();
     });

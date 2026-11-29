@@ -25,10 +25,28 @@ function page(value: Record<string, unknown>): { hosts: AdmittedHost[]; next: st
     const r = row as Record<string, unknown>;
     if (!isCanonicalUuid(r.id) || typeof r.name !== "string" || !r.name || r.name.length > 1024 || typeof r.online !== "boolean") return;
     for (const key of ["user", "os", "address"]) if (r[key] !== undefined && r[key] !== null && (typeof r[key] !== "string" || r[key].length > 1024)) return;
+    if (r.mode !== undefined && r.mode !== null && r.mode !== "rootless" && r.mode !== "rootful") return;
+    for (const key of ["added_at", "last_seen"]) if (r[key] !== undefined && r[key] !== null && (typeof r[key] !== "number" || !Number.isSafeInteger(r[key]) || (r[key] as number) < 0)) return;
     if (r.state !== undefined && r.state !== "pending" && r.state !== "retired-unreachable") return;
     if (r.direct !== undefined && r.direct !== false) return;
     if (r.device !== undefined && r.device !== true) return;
-    hosts.push({ ...(r.device === true ? { device: true as const } : {}), ...(r.state ? { state: r.state as "pending" | "retired-unreachable" } : {}), ...(r.direct === false ? { direct: false as const } : {}), id: r.id, name: r.name, online: r.online, ...(typeof r.user === "string" ? { user: r.user } : {}), ...(typeof r.os === "string" ? { os: hostPlatformFromOs(r.os) } : {}), ...(typeof r.address === "string" ? { address: r.address } : {}) });
+    const osPlatform = typeof r.os === "string" ? hostPlatformFromOs(r.os) : undefined;
+    const rawOs = typeof r.os === "string" ? r.os.trim() : "";
+    hosts.push({
+      ...(r.device === true ? { device: true as const } : {}),
+      ...(r.state ? { state: r.state as "pending" | "retired-unreachable" } : {}),
+      ...(r.direct === false ? { direct: false as const } : {}),
+      ...(r.mode === "rootless" || r.mode === "rootful" ? { mode: r.mode } : {}),
+      ...(typeof r.added_at === "number" && r.added_at > 0 ? { addedAt: r.added_at } : {}),
+      ...(typeof r.last_seen === "number" && r.last_seen > 0 ? { lastSeen: r.last_seen } : {}),
+      id: r.id,
+      name: r.name,
+      online: r.online,
+      ...(typeof r.user === "string" ? { user: r.user } : {}),
+      ...(osPlatform !== undefined ? { os: osPlatform } : {}),
+      ...(osPlatform === "unknown" && rawOs ? { osLabel: rawOs } : {}),
+      ...(typeof r.address === "string" ? { address: r.address } : {}),
+    });
   }
   return { hosts, next: value.next };
 }

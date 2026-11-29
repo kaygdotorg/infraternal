@@ -92,6 +92,7 @@ infraternal-link = { workspace = true, optional = true }
 sha2.workspace = true
 
 [dev-dependencies]
+infraternal-test-support.workspace = true
 # A second P-256 implementation signs test requests, so the server's OpenSSL
 # verifier is checked against the encoding the client core produces (#580).
 ring.workspace = true

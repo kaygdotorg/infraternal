@@ -22,6 +22,8 @@ import { onDemand } from "./on-demand";
 import { buildVersion } from "./build-version";
 import { pulseActivity } from "./perf-activity";
 import { lookBridge, startThemes } from "./canvas/themes/controller";
+import { coarse } from "./canvas/dom";
+import { edgeToEdge, readSizes } from "./canvas/window-sizes";
 import { cachedThemeChosen, readCachedLook, readLegacyAppearance } from "./canvas/themes/persist";
 import { keyboardIsOpen, watchKeyboard } from "./keyboard-viewport";
 import { applyFontVars, fontById, FONTS, loadFont, type MonoFont } from "../../../packages/ui/src/fonts";
@@ -55,7 +57,9 @@ export interface CoreScreenOptions {
   /** Signed-in account whose appearance is carried by its canvas document. */
   accountId?: string;
   /** The canvas chrome: sidebar footer, the shortcuts list, Settings as a view and the actions the canvas handles. */
-  canvas?: boolean;
+  canvas?: "strip" | "clusters";
+  /** Reserves the compact phone controls' space while their module loads. */
+  phoneContext?: boolean;
   /** Offers "Add hosts" in the palette (the add-host flow exists). */
   addHostEntry?: boolean;
   /** Settings is a view on the canvas, not an overlay: every way of opening it dispatches `proto:settings:<section>`. */
@@ -284,6 +288,8 @@ export interface PaletteEntry {
   title?: string;
   /** A line of text under the label with the matched words highlighted (`marks` are `[start, end)` offsets into `text`). */
   snippet?: { text: string; marks: [number, number][] };
+  /** Places the hint on its own left-aligned line beneath the label so distinguishing metadata never truncates (#628). */
+  detail?: boolean;
 }
 
 /** The name of a modifier key on this platform: Option is the Mac key, Alt the PC one (Control is the same word everywhere). */
@@ -300,6 +306,9 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   // The canvas preview never draws the status line, from the first frame (the canvas chunk loads a
   // moment after the screen mounts, and the line's "Starting terminal…" must not flash meanwhile).
   if (options.canvas) stage.dataset.preview = "";
+  // The startup pane and the canvas share their insets from the first frame.
+  if (options.canvas === "clusters") stage.dataset.clusters = "";
+  if (options.phoneContext) stage.dataset.phoneContext = "";
   const terminalHost = get<HTMLElement>("#terminal-host");
   const status = get<HTMLElement>("#connection-status");
   const probePanel = get<HTMLElement>("#probe-panel");
@@ -771,7 +780,10 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
           text.append(head, line);
           result.classList.add("has-snippet");
           result.append(icon, text);
-        } else result.append(icon, label, hint);
+        } else {
+          if (entry.detail) result.classList.add("has-detail");
+          result.append(icon, label, hint);
+        }
         rowCache.set(entry, result);
       }
       result.setAttribute("aria-selected", String(index === selected));
@@ -1155,6 +1167,8 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     if (!(target instanceof Element)) return;
     const button = target.closest<HTMLButtonElement>("button");
     if (!button || button.disabled || button.classList.contains("dpad")) return;
+    // The phone context actions own their focus changes, including deliberately blurring the terminal.
+    if (button.dataset.contextAction) { terminalFocusTarget = null; return; }
     const key = button.dataset.key;
     const text = button.dataset.text;
     if (button.dataset.mod) {
@@ -1219,6 +1233,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   };
   const autoRow = (): void => {
     if (canvasRowEl.hidden || editing) return;
+    if (stage.hasAttribute("data-phone-context")) { showKeys(true); settleRow(1, true); return; }
     const wanted = Boolean(rowLock) || isTerminalFocus(document.activeElement) || keytray.contains(document.activeElement);
     showKeys(wanted);
     settleRow(wanted ? 1 : 0);
@@ -1235,7 +1250,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   let rowSwipe: { id: number; x: number; y: number; from: number; axis: "" | "x" | "y"; samples: Array<{ y: number; t: number }> } | undefined;
   keytray.addEventListener("pointerdown", (event) => {
     rowSwipeMoved = false;
-    if (canvasRowEl.hidden || keysRowEl.hidden || !event.isPrimary || editing) return;
+    if (stage.hasAttribute("data-phone-context") || canvasRowEl.hidden || keysRowEl.hidden || !event.isPrimary || editing) return;
     rowSwipe = { id: event.pointerId, x: event.clientX, y: event.clientY, from: rowSpring.value, axis: "", samples: [{ y: event.clientY, t: event.timeStamp }] };
   }, true);
   keytray.addEventListener("pointermove", (event) => {
@@ -1299,12 +1314,17 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   let onDevice = hasDeviceLayout();
   const prefs = loadPrefs();
   const accountPrefs: Record<"canvas" | "keys", { order: string[]; hidden: string[] }> = { canvas: { order: [], hidden: [] }, keys: { order: [], hidden: [] } };
-  void fetch("/__mock/account/toolbar", { credentials: "same-origin" }).then((r) => (r.ok ? r.json() : undefined)).then((data: { layout?: typeof accountPrefs | null } | undefined) => {
-    if (!data?.layout) return;
-    for (const id of ["canvas", "keys"] as const) if (data.layout[id]) accountPrefs[id] = data.layout[id];
-    if (!onDevice) { for (const id of ["canvas", "keys"] as const) prefs[id] = accountPrefs[id]; applyPrefs(true); }
-  }).catch(() => undefined);
-  const saveAccount = (): void => { void fetch("/__mock/account/toolbar", { method: "PUT", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(accountPrefs) }).catch(() => undefined); };
+  const mockToolbar = __CLUSTERS_PREVIEW__ && options.mockMode;
+  if (mockToolbar) {
+    void fetch("/__mock/account/toolbar", { credentials: "same-origin" }).then((r) => (r.ok ? r.json() : undefined)).then((data: { layout?: typeof accountPrefs | null } | undefined) => {
+      if (!data?.layout) return;
+      for (const id of ["canvas", "keys"] as const) if (data.layout[id]) accountPrefs[id] = data.layout[id];
+      if (!onDevice) { for (const id of ["canvas", "keys"] as const) prefs[id] = accountPrefs[id]; applyPrefs(true); }
+    }).catch(() => undefined);
+  }
+  const saveAccount = (): void => {
+    if (mockToolbar) void fetch("/__mock/account/toolbar", { method: "PUT", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(accountPrefs) }).catch(() => undefined);
+  };
   const rowEl = (id: RowId): HTMLElement => (id === "canvas" ? canvasRowEl : keysRowEl);
   const controlId = (b: HTMLElement): string => b.dataset.cv ?? b.id;
   const controls = (id: RowId): HTMLButtonElement[] => [...rowEl(id).querySelectorAll<HTMLButtonElement>(":scope > button:not(.dpad)")];
@@ -1855,5 +1875,8 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     ...(options.accountId ? { accountId: options.accountId } : {}),
     ...(previewThemeId !== null ? { preview: previewThemeId } : {}),
   }) : undefined;
+  if (options.canvas === "clusters") {
+    stage.toggleAttribute("data-window-edge", edgeToEdge(coarse.matches || innerWidth < 720, readSizes()));
+  }
   return api;
 }

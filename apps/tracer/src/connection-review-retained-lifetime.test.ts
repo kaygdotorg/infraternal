@@ -179,8 +179,8 @@ test("review: window disposal clears held input and rejects a stale resend actio
     terminal: { dispose() {} },
     conn: { streamAttached() {}, closeStream() { streamClosed += 1; } },
     inputResendNotice: { dispose() { noticeDisposed += 1; } },
-    // The keyboard fit the watcher left on the shared screen; disposal hands the screen back (#510).
-    screen: { style: { height: "516px", transform: "translateY(0px)" } },
+    // This screen uses the terminal's own keyboard watcher; disposal hands the screen back (#510).
+    screen: { hasAttribute: () => false, style: { height: "516px", transform: "translateY(0px)" } },
   });
   try {
     globals.window = { removeEventListener() {} };

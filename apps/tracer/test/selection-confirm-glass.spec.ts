@@ -22,7 +22,8 @@ const asRgb = (hex: string): string => `rgb(${[1, 3, 5].map((i) => parseInt(hex.
 /** Drags across the third row from the bottom of the terminal's text, the way a person selects with the mouse. */
 async function selectTerminalRow(page: Page): Promise<{ x: number; y: number }> {
   const metrics = await page.evaluate(() => window.__tracerTestDouble?.rendererMetrics());
-  const box = await page.locator("#terminal-host canvas").boundingBox();
+  // Use the renderer's geometry even when the separate predictive-echo canvas exists.
+  const box = await page.locator("#terminal-host canvas:not(.terminal-text-overlay)").boundingBox();
   if (!metrics || !box) throw new Error("terminal selection geometry is unavailable");
   const y = box.y + (metrics.rows - 3) * metrics.cellHeight + metrics.cellHeight / 2;
   await page.mouse.move(box.x + metrics.cellWidth / 2, y);

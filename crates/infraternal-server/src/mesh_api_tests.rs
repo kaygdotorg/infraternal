@@ -586,6 +586,149 @@ async fn scoped_grant_role_filters_inventory_and_cannot_cross_tags() {
     fixture.cleanup().await;
 }
 
+/// Asks the server, as `actor`, to remove the grant called `name`: the request the Mesh view sends.
+async fn delete_grant(
+    service: &MeshService,
+    actor: &str,
+    name: &str,
+) -> Result<Value, MeshApiError> {
+    call(
+        service,
+        actor,
+        "mesh.grant.delete",
+        json!({"name":name}),
+        NOW,
+    )
+    .await
+}
+
+/// A grant's authority follows the ends it has now, and a removal takes only the grant it names (#648).
+///
+/// The Mesh view retargets a grant (a move, then a rename to say where it goes), which can leave two grants running in
+/// opposite directions between the same machines. The server must remove exactly the named one, judge a scoped person on
+/// the ends stored at that moment, and change nothing when it refuses.
+#[tokio::test]
+async fn retargeted_grant_is_removed_by_name_and_judged_on_its_current_ends() {
+    let fixture = Fixture::new().await;
+    let service = &fixture.service;
+    let first = enroll(service, "prod-a", 3).await;
+    let second = enroll(service, "prod-b", 4).await;
+    let spare = enroll(service, "prod-c", 5).await;
+    let outside = enroll(service, "dev-a", 6).await;
+    for tag in ["prod", "dev"] {
+        call(service, OWNER, "mesh.tag.create", json!({"name":tag}), NOW)
+            .await
+            .unwrap();
+    }
+    for (tag, node_id) in [
+        ("prod", first),
+        ("prod", second),
+        ("prod", spare),
+        ("dev", outside),
+    ] {
+        call(
+            service,
+            OWNER,
+            "mesh.tag.member.add",
+            json!({"tag":tag,"node_id":node_id}),
+            NOW,
+        )
+        .await
+        .unwrap();
+    }
+    call(
+        service,
+        OWNER,
+        "mesh.role.define",
+        json!({"name":"prod-grants","actions":["mesh.manage_grants"],"scopes":["prod"]}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    call(
+        service,
+        OWNER,
+        "mesh.role.assign",
+        json!({"user_id":MEMBER,"role":"prod-grants"}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    for (name, from, to) in [("a-to-c", first, spare), ("b-to-a", second, first)] {
+        call(
+            service,
+            MEMBER,
+            "mesh.grant.create",
+            json!({"name":name,"from":{"Node":from},"to":{"Node":to},"both_ways":false}),
+            NOW,
+        )
+        .await
+        .unwrap();
+    }
+    // Retarget a-to-c onto prod-b, as the canvas does: it is now the reverse of b-to-a.
+    call(
+        service,
+        MEMBER,
+        "mesh.grant.move",
+        json!({"name":"a-to-c","side":"to","endpoint":{"Node":second}}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    call(
+        service,
+        MEMBER,
+        "mesh.grant.rename",
+        json!({"name":"a-to-c","new_name":"a-to-b"}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        delete_grant(service, MEMBER, "a-to-c").await,
+        Err(MeshApiError::NotFound)
+    );
+    delete_grant(service, MEMBER, "a-to-b").await.unwrap();
+    let left = service
+        .list(OWNER, MeshFilter::default(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(left.grants.len(), 1);
+    assert_eq!(left.grants[0].name, "b-to-a");
+    assert_eq!(
+        left.grants[0].arrow.from,
+        infraternal_mesh::rules::Endpoint::Node(infraternal_mesh::model::NodeId(second))
+    );
+    assert_eq!(
+        left.grants[0].arrow.to,
+        infraternal_mesh::rules::Endpoint::Node(infraternal_mesh::model::NodeId(first))
+    );
+    // The owner moves the survivor out of the member's scope: the same name is no longer the member's to remove.
+    call(
+        service,
+        OWNER,
+        "mesh.grant.move",
+        json!({"name":"b-to-a","side":"to","endpoint":{"Node":outside}}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        delete_grant(service, MEMBER, "b-to-a").await,
+        Err(MeshApiError::Denied)
+    );
+    let kept = service
+        .list(OWNER, MeshFilter::default(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(kept.grants.len(), 1);
+    assert_eq!(
+        kept.grants[0].arrow.to,
+        infraternal_mesh::rules::Endpoint::Node(infraternal_mesh::model::NodeId(outside))
+    );
+    fixture.cleanup().await;
+}
+
 #[tokio::test]
 async fn concurrent_tag_edits_serialize_revisions_and_unique_names() {
     let fixture = Fixture::new().await;

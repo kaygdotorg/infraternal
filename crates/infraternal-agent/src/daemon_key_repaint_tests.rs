@@ -3,6 +3,7 @@
 use super::*;
 use crate::sessions::Reader;
 use infraternal_shim::frame::{MULTI_WRITER, SEQUENCED_INPUT};
+use infraternal_test_support::SocketTempDir;
 use std::{path::PathBuf, time::Duration};
 use tokio::{io::AsyncReadExt, net::UnixStream, sync::mpsc, task::JoinHandle};
 
@@ -63,7 +64,11 @@ fn a_repaint_budget_triggers_when_bulk_credit_is_empty_without_a_queued_frame() 
 
 /// One terminal relay paired with a fake shim data socket.
 struct RelayFixture {
-    root: PathBuf,
+    #[expect(
+        dead_code,
+        reason = "owns the private socket fixture root until the relay drops"
+    )]
+    root: SocketTempDir,
     id: [u8; 16],
     stream: u32,
     listener: tokio::net::UnixListener,
@@ -77,12 +82,10 @@ struct RelayFixture {
 /// A fresh short state root and the rendezvous path a fake shim for `id` listens on.
 ///
 /// The root is short because Unix socket paths are capped at 108 bytes.
-pub(super) fn shim_rendezvous(id: [u8; 16]) -> (PathBuf, PathBuf) {
-    let root = std::env::temp_dir().join(format!(
-        "k{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    ));
-    let state = sessions::state(Some(root.clone())).unwrap();
+pub(super) fn shim_rendezvous(id: [u8; 16]) -> (SocketTempDir, PathBuf) {
+    let root = SocketTempDir::new("state/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sock")
+        .expect("create private relay socket fixture");
+    let state = sessions::state(Some(root.path().join("state"))).unwrap();
     let path = sessions::rendezvous(&state, id);
     (root, path)
 }
@@ -426,7 +429,6 @@ async fn stop_relay(fixture: &mut RelayFixture) {
         let _ = task.await;
     }
     drop(fixture.peer.shutdown().await);
-    let _ = std::fs::remove_dir_all(&fixture.root);
 }
 
 /// A route proof arriving while raw output waits for the client's credit must be answered at once.
@@ -918,7 +920,11 @@ async fn capture_wait_stays_bounded_for_a_coalesced_follow_up() {
     );
 
     let end = Instant::now() + relay::STARVATION + CAPTURE_EXPIRY_OBSERVATION_SLACK;
-    let closed = tokio::time::timeout_at(end, fixture.peer.read(&mut [0; 1])).await;
+    // Advance Tokio's paused clock through the capture budget, then wait for EOF.
+    // EVENT_GUARD only catches a broken fixture; the virtual timestamp keeps the bound.
+    tokio::time::advance(relay::STARVATION + CAPTURE_EXPIRY_OBSERVATION_SLACK).await;
+    let closed = tokio::time::timeout(EVENT_GUARD, fixture.peer.read(&mut [0; 1])).await;
+    let closed_by_deadline = Instant::now() <= end;
     if matches!(closed, Ok(Ok(0))) {
         accept_relinked_peer(&mut fixture).await;
         assert_eq!(
@@ -929,8 +935,8 @@ async fn capture_wait_stays_bounded_for_a_coalesced_follow_up() {
     stop_relay(&mut fixture).await;
 
     assert!(
-        matches!(closed, Ok(Ok(0))),
-        "the coalesced follow-up must detach if its snapshot never arrives: {closed:?}"
+        matches!(closed, Ok(Ok(0))) && closed_by_deadline,
+        "the coalesced follow-up must detach by its capture deadline if its snapshot never arrives: {closed:?}; closed_by_deadline={closed_by_deadline}"
     );
 }
 

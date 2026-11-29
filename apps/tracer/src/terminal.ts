@@ -1122,8 +1122,10 @@ export class TerminalClient {
     // The watcher may be the only thing that would have undone the keyboard-sized height it put on the shared screen. A window
     // that ends with the keyboard up (a shell that exits) then left the screen short for good: a band under the page.
     // Any terminal still open re-fits within one trigger (focus change, viewport event or its settle re-read).
-    this.screen.style.height = "";
-    this.screen.style.transform = "";
+    if (!this.screen.hasAttribute("data-phone-context")) {
+      this.screen.style.height = "";
+      this.screen.style.transform = "";
+    }
     this.inputResendNotice?.dispose();
     this.remoteCopyNotice?.dispose();
     this.clipboardWrites.reset();
@@ -2400,7 +2402,8 @@ export class TerminalClient {
    * `restoreSurface` re-renders everything from it.
    */
   releaseSurface(): void {
-    const canvas = this.config.host.querySelector<HTMLCanvasElement>("canvas");
+    this.restorePending = false;
+    const canvas = this.ghostty.renderer?.getCanvas();
     if (!canvas || this.surfaceReleased) return;
     this.surfaceReleased = true;
     // The renderer would size the canvas again on its next frame (a blinking cursor is enough), so its drawing
@@ -2408,18 +2411,20 @@ export class TerminalClient {
     this.silenceRenderer();
     canvas.width = 0;
     canvas.height = 0;
+    this.prediction?.releaseSurface();
   }
 
   /** Gives the canvas its size back and draws the whole screen again from the terminal state. */
   restoreSurface(): void {
     const renderer = this.ghostty.renderer;
     if (!renderer || !this.surfaceReleased || this.closed) return;
-    this.surfaceReleased = false;
     // Frozen (the camera is moving): the picture comes back when the camera rests, in `setFrozen(false)`.
     if (this.frozen) { this.restorePending = true; return; }
+    this.surfaceReleased = false;
     this.unsilenceRenderer();
     renderer.resize(this.terminal.cols, this.terminal.rows);
     this.repaintAll();
+    this.prediction?.restoreSurface();
   }
 
   private surfaceReleased = false;
@@ -2465,7 +2470,7 @@ export class TerminalClient {
       return;
     }
     if (!this.surfaceReleased) this.unsilenceRenderer();
-    if (this.restorePending) { this.restorePending = false; this.surfaceReleased = true; this.restoreSurface(); } else this.repaintAll();
+    if (this.restorePending) { this.restorePending = false; this.restoreSurface(); } else this.repaintAll();
     this.scheduleFit();
     this.wakeTerminal();
   }
@@ -2603,7 +2608,9 @@ export class TerminalClient {
     };
   }
 
+  /** Reads the host cursor and renderer geometry only while the terminal can draw. */
   private predictionPosition(): PredictionPosition | undefined {
+    if (this.surfaceReleased) return undefined;
     const buffer = this.terminal.wasmTerm;
     const renderer = this.terminal.renderer;
     if (!buffer || !renderer) return undefined;
@@ -2989,6 +2996,8 @@ export class TerminalClient {
   private syncVisualViewport(): void {
     const viewport = window.visualViewport;
     if (!viewport) return;
+    // The phone canvas follows one viewport for all its windows, even without a live terminal.
+    if (this.screen.hasAttribute("data-phone-context")) return;
     this.wakeTerminal();
     const keyboardOpen = keyboardIsOpen();
     this.screen.style.height = keyboardOpen ? `${viewport.height}px` : "";

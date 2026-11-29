@@ -638,6 +638,7 @@ mod tests {
     //! binary are tested in `crates/infraternal/tests/privilege_relay_session.rs`,
     //! which has that binary.
     use super::*;
+    use infraternal_test_support::SocketTempDir;
 
     /// Without a Ready from the relay the session doesn't start.
     #[tokio::test]
@@ -652,9 +653,7 @@ mod tests {
                 })
             }
         }
-        let dir = std::env::temp_dir().join(format!("relay-silent-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = SocketTempDir::new("relay-channels.sock").unwrap();
         let started = RelaySession::start(
             Arc::new(Silent),
             &dir,
@@ -664,6 +663,5 @@ mod tests {
         )
         .await;
         assert!(started.is_err());
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

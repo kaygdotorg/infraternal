@@ -79,9 +79,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
         await row.click();
         await expect(page.getByText("Forget retired-worker?", { exact: true })).toBeVisible();
         const guidance = page.locator(".ui-confirm-tip-detail");
-        for (const words of ["stops cleanup retries", "Cleanup already sent to the machine may still finish", "stop and remove its service unit", "agent files", "identity key"]) {
-          await expect(guidance).toContainText(words);
-        }
+        await expect(guidance).toHaveText("Removes this host from the list and stops uninstall retries. If the infraternal agent is still installed on it, uninstall it on the machine itself.");
         expect(forgotten).toBe(false);
         const confirmation = page.locator(".ui-confirm-tip");
         await expect(confirmation).toHaveAttribute("data-open", "true");

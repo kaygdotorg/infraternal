@@ -96,6 +96,7 @@ placeholders = ["infraternal-plugin-api/placeholders"]
 workspace = true
 
 [dev-dependencies]
+infraternal-test-support.workspace = true
 nix.workspace = true
 tokio.workspace = true
 vt100.workspace = true

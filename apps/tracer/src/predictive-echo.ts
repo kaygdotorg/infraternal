@@ -547,6 +547,18 @@ export class PredictiveEcho {
     this.scheduleRender();
   }
 
+  /** Releases the overlay with its terminal, while host echo can still reconcile pending input. */
+  releaseSurface(): void {
+    this.hideOverlay();
+    this.overlay?.releaseSurface();
+    this.warmNeeded = true;
+  }
+
+  /** Warms the restored surface at idle when this terminal's link warrants prediction. */
+  restoreSurface(): void {
+    if (this.isAboveThreshold()) this.scheduleWarm();
+  }
+
   /** Marks the canvas cursor fresh after Ghostty paints an output frame. */
   rendererPainted(): void {
     this.options.onRendererPainted?.();
