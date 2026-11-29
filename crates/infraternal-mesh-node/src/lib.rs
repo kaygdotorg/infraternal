@@ -53,6 +53,9 @@ pub mod relay_list;
 /// Select relay paths and carry encrypted mesh traffic through local shims.
 #[cfg(all(unix, feature = "relay"))]
 pub mod relay_path;
+/// Update the relay schedule when the node installs a peer snapshot.
+#[cfg(all(unix, feature = "relay"))]
+pub mod relay_peers;
 /// The relay shim’s local datagram socket and its descriptor boundary.
 #[cfg(all(unix, feature = "relay"))]
 mod relay_socket;
