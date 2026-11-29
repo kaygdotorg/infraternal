@@ -100,9 +100,21 @@ test("the Mac card shows one copyable command and Back returns to SSH", async ({
     await expect(card.locator("code")).toHaveText(command);
     await card.getByRole("button", { name: "Copy command" }).click();
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
-    const code = await card.locator("code").boundingBox();
-    const button = await card.getByRole("button", { name: /Copy|Copied/ }).boundingBox();
-    expect(Math.abs(code!.y + code!.height / 2 - button!.y - button!.height / 2)).toBeLessThanOrEqual(0.5);
+    const layout = await card.evaluate((panel) => {
+      const code = panel.querySelector("code")!;
+      const command = panel.querySelector(".ah-local-command")!.getBoundingClientRect();
+      const button = panel.querySelector("[data-ah='copy-join-command']")!.getBoundingClientRect();
+      const hint = panel.querySelector(".ah-text")!.getBoundingClientRect();
+      const text = code.getBoundingClientRect();
+      return {
+        centreDelta: Math.abs(text.y + text.height / 2 - button.y - button.height / 2),
+        hintGap: hint.top - command.bottom,
+        overflow: code.scrollWidth - code.clientWidth,
+      };
+    });
+    expect(layout.centreDelta).toBeLessThanOrEqual(0.5);
+    expect(layout.hintGap).toBeGreaterThan(0);
+    expect(layout.overflow).toBeLessThanOrEqual(1);
     await inWizard(page, "Back").click();
     await expect(onScreen(page, "discovery").getByRole("textbox", { name: "Hosts to add" })).toBeVisible();
     await page.keyboard.press("Escape");
