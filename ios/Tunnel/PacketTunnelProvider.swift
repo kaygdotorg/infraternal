@@ -748,7 +748,7 @@ private final class PlatformRelayWebSocket: DeviceRelayWebSocket, @unchecked Sen
     init(session: URLSession) { self.session = session }
 
     /// Start a bounded byte pump for one dial. Rust owns the inner TLS session.
-    func open(carrier: RelayHttpsCarrier) throws {
+    func openRelaySocket(carrier: RelayHttpsCarrier) throws {
         guard let address = URL(string: carrier.websocketUrl()) else {
             throw TunnelError.Network
         }

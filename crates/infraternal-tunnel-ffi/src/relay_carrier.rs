@@ -12,7 +12,7 @@ pub trait DeviceRelayWebSocket: Send + Sync {
     /// Start pumping the carrier through the platform connection and return at once.
     /// # Errors
     /// The platform could not start the connection.
-    fn open(&self, carrier: Arc<RelayHttpsCarrier>) -> Result<(), TunnelError>;
+    fn open_relay_socket(&self, carrier: Arc<RelayHttpsCarrier>) -> Result<(), TunnelError>;
 }
 
 /// The two bounded byte lanes between a platform WebSocket and inner relay TLS.
@@ -43,7 +43,7 @@ pub(crate) fn opener(
             closed: watch::channel(false).0,
         });
         let opened = platform
-            .open(carrier)
+            .open_relay_socket(carrier)
             .map_err(|_| io::ErrorKind::NotConnected);
         Box::pin(async move {
             opened?;

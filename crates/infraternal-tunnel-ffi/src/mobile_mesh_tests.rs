@@ -918,7 +918,7 @@ struct LocalRelayWebSocket {
 
 impl DeviceRelayWebSocket for LocalRelayWebSocket {
     /// Bridge the mobile relay to the real relay role on an in-memory transport.
-    fn open(
+    fn open_relay_socket(
         &self,
         carrier: Arc<crate::relay_carrier::RelayHttpsCarrier>,
     ) -> Result<(), TunnelError> {
