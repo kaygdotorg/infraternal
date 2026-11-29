@@ -1,3 +1,5 @@
+/** Verify the wording of the version and licence states. */
+
 import { describe, expect, test } from "bun:test";
 import type { VersionFacts } from "./source";
 import type { Fleet } from "./updates";

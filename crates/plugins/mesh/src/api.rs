@@ -1854,6 +1854,7 @@ struct ViewAccess {
     tags: BTreeSet<String>,
 }
 
+/// Derive view visibility from the current server or mesh role.
 async fn view_access(
     tx: &mut Transaction<'_, Sqlite>,
     actor: &str,
@@ -1894,6 +1895,7 @@ async fn view_access(
     Ok(access)
 }
 
+/// Check the current administrator authority or the relevant mesh grant.
 async fn authorize(
     tx: &mut Transaction<'_, Sqlite>,
     actor: &str,

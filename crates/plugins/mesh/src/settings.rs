@@ -337,6 +337,7 @@ async fn set_rotation_interval(
 
 // Keep the writer transaction and its two authority checks together. Preview
 // pins the same revision; a concurrent membership/policy edit forces a new preview.
+/// Set route defaults under a live administrator session.
 async fn set_default(
     pool: &SqlitePool,
     actor: &str,

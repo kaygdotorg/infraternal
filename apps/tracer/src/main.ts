@@ -202,6 +202,19 @@ async function start(): Promise<void> {
     }
     return;
   }
+  if (location.hash.startsWith("#people-request=")) {
+    try {
+      const { mountPeopleCommand } = await onDemand(() => import("./people-command.on-demand"));
+      await fontsReady;
+      installTooltips();
+      authLight();
+      scheduleBackdrop();
+      await mountPeopleCommand(app, location.hash.slice(16));
+    } catch (error: unknown) {
+      renderAuthFailure(error);
+    }
+    return;
+  }
   if (deviceApprovalLink && "error" in deviceApprovalLink) {
     delete window.__earlyAuth;
     await fontsReady;

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+/** QR rendering for a one-time People link. */
+
 /** Draw the server's QR modules at integer coordinates with a four-module quiet zone. */
 export function inviteQr(rows: readonly string[]): HTMLCanvasElement {
   const quiet = 4;

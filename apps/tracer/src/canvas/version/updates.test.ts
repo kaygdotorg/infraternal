@@ -1,3 +1,5 @@
+/** Verify the version panel update adapter and refreshes. */
+
 import { describe, expect, test } from "bun:test";
 import type { CheckResult, Target, VersionFacts, VersionSource } from "./source";
 import { UpdatesUnavailable } from "./source";

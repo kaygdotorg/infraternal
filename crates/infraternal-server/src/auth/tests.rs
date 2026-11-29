@@ -3897,6 +3897,7 @@ mod admin_window_tests;
 mod api_expiry;
 #[path = "key_lifetime_tests.rs"]
 mod key_lifetime_tests;
+/// Community account and invitation regression tests.
 #[path = "people_tests.rs"]
 mod people_tests;
 

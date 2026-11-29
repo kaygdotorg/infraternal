@@ -41,6 +41,7 @@ export interface Scenario {
   person: Person;
 }
 
+/** The account screens this fixture can show. */
 export const SCENARIOS: Scenario[] = [
   { id: "community", label: "Community owner", hint: "no organisation, no role, no email", keywords: "community ce owner empty email", person: KAYG },
   { id: "member", label: "Enterprise member", hint: "Northwind Labs · Member · email set", keywords: "enterprise member ee organisation role northwind",

@@ -141,12 +141,25 @@ impl Auth {
         role: Role,
         now: i64,
     ) -> Result<()> {
+        self.set_person_role_with_proof(token, id, role, now, None)
+            .await
+    }
+
+    /// Run the action for either an ordinary browser tap or an approved command.
+    pub(super) async fn set_person_role_with_proof(
+        &self,
+        token: &str,
+        id: String,
+        role: Role,
+        now: i64,
+        command: Option<&CommandGrant>,
+    ) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let action = TapAction::SetPersonRole {
             id: id.clone(),
             role,
         };
-        let actor = spend_admin_tap(&mut tx, &hash(token), &action, now).await?;
+        let actor = spend_admin_tap(self, &mut tx, &hash(token), &action, now, command).await?;
         let updated = sqlx::query(
             "UPDATE users SET admin=? WHERE id=? AND owner=0 AND removed_at IS NULL AND id<>?",
         )
@@ -171,6 +184,19 @@ impl Auth {
         role: Role,
         now: i64,
     ) -> Result<NewInvite> {
+        self.create_people_invite_with_proof(token, username, role, now, None)
+            .await
+    }
+
+    /// Run the action for either an ordinary browser tap or an approved command.
+    pub(super) async fn create_people_invite_with_proof(
+        &self,
+        token: &str,
+        username: &str,
+        role: Role,
+        now: i64,
+        command: Option<&CommandGrant>,
+    ) -> Result<NewInvite> {
         if !super::setup::valid_new_username(username) {
             return Err(Error::Invalid);
         }
@@ -180,7 +206,7 @@ impl Auth {
             role,
         };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let inviter = spend_admin_tap(&mut tx, &session, &action, now).await?;
+        let inviter = spend_admin_tap(self, &mut tx, &session, &action, now, command).await?;
         sqlx::query("DELETE FROM people_invites WHERE expires<=MAX(?,unixepoch())")
             .bind(now)
             .execute(&mut *tx)
@@ -228,7 +254,7 @@ impl Auth {
         let secret = random();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let action = TapAction::RotatePeopleInvite { id: id.clone() };
-        spend_admin_tap(&mut tx, &hash(token), &action, now).await?;
+        spend_admin_tap(self, &mut tx, &hash(token), &action, now, None).await?;
         let expires: i64 = sqlx::query_scalar(
             "UPDATE people_invites SET token_hash=?, expires=MAX(?,unixepoch())+?              WHERE id=? AND expires>MAX(?,unixepoch()) RETURNING expires",
         )
@@ -252,9 +278,21 @@ impl Auth {
         id: String,
         now: i64,
     ) -> Result<()> {
+        self.cancel_people_invite_with_proof(token, id, now, None)
+            .await
+    }
+
+    /// Run the action for either an ordinary browser tap or an approved command.
+    pub(super) async fn cancel_people_invite_with_proof(
+        &self,
+        token: &str,
+        id: String,
+        now: i64,
+        command: Option<&CommandGrant>,
+    ) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let action = TapAction::CancelPeopleInvite { id: id.clone() };
-        spend_admin_tap(&mut tx, &hash(token), &action, now).await?;
+        spend_admin_tap(self, &mut tx, &hash(token), &action, now, command).await?;
         let removed =
             sqlx::query("DELETE FROM people_invites WHERE id=? AND expires>MAX(?,unixepoch())")
                 .bind(id)
@@ -340,20 +378,55 @@ async fn places_used(tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<i64> 
     .await?)
 }
 
+/// The identity and deadline authenticated by a browser tap for a CLI request.
+#[derive(Clone)]
+pub(super) struct CommandGrant {
+    pub(super) request: String,
+    pub(super) person: String,
+    pub(super) key: String,
+    pub(super) expires: i64,
+}
+
 /// Check the operative role in the transaction that spends the action's proof.
 pub(super) async fn spend_admin_tap(
+    auth: &Auth,
     tx: &mut Transaction<'_, Sqlite>,
     session: &str,
     action: &TapAction,
     now: i64,
+    command: Option<&CommandGrant>,
 ) -> Result<String> {
-    let user = sqlx::query_scalar(
+    let user: String = sqlx::query_scalar(
         "SELECT u.id FROM sessions s JOIN users u ON u.id=s.user_id          WHERE s.token_hash=? AND (u.owner=1 OR u.admin=1)",
     )
     .bind(session)
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(Error::Denied)?;
+    let bound;
+    let action = if let Some(command) = command {
+        let live: bool = sqlx::query_scalar("SELECT ?>MAX(?,unixepoch())")
+            .bind(command.expires)
+            .bind(now)
+            .fetch_one(&mut **tx)
+            .await?;
+        if !live
+            || command.person != user
+            || auth
+                .api_authorize_key_hash_tx(tx, &command.key, "people:write", None)
+                .await?
+                .as_deref()
+                != Some(user.as_str())
+        {
+            return Err(Error::Denied);
+        }
+        bound = TapAction::PeopleCommand {
+            request: command.request.clone(),
+        };
+        &bound
+    } else {
+        action
+    };
     super::require_tap_tx(tx, session, &user, action, now).await?;
     Ok(user)
 }

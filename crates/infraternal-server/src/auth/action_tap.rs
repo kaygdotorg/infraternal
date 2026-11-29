@@ -65,6 +65,9 @@ pub(crate) enum TapAction {
     /// Permanently retire this exact account.
     #[serde(rename = "people.remove")]
     RemovePerson { id: String },
+    /// Approve an immutable command submitted by a scoped CLI key.
+    #[serde(rename = "people.command")]
+    PeopleCommand { request: String },
 }
 
 impl TapAction {
@@ -77,6 +80,7 @@ impl TapAction {
             Self::InvitePerson { username, .. } if !super::setup::valid_new_username(username) => {
                 Err(Error::Invalid)
             }
+            Self::PeopleCommand { request } => super::crypto::valid_secret(request),
             Self::RotatePeopleInvite { id }
             | Self::CancelPeopleInvite { id }
             | Self::SetPersonRole { id, .. }
@@ -115,6 +119,9 @@ pub(crate) fn digest(action: &TapAction) -> String {
             format!("infraternal/tap/v1|people.role|{id}|{}", role.name())
         }
         TapAction::RemovePerson { id } => format!("infraternal/tap/v1|people.remove|{id}"),
+        TapAction::PeopleCommand { request } => {
+            format!("infraternal/tap/v1|people.command|{request}")
+        }
     })
 }
 

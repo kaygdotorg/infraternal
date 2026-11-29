@@ -530,6 +530,7 @@ pub(super) async fn complete(
 
 // Expensive verifier work stays outside the writer lock. The returned hash/version
 // snapshot must be rechecked together under that lock before granting any authority.
+/// Verify the supplied recovery material without revealing whether the account exists.
 async fn verify_credential(
     auth: &Auth,
     user: &str,

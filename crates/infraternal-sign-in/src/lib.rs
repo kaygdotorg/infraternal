@@ -32,11 +32,12 @@ use zeroize::Zeroizing;
 /// The scopes every sign-in asks for.
 pub const SCOPES: [&str; 3] = ["hosts:read", "sessions:read", "status:read"];
 /// Scopes a caller may add on top of [`SCOPES`] when it asks explicitly.
-pub const ADDITIONAL_SCOPES: [&str; 4] = [
+pub const ADDITIONAL_SCOPES: [&str; 5] = [
     "hosts:write",
     "terminal:connect",
     "actions:dry-run",
     "people:read",
+    "people:write",
 ];
 /// How long the server keeps one approval, in seconds (the server's `APPROVAL_LIFETIME`).
 pub const APPROVAL_LIFETIME_SECONDS: u64 = 10 * 60;

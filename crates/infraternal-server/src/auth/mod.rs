@@ -19,7 +19,12 @@ pub(crate) use devices::ApprovedMachineJoin;
 #[cfg(all(feature = "remote", any(test, feature = "parser-checks")))]
 pub(crate) use devices::check_join_machine_sample;
 mod http;
+/// Community invitations and administrator actions.
 mod people;
+/// Passkey approval and receipt delivery for CLI People requests.
+#[cfg(feature = "remote")]
+mod people_command;
+/// Account retirement and durable host login cleanup.
 #[cfg(feature = "remote")]
 mod people_removal;
 pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
@@ -168,6 +173,7 @@ struct Registration {
     /// Start order (see [`Pending::started`]); eviction drops the lowest.
     order: u64,
 }
+/// The capability and purpose bound to one registration ceremony.
 enum Authority {
     Setup(String),
     Invite(String),

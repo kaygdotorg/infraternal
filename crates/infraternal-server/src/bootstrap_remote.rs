@@ -108,6 +108,7 @@ impl RemoteBackend {
             .map(|attempt| attempt.uid)
             .ok_or_else(unavailable)
     }
+    /// Publish the provisioning terminal only for the account that owns the host.
     async fn publish_terminal_session(
         &self,
         authority: &Authority,

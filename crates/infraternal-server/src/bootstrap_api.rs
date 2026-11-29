@@ -394,6 +394,7 @@ async fn send(socket: &mut WebSocket, text: String) -> Result<(), ()> {
     .map_err(|_| ())
 }
 
+/// Recheck that the connection still represents its original provisioning account.
 async fn authorized(api: &Api, token: &str, owner: &str) -> bool {
     let Ok(now) = now() else {
         return false;

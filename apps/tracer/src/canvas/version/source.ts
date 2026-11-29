@@ -12,6 +12,7 @@ import { onUpdatesSource, updatesSource } from "../updates/source";
 /** Server editions listed in D32. */
 export type Tier = "community" | "enterprise";
 
+/** Edition and renewal facts supplied to the version panel. */
 export interface Licence {
   tier: Tier;
   /** Who a paid licence is for. */

@@ -1,5 +1,8 @@
 //! Retire an account and deliver only its login cleanup on shared machines (#643, D398).
-use super::{Auth, Error, Result, TapAction, hash, people::spend_admin_tap};
+use super::{
+    Auth, Error, Result, TapAction, hash,
+    people::{CommandGrant, spend_admin_tap},
+};
 use crate::{
     access_report::{AccessReport, Reason},
     embedded::EmbeddedAgent,
@@ -66,10 +69,22 @@ impl PeopleRemoval {
         target: String,
         now: i64,
     ) -> Result<Value> {
+        self.remove_with_proof(auth, token, target, now, None).await
+    }
+
+    /// Retire an account after an exact browser tap for the selected command.
+    pub(super) async fn remove_with_proof(
+        &self,
+        auth: &Auth,
+        token: &str,
+        target: String,
+        now: i64,
+        command: Option<&CommandGrant>,
+    ) -> Result<Value> {
         let mut tx = auth.pool.begin_with("BEGIN IMMEDIATE").await?;
         let user = Uuid::parse_str(&target).map_err(|_| Error::Invalid)?;
         let action = TapAction::RemovePerson { id: target.clone() };
-        let actor = spend_admin_tap(&mut tx, &hash(token), &action, now).await?;
+        let actor = spend_admin_tap(auth, &mut tx, &hash(token), &action, now, command).await?;
         let changed = sqlx::query(
             "UPDATE users SET admin=0, recovery_hash='', removed_at=MAX(?,unixepoch()), username='!'||id \
              WHERE id=? AND owner=0 AND id<>? AND removed_at IS NULL",

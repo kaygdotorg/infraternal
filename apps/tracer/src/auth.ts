@@ -440,6 +440,7 @@ export type TapAction =
   | { kind: "people.invite"; username: string; role: "admin" | "member" }
   | { kind: "people.invite.rotate" | "people.invite.cancel"; id: string }
   | { kind: "people.remove"; id: string }
+  | { kind: "people.command"; request: string }
   | { kind: "people.role"; id: string; role: "admin" | "member" };
 
 /** A new link and the QR modules that encode it. The server returns these once. */
@@ -471,6 +472,30 @@ export async function changePeople<T>(user: string, device: string, action: Extr
   let result!: T;
   await unlockWithPasskey(device, user, async () => { result = await post<T>(endpoint, body); }, action);
   return result;
+}
+
+/** The immutable People request the server associated with a key. */
+export interface PeopleCommandReview {
+  request: string;
+  user_id: string;
+  device: string;
+  action: {
+    kind: "invite" | "role" | "cancel" | "remove";
+    username: string;
+    role?: "admin" | "member";
+  };
+}
+
+/** Read a temporary CLI request using the signed-in browser identity. */
+export function reviewPeopleCommand(token: string): Promise<PeopleCommandReview> {
+  return post("people-command-review", { token });
+}
+
+/** Approve just this request, with the passkey for the requesting key's account. */
+export async function approvePeopleCommand(token: string, review: PeopleCommandReview, device: string): Promise<void> {
+  await unlockWithPasskey(device, review.user_id, async () => {
+    await post("people-command-approve", { token });
+  }, { kind: "people.command", request: review.request });
 }
 
 /** Completes a UV-required passkey login and verifies its DEK envelope locally. */

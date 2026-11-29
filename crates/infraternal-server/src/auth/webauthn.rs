@@ -108,6 +108,7 @@ impl Auth {
     }
 
     // HTTP supplies live authority time; library callers keep deterministic clocks.
+    /// Commit enrollment using a live clock at the transaction boundary.
     pub(super) async fn registration_finish_clock(
         &self,
         id: &str,

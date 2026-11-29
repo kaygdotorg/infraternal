@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+/** The reviewed People window and invite card layout. */
+
 /** Styles for People and the invite card. The shared UI provides the tokens and controls. */
 export const PEOPLE_STYLES = `
   /* The People window. Rows reuse the signed-in devices list (ui-sp-*). */

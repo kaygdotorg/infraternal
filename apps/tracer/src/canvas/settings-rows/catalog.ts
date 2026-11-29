@@ -61,6 +61,7 @@ export interface GroupDef {
   docs?: DocsLink;
 }
 
+/** A Settings component with one horizontal group of windows. */
 export interface ComponentDef {
   id: string;
   title: string;

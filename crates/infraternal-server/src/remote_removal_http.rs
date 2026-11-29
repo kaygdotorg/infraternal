@@ -254,6 +254,7 @@ async fn forget(
         })
 }
 
+/// Describe the removal action to a signed-in account.
 async fn actions(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Value>, StatusCode> {
     let (token, now) = authority(&api, &headers)?;
     let session = api

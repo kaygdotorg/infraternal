@@ -31,6 +31,7 @@ export interface Scenario {
 
 const facts = (over: Partial<VersionFacts>): Scenario["facts"] => ({ hosts: current(), licence: COMMUNITY, updates: { kind: "current" }, ...over });
 
+/** Version and licence combinations available in the preview. */
 export const SCENARIOS: Scenario[] = [
   { id: "current", label: "up to date", hint: "tick · CE · a press checks and finds nothing", script: "clean", facts: facts({}) },
   { id: "unknown", label: "never checked", hint: "no mark · a press checks", script: "clean", facts: facts({ updates: { kind: "unknown" } }) },

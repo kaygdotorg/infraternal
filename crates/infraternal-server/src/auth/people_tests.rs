@@ -370,3 +370,100 @@ async fn people_removal_only_revokes_the_target_account() {
         .await
         .unwrap();
 }
+
+/// Members can join their own machines. A device approval needs the owner or an Admin.
+#[tokio::test]
+async fn people_only_admins_can_approve_devices() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let person = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,'asha',0,'x','asha','Asha')")
+        .bind(&person).execute(&f.auth.pool).await.unwrap();
+    use crate::auth::devices::require_join_approver;
+    assert!(matches!(
+        require_join_approver(&f.auth.pool, &person, Some("device")).await,
+        Err(Error::Denied)
+    ));
+    require_join_approver(&f.auth.pool, &person, Some("user"))
+        .await
+        .unwrap();
+    require_join_approver(&f.auth.pool, &f.user, Some("device"))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET admin=1 WHERE id=?")
+        .bind(&person)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    require_join_approver(&f.auth.pool, &person, Some("device"))
+        .await
+        .unwrap();
+}
+
+/// A scoped key can request an invite, but only the exact browser tap produces a receipt.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn people_cli_requires_a_request_bound_browser_tap() {
+    use crate::auth::{
+        people_command::{PeopleCommands, Request},
+        people_removal::PeopleRemoval,
+    };
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let key = random();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'test-cli','[\"people:write\"]',?,?,?)")
+        .bind(hash(&key)).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
+        .execute(&f.auth.pool).await.unwrap();
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let service = PeopleRemoval::new(
+        crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
+        EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::from_source(None),
+    );
+    let commands = PeopleCommands::default();
+    let request = commands
+        .start(
+            &f.auth,
+            &key,
+            Request::Invite {
+                username: "asha".to_owned(),
+                role: Role::Member,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let secret = str_field(&request, "request");
+    assert_eq!(
+        commands.result(&f.auth, &key, secret, NOW).await.unwrap()["state"],
+        "pending"
+    );
+    let shown = commands
+        .review(&f.auth, &f.session, secret, NOW)
+        .await
+        .unwrap();
+    assert_eq!(shown["action"]["username"], "asha");
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.command","request":shown["request"]}),
+        NOW,
+    )
+    .await;
+    commands
+        .approve(&f.auth, &service, &f.session, secret, NOW)
+        .await
+        .unwrap();
+    let receipt = commands.result(&f.auth, &key, secret, NOW).await.unwrap();
+    assert_eq!(receipt["state"], "done");
+    assert!(
+        f.auth
+            .people_invite_preview(invite_secret(&receipt["value"]), NOW)
+            .await
+            .is_ok()
+    );
+    assert!(matches!(
+        commands.result(&f.auth, &key, secret, NOW).await,
+        Err(Error::Denied)
+    ));
+}

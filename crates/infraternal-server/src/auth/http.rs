@@ -33,6 +33,8 @@ pub fn router(auth: Auth) -> Router {
         invitation_issuer: None,
         #[cfg(feature = "remote")]
         people_removal: None,
+        #[cfg(feature = "remote")]
+        people_commands: Default::default(),
     })
 }
 
@@ -46,6 +48,7 @@ pub(crate) fn router_with_invitation_issuer(
         auth,
         invitation_issuer,
         people_removal: None,
+        people_commands: Default::default(),
     })
 }
 
@@ -64,9 +67,11 @@ pub(crate) fn runtime_router(
         people_removal: Some(super::people_removal::PeopleRemoval::new(
             store, agent, hosts,
         )),
+        people_commands: Default::default(),
     })
 }
 
+/// Auth capabilities shared by HTTP requests.
 #[derive(Clone)]
 struct HttpState {
     auth: Auth,
@@ -74,6 +79,8 @@ struct HttpState {
     invitation_issuer: Option<crate::remote_http::InvitationIssuer>,
     #[cfg(feature = "remote")]
     people_removal: Option<super::people_removal::PeopleRemoval>,
+    #[cfg(feature = "remote")]
+    people_commands: super::people_command::PeopleCommands,
 }
 
 fn router_with_state(state: HttpState) -> Router {
@@ -142,6 +149,7 @@ struct RecoveryRotation {
     recovery_wrap: Wrap,
     recovery_verifier: String,
 }
+/// A request bearing one opaque capability.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Token {
@@ -485,6 +493,48 @@ async fn execute(
                 .ok_or(Error::RemoteUnavailable)?;
             removal.remove(auth, cookie(headers)?, b.id, now).await?
         }
+        #[cfg(feature = "remote")]
+        "people-command-start" => {
+            state
+                .people_removal
+                .as_ref()
+                .ok_or(Error::RemoteUnavailable)?;
+            let key = people_command_bearer(headers)?;
+            state
+                .people_commands
+                .start(auth, key, body(value)?, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "people-command-result" => {
+            let key = people_command_bearer(headers)?;
+            let b: Token = body(value)?;
+            state
+                .people_commands
+                .result(auth, key, &b.token, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "people-command-review" => {
+            let b: Token = body(value)?;
+            state
+                .people_commands
+                .review(auth, cookie(headers)?, &b.token, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "people-command-approve" => {
+            let b: Token = body(value)?;
+            let removal = state
+                .people_removal
+                .as_ref()
+                .ok_or(Error::RemoteUnavailable)?;
+            state
+                .people_commands
+                .approve(auth, removal, cookie(headers)?, &b.token, now)
+                .await?;
+            json!({"ok":true})
+        }
         "people-invite" => {
             let b: PeopleInvite = body(value)?;
             serde_json::to_value(
@@ -770,6 +820,15 @@ async fn require_signed_out(auth: &Auth, headers: &HeaderMap, now: i64) -> super
     Ok(())
 }
 
+/// CLI request and receipt endpoints accept bearer authority alone.
+#[cfg(feature = "remote")]
+fn people_command_bearer(headers: &HeaderMap) -> super::Result<&str> {
+    if headers.contains_key(header::COOKIE) {
+        return Err(Error::Denied);
+    }
+    crate::api_actions::bearer_token(headers).ok_or(Error::Denied)
+}
+
 /// The identified path is an authenticated fresh tap, never a public directory.
 async fn login_start(
     auth: &Auth,
@@ -889,8 +948,10 @@ async fn ingress(
     session_admitted: bool,
 ) -> super::Result<()> {
     // CLI approval polling uses its own bearer capability, never a browser cookie.
-    if !matches!(action, "device-start" | "device-redeem")
-        && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
+    if !matches!(
+        action,
+        "device-start" | "device-redeem" | "people-command-start" | "people-command-result"
+    ) && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
     {
         return Err(Error::Denied);
     }
