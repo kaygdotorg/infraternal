@@ -97,8 +97,14 @@ fn no_color_disables_state_marks_and_unicode_frames() {
         return;
     };
     assert!(!text.contains('\u{1b}'), "NO_COLOR got ANSI: {text:?}");
-    assert!(!text.contains(['✓', '✗', '●', '…', '→']), "NO_COLOR got glyphs: {text:?}");
-    assert!(!text.contains(['┌', '│', '└', '─']), "NO_COLOR got a frame: {text:?}");
+    assert!(
+        !text.contains(['✓', '✗', '●', '…', '→']),
+        "NO_COLOR got glyphs: {text:?}"
+    );
+    assert!(
+        !text.contains(['┌', '│', '└', '─']),
+        "NO_COLOR got a frame: {text:?}"
+    );
 }
 
 #[test]
