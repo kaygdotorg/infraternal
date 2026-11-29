@@ -75,9 +75,13 @@ fn deep_scratch_fallback_is_private_short_and_owned() {
     let deep = PathBuf::from("/unavailable").join("deep-worktree-".repeat(12));
     let scratch = scratch_root(Some(deep.clone()), deep);
     let path = scratch.directory.path().to_path_buf();
-    assert_eq!(
-        path.parent().unwrap(),
-        infraternal_test_support::fallback_root().as_path()
+    // The helper uses the runtime directory when the suffix fits there, and /tmp otherwise.
+    let parent = path.parent().unwrap();
+    assert!(
+        parent == infraternal_test_support::fallback_root()
+            || parent == std::path::Path::new("/tmp"),
+        "fallback fixture left the private roots: {}",
+        parent.display()
     );
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,

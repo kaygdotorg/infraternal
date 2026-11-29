@@ -55,12 +55,17 @@ impl SocketTempDir {
         if let Some(directory) = create_below(root, suffix)? {
             return Ok(directory);
         }
-        create_below(&fallback_root(), suffix)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Unix socket path suffix is too long for the private fallback directory",
-            )
-        })
+        // Prefer the account's runtime directory, which passes trusted-path checks. Its path is
+        // longer than /tmp's, so a suffix that only fits under /tmp is still served from there.
+        for fallback in [fallback_root(), PathBuf::from("/tmp")] {
+            if let Some(directory) = create_below(&fallback, suffix)? {
+                return Ok(directory);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Unix socket path suffix is too long for the private fallback directories",
+        ))
     }
 
     /// Returns the directory that owns this fixture's temporary files and sockets.
