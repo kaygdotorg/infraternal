@@ -315,7 +315,7 @@ pub struct Component {
     pub state: String,
     /// Extra fact for the same row (peer count, version, unit).
     pub detail: String,
-    /// This node's last accepted mesh snapshot carries the Publish role.
+    /// The last saved coordinator assignment marks this node for Publish.
     pub publish_assigned: bool,
 }
 
@@ -1038,16 +1038,15 @@ fn peer_count(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-/// Add the assigned role to the mesh row using the same saved snapshot as the peer count.
-fn with_publish_assignment(mut component: Component, bytes: &[u8]) -> Component {
-    // Exposure is serialized before the peer map. The journal anchor is rewritten
-    // on a full snapshot when this field changes, so no journal replay is needed.
-    let flag = br#""publish_assigned":true"#;
-    if bytes
-        .get(..2048)
-        .unwrap_or(bytes)
-        .windows(flag.len())
-        .any(|field| field == flag)
+/// Add the assigned role to the row from the same directory as the selected mesh snapshot.
+fn with_publish_assignment(mut component: Component, directory: &Path) -> Component {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    if fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(directory.join(infraternal_plugin_api::mesh_publish::FILE))
+        .is_ok_and(|file| infraternal_plugin_api::mesh_publish::is_assigned(&file))
     {
         component.publish_assigned = true;
         if !component.detail.is_empty() {
@@ -1151,7 +1150,7 @@ fn mesh(units: &[(Unit, Activity)], roots: &Roots) -> Component {
                     peers = peer_count(&bytes);
                 }
                 waiting = waiting_for_server_configuration(&bytes);
-                saved = Some(bytes);
+                saved = Some(dir);
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => unreadable = true,
@@ -1170,7 +1169,7 @@ fn mesh(units: &[(Unit, Activity)], roots: &Roots) -> Component {
         }
     };
     match saved {
-        Some(bytes) => with_publish_assignment(component, &bytes),
+        Some(dir) => with_publish_assignment(component, &dir),
         None => component,
     }
 }

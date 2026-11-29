@@ -117,6 +117,11 @@ pub(crate) struct Snapshot {
     control_plane: TrafficPolicy,
 }
 impl Snapshot {
+    /// Read the operator's Publish assignment from the same coordinated view as this node.
+    pub(crate) fn publish_assigned(&self, node: NodeId) -> bool {
+        self.loaded.publish_nodes.contains(&node)
+    }
+
     /// Give a node that walks candidates each peer's full ordered list (#515, D391): `endpoint` is the first to
     /// try and `candidates` the rest. LAN addresses appear only for peers behind this node's own public address
     /// ([`crate::candidates::order`]). An older node keeps the single address the compiler already set.
@@ -216,9 +221,6 @@ impl Snapshot {
             _ => storage_error("configuration compilation failed"),
         })?;
         config.authority_epoch = Some(self.loaded.authority_epoch.clone());
-        if let Some(exposure) = &mut config.exposure {
-            exposure.publish_assigned = self.loaded.publish_nodes.contains(&node);
-        }
         config.rotation_operation =
             rotations
                 .get(&node)

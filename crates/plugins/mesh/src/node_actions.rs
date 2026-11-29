@@ -384,7 +384,6 @@ fn identity_response(
         key_rotation: identity.key_rotation && requested.key_rotation,
         authority_epoch: identity.authority_epoch && requested.authority_epoch,
         rotation_continuity: identity.rotation_continuity && requested.rotation_continuity,
-        publish_role: requested.publish_role,
         #[cfg(feature = "mesh-dns")]
         dns_names: identity.dns_names && requested.dns_names,
         candidates: requested.candidates,
@@ -417,9 +416,6 @@ struct IdentityResponse {
     /// True only when both sides negotiated operation continuity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     rotation_continuity: bool,
-    /// Present only for a coordinator probing for publish node assignment support.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    publish_role: bool,
     #[cfg(feature = "mesh-dns")]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     dns_names: bool,
@@ -525,7 +521,6 @@ impl AgentPlugin for MeshNodePlugin {
                     key_rotation,
                     authority_epoch,
                     rotation_continuity,
-                    publish_role,
                     candidates,
                     ipv6_state,
                     routes,
@@ -538,7 +533,6 @@ impl AgentPlugin for MeshNodePlugin {
                         key_rotation,
                         authority_epoch,
                         rotation_continuity,
-                        publish_role,
                         // Offered only by an engine that walks the list it would receive.
                         candidates: candidates && walks_candidates(node),
                         ipv6_state,
@@ -648,9 +642,8 @@ impl AgentPlugin for MeshNodePlugin {
                         "addresses": node.config().map(|config| config.addresses),
                         "peer_count": node.config().map_or(0, |config| config.peers.len()),
                         "default_policy": node.config().map(|config| config.default_policy),
-                        "publish_assigned": node.config()
-                            .and_then(|config| config.exposure.as_ref())
-                            .is_some_and(|exposure| exposure.publish_assigned),
+                        "publish_assigned": owner_path.as_deref()
+                            .is_some_and(crate::node_state::publish_assigned),
                         "udp_port": node.listen_port(),
                         "dns": node.dns_state(),
                         "ipv6": !ipv4_only(node),
@@ -704,6 +697,19 @@ impl AgentPlugin for MeshNodePlugin {
                         reply["ipv4_only"] = json!(true);
                     }
                     reply
+                }
+                Request::PublishAssignment(assignment) => {
+                    let path = owner_path.as_deref().ok_or(PluginError::Rejected)?;
+                    // A storage failure is retryable. A peer that predates this action refuses it.
+                    let accepted = crate::node_state::set_publish_assignment(
+                        path,
+                        assignment.assigned,
+                    )
+                    .map_err(
+                        |error| tracing::warn!(%error, "mesh: could not save Publish assignment"),
+                    )
+                    .is_ok();
+                    json!({"accepted": accepted})
                 }
                 Request::Relays(list) => {
                     // The public part is saved first, so the node keeps its relays across a
@@ -1220,6 +1226,36 @@ mod tests {
 
         assert_eq!(status["public_key"], json!(vec![7; 32]));
         assert!(status.get("private_key").is_none());
+    }
+
+    /// Publish assignment uses its own action and survives a fresh node plugin instance.
+    #[test]
+    fn publish_node_assignment_is_persisted_for_status() {
+        let directory = crate::node_state::tests::Directory::new();
+        let mut plugin = MeshNodePlugin::new(&directory.0);
+        let assignment = "mesh.publish.assignment";
+        assert!(
+            plugin
+                .call(assignment, br#"{"assigned":true,"extra":true}"#)
+                .is_err()
+        );
+        let ack = plugin
+            .call(assignment, br#"{"assigned":true}"#)
+            .expect("assign Publish");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ack).unwrap()["accepted"],
+            true
+        );
+        drop(plugin);
+        let mut plugin = MeshNodePlugin::new(&directory.0);
+        let status = |plugin: &mut MeshNodePlugin| -> serde_json::Value {
+            serde_json::from_slice(&plugin.call("mesh.status", b"{}").unwrap()).unwrap()
+        };
+        assert_eq!(status(&mut plugin)["publish_assigned"], true);
+        plugin
+            .call(assignment, br#"{"assigned":false}"#)
+            .expect("clear Publish");
+        assert_eq!(status(&mut plugin)["publish_assigned"], false);
     }
 
     /// A rejected renewed relay leaf is reported so the coordinator retries it.
@@ -1857,7 +1893,6 @@ mod identity_upgrade_tests {
                 key_rotation: true,
                 authority_epoch: true,
                 rotation_continuity: true,
-                publish_role: true,
                 candidates: false,
                 ipv6_state: false,
                 routes: false,
@@ -1871,8 +1906,6 @@ mod identity_upgrade_tests {
         assert_eq!(negotiated["key_rotation"], true);
         assert_eq!(negotiated["authority_epoch"], true);
         assert_eq!(negotiated["rotation_continuity"], true);
-        assert_eq!(negotiated["publish_role"], true);
-        assert!(legacy.get("publish_role").is_none());
         #[cfg(feature = "mesh-dns")]
         assert_eq!(negotiated["dns_names"], true);
         let compact_only = serde_json::json!(super::identity_response(

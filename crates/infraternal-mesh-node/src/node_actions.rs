@@ -122,6 +122,14 @@ pub const ACTIONS: &[ActionDef] = &[
 /// The control actions an infraternal agent registers for its Mesh node.
 pub const CONTROL_ACTIONS: &[ActionDef] = &[
     action(
+        infraternal_plugin_api::mesh_publish::ACTION,
+        "Record the Publish role assignment",
+        r#"{"type":"object","properties":{"assigned":{"type":"boolean"}},"required":["assigned"],"additionalProperties":false}"#,
+        r#"{"type":"object","properties":{"accepted":{"type":"boolean"}},"required":["accepted"],"additionalProperties":false}"#,
+        Effect::Write,
+        &["Record the authenticated coordinator's assignment without changing mesh policy."],
+    ),
+    action(
         "mesh.relays",
         "Take the relay list, and the relay role when given",
         r#"{"type":"object"}"#,
@@ -236,9 +244,6 @@ pub struct IdentityProbe {
     /// Opt in to operation-bound rotation continuity metadata.
     #[serde(default)]
     pub rotation_continuity: bool,
-    /// Probe whether this node understands publish node assignment in coordinator snapshots.
-    #[serde(default)]
-    pub publish_role: bool,
     /// The coordinator can send ordered direct-path candidates and wants this node's LAN
     /// addresses (#515). Asked on its own, so a strict older node refuses only this probe.
     #[serde(default)]
@@ -333,8 +338,6 @@ pub enum Request {
         authority_epoch: bool,
         /// Whether the caller accepts rotation continuity metadata.
         rotation_continuity: bool,
-        /// Whether the caller wants the node's publish node assignment capability.
-        publish_role: bool,
         /// Whether the caller accepts direct-path candidates and requests LAN addresses.
         candidates: bool,
         /// Whether the caller wants this node's IPv6 state and sends `Peer::ipv4_only`.
@@ -368,6 +371,8 @@ pub enum Request {
     Peers(Page),
     /// The coordinator's relay list, already checked against its bounds (D402 Q2).
     Relays(Box<crate::relay_list::RelayList>),
+    /// Assignment metadata for status, separate from the mesh snapshot (D295).
+    PublishAssignment(infraternal_plugin_api::mesh_publish::Assignment),
 }
 /// Parse the same bounded strict object accepted by the authenticated dispatcher.
 /// # Errors
@@ -383,7 +388,6 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<Request, PluginError> 
                 key_rotation: probe.key_rotation,
                 authority_epoch: probe.authority_epoch,
                 rotation_continuity: probe.rotation_continuity,
-                publish_role: probe.publish_role,
                 candidates: probe.candidates,
                 ipv6_state: probe.ipv6_state,
                 routes: probe.routes,
@@ -418,6 +422,9 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<Request, PluginError> 
         }
         "mesh.configure" => Ok(Request::Configure(Box::new(parse(input)?))),
         "mesh.peers" => Ok(Request::Peers(parse(input)?)),
+        infraternal_plugin_api::mesh_publish::ACTION => {
+            Ok(Request::PublishAssignment(parse(input)?))
+        }
         "mesh.relays" => {
             let list: crate::relay_list::RelayList = parse(input)?;
             if !list.valid() {

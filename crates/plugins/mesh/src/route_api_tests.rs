@@ -503,19 +503,11 @@ async fn publish_assignments_reach_only_the_selected_node() {
         assigned_nodes["publish_nodes"],
         json!([assigned["publish_node"]])
     );
-    let updated = store.config(selected).await.unwrap();
-    assert!(updated.exposure.unwrap().publish_assigned);
-    assert_eq!(updated.peers, before.peers);
+    let snapshot = store.snapshot().await.unwrap();
+    assert!(snapshot.publish_assigned(selected));
+    assert_eq!(store.config(selected).await.unwrap().peers, before.peers);
     for node in [server, other] {
-        assert!(
-            !store
-                .config(node)
-                .await
-                .unwrap()
-                .exposure
-                .unwrap()
-                .publish_assigned
-        );
+        assert!(!snapshot.publish_assigned(node));
     }
     let name = serde_json::to_vec(&json!({"node": assigned["publish_node"]["name"]})).unwrap();
     let cleared = service
@@ -523,15 +515,7 @@ async fn publish_assignments_reach_only_the_selected_node() {
         .await
         .unwrap();
     assert_eq!(cleared["assigned"], false);
-    assert!(
-        !store
-            .config(selected)
-            .await
-            .unwrap()
-            .exposure
-            .unwrap()
-            .publish_assigned
-    );
+    assert!(!store.snapshot().await.unwrap().publish_assigned(selected));
     let audit: Vec<String> = sqlx::query_scalar(
         "SELECT action FROM mesh_audit WHERE action LIKE 'publish.node.%' ORDER BY revision",
     )
