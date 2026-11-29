@@ -11,6 +11,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { expect, test, type Page } from "playwright/test";
+import { THEMES } from "../../../packages/ui/src/themes";
 import { tracerEvidencePath } from "./evidence-path";
 
 const OUT = tracerEvidencePath("docs");
@@ -68,7 +69,9 @@ for (const size of SIZES) for (const scheme of ["dark", "light"] as const) {
       expect(await page.locator("script").evaluateAll((scripts) => scripts.map((s) => s.getAttribute("src")))).toEqual(["/docs/doc.js"]);
       expect(await page.content()).not.toContain("SPDX");
       const background = await page.evaluate(() => getComputedStyle(document.body.parentElement!).backgroundColor);
-      expect(background).toBe(scheme === "dark" ? "rgb(16, 17, 19)" : "rgb(246, 246, 244)");
+      const pageTheme = scheme === "dark" ? THEMES.ink! : THEMES.paper!;
+      const [red, green, blue] = pageTheme.bg.match(/[0-9a-f]{2}/gi)!.map((channel) => Number.parseInt(channel, 16));
+      expect(background).toBe(`rgb(${red}, ${green}, ${blue})`);
 
       // The structure a reader relies on: one title, a one-sentence summary right under it, a hierarchy without skipped levels.
       expect(await page.locator("h1").count()).toBe(1);

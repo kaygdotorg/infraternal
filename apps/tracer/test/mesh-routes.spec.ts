@@ -187,8 +187,8 @@ test.describe("behaviour", () => {
       const page = await open(context, theme);
       const waiting = card(page, "10.20.0.0/16");
       if (name === "phone") await bringIntoView(page, waiting);
-      const primary = waiting.getByRole("button", { name: "Approve" });
-      const secondary = waiting.getByRole("button", { name: "Decline" });
+      const primary = waiting.locator('.cl-node-actions [data-button="primary"]');
+      const secondary = waiting.locator('.cl-node-actions [data-button="secondary"]');
       await primary.evaluate((button) => { button.textContent = "Create named subnet"; });
       const result = await primary.evaluate((button) => {
         const pair = button.parentElement!, card = button.closest<HTMLElement>(".ui-window")!, other = pair.querySelector<HTMLElement>('[data-button="secondary"]')!;
