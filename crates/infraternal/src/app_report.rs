@@ -228,59 +228,66 @@ mod tests {
     }
 
     /// A build with this version and commit time.
-    fn build(version: &str, built: Option<u64>) -> Option<Build> {
-        Some(Build {
+    fn build(version: &str, built: Option<u64>) -> Build {
+        Build {
             version: version.to_owned(),
             built,
-        })
+        }
     }
 
     #[test]
     fn a_newer_installed_build_is_never_called_an_update() {
-        let ours = build("0.2.0", Some(200)).unwrap();
+        let ours = build("0.2.0", Some(200));
         assert_eq!(pending(&[], &ours), "none");
         for newer in [
-            build("0.2.0", Some(201)),
-            build("0.10.0", Some(100)),
-            build("1.0.0", None),
+            Some(build("0.2.0", Some(201))),
+            Some(build("0.10.0", Some(100))),
+            Some(build("1.0.0", None)),
         ] {
             assert_eq!(
-                pending(&[newer.clone()], &ours),
+                pending(std::slice::from_ref(&newer), &ours),
                 "newer_installed",
                 "{newer:?}"
             );
         }
         for older in [
-            build("0.2.0", Some(199)),
-            build("0.1.9", Some(900)),
+            Some(build("0.2.0", Some(199))),
+            Some(build("0.1.9", Some(900))),
             // It cannot say: it predates the build query, so it is replaced.
             None,
-            build("0.2.0", None),
+            Some(build("0.2.0", None)),
         ] {
-            assert_eq!(pending(&[older.clone()], &ours), "update", "{older:?}");
+            assert_eq!(
+                pending(std::slice::from_ref(&older), &ours),
+                "update",
+                "{older:?}"
+            );
         }
         // One newer file is enough to keep the whole install.
         assert_eq!(
-            pending(&[build("0.1.0", Some(1)), build("0.3.0", Some(1))], &ours),
+            pending(
+                &[Some(build("0.1.0", Some(1))), Some(build("0.3.0", Some(1)))],
+                &ours
+            ),
             "newer_installed"
         );
     }
 
     #[test]
     fn release_stamps_order_by_channel_rules_and_then_by_commit_time() {
-        let ours = build("edge-20261129T100000Z", Some(50)).unwrap();
+        let ours = build("edge-20261129T100000Z", Some(50));
         assert_eq!(
-            pending(&[build("edge-20261129T100001Z", Some(1))], &ours),
+            pending(&[Some(build("edge-20261129T100001Z", Some(1)))], &ours),
             "newer_installed"
         );
         assert_eq!(
-            pending(&[build("edge-20261128T235959Z", Some(999))], &ours),
+            pending(&[Some(build("edge-20261128T235959Z", Some(999)))], &ours),
             "update"
         );
         // Across channels only the commit time orders them.
-        assert_eq!(pending(&[build("9.0.0", Some(49))], &ours), "update");
+        assert_eq!(pending(&[Some(build("9.0.0", Some(49)))], &ours), "update");
         assert_eq!(
-            pending(&[build("0.0.1", Some(51))], &ours),
+            pending(&[Some(build("0.0.1", Some(51)))], &ours),
             "newer_installed"
         );
     }
