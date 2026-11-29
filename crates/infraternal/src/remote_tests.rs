@@ -1137,7 +1137,9 @@ fn client_certificate_not_yet_valid_names_clock_skew() {
 
     assert_eq!(
         Failure::of(&error),
-        Some(Failure::JoinRefused(JoinRefusalReason::CertificateNotYetValid))
+        Some(Failure::JoinRefused(
+            JoinRefusalReason::CertificateNotYetValid
+        ))
     );
     assert!(public_error(&error).contains("clock"));
     assert_eq!(
