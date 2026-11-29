@@ -76,6 +76,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var granted: Permission?
     /// How often a waited-for grant is checked.
     var pollEvery: Duration = .seconds(2)
+    /// The pause before a failed permission check is tried again.
+    var retryPause: Duration = .seconds(1)
     /// Set when the person stops waiting.
     private var stoppedWaiting = false
 
@@ -322,6 +324,8 @@ final class AppModel: ObservableObject {
 
     /// How long the app waits for a grant before it names the next step.
     private static let patience: Duration = .seconds(300)
+    /// A check that took longer than this ran into its time limit.
+    private static let slowCheck: Duration = .seconds(5)
 
     /// The longest a quit waits for a change to finish.
     private static let quitLimit: Duration = .seconds(120)
@@ -488,11 +492,21 @@ final class AppModel: ObservableObject {
         await readPermissions()
     }
 
-    /// Asks the capture app what it may do.
+    /// Asks the capture app what it may do. macOS now and then fails one launch
+    /// while it opens something else, so a quick failure is tried twice more. A
+    /// check that ran into its time limit is not.
     func readPermissions() async {
+        let clock = ContinuousClock()
         var read: Permissions?
-        await events(["permissions"]) { event in
-            if case let .permissions(permissions) = event { read = permissions }
+        for attempt in 1...3 {
+            let started = clock.now
+            await events(["permissions"]) { event in
+                if case let .permissions(permissions) = event { read = permissions }
+            }
+            let slow = started.duration(to: clock.now) > Self.slowCheck
+            if read != nil || slow || attempt == 3 || Task.isCancelled { break }
+            // sleep: whatever else macOS was launching needs a moment.
+            try? await Task.sleep(for: retryPause)
         }
         guard !Task.isCancelled else { return }
         permissions = read
@@ -521,15 +535,11 @@ final class AppModel: ObservableObject {
         // to wait for.
         if unanswered(permission) { return }
         if let request = permission.request {
-            var answered = false
+            // macOS shows its prompt where it can. A failed request changes
+            // nothing: the pane still opens, and the checks below decide.
             await events(["request", request]) { event in
-                if case let .permissions(permissions) = event {
-                    self.permissions = permissions
-                    answered = true
-                }
+                if case let .permissions(permissions) = event { self.permissions = permissions }
             }
-            permissionsUnanswered = !answered
-            if !answered { return }
         }
         platform.openSettingsPane(permission.pane)
         let clock = ContinuousClock()

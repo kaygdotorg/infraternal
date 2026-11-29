@@ -931,6 +931,7 @@ await checks.asyncTest("a capture app that does not answer is said so, and the w
     let mac = FakeMac(home: command.folder)
     let app = model(command, mac)
     app.pollEvery = .milliseconds(20)
+    app.retryPause = .milliseconds(20)
     let allowing = Task { await app.allow(.screenRecording) }
     checks.expect(
         await eventually { app.waitingFor == nil && app.row(for: .screenRecording) == .unanswered },
@@ -939,7 +940,8 @@ await checks.asyncTest("a capture app that does not answer is said so, and the w
     app.stopWaiting()
     await allowing.value
     checks.equal(mac.calls, [])
-    checks.equal(command.calls, ["__app permissions"])
+    // Tried three times, then said.
+    checks.equal(command.calls, Array(repeating: "__app permissions", count: 3))
     checks.equal(app.row(for: .localNetwork), .off)
     try Data().write(to: command.folder.appendingPathComponent("answers"))
     await app.readPermissions()
@@ -1011,6 +1013,43 @@ if let fish = ProcessInfo.processInfo.environment["INFRATERNAL_TEST_FISH"] {
     }
 } else {
     print("SKIP the real fish tests: set INFRATERNAL_TEST_FISH to a fish binary")
+}
+
+/// A capture app whose checks fail on the calls listed in `fails`, as macOS does now
+/// and then while it launches something else. Granted from the fourth check on.
+func flakyPermissions(failing fails: String) throws -> FakeCommand {
+    try FakeCommand("""
+    case "$2" in
+    status) echo '\(statusLine(install: "user", helper: "current", server: "https://w.example", agentRunning: true))' ;;
+    permissions)
+      n=$(cat "$here/n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$here/n"
+      case " \(fails) " in *" $n "*) echo '{"event":"failed","code":"permissions","detail":null}'; exit 1 ;; esac
+      if [ $n -ge 4 ]; then granted=true; else granted=false; fi
+      echo "{\\"event\\":\\"permissions\\",\\"screen_recording\\":$granted,\\"accessibility\\":false}" ;;
+    request) echo '{"event":"failed","code":"permissions","detail":null}'; exit 1 ;;
+    esac
+    """)
+}
+
+await checks.asyncTest("one failed check does not end the wait for a grant") {
+    let command = try flakyPermissions(failing: "2")
+    let mac = FakeMac(home: command.folder)
+    let app = model(command, mac)
+    app.pollEvery = .milliseconds(20)
+    app.retryPause = .milliseconds(20)
+    await app.allow(.screenRecording)
+    checks.equal(app.granted, .screenRecording)
+    checks.equal(app.row(for: .screenRecording), .justGranted)
+    checks.equal(mac.calls, ["open x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"])
+}
+
+await checks.asyncTest("one failed read is tried again before the row says it") {
+    let command = try flakyPermissions(failing: "1")
+    let app = model(command, FakeMac(home: command.folder))
+    app.retryPause = .milliseconds(20)
+    await app.readPermissions()
+    checks.equal(app.row(for: .screenRecording), .off)
+    checks.equal(command.calls.count, 2)
 }
 
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
