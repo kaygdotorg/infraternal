@@ -198,9 +198,9 @@ pub fn publish_first(
     }
     result
 }
-/// Creates a new CA (valid from `now` for ten years; `now` must be
-/// non-negative) and the server's first leg-B leaf for `name`, which lasts
-/// `server_leaf::LIFETIME` like every later one (#559). Returns the CA
+/// Creates a new CA (valid from `now - HOST_CERT_BACKDATE` for ten years after `now`;
+/// `now` must be non-negative) and the server's first leg-B leaf for `name`, which lasts
+/// `server_leaf::LIFETIME` like every later one (#559, #669). Returns the CA
 /// material and the leaf identity; nothing is written to disk.
 fn generate(name: &str, now: i64) -> Result<(CaMaterial, Identity), CaError> {
     let end = now
@@ -213,7 +213,8 @@ fn generate(name: &str, now: i64) -> Result<(CaMaterial, Identity), CaError> {
     Ok((material, identity))
 }
 
-/// Creates a fresh Ed25519 key and a self-signed CA certificate for it, valid from `now` until `end`.
+/// Creates a fresh Ed25519 key and a self-signed CA certificate for it, valid from
+/// `now - HOST_CERT_BACKDATE` (clamped at 0) until `end` (#669).
 fn generate_issuer(now: i64, end: i64) -> Result<(PKey<openssl::pkey::Private>, X509), CaError> {
     let key = PKey::generate_ed25519().map_err(|_| CaError)?;
     let mut subject = X509NameBuilder::new().map_err(|_| CaError)?;

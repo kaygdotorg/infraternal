@@ -1,7 +1,7 @@
 //! Joins bounded CSR proof, server-owned signing and atomic public authority; network adapters supply pinned channels [64][133], #78.
 
 use crate::{
-    ca::{CaKeySource, CertificateAuthority, HOST_CERT_BACKDATE, SignedCertificate},
+    ca::{CaKeySource, CertificateAuthority, SignedCertificate},
     csr::ValidatedCsr,
     enrollment::{EnrollmentStore, Mode},
     identity_key::KeyAlgorithm,
@@ -166,7 +166,7 @@ impl<S: CaKeySource + ?Sized + 'static> RemoteEnrollment<S> {
         let certificate = self
             .signer()
             .map_err(|_| join_refused(host, JoinRefusalReason::CaLocked, "ca_signer_available"))?
-            .sign_host_with_backdate(host, &csr, now, HOST_CERT_BACKDATE)
+            .sign_host_backdated(host, &csr, now, None)
             .map_err(|_| join_refused(host, JoinRefusalReason::SigningFailed, "ca_sign_host"))?;
         #[cfg(test)]
         if std::env::var_os("ADDHOST_RETRY_PHASE_TIMING").is_some() {
@@ -243,7 +243,7 @@ impl<S: CaKeySource + ?Sized + 'static> RemoteEnrollment<S> {
                 .map_err(|_| RemoteEnrollmentError::opaque())?;
             CertificateAuthority::from_source(source.as_ref())
                 .map_err(|_| RemoteEnrollmentError::opaque())?
-                .sign_host_with_backdate(host, &csr, now, HOST_CERT_BACKDATE)
+                .sign_host_backdated(host, &csr, now, None)
                 .map_err(|_| RemoteEnrollmentError::opaque())
         })
         .await
@@ -871,6 +871,36 @@ mod tests {
                 .redeem(token.secret(), host, Mode::Rootless, now, &signed.record)
                 .await
                 .is_err()
+        );
+    }
+
+    /// #669 (J1449 P2-6): renewed certificates backdate `notBefore` by
+    /// `HOST_CERT_BACKDATE` while preserving the exact 7-day validity window.
+    #[tokio::test]
+    async fn renew_backdates_not_before_for_clock_skew() {
+        let (store, _pool, host) = crate::enrollment::authority::tests::enrolled().await;
+        let now = 1_800_000_000;
+        let key = PKey::generate_ed25519().unwrap();
+        let token = issue_bound_key(&store, host, &key, now).await;
+        let service =
+            RemoteEnrollment::new(Arc::new(crate::ca::tests::source(true)), store.clone());
+        let request = csr_for(&key);
+        let initial = service
+            .join(host, Mode::Rootless, token.secret(), &request, now)
+            .await
+            .unwrap();
+        let renew_now = now + 302_400;
+        let renewed = service
+            .renew(&initial.record.fingerprint, &request, renew_now)
+            .await
+            .unwrap();
+        assert_eq!(
+            renewed.record.not_before,
+            renew_now - crate::ca::HOST_CERT_BACKDATE
+        );
+        assert_eq!(
+            renewed.record.not_after,
+            renewed.record.not_before + 604_800
         );
     }
 }
