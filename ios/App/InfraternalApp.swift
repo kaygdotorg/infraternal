@@ -72,8 +72,15 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         detail = "Preparing a device identity in the extension."
         joinTask = Task { [weak self] in
             guard let self else { return }
+            let before = self.manager
             await self.runJoin(deviceName: name)
+            // A stopped attempt must not clear the handle of the one that replaced it.
+            guard !Task.isCancelled else { return }
             self.joinTask = nil
+            // If this attempt started a tunnel that has already ended itself, say why.
+            if let current = self.manager, current !== before {
+                self.showTunnelEnd(of: current.connection)
+            }
         }
     }
 
@@ -96,15 +103,24 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     }
 
     /// Replaces the link status with the extension's reason. A stop without one,
-    /// such as the person turning the VPN off, leaves the screen as it is.
+    /// such as the person turning the VPN off, leaves the screen as it is, and a
+    /// join in progress owns the screen until it finishes.
     private func showTunnelEnd(of connection: NEVPNConnection) {
         guard connection.status == .disconnected else { return }
+        // Only the identity crosses into the completion; the connection itself is
+        // read again on the main actor.
+        let asked = ObjectIdentifier(connection)
         connection.fetchLastDisconnectError { [weak self] error in
             guard let end = TunnelEnd(error) else { return }
             Task { @MainActor in
-                self?.status = "Disconnected"
-                self?.detail = end.message
-                self?.busy = false
+                guard let self, let shown = self.manager?.connection,
+                      TunnelEnd.mayShow(
+                          joining: self.joinTask != nil,
+                          isShownProfile: ObjectIdentifier(shown) == asked,
+                          isDisconnected: shown.status == .disconnected
+                      ) else { return }
+                self.status = "Disconnected"
+                self.detail = end.message
             }
         }
     }

@@ -34,6 +34,16 @@ enum TunnelEnd: Int, CaseIterable, CustomNSError, LocalizedError {
         }
     }
 
+    /// Whether the app may replace its status with a reason it has just fetched.
+    ///
+    /// The system keeps returning the last reason until a new connection succeeds,
+    /// and the answer arrives later, so everything is checked when it arrives: no
+    /// join is running, the connection is still the shown profile's, and it is
+    /// still down.
+    static func mayShow(joining: Bool, isShownProfile: Bool, isDisconnected: Bool) -> Bool {
+        !joining && isShownProfile && isDisconnected
+    }
+
     /// Recognise a reason in an error the system hands back, ignoring every other error.
     init?(_ error: Error?) {
         guard let error = error as NSError?, error.domain == Self.errorDomain else { return nil }

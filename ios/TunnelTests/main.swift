@@ -320,6 +320,27 @@ func theAppRecognisesTunnelReasons() async {
     report.expect(TunnelEnd(nil) == nil, "no error was taken for a reason")
 }
 
+/// A reason that arrives during a new join, for another profile, or after the tunnel
+/// came back must not replace the screen (J1400 P1-3).
+func aStaleReasonIsNotShown() async {
+    report.expect(
+        TunnelEnd.mayShow(joining: false, isShownProfile: true, isDisconnected: true),
+        "a current reason was hidden"
+    )
+    report.expect(
+        !TunnelEnd.mayShow(joining: true, isShownProfile: true, isDisconnected: true),
+        "a reason replaced a join in progress"
+    )
+    report.expect(
+        !TunnelEnd.mayShow(joining: false, isShownProfile: false, isDisconnected: true),
+        "a reason of another profile was shown"
+    )
+    report.expect(
+        !TunnelEnd.mayShow(joining: false, isShownProfile: true, isDisconnected: false),
+        "a reason was shown for a tunnel that is not down"
+    )
+}
+
 /// A write the OS refuses for a moment is retried, and pumping goes on.
 func aRefusedWriteIsRetried() async {
     let system = FakeSystem()
@@ -467,6 +488,7 @@ let tests: [(String, () async -> Void)] = [
     ("a local failure leaves the tunnel up", aLocalFailureLeavesTheTunnelUp),
     ("a stale enrolment cannot cancel the tunnel", aStaleEnrolmentCannotCancelTheTunnel),
     ("the app recognises tunnel reasons", theAppRecognisesTunnelReasons),
+    ("a stale reason is not shown", aStaleReasonIsNotShown),
     ("a refused write is retried", aRefusedWriteIsRetried),
     ("a lasting refusal is reported", aLastingRefusalIsReported),
     ("a stopped pump reports no refusal", aStoppedPumpReportsNoRefusal),
