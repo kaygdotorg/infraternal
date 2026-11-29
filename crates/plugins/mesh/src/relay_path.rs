@@ -530,8 +530,44 @@ struct Peer {
     /// Milliseconds since [`Shared::epoch`] before which no probe round starts. Read on every
     /// sent packet without taking `state`, so the send path stays lock-free between rounds.
     next_round_ms: AtomicU64,
+    /// Per relay slot: when this pair last received anything there, in microseconds since
+    /// [`Shared::epoch`] plus one (zero means never). Written on every received datagram
+    /// without taking `state`, so the receive path stays lock-free. A missed probe does not
+    /// count while this shows the link still delivering (owner, 2026-11-29, #580).
+    received_us: Box<[AtomicU64]>,
     /// Serializes publication of `state.active` to `active` and the route (see [`publish`]).
     publishing: tokio::sync::Mutex<()>,
+}
+
+impl Peer {
+    /// Record that relay slot `index` delivered a datagram for this pair at `now`.
+    fn record_received(&self, index: usize, now: Duration) {
+        if let Some(slot) = self.received_us.get(index) {
+            let micros = u64::try_from(now.as_micros()).unwrap_or(u64::MAX - 1);
+            slot.store(micros.saturating_add(1), Ordering::Relaxed);
+        }
+    }
+
+    /// When relay slot `index` last delivered a datagram for this pair, if ever.
+    fn last_received(&self, index: usize) -> Option<Duration> {
+        let stored = self.received_us.get(index)?.load(Ordering::Relaxed);
+        stored
+            .checked_sub(1)
+            .filter(|_| stored != 0)
+            .map(Duration::from_micros)
+    }
+}
+
+/// What a fired standby deadline should do (see [`PeerState::standby_deadline_fired`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeadlineVerdict {
+    /// The probe went unanswered and nothing arrived on the link since: fail over.
+    Switch,
+    /// The probe went unanswered, but the link delivered data after it was sent. The probe is
+    /// forgotten and the next round probes again at once.
+    Spared,
+    /// The deadline belongs to a probe or link that is no longer current.
+    Stale,
 }
 
 /// One relayed pair's links, requests, measurements and choice, behind `Peer::state`.
@@ -800,6 +836,37 @@ impl PeerState {
             .filter(|(index, _)| self.eligible(*index))
             .filter_map(|(index, link)| link.map(|id| (index, id)))
             .min_by_key(|&(index, _)| (self.rtt[index].median().unwrap_or(Duration::MAX), index))
+    }
+
+    /// Decide what the standby deadline of probe `token` on QUIC slot `primary` (link `id`)
+    /// means, given when that slot last delivered anything for the pair.
+    ///
+    /// D402 Q7 switches on the first unanswered probe. The owner amended how that probe counts
+    /// (2026-11-29, #580): a probe missed while data is still arriving on the link is not a
+    /// failure. Under load a probe DATAGRAM can be dropped like any other packet, and that
+    /// moved working pairs to TCP. So when the link delivered after the probe was sent, the
+    /// probe is dropped from `probing` (no loss sample) and the caller asks for the next round
+    /// at once; the deadline of that probe then decides. A real outage stops delivery, so the
+    /// next probe's deadline still switches: within one deadline plus one deadline of the cut.
+    fn standby_deadline_fired(
+        &mut self,
+        primary: usize,
+        id: LinkId,
+        token: u64,
+        last_received: Option<Duration>,
+    ) -> DeadlineVerdict {
+        let Some((pending, sent)) = self.probing[primary] else {
+            return DeadlineVerdict::Stale;
+        };
+        if self.links[primary] != Some(id) || pending != token {
+            return DeadlineVerdict::Stale;
+        }
+        if last_received.is_some_and(|received| received > sent) {
+            self.probing[primary] = None;
+            self.cancel_standby_deadline(primary);
+            return DeadlineVerdict::Spared;
+        }
+        DeadlineVerdict::Switch
     }
 
     /// Move a pair back from the TCP standby to the QUIC link that failed over to it, once
@@ -1215,6 +1282,7 @@ impl RelayPaths {
             active: RwLock::new(None),
             refreshing_route_mtu: std::sync::atomic::AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
+            received_us: (0..relays).map(|_| AtomicU64::new(0)).collect(),
             publishing: tokio::sync::Mutex::new(()),
         });
         write(&self.shared.by_token).extend(tokens.into_iter().map(|token| (token, peer)));
@@ -1654,6 +1722,8 @@ async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
                 .fetch_add(1, Ordering::Relaxed);
             continue;
         };
+        // Any datagram for this pair proves the link still delivers, probes included.
+        peer.record_received(live.index, shared.now());
         if let Some((kind, token)) = parse_probe(payload) {
             if kind == PING {
                 // Answer on the same link, so the round trip is this relay's both ways.
@@ -1861,8 +1931,16 @@ fn promote_tcp(shared: &Arc<Shared>, peer: &Arc<Peer>, primary: usize, reason: S
         };
         let current = match reason {
             StandbySwitch::Missed(id, token) => {
-                state.links[primary] == Some(id)
-                    && state.probing[primary].is_some_and(|(pending, _)| pending == token)
+                match state.standby_deadline_fired(primary, id, token, peer.last_received(primary))
+                {
+                    DeadlineVerdict::Switch => true,
+                    DeadlineVerdict::Stale => false,
+                    DeadlineVerdict::Spared => {
+                        // Probe again with the next packet the pair sends.
+                        peer.next_round_ms.store(0, Ordering::Relaxed);
+                        return;
+                    }
+                }
             }
             StandbySwitch::Peer(slot, id) => standby == (slot, id),
         };
@@ -2600,9 +2678,10 @@ mod tests {
     //! The relay trigger, link probes, link choice and loopback socket. The full data path runs
     //! in the namespace proof and `examples/relay_echo.rs`.
     use super::{
-        BACKOFF, BACKOFF_MAX, BACKOFF_RECENT_MAX, BACKOFF_WITH_STANDBY_MAX, LinkId, PING, PONG,
-        PROBE_LEN, PROBE_LOST, PeerState, RelayMtuTracker, SWITCH_TO_STANDBY, direct_failed,
-        parse_probe, probe_frame, retry_after, wire,
+        BACKOFF, BACKOFF_MAX, BACKOFF_RECENT_MAX, BACKOFF_WITH_STANDBY_MAX, DeadlineVerdict,
+        LinkId, PING, PONG, PROBE_INTERVAL, PROBE_LEN, PROBE_LOST, PeerState, RelayMtuTracker,
+        STANDBY_PROBE_TIMEOUT, SWITCH_TO_STANDBY, direct_failed, parse_probe, probe_frame,
+        retry_after, wire,
     };
     use infraternal_mesh::path_choice::Path;
     use infraternal_mesh_node::peer_stats::Counters;
@@ -2784,6 +2863,118 @@ mod tests {
             Some((0, LinkId(3))),
             "the new QUIC link is preferred"
         );
+    }
+
+    /// A pair carried by QUIC with its TCP standby linked, and a probe `token` on QUIC sent at
+    /// `sent`.
+    fn quic_with_standby_probing(token: u64, sent: Duration) -> PeerState {
+        let mut state = PeerState::new(2);
+        state.standby_for = [None, Some(0)].into();
+        state.links = vec![Some(LinkId(1)), Some(LinkId(2))];
+        state.active = Some((0, LinkId(1)));
+        state.selector.start(Some(Path::Relay(0)));
+        state.probing[0] = Some((token, sent));
+        state
+    }
+
+    /// A probe missed while the link still delivers is spared, not a failover (owner,
+    /// 2026-11-29, #580); after delivery stopped the same miss switches.
+    #[test]
+    fn a_missed_probe_counts_only_once_delivery_stopped() {
+        let sent = Duration::from_millis(1_000);
+        let mut busy = quic_with_standby_probing(7, sent);
+        assert_eq!(
+            busy.standby_deadline_fired(0, LinkId(1), 7, Some(Duration::from_millis(1_300))),
+            DeadlineVerdict::Spared
+        );
+        assert_eq!(
+            busy.probing[0], None,
+            "the spared probe leaves no loss sample behind"
+        );
+        assert_eq!(busy.active, Some((0, LinkId(1))));
+        let mut silent = quic_with_standby_probing(7, sent);
+        assert_eq!(
+            silent.standby_deadline_fired(0, LinkId(1), 7, Some(Duration::from_millis(900))),
+            DeadlineVerdict::Switch
+        );
+        assert_eq!(
+            silent.standby_deadline_fired(0, LinkId(1), 7, None),
+            DeadlineVerdict::Switch
+        );
+        assert_eq!(
+            silent.standby_deadline_fired(0, LinkId(1), 8, Some(Duration::from_millis(900))),
+            DeadlineVerdict::Stale,
+            "another probe's deadline"
+        );
+    }
+
+    /// Drive one pair's probe cycle the way `probe_round` and the standby deadline do: a round
+    /// at most every [`PROBE_INTERVAL`] while traffic flows, at once after a spared probe, and
+    /// a [`STANDBY_PROBE_TIMEOUT`] deadline per probe. The link delivers until `cut` (forever
+    /// for `None`); probes are answered 30 ms after sending unless listed in `dropped` or sent
+    /// after the cut. Returns when the pair failed over, if it did before `until`.
+    fn simulate_failover(
+        cut: Option<Duration>,
+        dropped: &[u64],
+        until: Duration,
+    ) -> Option<Duration> {
+        let mut state = quic_with_standby_probing(0, Duration::ZERO);
+        state.probing[0] = None;
+        let mut next_round = Duration::ZERO;
+        let mut token = 0;
+        while next_round < until {
+            let sent = next_round;
+            token += 1;
+            state.probing[0] = Some((token, sent));
+            let answered = cut.is_none_or(|cut| sent + Duration::from_millis(30) < cut)
+                && !dropped.contains(&token);
+            if answered {
+                state.probing[0] = None;
+                next_round = sent + PROBE_INTERVAL;
+                continue;
+            }
+            let fired = sent + STANDBY_PROBE_TIMEOUT;
+            // Data keeps arriving every millisecond until the cut.
+            let last = cut.map_or(fired, |cut| fired.min(cut));
+            match state.standby_deadline_fired(0, LinkId(1), token, Some(last)) {
+                DeadlineVerdict::Switch => {
+                    assert!(state.use_tcp(0, fired));
+                    return Some(fired);
+                }
+                DeadlineVerdict::Spared => next_round = fired,
+                DeadlineVerdict::Stale => panic!("a current probe was stale"),
+            }
+        }
+        None
+    }
+
+    /// One probe dropped under load (the data keeps flowing) never fails the pair over.
+    #[test]
+    fn one_probe_dropped_under_load_does_not_fail_over() {
+        assert_eq!(
+            simulate_failover(None, &[20], Duration::from_secs(60)),
+            None
+        );
+        assert_eq!(
+            simulate_failover(None, &[5, 6, 7, 40], Duration::from_secs(60)),
+            None
+        );
+    }
+
+    /// A real outage still fails over in under two seconds whatever the cut's phase within
+    /// the probe cadence (D402 Q7).
+    #[test]
+    fn a_real_outage_still_fails_over_within_two_seconds() {
+        for phase in 0..20_u64 {
+            let cut = Duration::from_secs(10) + Duration::from_millis(phase * 50);
+            let switched = simulate_failover(Some(cut), &[], Duration::from_secs(30))
+                .unwrap_or_else(|| panic!("no failover for a cut at {cut:?}"));
+            let took = switched.saturating_sub(cut);
+            assert!(
+                took < Duration::from_secs(2),
+                "a cut at {cut:?} took {took:?}"
+            );
+        }
     }
 
     /// A QUIC slot whose TCP standby is up backs off to a minute, not five seconds, so a
@@ -3369,6 +3560,7 @@ mod review_j375_tests {
             active: RwLock::new(Some((live.clone(), LinkId(1)))),
             refreshing_route_mtu: AtomicBool::new(false),
             next_round_ms: AtomicU64::new(0),
+            received_us: Box::new([AtomicU64::new(0)]),
             publishing: tokio::sync::Mutex::new(()),
         });
         let (events, _rx) = mpsc::channel(16);
