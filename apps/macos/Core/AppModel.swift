@@ -285,16 +285,22 @@ final class AppModel: ObservableObject {
         screen = .server
     }
 
-    /// Cleans up as the app quits: a join in progress is cancelled and rolls back,
-    /// and a mesh helper this run installed for a setup that never finished is
-    /// removed. The command refuses to remove a helper that an install or another
-    /// running setup uses.
-    func quitting() {
+    /// Whether a quit has something to finish or undo first.
+    var hasQuitWork: Bool { join != nil || installedHelper }
+
+    /// Gets ready to quit: a join in progress is cancelled and rolls back, and a
+    /// mesh helper this run installed for a setup that never finished is removed.
+    /// The command refuses to remove a helper that an install or another running
+    /// setup uses.
+    func prepareToQuit() async {
         platform.closeApprovalPage()
-        join?.cancel()
-        join?.waitUntilExit()
+        if let join {
+            join.cancel()
+            await join.exited()
+        }
         guard installedHelper else { return }
-        BridgeRun.app(command: command, ["cleanup"]).runAndWait()
+        await events(["cleanup"]) { _ in }
+        installedHelper = false
     }
 
     /// Opens the server's web app, where terminals and app windows live today.

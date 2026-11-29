@@ -72,20 +72,15 @@ final class BridgeRun: @unchecked Sendable {
         if process.isRunning { process.terminate() }
     }
 
-    /// Waits, for a short while, for a started run to exit. Used only while the app
+    /// Returns once a started run has exited, or after `limit`. Used while the app
     /// is quitting.
-    func waitUntilExit(limit: TimeInterval = 20) {
-        let deadline = Date().addingTimeInterval(limit)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
+    func exited(limit: Duration = .seconds(30)) async {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: limit)
+        while process.isRunning && clock.now < deadline {
+            // sleep: the process ends on its own schedule.
+            try? await Task.sleep(for: .milliseconds(50))
         }
-    }
-
-    /// Starts the run, discards its output and waits for it to exit.
-    func runAndWait() {
-        process.standardOutput = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return }
-        waitUntilExit()
     }
 
     /// Runs `command` to completion and returns its exit status and whole output.

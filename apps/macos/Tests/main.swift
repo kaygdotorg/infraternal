@@ -3,6 +3,7 @@
 /// They use only temporary folders, the system shell and `osascript` without any
 /// privilege, and send nothing to a network.
 
+import AppKit
 import Foundation
 
 /// Counts checks and names each failure.
@@ -476,6 +477,46 @@ await checks.asyncTest("an uninstall shows everything the command says stays") {
     ] {
         checks.expect(shown.contains(part), "missing: \(part)\n\(shown)")
     }
+}
+
+/// A command for a Mac that is setting up: the join stays until it is stopped.
+let settingUp = """
+case "$2" in
+status) echo '\(statusLine())' ;;
+check) echo '{"event":"done","result":"reachable","server":"https://w.example"}' ;;
+join)
+  trap ': > "$here/join-ended"; exit 1' TERM
+  i=0; while [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done ;;
+cleanup)
+  [ -e "$here/join-ended" ] || : > "$here/cleanup-early"
+  echo '{"event":"done","result":"removed"}' ;;
+esac
+"""
+
+await checks.asyncTest("quitting during setup cleans up through the delegate, with no window") {
+    let command = try FakeCommand(settingUp)
+    let app = model(command, FakeMac(home: command.folder))
+    await app.start()
+    app.serverField = "w.example"
+    await app.continueFromServer()
+    let setting = Task { await app.setUp() }
+    checks.expect(await eventually { command.calls.contains("__app join https://w.example Test-Mac") },
+                  "\(command.calls)")
+    let delegate = MacAppDelegate(model: app)
+    var replies: [Bool] = []
+    delegate.reply = { replies.append($0) }
+    checks.equal(delegate.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+    checks.expect(await eventually { replies == [true] }, "no reply to the quit")
+    checks.expect(command.has("join-ended"), "the join was left running")
+    checks.expect(command.calls.contains("__app cleanup"), "\(command.calls)")
+    checks.expect(!command.has("cleanup-early"), "cleanup ran before the join ended")
+    await setting.value
+}
+
+await checks.asyncTest("a quit with nothing in progress happens at once") {
+    let command = try FakeCommand("echo '\(statusLine())'")
+    let delegate = MacAppDelegate(model: model(command, FakeMac(home: command.folder)))
+    checks.equal(delegate.applicationShouldTerminate(NSApplication.shared), .terminateNow)
 }
 
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")

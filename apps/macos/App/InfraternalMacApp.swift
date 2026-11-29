@@ -5,30 +5,32 @@ import SwiftUI
 /// The application entry point.
 @main
 struct InfraternalMacApp: App {
-    /// The app's one source of truth.
-    @StateObject private var model = AppModel(
-        platform: MacSystem(),
-        command: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/infraternal"),
-        defaults: .standard
-    )
+    /// Owns the model and handles quitting.
+    @NSApplicationDelegateAdaptor(MacAppDelegate.self) private var delegate
 
     /// The single window and its menu command.
     var body: some Scene {
         Window("Infraternal", id: "main") {
-            RootView(model: model)
+            RootView(model: delegate.model)
                 .frame(minWidth: 720, minHeight: 520)
                 .tint(Ink.accent)
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                    model.quitting()
-                }
         }
         .defaultSize(width: 960, height: 640)
-        .commands {
-            CommandGroup(replacing: .newItem) {
-                Button("Open in Browser", action: model.openInBrowser)
-                    .keyboardShortcut("o")
-                    .disabled(model.server.isEmpty || model.screen != .main)
-            }
+        .commands { BrowserCommands(model: delegate.model) }
+    }
+}
+
+/// The File menu's one command.
+private struct BrowserCommands: Commands {
+    /// Which server the command would open.
+    @ObservedObject var model: AppModel
+
+    /// Open in Browser, enabled once a server is known.
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("Open in Browser", action: model.openInBrowser)
+                .keyboardShortcut("o")
+                .disabled(model.server.isEmpty || model.screen != .main)
         }
     }
 }
