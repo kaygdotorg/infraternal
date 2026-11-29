@@ -536,8 +536,17 @@ if [[ "$app_dmg" -eq 1 ]]; then
         /usr/bin/xcrun stapler staple "$app"
     fi
     ln -s /Applications "$image_root/Applications"
-    /usr/bin/hdiutil create -quiet -volname Infraternal -srcfolder "$image_root" \
-        -fs HFS+ -format UDZO "$result_dir/$dmg_name"
+    # hdiutil can answer "Resource busy" while macOS still scans the new files, so
+    # it gets three tries; its messages stay in the log.
+    for attempt in 1 2 3; do
+        if /usr/bin/hdiutil create -volname Infraternal -srcfolder "$image_root" \
+            -fs HFS+ -format UDZO "$result_dir/$dmg_name"; then
+            break
+        fi
+        [[ "$attempt" -lt 3 ]] || { printf 'the disk image could not be created\n' >&2; exit 1; }
+        rm -f -- "$result_dir/$dmg_name"
+        sleep 15
+    done
     /usr/bin/codesign --force --timestamp --keychain "$keychain" --sign "$identity" \
         "$result_dir/$dmg_name"
     if [[ "$skip_notarize" -eq 0 ]]; then
