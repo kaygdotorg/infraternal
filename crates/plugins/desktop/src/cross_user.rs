@@ -136,7 +136,12 @@ pub fn prepare_base(base: &Path) -> io::Result<()> {
     match fs::symlink_metadata(base) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             match fs::DirBuilder::new().mode(0o711).create(base) {
-                Ok(()) => {}
+                Ok(()) => {
+                    // The umask removes bits from `mode(0o711)`, so a restrictive umask would
+                    // leave the folder untraversable by other accounts. Set the exact mode.
+                    use std::os::unix::fs::PermissionsExt as _;
+                    fs::set_permissions(base, fs::Permissions::from_mode(0o711))?;
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }

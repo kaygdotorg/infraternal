@@ -134,6 +134,7 @@ security-framework = { version = "3.7.0", optional = true }
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
+infraternal-test-support.workspace = true
 infraternal-mesh-node = { version = "0.1.0", path = "../../infraternal-mesh-node", features = ["test-support"] }
 # Both underlay coalescing suites test the schedule with a paused clock.
 tokio = { workspace = true, features = ["test-util"] }

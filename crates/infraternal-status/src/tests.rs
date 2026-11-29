@@ -302,9 +302,25 @@ fn production_server_is_a_running_server_with_two_mesh_peers() {
     );
     assert_eq!(state(&status, "mesh"), ("Running", "peers: 2"));
     assert_eq!(state(&status, "ssh").0, "Ready");
-    assert_eq!(state(&status, "release").0, "Ready");
+    assert_eq!(
+        state(&status, "release"),
+        (
+            "Ready",
+            format!("version {}", infraternal_plugin_api::VERSION).as_str()
+        )
+    );
     assert_eq!(state(&status, "relay").0, "Not available yet");
     assert_eq!(state(&status, "backup").0, "Not available yet");
+}
+
+/// Status reports the same pipeline-stamped release version that `--version` prints (#653).
+#[test]
+fn release_row_reports_the_stamped_version() {
+    let fixture = Fixture::new();
+    production_server(&fixture);
+    let status = fixture.status(&[(Scope::System, "infraternal-server.service")]);
+    let expected = format!("version {}", infraternal_plugin_api::VERSION);
+    assert_eq!(state(&status, "release"), ("Ready", expected.as_str()));
 }
 
 /// The embedded server node reads its snapshot beside the durable server data directory.

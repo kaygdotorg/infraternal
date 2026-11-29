@@ -16,24 +16,34 @@ import type { Col } from "../layout/grid";
 import { inGroup, loadGroups, type Groups } from "../layout/groups-handle";
 import type { WindowModel } from "../model/types";
 import { MIN_COLUMN_WEIGHT } from "../model/schema";
-import { coarse } from "../dom";
+import { coarse, reduced } from "../dom";
 import { triggeredByKeyboard } from "../../../../../packages/ui/src/input-source";
 import { EASE_OUT } from "../../../../../packages/ui/src/motion";
 import { makeWindow } from "./frame";
 import { isTerminal } from "../views/body";
 
-/** How long a new window takes to fade in after a pointer split, in milliseconds (owner, #484: "make this animation a fade in instead and speed it up"). */
-const SPLIT_FADE_MS = 150;
-/** The glide of the windows a pointer split moves aside: a quick ease-out, well under 200 ms (`flip.play`'s `visualDuration`, in seconds). */
-const SPLIT_GLIDE = { visualDuration: 0.15 };
+/**
+ * How long a new window takes to fade in after a pointer split, in milliseconds (#641): matches `--t-panel` (240 ms) in
+ * `packages/ui/styles.css`, fading `opacity` only on the `EASE_OUT` token so it stays GPU-composited. That is long enough
+ * to be seen (150 ms read as a flash) and short enough to feel snappy.
+ */
+const SPLIT_FADE_MS = 240;
+/**
+ * Shortened opacity-only fade under `prefers-reduced-motion: reduce`, matching `--t-press` (120 ms) in `packages/ui/styles.css`.
+ * Positional FLIP glides are skipped by `flip.ts` when reduced motion is enabled.
+ */
+const SPLIT_REDUCED_FADE_MS = 120;
+/** The glide of the windows a pointer split moves aside: matches `--t-panel` (`flip.play`'s `visualDuration`, in seconds). */
+const SPLIT_GLIDE = { visualDuration: 0.24 };
 
 /**
- * Fades `el` in on the product's ease-out and resolves when it is done. Only opacity changes, so the window's own content is
- * never scaled or drawn twice; a window that is cancelled or removed mid-fade resolves too. Reduced motion keeps the
- * fade (opacity only is what it asks for).
+ * Fades `el` in on the product's ease-out (`EASE_OUT`) and resolves when it is done. Only `opacity` changes, so the
+ * window's content is never scaled or drawn twice; `fill: "backwards"` holds `opacity: 0` from the first frame before
+ * terminal refit finishes, preventing an opaque flash. Reduced motion uses the shorter `--t-press` opacity-only fade;
+ * a window cancelled or removed mid-fade resolves cleanly.
  */
 const fadeIn = (el: HTMLElement): Promise<void> =>
-  el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: SPLIT_FADE_MS, easing: EASE_OUT }).finished.then(() => undefined, () => undefined);
+  el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: reduced.matches ? SPLIT_REDUCED_FADE_MS : SPLIT_FADE_MS, easing: EASE_OUT, fill: "backwards" }).finished.then(() => undefined, () => undefined);
 
 /**
  * The split actions. Each resolves when its motion is over. Whether they animate is read from the input source (input-source.ts) when
@@ -128,12 +138,15 @@ export function createSplit(cx: Ctx): SplitModule {
     cx.view.settle(c.view.id);
     cx.tree.render();
     const b = c.wins.get(nm.id)!;
+    // Start the fade before refit/focus so the new window never flashes opaque for a frame (#641).
+    const fading = instant ? undefined : fadeIn(b.card.root);
     rec.binding?.refit();
     // A new window by mouse glides the others aside (FLIP), as a new column always has. A keyboard action is instant.
     if (!instant) flip.play(before, false, SPLIT_GLIDE);
     land(b, instant);
     b.binding?.refit();
     cx.store.changed();
+    if (fading) await fading;
   };
 
   /**
@@ -181,9 +194,10 @@ export function createSplit(cx: Ctx): SplitModule {
         const first = Math.max(minimum, Math.round((w - COLUMN_GAP) / 2));
         setColumnWidth(colEl, first, state.metrics);
         const next = cx.view.newCol({ id: freshColumnId(cx, c), w: Math.max(minimum, w - COLUMN_GAP - first), wins: [nm] });
-        // The two halves name each other: closing one of them gives its width back to the other (see `close`).
+        // The two halves share a split-pair stack: closing one gives its width back to the other and pops the pair (see `close`, #641).
         const pair = `p${++state.serial}`;
-        colEl.dataset.half = pair; next.dataset.half = pair;
+        const stacked = colEl.dataset.half ? `${colEl.dataset.half} ${pair}` : pair;
+        colEl.dataset.half = stacked; next.dataset.half = stacked;
         next.append(b.card.root);
         colEl.after(next);
       }
@@ -199,6 +213,8 @@ export function createSplit(cx: Ctx): SplitModule {
         return g!.splitDown(cols, rec.model.id, { id: nm.id }, half, half);
       });
     }
+    // Start the fade immediately after mounting so the new window never flashes opaque before fading in (#641).
+    const fading = instant ? undefined : fadeIn(b.card.root);
     cx.tree.render();
     rec.binding?.refit();
     land(b, instant);
@@ -206,8 +222,7 @@ export function createSplit(cx: Ctx): SplitModule {
     b.binding?.refit();
     cx.store.changed();
     // A keyboard action never animates (TASTE): the new window is simply there. A pointer split fades it in.
-    if (instant) return;
-    await fadeIn(b.card.root);
+    if (fading) await fading;
   };
 
   return { split, newWindow, splitInto };

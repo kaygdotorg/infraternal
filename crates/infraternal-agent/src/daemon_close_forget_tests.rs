@@ -13,6 +13,7 @@ use crate::daemon_writer::TRACKED_STREAMS;
 use crate::sessions::Reader;
 use infraternal_protocol::encode_muxed_frame_into;
 use infraternal_shim::frame::{MULTI_WRITER, SEQUENCED_INPUT};
+use infraternal_test_support::SocketTempDir;
 use std::{
     os::fd::IntoRawFd,
     sync::{
@@ -90,14 +91,9 @@ async fn accept_shim(listener: &tokio::net::UnixListener, id: [u8; 16], stream: 
 /// reattach of the same id afterwards gets its own entry, which its Close removes too.
 #[tokio::test]
 async fn a_server_close_removes_the_streams_writer_state() {
-    // Short random state dir: sessions/<32 hex>.sock must fit SUN_LEN under TMPDIR.
-    let state = std::env::temp_dir().join(format!(
-        "f{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..24]
-    ));
-    std::fs::create_dir(&state).unwrap();
-    std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let state = sessions::state(Some(state)).unwrap();
+    let socket_directory =
+        SocketTempDir::new("state/sessions/00000000000000000000000000000000.sock").unwrap();
+    let state = sessions::state(Some(socket_directory.path().join("state"))).unwrap();
     let id = *uuid::Uuid::new_v4().as_bytes();
 
     let (agent, server) = std::os::unix::net::UnixStream::pair().unwrap();
