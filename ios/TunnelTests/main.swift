@@ -1154,7 +1154,8 @@ func onlyAnsweringPeersCountAsConnected() async {
         report.expect(headline(signedIn: true, silent) == "Signed in · no peer path yet", "\(String(describing: silent))")
     }
     report.expect(headline(signedIn: true, [peer(180), peer(nil)]) == "Connected · 1 of 2 peers", "one of two")
-    report.expect(peer(nil).summary == "10.0.0.1:20254 · no handshake yet · sent 148 B, received 0 B", peer(nil).summary)
+    report.expect(peer(nil).pathLabel == "Direct", "the peer has a configured direct path")
+    report.expect(peer(nil).trafficSummary.hasPrefix("no\u{00a0}handshake\u{00a0}yet"), "there is no handshake yet")
 }
 
 /// A VPN profile and extension that record what forgetting did to them.
@@ -1362,8 +1363,27 @@ func diagnosticsRejectsStaleCounters() async {
                   "copy the unavailable state rather than zero")
 }
 
+/// Keep a peer's path separate and each packet count with its unit.
+func peerFactsKeepTheirUnits() async {
+    let relay = PeerLine(
+        address: "10.254.0.9", endpoint: "Relay via test.ssh.kayg.org",
+        handshakeAgeSeconds: 8, receivedBytes: 1_572_864, sentBytes: 1_024
+    )
+    report.expect(relay.pathLabel == "Relay via test.ssh.kayg.org", "show the relay name as the path")
+    report.expect(relay.trafficSummary ==
+                  "handshake\u{00a0}8\u{00a0}s\u{00a0}ago · sent\u{00a0}1.0\u{00a0}KiB · received\u{00a0}1.5\u{00a0}MiB",
+                  "wrap between whole facts and display binary units")
+    let direct = PeerLine(
+        address: "10.254.0.9", endpoint: "10.0.0.1:20254",
+        handshakeAgeSeconds: nil, receivedBytes: 0, sentBytes: 148
+    )
+    report.expect(direct.pathLabel == "Direct", "label a direct route")
+    report.expect(direct.trafficSummary.contains("148\u{00a0}B"), "show small byte counts exactly")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
+    ("peer facts keep their units", peerFactsKeepTheirUnits),
     ("diagnostics reports the idle interval", diagnosticsReportsTheIdleInterval),
     ("diagnostics rejects stale counters", diagnosticsRejectsStaleCounters),
     ("an ended connection is replaced", anEndedConnectionIsReplaced),

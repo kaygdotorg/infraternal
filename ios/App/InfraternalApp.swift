@@ -786,7 +786,9 @@ private struct ContentView: View {
                         ForEach(peers, id: \.address) { peer in
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(peer.address)
-                                Text(peer.summary).font(.footnote).foregroundStyle(.secondary)
+                                Text(peer.pathLabel).font(.footnote)
+                                Text(peer.trafficSummary).font(.footnote).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                     }

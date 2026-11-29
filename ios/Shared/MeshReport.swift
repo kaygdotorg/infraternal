@@ -26,10 +26,27 @@ struct PeerLine: Codable, Equatable {
         handshakeAgeSeconds.map { $0 <= Self.freshHandshakeSeconds } ?? false
     }
 
-    /// The path in words, for the person looking for a missing one.
-    var summary: String {
-        let heard = handshakeAgeSeconds.map { "handshake \($0) s ago" } ?? "no handshake yet"
-        return "\(endpoint ?? "no address yet") · \(heard) · sent \(sentBytes) B, received \(receivedBytes) B"
+    /// Name the active path separately so a network move is easy to spot.
+    var pathLabel: String {
+        guard let endpoint else { return "No path yet" }
+        return endpoint.hasPrefix("Relay via ") ? endpoint : "Direct"
+    }
+
+    /// Keep each fact together and let the lines wrap at the separators.
+    var trafficSummary: String {
+        let gap = "\u{00a0}"
+        let heard = handshakeAgeSeconds.map { "handshake\(gap)\($0)\(gap)s\(gap)ago" }
+            ?? "no\(gap)handshake\(gap)yet"
+        return "\(heard) · sent\(gap)\(Self.byteLabel(sentBytes)) · received\(gap)\(Self.byteLabel(receivedBytes))"
+    }
+
+    /// Use binary units and keep the unit attached to its number.
+    private static func byteLabel(_ bytes: UInt64) -> String {
+        if bytes < 1_024 { return "\(bytes)\u{00a0}B" }
+        let mib = bytes >= 1_048_576
+        let value = Double(bytes) / (mib ? 1_048_576 : 1_024)
+        let number = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), value)
+        return "\(number)\u{00a0}\(mib ? "MiB" : "KiB")"
     }
 }
 
