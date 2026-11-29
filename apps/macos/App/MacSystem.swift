@@ -91,42 +91,6 @@ final class ApprovalWindow: NSObject, ASWebAuthenticationPresentationContextProv
     }
 }
 
-/// The PATH a new terminal window would have.
-enum ShellPath {
-    /// How long the shell may take to start.
-    private static let limit: Duration = .seconds(5)
-
-    /// Asks the person's own login shell. `nil` when it is not zsh or bash, or
-    /// does not answer in time.
-    static func read() async -> String? {
-        let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-        guard shell.hasSuffix("/zsh") || shell.hasSuffix("/bash") else { return nil }
-        return await Task.detached { () -> String? in
-            let process = Process()
-            let output = Pipe()
-            process.executableURL = URL(fileURLWithPath: shell)
-            // The marker separates PATH from anything the startup files print.
-            process.arguments = ["-lic", "printf '\\n__path__%s\\n' \"$PATH\""]
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = output
-            process.standardError = FileHandle.nullDevice
-            guard (try? process.run()) != nil else { return nil }
-            // An interactive shell ignores the ordinary termination signal.
-            let identifier = process.processIdentifier
-            let watchdog = Task.detached {
-                try await Task.sleep(for: limit)
-                kill(identifier, SIGKILL)
-            }
-            let data = (try? output.fileHandleForReading.readToEnd()) ?? nil
-            process.waitUntilExit()
-            watchdog.cancel()
-            guard let data, let text = String(data: data, encoding: .utf8) else { return nil }
-            return text.split(separator: "\n").last { $0.hasPrefix("__path__") }
-                .map { String($0.dropFirst("__path__".count)) }
-        }.value
-    }
-}
-
 /// Waits without waking while no window of the app can be seen.
 @MainActor
 enum Visibility {
@@ -169,7 +133,9 @@ final class MacSystem: MacPlatform {
     func copy(_ text: String, secret: Bool) { Platform.copy(text, secret: secret) }
 
     /// The PATH of a new terminal window, when the login shell can be asked.
-    func loginShellPath() async -> String? { await ShellPath.read() }
+    func loginShellPath() async -> String? {
+        await ShellPath.read(shell: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
+    }
 
     /// Waits until a window of the app can be seen.
     func waitUntilVisible() async { await Visibility.waitUntilVisible() }

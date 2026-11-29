@@ -357,5 +357,32 @@ await checks.asyncTest("a cancelled status read changes nothing") {
     checks.equal(app.message, nil)
 }
 
+/// A fake login shell, named so the probe accepts it.
+func fakeShell(_ body: String) throws -> URL {
+    let shell = try temporaryFolder().appendingPathComponent("zsh")
+    try Data(("#!/bin/sh\n" + body + "\n").utf8).write(to: shell)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shell.path)
+    return shell
+}
+
+await checks.asyncTest("the shell's PATH is read") {
+    let shell = try fakeShell("echo noise from a startup file; printf '\\n__path__/a:/b\\n'")
+    checks.equal(await ShellPath.read(shell: shell.path, limit: .seconds(10)), "/a:/b")
+}
+
+await checks.asyncTest("a child left holding the shell's output does not stall the probe") {
+    let shell = try fakeShell("sleep 20 &\nprintf '\\n__path__/a\\n'")
+    let started = Date()
+    checks.equal(await ShellPath.read(shell: shell.path, limit: .seconds(3)), "/a")
+    checks.expect(Date().timeIntervalSince(started) < 8, "took \(Date().timeIntervalSince(started)) s")
+}
+
+await checks.asyncTest("a shell that never answers is stopped at the limit") {
+    let shell = try fakeShell("trap '' TERM INT\ni=0; while [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done")
+    let started = Date()
+    checks.equal(await ShellPath.read(shell: shell.path, limit: .seconds(1)), nil)
+    checks.expect(Date().timeIntervalSince(started) < 8, "took \(Date().timeIntervalSince(started)) s")
+}
+
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
 exit(checks.failed == 0 ? 0 : 1)
