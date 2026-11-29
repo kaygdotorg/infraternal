@@ -38,6 +38,7 @@ workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 infraternal-plugin-api.workspace = true
+infraternal-plugin-relay = { version = "0.1.0", path = "../plugins/relay", features = ["runtime"] }
 infraternal-protocol.workspace = true
 openssl.workspace = true
 tokio-rustls.workspace = true
