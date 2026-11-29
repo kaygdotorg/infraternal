@@ -117,12 +117,13 @@ pub async fn execute(
     fresh: Option<&str>,
 ) -> Result<Value, MeshApiError> {
     let request = parse_action(action, input)?;
-    let owner: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
-            .bind(actor)
-            .fetch_one(pool)
-            .await
-            .map_err(|error| storage_sql_error(error))?;
+    let owner: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+    )
+    .bind(actor)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| storage_sql_error(error))?;
     if !owner {
         return Err(MeshApiError::Denied);
     }
@@ -175,12 +176,13 @@ async fn get_rotation(pool: &SqlitePool, actor: &str) -> Result<Value, MeshApiEr
         .begin()
         .await
         .map_err(|error| storage_sql_error(error))?;
-    let owner: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
-            .bind(actor)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|error| storage_sql_error(error))?;
+    let owner: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+    )
+    .bind(actor)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| storage_sql_error(error))?;
     if !owner {
         return Err(MeshApiError::Denied);
     }
@@ -260,12 +262,13 @@ async fn set_rotation_interval(
     let mut tx = infraternal_plugin_api::storage::begin_immediate(pool)
         .await
         .map_err(|error| storage_sql_error(error))?;
-    let owner: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
-            .bind(actor)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|error| storage_sql_error(error))?;
+    let owner: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+    )
+    .bind(actor)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| storage_sql_error(error))?;
     if !owner {
         return Err(MeshApiError::Denied);
     }
@@ -346,12 +349,13 @@ async fn set_default(
         .await
         .map_err(|error| storage_sql_error(error))?;
     // Recheck after the writer wait, where rollback still fences authority.
-    let owner: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
-            .bind(actor)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|error| storage_sql_error(error))?;
+    let owner: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+    )
+    .bind(actor)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| storage_sql_error(error))?;
     if !owner {
         return Err(MeshApiError::Denied);
     }

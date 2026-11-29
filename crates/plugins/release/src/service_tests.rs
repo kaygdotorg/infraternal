@@ -15,7 +15,7 @@ async fn fixture() -> (ReleaseService, Arc<Lookup>) {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::raw_sql("CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER); CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,fresh INTEGER);").execute(&pool).await.unwrap();
+    sqlx::raw_sql("CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER,admin INTEGER NOT NULL DEFAULT 0); CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,fresh INTEGER);").execute(&pool).await.unwrap();
     let lookup = Arc::new(Lookup(AtomicUsize::new(0)));
     (ReleaseService::new(pool, lookup.clone()), lookup)
 }
@@ -117,7 +117,7 @@ async fn api_setting_requires_owner_and_current_fresh_session() {
         service.call(CHANNEL_SET.id, input, Some(&Host)).await,
         Err("not permitted")
     );
-    sqlx::query("INSERT INTO users VALUES('owner',1)")
+    sqlx::query("INSERT INTO users(id,owner) VALUES('owner',1)")
         .execute(&service.pool)
         .await
         .unwrap();
@@ -212,7 +212,7 @@ async fn channel_reads_at_fifty_concurrent_callers() {
 #[tokio::test]
 async fn authority_is_rechecked_after_the_setting_write_before_commit() {
     let (service, _) = fixture().await;
-    sqlx::raw_sql("INSERT INTO users VALUES('owner',1); INSERT INTO sessions VALUES('fixture-session-hash','owner',1,unixepoch()+600,unixepoch()); CREATE TRIGGER release_write_retires_freshness AFTER INSERT ON plugin_settings BEGIN UPDATE sessions SET fresh=0; END;")
+    sqlx::raw_sql("INSERT INTO users(id,owner) VALUES('owner',1); INSERT INTO sessions VALUES('fixture-session-hash','owner',1,unixepoch()+600,unixepoch()); CREATE TRIGGER release_write_retires_freshness AFTER INSERT ON plugin_settings BEGIN UPDATE sessions SET fresh=0; END;")
         .execute(&service.pool).await.unwrap();
     assert_eq!(
         service

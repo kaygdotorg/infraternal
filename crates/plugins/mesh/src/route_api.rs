@@ -187,12 +187,13 @@ async fn authorize(
 ) -> Result<Auditor, MeshApiError> {
     match actor {
         Actor::User { id, fresh } => {
-            let owner: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
-                    .bind(id)
-                    .fetch_one(&mut **tx)
-                    .await
-                    .map_err(|error| storage_sql_error(error))?;
+            let owner: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+            )
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|error| storage_sql_error(error))?;
             if !owner {
                 return Err(MeshApiError::Denied);
             }

@@ -127,7 +127,7 @@ impl RemoteBackend {
                 .map_err(|_| unavailable())?
                 .filter(|person| person == &authority.owner)
                 .ok_or_else(unavailable)?;
-            let changed = sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen,remote_host_id) SELECT ?,?,unixepoch(),unixepoch(),? FROM users u WHERE u.id=? AND u.owner=1 AND EXISTS(SELECT 1 FROM remote_hosts h WHERE h.id=? AND h.owner_id=u.id AND h.revoked_at IS NULL) ON CONFLICT(id) DO NOTHING")
+            let changed = sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen,remote_host_id) SELECT ?,?,unixepoch(),unixepoch(),? FROM users u WHERE u.id=? AND u.removed_at IS NULL AND EXISTS(SELECT 1 FROM remote_hosts h WHERE h.id=? AND h.owner_id=u.id AND h.revoked_at IS NULL) ON CONFLICT(id) DO NOTHING")
                 .bind(session_id.as_bytes().as_slice())
                 .bind(&person)
                 .bind(host.as_bytes().as_slice())

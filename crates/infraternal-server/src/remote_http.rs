@@ -360,10 +360,11 @@ async fn admit_request(api: Api, request: Request, next: Next) -> Response {
         let Ok(session) = api.auth.session(token, now).await else {
             return StatusCode::FORBIDDEN.into_response();
         };
-        let allowed = sqlx::query_scalar::<_, bool>("SELECT owner=1 FROM users WHERE id=?")
-            .bind(&session.user_id)
-            .fetch_optional(&api.pool)
-            .await;
+        let allowed =
+            sqlx::query_scalar::<_, bool>("SELECT removed_at IS NULL FROM users WHERE id=?")
+                .bind(&session.user_id)
+                .fetch_optional(&api.pool)
+                .await;
         if !matches!(allowed, Ok(Some(true))) {
             return StatusCode::FORBIDDEN.into_response();
         }
@@ -489,8 +490,8 @@ async fn issue_invitation(
             (person_id, None)
         }
     };
-    // Host provisioning belongs to the owner; this does not unlock the separate D168 signer.
-    let owner: bool = sqlx::query_scalar("SELECT owner=1 FROM users WHERE id=?")
+    // Each active account can provision its own host. This never unlocks the D168 signer.
+    let owner: bool = sqlx::query_scalar("SELECT removed_at IS NULL FROM users WHERE id=?")
         .bind(&person_id)
         .fetch_optional(&mut *transaction)
         .await
@@ -507,12 +508,12 @@ async fn issue_invitation(
     }
     // An existing id must have exactly the same authority: collisions cannot move a host.
     let insert = if let Some(session_hash) = &session_hash {
-        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) SELECT ?,?,?,?,? FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>unixepoch() AND u.owner=1 ON CONFLICT(id) DO NOTHING")
+        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) SELECT ?,?,?,?,? FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>unixepoch() AND u.removed_at IS NULL ON CONFLICT(id) DO NOTHING")
             .bind(request.host_id.as_bytes().as_slice()).bind(&person_id).bind(request.mode.as_str())
             .bind(i64::from(request.execution_uid)).bind(now).bind(session_hash).bind(&person_id).execute(&mut *transaction).await
     } else {
         // The API key was authorized with scope and expiry in this same immediate transaction.
-        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) SELECT ?,?,?,?,? FROM users WHERE id=? AND owner=1 ON CONFLICT(id) DO NOTHING")
+        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) SELECT ?,?,?,?,? FROM users WHERE id=? AND removed_at IS NULL ON CONFLICT(id) DO NOTHING")
             .bind(request.host_id.as_bytes().as_slice()).bind(&person_id).bind(request.mode.as_str())
             .bind(i64::from(request.execution_uid)).bind(now).bind(&person_id).execute(&mut *transaction).await
     };
@@ -631,7 +632,7 @@ async fn issue_approved_machine_join(
     sqlx::query(
         "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,hostname) \
          SELECT ?,?,?,?,?,1,? WHERE EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
-             WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.owner=1) \
+             WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL) \
          ON CONFLICT(id) DO NOTHING",
     )
     .bind(request.host_id.as_bytes().as_slice())

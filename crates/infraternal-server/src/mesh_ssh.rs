@@ -564,7 +564,7 @@ impl MeshSshPlugin {
             .map_err(|_| REFUSED)?;
         let owner: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id \
-             WHERE s.user_id = ? AND s.token_hash = ? AND s.unlocked = 1 AND s.expires > unixepoch() AND u.owner = 1)",
+             WHERE s.user_id = ? AND s.token_hash = ? AND s.unlocked = 1 AND s.expires > unixepoch() AND (u.owner=1 OR u.admin=1))",
         )
         .bind(person)
         .bind(token_hash)

@@ -267,12 +267,13 @@ impl PluginRuntime {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|_| PluginError::Storage)?;
-            let owner: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
-                    .bind(host.user_id())
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|_| PluginError::Storage)?;
+            let owner: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+            )
+            .bind(host.user_id())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| PluginError::Storage)?;
             if !owner
                 || !infraternal_plugin_api::fresh_session_tx(
                     &mut tx,

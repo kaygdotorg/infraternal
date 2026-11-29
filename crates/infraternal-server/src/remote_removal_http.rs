@@ -98,9 +98,6 @@ async fn body(
             failure(&error)
         }
     })?;
-    if !session.owner {
-        return Err(StatusCode::FORBIDDEN);
-    }
     if fresh {
         session.require_admin_window(now).map_err(|e| failure(&e))?;
     }
@@ -264,7 +261,7 @@ async fn actions(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Valu
         .session(token, now)
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
-    let owner: bool = sqlx::query_scalar("SELECT owner=1 FROM users WHERE id=?")
+    let owner: bool = sqlx::query_scalar("SELECT removed_at IS NULL FROM users WHERE id=?")
         .bind(&session.user_id)
         .fetch_one(api.removal.pool())
         .await

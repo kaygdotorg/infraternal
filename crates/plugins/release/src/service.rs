@@ -149,12 +149,13 @@ impl ReleaseService {
             return Err("invalid input");
         }
         if let Some(host) = host {
-            let owner: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
-                    .bind(host.user_id())
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(|_| "release unavailable")?;
+            let owner: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+            )
+            .bind(host.user_id())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| "release unavailable")?;
             if !owner {
                 return Err("not permitted");
             }
@@ -186,12 +187,13 @@ impl ReleaseService {
                 .bind(&setting.channel).bind(&setting.channel).execute(&mut *tx).await.map_err(|_| "release unavailable")?;
             // Writes may trigger authority changes. Recheck owner/freshness after the write, where rollback still protects the setting.
             if let Some(host) = host {
-                let owner: bool =
-                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
-                        .bind(host.user_id())
-                        .fetch_one(&mut *tx)
-                        .await
-                        .map_err(|_| "release unavailable")?;
+                let owner: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+                )
+                .bind(host.user_id())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| "release unavailable")?;
                 let now: i64 = sqlx::query_scalar("SELECT unixepoch()")
                     .fetch_one(&mut *tx)
                     .await
@@ -262,12 +264,13 @@ impl ReleaseService {
     async fn require_fresh(&self, host: Option<&dyn SocketHost>) -> Result<(), &'static str> {
         let Some(host) = host else { return Ok(()) };
         let mut tx = self.pool.begin().await.map_err(|_| "release unavailable")?;
-        let owner: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
-                .bind(host.user_id())
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|_| "release unavailable")?;
+        let owner: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+        )
+        .bind(host.user_id())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| "release unavailable")?;
         let now: i64 = sqlx::query_scalar("SELECT unixepoch()")
             .fetch_one(&mut *tx)
             .await

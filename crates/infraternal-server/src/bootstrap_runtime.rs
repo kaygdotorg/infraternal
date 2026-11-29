@@ -363,7 +363,7 @@ impl AuthProvider for ServerAuthentication {
                     .ok()
                     .and_then(|time| i64::try_from(time.as_secs()).ok())
                     .ok_or_else(|| Failure::install("The server clock is unavailable."))?;
-                auth.bootstrap_owner(token, now)
+                auth.bootstrap_person(token, now)
                     .await
                     .is_ok_and(|owner| owner == self.owner)
             } else if let Some(key_hash) = &self.api_key_hash {
@@ -412,7 +412,7 @@ pub(crate) async fn authorize_authority(auth: &Auth, authority: &Authority) -> b
         else {
             return false;
         };
-        auth.bootstrap_owner(token, now)
+        auth.bootstrap_person(token, now)
             .await
             .is_ok_and(|owner| owner == authority.owner)
     } else if let Some(key_hash) = authority.api_key_hash() {
