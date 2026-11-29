@@ -1792,16 +1792,19 @@ fn probe_round(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         });
     }
     for (index, id, token, fast) in probes {
-        if let Some(live) = live(shared, index)
-            && live
-                .client
+        let sent = live(shared, index).is_some_and(|live| {
+            live.client
                 .send_datagram(probe_frame(id, PING, token))
                 .is_ok()
-        {
+        });
+        if sent {
             shared.counters.probes_sent.fetch_add(1, Ordering::Relaxed);
-            if fast {
-                arm_standby_deadline(shared, peer, index, id, token);
-            }
+        }
+        // A probe the active QUIC link could not even send is as unanswered as a lost one,
+        // so its deadline is armed either way; otherwise `probing` would hold a probe that
+        // nothing ever times out (J1399 nit).
+        if fast {
+            arm_standby_deadline(shared, peer, index, id, token);
         }
     }
     if moved {
