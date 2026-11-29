@@ -43,6 +43,14 @@ shows "Signed in · no peer path yet", as on the iPhone.
 - `App/`: the Mac's views, and `MacSystem.swift` for its system calls.
 - `../../ios/Shared/DeviceName.swift`: the host-name rule shared with the iPhone app.
 
+## The command in Terminal
+
+**Add infraternal to Terminal** links `~/.local/bin/infraternal` to the installed
+command. When that folder is not on the PATH, the app offers one line for the
+account's login shell: `~/.zshrc` (or under `ZDOTDIR`), the first bash login file,
+or fish's `config.fish`, in the form `infraternal up` writes. The app remembers the
+line it added and removes it on uninstall; it never touches another line.
+
 ## Build and test on a Mac
 
 ```sh

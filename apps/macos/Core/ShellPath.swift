@@ -1,8 +1,8 @@
-/// The PATH of a new terminal window, asked of the login shell (#580).
+/// What a new terminal window would have, asked of the login shell (#580).
 
 import Foundation
 
-/// Asks the person's login shell for its PATH.
+/// Asks the person's login shell for its PATH and where its startup files live.
 ///
 /// The probe starts the shell itself and is the only one that reaps it. So the
 /// process identifier it stops at the time limit is still that shell's, never a
@@ -14,14 +14,23 @@ enum ShellPath {
     /// The most output read from a shell.
     private static let longest = 256 * 1024
 
-    /// Asks `shell`, the person's own login shell. `nil` when it is not zsh or
-    /// bash, or does not answer within `limit`.
-    static func read(shell: String, limit: Duration = .seconds(5)) async -> String? {
-        guard shell.hasSuffix("/zsh") || shell.hasSuffix("/bash") else { return nil }
+    /// Asks `shell`, the person's own login shell. `nil` when it is not zsh, bash
+    /// or fish, or does not answer within `limit`.
+    static func read(shell: String, limit: Duration = .seconds(5)) async -> ShellFacts? {
+        guard ["zsh", "bash", "fish"].contains(URL(fileURLWithPath: shell).lastPathComponent) else { return nil }
         let seconds = Double(limit.components.seconds) + Double(limit.components.attoseconds) / 1e18
+        // The three values are separated by the unit separator, which no path holds.
+        let question = "printf '\\n\(marker)%s\\037%s\\037%s\\n' \"$PATH\" \"$ZDOTDIR\" \"$XDG_CONFIG_HOME\""
         return await Task.detached {
-            ask(shell, ["-lic", "printf '\\n\(marker)%s\\n' \"$PATH\""], within: seconds)
+            ask(shell, ["-lic", question], within: seconds).map(facts)
         }.value
+    }
+
+    /// Splits the answer line into the three values.
+    private static func facts(_ answer: String) -> ShellFacts {
+        let parts = answer.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
+        let part = { (index: Int) in parts.indices.contains(index) && !parts[index].isEmpty ? parts[index] : nil }
+        return ShellFacts(path: parts.first ?? "", zdotdir: part(1), xdgConfigHome: part(2))
     }
 
     /// Runs the shell once and returns the marked line, if it arrives in time.

@@ -20,8 +20,10 @@ protocol MacPlatform: AnyObject {
     func closeApprovalPage()
     /// Copies text; `secret` asks clipboard histories not to keep it.
     func copy(_ text: String, secret: Bool)
-    /// The PATH a new terminal window would have, or `nil` when it can't be read.
-    func loginShellPath() async -> String?
+    /// The person's login shell, as the account says.
+    var loginShell: String { get }
+    /// What a new terminal window would have, or `nil` when the shell can't be asked.
+    func loginShellFacts() async -> ShellFacts?
     /// Returns once a window of the app can be seen.
     func waitUntilVisible() async
 }

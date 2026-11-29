@@ -136,9 +136,7 @@ struct ThisMacView: View {
                 identifier: "remove-command",
                 action: model.removeCommandLink
             )
-            if model.linkReach == .notOnPath {
-                ValueRow(label: "Add to ~/.zshrc", value: CommandLink.pathLine)
-            }
+            if model.linkReach == .notOnPath { pathRow }
         case .foreign:
             FactRow(label: "Terminal", value: "~/.local/bin/infraternal isn't from this app")
         }
@@ -148,9 +146,30 @@ struct ThisMacView: View {
     private var linkDetail: String {
         switch model.linkReach {
         case .found: "Type infraternal in a new Terminal window."
-        case .notOnPath: "~/.local/bin isn't on your PATH. Add the line below, then open a new window."
+        case .notOnPath: "~/.local/bin isn't on your PATH yet."
         case let .shadowed(other): "Terminal runs \(other) first."
         case nil: "~/.local/bin/infraternal"
+        }
+    }
+
+    /// Add the PATH line for the login shell, or say what to do.
+    @ViewBuilder private var pathRow: some View {
+        if let edit = model.pathEdit {
+            if edit.isPresent {
+                FactRow(label: "PATH", value: "Added. Open a new Terminal window.")
+            } else {
+                ActionRow(
+                    title: "Add ~/.local/bin to your PATH",
+                    detail: "Adds one line to \(edit.file.path.abbreviatedHome).",
+                    symbol: "text.append",
+                    identifier: "add-path"
+                ) {
+                    model.addToPath()
+                    Task { await model.readLinkReach() }
+                }
+            }
+        } else {
+            ValueRow(label: "Add to your shell", value: "export PATH=\"$HOME/.local/bin:$PATH\"")
         }
     }
 
@@ -223,6 +242,12 @@ struct ThisMacView: View {
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Ink.line))
             .disabled(model.progress != nil)
     }
+}
+
+/// Paths as people read them.
+private extension String {
+    /// A path with the home folder written as `~`.
+    var abbreviatedHome: String { (self as NSString).abbreviatingWithTildeInPath }
 }
 
 /// How a tone looks.

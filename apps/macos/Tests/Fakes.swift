@@ -14,6 +14,8 @@ final class FakeMac: MacPlatform {
     var helperError: Error?
     /// Runs when the administrator step is asked for.
     var onInstallHelper: () -> Void = {}
+    /// The login shell of the fake account.
+    var loginShell = "/bin/zsh"
     /// The PATH the fake login shell reports.
     var path: String?
 
@@ -31,7 +33,7 @@ final class FakeMac: MacPlatform {
     }
     func closeApprovalPage() {}
     func copy(_ text: String, secret: Bool) { calls.append(secret ? "copy-secret" : "copy \(text)") }
-    func loginShellPath() async -> String? { path }
+    func loginShellFacts() async -> ShellFacts? { path.map { ShellFacts(path: $0) } }
     func waitUntilVisible() async {}
 }
 

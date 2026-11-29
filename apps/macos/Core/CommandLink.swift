@@ -94,13 +94,15 @@ struct CommandLink {
                 return .found
             }
             let other = URL(fileURLWithPath: entry).appendingPathComponent("infraternal").path
-            if FileManager.default.isExecutableFile(atPath: other) { return .shadowed(other) }
+            if FileManager.default.isExecutableFile(atPath: other) {
+                // The same command by another name, such as the install folder that
+                // `infraternal up` adds, is what the link runs anyway.
+                let same = [installed, bundled].contains { $0.standardizedFileURL.path == other }
+                return same ? .found : .shadowed(other)
+            }
         }
         return .notOnPath
     }
-
-    /// The zsh line that adds the link's folder to new terminal windows.
-    static let pathLine = "export PATH=\"$HOME/.local/bin:$PATH\""
 }
 
 /// Why the link could not be made.

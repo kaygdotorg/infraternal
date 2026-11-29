@@ -458,13 +458,21 @@ func fakeShell(_ body: String) throws -> URL {
 
 await checks.asyncTest("the shell's PATH is read") {
     let shell = try fakeShell("echo noise from a startup file; printf '\\n__path__/a:/b\\n'")
-    checks.equal(await ShellPath.read(shell: shell.path, limit: .seconds(10)), "/a:/b")
+    checks.equal(await ShellPath.read(shell: shell.path, limit: .seconds(10))?.path, "/a:/b")
+}
+
+await checks.asyncTest("the shell's startup folders are read with its PATH") {
+    let shell = try fakeShell("printf '\\n__path__/a\\037/z\\037\\n'")
+    checks.equal(
+        await ShellPath.read(shell: shell.path, limit: .seconds(10)),
+        ShellFacts(path: "/a", zdotdir: "/z", xdgConfigHome: nil)
+    )
 }
 
 await checks.asyncTest("a child left holding the shell's output does not stall the probe") {
     let shell = try fakeShell("sleep 20 &\nprintf '\\n__path__/a\\n'")
     let started = Date()
-    checks.equal(await ShellPath.read(shell: shell.path, limit: .seconds(3)), "/a")
+    checks.equal(await ShellPath.read(shell: shell.path, limit: .seconds(3))?.path, "/a")
     checks.expect(Date().timeIntervalSince(started) < 8, "took \(Date().timeIntervalSince(started)) s")
 }
 
@@ -619,6 +627,106 @@ for (verb, fake) in [
         checks.equal(finishedAtReply, [true])
         await working.value
     }
+}
+
+func read(_ file: URL) -> String { (try? String(contentsOf: file, encoding: .utf8)) ?? "" }
+
+checks.test("each login shell has its own startup file and line") {
+    let home = try temporaryFolder()
+    let directory = "/Users/a b/.local/bin"
+    func edit(_ shell: String, _ facts: ShellFacts = ShellFacts(path: "")) -> PathEdit? {
+        PathEdit(shell: shell, facts: facts, home: home, directory: directory)
+    }
+    let zsh = edit("/bin/zsh")!
+    checks.equal(zsh.file, home.appendingPathComponent(".zshrc"))
+    checks.equal(zsh.line, "export PATH='/Users/a b/.local/bin':\"$PATH\"")
+    checks.equal(edit("/bin/zsh", ShellFacts(path: "", zdotdir: "/z"))!.file.path, "/z/.zshrc")
+    checks.equal(edit("/bin/zsh", ShellFacts(path: "", zdotdir: "relative"))!.file, zsh.file)
+    // bash: the first of its login files that exists, else .bash_profile.
+    checks.equal(edit("/opt/homebrew/bin/bash")!.file, home.appendingPathComponent(".bash_profile"))
+    try Data().write(to: home.appendingPathComponent(".profile"))
+    checks.equal(edit("/bin/bash")!.file, home.appendingPathComponent(".profile"))
+    try Data().write(to: home.appendingPathComponent(".bash_login"))
+    checks.equal(edit("/bin/bash")!.file, home.appendingPathComponent(".bash_login"))
+    let fish = edit("/usr/local/bin/fish")!
+    checks.equal(fish.file, home.appendingPathComponent(".config/fish/config.fish"))
+    checks.equal(fish.line, "set -gx PATH '/Users/a b/.local/bin' $PATH")
+    checks.equal(edit("/bin/fish", ShellFacts(path: "", xdgConfigHome: "/x"))!.file.path, "/x/fish/config.fish")
+    checks.expect(edit("/usr/local/bin/nu") == nil, "an unknown shell is never edited")
+    let quoted = PathEdit(shell: "/bin/zsh", facts: ShellFacts(path: ""), home: home, directory: "/o'k")!
+    checks.equal(quoted.line, #"export PATH='/o'\''k':"$PATH""#)
+}
+
+checks.test("the added line goes back out, and nothing else does") {
+    let home = try temporaryFolder()
+    // A dotfile kept elsewhere and linked into place, with no final newline.
+    let kept = home.appendingPathComponent("dotfiles")
+    try FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
+    let real = kept.appendingPathComponent("zshrc")
+    try Data("alias a=b".utf8).write(to: real)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: real.path)
+    let file = home.appendingPathComponent(".zshrc")
+    try FileManager.default.createSymbolicLink(atPath: file.path, withDestinationPath: real.path)
+    let edit = PathEdit(shell: "/bin/zsh", facts: ShellFacts(path: ""), home: home, directory: "/d")!
+    checks.equal(try edit.add(), true)
+    checks.equal(read(real), "alias a=b\n" + edit.line + "\n")
+    checks.equal(try edit.add(), false)
+    try Data((read(real) + "export KEEP=1\n").utf8).write(to: real)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: real.path)
+    try PathEdit.remove(line: edit.line, from: file)
+    checks.equal(read(real), "alias a=b\nexport KEEP=1\n")
+    checks.equal(try FileManager.default.destinationOfSymbolicLink(atPath: file.path), real.path)
+    let mode = try FileManager.default.attributesOfItem(atPath: real.path)[.posixPermissions] as? Int
+    checks.equal(mode, 0o600)
+}
+
+await checks.asyncTest("the app edits the login shell's file and undoes its own line on uninstall") {
+    let command = try FakeCommand("""
+    if [ "$1" = uninstall ]; then echo '{"ok":true,"message":"Removed."}'; else echo '\(statusLine())'; fi
+    """)
+    let mac = FakeMac(home: command.folder)
+    mac.loginShell = "/opt/homebrew/bin/fish"
+    mac.path = "/usr/bin:/bin"
+    let app = model(command, mac)
+    await app.addCommandLink()
+    checks.equal(app.linkReach, .notOnPath)
+    checks.equal(app.pathEdit?.file.lastPathComponent, "config.fish")
+    app.addToPath()
+    let config = command.folder.appendingPathComponent(".config/fish/config.fish")
+    checks.expect(read(config).hasPrefix("set -gx PATH '"), read(config))
+    checks.equal(app.addedPathFile, config)
+    await app.uninstall()
+    checks.equal(read(config), "")
+    checks.equal(app.addedPathFile, nil)
+}
+
+await checks.asyncTest("a line that was there before stays after uninstall") {
+    let command = try FakeCommand("""
+    if [ "$1" = uninstall ]; then echo '{"ok":true,"message":"Removed."}'; else echo '\(statusLine())'; fi
+    """)
+    let mac = FakeMac(home: command.folder)
+    mac.path = "/usr/bin"
+    let app = model(command, mac)
+    await app.addCommandLink()
+    let mine = app.pathEdit!.line + "\n"
+    try Data(mine.utf8).write(to: app.pathEdit!.file)
+    app.addToPath()
+    checks.equal(app.addedPathFile, nil)
+    await app.uninstall()
+    checks.equal(read(command.folder.appendingPathComponent(".zshrc")), mine)
+}
+
+checks.test("a PATH that already runs the same command counts as found") {
+    let home = try temporaryFolder()
+    let link = CommandLink(home: home, bundled: home.appendingPathComponent("bundled"))
+    try FileManager.default.createDirectory(
+        at: link.installed.deletingLastPathComponent(), withIntermediateDirectories: true
+    )
+    try Data("#!/bin/sh\n".utf8).write(to: link.installed)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: link.installed.path)
+    try link.create()
+    // `infraternal up` puts the install folder itself on the PATH.
+    checks.equal(link.reach(path: link.installed.deletingLastPathComponent().path), .found)
 }
 
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")

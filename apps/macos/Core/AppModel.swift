@@ -61,6 +61,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var linkState: CommandLink.State = .absent
     /// Whether the person's shell would find the link.
     @Published private(set) var linkReach: CommandLink.Reach?
+    /// The line that would put the link's folder on the login shell's PATH; `nil`
+    /// until the shell was asked, or for a shell the app does not edit.
+    @Published private(set) var pathEdit: PathEdit?
+    /// The startup file the app added its PATH line to.
+    @Published private(set) var addedPathFile: URL?
 
     /// The command inside this app, the one binary the app and Terminal share.
     let command: URL
@@ -82,6 +87,10 @@ final class AppModel: ObservableObject {
         static let server = "server"
         /// Whether the person chose Not now.
         static let skipped = "setupSkipped"
+        /// The startup file the app added its PATH line to.
+        static let pathFile = "pathEditFile"
+        /// The line the app added.
+        static let pathLine = "pathEditLine"
         /// The name this app gave the host.
         static func name(_ host: String) -> String { "name." + host }
     }
@@ -92,6 +101,7 @@ final class AppModel: ObservableObject {
         self.platform = platform
         self.command = command
         self.defaults = defaults
+        addedPathFile = defaults.string(forKey: Key.pathFile).map { URL(fileURLWithPath: $0) }
     }
 
     /// The command link for this account.
@@ -379,11 +389,13 @@ final class AppModel: ObservableObject {
             return
         }
         try? link.removeIfOurs()
+        let removedLine = removeAddedPathLine()
         if let host { defaults.removeObject(forKey: Key.name(host)) }
         defaults.set(false, forKey: Key.skipped)
         // Every follow-up and note is shown as the command wrote it, so a command
         // to run or a line to remove is never lost.
         afterUninstall = ["infraternal was removed from this Mac."]
+            + (removedLine.map { [$0] } ?? [])
             + (answer.next ?? [])
             + (answer.data?.remaining ?? [])
             + (answer.data?.notes ?? [])
@@ -411,14 +423,51 @@ final class AppModel: ObservableObject {
         } catch {
             message = error.localizedDescription
         }
+        _ = removeAddedPathLine()
         linkState = link.state()
         linkReach = nil
+    }
+
+    /// Puts the link's folder on the login shell's PATH, and remembers the line.
+    func addToPath() {
+        guard let edit = pathEdit else { return }
+        message = nil
+        do {
+            if try edit.add() {
+                defaults.set(edit.file.path, forKey: Key.pathFile)
+                defaults.set(edit.line, forKey: Key.pathLine)
+                addedPathFile = edit.file
+            }
+        } catch {
+            message = "Couldn't change \(edit.file.path). Add the line to it yourself."
+        }
+        objectWillChange.send()
+    }
+
+    /// Takes out the PATH line the app added, if it added one. Returns the sentence
+    /// that says what happened.
+    private func removeAddedPathLine() -> String? {
+        guard let file = addedPathFile, let line = defaults.string(forKey: Key.pathLine) else { return nil }
+        do {
+            try PathEdit.remove(line: line, from: file)
+        } catch {
+            return "Couldn't change \(file.path). Remove this line yourself: \(line)"
+        }
+        defaults.removeObject(forKey: Key.pathFile)
+        defaults.removeObject(forKey: Key.pathLine)
+        addedPathFile = nil
+        return "Removed the PATH line this app added to \(file.path)."
     }
 
     /// Asks the person's login shell for its PATH and checks it reaches the link.
     func readLinkReach() async {
         guard case .ours = linkState else { return }
-        if let path = await platform.loginShellPath() { linkReach = link.reach(path: path) }
+        let facts = await platform.loginShellFacts()
+        if let facts { linkReach = link.reach(path: facts.path) }
+        pathEdit = PathEdit(
+            shell: platform.loginShell, facts: facts ?? ShellFacts(path: ""), home: platform.home,
+            directory: link.directory.path
+        )
     }
 
     /// Runs the administrator step the command asked for, then lets it go on. A

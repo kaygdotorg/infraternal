@@ -132,10 +132,14 @@ final class MacSystem: MacPlatform {
     /// Copies text for the person.
     func copy(_ text: String, secret: Bool) { Platform.copy(text, secret: secret) }
 
-    /// The PATH of a new terminal window, when the login shell can be asked.
-    func loginShellPath() async -> String? {
-        await ShellPath.read(shell: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
+    /// The login shell: `SHELL` as `infraternal up` reads it, else the account's record.
+    var loginShell: String {
+        if let shell = ProcessInfo.processInfo.environment["SHELL"], !shell.isEmpty { return shell }
+        return getpwuid(getuid()).flatMap { String(validatingUTF8: $0.pointee.pw_shell) } ?? ""
     }
+
+    /// What a new terminal window would have, when the login shell can be asked.
+    func loginShellFacts() async -> ShellFacts? { await ShellPath.read(shell: loginShell) }
 
     /// Waits until a window of the app can be seen.
     func waitUntilVisible() async { await Visibility.waitUntilVisible() }
