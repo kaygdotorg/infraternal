@@ -479,6 +479,40 @@ func aPathChangeDuringOpenDiscardsTheConnection() async {
     _ = await running.value
 }
 
+/// A path that cannot carry a connection.
+let offline = Underlay(isUsable: false, interface: nil)
+
+/// While no path is usable the keeper opens nothing, and a usable one reconnects
+/// at once (J1400 P2-3).
+func anOfflineDeviceDoesNotReconnect() async {
+    let fixture = KeeperFixture(retryUnit: .milliseconds(20)) { _, _ in
+        throw URLError(.cannotConnectToHost)
+    }
+    fixture.keeper.pathChanged(to: wifi)
+    let running = fixture.start()
+    fixture.keeper.pathChanged(to: offline)
+    fixture.first.close()
+    // sleep: several backoff steps long, so an offline attempt would show.
+    try? await Task.sleep(for: .milliseconds(300))
+    report.expect(fixture.opens.value == 0, "\(fixture.opens.value) attempts while offline")
+    fixture.keeper.pathChanged(to: wifi)
+    report.expect(await eventually { fixture.opens.value >= 1 }, "the usable path did not reconnect")
+    running.cancel()
+    _ = await running.value
+}
+
+/// Access that ends while the device is offline is still noticed.
+func anOfflineDeviceStillNoticesThatItsAccessEnded() async {
+    let fixture = KeeperFixture(retryUnit: .milliseconds(1)) { _, _ in
+        throw URLError(.cannotConnectToHost)
+    }
+    fixture.keeper.pathChanged(to: offline)
+    let running = fixture.start()
+    fixture.first.close()
+    fixture.enrolment.retired.update { $0 = true }
+    report.expect(await running.value, "the keeper did not ask for retirement")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -489,6 +523,8 @@ let tests: [(String, () async -> Void)] = [
     ("a stale enrolment cannot cancel the tunnel", aStaleEnrolmentCannotCancelTheTunnel),
     ("the app recognises tunnel reasons", theAppRecognisesTunnelReasons),
     ("a stale reason is not shown", aStaleReasonIsNotShown),
+    ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
+    ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),
     ("a refused write is retried", aRefusedWriteIsRetried),
     ("a lasting refusal is reported", aLastingRefusalIsReported),
     ("a stopped pump reports no refusal", aStoppedPumpReportsNoRefusal),

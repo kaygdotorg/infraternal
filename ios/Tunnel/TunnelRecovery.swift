@@ -35,8 +35,12 @@ struct Underlay: Equatable {
 /// The wait between reconnect attempts: none after a success, then 1, 2, 4 and 8 units.
 ///
 /// A network change starts the sequence over and ends a wait in progress, because
-/// failures on the previous path say nothing about the new one.
+/// failures on the previous path say nothing about the new one. While no path is
+/// usable there is nothing to try, so the wait is long and only a change ends it
+/// early.
 final class ReconnectBackoff: @unchecked Sendable {
+    /// Units between looks at the enrolment while offline.
+    private static let offlineUnits = 30
     /// Length of one step. The provider uses a second.
     private let unit: Duration
     /// Protects everything below.
@@ -47,16 +51,19 @@ final class ReconnectBackoff: @unchecked Sendable {
     private var path = 0
     /// The wait in progress, which a network change ends.
     private var sleeper: Task<Void, Never>?
+    /// Whether the last observed path cannot carry a connection.
+    private var offline = false
 
     /// Starts with no wait.
     init(unit: Duration) { self.unit = unit }
 
     /// Waits before the next attempt. Returns early on a network change or if the
-    /// calling task is cancelled.
+    /// calling task is cancelled. Check `isOffline` before attempting.
     func pause() async {
         let wait: Task<Void, Never>? = lock.withLock {
-            guard steps > 0 else { return nil }
-            let length = unit * steps
+            let units = offline ? Self.offlineUnits : steps
+            guard units > 0 else { return nil }
+            let length = unit * units
             let task = Task<Void, Never> { try? await Task.sleep(for: length) }
             sleeper = task
             return task
@@ -67,6 +74,12 @@ final class ReconnectBackoff: @unchecked Sendable {
             wait?.cancel()
         }
     }
+
+    /// Whether an attempt now could not reach anything.
+    var isOffline: Bool { lock.withLock { offline } }
+
+    /// Holds attempts back until `reset` reports a usable path.
+    func suspend() { lock.withLock { offline = true } }
 
     /// Marks the start of an attempt. Pass the result to `failed` or `moved`.
     func begin() -> Int { lock.withLock { path } }
@@ -86,6 +99,7 @@ final class ReconnectBackoff: @unchecked Sendable {
         lock.withLock {
             path += 1
             steps = 0
+            offline = false
             sleeper?.cancel()
             sleeper = nil
         }
@@ -140,6 +154,7 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
             while !Task.isCancelled && !enrolment.isRetired() {
                 await backoff.pause()
                 if Task.isCancelled || enrolment.isRetired() { break }
+                if backoff.isOffline { continue }
                 let attempt = backoff.begin()
                 do {
                     let replacement = try open()
@@ -176,12 +191,17 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
     }
 
     /// When the preferred interface changes or becomes usable again, closes the
-    /// connection and lets its replacement start at once.
+    /// connection and lets its replacement start at once. Without a usable path,
+    /// replacements wait.
     func pathChanged(to path: Underlay) {
         let stale: Connection? = lock.withLock {
             let old = previous
             previous = path
-            guard path.isUsable, let old, old != path else { return nil }
+            guard path.isUsable else {
+                backoff.suspend()
+                return nil
+            }
+            guard let old, old != path else { return nil }
             backoff.reset()
             return current
         }
