@@ -50,7 +50,7 @@ The Apache-2.0 and BSD-3-Clause code can be used with AGPLv3 under their notice
 terms. For a first slice, prefer an external Linux engine that the operator
 installs, or the macOS system framework, and keep engine APIs out of the wire
 protocol. Review distribution terms for the exact binaries, firmware, kernel and
-guest images before shipping. D277 keeps Enterprise independent of the AGPL core.
+guest images before shipping. D277 keeps the AGPL core able to build and run without Enterprise.
 [GNU licence list](https://www.gnu.org/licenses/license-list.html) ·
 [AGPL definitions and system libraries](https://www.gnu.org/licenses/agpl-3.0.html#section1)
 
