@@ -123,6 +123,20 @@ pub const CORE_API_ACTIONS: &[ActionDef] = &[
         api_scope: Some("sessions:read"),
         fresh_passkey: false,
     },
+    ActionDef {
+        id: "people.list",
+        summary: "List people and open invites.",
+        instructions: &["Read the People roster as the owner or an admin."],
+        input: SchemaRef("Empty"),
+        output: SchemaRef("people.list"),
+        permission: Permission::One("authenticated"),
+        effect: Effect::Read,
+        target: Target::Global,
+        dry_run: DryRun::Unsupported,
+        opens: None,
+        api_scope: Some("people:read"),
+        fresh_passkey: false,
+    },
 ];
 /// Read visibility may follow any management action without introducing a view-only role [187].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

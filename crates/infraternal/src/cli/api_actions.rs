@@ -183,7 +183,7 @@ fn command_input(
     matches: &ArgMatches,
 ) -> Result<Value, ActionFailure> {
     match action.id {
-        "server.status" | "sessions.list" => Ok(json!({})),
+        "server.status" | "sessions.list" | "people.list" => Ok(json!({})),
         "remote.host.list" => Ok(json!({
             "after": matches.get_one::<String>("after").cloned(),
         })),
@@ -773,6 +773,7 @@ fn success_message(action_id: &str) -> &'static str {
         "server.status" => "The server status was read.",
         "remote.host.list" => "The server host list was read.",
         "sessions.list" => "The server session list was read.",
+        "people.list" => "People and open invites.",
         "remote.host.remove" => "The host was removed.",
         "remote.host.forget" => "The host was forgotten here.",
         "ssh.start" => "Host setup completed.",

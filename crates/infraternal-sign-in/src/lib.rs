@@ -32,7 +32,12 @@ use zeroize::Zeroizing;
 /// The scopes every sign-in asks for.
 pub const SCOPES: [&str; 3] = ["hosts:read", "sessions:read", "status:read"];
 /// Scopes a caller may add on top of [`SCOPES`] when it asks explicitly.
-pub const ADDITIONAL_SCOPES: [&str; 3] = ["hosts:write", "terminal:connect", "actions:dry-run"];
+pub const ADDITIONAL_SCOPES: [&str; 4] = [
+    "hosts:write",
+    "terminal:connect",
+    "actions:dry-run",
+    "people:read",
+];
 /// How long the server keeps one approval, in seconds (the server's `APPROVAL_LIFETIME`).
 pub const APPROVAL_LIFETIME_SECONDS: u64 = 10 * 60;
 /// Length of a server-made poll token or API key (43 base64url characters, 256 bits).

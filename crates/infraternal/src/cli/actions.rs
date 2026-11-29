@@ -384,6 +384,11 @@ fn hosted_server_actions() -> Vec<ActionDefinition> {
             &["sessions", "list"],
             JsonSchema::empty_object(),
         ),
+        hosted_action(
+            infraternal_plugin_api::CORE_API_ACTIONS[2],
+            &["people"],
+            JsonSchema::empty_object(),
+        ),
     ]
 }
 

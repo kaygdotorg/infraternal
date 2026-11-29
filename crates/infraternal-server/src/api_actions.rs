@@ -966,6 +966,19 @@ async fn run_action(
         "sessions.list" if !action.fresh_passkey => session_list(api, &identity.person_id)
             .await
             .map(|value| (value, true)),
+        "people.list" => api
+            .guard
+            .auth
+            .people_list_for_key(&identity.person_id, now)
+            .await
+            .map(|value| (Json(value), true))
+            .map_err(|error| {
+                if matches!(error, crate::auth::Error::Denied) {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
         "remote.host.remove" if !action.fresh_passkey => {
             remove_host(api, &identity, &input, now, audit_id).await
         }
