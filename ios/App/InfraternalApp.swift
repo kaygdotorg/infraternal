@@ -150,9 +150,12 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
 
     /// Runs the complete approval and device-link exchange.
     private func runJoin(deviceName: String) async {
+        // A tunnel started only for this join is stopped again if the join fails.
+        var startedHere: NETunnelProviderSession?
         do {
             let origin = try serverOrigin(input: server)
-            let tunnel = try await startExtension(deviceName: deviceName)
+            let (tunnel, wasRunning) = try await startExtension(deviceName: deviceName)
+            if !wasRunning { startedHere = tunnel }
             let facts = try await sendProviderMessage(tunnel, command: "enrolment")
             if let bytes = try? await sendProviderMessage(tunnel, command: "memory"),
                let reading = try? JSONDecoder().decode(JoinResult.self, from: bytes),
@@ -164,7 +167,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             let started = try await send(join.startRequest())
             let approval = try join.onStart(reply: started)
             status = "Waiting for approval"
-            detail = "Approve this device in the server's passkey sheet."
+            detail = "Approve this device in the sign-in sheet. The VPN connects after the approval."
             try openApprovalPage(approval.approvalUrl)
 
             let clock = ContinuousClock()
@@ -202,6 +205,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         } catch {
             authSession?.cancel()
             authSession = nil
+            startedHere?.stopVPNTunnel()
             if Task.isCancelled {
                 status = "Not joined"
                 detail = "The Simulator tunnel has stopped."
@@ -261,7 +265,9 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     }
 
     /// Creates and starts the Packet Tunnel provider with no included routes.
-    private func startExtension(deviceName: String) async throws -> NETunnelProviderSession {
+    private func startExtension(
+        deviceName: String
+    ) async throws -> (session: NETunnelProviderSession, wasRunning: Bool) {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
         let manager = managers.first(where: { $0.localizedDescription == "Infraternal Simulator" })
             ?? NETunnelProviderManager()
@@ -282,20 +288,23 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         guard let session = manager.connection as? NETunnelProviderSession else {
             throw JoinFlowError.extensionUnavailable
         }
+        let wasRunning = session.status == .connected
         try session.startVPNTunnel(options: nil)
         self.manager = manager
         try await waitUntilConnected(session)
-        return session
+        return (session, wasRunning)
     }
 
-    /// Waits for the extension process to finish its Network Extension handshake.
+    /// Waits quietly, for up to a minute, for the extension to be running. The
+    /// extension holds this device's new key while the join waits for approval.
     private func waitUntilConnected(_ session: NETunnelProviderSession) async throws {
-        for _ in 0..<100 {
-            if session.status == .connected { return }
-            if session.status == .invalid || session.status == .disconnected {
-                throw JoinFlowError.extensionUnavailable
+        var start = TunnelStart()
+        for _ in 0..<300 {
+            switch start.observe(TunnelStart.Status(session.status)) {
+            case .up: return
+            case .failed: throw JoinFlowError.extensionUnavailable
+            case .waiting: try await Task.sleep(for: .milliseconds(200))
             }
-            try await Task.sleep(for: .milliseconds(200))
         }
         throw JoinFlowError.extensionUnavailable
     }
@@ -421,6 +430,22 @@ private enum JoinFlowError: Error, CustomStringConvertible {
         case .badURL: "The server returned an invalid request URL."
         case .badResponse: "The server or extension returned an invalid response."
         case let .provider(reason): "The extension could not finish the device join: \(reason)"
+        }
+    }
+}
+
+/// Reads the system's tunnel status into the app's own, which tests can drive.
+private extension TunnelStart.Status {
+    /// An unknown future status counts as invalid.
+    init(_ status: NEVPNStatus) {
+        switch status {
+        case .disconnected: self = .disconnected
+        case .connecting: self = .connecting
+        case .connected: self = .connected
+        case .reasserting: self = .reasserting
+        case .disconnecting: self = .disconnecting
+        case .invalid: self = .invalid
+        @unknown default: self = .invalid
         }
     }
 }

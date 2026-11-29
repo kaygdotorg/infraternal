@@ -755,6 +755,25 @@ func aHalfOpenSocketIsCutOff() async {
     bridge.close()
 }
 
+/// The verdicts for a run of statuses.
+func verdicts(_ statuses: [TunnelStart.Status]) -> [TunnelStart.Verdict] {
+    var start = TunnelStart()
+    return statuses.map { start.observe($0) }
+}
+
+/// The moment of "disconnected" just after a start is accepted is not a failure,
+/// so the app keeps waiting for approval instead of reporting one.
+func aStartNotYetBegunIsNotAFailure() async {
+    let seen = verdicts([.disconnected, .invalid, .disconnected, .connecting, .connected])
+    report.expect(seen == [.waiting, .waiting, .waiting, .waiting, .up], "verdicts \(seen)")
+}
+
+/// A start that began and fell back has failed.
+func aStartThatFallsBackHasFailed() async {
+    let seen = verdicts([.connecting, .disconnecting, .disconnected])
+    report.expect(seen == [.waiting, .waiting, .failed], "verdicts \(seen)")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -771,6 +790,8 @@ let tests: [(String, () async -> Void)] = [
     ("losing the network during open discards the connection", losingTheNetworkDuringOpenDiscardsTheConnection),
     ("a slow call does not lose the final message", aSlowCallDoesNotLoseTheFinalMessage),
     ("a half-open socket is cut off", aHalfOpenSocketIsCutOff),
+    ("a start not yet begun is not a failure", aStartNotYetBegunIsNotAFailure),
+    ("a start that falls back has failed", aStartThatFallsBackHasFailed),
     ("an unanswered clear asks for a reset", anUnansweredClearAsksForAReset),
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
     ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),

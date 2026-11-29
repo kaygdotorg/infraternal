@@ -17,6 +17,7 @@
 		A10000000000000000000009 /* TunnelRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000E /* TunnelRecovery.swift */; };
 		A1000000000000000000000A /* TunnelEnd.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000F /* TunnelEnd.swift */; };
 		A1000000000000000000000B /* TunnelEnd.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000F /* TunnelEnd.swift */; };
+		A1000000000000000000000E /* TunnelStart.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000012 /* TunnelStart.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -43,6 +44,7 @@
 		A2000000000000000000000D /* DeviceIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceIdentity.swift; sourceTree = "<group>"; };
 		A2000000000000000000000E /* TunnelRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelRecovery.swift; sourceTree = "<group>"; };
 		A2000000000000000000000F /* TunnelEnd.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelEnd.swift; sourceTree = "<group>"; };
+		A20000000000000000000012 /* TunnelStart.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelStart.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -58,7 +60,7 @@
 		A80000000000000000000005 /* Products */ = {isa = PBXGroup; children = (A2000000000000000000000C /* Infraternal.app */, A20000000000000000000007 /* InfraternalTunnel.appex */, ); name = Products; sourceTree = "<group>"; };
 		A80000000000000000000006 /* Generated client bindings */ = {isa = PBXGroup; children = (A20000000000000000000002 /* ClientBindings.swift */, ); path = ../Generated/Client; sourceTree = "<group>"; };
 		A80000000000000000000007 /* Generated tunnel bindings */ = {isa = PBXGroup; children = (A20000000000000000000004 /* TunnelBindings.swift */, ); path = ../Generated/Tunnel; sourceTree = "<group>"; };
-		A80000000000000000000008 /* Shared */ = {isa = PBXGroup; children = (A2000000000000000000000F /* TunnelEnd.swift */, ); path = Shared; sourceTree = "<group>"; };
+		A80000000000000000000008 /* Shared */ = {isa = PBXGroup; children = (A2000000000000000000000F /* TunnelEnd.swift */, A20000000000000000000012 /* TunnelStart.swift */, ); path = Shared; sourceTree = "<group>"; };
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -76,7 +78,7 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		AA000000000000000000001 /* App Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000001 /* InfraternalApp.swift in Sources */, A10000000000000000000002 /* ClientBindings.swift in Sources */, A1000000000000000000000B /* TunnelEnd.swift in Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
+		AA000000000000000000001 /* App Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000001 /* InfraternalApp.swift in Sources */, A10000000000000000000002 /* ClientBindings.swift in Sources */, A1000000000000000000000B /* TunnelEnd.swift in Sources */, A1000000000000000000000E /* TunnelStart.swift in Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
 		AA000000000000000000002 /* Tunnel Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000003 /* PacketTunnelProvider.swift in Sources */, A10000000000000000000004 /* TunnelBindings.swift in Sources */, A10000000000000000000008 /* DeviceIdentity.swift in Sources */, A10000000000000000000009 /* TunnelRecovery.swift in Sources */, A1000000000000000000000A /* TunnelEnd.swift in Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
