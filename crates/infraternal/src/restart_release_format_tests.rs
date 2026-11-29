@@ -64,10 +64,7 @@ impl Bundle {
             let entry = entry.unwrap();
             std::fs::copy(entry.path(), notices.join(entry.file_name())).unwrap();
         }
-        Self {
-            directory,
-            root,
-        }
+        Self { directory, root }
     }
 
     /// Signs the bundle with the signer Worker; returns the line that trusts its throwaway key.
