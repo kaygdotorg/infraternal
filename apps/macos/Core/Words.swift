@@ -38,7 +38,8 @@ enum Words {
             return "The server accepted this Mac, but its service didn't start here. Try again. "
                 + "Remove an extra entry for this Mac on the server if one appears."
         case "cancelled":
-            return "Setup was cancelled. Nothing was installed."
+            // An approved mesh helper stays for a retry, so say only what is true.
+            return "Setup was cancelled. This Mac didn't join."
         case "local_state":
             return "Couldn't read or write infraternal's files." + suffix(detail)
         case "bundle":

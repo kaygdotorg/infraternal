@@ -76,7 +76,8 @@ struct ThisMacView: View {
             if let address = status.mesh?.address { ValueRow(label: "Mesh address", value: address) }
             if let mesh = status.mesh {
                 FactRow(label: "Peers", value: "\(mesh.answering) of \(mesh.peers) answering")
-                if mesh.relayed > 0 { FactRow(label: "Relay", value: "\(mesh.relayed) through a relay") }
+                // Always present, so the rows below never move when a relay starts or stops.
+                FactRow(label: "Relay", value: mesh.relayed == 0 ? "Not in use" : "\(mesh.relayed) through a relay")
             }
             if status.localNetwork == "denied" {
                 ActionRow(
@@ -341,9 +342,13 @@ private struct Confirmation: View {
                 .accessibilityIdentifier("confirm-remove")
             }
             .buttonStyle(.borderless)
+            // No ring appears on its own; Escape still keeps.
+            .focusEffectDisabled()
         }
         .padding(16)
         .frame(width: 300)
+        // Solid: the rows behind a translucent card made its text hard to read.
+        .presentationBackground(Ink.card)
     }
 }
 
