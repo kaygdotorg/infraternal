@@ -481,6 +481,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard meshSession === mesh, packetPump == nil, let endpoint = try? mesh.packetFlow() else {
             return
         }
+        do {
+            try mesh.startRelay(platform: PlatformRelayWebSocket(session: httpSession))
+        } catch {
+            logger.error("The relay worker could not start.")
+        }
         packetPump = PacketPump(system: packetFlow, endpoint: endpoint, refused: { [weak self, weak mesh] in
             guard let mesh else { return }
             self?.retireMesh(mesh, because: .packetsRefused)
@@ -733,6 +738,33 @@ private final class HTTPSDeviceControl: ControlConnection {
     /// Cancel both ciphertext pumps and close their transports.
     func close() { bridge.close() }
 }
+
+/// Opens the enrolled relay route with the system's HTTPS trust.
+private final class PlatformRelayWebSocket: DeviceRelayWebSocket, @unchecked Sendable {
+    /// The provider's HTTPS session, with its existing trust and cookie policy.
+    private let session: URLSession
+
+    /// Use the same session as the device control carrier.
+    init(session: URLSession) { self.session = session }
+
+    /// Start a bounded byte pump for one dial. Rust owns the inner TLS session.
+    func open(carrier: RelayHttpsCarrier) throws {
+        guard let address = URL(string: carrier.websocketUrl()) else {
+            throw TunnelError.Network
+        }
+        let socket = session.webSocketTask(with: address)
+        socket.maximumMessageSize = 64 * 1024
+        socket.resume()
+        Task {
+            let bridge = CiphertextBridge(socket: socket, carrier: carrier)
+            await carrier.waitForEnd()
+            bridge.close()
+        }
+    }
+}
+
+/// The Rust relay TLS stream uses the same platform pump as the control stream.
+extension RelayHttpsCarrier: CiphertextCarrier {}
 
 /// The platform WebSocket is the bridge's transport.
 extension URLSessionWebSocketTask: MessageSocket {

@@ -2718,6 +2718,7 @@ dependencies = [
  "infraternal-link",
  "infraternal-mesh-node",
  "infraternal-plugin-api",
+ "infraternal-plugin-relay",
  "infraternal-protocol",
  "openssl",
  "quinn",

@@ -29,6 +29,10 @@ tokio = { version = "1", default-features = false, features = ["rt", "net", "tim
 uniffi.workspace = true
 uuid.workspace = true
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+infraternal-mesh-node = { version = "0.1.0", path = "../infraternal-mesh-node", features = ["relay"] }
+infraternal-plugin-relay = { version = "0.1.0", path = "../plugins/relay", features = ["client-runtime"] }
+
 [lints]
 workspace = true
 

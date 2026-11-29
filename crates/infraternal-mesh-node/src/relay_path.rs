@@ -949,8 +949,7 @@ struct Shared {
     /// Which peer each pair token belongs to, for every relay (tokens differ per relay).
     by_token: RwLock<HashMap<Token, HostId>>,
     wg_port: u16,
-    endpoint: quinn::Endpoint,
-    config: ClientConfigSource,
+    quic: Option<QuicDial>,
     fallback: Option<TcpFallback>,
     relays: Vec<RelaySpec>,
     /// For an extra TCP slot, the index of its QUIC sibling among the listed relays.
@@ -970,6 +969,12 @@ struct Shared {
 
 /// Builds a fresh client identity for each relay connection attempt.
 type ClientConfigSource = Arc<dyn Fn() -> io::Result<quinn::ClientConfig> + Send + Sync>;
+
+/// The UDP socket and fresh client identity used by the desktop's QUIC dials.
+struct QuicDial {
+    endpoint: quinn::Endpoint,
+    config: ClientConfigSource,
+}
 
 /// The HTTPS fallback uses the enrolled origin and reads the current host leaf on every dial.
 pub struct TcpFallback {
@@ -1157,6 +1162,49 @@ impl RelayPaths {
         fallback: Option<TcpFallback>,
         events: mpsc::Sender<Event>,
     ) -> io::Result<Self> {
+        // Check the current leaf before installing paths. Later attempts refresh it.
+        let _ = config()?;
+        let quic = QuicDial {
+            endpoint: quinn::Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into())?,
+            config: Arc::new(config),
+        };
+        Ok(Self::spawn(
+            secret,
+            wg_port,
+            relays,
+            Some(quic),
+            fallback,
+            events,
+        ))
+    }
+
+    /// Start one HTTPS relay on the enrolled origin without opening a relay UDP socket.
+    /// The caller runs this on a Tokio runtime with timers and I/O.
+    #[must_use]
+    pub fn start_stream(
+        secret: PairSecret,
+        wg_port: u16,
+        name: String,
+        carrier: TcpFallback,
+        events: mpsc::Sender<Event>,
+    ) -> Self {
+        let relays = vec![RelaySpec {
+            address: None,
+            websocket: true,
+            name,
+        }];
+        Self::spawn(secret, wg_port, relays, None, Some(carrier), events)
+    }
+
+    /// Start the configured paths and create a standby slot for dual-carrier relays.
+    fn spawn(
+        secret: PairSecret,
+        wg_port: u16,
+        relays: Vec<RelaySpec>,
+        quic: Option<QuicDial>,
+        fallback: Option<TcpFallback>,
+        events: mpsc::Sender<Event>,
+    ) -> Self {
         let mut relays = relays;
         let mut standby_for = vec![None; relays.len()];
         if fallback.is_some() {
@@ -1175,17 +1223,12 @@ impl RelayPaths {
                 }
             }
         }
-        let config: ClientConfigSource = Arc::new(config);
-        // Catch a bad current leaf before installing paths; later calls refresh it after renewal.
-        let _ = config()?;
-        let endpoint = quinn::Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into())?;
         let shared = Arc::new(Shared {
             local: secret.public(),
             secret,
             by_token: RwLock::new(HashMap::new()),
             wg_port,
-            endpoint,
-            config,
+            quic,
             fallback,
             standby_for: standby_for.into(),
             live: relays.iter().map(|_| RwLock::new(None)).collect(),
@@ -1200,13 +1243,13 @@ impl RelayPaths {
         let drivers = (0..shared.relays.len())
             .map(|index| tokio::spawn(drive(shared.clone(), index)))
             .collect();
-        Ok(Self {
+        Self {
             shared,
             drivers,
             shims: Mutex::new(HashMap::new()),
             add_peer_lock: tokio::sync::Mutex::new(()),
             stopped: AtomicBool::new(false),
-        })
+        }
     }
 
     /// Relay `peer`: bind its shim socket and ask the live relays for a link. The data
@@ -1602,11 +1645,11 @@ impl RelayPaths {
                 live.client.close();
             }
         }
-        self.shared
-            .endpoint
-            .close(quinn::VarInt::from_u32(0), b"relay paths stopped");
-        let _ =
-            tokio::time::timeout(Duration::from_secs(1), self.shared.endpoint.wait_idle()).await;
+        if let Some(quic) = &self.shared.quic {
+            quic.endpoint
+                .close(quinn::VarInt::from_u32(0), b"relay paths stopped");
+            let _ = tokio::time::timeout(Duration::from_secs(1), quic.endpoint.wait_idle()).await;
+        }
     }
 }
 
@@ -2496,7 +2539,8 @@ async fn connect(
     let fallback = shared.fallback.as_ref().filter(|_| spec.websocket);
     if try_udp
         && let Some(address) = spec.address
-        && let Ok(config) = (shared.config)()
+        && let Some(quic) = &shared.quic
+        && let Ok(config) = (quic.config)()
     {
         let deadline = if fallback.is_some() {
             deadline.min(CONNECT_BEFORE_TCP)
@@ -2504,7 +2548,7 @@ async fn connect(
             deadline
         };
         if let Ok((client, notices)) =
-            Client::connect(&shared.endpoint, config, address, &spec.name, deadline).await
+            Client::connect(&quic.endpoint, config, address, &spec.name, deadline).await
         {
             return Some((
                 Session::Quic(Box::new(client)),
@@ -3574,8 +3618,10 @@ mod review_j375_tests {
             secret,
             by_token: RwLock::default(),
             wg_port: 0,
-            endpoint,
-            config: Arc::new(move || Ok(client_config.clone())),
+            quic: Some(QuicDial {
+                endpoint,
+                config: Arc::new(move || Ok(client_config.clone())),
+            }),
             fallback: None,
             standby_for: Arc::from([]),
             relays: vec![],

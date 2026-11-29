@@ -52,6 +52,23 @@ impl ProviderStore {
         write_json(&root.join("relays.json"), relays)
     }
 
+    /// Restore the client relay list under the same lease as the node snapshot.
+    /// # Errors
+    /// Reports an unreadable list or rejects a list carrying server-role material.
+    pub fn load_relays(root: &Path) -> io::Result<Option<crate::relay_list::RelayList>> {
+        let relays: Option<crate::relay_list::RelayList> = read_json(
+            &root.join("relays.json"),
+            infraternal_plugin_api::MAX_ACTION_BYTES as u64,
+        )?;
+        if relays
+            .as_ref()
+            .is_some_and(|list| list.serve.is_some() || !list.valid())
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(relays)
+    }
+
     /// Resolve the accepted configuration beside the owner-only key and its journal.
     #[must_use]
     pub fn snapshot(root: &Path) -> PathBuf {

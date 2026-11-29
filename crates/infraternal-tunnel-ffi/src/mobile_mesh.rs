@@ -3,7 +3,9 @@
 use crate::{
     TunnelError,
     https_carrier::DeviceHttpsCarrier,
+    mobile_relay::{self, ActiveRelay},
     packet_flow::{DevicePacketFlow, DevicePacketSettingsOwner},
+    relay_carrier::{self, DeviceRelayWebSocket},
 };
 use infraternal_link::{
     device::{REPLY_DEADLINE, close},
@@ -19,6 +21,8 @@ use infraternal_mesh_node::{
     enrolment::Enrolment,
     node_actions::{Request, parse_action},
     peer_stats::peer_paths,
+    relay_list::RelayList,
+    relay_peers::label,
 };
 use serde_json::json;
 use std::{
@@ -61,6 +65,12 @@ pub struct DeviceMeshSession {
     /// policy changes hold this lock while they wait for the OS. Take it before
     /// `state`, never while holding `state`.
     node: Arc<Mutex<Option<MobileNode>>>,
+    /// Signal an applied snapshot, a changed relay list, or a committed mesh key.
+    relay_updated: watch::Sender<()>,
+    /// The relay worker stays with this node across control connection replacements.
+    relay_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// A live view for the peer report. It holds no path-event queue.
+    relay_report: Arc<Mutex<Option<ActiveRelay>>>,
     /// Wake any active control worker after this provider session ends.
     stopped: watch::Sender<bool>,
     /// Becomes true once a retired session's node has stopped and let go of its state.
@@ -118,9 +128,13 @@ impl Drop for ClaimGuard {
 }
 
 /// Apply only the admitted device's coordinator actions on its private node.
-struct MobileNode {
+pub(crate) struct MobileNode {
     /// `WireGuard` runtime and durable policy from the shared Apple core.
-    node: Node<PacketFlowHost>,
+    pub(crate) node: Node<PacketFlowHost>,
+    /// The first offered relay that supports the enrolled WebSocket origin.
+    pub(crate) relay: Option<String>,
+    /// When the most recently accepted policy started to apply.
+    pub(crate) installed: SystemTime,
     /// Same private state directory protected by the node's store lease.
     directory: PathBuf,
 }
@@ -147,6 +161,9 @@ impl DeviceMeshSession {
             expires,
             state: Mutex::default(),
             node: Arc::default(),
+            relay_updated: watch::channel(()).0,
+            relay_worker: Mutex::default(),
+            relay_report: Arc::default(),
             stopped: watch::channel(false).0,
             torn_down: Arc::new(watch::channel(false).0),
         }))
@@ -184,6 +201,7 @@ impl DeviceMeshSession {
             }
             *node = Some(mesh);
             state.flow = Some(flow);
+            self.relay_updated.send_replace(());
         }
         let mut state = self.state.lock().map_err(|_| TunnelError::Runtime)?;
         if !claim.holds(&state) {
@@ -223,8 +241,14 @@ impl DeviceMeshSession {
             match Node::restore_with_open(&self.directory, Some(&enrolment), || Ok(open)) {
                 Ok(node) => {
                     let flow = DevicePacketFlow::from_registered(ready)?;
+                    let relay = ProviderStore::load_relays(&self.directory)
+                        .ok()
+                        .flatten()
+                        .and_then(|list| relay_name(&list));
                     let mesh = MobileNode {
                         node,
+                        relay,
+                        installed: SystemTime::now(),
                         directory: self.directory.clone(),
                     };
                     return Ok((mesh, flow));
@@ -272,7 +296,15 @@ impl DeviceMeshSession {
         }
         let node = Arc::clone(&self.node);
         let torn_down = Arc::clone(&self.torn_down);
+        let relay = self
+            .relay_worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         std::thread::spawn(move || {
+            if let Some(relay) = relay {
+                let _ = relay.join();
+            }
             let retired = node.lock().unwrap_or_else(PoisonError::into_inner).take();
             drop(retired);
             torn_down.send_replace(true);
@@ -380,8 +412,26 @@ impl DeviceMeshSession {
             }
             state.flow.as_ref()?.admit_packets(true);
         }
+        if result.1
+            || matches!(
+                action,
+                DeviceMeshAction::Relays
+                    | DeviceMeshAction::RotationCommit
+                    | DeviceMeshAction::RotationFinish
+            )
+        {
+            self.relay_updated.send_replace(());
+        }
         Some(result)
     }
+}
+
+/// Use the first listed relay with an HTTPS entrance on the enrolled origin.
+fn relay_name(list: &RelayList) -> Option<String> {
+    list.relays
+        .iter()
+        .find(|relay| relay.websocket)
+        .map(|relay| relay.name.clone())
 }
 
 /// Only a confirmed revocation or expiry ends the provider's enrollment.
@@ -389,12 +439,12 @@ fn ends_enrollment(code: u16) -> bool {
     matches!(u32::from(code), close::REVOKED | close::EXPIRED)
 }
 
-/// One installed peer's direct path, for the phone's diagnostic list.
+/// One installed peer's path, for the phone's diagnostic list.
 #[derive(uniffi::Record)]
 pub struct DevicePeerPath {
     /// The peer's mesh IPv4 address.
     pub address: String,
-    /// Where packets are sent; absent while this node waits to hear from the peer.
+    /// The direct address or active relay, if the node has a path.
     pub endpoint: Option<String>,
     /// Seconds since the last handshake; absent before the first one.
     pub handshake_age_secs: Option<u64>,
@@ -414,18 +464,52 @@ impl DeviceMeshSession {
         let node = &node.as_ref()?.node;
         let counters = node.counters().ok()?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        let relays = self.relay_report.lock().ok()?;
         Some(
             peer_paths(node.config()?, &counters, now)
                 .into_iter()
                 .map(|path| DevicePeerPath {
                     address: path.address.to_string(),
-                    endpoint: path.endpoint.map(|endpoint| endpoint.to_string()),
+                    endpoint: relays
+                        .as_ref()
+                        .filter(|relay| relay.paths.active(label(path.node)).is_some())
+                        .map(|relay| format!("Relay via {}", relay.name))
+                        .or_else(|| {
+                            path.endpoint
+                                .filter(|endpoint| !endpoint.ip().is_loopback())
+                                .map(|endpoint| endpoint.to_string())
+                        }),
                     handshake_age_secs: path.handshake_age_secs,
                     received_bytes: path.received_bytes,
                     sent_bytes: path.sent_bytes,
                 })
                 .collect(),
         )
+    }
+
+    /// Give the admitted provider one platform relay transport.
+    /// # Errors
+    /// The enrollment has retired or the platform worker could not start.
+    pub fn start_relay(&self, platform: Arc<dyn DeviceRelayWebSocket>) -> Result<(), TunnelError> {
+        self.check_live()?;
+        let mut worker = self.relay_worker.lock().map_err(|_| TunnelError::Runtime)?;
+        if *self.stopped.borrow() {
+            return Err(TunnelError::Join);
+        }
+        if worker.is_none() {
+            let open = relay_carrier::opener(&self.joined.public_origin, platform)?;
+            let relay = mobile_relay::start(
+                Arc::downgrade(&self.node),
+                Arc::clone(&self.joined),
+                open,
+                self.relay_updated.subscribe(),
+                self.stopped.subscribe(),
+                Arc::clone(&self.relay_report),
+            )
+            .map_err(|_| TunnelError::Runtime)?;
+            *worker = Some(relay);
+        }
+        Ok(())
     }
 
     /// Open a new bounded control carrier for the same provider-owned node.
@@ -498,7 +582,11 @@ impl MobileNode {
                 false,
             ),
             Request::Configure(chunk) => {
+                let started = SystemTime::now();
                 let applied = self.node.chunk(*chunk).ok()?;
+                if applied {
+                    self.installed = started;
+                }
                 let version = self.node.config().map(|config| config.version);
                 (json!({"applied":applied,"version":version}), applied)
             }
@@ -532,6 +620,7 @@ impl MobileNode {
             }
             Request::Relays(relays) => {
                 ProviderStore::save_relays(&self.directory, &relays).ok()?;
+                self.relay = relay_name(&relays);
                 (json!({"accepted":true}), false)
             }
             _ => return None,
