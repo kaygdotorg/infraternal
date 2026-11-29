@@ -365,6 +365,11 @@ fn from_publish_node_call(error: CallError) -> (String, &'static str, Exit) {
             Exit::Unreachable,
         ),
         CallError::Refused(reason) => match reason.as_str() {
+            "not an update action" => (
+                "The running server does not support publish node assignments.".into(),
+                "Update the server, then run the command again.",
+                Exit::Unreachable,
+            ),
             "invalid input" => (
                 "The server did not accept the node selector.".into(),
                 "Use a mesh name or node number that identifies exactly one node.",
@@ -407,5 +412,14 @@ mod publish_tests {
     async fn publish_node_rejects_oversized_selector_before_contacting_the_server() {
         let result = change_publish_node(Path::new("/"), "mark", &"x".repeat(4096)).await;
         assert!(matches!(result, Err((_, _, Exit::Usage))));
+    }
+
+    /// A running server that predates Publish explains why the command is unavailable.
+    #[test]
+    fn publish_node_explains_older_server_refusal() {
+        let (message, _, exit) =
+            from_publish_node_call(CallError::Refused("not an update action".into()));
+        assert!(message.contains("does not support publish node assignments"));
+        assert_eq!(exit, Exit::Unreachable);
     }
 }
