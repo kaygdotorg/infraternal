@@ -148,6 +148,10 @@ access (#341 B19).
     separate repository `kayg/infraternal-enterprise`, so this repository has no
     `ee/` directory. D334 confirms that invites and multi-user management live
     there.
+    *Amended 2026-11-29 by the owner (#643):* Community has 6 users (D32), and
+    users 2 to 6 get in through basic invites in Community. Basic invites are
+    therefore part of the AGPL core and no longer commercial multi-user
+    management.
     - *Later (owner, 2026-11-21, #557):* commercial code is not an ee/ directory: it lives in kayg/infraternal-enterprise (D277).
 32. **Tiers.** Community: free, up to 6 users, all features, unlimited
     hosts. Enterprise: unlimited users, contact sales. Apps: a subscription
@@ -3090,6 +3094,8 @@ access (#341 B19).
      - **Email (Q4):** optional, never part of sign-in. It is required only
        to invite people, which is an EE feature, or it comes from the
        identity provider with OIDC.
+       *Pointer (2026-11-29, #643):* basic invites are now a Community feature
+       (D31, D334); this entry's "EE feature" wording is superseded for them.
      - **Organisation and role (Q5):** shown only with more than one person
        (EE). Community shows neither.
      - **The pill (Q6):** unchanged (picture, name, username), plus one amber
@@ -3931,6 +3937,9 @@ access (#341 B19).
        "it was for you! ... but we need that to be in an ee repo". Invites
        and multi-user management live in a separate EE repository (D31);
        its structure is grilled first.
+       *Amended 2026-11-29 by the owner (#643):* basic invites move to
+       Community, so that users 2 to 6 (D32) can get in. The rest of
+       multi-user management stays in the Enterprise repository.
      - No `hosts remove --retain`: "this makes no sense. what situation
        would this be helpful in? isn't our agent already small enough".
 335. **Mac shells and re-adding a machine from another server (owner,
@@ -4625,6 +4634,10 @@ access (#341 B19).
        or their own identity provider. Inviting others, extra users and
        local groups are EE. Supersedes the multi-user parts of D30, D154
        and D187 for Community.
+       *Amended 2026-11-29 by the owner (#643):* Community has 6 users (D32),
+       and users 2 to 6 get in through basic invites in Community. This replaces
+       "one person" and makes basic invites a Community feature; local groups
+       stay in Enterprise (D31, D334).
      - **Proxy engine (A15; closes D316's open choice):** Traefik is the
        proxy engine, run as a managed sidecar in its own cgroup (D320,
        D336). D7 notes that some components (Traefik, OpenBao) run as
