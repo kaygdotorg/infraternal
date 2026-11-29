@@ -80,7 +80,9 @@ enum HelperFailure: Error, Equatable { case invalid, permission(String), gone, u
 /// Connects to the Unix socket named by `--socket PATH` and uses it for all packets.
 ///
 /// Does nothing when the option is absent. Throws `HelperFailure.invalid` for a repeated option,
-/// a missing, relative or too long path, and a `POSIXError` when the connection fails.
+/// a missing, relative or too long path, and a `POSIXError` when the connection fails. The peer
+/// must then pass `verifyCommandPeer` (the launching helper, by audit token and code signature)
+/// before anything is read; otherwise the connection is closed and this app exits.
 private func connectCompanionChannel() throws {
     let matches = CommandLine.arguments.indices.filter { CommandLine.arguments[$0] == "--socket" }
     guard !matches.isEmpty else { return }
@@ -107,6 +109,12 @@ private func connectCompanionChannel() throws {
     }
     guard connected == 0 else {
         let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        _ = Darwin.close(descriptor)
+        throw error
+    }
+    // Only the helper that launched this app may command it (#615, PeerIdentity.swift).
+    do { try verifyCommandPeer(descriptor, expectedPID: try expectedPeerPID()) }
+    catch {
         _ = Darwin.close(descriptor)
         throw error
     }

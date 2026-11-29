@@ -63,6 +63,7 @@ fn main() {
             "-whole-module-optimization",
             "native/ResponsibleLaunch.swift",
             "native/Permissions.swift",
+            "native/PeerIdentity.swift",
             "native/CaptureState.swift",
             "native/FrameDamage.swift",
             "native/FramePixels.swift",
