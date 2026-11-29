@@ -225,3 +225,219 @@ impl Client {
         self.closed.send_replace(true);
     }
 }
+
+/// The private Unix-socket link between the app's HTTPS entrance and the relay role.
+///
+/// The HTTPS process only sees inner TLS ciphertext, so on its own it cannot tell when a
+/// client has proved its host leaf. Until then it must hold that client's per-source and
+/// proof capacity, and cap what the client may send. To let it release that capacity as
+/// soon as the relay admits the host (not after the whole proof deadline), the role frames
+/// its bytes toward the entrance until admission, then sends one marker, then passes
+/// bytes through unchanged:
+///
+/// ```text
+/// [BRIDGE_DATA][len: u16 big-endian][len bytes] ...   (handshake flights, before admission)
+/// [BRIDGE_ADMITTED]                                    (the relay registered the host)
+/// raw bytes                                            (the rest of the connection)
+/// ```
+///
+/// Only the short handshake is framed; the data path after admission is a plain copy.
+/// The entrance (`infraternal-server`'s `relay_http`) decodes this. It cannot depend on
+/// this crate, so `infraternal_mesh_node::relay_list` repeats the two kind bytes, and a test
+/// on the server side checks that both copies agree.
+pub mod bridge {
+    use std::{
+        io,
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll, ready},
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    /// Kind byte of a framed chunk of handshake bytes.
+    pub const BRIDGE_DATA: u8 = 0;
+    /// Kind byte of the one-time admission marker; it has no length or payload.
+    pub const BRIDGE_ADMITTED: u8 = 1;
+    /// Largest framed chunk. A TLS record is at most about 16.6 KiB, and a longer write is
+    /// simply split across chunks.
+    pub const BRIDGE_CHUNK_MAX: usize = 16 * 1024;
+
+    /// Sets the admission marker of one [`AdmissionFramed`] stream.
+    #[derive(Clone)]
+    pub struct Admit(Arc<AtomicBool>);
+
+    impl Admit {
+        /// Mark the host admitted. The marker goes out before the next byte the role
+        /// writes (or on the next flush), so it always precedes the role's HELLO reply.
+        pub fn admit(&self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// Wraps the role's end of the bridge socket and frames writes until admission.
+    ///
+    /// Reads pass through unchanged. Writes are framed as [`BRIDGE_DATA`] chunks while the
+    /// host is unadmitted; after [`Admit::admit`] the next write first emits
+    /// [`BRIDGE_ADMITTED`] and every later write is raw. At most one chunk is buffered.
+    pub struct AdmissionFramed<S> {
+        inner: S,
+        admitted: Arc<AtomicBool>,
+        /// Whether the marker is still to be sent (writes are framed until then).
+        framing: bool,
+        /// One encoded chunk or marker not yet fully written.
+        pending: Vec<u8>,
+        /// How much of `pending` reached `inner`.
+        sent: usize,
+    }
+
+    impl<S> AdmissionFramed<S> {
+        /// Frame `inner` and return the handle that marks the host admitted.
+        pub fn new(inner: S) -> (Self, Admit) {
+            let admitted = Arc::new(AtomicBool::new(false));
+            (
+                Self {
+                    inner,
+                    admitted: admitted.clone(),
+                    framing: true,
+                    pending: Vec::new(),
+                    sent: 0,
+                },
+                Admit(admitted),
+            )
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AdmissionFramed<S> {
+        /// Write out the buffered chunk, then queue the marker if admission happened.
+        fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            loop {
+                while self.sent < self.pending.len() {
+                    let wrote = ready!(
+                        Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.sent..])
+                    )?;
+                    if wrote == 0 {
+                        return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                    }
+                    self.sent += wrote;
+                }
+                self.pending.clear();
+                self.sent = 0;
+                if self.framing && self.admitted.load(Ordering::Acquire) {
+                    self.framing = false;
+                    self.pending.push(BRIDGE_ADMITTED);
+                    continue;
+                }
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for AdmissionFramed<S> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for AdmissionFramed<S> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            ready!(this.poll_pending(cx))?;
+            if !this.framing {
+                return Pin::new(&mut this.inner).poll_write(cx, buf);
+            }
+            let count = buf.len().min(BRIDGE_CHUNK_MAX);
+            if count == 0 {
+                return Poll::Ready(Ok(0));
+            }
+            let len = u16::try_from(count).map_err(io::Error::other)?;
+            this.pending.push(BRIDGE_DATA);
+            this.pending.extend_from_slice(&len.to_be_bytes());
+            this.pending.extend_from_slice(&buf[..count]);
+            // The chunk is accepted now; a pending inner write finishes on the next call.
+            if let Poll::Ready(Err(error)) = this.poll_pending(cx) {
+                return Poll::Ready(Err(error));
+            }
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            ready!(this.poll_pending(cx))?;
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            ready!(this.poll_pending(cx))?;
+            Pin::new(&mut this.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[cfg(test)]
+    /// The bridge framing as the HTTPS entrance reads it.
+    #[allow(clippy::unwrap_used)]
+    mod tests {
+        use super::*;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// Handshake bytes are framed, the marker follows admission once, then bytes are raw.
+        #[tokio::test]
+        async fn frames_until_admitted_then_marks_once_and_passes_bytes_through() {
+            let (role, mut entrance) = tokio::io::duplex(64 * 1024);
+            let (mut framed, admit) = AdmissionFramed::new(role);
+            framed.write_all(b"server-flight").await.unwrap();
+            framed.flush().await.unwrap();
+            admit.admit();
+            framed.write_all(b"HELLO").await.unwrap();
+            framed.write_all(b"data").await.unwrap();
+            framed.flush().await.unwrap();
+            drop(framed);
+            let mut seen = Vec::new();
+            entrance.read_to_end(&mut seen).await.unwrap();
+            let mut expected = vec![BRIDGE_DATA, 0, 13];
+            expected.extend_from_slice(b"server-flight");
+            expected.push(BRIDGE_ADMITTED);
+            expected.extend_from_slice(b"HELLOdata");
+            assert_eq!(seen, expected);
+        }
+
+        /// A flush after admission sends the marker even when the role writes nothing more.
+        #[tokio::test]
+        async fn a_flush_alone_delivers_the_marker() {
+            let (role, mut entrance) = tokio::io::duplex(1024);
+            let (mut framed, admit) = AdmissionFramed::new(role);
+            admit.admit();
+            framed.flush().await.unwrap();
+            let mut marker = [0; 1];
+            entrance.read_exact(&mut marker).await.unwrap();
+            assert_eq!(marker, [BRIDGE_ADMITTED]);
+        }
+
+        /// A write longer than one chunk is split, never framed with a wrapped length.
+        #[tokio::test]
+        async fn long_writes_are_split_into_bounded_chunks() {
+            let (role, mut entrance) = tokio::io::duplex(128 * 1024);
+            let (mut framed, _admit) = AdmissionFramed::new(role);
+            let long = vec![7_u8; BRIDGE_CHUNK_MAX + 10];
+            framed.write_all(&long).await.unwrap();
+            drop(framed);
+            let mut seen = Vec::new();
+            entrance.read_to_end(&mut seen).await.unwrap();
+            assert_eq!(&seen[..3], &[BRIDGE_DATA, 0x40, 0x00]);
+            let second = 3 + BRIDGE_CHUNK_MAX;
+            assert_eq!(&seen[second..second + 3], &[BRIDGE_DATA, 0, 10]);
+            assert_eq!(seen.len(), 2 * 3 + long.len());
+        }
+    }
+}

@@ -1139,6 +1139,29 @@ impl StreamAcceptor {
     /// Run one stream until the connection ends. The source is the address of the local
     /// bridge unless it can authoritatively pass through the client's source address.
     pub async fn serve(&self, carrier: impl AsyncRead + AsyncWrite + Unpin, source: IpAddr) {
+        self.serve_admitting(carrier, source, None).await;
+    }
+
+    /// Run one stream from the app's HTTPS entrance (see [`crate::stream::bridge`]): bytes
+    /// toward the entrance are framed until the host is registered, then a marker tells the
+    /// entrance to release that client's proof capacity.
+    pub async fn serve_bridged(
+        &self,
+        carrier: impl AsyncRead + AsyncWrite + Unpin,
+        source: IpAddr,
+    ) {
+        let (framed, admit) = crate::stream::bridge::AdmissionFramed::new(carrier);
+        self.serve_admitting(framed, source, Some(admit)).await;
+    }
+
+    /// The shared stream path. `admit` is signalled right after registration succeeds, and
+    /// before the HELLO reply, so the marker always precedes the first authenticated byte.
+    async fn serve_admitting(
+        &self,
+        carrier: impl AsyncRead + AsyncWrite + Unpin,
+        source: IpAddr,
+        admit: Option<crate::stream::bridge::Admit>,
+    ) {
         let shared = &self.0;
         let Some(permit) = shared.pre_auth.try_acquire(source) else {
             return;
@@ -1182,6 +1205,9 @@ impl StreamAcceptor {
             return;
         }
         drop(permit);
+        if let Some(admit) = admit {
+            admit.admit();
+        }
         let id = connection.stable_id();
         let _registration = StreamRegistration {
             relay: shared,

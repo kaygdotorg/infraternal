@@ -54,7 +54,7 @@ const HANDSHAKE: Duration = Duration::from_secs(5);
 /// host certificate, its signature and Finished, together about 4 KiB),
 /// possibly the first protocol frame sent with them, and the WebSocket
 /// headers around each, with room to spare (#572 finding 6).
-const PROOF_READ_BUDGET: usize = 16 * 1024;
+pub(crate) const PROOF_READ_BUDGET: usize = 16 * 1024;
 
 /// Caps how many bytes an unauthenticated `/remote/agent` socket may read
 /// until its host is admitted (#572 finding 6).
@@ -88,7 +88,7 @@ impl BudgetLift {
 impl<S> ProofBudget<S> {
     /// Wrap `inner` so at most `budget` bytes can be read until the returned
     /// handle lifts the cap.
-    fn new(inner: S, budget: usize) -> (Self, BudgetLift) {
+    pub(crate) fn new(inner: S, budget: usize) -> (Self, BudgetLift) {
         let lifted = Arc::new(AtomicBool::new(false));
         (
             Self {

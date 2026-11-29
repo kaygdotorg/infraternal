@@ -93,7 +93,7 @@ async fn accept(listener: UnixListener, relay: StreamAcceptor) {
                         if tokio::time::timeout(limits.handshake, stream.read_exact(&mut source))
                             .await.is_ok_and(|read| read.is_ok())
                         {
-                            relay.serve(stream, Ipv6Addr::from(source).into()).await;
+                            relay.serve_bridged(stream, Ipv6Addr::from(source).into()).await;
                         }
                     });
                 }

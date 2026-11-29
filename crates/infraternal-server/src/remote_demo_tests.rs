@@ -767,7 +767,7 @@ async fn mesh_relay_exchanges_datagrams_across_a_tls_terminating_websocket_proxy
                 let accept = accept.clone();
                 tokio::spawn(async move {
                     accept
-                        .serve(socket, std::net::Ipv6Addr::from(source).into())
+                        .serve_bridged(socket, std::net::Ipv6Addr::from(source).into())
                         .await;
                 });
             }

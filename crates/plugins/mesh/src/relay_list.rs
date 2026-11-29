@@ -24,7 +24,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The wire contract and bounds that the coordinator and portable node share.
 pub use infraternal_mesh_node::relay_list::{
     ACTION, MAX_ADDRESSES, MAX_RELAYS, MAX_REVOKED, RelayEntry, RelayList, RelaysReply,
-    STREAM_PATH, STREAM_SOCKET, ServeRelay, valid_name,
+    STREAM_BRIDGE_ADMITTED, STREAM_BRIDGE_CHUNK_MAX, STREAM_BRIDGE_DATA, STREAM_PATH,
+    STREAM_SOCKET, ServeRelay, valid_name,
 };
 
 #[cfg(test)]

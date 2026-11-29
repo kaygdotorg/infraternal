@@ -9,6 +9,14 @@ pub const ACTION: &str = "mesh.relays";
 pub const STREAM_SOCKET: &str = "relay-stream.sock";
 /// WebSocket path on the node's enrolled HTTPS origin.
 pub const STREAM_PATH: &str = "/remote/mesh-relay";
+/// Bridge-socket kind byte of a framed chunk of handshake bytes from the relay role. The role
+/// side is `infraternal_plugin_relay::stream::bridge::BRIDGE_DATA`; the two must stay equal.
+pub const STREAM_BRIDGE_DATA: u8 = 0;
+/// Bridge-socket kind byte the relay role sends once, when it admits the client's host. After
+/// it the role's bytes are raw (see `infraternal_plugin_relay::stream::bridge`).
+pub const STREAM_BRIDGE_ADMITTED: u8 = 1;
+/// Largest framed chunk on the bridge socket, matching the role's `BRIDGE_CHUNK_MAX`.
+pub const STREAM_BRIDGE_CHUNK_MAX: usize = 16 * 1024;
 
 /// Most relays one list names. D402 Q9 keeps a node on at most four relays at once.
 pub const MAX_RELAYS: usize = 8;
