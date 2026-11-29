@@ -222,11 +222,14 @@ test.describe("on a phone", () => {
     expect(initial.width).toBeLessThan(viewportWidth * 0.95);
 
     const headerPoint = await card.evaluate((root) => {
+      // A selected phone window lends its pill and Close to the phone dock (#611), so either may be absent from the header;
+      // the hold area is whatever of the header is left between them.
       const header = root.querySelector<HTMLElement>(".ui-window-head")!.getBoundingClientRect();
-      const pill = root.querySelector<HTMLElement>(".ui-window-pill")!.getBoundingClientRect();
-      const actions = root.querySelector<HTMLElement>(".ui-window-actions")!.getBoundingClientRect();
-      const right = actions.width > 0 ? actions.left : header.right - 8;
-      return right - pill.right >= 8 ? { x: (pill.right + right) / 2, y: header.top + header.height / 2 } : null;
+      const pill = root.querySelector<HTMLElement>(".ui-window-head .ui-window-pill")?.getBoundingClientRect();
+      const actions = root.querySelector<HTMLElement>(".ui-window-head .ui-window-actions")?.getBoundingClientRect();
+      const left = pill && pill.width > 0 ? pill.right : header.left + 8;
+      const right = actions && actions.width > 0 ? actions.left : header.right - 8;
+      return right - left >= 8 ? { x: (left + right) / 2, y: header.top + header.height / 2 } : null;
     });
     expect(headerPoint, "the phone header needs a reachable hold area for resize mode").not.toBeNull();
     const input = await page.context().newCDPSession(page);
