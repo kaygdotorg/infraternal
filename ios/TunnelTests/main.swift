@@ -629,6 +629,41 @@ func aStopWaitsForASessionThatRetiredItself() async {
     await stop.value
 }
 
+/// A clear the system has not answered is answered when the tunnel stops, and
+/// later ones are not submitted.
+func aStopAnswersWaitingClears() async {
+    let clears = SettingsClears(unconfirmed: {})
+    let answers = Shared<[Bool]>([])
+    let submitted = Shared(0)
+    clears.clear(submit: { _ in submitted.update { $0 += 1 } }, answer: { value in
+        answers.update { $0.append(value) }
+    })
+    report.expect(answers.value.isEmpty, "an unconfirmed clear was answered")
+    clears.tunnelStopping()
+    report.expect(answers.value == [true], "the stop answered \(answers.value)")
+    clears.clear(submit: { _ in submitted.update { $0 += 1 } }, answer: { value in
+        answers.update { $0.append(value) }
+    })
+    report.expect(answers.value == [true, true] && submitted.value == 1, "a clear after the stop was submitted")
+}
+
+/// A clear without an answer asks for the tunnel to be stopped; an answered one
+/// does not, and its answer is passed on once.
+func anUnansweredClearAsksForAReset() async {
+    let asked = Shared(0)
+    let clears = SettingsClears(patience: .milliseconds(50), unconfirmed: { asked.update { $0 += 1 } })
+    let answers = Shared<[Bool]>([])
+    clears.clear(submit: { done in
+        done(false)
+        done(true)
+    }, answer: { value in answers.update { $0.append(value) } })
+    // sleep: past the patience, to see that an answered clear asks for nothing.
+    try? await Task.sleep(for: .milliseconds(120))
+    report.expect(answers.value == [false] && asked.value == 0, "answers \(answers.value), asked \(asked.value)")
+    clears.clear(submit: { _ in }, answer: { _ in })
+    report.expect(await eventually { asked.value == 1 }, "no reset was asked for")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -640,6 +675,8 @@ let tests: [(String, () async -> Void)] = [
     ("the app recognises tunnel reasons", theAppRecognisesTunnelReasons),
     ("a stale reason is not shown", aStaleReasonIsNotShown),
     ("a stop waits for a session that retired itself", aStopWaitsForASessionThatRetiredItself),
+    ("a stop answers waiting clears", aStopAnswersWaitingClears),
+    ("an unanswered clear asks for a reset", anUnansweredClearAsksForAReset),
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
     ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),
     ("a refused send still delivers the last message", aRefusedSendStillDeliversTheLastMessage),

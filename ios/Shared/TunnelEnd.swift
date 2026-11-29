@@ -11,6 +11,8 @@ enum TunnelEnd: Int, CaseIterable, CustomNSError, LocalizedError {
     case accessEnded = 1
     /// The OS kept refusing packets that the mesh delivered.
     case packetsRefused = 2
+    /// The OS did not confirm that it had cleared the tunnel's network settings.
+    case settingsUnconfirmed = 6
 
     /// The error domain both processes recognise.
     static let errorDomain = "InfraternalTunnel"
@@ -31,6 +33,8 @@ enum TunnelEnd: Int, CaseIterable, CustomNSError, LocalizedError {
             "The server ended this device's access. It was removed, or its certificate expired. Join again to reconnect."
         case .packetsRefused:
             "iOS kept refusing mesh packets, so the VPN was turned off. Join again to reconnect."
+        case .settingsUnconfirmed:
+            "iOS did not confirm a network change, so the VPN was turned off. Join again to reconnect."
         }
     }
 

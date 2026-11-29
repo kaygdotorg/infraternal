@@ -335,6 +335,70 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
     }
 }
 
+/// Holds each clear of the tunnel's settings until the system confirms it.
+///
+/// A replacement session starts as soon as the old one releases its state, which
+/// happens only after the old one's clear is answered. So a late clear can never
+/// wipe newer settings. A system that gives no answer in time must be reset by
+/// stopping the tunnel, which removes the settings itself.
+final class SettingsClears: @unchecked Sendable {
+    /// How long an answer may take before the tunnel must be stopped.
+    private let patience: Duration
+    /// Asks the owner to stop the tunnel.
+    private let unconfirmed: () -> Void
+    /// Protects everything below.
+    private let lock = NSLock()
+    /// The answer of each clear still waiting.
+    private var waiting: [Int: (Bool) -> Void] = [:]
+    /// Numbers the clears.
+    private var last = 0
+    /// Whether the tunnel is going away.
+    private var stopping = false
+
+    /// Calls `unconfirmed` when a clear waits longer than `patience`.
+    init(patience: Duration = .seconds(10), unconfirmed: @escaping () -> Void) {
+        self.patience = patience
+        self.unconfirmed = unconfirmed
+    }
+
+    /// Runs one clear through `submit` and calls `answer` exactly once: with the
+    /// system's result, or as cleared when the tunnel stops.
+    func clear(submit: (@escaping (Bool) -> Void) -> Void, answer: @escaping (Bool) -> Void) {
+        let number: Int? = lock.withLock {
+            guard !stopping else { return nil }
+            last += 1
+            waiting[last] = answer
+            return last
+        }
+        guard let number else {
+            answer(true)
+            return
+        }
+        submit { [self] cleared in
+            lock.withLock { waiting.removeValue(forKey: number) }?(cleared)
+        }
+        Task { [weak self, patience] in
+            try? await Task.sleep(for: patience)
+            guard let self, self.lock.withLock({ self.waiting[number] != nil }) else { return }
+            self.unconfirmed()
+        }
+    }
+
+    /// The system is removing the tunnel and its settings: answers every waiting
+    /// clear, and those that follow.
+    func tunnelStopping() {
+        let answers = lock.withLock {
+            stopping = true
+            defer { waiting = [:] }
+            return Array(waiting.values)
+        }
+        for answer in answers { answer(true) }
+    }
+
+    /// Waits for the system's answers again, for a new tunnel start.
+    func tunnelStarting() { lock.withLock { stopping = false } }
+}
+
 /// Releases one enrolment's tunnel state, and takes the tunnel down when the server
 /// ended its access, so the system stops showing a VPN that carries nothing.
 ///

@@ -25,6 +25,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var meshSession: DeviceMeshSession?
     /// Retired mesh workers that may still be stopping.
     private let teardowns = Teardowns()
+    /// Settings clears waiting for the system.
+    fileprivate lazy var settingsClears = SettingsClears(unconfirmed: { [weak self] in
+        self?.cancelTunnelWithError(TunnelEnd.settingsUnconfirmed)
+    })
     /// One packet pump for the lifetime of the mesh interface.
     private var packetPump: PacketPump?
     /// Reconnects the device control stream after a transport loss.
@@ -41,6 +45,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ) {
         hostname = (protocolConfiguration as? NETunnelProviderProtocol)?
             .providerConfiguration?["hostname"] as? String ?? hostname
+        settingsClears.tunnelStarting()
         do {
             let device = try DeviceJoin(signer: DeviceIdentity())
             sessionLock.withLock { join = device }
@@ -63,6 +68,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
+        // Stopping removes the settings, so no worker needs to wait for a clear.
+        settingsClears.tunnelStopping()
         let retired = sessionLock.withLock {
             join = nil
             reconnect?.cancel()
@@ -390,10 +397,10 @@ extension DeviceMeshSession: TunnelEnrolment {}
 /// Installs one complete snapshot using the provider's documented settings API.
 final class PacketFlowSettings: DevicePacketSettingsOwner, @unchecked Sendable {
     /// Settings are scoped to this provider instance, even after it stops.
-    private weak var provider: NEPacketTunnelProvider?
+    private weak var provider: PacketTunnelProvider?
 
     /// Bind the Rust worker's settings callback to its originating provider.
-    init(provider: NEPacketTunnelProvider) { self.provider = provider }
+    init(provider: PacketTunnelProvider) { self.provider = provider }
 
     /// Reports the OS callback to Rust so the worker can commit or restore its snapshot.
     func installSettings(
@@ -401,11 +408,19 @@ final class PacketFlowSettings: DevicePacketSettingsOwner, @unchecked Sendable {
         completion: DevicePacketSettingsCompletion
     ) {
         guard let provider else {
-            completion.finish(installed: false)
+            // With the provider gone there are no settings left to clear.
+            completion.finish(installed: settings == nil)
             return
         }
-        let networkSettings = settings.map(Self.makeSettings)
-        provider.setTunnelNetworkSettings(networkSettings) { error in
+        guard let settings else {
+            provider.settingsClears.clear(submit: { done in
+                provider.setTunnelNetworkSettings(nil) { error in done(error == nil) }
+            }, answer: { cleared in
+                completion.finish(installed: cleared)
+            })
+            return
+        }
+        provider.setTunnelNetworkSettings(Self.makeSettings(settings)) { error in
             completion.finish(installed: error == nil)
         }
     }

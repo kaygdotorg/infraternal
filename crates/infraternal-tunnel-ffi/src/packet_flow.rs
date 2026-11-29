@@ -94,9 +94,14 @@ struct ForeignSettings {
 impl SettingsOwner for ForeignSettings {
     /// Pass only the local settings plan to the platform and await its acknowledgement.
     ///
-    /// The platform gives no deadline of its own, so the wait is bounded. A retired
-    /// enrollment installs nothing new and abandons an install in progress, which
-    /// lets its teardown proceed. Clearing the settings is still attempted.
+    /// The platform gives no deadline of its own, so waiting for an install is
+    /// bounded, and a retired enrollment installs nothing new and abandons an install
+    /// in progress, which lets its teardown proceed.
+    ///
+    /// A clear ends only with the platform's answer. The worker releases its state
+    /// after its last clear, and a replacement starts as soon as it can take that
+    /// state, so giving up earlier would let a late clear wipe the new settings. A
+    /// provider that cannot get an answer must stop its tunnel and then answer.
     fn install(&self, settings: Option<NetworkSettings>) -> SettingsUpdate<'_> {
         Box::pin(async move {
             let clearing = settings.is_none();
@@ -111,10 +116,14 @@ impl SettingsOwner for ForeignSettings {
                     reply: Mutex::new(Some(reply)),
                 }),
             );
-            let installed = tokio::select! {
-                biased;
-                result = timeout(REPLY_DEADLINE, result) => matches!(result, Ok(Ok(true))),
-                _ = retired.wait_for(|retired| *retired), if !clearing => false,
+            let installed = if clearing {
+                matches!(result.await, Ok(true))
+            } else {
+                tokio::select! {
+                    biased;
+                    result = timeout(REPLY_DEADLINE, result) => matches!(result, Ok(Ok(true))),
+                    _ = retired.wait_for(|retired| *retired) => false,
+                }
             };
             if installed {
                 Ok(())

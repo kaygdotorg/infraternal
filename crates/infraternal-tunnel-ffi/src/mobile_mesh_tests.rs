@@ -575,6 +575,60 @@ async fn shutdown_waits_for_the_node_to_release_its_state() {
     worker.await.unwrap();
 }
 
+/// A provider that hands each settings clear to the test and answers nothing itself.
+#[derive(Default)]
+struct HeldClear(Mutex<Option<tokio::sync::oneshot::Sender<Arc<DevicePacketSettingsCompletion>>>>);
+
+impl DevicePacketSettingsOwner for HeldClear {
+    /// Install at once, and keep the first clear pending.
+    fn install_settings(
+        &self,
+        settings: Option<crate::packet_flow::DevicePacketSettings>,
+        completion: Arc<DevicePacketSettingsCompletion>,
+    ) {
+        if settings.is_none()
+            && let Some(held) = self.0.lock().unwrap().take()
+        {
+            let _ = held.send(completion);
+            return;
+        }
+        completion.finish(true);
+    }
+}
+
+/// The state stays held while a settings clear is unconfirmed, however long the
+/// platform takes, so a replacement cannot start under it (J1409 P2).
+#[tokio::test]
+async fn an_unconfirmed_clear_keeps_the_state_held() {
+    let directory = FixtureDirectory::new();
+    let (joined, acceptor) = identities();
+    let (held, clear) = tokio::sync::oneshot::channel();
+    let session = DeviceMeshSession::new(
+        directory.0.clone(),
+        Arc::new(HeldClear(Mutex::new(Some(held)))),
+        joined,
+        Arc::default(),
+    )
+    .unwrap();
+    let (control, worker) = Control::open(Arc::clone(&session), &acceptor).await;
+    control.call(DeviceMeshAction::Identity, b"{}").await;
+    session.close();
+    drop(control);
+    worker.await.unwrap();
+    let completion = tokio::time::timeout(WAIT, clear).await.unwrap().unwrap();
+    // sleep: longer than the deadline that bounds an install, which a clear must outlast.
+    tokio::time::sleep(REPLY_DEADLINE + Duration::from_millis(500)).await;
+    assert!(
+        ProviderStore::open(&directory.0).is_err(),
+        "the state was released before the platform confirmed the clear"
+    );
+    completion.finish(true);
+    tokio::time::timeout(WAIT, session.shutdown())
+        .await
+        .unwrap();
+    assert!(ProviderStore::open(&directory.0).is_ok());
+}
+
 /// An existing TCP flow survives EOF and an authenticated replacement with a new server epoch.
 #[tokio::test]
 async fn tcp_flow_survives_an_authenticated_carrier_replacement() {
