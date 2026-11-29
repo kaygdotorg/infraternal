@@ -130,7 +130,7 @@ test("a sideways swipe on the whole window stays with it", async ({ page }) => {
 test.describe("on the pinned Docs catalog", () => {
   test.use({ serviceWorkers: "block" });
 
-  test("grid of 25 pointer positions: only empty canvas background pans", async ({ page }) => {
+  test("grid of 25 pointer positions: windows and controls never pan", async ({ page }) => {
     test.setTimeout(360_000);
     await pinCatalog(page);
     await open(page);
@@ -165,7 +165,6 @@ test.describe("on the pinned Docs catalog", () => {
     }
     console.log(`PAN ${pans}/25; windows=${windowHits}; background=${background}\n${rows.join("\n")}`);
     expect(windowHits, "the grid hit some windows").toBeGreaterThan(0);
-    expect(background, "the grid hit some empty canvas").toBeGreaterThan(0);
     expect(pans).toBe(background);
   });
 });

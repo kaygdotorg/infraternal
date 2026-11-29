@@ -86,13 +86,21 @@ for (const size of SIZES) {
       expect(await canvasState(page)).toBe(before);
 
       // ---- a decaying trackpad tail crosses the page end and stays with the page -----------------------------------------------
-      await page.evaluate(([sel, room]) => { document.querySelector<HTMLElement>(`${sel} .dr-scroll`)!.scrollTop = room - 55; }, [PAGE, room] as const);
+      const tailStart = await page.evaluate((sel) => {
+        const scroller = document.querySelector<HTMLElement>(`${sel} .dr-scroll`)!;
+        return scroller.scrollHeight - scroller.clientHeight;
+      }, PAGE);
+      await page.evaluate(([sel, end]) => { document.querySelector<HTMLElement>(`${sel} .dr-scroll`)!.scrollTop = end - 55; }, [PAGE, tailStart] as const);
       const tail = [30, 24, 18, 14, 10, 7, 4, 2];
       // sleep: one decaying wheel event per frame, like a trackpad's momentum tail
       for (const delta of tail) { await page.mouse.wheel(0, delta); await page.waitForTimeout(16); }
       // sleep: allow the native scroll and any wrongly started canvas spring to settle
       await page.waitForTimeout(400);
-      expect(await pageTop(page), "the page reached its end").toBeGreaterThanOrEqual(room - 2);
+      const pageEnd = await page.evaluate((sel) => {
+        const scroller = document.querySelector<HTMLElement>(`${sel} .dr-scroll`)!;
+        return scroller.scrollHeight - scroller.clientHeight;
+      }, PAGE);
+      expect(await pageTop(page), "the page reached its current end").toBeGreaterThanOrEqual(pageEnd - 2);
       expect(await canvasState(page), "the trackpad tail crossing the end did not move the canvas").toBe(before);
       expect(await stopIndex(page)).toBe(index);
       await page.screenshot({ path: `${OUT}/${size.name}-docs-end.png` });
@@ -103,10 +111,14 @@ for (const size of SIZES) {
       await page.mouse.wheel(0, 120);
       // sleep: allow any wrongly started canvas spring to show itself; no event marks a missing movement
       await page.waitForTimeout(400);
-      expect(await pageTop(page), "the page stayed at its end after a fresh gesture").toBeGreaterThanOrEqual(room - 2);
+      const pageEndAfterFresh = await page.evaluate((sel) => {
+        const scroller = document.querySelector<HTMLElement>(`${sel} .dr-scroll`)!;
+        return scroller.scrollHeight - scroller.clientHeight;
+      }, PAGE);
+      expect(await pageTop(page), "the page stayed at its current end after a fresh gesture").toBeGreaterThanOrEqual(pageEndAfterFresh - 2);
       expect(await canvasState(page), "a fresh gesture at the end did not move the canvas").toBe(before);
       expect(await stopIndex(page)).toBe(index);
-      console.log(`SCROLL_END ${size.name} ${JSON.stringify({ canvasBefore: before, canvasAfter: await canvasState(page), pageTop: await pageTop(page), pageEnd: room })}`);
+      console.log(`SCROLL_END ${size.name} ${JSON.stringify({ canvasBefore: before, canvasAfter: await canvasState(page), pageTop: await pageTop(page), pageEnd: pageEndAfterFresh })}`);
 
       // ---- sideways gestures over both the body and the header belong to the window --------------------------------------
       // sleep: let the page-end gesture settle before starting a sideways gesture over the window
@@ -218,16 +230,30 @@ for (const size of SIZES) {
         if (mode === "free") {
           await api(page, "setCanvasLock", false);
           await expect.poll(async () => ((await api(page, "canvasLock")) as { on: boolean }).on).toBe(false);
+          await page.evaluate(async () => {
+            const world = document.querySelector<HTMLElement>(".cl-world")!;
+            let previous = world.style.transform, stable = 0;
+            while (stable < 3) {
+              await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+              const current = world.style.transform;
+              stable = current === previous ? stable + 1 : 0;
+              previous = current;
+            }
+          });
         }
         const before = await canvasState(page);
         const index = await stopIndex(page);
         const body = (await window.locator(".ui-window-body").boundingBox())!;
         const at = { x: body.x + body.width / 2, y: body.y + body.height / 2 };
+        const windowAt = (x: number, y: number): Promise<string | null> => page.evaluate(([px, py]) =>
+          document.elementFromPoint(px, py)?.closest<HTMLElement>(".ui-window")?.dataset.windowId ?? null, [x, y] as const);
         await page.mouse.move(at.x, at.y);
+        expect(await windowAt(at.x, at.y), "the wheel starts over the Settings window body").toBe("s-about-version");
         await page.mouse.wheel(0, 260);
         await page.mouse.wheel(260, 0);
         const pill = (await window.locator(".ui-window-pill").boundingBox())!;
         await page.mouse.move(pill.x + pill.width / 2, pill.y + pill.height / 2);
+        expect(await windowAt(pill.x + pill.width / 2, pill.y + pill.height / 2), "the wheel starts over the Settings window header").toBe("s-about-version");
         await page.mouse.wheel(0, -260);
         // sleep: allow any wrongly started canvas spring to show itself; no event marks a missing movement
         await page.waitForTimeout(500);
