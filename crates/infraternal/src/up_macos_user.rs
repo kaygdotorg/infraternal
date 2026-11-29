@@ -28,10 +28,10 @@
 //! identity.
 
 use super::{
-    Cancellation, Failure, JoinMode, SUDO_CANDIDATES, approval_display_is_terminal,
-    join_approval_link, joined_message, local_hostname, machine_key_short, machine_start_body,
-    map_remote_failure, needs_terminal, print_approval, server_url, start_approval, trusted_tool,
-    wait_for_approval,
+    Cancellation, Failure, JoinMode, MACOS_USER_REFRESH_MESSAGE, SUDO_CANDIDATES,
+    approval_display_is_terminal, join_approval_link, joined_message, local_hostname,
+    machine_key_short, machine_start_body, map_remote_failure, needs_terminal, print_approval,
+    server_url, start_approval, trusted_tool, wait_for_approval,
 };
 use crate::cli::output::{CommandResult, CommandState, Exit, emit};
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
@@ -489,8 +489,8 @@ async fn poll_local_network(
 /// protocol broke the mesh and `up` refused to repair it ("already exists"), leaving only
 /// uninstall and re-join. So when this account already has a user-mode install (its receipt
 /// and a helper registered for its uid) and the helper or the installed agent binary differs
-/// from the running binary, `up` reinstalls the helper from this binary with one `sudo` prompt,
-/// replaces the agent binary, and restarts the agent; the enrollment is kept. Comparing the
+/// from the running binary, `up` reinstalls the mesh helper from this binary with one `sudo` prompt,
+/// replaces the app-window helpers and agent binary, and restarts the agent; the enrollment is kept. Comparing the
 /// bytes, not a version number, also carries a fixed helper to Macs whose protocol did not
 /// change. When both already match, `None` lets [`preflight`] report the existing install.
 async fn refresh_existing(
@@ -525,9 +525,7 @@ async fn refresh_existing(
             "infraternal: this Mac runs infraternal under its old names; moving it to kayg.infraternal. Its enrollment and mesh key are kept."
         );
     } else {
-        eprintln!(
-            "infraternal: this Mac already runs infraternal in user mode with another build; updating its mesh helper and infraternal agent to this one."
-        );
+        eprintln!("infraternal: {MACOS_USER_REFRESH_MESSAGE}");
     }
     // The helper first: its install also removes an old helper (one `sudo` prompt), and a
     // refused password leaves everything as it was.
