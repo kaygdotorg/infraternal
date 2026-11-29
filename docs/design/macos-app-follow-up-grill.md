@@ -73,6 +73,12 @@ These lines show a person granting all three permissions. The CLI
 renders them as each permission is needed. Use the shared J1436 glyphs
 and its plain-text fallback. Keep the existing machine-readable output.
 
+The CLI and Mac app must show the pane name the person sees on their
+version of macOS. On macOS 27.2.1, use **Device Control and Data Access**.
+On releases that label the pane **Accessibility**, use that name.
+Keep **Accessibility** as the permission name in the reason, progress,
+and confirmation lines.
+
 ```text
 → Local Network lets this Mac connect directly to nearby mesh peers.
 → Opened System Settings > Privacy & Security > Local Network.
@@ -85,18 +91,22 @@ and its plain-text fallback. Keep the existing machine-readable output.
 ✓ Screen Recording granted.
 
 → Accessibility lets you control the shared window.
-→ Opened System Settings > Privacy & Security > Accessibility.
+→ Opened System Settings > Privacy & Security > Device Control and Data Access.
 → Waiting for Accessibility for InfraternalCaptureHelper…
 ✓ Accessibility granted.
+```
+
+On releases that show **Accessibility**, the pane line reads as follows.
+
+```text
+→ Opened System Settings > Privacy & Security > Accessibility.
 ```
 
 Both desktop permissions belong to `InfraternalCaptureHelper.app`
 (`com.infraternal.desktop.helper`). In user mode on mba, its path is
 `/Users/kayg/Library/Application Support/infraternal/bin/InfraternalCaptureHelper.app`.
 The infraternal agent uses its own identity, `kayg.infraternal`, for
-Local Network access. Match the pane names to the macOS version.
-On the tested macOS 27.2.1 build, System Settings calls the
-Accessibility pane **Device Control and Data Access**.
+Local Network access.
 
 | Permission | What exists in J1342 | What is missing |
 | --- | --- | --- |
