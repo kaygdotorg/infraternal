@@ -479,6 +479,102 @@ async fn close_does_not_wait_for_a_stalled_settings_install() {
     worker.await.unwrap();
 }
 
+/// A provider that takes a while to confirm that its settings were cleared.
+#[derive(Default)]
+struct SlowClearSettings {
+    /// Set once the delayed clear has been confirmed.
+    cleared: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DevicePacketSettingsOwner for SlowClearSettings {
+    /// Install at once, and confirm a clear from another thread after a delay.
+    fn install_settings(
+        &self,
+        settings: Option<crate::packet_flow::DevicePacketSettings>,
+        completion: Arc<DevicePacketSettingsCompletion>,
+    ) {
+        if settings.is_some() {
+            completion.finish(true);
+            return;
+        }
+        let cleared = Arc::clone(&self.cleared);
+        std::thread::spawn(move || {
+            // sleep: the platform's slow settings callback is the condition under test.
+            std::thread::sleep(Duration::from_millis(300));
+            cleared.store(true, Ordering::Release);
+            completion.finish(true);
+        });
+    }
+}
+
+/// A re-join starts its node although the replaced one is still clearing its
+/// settings, and only after that clear (J1400 P1-1).
+#[tokio::test]
+async fn a_replacement_session_waits_for_the_previous_node_to_stop() {
+    let directory = FixtureDirectory::new();
+    let (joined, acceptor) = identities();
+    let old_settings = Arc::new(SlowClearSettings::default());
+    let old = DeviceMeshSession::new(
+        directory.0.clone(),
+        old_settings.clone(),
+        Arc::clone(&joined),
+        Arc::default(),
+    )
+    .unwrap();
+    let (control, worker) = Control::open(Arc::clone(&old), &acceptor).await;
+    control.call(DeviceMeshAction::Identity, b"{}").await;
+    old.close();
+    drop(control);
+    worker.await.unwrap();
+
+    let new = DeviceMeshSession::new(
+        directory.0.clone(),
+        Arc::new(Settings::default()),
+        joined,
+        Arc::default(),
+    )
+    .unwrap();
+    let (control, worker) = Control::open(Arc::clone(&new), &acceptor).await;
+    let answered = tokio::time::timeout(WAIT, async {
+        control.call(DeviceMeshAction::Identity, b"{}").await
+    })
+    .await;
+    assert!(answered.is_ok(), "the replacement did not answer");
+    assert!(new.packet_flow().is_ok(), "the replacement has no node");
+    assert!(
+        old_settings.cleared.load(Ordering::Acquire),
+        "the replacement started before the old settings were cleared"
+    );
+    new.close();
+    drop(control);
+    worker.await.unwrap();
+}
+
+/// A shutdown returns only after the node has cleared its settings and released
+/// its state, so the provider can report the tunnel stopped (J1400 P1-1).
+#[tokio::test]
+async fn shutdown_waits_for_the_node_to_release_its_state() {
+    let directory = FixtureDirectory::new();
+    let (joined, acceptor) = identities();
+    let settings = Arc::new(SlowClearSettings::default());
+    let session = DeviceMeshSession::new(
+        directory.0.clone(),
+        settings.clone(),
+        joined,
+        Arc::default(),
+    )
+    .unwrap();
+    let (control, worker) = Control::open(Arc::clone(&session), &acceptor).await;
+    control.call(DeviceMeshAction::Identity, b"{}").await;
+    tokio::time::timeout(WAIT, session.shutdown())
+        .await
+        .unwrap();
+    assert!(settings.cleared.load(Ordering::Acquire));
+    assert!(ProviderStore::open(&directory.0).is_ok());
+    drop(control);
+    worker.await.unwrap();
+}
+
 /// An existing TCP flow survives EOF and an authenticated replacement with a new server epoch.
 #[tokio::test]
 async fn tcp_flow_survives_an_authenticated_carrier_replacement() {

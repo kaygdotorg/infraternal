@@ -61,21 +61,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
-        let retired = sessionLock.withLock {
+        let (retired, mesh) = sessionLock.withLock {
             join = nil
             reconnect?.cancel()
             reconnect = nil
             stopWatchingUnderlay()
             packetPump?.stop()
             packetPump = nil
-            meshSession?.close()
+            let previousMesh = meshSession
             meshSession = nil
             let previous = control
             control = nil
-            return previous
+            return (previous, previousMesh)
         }
         retired?.close()
-        completionHandler()
+        guard let mesh else {
+            completionHandler()
+            return
+        }
+        // The system may end the process once this reports back, so wait for the
+        // node to stop and release its state first.
+        Task {
+            await mesh.shutdown()
+            completionHandler()
+        }
     }
 
     /// Handles enrollment facts and a single URLSession-backed Rust join.

@@ -6,7 +6,7 @@ use crate::{
     packet_flow::{DevicePacketFlow, DevicePacketSettingsOwner},
 };
 use infraternal_link::{
-    device::close,
+    device::{REPLY_DEADLINE, close},
     device_stream::{DeviceMeshAction, DeviceStream, admission_close_code},
     join::Joined,
     server_leaf_floor::{ServerLeafFloor, validity_seconds},
@@ -21,11 +21,18 @@ use infraternal_mesh_node::{
 };
 use serde_json::json;
 use std::{
+    io,
     path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{io::DuplexStream, sync::watch, task::spawn_blocking};
+
+/// How long a new node waits for a replaced one to release the state directory.
+/// That covers one unanswered settings call and the worker's own shutdown.
+const LEASE_DEADLINE: Duration = REPLY_DEADLINE.saturating_mul(2);
+/// The pause between attempts to take the directory lease.
+const LEASE_RETRY: Duration = Duration::from_millis(20);
 
 /// One tunnel and enrollment, held by the provider across control connections.
 #[derive(uniffi::Object)]
@@ -49,6 +56,8 @@ pub struct DeviceMeshSession {
     node: Arc<Mutex<Option<MobileNode>>>,
     /// Wake any active control worker after this provider session ends.
     stopped: watch::Sender<bool>,
+    /// Becomes true once a retired session's node has stopped and let go of its state.
+    torn_down: Arc<watch::Sender<bool>>,
 }
 
 /// The authenticated generation and the platform's view of the running node.
@@ -93,6 +102,7 @@ impl DeviceMeshSession {
             state: Mutex::default(),
             node: Arc::default(),
             stopped: watch::channel(false).0,
+            torn_down: Arc::new(watch::channel(false).0),
         }))
     }
 
@@ -133,22 +143,39 @@ impl DeviceMeshSession {
     }
 
     /// Restore the node from its private directory and start its packet worker.
+    ///
+    /// A session replaced a moment ago may still hold the directory while its
+    /// worker clears its settings. The lease is released only after that, so waiting
+    /// for it also orders the old settings update before any new one.
     fn start_node(&self) -> Result<(MobileNode, Arc<DevicePacketFlow>), TunnelError> {
         let enrolment = Enrolment::new(
             &self.joined.ca,
             &self.joined.host_id.to_string(),
             &self.joined.identity.signer.public_key_spki(),
         );
-        let (open, ready) =
-            DevicePacketFlow::prepare(Arc::clone(&self.settings), self.stopped.subscribe());
-        let node = Node::restore_with_open(&self.directory, Some(&enrolment), || Ok(open))
-            .map_err(|_| TunnelError::Runtime)?;
-        let flow = DevicePacketFlow::from_registered(ready)?;
-        let mesh = MobileNode {
-            node,
-            directory: self.directory.clone(),
-        };
-        Ok((mesh, flow))
+        let deadline = Instant::now() + LEASE_DEADLINE;
+        loop {
+            let (open, ready) =
+                DevicePacketFlow::prepare(Arc::clone(&self.settings), self.stopped.subscribe());
+            match Node::restore_with_open(&self.directory, Some(&enrolment), || Ok(open)) {
+                Ok(node) => {
+                    let flow = DevicePacketFlow::from_registered(ready)?;
+                    let mesh = MobileNode {
+                        node,
+                        directory: self.directory.clone(),
+                    };
+                    return Ok((mesh, flow));
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline
+                        && !*self.stopped.borrow() =>
+                {
+                    std::thread::sleep(LEASE_RETRY);
+                }
+                Err(_) => return Err(TunnelError::Runtime),
+            }
+        }
     }
 
     /// Limit detached packet delivery by the same certificate validity as a connected device.
@@ -180,9 +207,11 @@ impl DeviceMeshSession {
             flow.admit_packets(false);
         }
         let node = Arc::clone(&self.node);
+        let torn_down = Arc::clone(&self.torn_down);
         std::thread::spawn(move || {
             let retired = node.lock().unwrap_or_else(PoisonError::into_inner).take();
             drop(retired);
+            torn_down.send_replace(true);
         });
     }
 
@@ -323,6 +352,14 @@ impl DeviceMeshSession {
     /// End the provider-owned node and reject subsequent control attempts.
     pub fn close(&self) {
         self.retire(None);
+    }
+
+    /// Close, then wait until the node has stopped, cleared its settings and
+    /// released its state. The provider waits for this before it reports a stop.
+    pub async fn shutdown(&self) {
+        self.retire(None);
+        let mut done = self.torn_down.subscribe();
+        let _ = done.wait_for(|done| *done).await;
     }
 }
 
