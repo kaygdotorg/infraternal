@@ -91,7 +91,9 @@ test("the short fingerprint is the first sixteen characters in groups of four", 
   expect(shortFingerprint(FINGERPRINT)).toBe("AbCd EfGh IjKl MnOp");
 });
 
+/** A waiting phone as the server reviews it. */
 const phone = { kind: "join_machine", hostname: "iphone", mode: "device", key_fingerprint: FINGERPRINT, match_words: ["unit", "shock", "unhappy"], account: "Fixture owner" };
+/** An entry of the waiting list: a 32-byte digest in unpadded base64url. */
 const ENTRY = "E".repeat(43);
 
 test("a phone is read with its words and account, by its code or by its waiting-list entry", async () => {

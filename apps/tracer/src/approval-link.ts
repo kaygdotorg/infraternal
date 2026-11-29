@@ -30,6 +30,7 @@ export interface ApprovalLinkRead {
 const MORE_THAN_ONE_SIGN_IN = "This sign-in link has more than one code. Ask the person who started it to run infraternal sign-in again.";
 const MORE_THAN_ONE_JOIN = "This link has more than one code. Run infraternal up again on the machine you want to add.";
 
+/** Read the approval link in `location`, if any, and say what the address must be changed to. */
 export function readApprovalLink(location: Pick<URL, "pathname" | "search" | "hash">): ApprovalLinkRead {
   const query = new URLSearchParams(location.search);
   const fragment = new URLSearchParams(location.hash.startsWith("#") ? location.hash.slice(1) : location.hash);

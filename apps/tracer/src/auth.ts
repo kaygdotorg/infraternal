@@ -187,6 +187,7 @@ function isHostName(value: unknown): value is string {
  * which only ever opens a phone's or tablet's request.
  */
 export async function inspectDeviceApproval(code: string, expected: "sign_in"): Promise<DeviceApprovalReview>;
+/** A join review, named by a code or, with `listed`, by a waiting-list entry. */
 export async function inspectDeviceApproval(code: string, expected: "join_machine", listed?: boolean): Promise<JoinApprovalReview>;
 /** The implementation of the two overloads above: one inspection, checked against the kind the link expects. */
 export async function inspectDeviceApproval(code: string, expected: ApprovalReview["kind"] = "sign_in", listed = false): Promise<ApprovalReview> {
@@ -254,12 +255,14 @@ export async function approveDeviceApproval(code: string, kind: ApprovalReview["
   }
 }
 
+/** The sentence for a link whose code or entry is not whole, which never reaches the server. */
 function invalidDeviceApprovalLink(kind: ApprovalReview["kind"]): AuthError {
   return new AuthError(kind === "join_machine"
     ? "This link is incomplete. Run infraternal up again on the machine, or tap Join device again on the phone."
     : "This sign-in link is incomplete. Ask the person who started it to run infraternal sign-in again.");
 }
 
+/** Put a refused or unknown request into words about the kind of link that was opened. */
 function deviceApprovalError(error: unknown, kind: ApprovalReview["kind"]): unknown {
   const join = kind === "join_machine";
   if (error instanceof AuthError && error.status === 401) {

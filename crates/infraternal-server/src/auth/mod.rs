@@ -13,6 +13,7 @@ mod bootstrap_authorization;
 mod committed;
 pub(crate) mod cookies;
 mod crypto;
+/// Who may approve a waiting request, how it is named, and its audit record (#580).
 mod device_approval;
 mod devices;
 #[cfg(feature = "remote")]

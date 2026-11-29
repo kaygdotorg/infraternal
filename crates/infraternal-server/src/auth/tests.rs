@@ -1066,6 +1066,7 @@ async fn device_join_request_inspects_as_a_key_and_mode_bound_machine_join() {
     assert!(review.get("key_fingerprint").is_some());
 }
 
+/// Only the owner may open a join request or start its approval.
 #[tokio::test]
 async fn device_join_approval_requires_the_owner_session() {
     let _guard = SERIAL.lock().await;

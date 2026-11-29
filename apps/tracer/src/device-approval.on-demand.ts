@@ -39,6 +39,7 @@ export interface Approved {
   back?: () => void;
 }
 
+/** What the page does once the person has decided, or left without deciding. */
 export interface ApprovalHooks {
   /** The server accepted the approval. */
   onApproved: (approved: Approved) => void;
@@ -135,6 +136,7 @@ const ACTION_BLOCK = `<div class="auth-note"><div><p class="auth-message" id="de
       <button class="auth-primary auth-login" id="device-approval-approve" type="button">${KEY_MARK}<span>Approve with passkey</span><span class="busy-count" hidden></span></button>
       <div class="auth-note"><div><p class="auth-loading" id="device-approval-status" role="status" aria-live="polite"></p></div></div>`;
 
+/** "Approve device sign-in": the computer, how long its key lasts and exactly what it may do. */
 function renderReview(
   host: HTMLElement,
   code: string,
@@ -299,6 +301,7 @@ function wireApproval(host: HTMLElement, code: string, approved: Approved, hooks
   });
 }
 
+/** A request that cannot be approved: what happened and what to do, with the way back when the Inbox opened it. */
 function renderError(host: HTMLElement, join: boolean, message: string, back?: () => void): void {
   const title = join ? "Can't add this machine" : "Device sign-in unavailable";
   host.innerHTML = `<section class="auth-screen" aria-label="${title}">

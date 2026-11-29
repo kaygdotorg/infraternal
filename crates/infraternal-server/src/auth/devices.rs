@@ -95,6 +95,7 @@ const MAX_APPROVAL_CEREMONIES: usize = 1024;
 #[derive(Default)]
 pub(super) struct ApprovalCeremonies(pub(super) HashMap<String, ApprovalCeremony>, u64);
 
+/// One passkey ceremony that may approve exactly one request for one session.
 pub(super) struct ApprovalCeremony {
     /// `sign_in` or `join_machine`, read when the ceremony started.
     kind: String,

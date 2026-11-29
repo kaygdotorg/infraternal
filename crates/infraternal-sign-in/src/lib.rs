@@ -31,6 +31,7 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+/// The three words a waiting device and its approval page both show.
 mod match_words;
 pub use match_words::{MATCH_WORD_COUNT, device_match_words, match_words, stored_match_words};
 

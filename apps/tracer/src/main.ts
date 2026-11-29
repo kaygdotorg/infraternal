@@ -347,6 +347,7 @@ function renderUnavailable(message: string, retryAt?: number): void {
   scheduleBackdrop();
 }
 
+/** The sign-in or first-run card; after a sign-in it opens the approval the page was reached for, if any. */
 function renderAuth(
   setupRequired: boolean,
   message = "",
@@ -390,6 +391,7 @@ async function showDeviceApproval(kind: ApprovalKind, code?: string, error?: str
   scheduleBackdrop();
 }
 
+/** The success screen of the approval this page just made, drawn again when the page resumes. */
 async function showDeviceApprovalSuccess(): Promise<void> {
   authLight();
   document.documentElement.removeAttribute("data-ui-font");
