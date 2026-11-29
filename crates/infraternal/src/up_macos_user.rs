@@ -440,7 +440,7 @@ pub(crate) async fn run(
     Ok(result)
 }
 
-/// A repeated installer command may succeed only for the same complete release and enrollment.
+/// A repeated installer command requires the same release, enrollment and a running agent.
 fn installer_already_joined(
     paths: &Paths,
     uid: u32,
@@ -475,7 +475,20 @@ fn installer_already_joined(
     };
 
     if matches().unwrap_or(false) {
-        return Ok(true);
+        match agent_running(uid) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {
+                eprintln!(
+                    "This Mac has this release, but its infraternal agent is not running. Sign in again to start it."
+                );
+            }
+            Err(_) => {
+                eprintln!(
+                    "This Mac has this release, but launchd could not report its agent state."
+                );
+            }
+        }
+        return Err(Failure::InstallConflict);
     }
     eprintln!("This Mac already has an installation. Manage it before joining again.");
     Err(Failure::InstallConflict)
