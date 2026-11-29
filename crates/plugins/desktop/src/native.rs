@@ -605,8 +605,8 @@ fn accept_blocking(listener: &UnixListener) -> io::Result<Option<UnixStream>> {
 struct LaunchHandshake<'a> {
     pid_path: &'a Path,
     socket_path: &'a Path,
-    /// The installed capture executable, canonical; the connecting process must run it.
-    executable: &'a Path,
+    /// The capture app's code requirement: the connecting process must satisfy it.
+    capture: &'a infraternal_code_identity::PeerRequirement,
     /// Pid read from the pid file, once published.
     companion_pid: Option<u32>,
     /// Exit watch, created as soon as the pid is known.
@@ -639,16 +639,16 @@ impl LaunchHandshake<'_> {
 
     /// Tries to accept the companion's connection. Returns `None` if nobody has
     /// connected yet. A connection is accepted only if it is from this user,
-    /// the companion has published a pid that matches the one being watched,
-    /// and the kernel names that same pid as the connecting process, running
-    /// the installed capture executable (#615); otherwise it is an error.
+    /// its code, read by the kernel's audit token for this connection, is the
+    /// signed capture app from this helper's own signer (#615, J1413), and the
+    /// kernel names the pid the companion published as the one being watched;
+    /// otherwise it is an error.
     ///
-    /// The pid file alone is not an identity: any program of this login could
-    /// write it and connect first, and would then receive the viewer's
-    /// commands. The peer pid comes from the kernel's credentials for this
-    /// connection, and its executable must be the installed companion. A
-    /// program that runs that genuine companion gets one that checks its own
-    /// peer is this helper (`main.swift`).
+    /// Neither the pid file nor the process's reported path is an identity:
+    /// any program of this login could write the file, and `ps` shows a
+    /// command name a process sets for itself. Only the code signature on the
+    /// audit token names the code. The pid match keeps cleanup signals on the
+    /// process that really connected.
     fn accept(&mut self, listener: &UnixListener) -> io::Result<Option<UnixStream>> {
         self.update_companion_pid()?;
         let Some(stream) = accept_blocking(listener)? else {
@@ -661,8 +661,8 @@ impl LaunchHandshake<'_> {
                 "Desktop companion did not publish its launch identity.",
             ));
         };
-        let peer = crate::socket::peer_pid(&stream)?;
-        if peer != pid || !runs_executable(peer, self.executable)? {
+        self.capture.verify(&stream)?;
+        if crate::socket::peer_pid(&stream)? != pid {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Only the desktop companion this helper launched may connect.",
@@ -738,6 +738,11 @@ fn spawn_via_launch_services(
     encoder: bool,
     surface: bool,
 ) -> io::Result<SpawnedCompanion> {
+    // Fails closed: a helper with no signing certificate cannot name the
+    // capture app's signer, so it starts no companion at all.
+    let capture = infraternal_code_identity::PeerRequirement::for_identifier(
+        "com.infraternal.desktop.helper",
+    )?;
     let bundle = companion_app_bundle(executable)?;
     let private_directory = PrivateDirectory::create()?;
     let socket_path = private_directory.0.join("s");
@@ -759,11 +764,10 @@ fn spawn_via_launch_services(
             })
             .spawn()?;
 
-    let installed = executable.canonicalize()?;
     let mut handshake = LaunchHandshake {
         pid_path: &pid_path,
         socket_path: &socket_path,
-        executable: &installed,
+        capture: &capture,
         companion_pid: None,
         companion: None,
         pid_ready_ms: None,
@@ -810,23 +814,6 @@ fn spawn_via_launch_services(
         }
         thread::sleep(std::time::Duration::from_millis(5));
     }
-}
-
-/// Whether process `pid` runs `executable` (a canonical path), by the full
-/// executable path the kernel reports for it (`ps -o comm=`, unabridged).
-#[cfg(all(target_os = "macos", not(test)))]
-fn runs_executable(pid: u32, executable: &Path) -> io::Result<bool> {
-    let pid = pid.to_string();
-    let output = Command::new("/bin/ps")
-        .args(["-p", pid.as_str(), "-o", "comm=", "-ww"])
-        .output()?;
-    if !output.status.success() {
-        return Ok(false);
-    }
-    let reported = String::from_utf8_lossy(&output.stdout);
-    Ok(Path::new(reported.trim_end_matches('\n'))
-        .canonicalize()
-        .is_ok_and(|path| path == executable))
 }
 
 /// A companion's named permission refusal, carried inside an [`io::Error`] so the
