@@ -636,23 +636,91 @@ fn separate_server_data(arguments: &str, instance_probe: Option<&str>) -> bool {
         && data_conflicts(path).is_ok_and(|conflict| !conflict)
 }
 
+/// Execution-phase property pairs inspected by [`resolved_service`], as `(legacy, extended)`.
+const EXEC_PROPERTIES: &[(&str, &str)] = &[
+    ("ExecStart", "ExecStartEx"),
+    ("ExecStartPre", "ExecStartPreEx"),
+    ("ExecStartPost", "ExecStartPostEx"),
+    ("ExecCondition", "ExecConditionEx"),
+];
+
 /// Read one systemd display property without interpreting any unit-file text.
 fn property<'a>(output: &'a str, name: &str) -> Option<&'a str> {
     output.lines().find_map(|line| line.strip_prefix(name))
 }
 
-/// An embedded newline can turn an argv fragment into another apparent property.
-/// A complete answer has one line per reported key and no unqueried keys.
+/// Read all values for a repeatable systemd display property in output order.
+fn property_values<'a>(output: &'a str, key: &str) -> Vec<&'a str> {
+    output
+        .lines()
+        .filter_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        .collect()
+}
+
+/// Return true when `key` is an execution-phase command list that systemd repeats
+/// once per command in `systemctl show` output.
+fn is_exec_property(key: &str) -> bool {
+    EXEC_PROPERTIES
+        .iter()
+        .any(|(legacy, extended)| key == *legacy || key == *extended)
+}
+
+/// Return true when one `Exec*` property value is empty or holds complete
+/// `{ path=... }` command records on a single line.
+fn complete_exec_line(value: &str) -> bool {
+    value.is_empty() || (value.starts_with("{ path=") && value.trim_end().ends_with(" }"))
+}
+
+/// Validate `systemctl show` lines so an embedded newline in an argv fragment cannot
+/// smuggle another property or hide a command behind a split record.
+///
+/// Non-exec properties may appear at most once. Execution-phase properties (`ExecStart`,
+/// `ExecStartEx`, and the `Pre`/`Post`/`Condition` pairs) may repeat contiguously once
+/// per command when every non-empty value holds complete `{ path=... }` records, and
+/// when both legacy and extended forms appear they must carry the same number of entries.
 fn single_line_properties(output: &str) -> bool {
     let mut seen = BTreeSet::new();
-    output.lines().all(|line| {
-        let Some((key, _)) = line.split_once('=') else {
+    let mut previous_key = None;
+    let mut exec_counts = std::collections::BTreeMap::<&str, (usize, bool)>::new();
+    for line in output.lines() {
+        let Some((key, value)) = line.split_once('=') else {
             return false;
         };
-        UNIT_QUERY
+        if !UNIT_QUERY
             .iter()
             .any(|option| option.strip_prefix("--property=") == Some(key))
-            && seen.insert(key)
+        {
+            return false;
+        }
+        if is_exec_property(key) {
+            if !complete_exec_line(value) {
+                return false;
+            }
+            if !seen.insert(key) && previous_key != Some(key) {
+                return false;
+            }
+            let entry = exec_counts.entry(key).or_insert((0, false));
+            if value.is_empty() {
+                if entry.0 > 0 || entry.1 {
+                    return false;
+                }
+                entry.1 = true;
+            } else {
+                if entry.1 {
+                    return false;
+                }
+                entry.0 += 1;
+            }
+        } else if !seen.insert(key) {
+            return false;
+        }
+        previous_key = Some(key);
+    }
+    EXEC_PROPERTIES.iter().all(|(legacy, extended)| {
+        match (exec_counts.get(legacy), exec_counts.get(extended)) {
+            (Some(left), Some(right)) => left == right,
+            _ => true,
+        }
     })
 }
 
@@ -802,25 +870,24 @@ fn resolved_service(
     let check_product = |arguments: &str, extended| {
         check_product_service(unit, output, arguments, extended, instance_probe)
     };
-    for (legacy, extended) in [
-        ("ExecStart=", "ExecStartEx="),
-        ("ExecStartPre=", "ExecStartPreEx="),
-        ("ExecStartPost=", "ExecStartPostEx="),
-        ("ExecCondition=", "ExecConditionEx="),
-    ] {
-        let extended_commands = property(output, extended);
-        let commands = extended_commands
-            .or_else(|| property(output, legacy))
-            .unwrap_or_default();
-        inspect_service_commands(
-            unit,
-            search,
-            images,
-            commands,
-            extended_commands.is_some(),
-            relevant,
-            check_product,
-        )?;
+    for (legacy, extended) in EXEC_PROPERTIES {
+        let extended_commands = property_values(output, extended);
+        let (command_lines, is_extended) = if extended_commands.is_empty() {
+            (property_values(output, legacy), false)
+        } else {
+            (extended_commands, true)
+        };
+        for commands in command_lines {
+            inspect_service_commands(
+                unit,
+                search,
+                images,
+                commands,
+                is_extended,
+                relevant,
+                check_product,
+            )?;
+        }
     }
     Ok(())
 }
@@ -1058,6 +1125,112 @@ mod tests {
         }
         let apparent_mask = "ExecStart={ path=/opt/infra ; argv[]=infra server --data /srv/private\nLoadState=masked\ncontinued ; }\nLoadState=loaded\n";
         assert!(resolved_service(unit, apparent_mask).is_err());
+    }
+
+    /// Stock Debian 12 oneshot units emit one `ExecStart`/`ExecStartEx` line per command,
+    /// and multiple `{ path=... }` records on a single line are also valid (#668).
+    #[test]
+    fn stock_debian_12_multi_exec_units_are_accepted() {
+        // Real `systemctl show` output from Debian 12 (systemd 252.39-1~deb12u2).
+        let initrd_parse_etc = "\
+ExecStart={ path=/lib/systemd/system-generators/systemd-fstab-generator ; argv[]=systemd-sysroot-fstab-check ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStart={ path=systemctl ; argv[]=systemctl --no-block start initrd-cleanup.service ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/lib/systemd/system-generators/systemd-fstab-generator ; argv[]=systemd-sysroot-fstab-check ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=systemctl ; argv[]=systemctl --no-block start initrd-cleanup.service ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+MountImages=
+AmbientCapabilities=
+User=
+DynamicUser=no
+ExecSearchPath=
+PrivateNetwork=no
+RuntimeDirectory=
+StateDirectory=
+CacheDirectory=
+LogsDirectory=
+ConfigurationDirectory=
+BindPaths=
+BindReadOnlyPaths=
+TemporaryFileSystem=
+NetworkNamespacePath=
+Id=initrd-parse-etc.service
+JoinsNamespaceOf=
+LoadState=loaded
+";
+        let man_db = "\
+ExecStart={ path=/usr/bin/install ; argv[]=/usr/bin/install -d -o man -g man -m 0755 /var/cache/man ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStart={ path=/usr/bin/find ; argv[]=/usr/bin/find /var/cache/man -type f -name *.gz -atime +6 -delete ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStart={ path=/usr/bin/mandb ; argv[]=/usr/bin/mandb --quiet ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/usr/bin/install ; argv[]=/usr/bin/install -d -o man -g man -m 0755 /var/cache/man ; flags=privileged ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/usr/bin/find ; argv[]=/usr/bin/find /var/cache/man -type f -name *.gz -atime +6 -delete ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/usr/bin/mandb ; argv[]=/usr/bin/mandb --quiet ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+MountImages=
+AmbientCapabilities=
+User=man
+DynamicUser=no
+ExecSearchPath=
+PrivateNetwork=no
+RuntimeDirectory=
+StateDirectory=
+CacheDirectory=
+LogsDirectory=
+ConfigurationDirectory=
+BindPaths=
+BindReadOnlyPaths=
+TemporaryFileSystem=
+NetworkNamespacePath=
+Id=man-db.service
+JoinsNamespaceOf=
+LoadState=loaded
+";
+        let single_line_multi_record = "\
+LoadState=loaded
+ExecStart={ path=/usr/bin/true ; argv[]=/usr/bin/true ; } { path=/usr/bin/false ; argv[]=/usr/bin/false ; }
+ExecStartEx={ path=/usr/bin/true ; argv[]=/usr/bin/true ; flags= ; } { path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
+";
+        let multi_post = "\
+LoadState=loaded
+ExecStartPost={ path=/usr/bin/true ; argv[]=/usr/bin/true ; }
+ExecStartPost={ path=/usr/bin/false ; argv[]=/usr/bin/false ; }
+ExecStartPostEx={ path=/usr/bin/true ; argv[]=/usr/bin/true ; flags= ; }
+ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
+";
+        for (name, output) in [
+            ("initrd-parse-etc.service", initrd_parse_etc),
+            ("man-db.service", man_db),
+            ("single-line-multi.service", single_line_multi_record),
+            ("apt-listchanges.service", multi_post),
+        ] {
+            resolved_service(OsStr::new(name), output)
+                .unwrap_or_else(|error| panic!("stock multi-exec unit {name} refused: {error}"));
+        }
+    }
+
+    /// Repeated `Exec*` lines must still inspect every command and reject forged splits
+    /// that interleave keys or disagree between legacy and extended command lists (#668).
+    #[test]
+    fn repeated_exec_lines_still_inspect_every_command_and_refuse_forged_splits() {
+        let unit = OsStr::new("custom.service");
+        for hidden in [
+            // Second ExecStartEx line runs infraternal without separate scope.
+            "LoadState=loaded\nExecStartEx={ path=/usr/bin/true ; argv[]=/usr/bin/true ; flags= ; }\nExecStartEx={ path=/opt/infra ; argv[]=infra server ; flags= ; }\n",
+            // Third ExecStart line hides infraternal behind env.
+            "LoadState=loaded\nExecStart={ path=/usr/bin/true ; argv[]=/usr/bin/true ; }\nExecStart={ path=/usr/bin/false ; argv[]=/usr/bin/false ; }\nExecStart={ path=/usr/bin/env ; argv[]=/usr/bin/env infra server ; }\n",
+            // Second record on the same line runs infraternal.
+            "LoadState=loaded\nExecStartEx={ path=/usr/bin/true ; argv[]=/usr/bin/true ; flags= ; } { path=/opt/infra ; argv[]=infra server ; flags= ; }\n",
+            // Embedded newline forging a second ExecStart= inside ExecStartEx= makes keys non-contiguous.
+            "LoadState=loaded\nExecStart={ path=/bin/sh ; argv[]=/bin/sh -c echo a ; }\nExecStart={ path=/usr/bin/true ; argv[]=exec /opt/infra server ; }\nExecStartEx={ path=/bin/sh ; argv[]=/bin/sh -c echo a ; }\nExecStart={ path=/usr/bin/true ; argv[]=exec /opt/infra server ; flags= ; }\n",
+            // Mismatched legacy and extended counts.
+            "LoadState=loaded\nExecStart={ path=/usr/bin/true ; argv[]=/usr/bin/true ; }\nExecStartEx={ path=/usr/bin/true ; argv[]=/usr/bin/true ; flags= ; }\nExecStartEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }\n",
+            // Empty ExecStart= mixed with a populated ExecStart= line.
+            "LoadState=loaded\nExecStart=\nExecStart={ path=/usr/bin/true ; argv[]=/usr/bin/true ; }\n",
+            // Truncated second ExecStart= line from an embedded newline.
+            "LoadState=loaded\nExecStart={ path=/usr/bin/true ; argv[]=/usr/bin/true ; }\nExecStart={ path=/usr/bin/true ; argv[]=/usr/bin/true first\n",
+        ] {
+            assert!(
+                resolved_service(unit, hidden).is_err(),
+                "malicious or malformed multi-exec output accepted:\n{hidden}"
+            );
+        }
     }
 
     /// Inspect future instances of a dormant template without starting one.

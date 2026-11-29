@@ -22,6 +22,16 @@ use uuid::Uuid;
 /// Issuer primitive selected by the owner in D168.
 pub const CA_KEY_ALGORITHM: CaAlgorithm = CaAlgorithm::Ed25519;
 
+/// How far a newly issued or renewed host/device leaf's `notBefore` is backdated
+/// from server time: five minutes (#669).
+///
+/// A joining machine or iPhone whose wall clock trails the server by even a fraction
+/// of a second across a second boundary otherwise rejects its brand-new certificate
+/// with `CERT_NOT_YET_VALID` / `NotValidYet`. Backdating `notBefore` while keeping
+/// the exact 7-day (`604_800` s) validity window never extends `notAfter` beyond
+/// `now + 604_800` (D133).
+pub(crate) const HOST_CERT_BACKDATE: i64 = 300;
+
 /// The two issuer candidates proposed on #78; host keys stay Ed25519 in either case.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CaAlgorithm {
@@ -181,11 +191,56 @@ impl CertificateAuthority {
         csr: &ValidatedCsr,
         now: i64,
     ) -> Result<SignedCertificate, CaError> {
-        let end = now
-            .checked_add(604_800)
-            .filter(|_| now >= 0)
-            .ok_or(CaError)?;
-        let start_time = Asn1Time::from_unix(now).map_err(|_| CaError)?;
+        self.sign_host_with_bounds(host, csr, now, 0, None)
+    }
+
+    /// Issue a seven-day client-only identity with `notBefore` backdated by
+    /// [`HOST_CERT_BACKDATE`] from `now`, clamped to the issuer's `notBefore`
+    /// and any caller-supplied `min_not_before` floor (#669, J1449 P1-2/P2-3).
+    ///
+    /// Every production signing path (join, renew, identity rotation, and
+    /// certificate recovery) calls this helper so no path can pass zero backdate
+    /// by accident. Recovery passes `Some(predecessor_not_after)` so the new leaf
+    /// still starts at or after the expired predecessor's `notAfter`.
+    /// # Errors
+    /// Refuses negative time, a floor in the future, a leaf already expired at
+    /// `now`, or an issuer whose validity window does not cover the leaf.
+    pub(crate) fn sign_host_backdated(
+        &self,
+        host: Uuid,
+        csr: &ValidatedCsr,
+        now: i64,
+        min_not_before: Option<i64>,
+    ) -> Result<SignedCertificate, CaError> {
+        self.sign_host_with_bounds(host, csr, now, HOST_CERT_BACKDATE, min_not_before)
+    }
+
+    /// Sign a seven-day client leaf backdated by `backdate`, clamped to `0`,
+    /// the issuer's `notBefore`, and `min_not_before`.
+    fn sign_host_with_bounds(
+        &self,
+        host: Uuid,
+        csr: &ValidatedCsr,
+        now: i64,
+        backdate: i64,
+        min_not_before: Option<i64>,
+    ) -> Result<SignedCertificate, CaError> {
+        if now < 0 || backdate < 0 {
+            return Err(CaError);
+        }
+        let issuer_start = asn1_unix_seconds(self.0.issuer.not_before())?;
+        let mut start = now.saturating_sub(backdate).max(0).max(issuer_start);
+        if let Some(floor) = min_not_before {
+            start = start.max(floor);
+        }
+        if start > now {
+            return Err(CaError);
+        }
+        let end = start.checked_add(604_800).ok_or(CaError)?;
+        if end <= now {
+            return Err(CaError);
+        }
+        let start_time = Asn1Time::from_unix(start).map_err(|_| CaError)?;
         let end_time = Asn1Time::from_unix(end).map_err(|_| CaError)?;
         if self.0.issuer.not_before() > start_time || self.0.issuer.not_after() < end_time {
             return Err(CaError);
@@ -217,7 +272,7 @@ impl CertificateAuthority {
             fingerprint: Sha256::digest(&der).into(),
             issuer_fingerprint: Sha256::digest(&issuer_der).into(),
             public_key,
-            not_before: now,
+            not_before: start,
             not_after: end,
         };
         Ok(SignedCertificate { der, record })
@@ -471,6 +526,16 @@ impl CertificateAuthority {
         )?;
         Ok(builder.build())
     }
+}
+
+/// Convert an OpenSSL ASN.1 time to Unix seconds relative to the epoch.
+fn asn1_unix_seconds(time: &openssl::asn1::Asn1TimeRef) -> Result<i64, CaError> {
+    let epoch = Asn1Time::from_unix(0).map_err(|_| CaError)?;
+    let diff = epoch.diff(time).map_err(|_| CaError)?;
+    i64::from(diff.days)
+        .checked_mul(86_400)
+        .and_then(|days| days.checked_add(i64::from(diff.secs)))
+        .ok_or(CaError)
 }
 
 /// Signing tests, and the CA fixtures other modules' tests reuse.
@@ -822,6 +887,49 @@ pub(crate) mod tests {
             rss(),
             f64::from(u32::try_from(rss().saturating_sub(before)).unwrap()) / 1000.0,
             std::fs::read_to_string("/proc/loadavg").unwrap().trim()
+        );
+    }
+
+    /// #669 (J1449 P1-2, P2-3, P2-6): `sign_host_backdated` backdates by
+    /// `HOST_CERT_BACKDATE`, clamps to a young issuer's `notBefore`, and clamps
+    /// to a recovery predecessor's `notAfter` floor without extending the 7-day window.
+    #[test]
+    fn sign_host_backdated_clamps_to_young_issuer_and_recovery_floor() {
+        let ca = test_authority();
+        let host = Uuid::from_u128(99);
+        let csr = malicious_csr();
+
+        // Standard backdate when issuer started long before `now` (test issuer starts at 1_700_000_000).
+        let now = 1_800_000_000;
+        let normal = ca.sign_host_backdated(host, &csr, now, None).unwrap();
+        assert_eq!(normal.record.not_before, now - HOST_CERT_BACKDATE);
+        assert_eq!(normal.record.not_after, now - HOST_CERT_BACKDATE + 604_800);
+
+        // Young issuer (started 50 s ago): clamp `notBefore` to issuer `notBefore`.
+        let young_now = 1_700_000_050;
+        let young = ca.sign_host_backdated(host, &csr, young_now, None).unwrap();
+        assert_eq!(young.record.not_before, 1_700_000_000);
+        assert_eq!(young.record.not_after, 1_700_000_000 + 604_800);
+
+        // Recovery with predecessor expired 40 s ago: clamp `notBefore` to predecessor `notAfter`.
+        let predecessor_not_after = now - 40;
+        let recovered_recent = ca
+            .sign_host_backdated(host, &csr, now, Some(predecessor_not_after))
+            .unwrap();
+        assert_eq!(recovered_recent.record.not_before, predecessor_not_after);
+        assert_eq!(
+            recovered_recent.record.not_after,
+            predecessor_not_after + 604_800
+        );
+
+        // Recovery with predecessor expired 1000 s ago: full `HOST_CERT_BACKDATE` applies.
+        let recovered_older = ca
+            .sign_host_backdated(host, &csr, now, Some(now - 1000))
+            .unwrap();
+        assert_eq!(recovered_older.record.not_before, now - HOST_CERT_BACKDATE);
+        assert_eq!(
+            recovered_older.record.not_after,
+            now - HOST_CERT_BACKDATE + 604_800
         );
     }
 }

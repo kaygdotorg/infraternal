@@ -6,6 +6,7 @@
  */
 import { tracerEvidencePath } from "./evidence-path";
 import { expect, test, type Page } from "playwright/test";
+import { expectKeyValueWrapping } from "./helpers/key-value-wrapping";
 
 // These journeys contain several real socket/UI operations. The functional
 // watchdog must cover the existing 45-second readiness waits; it is not a
@@ -72,6 +73,22 @@ async function addTyped(page: Page, host: string): Promise<void> {
   await inWizard(page, "Continue").click();
 }
 const consoleWindows = (page: Page) => probe(page, (p) => p.views().find((v) => v.id === "console")?.windows ?? []);
+
+for (const [name, viewport] of [["desktop", { width: 1440, height: 900 }], ["phone", { width: 393, height: 852 }]] as const) {
+  for (const theme of ["ink", "paper"]) {
+    test(`the shared add-machine facts stay readable: ${name} ${theme}`, async ({ page }) => {
+      await open(page, "", {}, theme);
+      await page.setViewportSize(viewport);
+      await openWizard(page);
+      await addTyped(page, "needs-key.lab");
+      await expect(page.getByRole("heading", { name: /Sign in to needs-key\.lab/ })).toBeVisible({ timeout: 15_000 });
+      const rows = page.locator("[data-kv='server'] .ui-kv-row");
+      await expect(rows).toHaveCount(2);
+      await expectKeyValueWrapping(rows, `add machine ${name} ${theme}`);
+      await page.screenshot({ path: tracerEvidencePath("J1416", `add-machine-key-${name}-${theme}.png`) });
+    });
+  }
+}
 
 test("the toolbar button and the palette open the wizard", async ({ page }) => {
   await open(page);

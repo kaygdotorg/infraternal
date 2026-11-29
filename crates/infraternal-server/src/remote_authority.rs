@@ -422,8 +422,11 @@ impl EnrollmentStore {
         now: i64,
     ) -> Result<(), EnrollmentError> {
         if now < 0
-            || certificate.not_before != now
-            || now.checked_add(604_800) != Some(certificate.not_after)
+            || certificate.not_before < 0
+            || certificate.not_before > now
+            || certificate.not_before < now.saturating_sub(crate::ca::HOST_CERT_BACKDATE)
+            || certificate.not_after <= now
+            || certificate.not_before.checked_add(604_800) != Some(certificate.not_after)
         {
             return Err(EnrollmentError::Denied);
         }
@@ -982,7 +985,17 @@ pub(crate) mod tests {
             Err(EnrollmentError::Denied)
         ));
         assert!(matches!(
-            store.renew(&[2; 32], &certificate(3, 201), 202).await,
+            store.renew(&[2; 32], &certificate(3, 203), 202).await,
+            Err(EnrollmentError::Denied)
+        ));
+        assert!(matches!(
+            store
+                .renew(
+                    &[2; 32],
+                    &certificate(3, 201),
+                    201 + crate::ca::HOST_CERT_BACKDATE + 1
+                )
+                .await,
             Err(EnrollmentError::Denied)
         ));
     }

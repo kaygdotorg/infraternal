@@ -7,8 +7,11 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+# The word list of the match words; the server already uses it for recovery words.
+bip39.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true

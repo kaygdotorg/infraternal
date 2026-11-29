@@ -55,7 +55,7 @@ const HANDSHAKE: Duration = Duration::from_secs(5);
 /// host certificate, its signature and Finished, together about 4 KiB),
 /// possibly the first protocol frame sent with them, and the WebSocket
 /// headers around each, with room to spare (#572 finding 6).
-const PROOF_READ_BUDGET: usize = 16 * 1024;
+pub(crate) const PROOF_READ_BUDGET: usize = 16 * 1024;
 
 /// Caps how many bytes an unauthenticated `/remote/agent` socket may read
 /// until its host is admitted (#572 finding 6).
@@ -89,7 +89,7 @@ impl BudgetLift {
 impl<S> ProofBudget<S> {
     /// Wrap `inner` so at most `budget` bytes can be read until the returned
     /// handle lifts the cap.
-    fn new(inner: S, budget: usize) -> (Self, BudgetLift) {
+    pub(crate) fn new(inner: S, budget: usize) -> (Self, BudgetLift) {
         let lifted = Arc::new(AtomicBool::new(false));
         (
             Self {
@@ -222,17 +222,7 @@ enum AdmissionKind {
 
 /// Bound the unauthenticated upgrade work for either kind of dial.
 fn upgrade_carrier(api: Api, mut request: Request, kind: AdmissionKind) -> Response {
-    let address = request
-        .extensions()
-        .get::<crate::runtime::ClientAddress>()
-        .map(|address| address.0)
-        .or_else(|| {
-            request
-                .extensions()
-                .get::<ConnectInfo<std::net::SocketAddr>>()
-                .map(|address| address.0.ip())
-        })
-        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    let address = client_address(&request);
     let Some(accept) = websocket_accept(request.headers()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -264,6 +254,26 @@ fn upgrade_carrier(api: Api, mut request: Request, kind: AdmissionKind) -> Respo
             eprintln!("Infraternal HTTPS link ended ({:?})", error.kind());
         }
     });
+    upgrade_response(accept)
+}
+
+/// Resolve the same trusted client address for all proof-carrying upgrade routes.
+pub(crate) fn client_address(request: &Request) -> IpAddr {
+    request
+        .extensions()
+        .get::<crate::runtime::ClientAddress>()
+        .map(|address| address.0)
+        .or_else(|| {
+            request
+                .extensions()
+                .get::<ConnectInfo<std::net::SocketAddr>>()
+                .map(|address| address.0.ip())
+        })
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+}
+
+/// Return the HTTP/1.1 switch response for an accepted WebSocket opening request.
+pub(crate) fn upgrade_response(accept: HeaderValue) -> Response {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     let headers = response.headers_mut();
@@ -275,7 +285,7 @@ fn upgrade_carrier(api: Api, mut request: Request, kind: AdmissionKind) -> Respo
 
 /// Check an HTTP/1.1 WebSocket opening request and return the
 /// `Sec-WebSocket-Accept` value for it, or `None` when it is not one.
-fn websocket_accept(headers: &HeaderMap) -> Option<HeaderValue> {
+pub(crate) fn websocket_accept(headers: &HeaderMap) -> Option<HeaderValue> {
     let has_token = |name: header::HeaderName, token: &str| {
         headers.get_all(name).iter().any(|value| {
             value.to_str().is_ok_and(|value| {
