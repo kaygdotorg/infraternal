@@ -724,7 +724,24 @@ async fn redeem_machine_join(
     preference: &str,
 ) -> super::Result<Response> {
     let approval = auth.approved_device_join(token, now).await?;
-    let issuer = issuer.ok_or(Error::RemoteUnavailable)?;
+    let Some(issuer) = issuer else {
+        tracing::warn!(
+            event = "remote_join_refused",
+            host_id = %approval.request.host_id,
+            reason = crate::remote_http::JoinRefusalReason::RemoteUnavailable.as_str(),
+            check = "invitation_issuer_configured",
+            "Machine join refused"
+        );
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(
+                crate::remote_http::JOIN_REASON_HEADER,
+                crate::remote_http::JoinRefusalReason::RemoteUnavailable.as_str(),
+            )],
+            Json(json!({"error":"enrollment unavailable"})),
+        )
+            .into_response());
+    };
     // The old host's owner is the person who approved this join with a passkey.
     // The hint grants no deletion authority on the server and no host details.
     let allow_retirement = if approval.request.mode == "system"
@@ -738,14 +755,27 @@ async fn redeem_machine_join(
     } else {
         false
     };
-    let invitation = issuer
+    let invitation = match issuer
         .issue_approved_machine_join(token, approval, now)
         .await
-        .map_err(|status| match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Error::Denied,
-            StatusCode::BAD_REQUEST => Error::Invalid,
-            _ => Error::RemoteUnavailable,
-        })?;
+    {
+        Ok(invitation) => invitation,
+        Err((status, reason)) => {
+            let (http_status, message) = match status {
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                    (StatusCode::UNAUTHORIZED, "authorization failed")
+                }
+                StatusCode::BAD_REQUEST => (StatusCode::BAD_REQUEST, "invalid request"),
+                _ => (StatusCode::SERVICE_UNAVAILABLE, "enrollment unavailable"),
+            };
+            return Ok((
+                http_status,
+                [(crate::remote_http::JOIN_REASON_HEADER, reason.as_str())],
+                Json(json!({"error": message})),
+            )
+                .into_response());
+        }
+    };
     let mut response = Json(invitation).into_response();
     if allow_retirement {
         response.headers_mut().insert(

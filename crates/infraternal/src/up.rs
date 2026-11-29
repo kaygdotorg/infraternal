@@ -28,7 +28,7 @@ use base64::{
     engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
 };
 use hyper::StatusCode;
-use infraternal_plugin_remote::enrollment::{JoinInvitation, Mode};
+use infraternal_plugin_remote::enrollment::{JoinInvitation, JoinRefusalReason, Mode};
 use infraternal_sign_in::{
     DeviceApproval, DeviceRedeemRequest, join_approval_link, parse_start_response,
 };
@@ -117,6 +117,8 @@ const HELPER_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 pub(crate) enum Failure {
     InvalidServer,
     Permission,
+    /// A join refusal with a stable, content-free reason code from the server or local checks (#669).
+    Refused(JoinRefusalReason),
     Expired,
     Unreachable,
     Partial,
@@ -145,6 +147,7 @@ impl Failure {
         match self {
             Self::InvalidServer
             | Self::Permission
+            | Self::Refused(_)
             | Self::Expired
             | Self::Unsupported
             | Self::HostFirewall
@@ -167,6 +170,7 @@ impl Failure {
         match self {
             Self::InvalidServer => Exit::Usage,
             Self::Permission
+            | Self::Refused(_)
             | Self::Expired
             | Self::SudoDenied
             | Self::UntrustedTool
@@ -186,6 +190,7 @@ impl Failure {
                 "Use an HTTPS server origin with no path, credentials, query, or fragment."
             }
             Self::Permission => "The server refused this machine join.",
+            Self::Refused(reason) => reason.plain_message(),
             Self::Expired => "The machine join code expired before approval.",
             Self::Unreachable => "Could not reach the server over HTTPS.",
             Self::Partial => {
@@ -230,6 +235,7 @@ impl Failure {
                 self.message(),
                 "Check with a server administrator that this machine is allowed to join.",
             ),
+            Self::Refused(reason) => (reason.plain_message(), reason.recovery_hint()),
             Self::Expired => (
                 self.message(),
                 "Run infraternal up again and approve the new code.",
@@ -458,11 +464,12 @@ pub(crate) async fn run(
     };
     // Find both privileged programs before an approval is requested, so a
     // missing or replaceable one never wastes the owner's passkey approval.
-    let executable = env::current_exe().map_err(|_| Failure::Permission)?;
+    let executable =
+        env::current_exe().map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))?;
     #[cfg(target_os = "macos")]
     if let Err(error) = macos::validate_desktop_source(&executable) {
         eprintln!("{error}");
-        return Err(Failure::Permission);
+        return Err(Failure::Refused(JoinRefusalReason::LocalExecutable));
     }
     let sudo = sudo_command(&executable, &origin, json_output)?;
     #[cfg(target_os = "macos")]
@@ -689,6 +696,9 @@ pub(crate) fn run_helper(server_input: &str, _json_output: bool) -> ExitCode {
     if result == Err(Failure::InstallConflict) {
         println!("UP_PREFLIGHT_REFUSED");
     }
+    if let Err(Failure::Refused(reason)) = result {
+        println!("UP_REASON={}", reason.as_str());
+    }
     let code = result.map_or_else(Failure::exit_code, |()| 0);
     println!("UP_RESULT={code}");
     ExitCode::from(code)
@@ -697,13 +707,14 @@ pub(crate) fn run_helper(server_input: &str, _json_output: bool) -> ExitCode {
 /// Validate private enrollment input and keep the local install under rollback until active.
 fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
     if nix::unistd::Uid::effective().as_raw() != 0 {
-        return Err(Failure::Permission);
+        return Err(Failure::Refused(JoinRefusalReason::HelperNotRoot));
     }
     let server = server_url(server_input)?;
     let origin = server.origin().ascii_serialization();
     #[cfg(target_os = "macos")]
     {
-        let executable = env::current_exe().map_err(|_| Failure::Permission)?;
+        let executable =
+            env::current_exe().map_err(|_| Failure::Refused(JoinRefusalReason::LocalExecutable))?;
         match macos::refresh_existing_as_root(&executable) {
             Ok(true) => return Ok(()),
             Ok(false) => {}
@@ -732,13 +743,14 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
     let systemctl =
         trusted_tool(&SYSTEMCTL_CANDIDATES, Failure::NoSystemd).map_err(|_| Failure::Failed)?;
     let mut invitation = ApprovedInvitation(
-        serde_json::from_slice(&handoff.invitation).map_err(|_| Failure::Permission)?,
+        serde_json::from_slice(&handoff.invitation)
+            .map_err(|_| Failure::Refused(JoinRefusalReason::HandoffInvalid))?,
         #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
         false,
     );
     validate_invitation(&invitation.0, &origin, None, JoinMode::System)?;
     if crate::remote::key_digest_from_pkcs8(&handoff.key_pkcs8).ok() != Some(handoff.key_digest) {
-        return Err(Failure::Permission);
+        return Err(Failure::Refused(JoinRefusalReason::HandoffInvalid));
     }
     #[cfg(target_os = "macos")]
     let host = invitation.0.host_id;
@@ -1089,7 +1101,11 @@ async fn wait_for_approval(
                 validate_invitation(&invitation.0, origin, Some(host_id), join)?;
                 return Ok(invitation);
             }
-            StatusCode::UNAUTHORIZED => {}
+            StatusCode::UNAUTHORIZED => {
+                if let Some(reason) = response.join_reason {
+                    return Err(Failure::Refused(reason));
+                }
+            }
             StatusCode::TOO_MANY_REQUESTS => {
                 let delay = response
                     .retry_after
@@ -1098,8 +1114,16 @@ async fn wait_for_approval(
                     .min(remaining);
                 next = Instant::now() + delay;
             }
-            status if status.is_server_error() => {}
-            status => return Err(map_http_status(status)),
+            status if status.is_server_error() => {
+                if let Some(failure) = server_error_redeem_failure(response.join_reason) {
+                    return Err(failure);
+                }
+            }
+            status => {
+                return Err(response
+                    .join_reason
+                    .map_or_else(|| map_http_status(status), Failure::Refused));
+            }
         }
     }
 }
@@ -1132,6 +1156,20 @@ async fn post_json(
     }
 }
 
+/// Decide whether a 5xx `/auth/device-redeem` reply is a permanent refusal (#669 P2-4).
+///
+/// `RemoteUnavailable` means remote enrollment is not configured on the server, so
+/// continuing to poll until code expiry would hide the real cause behind a timeout.
+/// Transient server errors and headerless 5xx replies keep retrying until the deadline.
+const fn server_error_redeem_failure(join_reason: Option<JoinRefusalReason>) -> Option<Failure> {
+    match join_reason {
+        Some(JoinRefusalReason::RemoteUnavailable) => {
+            Some(Failure::Refused(JoinRefusalReason::RemoteUnavailable))
+        }
+        _ => None,
+    }
+}
+
 fn map_http_status(status: StatusCode) -> Failure {
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Failure::Permission,
@@ -1159,7 +1197,7 @@ fn validate_invitation(
         || invitation.execution_uid != execution_uid
         || host_id.is_some_and(|expected| invitation.host_id != expected)
     {
-        return Err(Failure::Permission);
+        return Err(Failure::Refused(JoinRefusalReason::InvitationMismatch));
     }
     Ok(())
 }
@@ -1209,48 +1247,49 @@ fn encode_handoff(
 
 /// Read a bounded root-helper payload and reject truncated or trailing fields.
 fn read_handoff(reader: &mut impl Read) -> Result<Handoff, Failure> {
+    let invalid = || Failure::Refused(JoinRefusalReason::HandoffInvalid);
     let mut bytes = Zeroizing::new(Vec::new());
     reader
         .take((MAX_HANDOFF_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(|_| Failure::Permission)?;
+        .map_err(|_| invalid())?;
     if bytes.len() > MAX_HANDOFF_BYTES || bytes.get(..4) != Some(&b"UPJ2"[..]) {
-        return Err(Failure::Permission);
+        return Err(invalid());
     }
     let mut offset = 4;
     let invitation_len = take_u32(&bytes, &mut offset)?;
     if invitation_len == 0 || invitation_len > MAX_INVITATION_BYTES {
-        return Err(Failure::Permission);
+        return Err(invalid());
     }
     let invitation = take_bytes(&bytes, &mut offset, invitation_len)?;
     let key_len = take_u32(&bytes, &mut offset)?;
     if key_len == 0 || key_len > MAX_KEY_BYTES {
-        return Err(Failure::Permission);
+        return Err(invalid());
     }
     let key_pkcs8 = take_bytes(&bytes, &mut offset, key_len)?;
-    let digest_end = offset.checked_add(32).ok_or(Failure::Permission)?;
+    let digest_end = offset.checked_add(32).ok_or_else(invalid)?;
     let key_digest = bytes
         .get(offset..digest_end)
-        .ok_or(Failure::Permission)?
+        .ok_or_else(invalid)?
         .try_into()
-        .map_err(|_| Failure::Permission)?;
+        .map_err(|_| invalid())?;
     offset = digest_end;
     let admin_rules_len = take_u32(&bytes, &mut offset)?;
     if admin_rules_len > MAX_HOST_FIREWALL_RULES * (MAX_HOST_FIREWALL_RULE_BYTES + 3) {
-        return Err(Failure::Permission);
+        return Err(invalid());
     }
     let admin_rules_bytes = take_bytes(&bytes, &mut offset, admin_rules_len)?;
     if offset != bytes.len() {
-        return Err(Failure::Permission);
+        return Err(invalid());
     }
     let admin_rules: Vec<String> =
-        serde_json::from_slice(&admin_rules_bytes).map_err(|_| Failure::Permission)?;
+        serde_json::from_slice(&admin_rules_bytes).map_err(|_| invalid())?;
     if admin_rules.len() > MAX_HOST_FIREWALL_RULES
         || admin_rules
             .iter()
             .any(|rule| rule.len() > MAX_HOST_FIREWALL_RULE_BYTES)
     {
-        return Err(Failure::Permission);
+        return Err(invalid());
     }
     Ok(Handoff {
         invitation,
@@ -1260,15 +1299,17 @@ fn read_handoff(reader: &mut impl Read) -> Result<Handoff, Failure> {
     })
 }
 
+/// Read a big-endian `u32` length prefix from the root-helper handoff buffer.
 fn take_u32(bytes: &[u8], offset: &mut usize) -> Result<usize, Failure> {
-    let end = offset.checked_add(4).ok_or(Failure::Permission)?;
+    let invalid = || Failure::Refused(JoinRefusalReason::HandoffInvalid);
+    let end = offset.checked_add(4).ok_or_else(invalid)?;
     let value: [u8; 4] = bytes
         .get(*offset..end)
-        .ok_or(Failure::Permission)?
+        .ok_or_else(invalid)?
         .try_into()
-        .map_err(|_| Failure::Permission)?;
+        .map_err(|_| invalid())?;
     *offset = end;
-    usize::try_from(u32::from_be_bytes(value)).map_err(|_| Failure::Permission)
+    usize::try_from(u32::from_be_bytes(value)).map_err(|_| invalid())
 }
 
 /// Read `length` bytes from `bytes` starting at `offset` into a zeroizing buffer.
@@ -1277,8 +1318,9 @@ fn take_bytes(
     offset: &mut usize,
     length: usize,
 ) -> Result<Zeroizing<Vec<u8>>, Failure> {
-    let end = offset.checked_add(length).ok_or(Failure::Permission)?;
-    let value = bytes.get(*offset..end).ok_or(Failure::Permission)?;
+    let invalid = || Failure::Refused(JoinRefusalReason::HandoffInvalid);
+    let end = offset.checked_add(length).ok_or_else(invalid)?;
+    let value = bytes.get(*offset..end).ok_or_else(invalid)?;
     *offset = end;
     Ok(Zeroizing::new(value.to_vec()))
 }
@@ -1376,6 +1418,11 @@ async fn invoke_sudo(
         if !installation_started {
             eprintln!("No system service was installed.");
         }
+        if code == Failure::Permission.exit_code()
+            && let Some(reason) = parse_reason_marker(&output)
+        {
+            return Err(Failure::Refused(reason));
+        }
         return Err(Failure::from_code(code).unwrap_or(Failure::Partial));
     }
     if installation_started {
@@ -1392,11 +1439,21 @@ async fn invoke_sudo(
     }
 }
 
+/// Parse the bounded `UP_RESULT=` exit-code marker emitted by the privileged install helper.
 fn parse_result_marker(output: &[u8]) -> Option<u8> {
     std::str::from_utf8(output)
         .ok()?
         .lines()
         .find_map(|line| line.strip_prefix("UP_RESULT=")?.parse().ok())
+}
+
+/// Parse the last bounded `UP_REASON=` marker emitted by the privileged install helper (#669).
+fn parse_reason_marker(output: &[u8]) -> Option<JoinRefusalReason> {
+    std::str::from_utf8(output)
+        .ok()?
+        .lines()
+        .rev()
+        .find_map(|line| JoinRefusalReason::parse(line.strip_prefix("UP_REASON=")?))
 }
 
 /// Check the host before approval and repeat as root before installing anything.
@@ -1557,6 +1614,7 @@ fn map_remote_failure(error: &io::Error) -> Failure {
             | crate::remote::Failure::Upgrade
             | crate::remote::Failure::AgentLink,
         ) => Failure::Unreachable,
+        Some(crate::remote::Failure::JoinRefused(reason)) => Failure::Refused(reason),
         Some(
             crate::remote::Failure::Refused
             | crate::remote::Failure::IdentityMismatch
@@ -1569,8 +1627,12 @@ fn map_remote_failure(error: &io::Error) -> Failure {
 /// Report the join failure with the original script message and a human recovery step.
 fn fail(json_output: bool, failure: Failure) -> ExitCode {
     let (message, next) = failure.text();
+    let data = match failure {
+        Failure::Refused(reason) => json!({ "reason": reason.as_str() }),
+        _ => json!({}),
+    };
     emit(
-        CommandResult::new("up", failure.state(), failure.message(), json!({}))
+        CommandResult::new("up", failure.state(), failure.message(), data)
             .with_text_message(message)
             .with_text_next(vec![next.to_owned()]),
         json_output,
@@ -2406,5 +2468,75 @@ mod tests {
                 host_firewall: cfg!(any(feature = "plugin-mesh", feature = "plugin-server")),
             }
         );
+    }
+
+    /// #669: `up` distinguishes local handoff, invitation mismatch, clock skew, and
+    /// server refusal reasons, and prints the stable reason code in plain words.
+    #[test]
+    fn up_refusal_reasons_are_distinguished_and_printed_in_plain_words() {
+        use super::{JoinMode, JoinRefusalReason, parse_reason_marker, validate_invitation};
+        use base64::Engine;
+
+        // Bad handoff reports `handoff_invalid` instead of a generic server refusal.
+        let bad_handoff = read_handoff(&mut &b"not-a-handoff"[..]);
+        assert_eq!(
+            bad_handoff.err(),
+            Some(Failure::Refused(JoinRefusalReason::HandoffInvalid))
+        );
+
+        // Origin mismatch reports `invitation_mismatch`.
+        let invitation = JoinInvitation {
+            host_id: uuid::Uuid::new_v4(),
+            mode: Mode::Rootful,
+            execution_uid: 0,
+            public_origin: "https://other.example.test".to_owned(),
+            token: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]),
+            ca_der: String::new(),
+            https_der: None,
+            https_system_roots: true,
+            endpoint: None,
+            server_name: "other.example.test".to_owned(),
+        };
+        assert_eq!(
+            validate_invitation(
+                &invitation,
+                "https://expected.example.test",
+                None,
+                JoinMode::System
+            ),
+            Err(Failure::Refused(JoinRefusalReason::InvitationMismatch))
+        );
+
+        // Helper marker parsing uses the last known code and ignores unknown text (J1449 Nit 9).
+        assert_eq!(
+            parse_reason_marker(
+                b"UP_REASON=invitation_invalid\nUP_STAGE=enrollment\nUP_REASON=ca_locked\nUP_RESULT=3\n"
+            ),
+            Some(JoinRefusalReason::CaLocked)
+        );
+        assert_eq!(
+            parse_reason_marker(b"UP_REASON=untrusted_free_text\nUP_RESULT=3\n"),
+            None
+        );
+
+        // Permanent 503 remote_unavailable stops approval polling immediately (J1449 P2-4);
+        // transient or headerless 503 continues polling.
+        assert_eq!(
+            super::server_error_redeem_failure(Some(JoinRefusalReason::RemoteUnavailable)),
+            Some(Failure::Refused(JoinRefusalReason::RemoteUnavailable))
+        );
+        assert_eq!(
+            super::server_error_redeem_failure(Some(JoinRefusalReason::StorageUnavailable)),
+            None
+        );
+        assert_eq!(super::server_error_redeem_failure(None), None);
+
+        // Plain-language message includes the stable reason code and keeps D303 exit 3.
+        let failure = Failure::Refused(JoinRefusalReason::CertificateNotYetValid);
+        assert_eq!(failure.exit_code(), 3);
+        let (headline, next) = failure.text();
+        assert!(headline.contains("certificate_not_yet_valid"), "{headline}");
+        assert!(headline.contains("clock"), "{headline}");
+        assert!(next.contains("clock"), "{next}");
     }
 }

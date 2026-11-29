@@ -764,7 +764,7 @@ fn verify_and_sign_candidate(proof: &CandidateProof) -> io::Result<VerifiedCandi
     drop(material);
     let signed = CertificateAuthority::from_source(proof.source.as_ref())
         .map_err(|_| denied())?
-        .sign_host(proof.host, &csr, proof.now)
+        .sign_host_backdated(proof.host, &csr, proof.now, None)
         .map_err(|_| denied())?;
     Ok(VerifiedCandidate { public_key, signed })
 }
