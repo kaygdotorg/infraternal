@@ -413,6 +413,8 @@ fn people_commands() -> Vec<ActionDefinition> {
         definition.api_scope = Some("people:write");
         definition.fresh_passkey = true;
         definition.effect = if command == "remove" {
+            // The browser shows the exact removal before any passkey tap.
+            definition.dry_run = infraternal_plugin_api::DryRun::Required;
             infraternal_plugin_api::Effect::Destructive
         } else {
             infraternal_plugin_api::Effect::Write
