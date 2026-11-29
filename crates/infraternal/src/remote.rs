@@ -1158,7 +1158,7 @@ fn relay_host_leaf(
 }
 
 /// Open the configured public origin with the same TLS trust as the leg-B HTTPS dial.
-#[cfg(all(feature = "plugin-mesh", target_os = "linux"))]
+#[cfg(all(feature = "plugin-mesh", any(target_os = "linux", target_os = "macos")))]
 fn relay_websocket(
     origin: String,
     root: Option<X509>,
