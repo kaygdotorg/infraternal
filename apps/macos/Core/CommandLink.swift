@@ -55,12 +55,21 @@ struct CommandLink {
         switch state() {
         case .foreign:
             throw CommandLinkError.taken(link.path)
-        case .ours:
-            try manager.removeItem(at: link)
         case .absent:
             try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+            // Fails, and replaces nothing, if something appeared meanwhile.
+            try manager.createSymbolicLink(atPath: link.path, withDestinationPath: target.path)
+        case .ours:
+            // Made beside the old link and renamed over it, so a failure at any
+            // point leaves a link that works.
+            let next = directory.appendingPathComponent(".infraternal-\(UUID().uuidString)")
+            try manager.createSymbolicLink(atPath: next.path, withDestinationPath: target.path)
+            guard rename(next.path, link.path) == 0 else {
+                let reason = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                try? manager.removeItem(at: next)
+                throw reason
+            }
         }
-        try manager.createSymbolicLink(atPath: link.path, withDestinationPath: target.path)
     }
 
     /// Removes the link if it is the app's own.

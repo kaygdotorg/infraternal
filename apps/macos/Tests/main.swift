@@ -318,6 +318,23 @@ checks.test("the command link is created, repointed and removed only when it is 
     checks.equal(link.state(), .absent)
 }
 
+checks.test("a link that can't be replaced stays as it was") {
+    let home = try temporaryFolder()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let first = home.appendingPathComponent("Applications/Infraternal.app/Contents/Helpers/infraternal")
+    try CommandLink(home: home, bundled: first).create()
+    // A target too long for a symbolic link: making the new link fails.
+    let long = "/" + Array(repeating: String(repeating: "a", count: 200), count: 12).joined(separator: "/")
+        + "/Infraternal.app/Contents/Helpers/infraternal"
+    let second = CommandLink(home: home, bundled: URL(fileURLWithPath: long))
+    var refused = false
+    do { try second.create() } catch { refused = true }
+    checks.expect(refused)
+    checks.equal(second.state(), .ours(first.path))
+    // Nothing temporary stays beside it.
+    checks.equal(try FileManager.default.contentsOfDirectory(atPath: second.directory.path), ["infraternal"])
+}
+
 checks.test("someone else's file or link is left alone") {
     let home = try temporaryFolder()
     defer { try? FileManager.default.removeItem(at: home) }
