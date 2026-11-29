@@ -114,7 +114,12 @@ pub fn peer_not_after(connection: &quinn::Connection) -> Option<i64> {
         .peer_identity()?
         .downcast::<Vec<CertificateDer<'static>>>()
         .ok()?;
-    let leaf = openssl::x509::X509::from_der(chain.first()?.as_ref()).ok()?;
+    leaf_not_after(chain.first()?.as_ref())
+}
+
+/// Read the expiry of an already verified host certificate, in Unix seconds.
+pub(crate) fn leaf_not_after(der: &[u8]) -> Option<i64> {
+    let leaf = openssl::x509::X509::from_der(der).ok()?;
     let epoch = openssl::asn1::Asn1Time::from_unix(0).ok()?;
     let difference = epoch.diff(leaf.not_after()).ok()?;
     i64::from(difference.days)
@@ -167,6 +172,19 @@ fn transport(
 /// # Errors
 /// Refuses invalid roots or identity.
 pub fn server_config(credentials: Credentials) -> io::Result<quinn::ServerConfig> {
+    quic_server_config(stream_server_config(credentials)?)
+}
+
+/// Add QUIC's transport policy to the shared TLS configuration.
+pub(crate) fn quic_server_config(tls: rustls::ServerConfig) -> io::Result<quinn::ServerConfig> {
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|_| denied())?;
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    config.transport_config(transport(1, SERVER_DATAGRAM_RECEIVE, SERVER_DATAGRAM_SEND));
+    Ok(config)
+}
+
+/// Build the mutual TLS configuration shared by both relay listeners.
+pub(crate) fn stream_server_config(credentials: Credentials) -> io::Result<rustls::ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         roots(&credentials.roots)?,
@@ -181,10 +199,7 @@ pub fn server_config(credentials: Credentials) -> io::Result<quinn::ServerConfig
         .with_single_cert(credentials.chain, credentials.key)
         .map_err(|_| denied())?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
-    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|_| denied())?;
-    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    config.transport_config(transport(1, SERVER_DATAGRAM_RECEIVE, SERVER_DATAGRAM_SEND));
-    Ok(config)
+    Ok(tls)
 }
 
 /// The URI SAN prefix every relay leaf carries, followed by the relay's UUID.
@@ -267,6 +282,15 @@ impl ServerCertVerifier for RelayVerifier {
 /// # Errors
 /// Refuses invalid roots or identity.
 pub fn client_config(credentials: Credentials) -> io::Result<quinn::ClientConfig> {
+    let tls = stream_client_config(credentials)?;
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|_| denied())?;
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    config.transport_config(transport(0, CLIENT_DATAGRAM_RECEIVE, CLIENT_DATAGRAM_SEND));
+    Ok(config)
+}
+
+/// Build the host identity and relay verifier shared by both relay dials.
+pub(crate) fn stream_client_config(credentials: Credentials) -> io::Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
         roots(&credentials.roots)?,
@@ -284,10 +308,7 @@ pub fn client_config(credentials: Credentials) -> io::Result<quinn::ClientConfig
     tls.alpn_protocols = vec![ALPN.to_vec()];
     // Link requests change relay state; never send them as replayable 0-RTT.
     tls.enable_early_data = false;
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|_| denied())?;
-    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-    config.transport_config(transport(0, CLIENT_DATAGRAM_RECEIVE, CLIENT_DATAGRAM_SEND));
-    Ok(config)
+    Ok(tls)
 }
 
 /// The host named by a connected client's verified leaf. A leaf with no host
@@ -298,7 +319,12 @@ pub fn peer_host(connection: &quinn::Connection) -> Option<HostId> {
         .peer_identity()?
         .downcast::<Vec<CertificateDer<'static>>>()
         .ok()?;
-    let leaf = openssl::x509::X509::from_der(chain.first()?.as_ref()).ok()?;
+    leaf_host(chain.first()?.as_ref())
+}
+
+/// Extract the sole host identity from an already verified leaf.
+pub(crate) fn leaf_host(der: &[u8]) -> Option<HostId> {
+    let leaf = openssl::x509::X509::from_der(der).ok()?;
     let mut hosts = leaf
         .subject_alt_names()?
         .iter()

@@ -61,7 +61,14 @@ through the test-only `INFRATERNAL_TEST_RELAY_HOST_LEAF` hook (so the binary und
 built with `infraternal-plugin-mesh/test-support`). Their relay manager relays a pair that has
 no handshake 5.5 s after its configuration was installed. Each row records whether the pair
 went direct or through the relay, why, and what the relay counted. `--relay-fixture` names the
-`relay_fixture` example that issues the certificates.
+`relay_fixture` example that issues the certificates. To enable TCP 443 too,
+build the CLI with `mesh-transport-proof` and pass the server's
+`mesh_relay_https_fixture` example as `--relay-https-fixture`. The example serves
+the app's HTTPS route on the fixture core with no route to the host network.
+`--block-quic-relay` drops only traffic to the QUIC relay's port for a matched
+comparison of QUIC and HTTPS on the same NAT profile. `--quic-cuts 20` makes
+20 fresh symmetric-NAT pairs, waits for the TCP standby on both nodes, and drops
+the only QUIC carrier while the pair is carrying traffic.
 
 NAT model
 ---------
@@ -390,6 +397,28 @@ class Topology:
         run("ip", "netns", "add", name)
         ns(name, "ip", "link", "set", "lo", "up")
 
+    def hold(self, name: str) -> int:
+        """Start a process that keeps namespace `name` alive, and return its PID once it is inside.
+
+        Nodes and fixtures join a namespace with `nsenter -t <pid> -n`, which copies whatever
+        namespace the holder is in at that moment. `ip netns exec` enters `name` only after it
+        has started, so a node launched right after `Popen` can land in the profile's outer
+        namespace instead. That is what happened to the relay node, started at once after its
+        holder: its UDP relay port was bound where no packet arrives, while the HTTPS entrance
+        still worked through its Unix socket, so about four in ten relay trials ran over TCP
+        only (J1367b, #580). Waiting for the holder's namespace to match removes the race.
+        """
+        holder = subprocess.Popen(["ip", "netns", "exec", name, "sleep", "900"])
+        self.holders.append(holder)
+        wanted = os.stat(f"/run/netns/{name}").st_ino
+        deadline = time.monotonic() + 5
+        while os.stat(f"/proc/{holder.pid}/ns/net").st_ino != wanted:
+            if holder.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError(f"the holder of namespace {name} never entered it")
+            # sleep: poll until `ip netns exec` has joined the namespace (a few milliseconds).
+            time.sleep(0.001)
+        return holder.pid
+
     def pair(self, left: str, left_name: str, right: str, right_name: str, mtu: int = 1500) -> None:
         """Connect two namespaces with one veth pair."""
         a, b = f"v{self.links}a", f"v{self.links}b"
@@ -431,9 +460,7 @@ class Topology:
                 tiers = self.scenario.side_a if side == "A" else self.scenario.side_b
                 self.build_side(side, index + 1, tiers)
         for side, node in self.nodes.items():
-            holder = subprocess.Popen(["ip", "netns", "exec", node, "sleep", "900"])
-            self.holders.append(holder)
-            self.node_pid[side] = holder.pid
+            self.node_pid[side] = self.hold(node)
         return self
 
     def build_side(self, side: str, index: int, tiers: tuple[Nat, ...]) -> None:
@@ -584,9 +611,7 @@ class Topology:
         self.core_link("node-s", SERVER_ADDRESS)
         self.node_address["S"] = SERVER_ADDRESS
         self.public_address["S"] = SERVER_ADDRESS
-        holder = subprocess.Popen(["ip", "netns", "exec", "node-s", "sleep", "900"])
-        self.holders.append(holder)
-        self.node_pid["S"] = holder.pid
+        self.node_pid["S"] = self.hold("node-s")
 
     def cleanup(self) -> None:
         """Stop the namespace holders; the private world disappears with the process."""
@@ -622,18 +647,18 @@ class Pinger:
             if "bytes from" in line and match:
                 self.replies.put((time.monotonic(), float(match.group(1))))
 
-    def first_after(self, start: float, timeout: float) -> float | None:
-        """Return seconds from `start` to the first reply received after it, or None."""
+    def first_after(self, start: float, timeout: float, *, sent_after: bool = False) -> float | None:
+        """Return seconds to the first reply; optionally require a post-cut request."""
         deadline = start + timeout
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
                 return None
             try:
-                at, _ = self.replies.get(timeout=left)
+                at, rtt = self.replies.get(timeout=left)
             except queue.Empty:
                 return None
-            if at >= start:
+            if (at - rtt / 1000 if sent_after else at) >= start:
                 return at - start
 
     def take(self) -> list[float]:
@@ -959,17 +984,61 @@ def relay_status(node: object) -> dict[str, object]:
         return {"error": str(error)}
 
 
+def cut_quic(topology: Topology, members: list, pinger: Pinger, port: int, phase_ms: int) -> dict:
+    """Wait for real standby links, drop both UDP legs, and time post-cut mesh replies."""
+    def ready(side: dict) -> bool:
+        """Require the carrying QUIC link and a linked TCP standby on this node."""
+        return (any(pair.get("warm_standby") for pair in (side.get("relayed") or []))
+                and side["relays"][0]["transport"] == "quic")
+
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        if all(ready(relay_status(node)) for node in members):
+            break
+        time.sleep(0.02)
+    else:
+        raise RuntimeError("both nodes must be on QUIC with TCP pre-linked before the cut")
+    # Cover different offsets within the active probe cadence across independent trials.
+    time.sleep(phase_ms / 1000)
+    if not all(ready(relay_status(node)) for node in members):
+        raise RuntimeError("the carrying QUIC link or TCP standby changed before the cut")
+    pinger.take()
+    started = time.monotonic()
+    for side in ("A", "B"):
+        # Only this namespace's relay egress changes. Its whole topology is discarded afterward.
+        ns(topology.nodes[side], "nft", "-f", "-", input_data=f"""table ip relay_cut {{
+            chain output {{
+                type filter hook output priority filter; policy accept;
+                ip daddr {SERVER_ADDRESS} udp dport {port} counter drop
+            }}
+        }}""")
+    installed = time.monotonic()
+    recovered = pinger.first_after(installed, 12, sent_after=True)
+    selected = [relay_status(node)["relays"][0]["transport"] for node in members]
+    return {
+        "phase_ms": phase_ms,
+        "firewall_install_ms": round((installed - started) * 1000, 3),
+        "first_reply_ms": round((installed - started + recovered) * 1000, 3)
+        if recovered is not None else None,
+        "after": selected,
+    }
+
+
 def run_relay_profile(
-    scenario: Scenario, binary: str, coordinator_path: str, scratch: str, relay_fixture: str
+    scenario: Scenario, binary: str, coordinator_path: str, scratch: str, relay_fixture: str,
+    relay_https_fixture: str | None = None,
+    block_quic_relay: bool = False,
+    cut_phase_ms: int | None = None,
 ) -> dict[str, object]:
     """The relay model: candidates plus a relay node on the public core (module docs)."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from mesh_agent_fixture import BinaryNode, CoordinatorFixture
+    from mesh_agent_fixture import BinaryNode, CoordinatorFixture, switch_growth, thread_switches
 
     topology = Topology(scenario)
     nodes: list[BinaryNode] = []
     pingers: list[Pinger] = []
     coordinator = None
+    https = None
     row: dict[str, object] = {"scenario": scenario.name, "summary": scenario.summary, "coordinator_model": "relay"}
     try:
         certificates = relay_certificates(relay_fixture)
@@ -979,21 +1048,39 @@ def run_relay_profile(
         relay = BinaryNode(binary, scratch, topology.node_pid["S"])
         nodes.append(relay)
         leaf = certificates["relays"][RELAY_NAME]
+        if relay_https_fixture:
+            # The profile's mount namespace gets a private resolver override so even the
+            # TCP-only profile can find the fixture before any UDP packet is sent.
+            hosts = private_file(Path(scratch) / "hosts", f"127.0.0.1 localhost\n{SERVER_ADDRESS} {RELAY_NAME}\n")
+            run("mount", "--bind", str(hosts), "/etc/hosts")
         served = relay.call("mesh.relays", {"serve": {
             "name": RELAY_NAME, "port": RELAY_PORT, "leaf": leaf["cert"] + leaf["key"],
-            "roots": [certificates["ca"]]}})
+            "roots": [certificates["ca"]], "websocket": bool(relay_https_fixture)}})
         row["relay_served"] = served
         assert served.get("serving"), served
+        if relay_https_fixture:
+            assert served.get("websocket"), served
+            https = subprocess.Popen(
+                ["nsenter", "-t", str(topology.node_pid["S"]), "-n", relay_https_fixture,
+                 f"{SERVER_ADDRESS}:443", str(relay.state / "relay-stream.sock")],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            )
+            https.stdin.write(leaf["cert"] + leaf["key"])
+            https.stdin.close()
+            assert https.stdout.readline().strip() == "ready", "HTTPS relay fixture failed to listen"
         for side in ("A", "B"):
             host = certificates["hosts"][HOST_UUIDS[side]]
             path = private_file(Path(scratch) / f"host-{side}.pem", host["cert"] + host["key"])
             os.environ["INFRATERNAL_TEST_RELAY_HOST_LEAF"] = str(path)
             os.environ["INFRATERNAL_TEST_RELAY_CA"] = str(ca)
+            if relay_https_fixture:
+                os.environ["INFRATERNAL_TEST_RELAY_HTTPS_ORIGIN"] = f"https://{RELAY_NAME}"
             try:
                 nodes.append(BinaryNode(binary, scratch, topology.node_pid[side]))
             finally:
                 os.environ.pop("INFRATERNAL_TEST_RELAY_HOST_LEAF", None)
                 os.environ.pop("INFRATERNAL_TEST_RELAY_CA", None)
+                os.environ.pop("INFRATERNAL_TEST_RELAY_HTTPS_ORIGIN", None)
         members = nodes[1:]
         identities = [json.loads(node.stdout.readline()) for node in members]
         ports = {"A": identities[0]["port"], "B": identities[1]["port"]}
@@ -1001,6 +1088,17 @@ def run_relay_profile(
         row["listen_ports"] = ports
         topology.configure(ports)
         listed = {"relays": [{"name": RELAY_NAME, "port": served["serving"], "addresses": [SERVER_ADDRESS]}]}
+        if relay_https_fixture:
+            listed["relays"][0]["websocket"] = True
+        if block_quic_relay:
+            for side in ("A", "B"):
+                apply_nft(topology.nodes[side], f"""table ip relay_comparison {{
+                    chain output {{
+                        type filter hook output priority filter; policy accept;
+                        ip daddr {SERVER_ADDRESS} udp dport {served["serving"]} drop
+                    }}
+                }}""")
+        row["quic_relay_blocked"] = block_quic_relay
         for node in members:
             node.call("mesh.relays", listed)
         endpoints = topology.reflexive_endpoints(ports)
@@ -1027,6 +1125,9 @@ def run_relay_profile(
         if first is None:
             row["conntrack"] = topology.conntrack()
             return row
+        if cut_phase_ms is not None:
+            row["quic_cut"] = cut_quic(topology, members, pinger, served["serving"], cut_phase_ms)
+            return row
         pinger.take()
         # sleep: one second of unloaded pings gives the at-rest round-trip baseline.
         time.sleep(1.0)
@@ -1042,6 +1143,18 @@ def run_relay_profile(
         row["loaded_p99_ms"] = percentile(samples, 0.99)
         row["relay_node_after_load"] = relay_status(relay)
         row["relay_a_after_load"] = relay_status(members[0])
+        if relay_https_fixture:
+            start_probes = [(relay_status(node).get("paths") or {}).get("probes_sent", 0) for node in members]
+            pids = {"a": members[0].pid, "b": members[1].pid, "relay": relay.pid, "https": https.pid}
+            before = {name: thread_switches(pid) for name, pid in pids.items()}
+            # sleep: measure an idle interval long enough to include a transport keepalive.
+            time.sleep(30)
+            after = {name: thread_switches(pid) for name, pid in pids.items()}
+            row["idle_context_switches_per_s"] = {
+                name: round(switch_growth(before[name], after[name]) / 30, 2) for name in pids
+            }
+            end_probes = [(relay_status(node).get("paths") or {}).get("probes_sent", 0) for node in members]
+            row["idle_pair_probe_delta"] = [end - start for start, end in zip(start_probes, end_probes)]
         # The route budget a relayed pair runs on (the relay's DATAGRAM size sets it).
         row["node_a_routes"] = ns(topology.nodes["A"], "ip", "route", "show", "table", "all",
                                   check=False).splitlines()
@@ -1052,6 +1165,13 @@ def run_relay_profile(
         if coordinator is not None:
             coordinator.child.kill()
             coordinator.child.wait(timeout=5)
+        if https is not None:
+            https.terminate()
+            try:
+                https.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                https.kill()
+                https.wait(timeout=5)
         for node in nodes:
             try:
                 node.close()
@@ -1063,12 +1183,16 @@ def run_relay_profile(
 def run_profile(
     scenario: Scenario, binary: str, coordinator_path: str, scratch: str, model: str = "production",
     relay_fixture: str | None = None,
+    relay_https_fixture: str | None = None,
+    block_quic_relay: bool = False,
+    cut_phase_ms: int | None = None,
 ) -> dict[str, object]:
     """Build the network, start both nodes, connect them as production would, and measure."""
     if model == "product":
         return run_product_profile(scenario, binary, coordinator_path, scratch)
     if model == "relay":
-        return run_relay_profile(scenario, binary, coordinator_path, scratch, relay_fixture)
+        return run_relay_profile(scenario, binary, coordinator_path, scratch, relay_fixture,
+                                 relay_https_fixture, block_quic_relay, cut_phase_ms)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from mesh_agent_fixture import BinaryNode, CoordinatorFixture
 
@@ -1175,7 +1299,9 @@ def inner(args: argparse.Namespace) -> int:
     Path("/run/netns").mkdir(parents=True, exist_ok=True)
     scenario = scenario_named(args.scenario[0])
     try:
-        row = run_profile(scenario, args.binary, args.coordinator, args.scratch, args.model, args.relay_fixture)
+        row = run_profile(scenario, args.binary, args.coordinator, args.scratch, args.model,
+                          args.relay_fixture, args.relay_https_fixture, args.block_quic_relay,
+                          args.cut_phase_ms)
     except Exception as error:
         row = {"scenario": scenario.name, "harness_error": f"{type(error).__name__}: {error}"}
     print("ROW " + json.dumps(row, sort_keys=True), flush=True)
@@ -1188,9 +1314,11 @@ def outer(args: argparse.Namespace) -> int:
     scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
     selected = [scenario_named(name) for name in args.scenario] if args.scenario else list(SCENARIOS)
     rows = []
-    for scenario in selected:
+    if args.quic_cuts:
+        selected *= args.quic_cuts
+    for trial, scenario in enumerate(selected):
         # Short per-profile directory: node sockets live under it and Unix paths stop at 108 bytes.
-        state = scratch / f"{SCENARIOS.index(scenario):02d}"
+        state = scratch / f"{trial:02d}"
         shutil.rmtree(state, ignore_errors=True)
         state.mkdir(mode=0o700)
         command = ["unshare", "-Urnm", "--propagation", "private", sys.executable, os.path.abspath(__file__),
@@ -1198,6 +1326,12 @@ def outer(args: argparse.Namespace) -> int:
                    "--scratch", str(state), "--scenario", scenario.name, "--model", args.model]
         if args.relay_fixture:
             command += ["--relay-fixture", args.relay_fixture]
+        if args.relay_https_fixture:
+            command += ["--relay-https-fixture", args.relay_https_fixture]
+        if args.block_quic_relay:
+            command.append("--block-quic-relay")
+        if args.quic_cuts:
+            command += ["--cut-phase-ms", str((trial * 137) % 1000)]
         started = time.monotonic()
         environment = {**os.environ, "TMPDIR": str(state)}
         if args.model == "relay":
@@ -1221,9 +1355,29 @@ def outer(args: argparse.Namespace) -> int:
         rows.append(row)
         print(json.dumps({key: row.get(key) for key in (
             "scenario", "direct", "relayed", "first_packet_ms", "rtt_p50_ms_rest", "loaded_p99_ms",
-            "rebind_recovery_ms", "after_idle_first_packet_ms", "harness_error", "wall_seconds")}), flush=True)
+            "rebind_recovery_ms", "after_idle_first_packet_ms", "quic_cut", "harness_error", "wall_seconds")}), flush=True)
         if args.report:
             write_report(args, rows)
+    if args.quic_cuts:
+        cuts = [row.get("quic_cut") or {} for row in rows]
+        recovered = [cut["first_reply_ms"] for cut in cuts
+                     if cut.get("first_reply_ms") is not None
+                     and cut.get("after") == ["websocket", "websocket"]]
+        p99 = percentile(recovered, 0.99) if len(recovered) == len(rows) else None
+        print(json.dumps({"cuts": len(rows), "recovered": len(recovered), "p99_ms": p99}))
+        return int(p99 is None or p99 >= 2_000)
+    if args.relay_https_fixture:
+        for row in rows:
+            if "harness_error" in row:
+                return 1
+            if row["scenario"] in {"udp-blocked", "tcp-80-443-only"} or args.block_quic_relay:
+                transports = [
+                    entry.get("transport")
+                    for side in ("relay_a", "relay_b")
+                    for entry in (row.get(side) or {}).get("relays", [])
+                ]
+                if not row["connected"] or transports != ["websocket", "websocket"]:
+                    return 1
     return 0
 
 
@@ -1258,6 +1412,10 @@ def main() -> None:
                              "model, the shipped candidate code with the server's own node (#515), or "
                              "candidates with a relay node (D402)")
     parser.add_argument("--relay-fixture", help="absolute path of the relay_fixture example (--model relay)")
+    parser.add_argument("--relay-https-fixture", help="absolute path of mesh_relay_https_fixture (optional TCP 443)")
+    parser.add_argument("--block-quic-relay", action="store_true", help="drop UDP to the fixture relay port only")
+    parser.add_argument("--quic-cuts", type=int, default=0, help="repeat the live symmetric-NAT QUIC cut")
+    parser.add_argument("--cut-phase-ms", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.list:
@@ -1269,6 +1427,16 @@ def main() -> None:
             parser.error(f"--{name} must be an absolute path")
     if args.model == "relay" and not (args.relay_fixture and Path(args.relay_fixture).is_absolute()):
         parser.error("--model relay needs --relay-fixture as an absolute path")
+    if args.relay_https_fixture and (args.model != "relay" or not Path(args.relay_https_fixture).is_absolute()):
+        parser.error("--relay-https-fixture needs --model relay and an absolute path")
+    if args.block_quic_relay and not args.relay_https_fixture:
+        parser.error("--block-quic-relay needs --relay-https-fixture")
+    if args.quic_cuts:
+        if args.quic_cuts < 0 or not args.relay_https_fixture or args.block_quic_relay:
+            parser.error("--quic-cuts needs HTTPS and an initially reachable QUIC relay")
+        if args.scenario and args.scenario != ["symmetric-both"]:
+            parser.error("--quic-cuts uses the symmetric-both profile")
+        args.scenario = ["symmetric-both"]
     raise SystemExit(inner(args) if args.inner else outer(args))
 
 

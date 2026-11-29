@@ -30,6 +30,19 @@ interface Harness {
   screenshot(page: Page, file: string): Promise<void>;
 }
 
+/**
+ * The machine key `infraternal up` prints next to its join code. The CLI writes it as a
+ * column ("Machine key  ABCD EFGH IJKL MNOP", crates/infraternal/src/up.rs); older builds
+ * printed "Machine key: ...". Both are accepted so the journey follows the shipped wording.
+ */
+export const JOIN_MACHINE_KEY = /Machine key:?\s+([A-Za-z0-9+/]{4}(?: [A-Za-z0-9+/]{4}){3})/;
+
+/**
+ * A finished `infraternal up`: "<name> joined the server." (system service, up.rs), the
+ * macOS user-mode sentence, or the older "Machine joined as" / "Service: active" lines.
+ */
+export const JOIN_READY = /Machine joined as|Service: active|joined the server/;
+
 /** Bound CLI output in memory, since the PTY may carry a join code and its QR. */
 function start(program: string, ...args: string[]) {
   if (!program.startsWith("/")) throw new Error("Fixture drivers must be absolute executable paths");
@@ -138,7 +151,7 @@ export async function joinHost(page: Page, host: HostFixture, platform: "linux" 
   try {
     const approval = await until(() => {
       const code = run.output.match(/#join=([A-Za-z0-9_-]{16})\b/)?.[1];
-      const key = run.output.match(/Machine key: ([A-Za-z0-9+/]{4}(?: [A-Za-z0-9+/]{4}){3})/)?.[1];
+      const key = run.output.match(JOIN_MACHINE_KEY)?.[1];
       if (code && key) return { code, key };
       if (run.child.exitCode !== null) throw new Error(`up exited ${run.child.exitCode}: ${run.output.trim().split("\n").at(-1)}`);
     }, "infraternal up never printed the approval URL and machine key", 55_000);
@@ -160,9 +173,9 @@ export async function joinHost(page: Page, host: HostFixture, platform: "linux" 
     await page.getByRole("heading", { name: "Machine approved", exact: true }).waitFor();
     const exit = await run.finished;
     if (exit !== 0) throw new Error(`up exited ${exit}: ${run.output.trim().split("\n").at(-1)}`);
-    if (!/Machine joined as|Service: active|joined the server in user mode/.test(run.output)) throw new Error("up exited without a ready installation message");
+    if (!JOIN_READY.test(run.output)) throw new Error("up exited without a ready installation message");
     await page.goto(origin);
-    return `Machine approved, ${mode}. ${run.output.split("\n").filter((line) => /Machine joined as|Service: active|joined the server in user mode/.test(line)).join(" ")}`;
+    return `Machine approved, ${mode}. ${run.output.split("\n").filter((line) => JOIN_READY.test(line)).join(" ")}`;
   } finally {
     if (run.child.exitCode === null) run.child.kill("SIGTERM");
     await run.finished;

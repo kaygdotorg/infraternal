@@ -528,6 +528,7 @@ async fn remote_router(
     mut enrollment: Option<EnrollmentService>,
     remote: Option<RemoteService>,
     trust: std::path::PathBuf,
+    #[cfg(all(feature = "mesh", target_os = "linux"))] relay_socket: Option<std::path::PathBuf>,
 ) -> Result<
     (
         Router,
@@ -605,9 +606,13 @@ async fn remote_router(
         }
         // The server's node serves the relay role when asked to (D402 Q4); the task lives
         // with the listeners.
+        #[cfg(all(feature = "mesh", target_os = "linux"))]
+        let websocket = relay_socket.is_some();
+        #[cfg(all(feature = "mesh", not(target_os = "linux")))]
+        let websocket = false;
         #[cfg(feature = "mesh")]
         if let Some(administration) = remote.ca_administration.as_ref()
-            && let Some(task) = crate::relay_role::start(administration, &remote.roots)
+            && let Some(task) = crate::relay_role::start(administration, &remote.roots, websocket)
         {
             listeners.keep_task(task);
         }
@@ -639,6 +644,13 @@ async fn remote_router(
             enrollment_store.clone(),
         ))
     });
+    #[cfg(all(feature = "mesh", target_os = "linux"))]
+    let remote_api = match relay_socket {
+        Some(socket) if listeners.is_some() => {
+            remote_api.map(|api| api.merge(crate::relay_http::router(socket)))
+        }
+        _ => remote_api,
+    };
     let removal = crate::remote_removal::Removal::new(
         auth.clone(),
         pool.clone(),
@@ -761,6 +773,13 @@ async fn build_router_core(
         });
     #[cfg(not(feature = "remote"))]
     let observed_server_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+    let relay_socket = (supplied_agent.is_none() && crate::relay_role::enabled()).then(|| {
+        config
+            .data_dir
+            .join("mesh")
+            .join(infraternal_plugin_mesh::relay_list::STREAM_SOCKET)
+    });
     let agent = if let Some(agent) = supplied_agent {
         agent
     } else {
@@ -843,6 +862,8 @@ async fn build_router_core(
         enrollment,
         remote,
         config.data_dir.join("ssh-trust"),
+        #[cfg(all(feature = "mesh", target_os = "linux"))]
+        relay_socket,
     )
     .await?;
     #[cfg(feature = "remote")]

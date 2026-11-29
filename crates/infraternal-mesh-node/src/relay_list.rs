@@ -5,6 +5,19 @@ use std::net::IpAddr;
 
 /// The coordinator-to-node action that carries a [`RelayList`].
 pub const ACTION: &str = "mesh.relays";
+/// Local socket through which the HTTP process gives encrypted streams to its relay role.
+pub const STREAM_SOCKET: &str = "relay-stream.sock";
+/// WebSocket path on the node's enrolled HTTPS origin.
+pub const STREAM_PATH: &str = "/remote/mesh-relay";
+/// Bridge-socket kind byte of a framed chunk of handshake bytes from the relay role. The role
+/// side is `infraternal_plugin_relay::stream::bridge::BRIDGE_DATA`; the two must stay equal.
+pub const STREAM_BRIDGE_DATA: u8 = 0;
+/// Bridge-socket kind byte the relay role sends once, when it admits the client's host. After
+/// it the role's bytes are raw (see `infraternal_plugin_relay::stream::bridge`).
+pub const STREAM_BRIDGE_ADMITTED: u8 = 1;
+/// Largest framed chunk on the bridge socket, matching the role's `BRIDGE_CHUNK_MAX`.
+pub const STREAM_BRIDGE_CHUNK_MAX: usize = 16 * 1024;
+
 /// Most relays one list names. D402 Q9 keeps a node on at most four relays at once.
 pub const MAX_RELAYS: usize = 8;
 /// Most addresses one relay lists.
@@ -42,6 +55,9 @@ pub struct RelayEntry {
     /// Addresses to dial, in order. Empty means: resolve `name`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<IpAddr>,
+    /// This relay also accepts connections at [`STREAM_PATH`] on the enrolled HTTPS origin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub websocket: bool,
 }
 
 /// The relay role a node runs (D402 Q3, Q4). It holds the relay leaf's private key, so it is
@@ -54,6 +70,9 @@ pub struct ServeRelay {
     /// The UDP port to bind; when it is taken (or not allowed), the role binds another and
     /// reports it.
     pub port: u16,
+    /// Open the local entrance for the server's HTTPS WebSocket route.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub websocket: bool,
     /// The relay leaf certificate PEM followed by its PKCS#8 key PEM.
     pub leaf: String,
     /// The deployment CA roots host leaves must chain to, as PEM.
@@ -71,6 +90,7 @@ impl std::fmt::Debug for ServeRelay {
             .debug_struct("ServeRelay")
             .field("name", &self.name)
             .field("port", &self.port)
+            .field("websocket", &self.websocket)
             .field("leaf", &"[REDACTED]")
             .field("roots", &self.roots.len())
             .field("revoked", &self.revoked.len())
@@ -87,6 +107,9 @@ pub struct RelaysReply {
     /// The UDP port its relay role listens on, while it serves one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serving: Option<u16>,
+    /// The local stream entrance is listening.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub websocket: bool,
 }
 
 /// Whether `name` is a plain DNS host name: 1–253 bytes of lowercase letters, digits, dots
