@@ -111,12 +111,16 @@ const SYSTEMCTL_CANDIDATES: [&str; 3] = [
 /// The only environment the root helper gives systemctl.
 #[cfg(target_os = "linux")]
 const HELPER_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+/// Carries the clock-skew cause across sudo while keeping D303's refusal code 3.
+const UP_CLOCK_SKEW: &str = "UP_CLOCK_SKEW";
 
 /// A user-facing failure class with a stable D303 exit status.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Failure {
     InvalidServer,
     Permission,
+    /// The new join certificate is outside its valid window because the host clock lags.
+    ClockSkew,
     Expired,
     Unreachable,
     Partial,
@@ -145,6 +149,7 @@ impl Failure {
         match self {
             Self::InvalidServer
             | Self::Permission
+            | Self::ClockSkew
             | Self::Expired
             | Self::Unsupported
             | Self::HostFirewall
@@ -167,6 +172,7 @@ impl Failure {
         match self {
             Self::InvalidServer => Exit::Usage,
             Self::Permission
+            | Self::ClockSkew
             | Self::Expired
             | Self::SudoDenied
             | Self::UntrustedTool
@@ -186,6 +192,7 @@ impl Failure {
                 "Use an HTTPS server origin with no path, credentials, query, or fragment."
             }
             Self::Permission => "The server refused this machine join.",
+            Self::ClockSkew => "The join certificate is not valid yet. Check this machine's clock.",
             Self::Expired => "The machine join code expired before approval.",
             Self::Unreachable => "Could not reach the server over HTTPS.",
             Self::Partial => {
@@ -229,6 +236,10 @@ impl Failure {
             Self::Permission => (
                 self.message(),
                 "Check with a server administrator that this machine is allowed to join.",
+            ),
+            Self::ClockSkew => (
+                self.message(),
+                "Sync this machine's clock, then retry infraternal up.",
             ),
             Self::Expired => (
                 self.message(),
@@ -646,8 +657,10 @@ fn agent_host_firewall_rules(
 /// Run only the privileged half requested by `sudo`; all credentials arrive on stdin.
 pub(crate) fn run_helper(server_input: &str, _json_output: bool) -> ExitCode {
     let result = run_helper_inner(server_input);
-    if result == Err(Failure::InstallConflict) {
-        println!("UP_PREFLIGHT_REFUSED");
+    match result {
+        Err(Failure::InstallConflict) => println!("UP_PREFLIGHT_REFUSED"),
+        Err(Failure::ClockSkew) => println!("{UP_CLOCK_SKEW}"),
+        _ => {}
     }
     let code = result.map_or_else(Failure::exit_code, |()| 0);
     println!("UP_RESULT={code}");
@@ -1324,7 +1337,7 @@ async fn invoke_sudo(
         if !installation_started {
             eprintln!("No system service was installed.");
         }
-        return Err(Failure::from_code(code).unwrap_or(Failure::Partial));
+        return Err(helper_failure(&output, code));
     }
     if installation_started {
         eprintln!(
@@ -1340,11 +1353,25 @@ async fn invoke_sudo(
     }
 }
 
+/// Reads the stable exit status printed by the privileged helper.
 fn parse_result_marker(output: &[u8]) -> Option<u8> {
     std::str::from_utf8(output)
         .ok()?
         .lines()
         .find_map(|line| line.strip_prefix("UP_RESULT=")?.parse().ok())
+}
+
+/// Restore the helper's specific clock-skew refusal before interpreting its stable exit code.
+fn helper_failure(output: &[u8], code: u8) -> Failure {
+    if code == Failure::ClockSkew.exit_code()
+        && output
+            .split(|byte| *byte == b'\n')
+            .any(|line| line == UP_CLOCK_SKEW.as_bytes())
+    {
+        Failure::ClockSkew
+    } else {
+        Failure::from_code(code).unwrap_or(Failure::Partial)
+    }
 }
 
 /// Check the host before approval and repeat as root before installing anything.
@@ -1499,6 +1526,7 @@ fn permission_error() -> io::Error {
 fn map_remote_failure(error: &io::Error) -> Failure {
     match crate::remote::Failure::of(error) {
         None => Failure::LocalState,
+        Some(crate::remote::Failure::ClockSkew) => Failure::ClockSkew,
         Some(
             crate::remote::Failure::Dns(_)
             | crate::remote::Failure::Connect
@@ -1530,9 +1558,9 @@ fn fail(json_output: bool, failure: Failure) -> ExitCode {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        Failure, JoinInvitation, Mode, SUDO_CANDIDATES, ToolError, approval_qr, encode_handoff,
-        install_system_service, invoke_sudo, machine_key_short, map_remote_failure, read_handoff,
-        sudo_command, trusted_program,
+        Failure, JoinInvitation, Mode, SUDO_CANDIDATES, ToolError, UP_CLOCK_SKEW, approval_qr,
+        encode_handoff, helper_failure, install_system_service, invoke_sudo, machine_key_short,
+        map_remote_failure, read_handoff, sudo_command, trusted_program,
     };
     use crate::cli::output::Exit;
     use std::{
@@ -2079,6 +2107,7 @@ mod tests {
         assert_eq!(Failure::Partial.exit_code(), 6);
     }
 
+    /// Keeps local join failures from looking like refusals by the server.
     #[test]
     fn an_unclassified_local_join_error_is_not_reported_as_server_refusal() {
         let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "local data");
@@ -2086,6 +2115,24 @@ mod tests {
 
         assert_eq!(failure.exit(), Exit::Failed);
         assert!(failure.message().contains("local"));
+    }
+
+    /// A clock-skew error stays clear through the privileged install handoff.
+    #[test]
+    fn remote_clock_skew_names_the_clock_in_up_output() {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            crate::remote::Failure::ClockSkew,
+        );
+        let failure = map_remote_failure(&error);
+        let (message, next) = failure.text();
+
+        assert_eq!(failure.exit_code(), 3);
+        assert!(message.contains("clock"));
+        assert!(next.contains("clock"));
+        let marker = format!("{UP_CLOCK_SKEW}\nUP_RESULT=3\n");
+        assert_eq!(helper_failure(marker.as_bytes(), 3), Failure::ClockSkew);
+        assert_eq!(helper_failure(b"UP_RESULT=3\n", 3), Failure::Permission);
     }
 
     /// A missing sudo executable reports which local dependency is unavailable.

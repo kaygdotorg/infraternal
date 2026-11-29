@@ -3406,6 +3406,7 @@ fn run_remote_agent(
             Err(error) => {
                 let class = match remote::Failure::of(&error) {
                     Some(remote::Failure::Dns(_)) => "DNS",
+                    Some(remote::Failure::ClockSkew) => "CLOCK",
                     Some(remote::Failure::Connect) => "CONNECT",
                     Some(remote::Failure::Tls) => "TLS",
                     Some(remote::Failure::Upgrade) => "UPGRADE",
@@ -3518,19 +3519,27 @@ fn run_remote_agent(
                 "The infraternal agent could not finish.",
                 remote::public_error,
             ),
-            result
-                .as_ref()
-                .err()
-                .and_then(remote::mesh_restore_failure)
-                .map_or(
-                    "Check the server address and that this machine is still enrolled, then run the command again.",
-                    |(_, recovery)| recovery,
-                ),
+            result.as_ref().err().map_or_else(
+                || "Check the server address and that this machine is still enrolled, then run the command again.",
+                |error| match remote::Failure::of(error) {
+                    Some(remote::Failure::ClockSkew) => {
+                        "Check this machine's clock, sync it, and retry the join."
+                    }
+                    _ => remote::mesh_restore_failure(error).map_or(
+                        "Check the server address and that this machine is still enrolled, then run the command again.",
+                        |(_, recovery)| recovery,
+                    ),
+                },
+            ),
             result
                 .as_ref()
                 .err()
                 .map_or(Exit::Failed, |error| match remote::Failure::of(error) {
-                    Some(remote::Failure::Tls | remote::Failure::IdentityMismatch) => {
+                    Some(
+                        remote::Failure::Tls
+                        | remote::Failure::IdentityMismatch
+                        | remote::Failure::ClockSkew,
+                    ) => {
                         Exit::NotAllowed
                     }
                     Some(remote::Failure::Dns(_) | remote::Failure::Connect) => Exit::Unreachable,

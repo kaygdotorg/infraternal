@@ -118,6 +118,9 @@ const IDENTITY_MISMATCH: &str =
 /// Public refusal for identity or key files that others can read. No path: it is public text.
 const SHARED_FILE: &str = "A saved identity or key file is readable by other users, so the infraternal agent refuses to use it. Make the files private (`chmod 600`) and their directory `chmod 700`, then try again.";
 
+/// OpenSSL's `X509_V_ERR_CERT_NOT_YET_VALID` code, which openssl-rs does not name.
+const X509_VERIFY_CERT_NOT_YET_VALID: i32 = 9;
+
 const PENDING_JOIN_KEY: &str = "join-key.pk8";
 
 /// Why a join step failed, in the classes a caller acts on.
@@ -129,6 +132,8 @@ const PENDING_JOIN_KEY: &str = "join-key.pk8";
 pub(crate) enum Failure {
     /// The invitation or the answer was not accepted; the reason is deliberately not detailed.
     Refused,
+    /// The local clock is too far behind the server clock to accept a new join certificate.
+    ClockSkew,
     /// The server's name could not be resolved.
     Dns(&'static str),
     /// The server could not be reached.
@@ -152,6 +157,7 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Refused => "remote infraternal agent operation refused",
+            Self::ClockSkew => "The join certificate is not valid yet. Check this machine's clock and try again.",
             Self::Dns(sentence) => sentence,
             Self::Connect => "The infraternal agent on this host cannot reach the server over HTTPS. Allow outbound TCP 443 to the server's public origin, then try again.",
             Self::Tls => "The infraternal agent on this host could not verify the server's HTTPS certificate. Check the public certificate chain and server name, then try again.",
@@ -179,6 +185,11 @@ impl Failure {
 /// The plain, detail-free refusal: the reason is deliberately not reported.
 fn refused() -> io::Error {
     Failure::Refused.error(io::ErrorKind::PermissionDenied)
+}
+
+/// Name a certificate that is not valid yet as a likely clock-skew problem.
+fn clock_skew() -> io::Error {
+    Failure::ClockSkew.error(io::ErrorKind::InvalidData)
 }
 
 /// The refusal for a file or directory that is not private to its owner.
@@ -543,15 +554,17 @@ fn chains_to(certificate: &X509, root: X509) -> io::Result<bool> {
         .map_err(|_| refused())?;
     trust.set_param(&parameters).map_err(|_| refused())?;
     let chain = openssl::stack::Stack::new().map_err(|_| refused())?;
-    X509StoreContext::new()
+    let (valid, error) = X509StoreContext::new()
         .map_err(|_| refused())?
-        .init(
-            &trust.build(),
-            certificate,
-            &chain,
-            openssl::x509::X509StoreContextRef::verify_cert,
-        )
-        .map_err(|_| refused())
+        .init(&trust.build(), certificate, &chain, |context| {
+            let valid = context.verify_cert()?;
+            Ok((valid, context.error()))
+        })
+        .map_err(|_| refused())?;
+    if !valid && error.as_raw() == X509_VERIFY_CERT_NOT_YET_VALID {
+        return Err(clock_skew());
+    }
+    Ok(valid)
 }
 
 /// Return the key of an identity this invitation may re-enroll, and the file
@@ -909,6 +922,9 @@ pub(crate) fn public_error(error: &io::Error) -> &'static str {
     }
     match Failure::of(error) {
         Some(Failure::Dns(sentence)) => sentence,
+        Some(Failure::ClockSkew) => {
+            "The join certificate is not valid yet. Check this machine's clock and try again."
+        }
         Some(Failure::Connect) => {
             "The infraternal agent on this host cannot reach the server over HTTPS. Allow outbound TCP 443 to the server's public origin, then try again."
         }

@@ -10,6 +10,9 @@ use openssl::memcmp;
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// Allows a joining host whose clock trails the server by up to five minutes to accept its certificate.
+const JOIN_CERTIFICATE_BACKDATE_SECONDS: i64 = 300;
+
 /// Adapters expose content-free errors; neither capability nor CSR enters diagnostics.
 #[derive(Debug, thiserror::Error)]
 #[error("remote enrollment refused")]
@@ -100,7 +103,14 @@ impl<S: CaKeySource + ?Sized + 'static> RemoteEnrollment<S> {
         let certificate = self
             .signer()
             .map_err(|_| join_refused(host, "signer_locked_or_unavailable"))?
-            .sign_host(host, &csr, now)
+            // Start the join certificate 300 seconds early. The margin covers the five-second
+            // host clock lag seen after approval, with room for normal clock drift.
+            .sign_host(
+                host,
+                &csr,
+                now.checked_sub(JOIN_CERTIFICATE_BACKDATE_SECONDS)
+                    .ok_or_else(|| join_refused(host, "certificate_time"))?,
+            )
             .map_err(|_| join_refused(host, "signing"))?;
         #[cfg(test)]
         if std::env::var_os("ADDHOST_RETRY_PHASE_TIMING").is_some() {
@@ -291,6 +301,7 @@ mod tests {
         );
     }
 
+    /// Confirms the approved key receives a certificate valid around server time.
     #[tokio::test]
     async fn matching_csr_succeeds_with_bound_invitation() {
         let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
@@ -304,6 +315,14 @@ mod tests {
             .join(host, Mode::Rootless, token.secret(), &csr_for(&key), now)
             .await
             .unwrap();
+        assert_eq!(
+            signed.record.not_before,
+            now - JOIN_CERTIFICATE_BACKDATE_SECONDS
+        );
+        assert_eq!(
+            signed.record.not_after,
+            now + 604_800 - JOIN_CERTIFICATE_BACKDATE_SECONDS
+        );
         let admitted = store.admit(&signed.record.fingerprint, now).await.unwrap();
         let committed: i64 = sqlx::query_scalar("SELECT count(*) FROM remote_certificates")
             .fetch_one(&pool)

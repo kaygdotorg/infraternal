@@ -128,12 +128,22 @@ fn service(store: &EnrollmentStore) -> RemoteEnrollment<crate::ca::tests::Memory
 /// Red tests for admission. A device certificate is admitted as a device while live, and the host
 /// guard (the one that decides terminals and logins), cleanup admission and a host's own
 /// certificate each refuse the other kind.
+/// Checks device certificates are admitted only as devices during their validity window.
 #[tokio::test]
 async fn a_device_certificate_is_admitted_only_as_a_device_and_only_while_live() {
     let device = RingDevice::new();
     let (store, pool, host, fingerprint) = joined(&device).await;
     let admitted = store.admit_device(&fingerprint, NOW).await.unwrap();
-    assert_eq!((admitted.host, admitted.not_after), (host, NOW + 604_800));
+    let (not_before, not_after): (i64, i64) =
+        sqlx::query_as("SELECT not_before, not_after FROM remote_certificates WHERE fingerprint=?")
+            .bind(fingerprint.as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(admitted.host, host);
+    assert_eq!(not_before, NOW - 300);
+    assert_eq!(not_after, not_before + 604_800);
+    assert_eq!(admitted.not_after, not_after);
     assert!(
         store.admit(&fingerprint, NOW).await.is_err(),
         "no terminals"
@@ -143,12 +153,16 @@ async fn a_device_certificate_is_admitted_only_as_a_device_and_only_while_live()
         "no cleanup link: a device has nothing to uninstall"
     );
     assert!(
-        store.admit_device(&fingerprint, NOW - 1).await.is_err(),
+        store.admit_device(&fingerprint, NOW - 301).await.is_err(),
         "not before its window"
     );
     assert!(
+        store.admit_device(&fingerprint, NOW - 1).await.is_ok(),
+        "the five-minute backdate admits a slightly slow clock"
+    );
+    assert!(
         store
-            .admit_device(&fingerprint, NOW + 604_800)
+            .admit_device(&fingerprint, NOW + 604_500)
             .await
             .is_err(),
         "not after its window"
