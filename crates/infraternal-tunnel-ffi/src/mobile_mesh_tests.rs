@@ -38,7 +38,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr, UdpSocket},
     os::unix::fs::DirBuilderExt,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
@@ -961,15 +961,37 @@ impl DeviceRelayWebSocket for LocalRelayWebSocket {
     }
 }
 
-/// Put both direct paths through a disposable loopback socket.
-async fn direct_proxy(a: u16, b: u16) -> (SocketAddr, JoinHandle<()>) {
+/// A direct path both peers can use. The fixture can cut and restore it without host routes.
+struct DirectProxy {
+    /// Endpoint placed in both peers' policy.
+    address: SocketAddr,
+    /// Pause forwarding while keeping the same endpoint.
+    paused: Arc<AtomicBool>,
+    /// The task that owns the socket.
+    driver: JoinHandle<()>,
+}
+
+impl Drop for DirectProxy {
+    /// Close the fixture socket even if an assertion ends the test.
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+/// Put both direct paths through one disposable loopback socket.
+async fn direct_proxy(a: u16, b: u16) -> DirectProxy {
     let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let address = socket.local_addr().unwrap();
+    let paused = Arc::new(AtomicBool::new(false));
+    let filter = paused.clone();
     let driver = tokio::spawn(async move {
         let mut packet = [0; 2_048];
         while let Ok((size, from)) = socket.recv_from(&mut packet).await {
+            if filter.load(Ordering::Acquire) {
+                continue;
+            }
             let other = if from.port() == a {
                 b
             } else if from.port() == b {
@@ -982,7 +1004,11 @@ async fn direct_proxy(a: u16, b: u16) -> (SocketAddr, JoinHandle<()>) {
                 .await;
         }
     });
-    (address, driver)
+    DirectProxy {
+        address,
+        paused,
+        driver,
+    }
 }
 
 /// Build a policy in which the direct link can be cut without host routes.
@@ -1024,7 +1050,7 @@ async fn wait_for_relay(session: &DeviceMeshSession) {
     .unwrap();
 }
 
-/// A live direct flow survives a network change, a relay disconnect and a control disconnect.
+/// A live flow survives wake, a move to relay, control loss and replacement relay paths.
 #[tokio::test]
 async fn device_packet_flows_keep_their_relay_when_control_disconnects() {
     use infraternal_plugin_relay::relay::{Limits, Relay};
@@ -1069,13 +1095,13 @@ async fn device_packet_flows_keep_their_relay_when_control_disconnects() {
         serde_json::from_value(a.call(DeviceMeshAction::Identity, b"{}").await).unwrap();
     let b_identity: PeerIdentity =
         serde_json::from_value(b.call(DeviceMeshAction::Identity, b"{}").await).unwrap();
-    let (proxy, direct) = direct_proxy(a_identity.port, b_identity.port).await;
+    let proxy = direct_proxy(a_identity.port, b_identity.port).await;
     for (control, local) in [(&a, true), (&b, false)] {
         assert_eq!(
             control
                 .call(
                     DeviceMeshAction::Configure,
-                    &snapshot_through_proxy(&a_identity, &b_identity, local, proxy)
+                    &snapshot_through_proxy(&a_identity, &b_identity, local, proxy.address)
                 )
                 .await["applied"],
             true
@@ -1101,9 +1127,19 @@ async fn device_packet_flows_keep_their_relay_when_control_disconnects() {
         .await;
     assert_eq!(relay.stats().hosts, 0);
 
+    left.set_relay_underlay(false);
+    left.set_relay_underlay(true);
+    // sleep: give an idle but healthy direct path its full post-wake grace window.
+    tokio::time::sleep(infraternal_mesh_node::relay_peers::GRACE + Duration::from_millis(100))
+        .await;
+    assert_eq!(
+        relay.stats().hosts,
+        0,
+        "a healthy direct peer moved to the relay on wake"
+    );
+
     let began = Instant::now();
-    direct.abort();
-    let _ = direct.await;
+    proxy.paused.store(true, Ordering::Release);
     left.set_relay_underlay(true);
     right.set_relay_underlay(true);
     tokio::join!(wait_for_relay(&left), wait_for_relay(&right));
@@ -1144,8 +1180,86 @@ async fn device_packet_flows_keep_their_relay_when_control_disconnects() {
         stats.forwarded
     );
 
+    let (a, a_worker) = Control::open(Arc::clone(&left), &left_control).await;
+    let first_paths = left
+        .relay_report
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .paths
+        .clone();
+    for control in [&a, &b] {
+        assert_eq!(
+            control
+                .call(DeviceMeshAction::Relays, br#"{"relays":[]}"#)
+                .await["accepted"],
+            true
+        );
+    }
+    tokio::time::timeout(WAIT, async {
+        while left.relay_report.lock().unwrap().is_some()
+            || right.relay_report.lock().unwrap().is_some()
+            || relay.stats().hosts != 0
+        {
+            // sleep: wait for both old relay drivers to end.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for control in [&a, &b] {
+        assert_eq!(
+            control
+                .call(
+                    DeviceMeshAction::Relays,
+                    br#"{"relays":[{"name":"localhost","port":443,"websocket":true}]}"#
+                )
+                .await["accepted"],
+            true
+        );
+    }
+    left.set_relay_underlay(true);
+    right.set_relay_underlay(true);
+    tokio::join!(wait_for_relay(&left), wait_for_relay(&right));
+    let replacement = left
+        .relay_report
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .paths
+        .clone();
+    assert!(!Arc::ptr_eq(&first_paths, &replacement));
+
+    // A live answer to the new path needs the engine's original answer queue.
+    proxy.paused.store(false, Ordering::Release);
+    let peer =
+        infraternal_mesh_node::relay_peers::label(infraternal_mesh_node::policy::model::NodeId(2));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            a_flow
+                .submit_packets(vec![tcp(true, 0x18, 143, 201, b"probe return")])
+                .await
+                .unwrap();
+            let _ = tokio::time::timeout(Duration::from_millis(100), b_flow.take_packets()).await;
+            if let Some((round_trip, _)) = replacement.direct(peer)
+                && round_trip < infraternal_mesh_node::direct_probe::PROBE_LOST
+            {
+                eprintln!("direct probe after replacing relay paths: {round_trip:?}");
+                break;
+            }
+            // sleep: traffic starts rounds, with a bound on the next probe.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    })
+    .await
+    .expect("replacement relay paths must receive a fresh direct probe answer");
+
     tokio::join!(left.shutdown(), right.shutdown());
+    drop(a);
     drop(b);
+    a_worker.await.unwrap();
     b_worker.await.unwrap();
     relay.close().await;
 }

@@ -21,7 +21,7 @@ use std::{
     time::SystemTime,
 };
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     time::Instant,
 };
 
@@ -72,6 +72,16 @@ impl EndpointUpdater for Engine {
     }
 }
 
+/// The evidence to check after a peer's grace period.
+enum DirectCheck {
+    /// The handshake counters should advance after the first policy install.
+    Installed,
+    /// A pair already used relay before the relay list changed.
+    RestoreRelay,
+    /// A fresh handshake must answer on the direct path after a network move.
+    Moved(oneshot::Receiver<bool>),
+}
+
 /// Own the peer schedule and the single relay connection for this provider.
 struct Driver {
     /// Node callbacks run on the device worker, on a different thread.
@@ -83,7 +93,7 @@ struct Driver {
     /// Opens the platform's WebSocket on the same enrollment's public origin.
     open: OpenCarrier,
     /// Wake once when a peer's direct-path grace period ends.
-    deadlines: BTreeMap<NodeId, (Instant, u64, bool)>,
+    deadlines: BTreeMap<NodeId, (Instant, u64, DirectCheck)>,
     /// Peer keys and deadlines from the last applied policy.
     schedule: Schedule,
     /// Reset paths when the relay name or this node's mesh key changes.
@@ -157,23 +167,28 @@ impl Driver {
         self.stop_paths(false).await;
     }
 
-    /// Give direct peers a fresh grace window on the new physical path.
+    /// Send a fresh handshake before asking whether the direct path survived a move.
     fn recheck_direct(&mut self) {
         if !*self.underlay.borrow_and_update() || self.desired.is_none() {
             return;
         }
-        let wall = SystemTime::now();
         let due = Instant::now() + GRACE;
-        for (&node, pair) in &mut self.schedule.pairs {
-            let direct = self
-                .paths
-                .as_ref()
-                .and_then(|paths| paths.direct(label(node)));
-            if pair.relayed.is_none() || direct.is_some_and(|(_, used)| used) {
-                pair.installed = wall;
-                self.deadlines.insert(node, (due, pair.generation, false));
+        let engine = self.engine.clone();
+        let _ = engine.with_node(|engine| {
+            for (&node, pair) in &self.schedule.pairs {
+                let direct = self
+                    .paths
+                    .as_ref()
+                    .and_then(|paths| paths.direct(label(node)));
+                if (pair.relayed.is_none() || direct.is_some_and(|(_, used)| used))
+                    && let Ok(answered) = engine.node.recheck_direct(active_peer_key(&pair.peer))
+                {
+                    self.deadlines
+                        .insert(node, (due, pair.generation, DirectCheck::Moved(answered)));
+                }
             }
-        }
+            Ok(())
+        });
     }
 
     /// Reconcile installed peers and preserve working paths across harmless snapshots.
@@ -225,8 +240,12 @@ impl Driver {
                 } else {
                     now + GRACE.saturating_sub(elapsed)
                 };
-                self.deadlines
-                    .insert(node, (at, pair.generation, relay_again));
+                let check = if relay_again {
+                    DirectCheck::RestoreRelay
+                } else {
+                    DirectCheck::Installed
+                };
+                self.deadlines.insert(node, (at, pair.generation, check));
             }
         } else {
             for (node, generation) in changes.due {
@@ -238,7 +257,11 @@ impl Driver {
                     .unwrap_or_default();
                 self.deadlines.insert(
                     node,
-                    (now + GRACE.saturating_sub(elapsed), generation, false),
+                    (
+                        now + GRACE.saturating_sub(elapsed),
+                        generation,
+                        DirectCheck::Installed,
+                    ),
                 );
             }
         }
@@ -250,12 +273,12 @@ impl Driver {
         let due: Vec<_> = self
             .deadlines
             .iter()
-            .filter_map(|(&node, &(at, generation, relay_again))| {
-                (at <= now).then_some((node, generation, relay_again))
-            })
+            .filter_map(|(&node, (at, _, _))| (*at <= now).then_some(node))
             .collect();
-        for (node, generation, relay_again) in due {
-            self.deadlines.remove(&node);
+        for node in due {
+            let Some((_, generation, check)) = self.deadlines.remove(&node) else {
+                continue;
+            };
             let Some(pair) = self
                 .schedule
                 .pairs
@@ -265,8 +288,10 @@ impl Driver {
                 continue;
             };
             let peer = pair.peer.clone();
-            let failed = relay_again
-                || self
+            let failed = match check {
+                DirectCheck::RestoreRelay => true,
+                DirectCheck::Moved(mut answered) => !matches!(answered.try_recv(), Ok(true)),
+                DirectCheck::Installed => self
                     .engine
                     .with_node(|engine| {
                         let counters = engine.node.counters()?;
@@ -275,7 +300,8 @@ impl Driver {
                             pair.installed,
                         ))
                     })
-                    .unwrap_or(false);
+                    .unwrap_or(false),
+            };
             if !failed {
                 continue;
             }
