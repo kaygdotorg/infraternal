@@ -327,6 +327,11 @@ async fn publish_nodes(data: &Path) -> Answer {
 
 /// Change one assignment using the same resolved node identity for reads and writes.
 async fn change_publish_node(data: &Path, verb: &str, node: &str) -> Answer {
+    if !infraternal_plugin_mesh::publish_node_api::valid_selector(node) {
+        return Err(from_publish_node_call(CallError::Refused(
+            "invalid input".into(),
+        )));
+    }
     let action = if verb == "mark" {
         "publish.node.mark"
     } else {
@@ -388,5 +393,19 @@ fn from_publish_node_call(error: CallError) -> (String, &'static str, Exit) {
             _ => (format!("The server refused: {reason}."), HELP, Exit::Failed),
         },
         other => from_call(other),
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    //! Pin Publish's local usage errors and the older-server reply (#640).
+
+    use super::*;
+
+    /// A selector larger than the server frame fails as usage even with the server off.
+    #[tokio::test]
+    async fn publish_node_rejects_oversized_selector_before_contacting_the_server() {
+        let result = change_publish_node(Path::new("/"), "mark", &"x".repeat(4096)).await;
+        assert!(matches!(result, Err((_, _, Exit::Usage))));
     }
 }

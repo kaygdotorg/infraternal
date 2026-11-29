@@ -48,6 +48,12 @@ struct PublishNode {
     name: String,
 }
 
+/// Check the same byte limit and whitespace rules at the CLI and on the server.
+#[must_use]
+pub fn valid_selector(node: &str) -> bool {
+    !node.is_empty() && node.len() <= 253 && node.trim() == node
+}
+
 /// Run a validated publish node command for root or the server account (D400).
 ///
 /// # Errors
@@ -71,7 +77,7 @@ pub(crate) async fn execute_local(
         _ => return Err(MeshApiError::InvalidInput),
     };
     let Target { node } = serde_json::from_slice(input).map_err(|_| MeshApiError::InvalidInput)?;
-    if node.is_empty() || node.len() > 253 || node.trim() != node {
+    if !valid_selector(&node) {
         return Err(MeshApiError::InvalidInput);
     }
     let mut tx = infraternal_plugin_api::storage::begin_immediate(pool)
