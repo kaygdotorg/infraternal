@@ -170,6 +170,12 @@ const CONNECT_BEFORE_TCP: Duration = Duration::from_millis(1250);
 /// An active QUIC pair has one second between rounds and this long to receive an answer.
 /// Together they leave time to publish a pre-linked standby within D402's two seconds.
 const STANDBY_PROBE_TIMEOUT: Duration = Duration::from_millis(650);
+/// Most probes in a row a QUIC link may leave unanswered while data still arrives, before the
+/// next miss counts after all (J1419 nit). One dropped probe under load is spared, as the
+/// owner decided (2026-11-29, #580). A peer that keeps sending data but never answers any
+/// probe (a broken probe path, or a link that only works one way) fails over within about
+/// four deadlines instead of hiding the problem for good.
+const MAX_SPARED_PROBES: u8 = 3;
 /// Avoid letting a failed handshake wait through QUIC's longer idle timeout during quick recovery.
 const CONNECT_RECENT: Duration = Duration::from_millis(750);
 /// Recheck Quinn's live application-payload limit for path-MTU changes.
@@ -593,6 +599,9 @@ struct PeerState {
     rtt: Vec<Samples>,
     /// Per relay index: the outstanding probe's token and send time.
     probing: Vec<Option<(u64, Duration)>>,
+    /// Per relay index: probes spared in a row because data kept arriving (see
+    /// [`PeerState::standby_deadline_fired`]). An answered probe or a new link resets it.
+    spared: Vec<u8>,
     /// One failure deadline, armed by active traffic and cancelled by the matching reply.
     standby_deadline: Option<(usize, AbortHandle)>,
     /// The measured rule's view of `active` and its dwell clock.
@@ -632,6 +641,7 @@ impl PeerState {
             active: None,
             rtt: vec![Samples::default(); relays],
             probing: vec![None; relays],
+            spared: vec![0; relays],
             standby_deadline: None,
             selector: Selector::default(),
             decided: false,
@@ -807,6 +817,9 @@ impl PeerState {
         if self.failed_quic == Some(index) {
             self.failed_quic = None;
         }
+        if let Some(spared) = self.spared.get_mut(index) {
+            *spared = 0;
+        }
         self.cancel_standby_deadline(index);
         if let Some(primary) = self.standby_for.get(index).copied().flatten() {
             // The QUIC probe was sent with a different standby state.
@@ -850,6 +863,8 @@ impl PeerState {
     /// probe is dropped from `probing` (no loss sample) and the caller asks for the next round
     /// at once; the deadline of that probe then decides. A real outage stops delivery, so the
     /// next probe's deadline still switches: within one deadline plus one deadline of the cut.
+    /// At most [`MAX_SPARED_PROBES`] misses in a row are spared; the next one switches even
+    /// while data arrives, so a probe path that is dead for good cannot hide behind traffic.
     fn standby_deadline_fired(
         &mut self,
         primary: usize,
@@ -863,7 +878,13 @@ impl PeerState {
         if self.links[primary] != Some(id) || pending != token {
             return DeadlineVerdict::Stale;
         }
-        if last_received.is_some_and(|received| received > sent) {
+        let spared = self
+            .spared
+            .get(primary)
+            .copied()
+            .unwrap_or(MAX_SPARED_PROBES);
+        if last_received.is_some_and(|received| received > sent) && spared < MAX_SPARED_PROBES {
+            self.spared[primary] = spared + 1;
             self.probing[primary] = None;
             self.cancel_standby_deadline(primary);
             return DeadlineVerdict::Spared;
@@ -1998,6 +2019,9 @@ fn answered(shared: &Arc<Shared>, peer: &Arc<Peer>, index: usize, id: LinkId, to
         }
         state.probing[index] = None;
         state.cancel_standby_deadline(index);
+        if let Some(spared) = state.spared.get_mut(index) {
+            *spared = 0;
+        }
         state.rtt[index].record(now, now.saturating_sub(sent));
         shared
             .counters
@@ -2702,9 +2726,9 @@ mod tests {
     //! in the namespace proof and `examples/relay_echo.rs`.
     use super::{
         BACKOFF, BACKOFF_MAX, BACKOFF_RECENT_MAX, BACKOFF_WITH_STANDBY_MAX, DeadlineVerdict,
-        LinkId, PING, PONG, PROBE_INTERVAL, PROBE_LEN, PROBE_LOST, PeerState, RelayMtuTracker,
-        STANDBY_PROBE_TIMEOUT, SWITCH_TO_STANDBY, direct_failed, parse_probe, probe_frame,
-        retry_after, wire,
+        LinkId, MAX_SPARED_PROBES, PING, PONG, PROBE_INTERVAL, PROBE_LEN, PROBE_LOST, PeerState,
+        RelayMtuTracker, STANDBY_PROBE_TIMEOUT, SWITCH_TO_STANDBY, direct_failed, parse_probe,
+        probe_frame, retry_after, wire,
     };
     use infraternal_mesh::path_choice::Path;
     use infraternal_mesh_node::peer_stats::Counters;
@@ -2952,7 +2976,9 @@ mod tests {
             let answered = cut.is_none_or(|cut| sent + Duration::from_millis(30) < cut)
                 && !dropped.contains(&token);
             if answered {
+                // As `answered` does: the probe is settled and the spared count starts over.
                 state.probing[0] = None;
+                state.spared[0] = 0;
                 next_round = sent + PROBE_INTERVAL;
                 continue;
             }
@@ -3042,8 +3068,36 @@ mod tests {
             }
         }
         assert_eq!(moved, Some(15), "one move once the dwell has passed");
-        assert!(state.on_direct(), "the pair must land on the direct path, not on QUIC");
+        assert!(
+            state.on_direct(),
+            "the pair must land on the direct path, not on QUIC"
+        );
         assert_eq!(state.active, None);
+    }
+
+    /// A peer that keeps sending data but never answers a probe is spared only
+    /// [`MAX_SPARED_PROBES`] times in a row; the next miss fails over. An answer resets the
+    /// count (J1419 nit).
+    #[test]
+    fn spared_probes_are_capped_and_an_answer_resets_the_count() {
+        let mut state = quic_with_standby_probing(1, Duration::ZERO);
+        let mut verdicts = Vec::new();
+        for token in 1..=u64::from(MAX_SPARED_PROBES) + 1 {
+            let sent = Duration::from_millis(token * 700);
+            state.probing[0] = Some((token, sent));
+            let fired = sent + STANDBY_PROBE_TIMEOUT;
+            verdicts.push(state.standby_deadline_fired(0, LinkId(1), token, Some(fired)));
+        }
+        let mut expected = vec![DeadlineVerdict::Spared; usize::from(MAX_SPARED_PROBES)];
+        expected.push(DeadlineVerdict::Switch);
+        assert_eq!(verdicts, expected);
+        // A reset (as an answered probe does) spares the next miss again.
+        state.spared[0] = 0;
+        state.probing[0] = Some((9, Duration::from_secs(10)));
+        assert_eq!(
+            state.standby_deadline_fired(0, LinkId(1), 9, Some(Duration::from_millis(10_500))),
+            DeadlineVerdict::Spared
+        );
     }
 
     /// A QUIC slot whose TCP standby is up backs off to a minute, not five seconds, so a
