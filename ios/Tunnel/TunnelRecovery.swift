@@ -88,14 +88,27 @@ protocol CiphertextCarrier: AnyObject {
     func close()
 }
 
+/// Whether a bridge's input has ended, shared between its two pumps.
+private final class InputEnd: @unchecked Sendable {
+    /// Protects the flag.
+    private let lock = NSLock()
+    /// Set once.
+    private var ended = false
+
+    /// Records the end.
+    func mark() { lock.withLock { ended = true } }
+
+    /// Whether the end was recorded.
+    var happened: Bool { lock.withLock { ended } }
+}
+
 /// Moves inner TLS ciphertext between the WebSocket and the worker until either ends.
 ///
 /// The server's last message can say why it ended the link, for example that the
-/// device was removed. So a refused send does not stop the worker: it gets what is
-/// still arriving, and is stopped only if it does not end by itself in time.
+/// device was removed. So a refused send does not stop the worker. Once the input
+/// has ended, the worker reads all of it and ends by itself, however long its
+/// current call takes. Only an input that never ends is cut off.
 final class CiphertextBridge: @unchecked Sendable {
-    /// How long a worker may take to read the last messages after a refused send.
-    static let drain = Duration.seconds(2)
 
     /// The system transport.
     private let socket: MessageSocket
@@ -106,10 +119,12 @@ final class CiphertextBridge: @unchecked Sendable {
     /// Sends ciphertext emitted by the Rust TLS session.
     private let outgoing: Task<Void, Never>
 
-    /// Starts both directions.
-    init(socket: MessageSocket, carrier: CiphertextCarrier) {
+    /// Starts both directions. After a refused send, an input still open after
+    /// `halfOpenLimit` is cut off.
+    init(socket: MessageSocket, carrier: CiphertextCarrier, halfOpenLimit: Duration = .seconds(30)) {
         self.socket = socket
         self.carrier = carrier
+        let inputEnded = InputEnd()
         incoming = Task {
             do {
                 while !Task.isCancelled {
@@ -117,6 +132,7 @@ final class CiphertextBridge: @unchecked Sendable {
                     try await carrier.receiveCiphertext(bytes: bytes)
                 }
             } catch {}
+            inputEnded.mark()
             await carrier.endInput()
         }
         outgoing = Task {
@@ -136,7 +152,8 @@ final class CiphertextBridge: @unchecked Sendable {
                         try await socket.sendData(bytes)
                     } catch {
                         deadline = Task {
-                            do { try await Task.sleep(for: Self.drain) } catch { return }
+                            do { try await Task.sleep(for: halfOpenLimit) } catch { return }
+                            guard !inputEnded.happened else { return }
                             carrier.close()
                             socket.shut()
                         }

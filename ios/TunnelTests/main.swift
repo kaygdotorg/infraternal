@@ -583,8 +583,20 @@ final class FakeWorker: CiphertextCarrier, @unchecked Sendable {
         return Data()
     }
 
-    /// The input is complete, so the worker finishes.
-    func endInput() async { if !stopped.value { ended.update { $0 = true } } }
+    /// How long the worker's current call still runs when the input ends.
+    let callRemaining = Shared(Duration.zero)
+
+    /// The input is complete, so the worker finishes after its current call.
+    func endInput() async {
+        let remaining = callRemaining.value
+        let ended = self.ended
+        let stopped = self.stopped
+        Task {
+            // sleep: the slow policy call is the condition under test.
+            try? await Task.sleep(for: remaining)
+            if !stopped.value { ended.update { $0 = true } }
+        }
+    }
 
     /// Stops the worker.
     func close() { stopped.update { $0 = true } }
@@ -701,6 +713,48 @@ func losingTheNetworkDuringOpenDiscardsTheConnection() async {
     _ = await running.value
 }
 
+/// A final message waiting behind a slow policy call is still read: the worker is
+/// not stopped before it ends by itself (J1409 P2).
+func aSlowCallDoesNotLoseTheFinalMessage() async {
+    let socket = FailingSocket()
+    let worker = FakeWorker()
+    worker.callRemaining.update { $0 = .seconds(3) }
+    let bridge = CiphertextBridge(socket: socket, carrier: worker)
+    report.expect(await eventually { worker.stopped.value }, "the bridge never released the worker")
+    report.expect(worker.ended.value, "the bridge stopped the worker before it handled the buffered message")
+    bridge.close()
+}
+
+/// A socket that cannot send and never ends its input.
+final class HalfOpenSocket: MessageSocket, @unchecked Sendable {
+    /// Whether `shut` has run.
+    let isShut = Shared(false)
+
+    /// Waits until the socket is released.
+    func receiveData() async throws -> Data? {
+        while !isShut.value && !Task.isCancelled {
+            // sleep: polling step for the bridge to release the socket.
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        throw URLError(.networkConnectionLost)
+    }
+
+    /// Refuses every send.
+    func sendData(_ data: Data) async throws { throw URLError(.networkConnectionLost) }
+
+    /// Records the release.
+    func shut() { isShut.update { $0 = true } }
+}
+
+/// An input that never ends after a refused send is cut off.
+func aHalfOpenSocketIsCutOff() async {
+    let socket = HalfOpenSocket()
+    let worker = FakeWorker()
+    let bridge = CiphertextBridge(socket: socket, carrier: worker, halfOpenLimit: .milliseconds(50))
+    report.expect(await eventually { socket.isShut.value && worker.stopped.value }, "the half-open link stayed")
+    bridge.close()
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
@@ -715,6 +769,8 @@ let tests: [(String, () async -> Void)] = [
     ("a stop answers waiting clears", aStopAnswersWaitingClears),
     ("losing the network closes an opening connection", losingTheNetworkClosesAnOpeningConnection),
     ("losing the network during open discards the connection", losingTheNetworkDuringOpenDiscardsTheConnection),
+    ("a slow call does not lose the final message", aSlowCallDoesNotLoseTheFinalMessage),
+    ("a half-open socket is cut off", aHalfOpenSocketIsCutOff),
     ("an unanswered clear asks for a reset", anUnansweredClearAsksForAReset),
     ("an offline device does not reconnect", anOfflineDeviceDoesNotReconnect),
     ("an offline device still notices ended access", anOfflineDeviceStillNoticesThatItsAccessEnded),
