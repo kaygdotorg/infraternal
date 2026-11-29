@@ -347,10 +347,10 @@ async fn approve_people_command(
             Some("pending") => {}
             Some("done") => return people_receipt(server, &input, reply["value"].clone()),
             Some("refused") => {
-                let message = reply["message"]
-                    .as_str()
-                    .map(terminal_safe)
-                    .unwrap_or_else(|| "The server refused the People change.".to_owned());
+                let message = reply["message"].as_str().map_or_else(
+                    || "The server refused the People change.".to_owned(),
+                    terminal_safe,
+                );
                 return Err(ActionFailure::new(Exit::NotAllowed, message));
             }
             _ => return Err(invalid()),
