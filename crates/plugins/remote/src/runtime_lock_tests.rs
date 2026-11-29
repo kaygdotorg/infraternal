@@ -73,6 +73,21 @@ fn lifetime_precedes_bind_and_survives_until_last_description_closes() {
     // may still hold a copy until it execs. Wait for that release.
     assert!(after_close(&false, || acquire(&fixture.state()).is_ok()));
 }
+/// An explicit runtime cannot inherit a parent writable by other accounts.
+#[test]
+fn explicit_state_refuses_a_shared_ancestor() {
+    let fixture = Fixture::short();
+    assert!(prepare_explicit(&fixture.state()).is_err());
+}
+
+/// A standalone startup has no bootstrap guard to publish.
+#[test]
+fn standalone_runtime_does_not_publish_setup_guard() {
+    let fixture = Fixture::new();
+    let _runtime = acquire(&fixture.state()).unwrap();
+    assert!(!fixture.0.join("base.bootstrap-guard").exists());
+}
+
 /// While cleanup holds the install's setup guard file exclusively, a
 /// starting runtime waits for admission, and once cleanup has removed the
 /// installation it refuses to start instead of recreating it (#399).
@@ -82,15 +97,20 @@ fn cleanup_admission_prevents_starting_even_if_runtime_lock_was_removed() {
     // Cleanup holds the install's setup guard file exclusively (#399).
     let parent = crate::uninstall::open_setup_guard(&fixture.0.join("base")).unwrap();
     parent.try_lock().unwrap();
+    let host = "11111111111111111111111111111111";
+    let marker = fixture.0.join("base/.bootstrap-owner");
+    fs::write(&marker, format!("{host}\n")).unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
     let state = fixture.state();
     let (ready, started) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
         ready.send(()).unwrap();
-        acquire(&state)
+        acquire_owned(&state, host)
     });
     started.recv().unwrap();
     assert!(!fixture.state().join(LOCK).exists());
     // Simulate final cleanup while the starter waits on directory admission.
+    fs::remove_file(marker).unwrap();
     fs::remove_dir(fixture.state()).unwrap();
     fs::remove_dir(fixture.0.join("base")).unwrap();
     drop(parent);
