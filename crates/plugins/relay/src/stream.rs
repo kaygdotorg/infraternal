@@ -197,15 +197,22 @@ impl Client {
     }
 
     /// Enqueue ciphertext, dropping datagrams when the queue cannot take them.
+    ///
+    /// A full queue drops the datagram and still returns `Ok`, as a congested UDP leg (and
+    /// QUIC's own datagram buffer) would: the caller's `unlinked` counter is for a path that
+    /// is gone, not one that is busy (J1399 nit).
     /// # Errors
-    /// Reports an oversized datagram, full queue or closed connection.
+    /// Reports an oversized datagram or a closed connection.
     pub fn send_datagram(&self, payload: Bytes) -> Result<(), quinn::SendDatagramError> {
         if payload.len() > SEND_DATAGRAM_MAX {
             return Err(quinn::SendDatagramError::TooLarge);
         }
-        self.datagrams.try_send(payload).map_err(|_| {
-            quinn::SendDatagramError::ConnectionLost(quinn::ConnectionError::LocallyClosed)
-        })
+        match self.datagrams.try_send(payload) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(
+                quinn::SendDatagramError::ConnectionLost(quinn::ConnectionError::LocallyClosed),
+            ),
+        }
     }
 
     /// Read the next datagram, or report EOF after the driver closes.
