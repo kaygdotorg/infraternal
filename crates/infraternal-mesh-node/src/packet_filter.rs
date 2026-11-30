@@ -261,12 +261,25 @@ pub struct PacketFilter {
     relay_mtu_floor: AtomicU16,
     /// Address-specific budgets from the active relay paths. Direct peers have no entry.
     #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
-    relay_mtus: RwLock<BTreeMap<IpAddr, u16>>,
+    relay_mtus: RwLock<BTreeMap<IpAddr, RelayMtu>>,
     /// Test seam: called by the sweep just before it visits each peer's cell, so a test can
     /// pause the sweep part-way through and check what a packet can do meanwhile.
     #[cfg(test)]
     sweep_probe: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
+
+/// A relay peer's current MTU and its independent local ICMP reply limit.
+#[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+struct RelayMtu {
+    /// Largest inner IP packet the active relay leg carries.
+    mtu: u16,
+    /// The first time this destination may generate another local error.
+    next_feedback: Mutex<Option<Instant>>,
+}
+
+/// Keep local ICMP replies to at most four per second for each relayed address.
+#[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+const LOCAL_PMTU_INTERVAL: Duration = Duration::from_millis(250);
 
 /// One fully compiled snapshot that can be published after its related routes and peers succeed.
 pub struct PreparedPolicy(CompiledPolicy);
@@ -505,10 +518,20 @@ impl PacketFilter {
     #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
     pub(crate) fn set_relay_mtus(&self, mtus: BTreeMap<IpAddr, u16>) {
         let floor = mtus.values().copied().min().unwrap_or(u16::MAX);
-        *self
+        let mut paths = self
             .relay_mtus
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = mtus;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        paths.retain(|address, _| mtus.contains_key(address));
+        for (address, mtu) in mtus {
+            paths
+                .entry(address)
+                .and_modify(|path| path.mtu = mtu)
+                .or_insert_with(|| RelayMtu {
+                    mtu,
+                    next_feedback: Mutex::new(None),
+                });
+        }
         self.relay_mtu_floor.store(floor, Ordering::Release);
     }
 
@@ -518,25 +541,54 @@ impl PacketFilter {
         if packet.len() <= usize::from(self.relay_mtu_floor.load(Ordering::Acquire)) {
             return None;
         }
-        let address = match packet.first()? >> 4 {
-            4 => IpAddr::V4(Ipv4Addr::from(
-                <[u8; 4]>::try_from(packet.get(16..20)?).ok()?,
-            )),
-            6 => IpAddr::V6(Ipv6Addr::from(
-                <[u8; 16]>::try_from(packet.get(24..40)?).ok()?,
-            )),
-            _ => return None,
-        };
         self.relay_mtus
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&address)
-            .copied()
+            .get(&relay_destination(packet)?)
+            .map(|path| path.mtu)
             .filter(|mtu| packet.len() > usize::from(*mtu))
+    }
+
+    /// Admit local feedback only for a granted packet and an available relay reply budget.
+    ///
+    /// Keep the original transport bytes for the ICMP quote. The packet stops here, so the
+    /// SSH translation is validated yet never written. An exhausted budget needs no allocation
+    /// or policy state because the oversized packet cannot go out on this relay.
+    #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+    pub(crate) fn admit_relay_feedback(&self, packet: &mut [u8]) -> Option<u16> {
+        let paths = self
+            .relay_mtus
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = paths.get(&relay_destination(packet)?)?;
+        let mut next = path
+            .next_feedback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        if packet.len() <= usize::from(path.mtu)
+            || next.is_some_and(|at| now < at)
+            || !self.check_at_with_translation(packet, Direction::HostToMesh, now, false)
+        {
+            return None;
+        }
+        *next = now.checked_add(LOCAL_PMTU_INTERVAL);
+        Some(path.mtu)
     }
 
     /// Test seam for deterministic flow-expiry checks.
     fn check_at(&self, packet: &mut [u8], direction: Direction, now: Instant) -> bool {
+        self.check_at_with_translation(packet, direction, now, true)
+    }
+
+    /// Run the ordinary grant checks, with optional outbound SSH translation for sent packets.
+    fn check_at_with_translation(
+        &self,
+        packet: &mut [u8],
+        direction: Direction,
+        now: Instant,
+        translate: bool,
+    ) -> bool {
         let Some(parsed) = parse_packet(packet) else {
             return false;
         };
@@ -660,7 +712,7 @@ impl PacketFilter {
             if rewrite.is_some() && !can_rewrite_ssh_packet(&parsed) {
                 return false;
             }
-            if let Some((offset, port)) = rewrite {
+            if translate && let Some((offset, port)) = rewrite {
                 rewrite_ssh_port(packet, &parsed, offset, port);
             }
             if !Self::remember_first_fragment(shard, parsed, direction, entry.key, now) {
@@ -974,6 +1026,20 @@ impl PacketFilter {
             ),
             None => inspect(None),
         }
+    }
+}
+
+/// Read the destination for a quick relay limit lookup. Policy checks validate the IP header.
+#[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+fn relay_destination(packet: &[u8]) -> Option<IpAddr> {
+    match packet.first()? >> 4 {
+        4 => Some(IpAddr::V4(Ipv4Addr::from(
+            <[u8; 4]>::try_from(packet.get(16..20)?).ok()?,
+        ))),
+        6 => Some(IpAddr::V6(Ipv6Addr::from(
+            <[u8; 16]>::try_from(packet.get(24..40)?).ok()?,
+        ))),
+        _ => None,
     }
 }
 

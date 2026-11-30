@@ -173,6 +173,66 @@ async fn packet_flow_reports_relay_mtu_then_restores_the_direct_budget() {
     assert_eq!(sent.as_ref(), large.as_slice());
 }
 
+/// A feedback flood is rate-limited and cannot take the peer receive queue's slots.
+#[cfg(all(unix, feature = "relay"))]
+#[tokio::test]
+async fn relay_pmtu_flood_leaves_room_for_peer_packets() {
+    use crate::engine::packet_flow::PacketFlow;
+    use gotatun::{
+        packet::{Packet, PacketBufPool},
+        tun::{IpRecv, IpSend},
+    };
+    use std::sync::Arc;
+
+    let filter = Arc::new(
+        PacketFilter::new(
+            &config(TrafficPolicy::All, TrafficPolicy::All),
+            MeshProxyIngress::default(),
+        )
+        .expect("packet policy"),
+    );
+    filter.set_relay_mtus(BTreeMap::from([(IpAddr::V4(PEER4), 1104)]));
+    let (flow, mut tx, mut rx) = PacketFlow::pair(1280, filter);
+    let mut pool = PacketBufPool::new(4);
+    let mut large = icmp4(LOCAL4, PEER4, 8, 1);
+    large.resize(1260, 0);
+    large[2..4].copy_from_slice(&1260_u16.to_be_bytes());
+    large[6] = 0x40;
+    let mut flood = vec![large; 80];
+    flood.push(icmp4(LOCAL4, PEER4, 8, 2));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let (submitted, outbound) = tokio::join!(flow.submit_batch(flood), rx.recv(&mut pool));
+        submitted.expect("submit all packets");
+        assert_eq!(outbound.expect("read the small outbound packet").count(), 1);
+    })
+    .await
+    .expect("drain the outbound queue");
+
+    let incoming = udp4(PEER4, LOCAL4, 5000, 5001);
+    tx.send(
+        Packet::from_bytes(incoming.as_slice().into())
+            .try_into_ip()
+            .expect("peer packet has a valid IP header"),
+    )
+    .await
+    .expect("deliver peer packet");
+    let mut received = Vec::new();
+    let count = flow.receive(&mut received).await;
+    assert_eq!(count, 1, "feedback must leave peer receive slots available");
+    assert_eq!(
+        received[0].as_ref(),
+        incoming.as_slice(),
+        "peer traffic goes first"
+    );
+    received.clear();
+    assert_eq!(
+        flow.receive(&mut received).await,
+        1,
+        "immediate burst gets one local error"
+    );
+    assert_eq!(&received[0].as_ref()[20..22], &[3, 4]);
+}
+
 /// Build a minimal IPv4 TCP packet with a valid TCP checksum.
 fn tcp4(
     source: Ipv4Addr,
