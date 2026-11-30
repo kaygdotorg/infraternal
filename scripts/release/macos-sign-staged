@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Role: sign, notarize and staple a staged macOS build, and nothing else [D321, #580].
 #
-#   scripts/release/macos-sign-staged STAGE_DIRECTORY OUTPUT_DIRECTORY < credentials.json
+#   scripts/release/macos-sign-staged STAGE_DIRECTORY OUTPUT_DIRECTORY --asc-dir ASC_DIRECTORY
+#       < certificate.json
 #
 # STAGE_DIRECTORY is what `scripts/macos-release OUTPUT --stage --app-dmg` wrote:
 # `components/` (infraternal, infraternal-desktop-helper, InfraternalCaptureHelper.app),
@@ -9,23 +10,31 @@
 # and runs no downloaded tool: only Apple's security, codesign, notarytool, stapler,
 # hdiutil, spctl, ditto and shasum.
 #
-# Credentials come only from stdin, one JSON object:
-#   {"p12_b64": "...", "p12_pass": "...",
-#    "notary_key_b64": "...", "notary_key_id": "...", "notary_issuer_id": "..."}
-# The certificate goes into a temporary keychain made for this run; the p12 and the
-# notary key are mode-0600 files in a private folder, and both are deleted, with the
-# keychain, however the script ends. No other keychain is opened or changed. Nothing
-# secret is printed or placed in another program's arguments, and the signer's name and
-# team identifier are kept out of the output.
+# The certificate comes only from stdin, as for scripts/release/macos-signed:
+#   {"p12_b64": "...", "p12_pass": "..."}
+# It goes into a temporary keychain made for this run; the p12 is a mode-0600 file in a
+# private folder that is deleted at once, and the keychain is deleted however the script
+# ends. The notarization key stays on this Mac: ASC_DIRECTORY holds AuthKey_<id>.p8
+# (mode 0600), key-id.txt and issuer-id.txt, and only its path and the public IDs reach
+# notarytool, as in scripts/macos-release. Nothing secret is printed or placed in another
+# program's arguments, and the signer's name and team identifier are kept out of the
+# output.
+#
+# The one change to this account's settings: on macOS 26 codesign answers "no identity
+# found" for a keychain that is not on the user's search list, even with --keychain
+# (checked on this build Mac; scripts/macos-release does the same). The temporary keychain
+# is put on the list only while a codesign call runs, and the saved list is restored right
+# after it, and again on exit, INT, TERM and HUP. No other keychain is opened or changed.
 set -euo pipefail
 umask 077
 
-[[ $# -eq 2 && "$1" = /* && "$2" = /* && "$2" != / ]] || {
-    printf 'usage: scripts/release/macos-sign-staged /absolute/stage /absolute/output < credentials.json\n' >&2
+[[ $# -eq 4 && "$1" = /* && "$2" = /* && "$2" != / && "$3" = --asc-dir && "$4" = /* ]] || {
+    printf 'usage: scripts/release/macos-sign-staged /absolute/stage /absolute/output --asc-dir /absolute/asc < certificate.json\n' >&2
     exit 2
 }
 stage="${1%/}"
 output="${2%/}"
+asc_dir="${4%/}"
 [[ "$(uname -s)-$(uname -m)" = Darwin-arm64 ]] || { printf 'sign on an arm64 Mac\n' >&2; exit 2; }
 [[ ! -e "$output" && ! -L "$output" ]] || { printf 'the output already exists\n' >&2; exit 1; }
 components="$stage/components"
@@ -38,10 +47,28 @@ done
 [[ "$version" =~ ^[0-9A-Za-z.+-]+$ && "$commit" =~ ^[0-9a-f]{7,40}$ ]] || { printf 'bad BUILD file\n' >&2; exit 1; }
 unset DEVELOPER_DIR TOOLCHAINS SDKROOT
 
+# The notarization key's path and public IDs; its bytes are only read by notarytool.
+[[ -r "$asc_dir/key-id.txt" && -r "$asc_dir/issuer-id.txt" ]] || {
+    printf 'App Store Connect API key metadata missing in %s\n' "$asc_dir" >&2
+    exit 1
+}
+key_id="$(/usr/bin/tr -d '[:space:]' <"$asc_dir/key-id.txt")"
+issuer_id="$(/usr/bin/tr -d '[:space:]' <"$asc_dir/issuer-id.txt")"
+key_file="$asc_dir/AuthKey_${key_id}.p8"
+[[ -n "$key_id" && -n "$issuer_id" && -r "$key_file" ]] || {
+    printf 'App Store Connect API key file is missing in %s\n' "$asc_dir" >&2
+    exit 1
+}
+[[ "$(/usr/bin/stat -f '%Lp' "$key_file")" = 600 ]] || {
+    printf 'App Store Connect API key file must have mode 0600\n' >&2
+    exit 1
+}
+notary=(--key "$key_file" --key-id "$key_id" --issuer "$issuer_id")
+
 # One Mac build or signing run at a time, as scripts/macos-release does.
 if [[ -z "${INFRATERNAL_MAC_LOCK_HELD:-}" ]]; then
     exec /usr/bin/env INFRATERNAL_MAC_LOCK_HELD=1 \
-        /usr/bin/lockf -k -t 1800 /tmp/mac-bench.lock "$0" "$stage" "$output"
+        /usr/bin/lockf -k -t 1800 /tmp/mac-bench.lock "$0" "$stage" "$output" --asc-dir "$asc_dir"
 fi
 
 secrets="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-sign.XXXXXX")"
@@ -49,12 +76,17 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-sign-work.XXXXXX")"
 keychain="$HOME/Library/Keychains/infraternal-signing-staged-$$.keychain-db"
 original_search_list=()
 search_list_changed=0
+# Put the saved search list back, if it was changed.
+restore_search_list() {
+    [[ "$search_list_changed" -eq 1 ]] || return 0
+    /usr/bin/security list-keychains -d user -s "${original_search_list[@]}" >/dev/null 2>&1 &&
+        search_list_changed=0
+}
 cleanup() {
     result=$?
     trap - EXIT
-    if [[ "$search_list_changed" -eq 1 ]]; then
-        /usr/bin/security list-keychains -d user -s "${original_search_list[@]}" >/dev/null 2>&1 || true
-    fi
+    trap '' INT TERM HUP
+    restore_search_list || printf 'could not restore the keychain search list\n' >&2
     if [[ -e "$keychain" ]]; then
         /usr/bin/security delete-keychain "$keychain" >/dev/null 2>&1 || true
         rm -f -- "$keychain" || true
@@ -63,6 +95,8 @@ cleanup() {
     exit "$result"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
 # Read the credentials, make the keychain and import the certificate. Passwords reach
 # `security` only on its standard input.
@@ -70,6 +104,8 @@ identity="$(/usr/bin/python3 -I -c '
 import base64, json, os, re, secrets, subprocess, sys
 keychain, folder = sys.argv[1], sys.argv[2]
 data = json.load(sys.stdin)
+if set(data) != {"p12_b64", "p12_pass"}:
+    sys.exit("expected only p12_b64 and p12_pass on standard input")
 def private(name, content):
     path = os.path.join(folder, name)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -83,8 +119,6 @@ def security(commands):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 word = secrets.token_hex(24)
 p12 = private("cert.p12", base64.b64decode(data["p12_b64"]))
-private("notary.p8", base64.b64decode(data["notary_key_b64"]))
-private("notary.ids", (data["notary_key_id"] + "\n" + data["notary_issuer_id"] + "\n").encode("ascii"))
 password = data["p12_pass"]
 if any(c in password for c in "\r\n \"\x27"):
     sys.exit("the certificate password has a character `security -i` cannot take")
@@ -102,14 +136,12 @@ if len(ids) != 1:
 print(ids[0])
 ' "$keychain" "$secrets")"
 
+# The search list as it is now; it must be readable before it may ever be changed.
 while IFS= read -r entry; do
     entry="${entry#*\"}"
-    original_search_list+=("${entry%\"*}")
+    [[ -z "$entry" ]] || original_search_list+=("${entry%\"*}")
 done < <(/usr/bin/security list-keychains -d user)
-/usr/bin/security list-keychains -d user -s "$keychain" ${original_search_list[@]+"${original_search_list[@]}"}
-search_list_changed=1
-{ read -r key_id; read -r issuer_id; } <"$secrets/notary.ids"
-notary=(--key "$secrets/notary.p8" --key-id "$key_id" --issuer "$issuer_id")
+[[ "${#original_search_list[@]}" -gt 0 ]] || { printf 'could not read the keychain search list\n' >&2; exit 1; }
 /usr/bin/xcrun notarytool history "${notary[@]}" >/dev/null 2>&1 || {
     printf 'notarytool credential check failed\n' >&2
     exit 1
@@ -122,10 +154,19 @@ apple() {
     shift
     "$@" >"$work/apple-diagnostic" 2>&1 || { printf 'failed: %s\n' "$step" >&2; exit 1; }
 }
+# One codesign call with the temporary keychain on the search list (see the header).
+signing() {
+    local step="$1"
+    shift
+    search_list_changed=1
+    apple "add the temporary keychain to the search list" /usr/bin/security list-keychains \
+        -d user -s "$keychain" "${original_search_list[@]}"
+    apple "$step" /usr/bin/codesign --keychain "$keychain" --sign "$identity" "$@"
+    restore_search_list || { printf 'failed: restore the keychain search list\n' >&2; exit 1; }
+}
 # Sign with the hardened runtime and no entitlements.
 sign() {
-    apple "sign ${1##*/}" /usr/bin/codesign --force --options runtime --timestamp \
-        --keychain "$keychain" --sign "$identity" "$1"
+    signing "sign ${1##*/}" --force --options runtime --timestamp "$1"
     apple "verify ${1##*/}" /usr/bin/codesign --verify --strict "$1"
 }
 # Have Apple accept one archive or image.
@@ -201,8 +242,7 @@ for attempt in 1 2 3; do
     rm -f -- "$work/result/$dmg"
     sleep 15
 done
-apple "sign disk image" /usr/bin/codesign --force --timestamp --keychain "$keychain" \
-    --sign "$identity" "$work/result/$dmg"
+signing "sign disk image" --force --timestamp "$work/result/$dmg"
 notarize "$work/result/$dmg"
 apple "staple disk image" /usr/bin/xcrun stapler staple "$work/result/$dmg"
 apple "validate app ticket" /usr/bin/xcrun stapler validate "$app"
