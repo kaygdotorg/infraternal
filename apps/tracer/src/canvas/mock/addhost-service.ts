@@ -11,8 +11,8 @@ import type { ProvisioningService } from "../addhost/service";
 
 /** A scripted provisioning service for the mock canvas, with an optional scripted CA state. */
 export function createMockProvisioning(options: { savedKey: boolean; authority?: string }): ProvisioningService {
-  const real = createRealProvisioning(async () => {
-    const response = await fetch("/__mock/bootstrap/mac-release", { cache: "no-store" });
+  const real = createRealProvisioning(async (signal) => {
+    const response = await fetch("/__mock/bootstrap/mac-release", { cache: "no-store", ...(signal ? { signal } : {}) });
     if (!response.ok) throw new Error("The release check failed.");
     return response.json();
   });

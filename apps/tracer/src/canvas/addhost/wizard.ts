@@ -177,6 +177,7 @@ export class Wizard {
   private readonly inerted: Element[] = [];
   private alive = true;
   private closing = false;
+  private macCheck: AbortController | undefined;
 
   /** Builds the add-host card and shows it: from a pointer its card and scrim ease in over 260 ms, in place when a key opened it (#427). */
   constructor(private readonly deps: WizardDeps) {
@@ -276,6 +277,7 @@ export class Wizard {
   // ── Steps ──────────────────────────────────────────────────────────────────
   /** Shared step transition: overlapping panes on springs, spring height, Back reverses. */
   private go(next: Page, dir: Direction = 1): void {
+    this.macCheck?.abort();
     this.clearTimers();
     this.page = next;
     this.root.dataset.step = next;
@@ -391,22 +393,27 @@ export class Wizard {
     const section = page.querySelector<HTMLElement>("[data-mac-release]")!;
     const status = section.querySelector<HTMLElement>("[data-mac-status]")!;
     const content = section.querySelector<HTMLElement>("[data-mac-command]")!;
-    const stillHere = (): boolean => this.alive && !this.closing && this.current === page;
+    const check = new AbortController();
+    this.macCheck = check;
+    const stillHere = (): boolean => !check.signal.aborted && this.alive && !this.closing && this.current === page;
     status.innerHTML = `<p class="ah-lede">Checking for a signed Mac release…</p>`;
     content.replaceChildren();
     try {
       const [{ renderMacRelease }, release] = await Promise.all([
         onDemand(() => import("./mac-release.on-demand")),
-        this.deps.service.macRelease(),
+        this.deps.service.macRelease(check.signal),
       ]);
       if (!stillHere()) return;
       renderMacRelease(section, release, page.dataset.page === "mac");
-      if (release.state === "verified") return;
+      if (release.state !== "empty") return;
     } catch {
       if (!stillHere()) return;
+      check.abort();
       status.innerHTML = `<p class="ah-lede">Couldn't check for a signed Mac release.</p>`;
+    } finally {
+      if (this.macCheck === check) this.macCheck = undefined;
     }
-    content.innerHTML = `<button class="ui-button ah-secondary" type="button" data-ah="retry-mac-release">Retry</button>`;
+    content.innerHTML = `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="retry-mac-release">Retry</button>`;
   }
 
   /** How a target relates to the listed hosts that are not added yet. */
@@ -1255,6 +1262,7 @@ export class Wizard {
   private dismiss(after?: () => void): void {
     if (this.closing) return;
     this.closing = true;
+    this.macCheck?.abort();
     this.clearTimers();
     // Closing a run is the cancel; hosts already done are enrolled and stay.
     this.closeAllRuns();
@@ -1284,6 +1292,7 @@ export class Wizard {
   /** Ends the wizard without animation (the canvas is going away). */
   dispose(): void {
     this.closing = true;
+    this.macCheck?.abort();
     this.clearTimers();
     this.closeAllRuns();
     this.deps.service.dispose?.();

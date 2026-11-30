@@ -293,7 +293,9 @@ pub(crate) async fn fetch_signed(
 
 /// Missing or untrusted release metadata differs from a transport or local storage failure.
 enum SignedError {
+    /// The metadata is absent or failed signature, checksum or version validation.
     Untrusted(&'static str),
+    /// Transport or local storage prevented the check from completing.
     Unavailable(&'static str),
 }
 impl SignedError {

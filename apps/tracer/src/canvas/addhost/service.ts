@@ -87,15 +87,15 @@ export class ServiceError extends Error {
 }
 
 /** The verified install availability for the channel selected by the server. */
-export interface MacRelease {
+export type MacRelease = {
   channel: "edge" | "stable";
   state: "verified" | "empty";
-}
+} | { state: "disabled" };
 
 /** What the add-host flow needs from the server: discovery, CA status and unlock, and enrollment. */
 export interface ProvisioningService {
   /** Read the selected channel and signed Mac bundle availability in one call. */
-  macRelease(): Promise<MacRelease>;
+  macRelease(signal?: AbortSignal): Promise<MacRelease>;
   /** Hosts this server can reach and the person may add. Empty when discovery is off or finds nothing. */
   discover(): Promise<DiscoveredHost[]>;
   /** Checks CA lock and public expiry status before SSH; the server restricts root metadata to administrators. */
