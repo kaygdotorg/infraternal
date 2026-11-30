@@ -506,17 +506,12 @@ final class AppModel: ObservableObject {
     func readPermissions() async {
         permissionReads += 1
         defer { permissionReads -= 1 }
-        let clock = ContinuousClock()
-        var read: Permissions?
-        for attempt in 1...3 {
-            let started = clock.now
+        let read = await firstAnswer(pause: retryPause, slow: Self.slowCheck) { () -> Permissions? in
+            var answer: Permissions?
             await events(["permissions"]) { event in
-                if case let .permissions(permissions) = event { read = permissions }
+                if case let .permissions(permissions) = event { answer = permissions }
             }
-            let slow = started.duration(to: clock.now) > Self.slowCheck
-            if read != nil || slow || attempt == 3 || Task.isCancelled { break }
-            // sleep: whatever else macOS was launching needs a moment.
-            try? await Task.sleep(for: retryPause)
+            return answer
         }
         guard !Task.isCancelled else { return }
         permissions = read

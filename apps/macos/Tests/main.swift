@@ -1147,5 +1147,41 @@ await checks.asyncTest("quick switches back to the app read once, and a later on
     checks.equal(command.calls.count, before + 4)
 }
 
+await checks.asyncTest("a quick failure is asked again, three times at most") {
+    var asked = 0
+    let answer: Int? = await firstAnswer(pause: .milliseconds(1), slow: .seconds(5)) {
+        asked += 1
+        return nil
+    }
+    checks.equal(answer, nil)
+    checks.equal(asked, 3)
+}
+
+await checks.asyncTest("a failure that took as long as the time limit is not asked again") {
+    var asked = 0
+    let answer: Int? = await firstAnswer(pause: .milliseconds(1), slow: .milliseconds(50)) {
+        asked += 1
+        try? await Task.sleep(for: .milliseconds(120))
+        return nil
+    }
+    checks.equal(answer, nil)
+    checks.equal(asked, 1)
+}
+
+await checks.asyncTest("a cancel during the pause asks nothing more") {
+    var asked = 0
+    let asking = Task { @MainActor () -> Int? in
+        await firstAnswer(pause: .seconds(30), slow: .seconds(5)) {
+            asked += 1
+            return nil
+        }
+    }
+    checks.expect(await eventually { asked == 1 }, "the first attempt was made")
+    try? await Task.sleep(for: .milliseconds(100))
+    asking.cancel()
+    _ = await asking.value
+    checks.equal(asked, 1)
+}
+
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
 exit(checks.failed == 0 ? 0 : 1)
