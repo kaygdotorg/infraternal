@@ -215,8 +215,7 @@ mod tests {
             &result,
             RenderOptions {
                 terminal: false,
-                color: false,
-                truecolor: false,
+                color: infraternal_plugin_api::present::ColorDepth::None,
                 hyperlinks: false,
                 width: 100,
             },
@@ -244,8 +243,7 @@ mod tests {
             &human,
             RenderOptions {
                 terminal: false,
-                color: false,
-                truecolor: false,
+                color: infraternal_plugin_api::present::ColorDepth::None,
                 hyperlinks: false,
                 width: 120,
             },

@@ -341,10 +341,8 @@ pub fn interrupted_notice(command: &str) -> Vec<u8> {
 pub struct RenderOptions {
     /// Whether the destination supports Unicode terminal glyphs.
     pub terminal: bool,
-    /// Whether ANSI color is allowed.
-    pub color: bool,
-    /// Whether semantic state marks use truecolor accents.
-    pub truecolor: bool,
+    /// The color depth allowed for semantic state marks.
+    pub color: present::ColorDepth,
     /// Whether visible HTTP URLs can use OSC 8 links.
     pub hyperlinks: bool,
     /// Maximum rendered line width in terminal columns.
@@ -368,7 +366,6 @@ impl RenderOptions {
         Self {
             terminal: style.unicode,
             color: style.color,
-            truecolor: style.truecolor,
             hyperlinks: style.hyperlinks,
             width,
         }
@@ -417,7 +414,8 @@ impl Progress {
                     }
                     thread_displayed.store(true, Ordering::Release);
                     let mark = present::spinner_frame(frame);
-                    let color = present::color_prefix(tone, style.truecolor);
+                    let color =
+                        present::color_prefix(tone, style.color == present::ColorDepth::Truecolor);
                     let mut stderr = io::stderr().lock();
                     let _ = write!(stderr, "\r\u{1b}[2K{color}{mark}\u{1b}[0m {label}");
                     let _ = stderr.flush();
@@ -473,10 +471,13 @@ pub fn render_pretty<T: Serialize>(
 
     let message = result.text_message.as_deref().unwrap_or(&result.message);
     let mark = present::glyph(result.state.glyph(), options.terminal);
-    let mark = if options.color && !mark.is_empty() {
+    let mark = if options.color != present::ColorDepth::None && !mark.is_empty() {
         format!(
             "{}{mark}\u{1b}[0m",
-            present::color_prefix(result.state.tone(), options.truecolor)
+            present::color_prefix(
+                result.state.tone(),
+                options.color == present::ColorDepth::Truecolor,
+            )
         )
     } else {
         mark.to_owned()
@@ -800,8 +801,7 @@ mod tests {
     /// Plain output used by pipe and fallback snapshots.
     const PLAIN: RenderOptions = RenderOptions {
         terminal: false,
-        color: false,
-        truecolor: false,
+        color: present::ColorDepth::None,
         hyperlinks: false,
         width: 80,
     };
@@ -851,8 +851,7 @@ mod tests {
             &result,
             RenderOptions {
                 terminal: true,
-                color: true,
-                truecolor: false,
+                color: present::ColorDepth::Ansi16,
                 hyperlinks: false,
                 width: 52,
             },
@@ -870,8 +869,7 @@ mod tests {
             &result,
             RenderOptions {
                 terminal: false,
-                color: false,
-                truecolor: false,
+                color: present::ColorDepth::None,
                 hyperlinks: false,
                 width: 80,
             },
@@ -901,8 +899,7 @@ mod tests {
         );
         let terminal = RenderOptions {
             terminal: true,
-            color: false,
-            truecolor: false,
+            color: present::ColorDepth::None,
             hyperlinks: false,
             width: 80,
         };
@@ -931,8 +928,7 @@ mod tests {
             &result,
             RenderOptions {
                 terminal: true,
-                color: true,
-                truecolor: true,
+                color: present::ColorDepth::Truecolor,
                 hyperlinks: true,
                 width: 80,
             },

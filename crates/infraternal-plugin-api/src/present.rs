@@ -84,7 +84,7 @@ pub(crate) struct TerminalEnvironment {
     pub(crate) vte_version: Option<OsString>,
     /// Windows Terminal identifies itself with `WT_SESSION`.
     pub(crate) wt_session: Option<OsString>,
-    /// DomTerm identifies its own hyperlink support.
+    /// A terminal may set `DOMTERM` to identify OSC 8 support.
     pub(crate) domterm: Option<OsString>,
     /// Konsole identifies its version in the shell environment.
     pub(crate) konsole_version: Option<OsString>,
@@ -123,15 +123,24 @@ impl TerminalEnvironment {
     }
 }
 
+/// The color capability that the output destination can safely use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColorDepth {
+    /// Do not print ANSI color sequences.
+    None,
+    /// Use the semantic ANSI fallback colors.
+    Ansi16,
+    /// Use 24-bit color for semantic accents.
+    Truecolor,
+}
+
 /// Terminal styling allowed by the output destination and its environment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputStyle {
     /// Whether the approved UTF-8 symbols and table frames can be shown.
     pub unicode: bool,
-    /// Whether semantic ANSI color can be shown on state symbols.
-    pub color: bool,
-    /// Whether truecolor accents are supported outside CI.
-    pub truecolor: bool,
+    /// The color depth allowed for state symbols.
+    pub color: ColorDepth,
     /// Whether the terminal is known to support OSC 8 hyperlinks.
     pub hyperlinks: bool,
     /// Whether a live progress display may run on terminal stderr.
@@ -171,11 +180,17 @@ impl OutputStyle {
                 let value = value.to_string_lossy();
                 value.eq_ignore_ascii_case("truecolor") || value.eq_ignore_ascii_case("24bit")
             });
+        let color = if !enabled {
+            ColorDepth::None
+        } else if truecolor {
+            ColorDepth::Truecolor
+        } else {
+            ColorDepth::Ansi16
+        };
         let hyperlinks = enabled && !ci && supports_hyperlinks(environment);
         Self {
             unicode: enabled,
-            color: enabled,
-            truecolor,
+            color,
             hyperlinks,
             progress: enabled && !ci,
         }
@@ -653,7 +668,7 @@ mod tests {
     //! Pins the output shared by the CLI and plugin presenters.
 
     use super::{
-        Glyph, OutputStyle, TerminalEnvironment, Tone, age, bytes, color_prefix, glyph,
+        ColorDepth, Glyph, OutputStyle, TerminalEnvironment, Tone, age, bytes, color_prefix, glyph,
         hyperlink_urls, next_steps, pairs, spinner_frame, table, terminal_table, truncate, wrap,
     };
 
@@ -784,8 +799,7 @@ mod tests {
             styled,
             OutputStyle {
                 unicode: true,
-                color: true,
-                truecolor: false,
+                color: ColorDepth::Ansi16,
                 hyperlinks: false,
                 progress: true,
             }
@@ -797,8 +811,7 @@ mod tests {
             OutputStyle::from_environment(true, &no_color_env),
             OutputStyle {
                 unicode: false,
-                color: false,
-                truecolor: false,
+                color: ColorDepth::None,
                 hyperlinks: false,
                 progress: false,
             }
@@ -807,10 +820,13 @@ mod tests {
         let mut ascii_env = terminal.clone();
         ascii_env.locale = Some("C".into());
         assert!(!OutputStyle::from_environment(true, &ascii_env).unicode);
-        assert!(!OutputStyle::from_environment(true, &ascii_env).color);
+        assert_eq!(
+            OutputStyle::from_environment(true, &ascii_env).color,
+            ColorDepth::None
+        );
 
         let pipe = OutputStyle::from_environment(false, &terminal);
-        assert!(!pipe.unicode && !pipe.color && !pipe.progress);
+        assert!(!pipe.unicode && pipe.color == ColorDepth::None && !pipe.progress);
     }
 
     /// CI keeps the 16-color fallback but omits progress, links, and truecolor.
@@ -828,8 +844,7 @@ mod tests {
             OutputStyle::from_environment(true, &environment),
             OutputStyle {
                 unicode: true,
-                color: true,
-                truecolor: false,
+                color: ColorDepth::Ansi16,
                 hyperlinks: false,
                 progress: false,
             }
@@ -845,7 +860,10 @@ mod tests {
             color_term: Some("24bit".into()),
             ..TerminalEnvironment::default()
         };
-        assert!(OutputStyle::from_environment(true, &environment).truecolor);
+        assert_eq!(
+            OutputStyle::from_environment(true, &environment).color,
+            ColorDepth::Truecolor
+        );
     }
 
     /// Known terminals can use links; multiplexers stay plain without a feature query.
