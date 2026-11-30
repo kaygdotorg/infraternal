@@ -26,14 +26,17 @@ mod relay_retry_tests {
     #[tokio::test]
     async fn failed_relay_host_route_clear_is_retried() {
         let calls = AtomicUsize::new(0);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            retry_stale_relay_routes(|| {
-                std::future::ready(calls.fetch_add(1, Ordering::Relaxed) == 0)
-            }),
-        )
-        .await
-        .expect("retry stops after a successful clear");
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                retry_stale_relay_routes(|| {
+                    std::future::ready(calls.fetch_add(1, Ordering::Relaxed) == 0)
+                }),
+            )
+            .await
+            .is_ok(),
+            "retry stops after a successful clear"
+        );
         assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }

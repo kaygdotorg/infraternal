@@ -1067,9 +1067,10 @@ mod tests {
             "version": PROTOCOL_VERSION,
             "request": {"relay-host-route": {"address": "10.254.0.27", "mtu": 1104}}
         });
-        let request = decode_request(request.to_string().as_bytes())
-            .expect("a scoped relay host route accepts the IPv4 relay MTU");
-        assert!(request.needs_utun());
+        assert!(
+            decode_request(request.to_string().as_bytes())
+                .is_ok_and(|request| request.needs_utun())
+        );
         let wrong = serde_json::json!({
             "version": PROTOCOL_VERSION,
             "request": {"relay-host-route": {"address": "10.254.0.27", "mtu": 1104, "interface": "en0"}}

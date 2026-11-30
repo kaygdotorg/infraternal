@@ -78,6 +78,8 @@ fn checksum(parts: &[&[u8]]) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used)]
+
     use super::*;
 
     /// Quote the IPv4 header and transport bytes with the exact next-hop MTU.

@@ -143,6 +143,8 @@ fn mesh_contains(network: Network, local: IpAddr, address: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     /// A kernel row with the route helper's ownership and scope checks already applied.
@@ -167,11 +169,17 @@ mod tests {
         let peer = "10.254.0.27".parse().unwrap();
         let prefix = row("10.254.0.0/16", "utun7", false);
         assert_eq!(
-            plan("utun7", local, peer, Some(1104), &[prefix.clone()]),
+            plan(
+                "utun7",
+                local,
+                peer,
+                Some(1104),
+                std::slice::from_ref(&prefix)
+            ),
             Ok(Some(Change::Add(1104)))
         );
         assert_eq!(
-            plan("utun7", local, peer, None, &[prefix.clone()]),
+            plan("utun7", local, peer, None, std::slice::from_ref(&prefix)),
             Ok(None)
         );
         let routes = [prefix, row("10.254.0.27/32", "utun7", true)];
