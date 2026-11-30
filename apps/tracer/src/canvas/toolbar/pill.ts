@@ -16,6 +16,9 @@ import type { Ctx } from "../context";
 import { ICON, lineIcon, viewIcon } from "../views/icons";
 import { restPx } from "../springs";
 
+/** Bundler flag for the comparison fixture. */
+declare const __CLUSTERS_PREVIEW__: boolean;
+
 export interface PillModule {
   readonly capsule: HTMLElement;
   /** Repaints the pill for the current view and lock. */
@@ -45,11 +48,13 @@ export function createPill(cx: Ctx): PillModule {
   const rttEl = stage.querySelector("#rtt");
   if (rttEl) rttWatch.observe(rttEl, { childList: true, characterData: true, subtree: true });
 
-  // Settings as rows of windows (#304): the capsule gives way to the breadcrumb Settings › Mesh › Keys while one of its windows is focused.
-  // The breadcrumb is only for a screen that has the outline (the mockup today), so its code is fetched only there (D188).
+  // The old trail is available only in the comparison fixture. In the product, the
+  // window title and its menu show the group and its parent.
   let crumbs: Crumbs | undefined;
   let crumbsGone = false;
-  if (cx.adapters.settings.outline) void onDemand(() => import("./crumbs.on-demand")).then((m) => { if (crumbsGone) return; crumbs = m.createCrumbs(cx); crumbs.paint(); });
+  if (__CLUSTERS_PREVIEW__ && new URLSearchParams(location.search).get("legacy-crumbs") === "1" && cx.adapters.settings.outline) {
+    void onDemand(() => import("./crumbs.on-demand")).then((m) => { if (crumbsGone) return; crumbs = m.createCrumbs(cx); crumbs.paint(); });
+  }
   let hold = false;
   const paint = (): void => {
     if (hold) return;

@@ -76,6 +76,7 @@ export function makeWindow(cx: Ctx, c: ViewRec, m: WindowModel): WinRec {
   } });
   Object.assign(rec, { model: m, card, owner: c });
   card.root.dataset.kind = m.kind;
+  if (m.kind === "settings") card.pill.setAttribute("aria-haspopup", "menu");
   if (m.h) { card.root.style.height = m.h <= 1 ? `calc(var(--clh) * ${m.h})` : `${m.h}px`; card.root.style.flex = "none"; }
   // Where a window stands in its group (D212) is read back from these; the tracks module writes them from then on.
   if (m.span && m.span > 1) card.root.dataset.span = String(m.span);
@@ -99,6 +100,10 @@ export function makeWindow(cx: Ctx, c: ViewRec, m: WindowModel): WinRec {
  */
 function pillPress(cx: Ctx, rec: WinRec, how: "pointer" | "keyboard"): void {
   if (rec.setup?.handlePill(how)) return;
+  if (rec.model.kind === "settings") {
+    void onDemand(() => import("../toolbar/settings-title-menu.on-demand")).then((menu) => menu.toggleSettingsTitleMenu(cx, rec, how));
+    return;
+  }
   if ((rec.model.kind === "app" || rec.model.kind === "screen") && cx.adapters.appWindows?.available()) {
     const loading = cx.appWindows?.load();
     if (loading) { void loading.then((runtime) => { if (runtime && rec.card.pill.isConnected) runtime.togglePicker(rec.card.pill, how, rec.model.host); }); }
