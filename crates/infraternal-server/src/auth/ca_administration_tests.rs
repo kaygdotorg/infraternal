@@ -1264,6 +1264,8 @@ async fn people_admin_seals_pending_copy_and_unlocks_cold() {
 /// Pending members cannot replace the last ready CA copy, even with remote off.
 #[tokio::test]
 async fn people_refuses_to_revoke_last_ready_ca_copy_with_or_without_remote() {
+    use tower::ServiceExt;
+
     let mut f = bootstrap_fixture().await;
     let owner = f.auth.session.clone();
     let first = f.administration.bootstrap_start(&owner, NOW).await.unwrap();
@@ -1359,7 +1361,6 @@ async fn people_refuses_to_revoke_last_ready_ca_copy_with_or_without_remote() {
     assert!(authority.is_some());
 
     // With the CA attached and the other encrypted copy missing, preserve the typed refusal.
-    use tower::ServiceExt;
     auth.set_test_http_time(NOW);
     bind_tap(
         &auth,
