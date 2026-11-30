@@ -219,7 +219,7 @@ export function createGraphView(cx: Ctx, source: MeshSource): GraphViewModule {
   };
   /** The card of a waiting advertisement: Approve and Decline, at the card's own width (reuses the shared button). */
   const networkActions = (rec: WinRec): HTMLElement => {
-    const row = el("div", "cl-node-actions");
+    const row = el("div", "ui-button-pair cl-node-actions");
     row.hidden = true;
     const make = (label: string, kind: "primary" | "secondary"): HTMLButtonElement => {
       const b = el("button", "ui-button cl-node-button");

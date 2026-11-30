@@ -2,8 +2,8 @@
 /**
  * The wheel over a terminal (D275, #308), on a production build against the terminal test double, without the input lock: with
  * scrollback and the window active, a vertical wheel scrolls the terminal's scrollback and the canvas does not move; a burst
- * past its top or bottom is swallowed; with the window not active the same wheel is the canvas's and the scrollback stays; and a
- * terminal with nothing to scroll leaves the wheel to the canvas. The real-PTY version of the stacked-column cases is
+ * past its top or bottom is swallowed; an inactive or empty terminal window also keeps wheel input away from the canvas. The
+ * real-PTY version of the stacked-column cases is
  * `real/wheel-routing.spec.ts`. Captures at 1440×900, DPR 2, go to the external evidence directory.
  */
 import { mkdirSync } from "node:fs";
@@ -19,7 +19,7 @@ const canvasState = (page: Page): Promise<string> =>
 const scrolled = async (page: Page): Promise<string> => (await page.locator(`${WINDOW} .terminal-host`).getAttribute("data-scrolled")) ?? "false";
 const burst = async (page: Page, dy: number, count: number): Promise<void> => { for (let i = 0; i < count; i++) { await page.mouse.wheel(0, dy); await page.waitForTimeout(8); } };
 
-test("desktop: the active terminal scrolls its own scrollback without the input lock; an inactive one belongs to the canvas", async ({ browser }) => {
+test("desktop: the active terminal scrolls; inactive and empty terminal windows never pan the canvas", async ({ browser }) => {
   test.setTimeout(240_000);
   mkdirSync(OUT, { recursive: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, colorScheme: "dark" });
@@ -76,28 +76,24 @@ test("desktop: the active terminal scrolls its own scrollback without the input 
     expect(await scrolled(page)).toBe("false");
     expect(await canvasState(page), "momentum past the bottom did not reach the canvas").toBe(before);
 
-    // Not the active window any more: a click on bare canvas clears it, and the same wheel is the canvas's.
+    // After its scrollback reaches the end, further wheel events stay inside the terminal window.
     await page.waitForTimeout(500);
     await page.mouse.wheel(0, -400);
     await expect.poll(() => scrolled(page)).toBe("true");
     await page.mouse.wheel(0, 20_000);
     await expect.poll(() => scrolled(page), { timeout: 10_000 }).toBe("false");
-    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-    const gap = await page.evaluate(() => {
-      for (let y = 60; y < 880; y += 12) for (let x = 12; x < 1428; x += 12) {
-        const hit = document.elementFromPoint(x, y);
-        if (hit && hit.closest(".cl-viewport") && !hit.closest(".ui-window, button, .cl-label, .cl-chip, [role=toolbar], #capsule")) return { x, y };
-      }
-      return undefined;
-    });
-    expect(gap, "a point of bare canvas exists").toBeDefined();
-    await page.mouse.click(gap!.x, gap!.y);
+    const other = page.locator('.ui-window:not([data-window-id="w-build-01"])').first();
+    await other.locator(".ui-window-body").click({ position: { x: 30, y: 40 } });
     await expect(page.locator(WINDOW)).not.toHaveAttribute("data-active", "");
+    const beforeInactive = await canvasState(page);
+    // sleep: let the focus and column layout settle before the next wheel input
     await page.waitForTimeout(600);
     await page.mouse.move(at.x, at.y);
     await page.mouse.wheel(0, -400);
+    // sleep: allow any wrongly started camera spring to show itself; no event marks a missing movement
     await page.waitForTimeout(600);
-    expect(await scrolled(page), "an inactive terminal's scrollback stays where it was").toBe("false");
+    expect(await scrolled(page), "the inactive terminal's scrollback stays at its end").toBe("false");
+    expect(await canvasState(page), "wheel over an inactive terminal did not move the canvas").toBe(beforeInactive);
   } finally {
     await context.close();
   }

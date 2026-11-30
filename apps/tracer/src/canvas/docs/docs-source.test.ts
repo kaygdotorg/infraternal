@@ -29,8 +29,9 @@ test("every table cell carries its column heading for the stacked layout", () =>
   expect(html).toContain("<th>Key</th>");
 });
 
+/** A small docs index that checks how sections and pages appear in the Docs palette. */
 const pages: DocsIndexPage[] = [
-  { slug: "terminal", title: "Terminal", summary: "Sessions and windows.", section: true, headings: [{ id: "sessions", text: "Sessions" }] },
+  { slug: "terminal", title: "Console", summary: "Sessions and windows.", section: true, headings: [{ id: "sessions", text: "Sessions" }] },
   { slug: "terminal/multiplexer", title: "The Infraternal Multiplexer", summary: "Sessions that survive disconnects.", parent: "terminal", headings: [{ id: "what-it-does-for-you", text: "What it does for you" }] },
   { slug: "you", title: "You", summary: "Your account and your devices.", section: true, headings: [] },
   { slug: "reference", title: "Reference", summary: "Lookup tables.", section: true, headings: [] },
@@ -42,20 +43,20 @@ const searchable = (row: ReturnType<typeof docsRows>[number]): string => `${row.
 const found = (query: string): string[] => docsRows(pages).filter((row) => (query !== "" || !row.queryOnly) && searchable(row).includes(query)).map((row) => row.label);
 
 test("at rest the list shows a row per section and per page, and no headings", () => {
-  expect(found("")).toEqual(["Terminal", "Terminal › The Infraternal Multiplexer", "You", "Reference", "Reference › Keys and how long they last"]);
+  expect(found("")).toEqual(["Console", "Console › The Infraternal Multiplexer", "You", "Reference", "Reference › Keys and how long they last"]);
 });
 
 test("a section row counts its pages, or says what it is about when it has none; a page row gives its summary", () => {
   const hints = Object.fromEntries(docsRows(pages).filter((row) => !row.queryOnly).map((row) => [row.label, row.hint]));
-  expect(hints["Terminal"]).toBe("1 page");
+  expect(hints["Console"]).toBe("1 page");
   expect(hints["You"]).toBe("Your account and your devices.");
-  expect(hints["Terminal › The Infraternal Multiplexer"]).toBe("Sessions that survive disconnects.");
+  expect(hints["Console › The Infraternal Multiplexer"]).toBe("Sessions that survive disconnects.");
 });
 
 test("a title word lists its page first, then any heading that holds the word; a section name lists its pages", () => {
   expect(found("keys")).toEqual(["Reference › Keys and how long they last", "Passkeys"]);
-  expect(found("multiplexer")).toEqual(["Terminal › The Infraternal Multiplexer"]);
-  expect(found("terminal")).toEqual(["Terminal", "Terminal › The Infraternal Multiplexer"]);
+  expect(found("multiplexer")).toEqual(["Console › The Infraternal Multiplexer"]);
+  expect(found("console")).toEqual(["Console", "Console › The Infraternal Multiplexer"]);
 });
 
 test("a heading word lists that heading, with its section and page as the hint; the summary is not searched", () => {

@@ -463,3 +463,229 @@ async fn a_declined_network_is_remembered_until_the_owner_approves_it() {
     let waiting = owner(&service, LIST, json!({})).await;
     assert_eq!(waiting["routes"][0]["state"], "waiting for approval");
 }
+
+/// Publish node assignments follow stable node IDs, are audited once, and change no mesh access.
+#[tokio::test]
+async fn publish_assignments_reach_only_the_selected_node() {
+    use crate::publish_node_api::{LIST, MARK, UNMARK};
+
+    let (service, [server, selected, other], pool) = mesh().await;
+    let store = service.dataplane();
+    let remote = uuid::Uuid::from_u128(42);
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,reported_os) VALUES(?,'owner','rootful',0,1,'Linux')")
+        .bind(remote.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE mesh_nodes SET dataplane_host=? WHERE id=?")
+        .bind(remote.to_string())
+        .bind(i64::try_from(selected.0).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    service.invalidate_dataplane().await;
+    let before = store.config(selected).await.unwrap();
+    let mark = serde_json::to_vec(&json!({"node": selected.0.to_string()})).unwrap();
+    let initial = service
+        .execute_local_publish_node(LIST, b"{}", 1000)
+        .await
+        .unwrap();
+    assert_eq!(initial["publish_nodes"], json!([]));
+    let bad = service
+        .execute_local_publish_node(MARK, br#"{"node":"missing"}"#, 1001)
+        .await;
+    assert_eq!(bad, Err(MeshApiError::NotFound));
+    let assigned = service
+        .execute_local_publish_node(MARK, &mark, 1002)
+        .await
+        .unwrap();
+    assert_eq!(assigned["publish_node"]["node_id"], selected.0);
+    assert_eq!(assigned["assigned"], true);
+    assert_eq!(assigned["changed"], true);
+    let same = service
+        .execute_local_publish_node(MARK, &mark, 1003)
+        .await
+        .unwrap();
+    assert_eq!(same["changed"], false);
+    assert!(same.get("revision").is_none());
+    let assigned_nodes = service
+        .execute_local_publish_node(LIST, b"{}", 1004)
+        .await
+        .unwrap();
+    assert_eq!(
+        assigned_nodes["publish_nodes"],
+        json!([assigned["publish_node"]])
+    );
+    let snapshot = store.snapshot().await.unwrap();
+    assert!(snapshot.publish_assigned(selected));
+    assert_eq!(store.config(selected).await.unwrap().peers, before.peers);
+    for node in [server, other] {
+        assert!(!snapshot.publish_assigned(node));
+    }
+    let name = serde_json::to_vec(&json!({"node": assigned["publish_node"]["name"]})).unwrap();
+    let cleared = service
+        .execute_local_publish_node(UNMARK, &name, 1005)
+        .await
+        .unwrap();
+    assert_eq!(cleared["assigned"], false);
+    assert!(!store.snapshot().await.unwrap().publish_assigned(selected));
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM mesh_audit WHERE action LIKE 'publish.node.%' ORDER BY revision",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit, [MARK, UNMARK]);
+}
+
+/// Large publish node inventories cross the control socket as bounded, disjoint pages.
+#[tokio::test]
+async fn publish_node_listing_pages_by_stable_node_number() {
+    let (service, _, pool) = mesh().await;
+    sqlx::query(
+        "WITH RECURSIVE node(id) AS (SELECT 1000 UNION ALL SELECT id+1 FROM node WHERE id<1299)          INSERT INTO mesh_nodes(id,name,public_key,publish_assigned)          SELECT id,'node-'||id,CAST(printf('%032d',id) AS BLOB),1 FROM node",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let first = service
+        .execute_local_publish_node(crate::publish_node_api::LIST, b"{}", 1000)
+        .await
+        .unwrap();
+    assert_eq!(first["publish_nodes"].as_array().unwrap().len(), 256);
+    assert_eq!(first["next_after"], 1255);
+    let rest = service
+        .execute_local_publish_node(crate::publish_node_api::LIST, br#"{"after":1255}"#, 1000)
+        .await
+        .unwrap();
+    let publish_nodes = rest["publish_nodes"].as_array().unwrap();
+    assert_eq!(publish_nodes.len(), 44);
+    assert_eq!(publish_nodes.first().unwrap()["node_id"], 1256);
+    assert_eq!(publish_nodes.last().unwrap()["node_id"], 1299);
+    assert!(rest.get("next_after").is_none());
+}
+
+/// A numeric name and a different node with that number must not select either one.
+#[tokio::test]
+async fn publish_node_refuses_an_ambiguous_numeric_selector() {
+    use crate::publish_node_api::{LIST, MARK, UNMARK};
+
+    let (service, [_, numbered, named], pool) = mesh().await;
+    let selector = numbered.0.to_string();
+    owner(
+        &service,
+        "mesh.node.rename",
+        json!({"node_id": named.0, "name": selector}),
+    )
+    .await;
+    let input = serde_json::to_vec(&json!({"node": selector})).unwrap();
+    for action in [MARK, UNMARK] {
+        assert_eq!(
+            service
+                .execute_local_publish_node(action, &input, 1000)
+                .await,
+            Err(MeshApiError::InvalidInput)
+        );
+    }
+    let listed = service
+        .execute_local_publish_node(LIST, b"{}", 1001)
+        .await
+        .unwrap();
+    assert_eq!(listed["publish_nodes"], json!([]));
+    let audit: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mesh_audit WHERE action LIKE 'publish.node.%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audit, 0);
+}
+
+/// Phone, rootless and unknown nodes cannot receive the Publish role (D408, #640).
+#[tokio::test]
+async fn publish_node_mark_requires_a_rootful_linux_host() {
+    use crate::publish_node_api::{LIST, MARK};
+
+    let (service, [_, selected, _], pool) = mesh().await;
+    let input = serde_json::to_vec(&json!({"node": selected.0.to_string()})).unwrap();
+    assert!(
+        service
+            .execute_local_publish_node(MARK, &input, 1000)
+            .await
+            .is_err()
+    );
+    for (index, (mode, uid, os)) in [
+        ("device", None, "iOS"),
+        ("rootless", Some(1000), "Linux"),
+        ("rootful", Some(0), "macOS"),
+        ("rootful", Some(0), "Linux"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let host = uuid::Uuid::from_u128(u128::try_from(index).unwrap() + 1);
+        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,reported_os) VALUES(?,'owner',?,?,1,?)")
+            .bind(host.as_bytes().as_slice()).bind(mode).bind(uid).bind(os)
+            .execute(&pool).await.unwrap();
+        sqlx::query("UPDATE mesh_nodes SET dataplane_host=? WHERE id=?")
+            .bind(host.to_string())
+            .bind(i64::try_from(selected.0).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let result = service.execute_local_publish_node(MARK, &input, 1001).await;
+        assert_eq!(
+            result.is_ok(),
+            mode == "rootful" && os == "Linux",
+            "{mode} {os}"
+        );
+    }
+    let listed = service
+        .execute_local_publish_node(LIST, b"{}", 1002)
+        .await
+        .unwrap();
+    assert_eq!(listed["publish_nodes"].as_array().unwrap().len(), 1);
+    sqlx::query("UPDATE mesh_nodes SET dataplane_host=NULL WHERE id=?")
+        .bind(i64::try_from(selected.0).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cleared = service
+        .execute_local_publish_node(crate::publish_node_api::UNMARK, &input, 1003)
+        .await
+        .unwrap();
+    assert_eq!(cleared["assigned"], false);
+}
+/// Publish operator actions reject non-objects, extra fields and selectors outside their bound.
+#[tokio::test]
+async fn publish_node_validates_operator_input_before_writing() {
+    use crate::publish_node_api::{LIST, MARK};
+    let (service, _, pool) = mesh().await;
+    for input in [
+        br#"["server"]"#.as_slice(),
+        br#"{"node":"server","unexpected":true}"#,
+        br#"{"node":"server","node":"server"}"#,
+        br#"{"node":" server"}"#,
+        br#"{"node":""}"#,
+    ] {
+        assert_eq!(
+            service.execute_local_publish_node(MARK, input, 1000).await,
+            Err(MeshApiError::InvalidInput)
+        );
+    }
+    let oversized = serde_json::to_vec(&json!({"node": "a".repeat(254)})).unwrap();
+    assert_eq!(
+        service
+            .execute_local_publish_node(MARK, &oversized, 1000)
+            .await,
+        Err(MeshApiError::InvalidInput)
+    );
+    assert_eq!(
+        service
+            .execute_local_publish_node(LIST, br#"{"after":-1}"#, 1000)
+            .await,
+        Err(MeshApiError::InvalidInput)
+    );
+    let audit: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mesh_audit WHERE action LIKE 'publish.node.%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audit, 0);
+}

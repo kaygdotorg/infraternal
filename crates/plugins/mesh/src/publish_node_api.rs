@@ -1,0 +1,180 @@
+//! Manages coordinator-owned publish node assignments over the private server control socket (#640).
+//!
+//! Assignment records operator intent for a stable node. It never authorizes a
+//! publication or reports that an ingress listener is ready.
+
+use crate::{
+    api::MeshApiError,
+    diagnostics::storage_sql_error,
+    route_api::{self, Actor},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{Sqlite, SqlitePool, Transaction};
+
+/// List the mesh nodes assigned the Publish role.
+pub const LIST: &str = "publish.node.list";
+/// Assign the Publish role to a mesh node.
+pub const MARK: &str = "publish.node.mark";
+/// Remove the Publish role assignment from a mesh node.
+pub const UNMARK: &str = "publish.node.unmark";
+
+/// Keep every node page well below the private control socket's reply limit.
+const PAGE_SIZE: usize = 256;
+
+/// The first list call has no cursor. Continuations skip stable IDs already returned.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct List {
+    /// Last returned node ID, carried as an exact integer by the CLI.
+    #[serde(default)]
+    after: i64,
+}
+
+/// Identify an existing node by its mesh name or decimal node number.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    /// The canonical mesh name or decimal node number.
+    node: String,
+}
+
+/// A stable identity returned by publish node assignment commands.
+#[derive(Serialize, sqlx::FromRow)]
+struct PublishNode {
+    /// The unchanged identity even if the display name is later renamed.
+    node_id: i64,
+    /// Current mesh name.
+    name: String,
+}
+
+/// Check the same byte limit and whitespace rules at the CLI and on the server.
+#[must_use]
+pub fn valid_selector(node: &str) -> bool {
+    !node.is_empty() && node.len() <= 253 && node.trim() == node
+}
+
+/// Run a validated publish node command for root or the server account (D400).
+///
+/// # Errors
+/// Refuses unknown actions, invalid selectors, unknown nodes and servers without an owner.
+pub(crate) async fn execute_local(
+    pool: &SqlitePool,
+    action: &str,
+    input: &[u8],
+    now: i64,
+) -> Result<Value, MeshApiError> {
+    if input.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(MeshApiError::InvalidInput);
+    }
+    if action == LIST {
+        let input = serde_json::from_slice(input).map_err(|_| MeshApiError::InvalidInput)?;
+        return list(pool, input).await;
+    }
+    let assigned = match action {
+        MARK => true,
+        UNMARK => false,
+        _ => return Err(MeshApiError::InvalidInput),
+    };
+    let Target { node } = serde_json::from_slice(input).map_err(|_| MeshApiError::InvalidInput)?;
+    if !valid_selector(&node) {
+        return Err(MeshApiError::InvalidInput);
+    }
+    let mut tx = infraternal_plugin_api::storage::begin_immediate(pool)
+        .await
+        .map_err(storage_sql_error)?;
+    let auditor = route_api::authorize(&mut tx, Actor::Local, now).await?;
+    let node = resolve(&mut tx, &node).await?;
+    if assigned && !eligible(&mut tx, node.node_id).await? {
+        return Err(MeshApiError::PublishIneligible);
+    }
+    let changed =
+        sqlx::query("UPDATE mesh_nodes SET publish_assigned=? WHERE id=? AND publish_assigned<>?")
+            .bind(assigned)
+            .bind(node.node_id)
+            .bind(assigned)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_sql_error)?
+            .rows_affected()
+            != 0;
+    let mut reply = json!({"publish_node": node, "assigned": assigned, "changed": changed});
+    if changed {
+        let revision = route_api::bump(
+            &mut tx,
+            &auditor,
+            action,
+            &node.node_id.to_string(),
+            now,
+            json!({"node_id": node.node_id, "assigned": assigned, "via": "local"}),
+        )
+        .await?;
+        reply["revision"] = json!(revision);
+    }
+    tx.commit().await.map_err(storage_sql_error)?;
+    Ok(reply)
+}
+
+/// Page by stable node ID so renames and retries cannot duplicate a node.
+async fn list(pool: &SqlitePool, input: List) -> Result<Value, MeshApiError> {
+    if input.after < 0 {
+        return Err(MeshApiError::InvalidInput);
+    }
+    let mut publish_nodes: Vec<PublishNode> = sqlx::query_as(
+        "SELECT id AS node_id,name FROM mesh_nodes WHERE publish_assigned=1 AND id>? ORDER BY id LIMIT ?",
+    )
+    .bind(input.after)
+    .bind(u32::try_from(PAGE_SIZE + 1).map_err(|_| MeshApiError::Storage)?)
+    .fetch_all(pool)
+    .await
+    .map_err(storage_sql_error)?;
+    if publish_nodes.len() > PAGE_SIZE {
+        publish_nodes.truncate(PAGE_SIZE);
+        let after = publish_nodes.last().ok_or(MeshApiError::Storage)?.node_id;
+        Ok(json!({"publish_nodes": publish_nodes, "next_after": after}))
+    } else {
+        Ok(json!({"publish_nodes": publish_nodes}))
+    }
+}
+
+/// Resolve under the writer lock so a concurrent rename or removal cannot change the target.
+async fn resolve(
+    tx: &mut Transaction<'_, Sqlite>,
+    node: &str,
+) -> Result<PublishNode, MeshApiError> {
+    let mut matches =
+        sqlx::query_as("SELECT id AS node_id,name FROM mesh_nodes WHERE name=? OR id=? LIMIT 2")
+            .bind(node)
+            .bind(node.parse::<i64>().ok())
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(storage_sql_error)?;
+    match matches.len() {
+        0 => Err(MeshApiError::NotFound),
+        1 => matches.pop().ok_or(MeshApiError::NotFound),
+        _ => Err(MeshApiError::InvalidInput),
+    }
+}
+
+/// Until the owner sets the full policy, allow only known Linux installations running as root.
+/// A phone or an unknown host mode or platform cannot qualify. Unmark always remains available.
+async fn eligible(tx: &mut Transaction<'_, Sqlite>, node: i64) -> Result<bool, MeshApiError> {
+    #[cfg(target_os = "linux")]
+    let server_is_rootful_linux = nix::unistd::Uid::effective().is_root();
+    #[cfg(not(target_os = "linux"))]
+    let server_is_rootful_linux = false;
+
+    sqlx::query_scalar(
+        "SELECT CASE WHEN n.dataplane_host='server' THEN ? ELSE EXISTS (
+             SELECT 1 FROM remote_hosts h
+             WHERE lower(hex(h.id))=replace(lower(n.dataplane_host),'-','')
+               AND h.mode='rootful' AND h.execution_uid=0
+               AND h.reported_os='Linux' AND h.revoked_at IS NULL
+         ) END FROM mesh_nodes n WHERE n.id=?",
+    )
+    .bind(server_is_rootful_linux)
+    .bind(node)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(storage_sql_error)
+}

@@ -172,7 +172,7 @@ pub async fn execute(
 }
 
 /// The account the audit row names, and whether the call came over the local socket.
-struct Auditor {
+pub(crate) struct Auditor {
     /// An owner account id.
     user: String,
     /// The call came from root or the server's account on the server machine.
@@ -180,7 +180,7 @@ struct Auditor {
 }
 
 /// Check owner authority (and freshness, when the adapter demanded it) inside `tx`.
-async fn authorize(
+pub(crate) async fn authorize(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     actor: Actor<'_>,
     now: i64,
@@ -535,8 +535,8 @@ async fn decline_in(
     Ok(json!({"state": "declined", "route_id": id, "revision": revision}))
 }
 
-/// Advance the mesh revision and write the audit row for one route change.
-async fn bump(
+/// Advance the mesh revision and write the audit row in the same transaction as the change.
+pub(crate) async fn bump(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     auditor: &Auditor,
     action: &str,
