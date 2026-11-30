@@ -6,9 +6,10 @@ import { docsThemeCss } from "./docs-theme";
 import { glassFills, glassFor, glassRoles, themedBackdrop } from "./glass-rules.on-demand";
 import { hexToRgb, worstRatio } from "./glass-contrast";
 import { DEFAULT_CARD, glassTint } from "./themes";
-import { auditTheme, cardSurface, contrast, luminance, repair, rolesOf } from "./theme-audit";
+import { auditTheme, cardSurface, contrast, repair, rolesOf } from "./theme-audit";
 import { THEMES } from "./themes";
-import { gradientsFor, sampleGradientBackdrop, toned } from "../../../apps/tracer/src/canvas/themes/gradients";
+import { gradientGlass, isTerminalRole } from "../../../apps/tracer/src/canvas/themes/gradient-glass";
+import { gradientsFor, horizonBase, sampleGradientBackdrop, toned } from "../../../apps/tracer/src/canvas/themes/gradients";
 
 /** The rounded Oklab blend the shared secondary-text token asks the browser to paint. */
 const oklabMix = (foreground: string, background: string, foregroundWeight: number): string => {
@@ -35,31 +36,44 @@ test("the built-in gradient sampler covers each recipe and its rendered endpoint
   const aurora = sampleGradientBackdrop(theme, "aurora", 100);
   expect(aurora.find(({ xPercent, yPercent }) => xPercent === 15 && yPercent === 20)?.colour).toBe(toned(theme, theme.accent));
   const horizon = sampleGradientBackdrop(theme, "horizon", 100);
-  expect(horizon[0]?.colour).toBe(theme.bg);
+  expect(horizon[0]?.colour).toBe(horizonBase(theme));
   expect(horizon.at(-1)?.colour).toBe(toned(theme, theme.accent));
 });
 
-test("every text role reaches its D365 contrast line at the worst sampled point of every built-in gradient", () => {
+test("Medium gradients keep glass and meet D365 for every scheme, recipe and text role", () => {
   const failures: string[] = [];
+  const report: string[] = [];
   for (const [id, theme] of Object.entries(THEMES)) {
-    for (const { id: gradientId } of gradientsFor(theme)) {
-      const samples = sampleGradientBackdrop(theme, gradientId);
-      const backgrounds = samples.map((sample) => ({ sample, luminance: luminance(sample.colour) }));
-      for (const { role, colour: foreground, need } of rolesOf(theme)) {
-        const foregroundLuminance = luminance(foreground);
-        let worst = { ratio: Number.POSITIVE_INFINITY, colour: "", xPercent: 0, yPercent: 0 };
-        for (const { sample, luminance: backgroundLuminance } of backgrounds) {
-          const high = Math.max(foregroundLuminance, backgroundLuminance), low = Math.min(foregroundLuminance, backgroundLuminance);
-          const ratio = (high + 0.05) / (low + 0.05);
-          if (ratio < worst.ratio) worst = { ratio, colour: sample.colour, xPercent: sample.xPercent, yPercent: sample.yPercent };
+    let windowWorst = Infinity, overlayWorst = Infinity, low = 100, high = 0;
+    for (const { id: gradient } of gradientsFor(theme)) {
+      for (const tint of [50, 75]) {
+        const glass = gradientGlass(theme, gradient, tint)!;
+        if (glass.window.alpha >= 1 || glass.overlay.alpha >= 1) failures.push(`${id} ${gradient} ${tint}: opaque material`);
+        for (const { role, need } of [...rolesOf(theme), { role: "secondary", need: 4.5 }]) {
+          const colour = glass.window.colours[role]!;
+          const surface = hexToRgb(theme.bg);
+          const plain = worstRatio(colour, surface, glass.window.alpha, glass.range);
+          if (plain < need) failures.push(`${id} ${gradient} ${tint}: window ${role} ${plain.toFixed(3)} < ${need}`);
+          const ratio = isTerminalRole(role) ? plain : worstRatio(colour, surface, glass.window.alpha, glass.range, glassFills(theme));
+          windowWorst = Math.min(windowWorst, ratio);
+          if (ratio < 4.5) failures.push(`${id} ${gradient} ${tint}: filled window ${role} ${ratio.toFixed(3)} < 4.5`);
         }
-        if (worst.ratio < need) failures.push(`${id}: ${role} ${foreground} over ${gradientId} at ${worst.xPercent}%,${worst.yPercent}% ${worst.colour} ${worst.ratio.toFixed(2)}<${need}`);
+        for (const { role } of glassRoles(theme)) {
+          const ratio = worstRatio(glass.overlay.colours[role]!, hexToRgb(glassTint(theme)), glass.overlay.alpha, glass.range, glassFills(theme));
+          overlayWorst = Math.min(overlayWorst, ratio);
+          if (ratio < 4.5) failures.push(`${id} ${gradient} ${tint}: overlay ${role} ${ratio.toFixed(3)} < 4.5`);
+        }
+        low = Math.min(low, glass.window.alpha);
+        high = Math.max(high, glass.window.alpha);
       }
     }
+    report.push(`${id} | ${windowWorst.toFixed(3)} | ${overlayWorst.toFixed(3)} | ${Math.round(low * 100)}–${Math.round(high * 100)}%`);
   }
-  expect({ count: failures.length, examples: failures.slice(0, 8) }).toEqual({ count: 0, examples: [] });
-  // Every scheme x gradient x role x sample point is scored: about 2 s alone, over 12 s when the gate runs many files at once.
-}, 60_000);
+  console.log(`Medium gradient contrast
+Theme | Window min | Overlay min | Window tint range
+${report.join("\n")}`);
+  expect(failures).toEqual([]);
+});
 
 test("every text token reaches 4.5:1 on its theme surface, and primary text keeps 7:1", () => {
   const failures: string[] = [];

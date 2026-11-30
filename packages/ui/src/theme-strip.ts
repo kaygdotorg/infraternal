@@ -35,6 +35,8 @@ export interface ThemeCard {
   name: string;
   /** How much of what is behind shows as the theme's colour: 0 to 100. */
   tint: number;
+  /** The tint that is painted if contrast requires more than the requested value. */
+  effectiveTint?: number;
   /** 0 to 100; 100 is the strongest blur (24 px). */
   blur: number;
   /** The film grain of the theme's windows as a CSS image (a tile of noise), or "none". It is laid on the glass, under the text. */
@@ -124,9 +126,9 @@ function drawCard(behind: readonly string[], handlers: { select(id: string): voi
       root.toggleAttribute("data-selected", selected);
       const meta = `${card.tint}% tint · ${card.blur}% blur`;
       pick.setAttribute("aria-checked", String(selected));
-      pick.setAttribute("aria-label", `${card.name}, ${meta}, ${card.description}`);
+      pick.setAttribute("aria-label", `${card.name}, ${meta}, ${card.effectiveTint !== undefined && card.effectiveTint > card.tint ? `uses ${card.effectiveTint}% tint for contrast, ` : ""}${card.description}`);
       pick.tabIndex = selected ? 0 : -1;
-      root.style.setProperty("--p-tint", String(card.tint));
+      root.style.setProperty("--p-tint", String(card.effectiveTint ?? card.tint));
       root.style.setProperty("--p-blur", String(card.blur));
       root.style.setProperty("--p-grain-img", card.grainImage);
       root.style.setProperty("--p-size", String(card.uiSize / 100));

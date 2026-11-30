@@ -74,7 +74,7 @@ export function aboutSection(info: AboutInfo): SettingsSection {
   const rows: KeyValueRow[] = [
     { key: "Name", value: info.name },
     { key: "Version", value: short, copy: info.commit },
-    { key: "Commit", value: info.commit },
+    { key: "Commit", value: info.commit, middleEllipsis: true },
     ...(formatBuilt(info.built) ? [{ key: "Built", value: formatBuilt(info.built), copy: info.built }] : []),
   ];
   const idle = (window as unknown as { requestIdleCallback?: (run: () => void) => number }).requestIdleCallback;

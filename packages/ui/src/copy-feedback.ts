@@ -34,6 +34,23 @@ export const swapIcon = (paths: string) => `<span class="swap"><svg class="is-id
 
 const timers = new WeakMap<HTMLElement, number>();
 const placeTimers = new WeakMap<HTMLElement, number>();
+/** Observe widths only while a value's feedback can be seen. */
+const placeObservers = new WeakMap<HTMLElement, ResizeObserver>();
+
+/** A value on the row's leading edge is stacked. A value beside its label is pushed to the trailing edge. */
+function alignValueFeedback(cell: HTMLElement, overlay: HTMLElement): void {
+  const row = cell.parentElement;
+  if (!row?.classList.contains("ui-kv-row") || !cell.classList.contains("ui-kv-value")) return;
+  const place = (): void => {
+    const offset = getComputedStyle(row).direction === "rtl" ? row.clientWidth - cell.offsetLeft - cell.offsetWidth : cell.offsetLeft;
+    overlay.toggleAttribute("data-inline", offset > 1);
+  };
+  place();
+  const resize = new ResizeObserver(place);
+  resize.observe(row);
+  resize.observe(cell);
+  placeObservers.set(cell, resize);
+}
 
 /** How long the in-place confirmation stays before the text fades back (the same hold as the icon swap). */
 const PLACE_HOLD = HOLD;
@@ -71,10 +88,17 @@ export function confirmInPlace(cell: HTMLElement, label: string, icon: boolean, 
   window.clearTimeout(placeTimers.get(cell));
   cell.toggleAttribute("data-instant", instant);
   cell.dataset.copied = "";
+  placeObservers.get(cell)?.disconnect();
+  alignValueFeedback(cell, done);
   const overlay = done;
   placeTimers.set(cell, window.setTimeout(() => {
     delete cell.dataset.copied;
-    placeTimers.set(cell, window.setTimeout(() => { cell.removeAttribute("data-instant"); overlay.replaceChildren(); }, PLACE_FADE));
+    placeTimers.set(cell, window.setTimeout(() => {
+      placeObservers.get(cell)?.disconnect();
+      placeObservers.delete(cell);
+      cell.removeAttribute("data-instant");
+      overlay.replaceChildren();
+    }, PLACE_FADE));
   }, PLACE_HOLD));
 }
 
