@@ -509,9 +509,6 @@ pub(super) async fn redeem(
     version: i64,
     now: i64,
 ) -> Result<()> {
-    if places_used(tx, now).await? > COMMUNITY_PLACES {
-        return Err(Error::PeopleFull);
-    }
     let admin: bool = sqlx::query_scalar(
         "DELETE FROM people_invites WHERE id=? AND username=? AND token_hash=?          AND expires>MAX(?,unixepoch()) AND ?>MAX(?,unixepoch()) RETURNING admin",
     )
@@ -524,6 +521,11 @@ pub(super) async fn redeem(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(Error::Denied)?;
+    // Spending the live reservation frees its seat inside this transaction.
+    // If the account cannot take that place, rollback restores the reservation.
+    if places_used(tx, now).await? >= COMMUNITY_PLACES {
+        return Err(Error::PeopleFull);
+    }
     sqlx::query(
         "INSERT INTO users(id,name,owner,recovery_hash,username,display_name,         recovery_version,recovery_wrap_version,admin,joined_at) VALUES (?,?,0,?,?,?,?,?,?,?)",
     )

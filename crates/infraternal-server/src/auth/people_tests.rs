@@ -815,3 +815,52 @@ async fn review_people_failed_commit_keeps_host_admissible() {
         .unwrap();
     assert!(!removed);
 }
+
+/// A stale registration receives the same refusal even on an over-capacity database.
+#[tokio::test]
+async fn review_people_invalid_invite_precedes_seat_limit() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"asha","role":"member"}),
+        NOW,
+    )
+    .await;
+    let invite = serde_json::to_value(
+        f.auth
+            .create_people_invite(&f.session, "asha", Role::Member, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let token = invite_secret(&invite);
+    let stale = f.auth.people_invite_start(token, None, NOW).await.unwrap();
+    let live = f.auth.people_invite_start(token, None, NOW).await.unwrap();
+    for i in 0..6 {
+        let name = format!("member{i}");
+        sqlx::query(
+            "INSERT INTO users(id,name,owner,username,recovery_hash) VALUES(?,?,0,?,'test')",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&name)
+        .bind(&name)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    }
+    assert!(matches!(
+        enroll_member(&f.auth, &live).await,
+        Err(Error::PeopleFull)
+    ));
+    assert!(f.auth.people_invite_preview(token, NOW).await.is_ok());
+    sqlx::query("UPDATE people_invites SET expires=0")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        enroll_member(&f.auth, &stale).await,
+        Err(Error::Denied)
+    ));
+}
