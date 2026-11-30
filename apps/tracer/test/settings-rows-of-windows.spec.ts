@@ -45,9 +45,9 @@ for (const [name, viewport, scale, mobile] of [
       const behind = rows.filter({ has: page.locator(".ui-kv-key", { hasText: "Behind" }) });
       await expect(behind.locator(".ui-kv-value")).toHaveText("1 machine");
       await expect(behind).toBeInViewport();
-      const window = page.locator('[data-window-id="s-machines-updates"]');
-      await expect(window.locator(".ui-window-lock")).toHaveCount(0);
-      const title = window.locator(".ui-window-host");
+      const settingsWindow = page.locator('[data-window-id="s-machines-updates"]');
+      await expect(settingsWindow.locator(".ui-window-lock")).toHaveCount(0);
+      const title = settingsWindow.locator(".ui-window-host");
       expect(await title.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0.5);
       await expectKeyValueWrapping(rows, `Settings Updates ${name} ${theme}`);
       await page.evaluate(() => document.fonts.ready);
