@@ -175,6 +175,26 @@ it. A tag cannot be deleted while a grant references it. A grant rename
 preserves its numeric identity. Concurrent edits serialize through SQLite;
 the returned revision identifies the committed edit.
 
+### Publish node assignment (#640, D410)
+
+| Action | Input | Result |
+|---|---|---|
+| `mesh.publish.assignment.list` | `{"after"?: node number}` | `{"publish_nodes": [{"node_id", "name", "linux_source"?}], "next_after"?}`, 256 a page |
+| `mesh.publish.assignment.mark` | `{"node": name or number}` | `{"publish_node", "assigned": true, "changed", "revision"?}` |
+| `mesh.publish.assignment.unmark` | `{"node": name or number}` | the same with `assigned: false` |
+
+The grant is the rule of other node edits (D29): the owner, or
+`mesh.manage_nodes` covering every current tag of the node; an untagged node
+needs an unscoped role. A list names only covered nodes. Only a Linux node
+installed as root can be marked (`publish node ineligible` otherwise); an
+unmark needs no eligibility. A change advances the mesh revision and records
+its `mesh_audit` row with the surface in the same transaction. These actions
+are governed actions ([plugin.md §10](plugin.md#10-governed-actions-686)):
+the web canvas, API keys (`mesh:read`, `mesh:write`; the `infraternal`
+command and MCP included) and the local operator pass the same check. The
+admitted node's `mesh.publish.assignment` control message, which carries the
+decision to the node, is not part of this API.
+
 ## 4. Mesh subscriptions
 
 Send `Subscribe` on control stream 0 with
