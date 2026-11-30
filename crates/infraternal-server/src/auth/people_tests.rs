@@ -1420,6 +1420,17 @@ async fn people_cli_browser_approval_reports_taken_name() {
             .clone()
             .oneshot(request.body(Body::from(body.to_string())).unwrap())
     };
+    let missing = send(
+        "/auth/people-command-start",
+        json!({"kind":"remove","username":"absent"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(missing.status(), 400);
+    let missing: Value =
+        serde_json::from_slice(&missing.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(missing["code"], "people_person_not_found");
+
     let started = send(
         "/auth/people-command-start",
         json!({"kind":"invite","username":"asha"}),
@@ -1497,4 +1508,71 @@ async fn people_cli_wrong_name_is_not_a_key_failure() {
             "{actual}"
         );
     }
+}
+
+/// J1479: make an invite as `session`, returning the public answer.
+async fn j1479_invite(f: &Fixture, session: &str, name: &str, role: &str) -> Value {
+    bind_tap(
+        &f.auth,
+        session,
+        json!({"kind":"people.invite","username":name,"role":role}),
+        NOW,
+    )
+    .await;
+    let role = if role == "admin" {
+        Role::Admin
+    } else {
+        Role::Member
+    };
+    serde_json::to_value(
+        f.auth
+            .create_people_invite(session, name, role, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// J1479: the owner changes one role.
+async fn j1479_role(f: &Fixture, id: &str, role: &str) {
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.role","id":id,"role":role}),
+        NOW,
+    )
+    .await;
+    let role = if role == "admin" {
+        Role::Admin
+    } else {
+        Role::Member
+    };
+    f.auth
+        .set_person_role(&f.session, id.to_owned(), role, NOW)
+        .await
+        .unwrap();
+}
+
+/// J1479: demote then promote again must not revive the old link or ceremony.
+#[tokio::test]
+async fn people_j1479_demote_then_promote_keeps_link_dead() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let (admin, id) = j1474_admin(&f, "asha").await;
+    let link = j1479_invite(&f, &admin, "mallory", "admin").await;
+    let pending = f
+        .auth
+        .people_invite_start(invite_secret(&link), None, NOW)
+        .await
+        .unwrap();
+    j1479_role(&f, &id, "member").await;
+    j1479_role(&f, &id, "admin").await;
+    let preview = f
+        .auth
+        .people_invite_start(invite_secret(&link), None, NOW)
+        .await
+        .is_ok();
+    let joined = enroll_member(&f.auth, &pending).await.is_ok();
+    println!("J1479 demote+promote: preview={preview} joined={joined}");
+    assert!(!preview && !joined);
 }

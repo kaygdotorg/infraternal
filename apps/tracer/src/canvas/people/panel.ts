@@ -19,7 +19,7 @@ import { safeAuthMessage } from "../../onboarding";
 import { el } from "../dom";
 import { PLACES, type GivenRole, type Invite, type PeopleModel, type Person } from "./model";
 import { openInviteCard, type InviteCard } from "./invite-card";
-import { FULL_LINE, ROLE_EFFECT, ROLE_NAME, inviteLine, placesLine } from "./words";
+import { CA_PENDING_EFFECT, FULL_LINE, ROLE_EFFECT, ROLE_NAME, inviteLine, placesLine } from "./words";
 
 /** The invite button's plus sign, on the product's 24 px icon grid like the three below. */
 const PLUS = '<path d="M12 5v14M5 12h14"/>';
@@ -169,7 +169,7 @@ export function renderPeople(pane: HTMLElement, core: CoreScreen, model: PeopleM
         if (!isOpen) { removal?.close(); removal = undefined; }
         if (tabs && tabs.selected !== value.role) tabs.select(value.role, true);
         li.querySelector(".pp-effect")!.textContent = value.caPending
-          ? "Can unlock the server after their next sign-in and passkey confirmation."
+          ? CA_PENDING_EFFECT
           : ROLE_EFFECT[value.role];
         facts.set([{ key: "Username", value: value.username }]);
         dangerName.textContent = `Remove ${value.name}`;

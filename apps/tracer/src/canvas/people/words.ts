@@ -15,6 +15,9 @@ export const ROLE_EFFECT: Record<GivenRole, string> = {
   admin: "Also invites and removes people, and manages machines, the mesh and updates.",
 };
 
+/** Shown until this Admin sets up server unlock with their own passkey. */
+export const CA_PENDING_EFFECT = "They can’t unlock the server yet. Another Admin may need to unlock it before they can set up their passkey.";
+
 /**
  * The consequence of D216 that the person inviting should know before they make the link: the mesh is open between
  * machines until rules are added, while signing in stays a separate check (D235).
