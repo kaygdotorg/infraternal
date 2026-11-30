@@ -1002,6 +1002,15 @@ impl Store {
     pub fn save(&self, state: &State) -> io::Result<()> {
         self.save_checked(state, None)
     }
+    /// Clear the separate Publish marker from this installation's validated mesh directory.
+    /// # Errors
+    /// Reports unsafe directory ownership, or a failed unlink or directory sync.
+    pub(crate) fn clear_publish_assignment(&self) -> io::Result<()> {
+        let directory = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let _writer = lock_mesh_store_writer(directory, &self.directory_lease)?;
+        set_publish_assignment(directory, false)
+    }
+
     /// Save a complete snapshot against the exact accepted config it replaces.
     ///
     /// This narrow compare-and-set permits a same-authority full snapshot to lower its revision,

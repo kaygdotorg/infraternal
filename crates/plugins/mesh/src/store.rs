@@ -748,6 +748,10 @@ pub type ControlPlane = std::sync::Arc<dyn Fn() -> TrafficPolicy + Send + Sync>;
 /// timer (J273 P3-2, J284 P3-a).
 pub(crate) const ROTATION_IN_PROGRESS: &str = "Mesh key rotation is in progress.";
 
+/// An authoritative removal blocks reattachment until the owner enrolls the host again.
+pub(crate) const MEMBERSHIP_REMOVED: &str =
+    "Mesh membership was removed; authorized enrollment is required.";
+
 /// Share one authority across all stores in this server process; a new process gets a fresh UUID.
 static PROCESS_AUTHORITY_EPOCH: std::sync::LazyLock<std::sync::Arc<str>> =
     std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string().into());
@@ -1699,7 +1703,7 @@ impl Store {
                 .await
                 .map_err(|_| "Mesh storage unavailable.")?;
         if removed {
-            return Err("Mesh membership was removed; authorized enrollment is required.");
+            return Err(MEMBERSHIP_REMOVED);
         }
         let (wanted, records, fallback) = wanted_name(&mut tx, host, server, reported).await?;
         let nodes = named_nodes(&mut tx)
@@ -2160,6 +2164,15 @@ impl Store {
             .await
             .ok()??;
         u64::try_from(id).ok().map(NodeId)
+    }
+
+    /// Check durable membership removal even if the host has no active mesh identity.
+    pub(crate) async fn membership_removed(&self, host: &str) -> bool {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mesh_dataplane_removed WHERE host=?)")
+            .bind(host)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(false)
     }
     /// The deployment's IPv4 range, for services that match mesh addresses
     /// (the mesh SSH client configuration, #221). `None` before the first allocation.
