@@ -423,7 +423,7 @@ pub const ACTIONS: &[ActionDef] = &[
 ];
 
 /// Who may use the publish node actions, said the same way on every surface.
-const PUBLISH_WHO: &str = "You need the server owner's account or a Mesh role with mesh.manage_nodes that covers every tag of the node; an untagged node needs a role that is not scoped to a tag.";
+const PUBLISH_WHO: &str = "You need the server owner's account or a Mesh role with mesh.manage_nodes that covers every tag of the node; an untagged node needs a role that is not scoped to a tag. In the web app this needs a passkey tap in the last 15 minutes; an approved key with mesh:write needs no further tap; on the server machine, root or the server's account runs it directly.";
 /// The input that names one node for a publish assignment.
 const PUBLISH_NODE_INPUT: infraternal_plugin_api::SchemaRef = infraternal_plugin_api::SchemaRef(
     r#"{"type":"object","properties":{"node":{"type":"string","minLength":1,"maxLength":253,"description":"Mesh name or node number."}},"required":["node"],"additionalProperties":false}"#,
@@ -447,7 +447,7 @@ pub const PUBLISH_LIST: ActionDef = ActionDef {
     target: infraternal_plugin_api::Target::Global,
     dry_run: infraternal_plugin_api::DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("mesh:read"),
     fresh_passkey: false,
 };
 /// Give one eligible mesh node the Publish role (#640, D410).
@@ -466,7 +466,7 @@ pub const PUBLISH_MARK: ActionDef = ActionDef {
     target: infraternal_plugin_api::Target::Node,
     dry_run: infraternal_plugin_api::DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("mesh:write"),
     fresh_passkey: false,
 };
 /// Take the Publish role away from one mesh node (#640, D410).
@@ -481,7 +481,7 @@ pub const PUBLISH_UNMARK: ActionDef = ActionDef {
     target: infraternal_plugin_api::Target::Node,
     dry_run: infraternal_plugin_api::DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("mesh:write"),
     fresh_passkey: false,
 };
 /// The publish node actions every surface runs through the one authority check (D318, D410,

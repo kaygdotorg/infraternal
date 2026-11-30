@@ -62,6 +62,8 @@ pub const LATEST: ActionDef = ActionDef {
     api_scope: None,
     fresh_passkey: false,
 };
+/// Who may change the server's updates, said the same way on every surface (D333, D400, D410).
+pub const UPDATE_WHO: &str = "Only the owner may do this: in the web app with a passkey tap in the last 15 minutes, with an approved key that has settings:write and no further tap, or on the server machine as root or the server's account.";
 /// The topic that streams [`UPDATE_STATUS`]'s state whenever it changes (#211 S3).
 pub const UPDATE_TOPIC: &str = "release.update";
 /// Read the server's update state (#211 S3): running version, channel, newest verified release, staged release, last and next check, last error.
@@ -81,7 +83,7 @@ pub const UPDATE_STATUS: ActionDef = ActionDef {
     target: Target::Global,
     dry_run: DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("settings:read"),
     fresh_passkey: false,
 };
 /// Ask for an update check now, or stage one exact release (#211 S5). Without `version` it is the
@@ -93,9 +95,10 @@ pub const UPDATE_CHECK: ActionDef = ActionDef {
     summary: "Check for an update now, or stage one exact release.",
     instructions: &[
         "Without a version, check the channel now and stage a newer release if there is one.",
-        "With a version, stage exactly that release, even an older one or one from the other channel. This needs the owner with a recent passkey tap.",
+        "With a version, stage exactly that release, even an older one or one from the other channel.",
         "A release staged by version is held: periodic checks leave it until it is applied or cancelled.",
         "The release is verified before it is staged; staging never applies it.",
+        UPDATE_WHO,
     ],
     input: SchemaRef(
         r#"{"type":"object","properties":{"version":{"type":"string","maxLength":64}},"additionalProperties":false}"#,
@@ -106,7 +109,7 @@ pub const UPDATE_CHECK: ActionDef = ActionDef {
     target: Target::Global,
     dry_run: DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("settings:write"),
     fresh_passkey: false,
 };
 /// Apply the staged release (#211 S5, switch by S4).
@@ -117,7 +120,7 @@ pub const UPDATE_APPLY: ActionDef = ActionDef {
         "Re-verify the staged release against the channel, then switch the server to it.",
         "The server restarts warm: sessions and the unlocked authority stay. If the new version fails its health check the server goes back by itself and the Inbox says so.",
         "Pass version to be sure the release you saw is the one applied; it is refused if another is staged.",
-        "This needs the owner with a recent passkey tap.",
+        UPDATE_WHO,
     ],
     input: SchemaRef(
         r#"{"type":"object","properties":{"version":{"type":"string","maxLength":64}},"additionalProperties":false}"#,
@@ -129,7 +132,7 @@ pub const UPDATE_APPLY: ActionDef = ActionDef {
     target: Target::Global,
     dry_run: DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("settings:write"),
     fresh_passkey: false,
 };
 /// Go back to the previous version (#211 S5, D295 undo by S4).
@@ -140,7 +143,8 @@ pub const UPDATE_ROLLBACK: ActionDef = ActionDef {
         "Restore the previous binary and the database copy taken right before the last update (D295).",
         "Everything written after that copy was taken is lost; the answer says since when.",
         "release.update.status shows the plan (rollback) before you ask.",
-        "This needs the owner with a recent passkey tap, but no passkey is needed to unlock afterwards.",
+        "No passkey is needed to unlock afterwards.",
+        UPDATE_WHO,
     ],
     input: CHANNEL_GET.input,
     output: SchemaRef("UpdateStarted"),
@@ -150,7 +154,7 @@ pub const UPDATE_ROLLBACK: ActionDef = ActionDef {
     target: Target::Global,
     dry_run: DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("settings:write"),
     fresh_passkey: false,
 };
 /// Drop a release staged by version without applying it (#211 S5).
@@ -159,7 +163,7 @@ pub const UPDATE_CANCEL: ActionDef = ActionDef {
     summary: "Cancel a release that was staged by version.",
     instructions: &[
         "Remove the held release and let periodic checks run again.",
-        "This needs the owner with a recent passkey tap.",
+        UPDATE_WHO,
     ],
     input: CHANNEL_GET.input,
     output: SchemaRef("UpdateState"),
@@ -168,7 +172,7 @@ pub const UPDATE_CANCEL: ActionDef = ActionDef {
     target: Target::Global,
     dry_run: DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("settings:write"),
     fresh_passkey: false,
 };
 /// Read what the updater did, newest first (#211 S5).
@@ -186,7 +190,7 @@ pub const UPDATE_HISTORY: ActionDef = ActionDef {
     target: Target::Global,
     dry_run: DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("settings:read"),
     fresh_passkey: false,
 };
 /// Set the quiet window the apply step waits for (#211 S5).
@@ -197,7 +201,7 @@ pub const UPDATE_SETTINGS: ActionDef = ActionDef {
         "quiet_minutes is how long nobody may have typed or attached before an automatic update applies (default 5, 1 to 1440).",
         "automatic false turns automatic apply off: the server still checks and stages on schedule, so the state shows what is available, but it only switches when release.update.apply is called. The default is true. Send quiet_minutes, automatic or both.",
         "The channel is set with release.channel.set.",
-        "This needs the owner with a recent passkey tap.",
+        UPDATE_WHO,
     ],
     input: SchemaRef(
         r#"{"type":"object","properties":{"quiet_minutes":{"type":"integer","minimum":1,"maximum":1440},"automatic":{"type":"boolean"}},"minProperties":1,"additionalProperties":false}"#,
@@ -208,7 +212,7 @@ pub const UPDATE_SETTINGS: ActionDef = ActionDef {
     target: Target::Global,
     dry_run: DryRun::Unsupported,
     opens: None,
-    api_scope: None,
+    api_scope: Some("settings:write"),
     fresh_passkey: false,
 };
 /// The update actions every surface runs through the one authority check (D318, D410, #686):
@@ -405,7 +409,7 @@ fn adopt_cli_action() -> infraternal_plugin_api::ActionDefinition {
 }
 
 /// What every `infraternal server update` command says about who may run it (D400).
-pub const LOCAL_UPDATE_RULE: &str = "Run it on the server machine as root (or the account the server runs as). It talks to the running server over its private control socket, so no passkey is needed there; from any other device, use the web app, which asks the owner for a recent passkey tap.";
+pub const LOCAL_UPDATE_RULE: &str = "Run it on the server machine as root (or the account the server runs as): it talks to the running server over its private control socket and needs no passkey. From another machine, add --server and use a signed-in key with settings:read or settings:write, which needs no further tap.";
 
 /// How long `apply` and `rollback` wait for the outcome before they stop waiting.
 pub const UPDATE_WAIT_MINUTES: u64 = 5;
@@ -474,7 +478,7 @@ fn server_update_cli_actions() -> impl Iterator<Item = infraternal_plugin_api::A
             .instructions
             .iter()
             .copied()
-            .filter(|line| !line.contains("passkey tap"))
+            .filter(|line| *line != UPDATE_WHO)
             .collect();
         if matches!(name, "apply" | "rollback") {
             instructions.push("It waits until the server has switched and passed its health check, or went back by itself, for up to 5 minutes; the exit code is non-zero when the update was undone.");

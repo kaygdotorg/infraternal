@@ -801,6 +801,7 @@ impl infraternal_plugin_api::SocketHost for OwnerHost {
                     person: "owner".into(),
                     token_hash: "session-hash".into(),
                 },
+                refusal: Arc::default(),
             }
             .admit(call)
             .await

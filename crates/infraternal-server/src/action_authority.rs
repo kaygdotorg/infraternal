@@ -33,11 +33,17 @@ use infraternal_plugin_api::{
     storage::begin_immediate,
 };
 use sqlx::{Sqlite, SqlitePool, Transaction};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicI64, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
 };
 
+/// How long an adapter waits for a governed action: a check downloads and verifies a release
+/// (bounded at 60 s by the downloader) and may first wait for the update folder, so allow more.
+pub(crate) const ACTION_LIMIT: Duration = Duration::from_secs(150);
 /// Audit rows are kept for 90 days.
 pub(crate) const AUDIT_RETENTION_SECONDS: i64 = 90 * 86_400;
 /// Most counted-read rows kept. Changes and refusals are never evicted before their age.
@@ -119,6 +125,9 @@ pub(crate) struct Gate {
     pub(crate) surface: Surface,
     /// The authenticated caller.
     pub(crate) caller: Caller,
+    /// Where the adapter learns that the check refused, to answer with its own status. The audit
+    /// never depends on it.
+    pub(crate) refusal: Arc<OnceLock<Refusal>>,
 }
 
 impl Gate {
@@ -195,6 +204,7 @@ impl Gate {
                 }))
             }
             Err(refusal) => {
+                let _ = self.refusal.set(refusal);
                 // The commit also keeps the tombstone the key check writes for an expired key.
                 self.count(
                     &mut tx,
@@ -345,6 +355,7 @@ impl Admitted {
     /// Remember a later refusal for the audit entry and pass the answer on.
     fn note<T>(&self, verdict: Result<T, Refusal>) -> Result<(), Refusal> {
         verdict.map(|_| ()).inspect_err(|refusal| {
+            let _ = self.gate.refusal.set(*refusal);
             *self
                 .refused
                 .lock()

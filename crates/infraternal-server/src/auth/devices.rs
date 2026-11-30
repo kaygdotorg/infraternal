@@ -374,16 +374,10 @@ impl Auth {
         if !readable_label(device)
             || scopes.is_empty()
             || scopes.len() > 32
+            // The one list the clients request from, so the two sides cannot drift.
             || scopes.iter().any(|s| {
-                !matches!(
-                    s.as_str(),
-                    "hosts:read"
-                        | "hosts:write"
-                        | "sessions:read"
-                        | "status:read"
-                        | "terminal:connect"
-                        | "actions:dry-run"
-                )
+                !infraternal_sign_in::SCOPES.contains(&s.as_str())
+                    && !infraternal_sign_in::ADDITIONAL_SCOPES.contains(&s.as_str())
             })
         {
             return Err(Error::Invalid);

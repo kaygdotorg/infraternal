@@ -31,7 +31,7 @@
 //! **Mesh administration (D400, #580, #640).** The same request kind routes the subnet
 //! and publish node commands in [`MESH_ACTIONS`] to the running server's mesh service. Assignment
 //! writes share the local operator's peer-credential check with subnet approvals.
-use crate::action_authority::{Caller, Gate};
+use crate::action_authority::{ACTION_LIMIT, Caller, Gate};
 use infraternal_plugin_api::{
     Operation, SocketHost,
     authority::{ActionCall, Admission, Refusal, Surface},
@@ -62,9 +62,6 @@ pub const MAX_REQUEST: usize = 2048;
 pub const MAX_REPLY: usize = 256 * 1024;
 /// How long either side waits for the other to send its part.
 const IO_LIMIT: Duration = Duration::from_secs(5);
-/// How long an action may take: a check downloads and verifies a release (bounded at 60 s by
-/// the downloader), so allow a little more.
-const ACTION_LIMIT: Duration = Duration::from_secs(150);
 
 /// Whether this socket runs `action` as an update action: one of [`UPDATE_ACTIONS`]. Channel
 /// changes keep their own `server channel` command, which works on a stopped server too.
@@ -129,6 +126,7 @@ impl LocalOperator {
                 pool,
                 surface: Surface::Local,
                 caller: Caller::Local { uid },
+                refusal: Arc::default(),
             },
         }
     }

@@ -4028,6 +4028,7 @@ impl SocketHost for PluginHost {
                     person: self.user.clone(),
                     token_hash: self.hash.clone(),
                 },
+                refusal: Arc::default(),
             }
             .admit(call)
             .await

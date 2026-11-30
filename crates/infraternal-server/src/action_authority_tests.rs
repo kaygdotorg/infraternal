@@ -77,6 +77,7 @@ async fn session(pool: &SqlitePool, person: &str, hash: &str, age: i64) -> Gate 
             person: person.into(),
             token_hash: hash.into(),
         },
+        refusal: Arc::default(),
     }
 }
 
@@ -104,6 +105,7 @@ async fn key(
             person: claimed.into(),
             key_hash: hash.into(),
         },
+        refusal: Arc::default(),
     }
 }
 
@@ -113,6 +115,7 @@ fn local(pool: &SqlitePool, uid: u32) -> Gate {
         pool: pool.clone(),
         surface: Surface::Local,
         caller: Caller::Local { uid },
+        refusal: Arc::default(),
     }
 }
 
