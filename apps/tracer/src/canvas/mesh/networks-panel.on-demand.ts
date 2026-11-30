@@ -100,7 +100,8 @@ export function renderNetworks(cx: Ctx, pane: HTMLElement, source: RoutesSource)
       onSave: (v) => { void source.setKeepSource(n.id, v === true).catch(failed); },
     });
     cleanup.push(() => keep.dispose());
-    const settings = el("div", "ui-setting-list");
+    const settings = el("div", "ui-setting-list ui-row-card");
+    keep.root.classList.add("ui-list-tint");
     settings.append(keep.root);
     const actions = el("div", "cl-up-actions");
     const revoke = button("Revoke", "secondary");
