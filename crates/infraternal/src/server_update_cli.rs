@@ -70,8 +70,11 @@ pub(crate) fn run(
     else {
         return failure(&command, json_output, &Failure::runtime());
     };
-    let style =
-        infraternal_plugin_api::present::OutputStyle::detect(std::io::stderr().is_terminal());
+    let style = infraternal_plugin_api::present::OutputStyle::for_progress(
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+        json_output,
+    );
     let progress = match name.as_str() {
         "apply" => Some(Progress::start(
             "Applying server update",

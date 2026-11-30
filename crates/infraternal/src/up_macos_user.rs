@@ -396,7 +396,7 @@ pub(crate) async fn run(
     // Until commit, rollback only owns the resources created by this attempt.
     install.committed = true;
     let paths = &install.paths;
-    let local_network = local_network_outcome(&paths.state, cancelled).await?;
+    let local_network = local_network_outcome(&paths.state, json_output, cancelled).await?;
     let result = emit(
         CommandResult::new(
             "up",
@@ -431,12 +431,16 @@ pub(crate) async fn run(
 /// The optional Local Network prompt follows commit, so cancellation keeps the install.
 async fn local_network_outcome(
     state: &Path,
+    json_output: bool,
     cancelled: &Cancellation,
 ) -> Result<Option<LocalNetwork>, Failure> {
-    cancelled.during(wait_for_local_network(state)).await.map_err(|_| {
-        eprintln!("The infraternal agent and mesh helper remain installed. Use Remove host on the server to uninstall this Mac.");
-        Failure::Failed
-    })
+    cancelled
+        .during(wait_for_local_network(state, json_output))
+        .await
+        .map_err(|_| {
+            eprintln!("The infraternal agent and mesh helper remain installed. Use Remove host on the server to uninstall this Mac.");
+            Failure::Failed
+        })
 }
 
 /// How long `up` waits for the person to answer the Local Network alert.
@@ -451,7 +455,7 @@ const LOCAL_NETWORK_WAIT: Duration = Duration::from_secs(90);
 /// [`LOCAL_NETWORK_WAIT`] for it. It never fails the join: peers across the internet work
 /// either way, and the agent keeps checking, so a later Allow works without a restart. Returns
 /// the last state seen, if any.
-async fn wait_for_local_network(state: &Path) -> Option<LocalNetwork> {
+async fn wait_for_local_network(state: &Path, json_output: bool) -> Option<LocalNetwork> {
     let file = state.join(macos_local_network::STATE_FILE);
     let first = poll_local_network(&file, Duration::from_secs(5), |_| true).await;
     if matches!(
@@ -460,7 +464,11 @@ async fn wait_for_local_network(state: &Path) -> Option<LocalNetwork> {
     ) {
         return first;
     }
-    let style = infraternal_plugin_api::present::OutputStyle::detect(io::stderr().is_terminal());
+    let style = infraternal_plugin_api::present::OutputStyle::for_progress(
+        io::stdout().is_terminal(),
+        io::stderr().is_terminal(),
+        json_output,
+    );
     let steps = vec![
         "Click Allow in the macOS Local Network prompt to connect directly to nearby mesh machines."
             .to_owned(),
@@ -624,7 +632,7 @@ async fn refresh_existing(
         return Some(Err(Failure::Failed));
     }
     let local_network = if moving && refreshed.is_ok() {
-        match local_network_outcome(&paths.state, cancelled).await {
+        match local_network_outcome(&paths.state, json_output, cancelled).await {
             Ok(state) => state,
             Err(failure) => {
                 if cancelled.received().is_some() {
@@ -1108,7 +1116,11 @@ async fn enroll_and_start(
         print_approval(json_output, &short_key, &approval.user_code, &link)?;
         let progress = Progress::start(
             "Waiting for approval",
-            infraternal_plugin_api::present::OutputStyle::detect(io::stderr().is_terminal()),
+            infraternal_plugin_api::present::OutputStyle::for_progress(
+                io::stdout().is_terminal(),
+                io::stderr().is_terminal(),
+                json_output,
+            ),
             infraternal_plugin_api::present::Tone::Attention,
         );
         let invitation = wait_for_approval(server, &approval, host_id, origin, join, None).await?;

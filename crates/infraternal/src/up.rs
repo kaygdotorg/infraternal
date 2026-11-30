@@ -525,7 +525,11 @@ pub(crate) async fn run(
         print_approval(json_output, &short_key, &approval.user_code, &link)?;
         let progress = Progress::start(
             "Waiting for approval",
-            infraternal_plugin_api::present::OutputStyle::detect(io::stderr().is_terminal()),
+            infraternal_plugin_api::present::OutputStyle::for_progress(
+                io::stdout().is_terminal(),
+                io::stderr().is_terminal(),
+                json_output,
+            ),
             infraternal_plugin_api::present::Tone::Attention,
         );
         let invitation = wait_for_approval(

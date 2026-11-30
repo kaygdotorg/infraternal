@@ -183,6 +183,39 @@ impl OutputStyle {
         Self::from_environment(is_terminal, &TerminalEnvironment::detect())
     }
 
+    /// Select progress output from both output streams and the command's output mode.
+    ///
+    /// Animated dots need a UTF-8 terminal on stderr and a terminal on stdout. JSON output,
+    /// pipes, `NO_COLOR`, dumb terminals, and non-UTF-8 locales use one plain stderr line;
+    /// CI omits progress.
+    #[must_use]
+    pub fn for_progress(
+        stdout_is_terminal: bool,
+        stderr_is_terminal: bool,
+        json_output: bool,
+    ) -> Self {
+        Self::for_progress_with_environment(
+            stdout_is_terminal,
+            stderr_is_terminal,
+            json_output,
+            &TerminalEnvironment::detect(),
+        )
+    }
+
+    /// Apply stream and JSON rules to a supplied environment snapshot.
+    fn for_progress_with_environment(
+        stdout_is_terminal: bool,
+        stderr_is_terminal: bool,
+        json_output: bool,
+        environment: &TerminalEnvironment,
+    ) -> Self {
+        let mut style = Self::from_environment(stderr_is_terminal, environment);
+        if style.progress == ProgressMode::Animated && (!stdout_is_terminal || json_output) {
+            style.progress = ProgressMode::StaticLine;
+        }
+        style
+    }
+
     /// Detect every feature from one environment snapshot and one output stream.
     #[must_use]
     pub(crate) fn from_environment(is_terminal: bool, environment: &TerminalEnvironment) -> Self {
@@ -1183,8 +1216,8 @@ mod tests {
     //! Pins the output shared by the CLI and plugin presenters.
 
     use super::{
-        ColorDepth, ColorRole, Glyph, OutputStyle, TerminalEnvironment, Tone, age, bytes,
-        color_prefix, glyph, hyperlink_urls, next_steps, pairs, panel, progress_dots,
+        ColorDepth, ColorRole, Glyph, OutputStyle, ProgressMode, TerminalEnvironment, Tone, age,
+        bytes, color_prefix, glyph, hyperlink_urls, next_steps, pairs, panel, progress_dots,
         role_color_prefix, styled_pairs, table, terminal_table, tone_color_prefix, truncate, wrap,
     };
 
@@ -1357,6 +1390,46 @@ mod tests {
             !pipe.unicode
                 && pipe.color == ColorDepth::None
                 && pipe.progress == ProgressMode::StaticLine
+        );
+    }
+
+    /// Waiting output animates only when both streams are interactive and the reply is human text.
+    #[test]
+    fn progress_requires_terminal_stdout_and_stderr_and_is_static_for_json() {
+        let terminal = TerminalEnvironment {
+            term: Some("xterm-256color".into()),
+            locale: Some("en_US.UTF-8".into()),
+            ..TerminalEnvironment::default()
+        };
+        assert_eq!(
+            OutputStyle::for_progress_with_environment(true, true, false, &terminal).progress,
+            ProgressMode::Animated
+        );
+        assert_eq!(
+            OutputStyle::for_progress_with_environment(false, true, false, &terminal).progress,
+            ProgressMode::StaticLine
+        );
+        assert_eq!(
+            OutputStyle::for_progress_with_environment(true, false, false, &terminal).progress,
+            ProgressMode::StaticLine
+        );
+        assert_eq!(
+            OutputStyle::for_progress_with_environment(true, true, true, &terminal).progress,
+            ProgressMode::StaticLine
+        );
+
+        let mut no_color = terminal.clone();
+        no_color.no_color = Some("1".into());
+        assert_eq!(
+            OutputStyle::for_progress_with_environment(true, true, false, &no_color).progress,
+            ProgressMode::StaticLine
+        );
+
+        let mut ci = terminal;
+        ci.ci = Some("true".into());
+        assert_eq!(
+            OutputStyle::for_progress_with_environment(true, true, false, &ci).progress,
+            ProgressMode::Off
         );
     }
 

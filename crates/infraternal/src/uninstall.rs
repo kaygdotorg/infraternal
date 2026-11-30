@@ -304,7 +304,11 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
     }
     let progress = Progress::start(
         "Removing infraternal",
-        infraternal_plugin_api::present::OutputStyle::detect(io::stderr().is_terminal()),
+        infraternal_plugin_api::present::OutputStyle::for_progress(
+            io::stdout().is_terminal(),
+            io::stderr().is_terminal(),
+            json_output,
+        ),
         infraternal_plugin_api::present::Tone::Attention,
     );
     let server = !plan.retired && crate::remote::retire_for_local_uninstall(&plan.data, host);
