@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * VMs canvas section mockup (#673).
+ * Virtual Machines canvas section mockup (#673).
  *
  * Renders the managed microVM lifecycle inside the real canvas alongside Console, Mesh and
  * Settings. Windows, sidebar entries, palette actions and test-double state live only in the
@@ -13,6 +13,9 @@ import type { CoreScreen, PaletteEntry } from "../../core-screen";
 import type { Ctx, WinRec } from "../context";
 import type { Metrics } from "../layout/geometry";
 import type { ColumnModel, ViewModel, WindowModel } from "../model/types";
+
+/** User-facing name shared by the view, inventory and palette. */
+const SECTION_NAME = "Virtual Machines";
 
 /** Every named state the VMs mockup can open directly via `?vm-state=<state>`. */
 export type VmMockState =
@@ -200,7 +203,7 @@ export const VM_CLI_TRANSCRIPT = `$ infraternal vm new --image debian-13 --size 
   ID      vm_01j9x4m2k8
   HOST    build-01
   IMAGE   debian-13 (sha256:8f3a…91c2)
-  NETWORK outbound-only (100.64.12.4)
+  NETWORK outbound-only
 
 → infraternal vm console agent-sandbox
 → infraternal vm move agent-sandbox --to nix-cache
@@ -223,11 +226,48 @@ $ infraternal vm move agent-sandbox --to nix-cache
 
 → infraternal vm console agent-sandbox
 
+$ infraternal vm move agent-sandbox --to edge-arm
+… Moving agent-sandbox from nix-cache to edge-arm (relayed mesh, ~95 s)
+✗ Failed to move agent-sandbox. Still running on nix-cache.
+
 $ infraternal vm new --image debian-13 --size large --host edge-arm
-✗ Could not start vm on edge-arm: needs 16 GiB memory, only 6.2 GiB free.
+✗ Could not start on edge-arm: needs 16 GiB memory, 8.2 GiB available.
 
 → infraternal vm new --image debian-13 --size large --host build-01
 → infraternal vm new --image debian-13 --size small --host edge-arm`;
+
+/** Applies the approved CLI hues to state, names, sizes and paths in the fixed sample. */
+function renderCliTranscript(pre: HTMLElement, plain: boolean): void {
+  if (plain) {
+    pre.textContent = VM_CLI_TRANSCRIPT
+      .replace(/^[✓✗…] /gm, "")
+      .replace(/● /g, "  ")
+      .replace(/→/g, "->")
+      .replace(/[┌┬┐├┼┤└┴┘]/g, "+")
+      .replace(/─/g, "-")
+      .replace(/│/g, "|")
+      .replace(/…/g, "...");
+    return;
+  }
+
+  const patterns = [
+    String.raw`(?<good>✓|● Running|\b(?:running|Started|Moved|done)\b)`,
+    String.raw`(?<idle>● Stopped|\b(?:agent-sandbox|api-staging|scratch-test|build-01|nix-cache|edge-arm|debian-13|outbound-only|direct mesh|relayed mesh)\b)`,
+    String.raw`(?<attention>^…|\b(?:Creating|Moving|Stopping|Copying|Starting|small|medium|large|\d+(?:\.\d+)? (?:vCPU|GiB|Gbit/s|s))\b)`,
+    String.raw`(?<failure>✗|\b(?:Failed|Could not start)\b)`,
+  ];
+  const accents = new RegExp(patterns.join("|"), "gm");
+  let offset = 0;
+  for (const match of VM_CLI_TRANSCRIPT.matchAll(accents)) {
+    pre.append(VM_CLI_TRANSCRIPT.slice(offset, match.index));
+    const span = document.createElement("span");
+    span.dataset.cliTone = Object.keys(match.groups!).find((tone) => match.groups![tone] !== undefined);
+    span.textContent = match[0];
+    pre.append(span);
+    offset = match.index + match[0].length;
+  }
+  pre.append(VM_CLI_TRANSCRIPT.slice(offset));
+}
 
 /** Parses a `?vm-state=` query parameter into a valid VMs mockup state. */
 export function parseVmState(raw: string | null): VmMockState {
@@ -411,7 +451,7 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
     text.className = "vm-head-text";
     const title = document.createElement("h2");
     title.className = "vm-title";
-    title.textContent = "Machines";
+    title.textContent = SECTION_NAME;
     const sub = document.createElement("p");
     sub.className = "vm-sub";
     sub.textContent = state === "empty" ? "No machines yet" : `${vms.filter((v) => v.state === "running").length} running · ${vms.length} total`;
@@ -940,7 +980,7 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
 
       pane.append(kvGroup(`Available ${resource}`, [
         { key: "Requested", value: `${requested} GiB`, mark: "warn", statusTone: "danger" },
-        { key: "Available to VMs", value: `${available.toFixed(1)} GiB` },
+        { key: "Available", value: `${available.toFixed(1)} GiB` },
         ...(memory ? [{ key: "Host reserve", value: `${host.reserveRamGib} GiB` }] : []),
       ], disposers));
 
@@ -964,14 +1004,15 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
     title.textContent = "infraternal vm CLI";
     const sub = document.createElement("p");
     sub.className = "vm-sub";
-    sub.textContent = "Approved CLI style: → next actions, simple glyphs, no bullets.";
+    const plain = new URLSearchParams(location.search).get("no-color") === "1";
+    sub.textContent = plain ? "Plain output (NO_COLOR)" : "Colour terminal output";
     text.append(title, sub);
     head.append(text);
     pane.append(head);
 
     const pre = document.createElement("pre");
     pre.className = "vm-cli-pre";
-    pre.textContent = VM_CLI_TRANSCRIPT;
+    renderCliTranscript(pre, plain);
     pane.append(pre);
   };
 
@@ -991,10 +1032,10 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       const listW = Math.round(m.colW * 0.85);
       const detailW = Math.round(m.colW * 1.15);
       const cols: ColumnModel[] = [
-        { id: "vm-c-list", w: listW, wins: [{ id: "vm-list", kind: "vms", host: "Machines" }] },
+        { id: "vm-c-list", w: listW, wins: [{ id: "vm-list", kind: "vms", host: SECTION_NAME }] },
         { id: "vm-c-detail", w: detailW, wins: [{ id: "vm-detail", kind: "vms", host: "Details" }] },
       ];
-      return { id: "vms", name: "VMs", layout: "tiled", cols, nodes: [], x, y };
+      return { id: "vms", name: SECTION_NAME, layout: "tiled", cols, nodes: [], x, y };
     },
     render(model: WindowModel, body: HTMLElement): () => void {
       const cleanup = renderPane(model.id, body);
@@ -1008,24 +1049,24 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
     setState,
     entries(): PaletteEntry[] {
       const labels: Record<VmMockState, string> = {
-        empty: "VMs: empty state",
-        new: "VMs: new machine",
-        starting: "VMs: starting progress",
-        running: "VMs: running machine",
-        "move-pick": "VMs: move — choose host",
-        "move-progress": "VMs: move — in progress",
-        "move-done": "VMs: move — done",
-        "move-failed": "VMs: move — failed (still on old host)",
-        stop: "VMs: stopped machine",
-        remove: "VMs: remove (keep or delete data)",
-        "no-memory": "VMs: not enough memory on host",
-        "no-disk": "VMs: not enough disk space on host",
-        cli: "VMs: CLI preview",
+        empty: "Empty inventory",
+        new: "New machine",
+        starting: "Starting progress",
+        running: "Running machine",
+        "move-pick": "Move — choose host",
+        "move-progress": "Move — in progress",
+        "move-done": "Move — done",
+        "move-failed": "Move — failed (still on old host)",
+        stop: "Stopped machine",
+        remove: "Remove (keep or delete data)",
+        "no-memory": "Not enough memory on host",
+        "no-disk": "Not enough disk space on host",
+        cli: "CLI preview",
       };
       return VM_MOCK_STATES.map((st) => ({
-        group: "VMs",
+        group: SECTION_NAME,
         glyph: "◫",
-        label: labels[st],
+        label: `${SECTION_NAME}: ${labels[st]}`,
         hint: st,
         action: `proto:vm:${st}`,
       }));

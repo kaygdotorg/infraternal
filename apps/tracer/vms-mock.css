@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
-/* VMs canvas section mockup (#673). Preview-only stylesheet copied only when INFRATERNAL_CLUSTERS_PREVIEW=1. */
+/* Virtual Machines canvas mockup (#673). Loaded only by the preview build. */
 
 /* The VMs review has no frame meter. On phones the scene button would cover
    window actions. The phone dock still opens the palette and its review states. */
@@ -432,7 +432,7 @@
   stroke-linejoin: round;
 }
 
-/* CLI preview transcript box in approved CLI-STYLE format. */
+/* The CLI colours follow #672. Paper darkens the same hues for contrast. */
 .vm-cli-pre {
   margin: 0;
   padding: 0.75rem;
@@ -444,6 +444,14 @@
   line-height: 1.5;
   white-space: pre;
   overflow-x: auto;
+}
+.vm-cli-pre [data-cli-tone="good"] { --vm-cli-tone: rgb(74 222 128); }
+.vm-cli-pre [data-cli-tone="idle"] { --vm-cli-tone: rgb(56 189 248); }
+.vm-cli-pre [data-cli-tone="attention"] { --vm-cli-tone: rgb(251 191 36); }
+.vm-cli-pre [data-cli-tone="failure"] { --vm-cli-tone: rgb(251 113 133); }
+.vm-cli-pre [data-cli-tone] { color: var(--vm-cli-tone); }
+[data-theme="paper"] .vm-cli-pre [data-cli-tone] {
+  color: color-mix(in oklab, var(--vm-cli-tone) 52%, var(--fg));
 }
 
 /* Touch targets on coarse pointers. */

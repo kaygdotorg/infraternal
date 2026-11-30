@@ -10,8 +10,9 @@ These items are decided and no longer open:
    services or AI agents on self-hosted machines (keeps [D2](../../DECISIONS.md)).
 2. **Simple UI for the full lifecycle.** The UI makes it simple to create a
    machine, start it, open its console, move it to another host, stop it, and
-   remove it. The sidebar section is **VMs**, beside Console, Mesh, Publish and
-   Settings ([D178](../../DECISIONS.md)).
+   remove it. The app calls the area **Virtual Machines** in the sidebar,
+   section pill and palette. This refines the name in [D178](../../DECISIONS.md).
+   The CLI stays `infraternal vm`.
 3. **No fixed count limit.** Replace the round-1 "10 running, 2 booting" cap
    with **resource-based admission**. A host refuses a new start only when it
    lacks the free memory or disk space the VM asks for (above a host safety
@@ -35,7 +36,7 @@ These items are decided and no longer open:
 
 Related prior decisions: [D2, D34, D178, D261, D277 and D282](../../DECISIONS.md).
 D2 keeps infraternal self-hosted. D34 places Proxmox LXC in S5 and VMs in S6.
-D178 puts VMs in the sidebar as the view arrives. D261 connects future engines
+D178 puts the area in the sidebar as the view arrives. D261 connects future engines
 into shared logs, metrics and alerts. D282 gives the infraternal agent
 zero-setup discovery on Proxmox nodes with VNC consoles.
 
@@ -171,7 +172,7 @@ Upstream sources for those builds are [Firecracker v1.18.0](https://github.com/f
 [Cloud Hypervisor v55.0](https://github.com/cloud-hypervisor/cloud-hypervisor/releases/tag/v55.0),
 [QEMU 11.1.2](https://download.qemu.org/) and [Apple Virtualization](https://developer.apple.com/documentation/virtualization).
 
-Round 2 p95 uses the 48th ordered sample out of 50. Idle memory uses PSS.
+Round 2 p95 uses the 48th ordered sample out of 50. Round 2 idle memory uses PSS.
 
 - **crosvm** held a flat 1.38 s boot across all 50 guests and matched
   Firecracker's memory footprint (4,382 MiB PSS, 4,439 MiB cgroup delta at 50
@@ -321,9 +322,13 @@ both rounds of measurements:
 
 ## 5. CLI preview (`infraternal vm`)
 
-Uses the approved CLI style (`docs/design/CLI-STYLE.md`): `✓`, `✗`, `●`, `…`,
-`→` next actions, no bullets, bordered width-aware tables, plain ASCII fallback
-when piped or `NO_COLOR` is set.
+The owner approved the `infraternal vm` preview on 2026-11-30. Use the
+approved CLI hues in the terminal preview. Green marks running and completed
+work, cyan marks stopped machines, yellow marks work in progress and red marks
+failures. Use cyan for names and paths and yellow for sizes. The preview
+keeps state words visible in both modes. A pipe or nonempty `NO_COLOR` uses
+plain ASCII without colour. Review that mode with `vm-state=cli&no-color=1`.
+[CLI palette and fallback](https://git.kayg.org/kayg/infraternal/src/commit/eec45f970b2e9d50464ce5c42d5b04ef007cbc7a/docs/design/CLI-STYLE.md)
 
 ```text
 $ infraternal vm new --image debian-13 --size medium --host build-01
@@ -333,7 +338,7 @@ $ infraternal vm new --image debian-13 --size medium --host build-01
   ID      vm_01j9x4m2k8
   HOST    build-01
   IMAGE   debian-13 (sha256:8f3a…91c2)
-  NETWORK outbound-only (100.64.12.4)
+  NETWORK outbound-only
 
 → infraternal vm console agent-sandbox
 → infraternal vm move agent-sandbox --to nix-cache
@@ -359,6 +364,10 @@ $ infraternal vm move agent-sandbox --to nix-cache
 
 → infraternal vm console agent-sandbox
 
+$ infraternal vm move agent-sandbox --to edge-arm
+… Moving agent-sandbox from nix-cache to edge-arm (relayed mesh, ~95 s)
+✗ Failed to move agent-sandbox. Still running on nix-cache.
+
 $ infraternal vm new --image debian-13 --size large --host edge-arm
 ✗ Could not start vm on edge-arm: needs 16 GiB memory, only 8.2 GiB available to VMs (2 GiB reserved for the host).
 
@@ -379,6 +388,6 @@ $ infraternal vm new --image debian-13 --size large --host edge-arm
    mesh, start — works on every host with local disks) in slice 1, and add
    Cloud Hypervisor live migration later when shared storage is present?
    *(Recommended: yes, cold move first.)*
-4. **Mockup approval:** Review the clickable VMs mockup states (desktop and
+4. **Mockup approval:** Review the clickable Virtual Machines states (desktop and
    phone, Ink and Paper) and approve or request changes before any product code
    starts.
