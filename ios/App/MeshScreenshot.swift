@@ -1,4 +1,4 @@
-// Supplies the complete Mesh form to the iOS screenshot editor (#687).
+/// Supplies the complete Mesh form to the iOS screenshot editor (#687).
 
 import SwiftUI
 import UIKit
@@ -19,6 +19,7 @@ extension Font {
 
 /// Lets the user read the same font terms that ship inside the app bundle.
 struct FontLicence: View {
+    /// Shows the bundled notices at the user’s chosen text size.
     var body: some View {
         ScrollView {
             Text(licence)
@@ -46,25 +47,30 @@ struct MeshScreenshot: UIViewRepresentable {
     /// Render the current screen to PDF at the scene's width.
     let snapshot: (CGFloat) -> Data?
 
+    /// Create the window-scene attachment and give it the current renderer.
     func makeUIView(context: Context) -> Anchor {
         let view = Anchor()
         view.snapshot = snapshot
         return view
     }
 
+    /// Refresh the renderer after the tab, report or text settings change.
     func updateUIView(_ view: Anchor, context: Context) {
         view.snapshot = snapshot
     }
 
     /// The view gets a window only after SwiftUI attaches it to the live scene.
     final class Anchor: UIView, UIScreenshotServiceDelegate {
+        /// Draw the latest Mesh form at the current window width.
         var snapshot: ((CGFloat) -> Data?)?
 
+        /// Register with the scene that actually contains the app view.
         override func didMoveToWindow() {
             super.didMoveToWindow()
             window?.windowScene?.screenshotService?.delegate = self
         }
 
+        /// Supply the single document and let the editor show it from the top.
         func screenshotService(
             _ screenshotService: UIScreenshotService,
             generatePDFRepresentationWithCompletion complete: @escaping (Data?, Int, CGRect) -> Void
@@ -77,6 +83,7 @@ struct MeshScreenshot: UIViewRepresentable {
 
 /// Expand the live form's sections into one page, including rows outside the viewport.
 enum FullMeshPage {
+    /// Render all form sections at full height in one vector page.
     @MainActor
     static func render<Sections: View>(
         width: CGFloat,

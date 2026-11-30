@@ -738,13 +738,20 @@ private enum AppTab: Hashable {
 
 /// Keeps the tunnel observers alive when the user changes tabs.
 private struct ContentView: View {
+    /// Shared join and tunnel state for both tabs.
     @ObservedObject var model: JoinModel
+    /// Stops mesh polling while the app is in the background.
     @Environment(\.scenePhase) private var scenePhase
+    /// Gives the full-page screenshot the same appearance as Mesh.
     @Environment(\.colorScheme) private var colorScheme
+    /// Retains the user's text size in the screenshot.
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// The selected destination and the screen the screenshot service can export.
     @State private var tab: AppTab = .mesh
+    /// Preserves whether the review build's diagnostics rows are open.
     @State private var diagnosticsExpanded = false
 
+    /// Shows the two native tabs and runs the observers once for the whole app.
     var body: some View {
         TabView(selection: $tab) {
             Tab("Mesh", systemImage: "network", value: .mesh) {
@@ -888,9 +895,12 @@ private struct ContentView: View {
 
 /// Device details and actions that change this phone's enrollment.
 private struct DeviceSettings: View {
+    /// The enrollment shown in Settings and the actions it supports.
     @ObservedObject var model: JoinModel
+    /// Holds the confirmation dialog before the app erases the enrollment.
     @State private var confirmingForget = false
 
+    /// Shows device details, the forget action and the font licence.
     var body: some View {
         NavigationStack {
             Form {
