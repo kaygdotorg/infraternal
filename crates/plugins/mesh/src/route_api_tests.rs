@@ -472,8 +472,15 @@ async fn publish_assignments_reach_only_the_selected_node() {
     let (service, [server, selected, other], pool) = mesh().await;
     let store = service.dataplane();
     let remote = uuid::Uuid::from_u128(42);
-    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,reported_os) VALUES(?,'owner','rootful',0,1,'Linux')")
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)")
         .bind(remote.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO remote_host_bootstrap(host_id,address,os) VALUES(?,'root@fixture','Linux')",
+    )
+    .bind(remote.as_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query("UPDATE mesh_nodes SET dataplane_host=? WHERE id=?")
         .bind(remote.to_string())
         .bind(i64::try_from(selected.0).unwrap())
@@ -584,6 +591,13 @@ async fn publish_node_refuses_an_ambiguous_numeric_selector() {
             Err(MeshApiError::InvalidInput)
         );
     }
+    for noncanonical in [format!("0{selector}"), format!("+{selector}")] {
+        let input = serde_json::to_vec(&json!({"node": noncanonical})).unwrap();
+        assert_eq!(
+            service.execute_local_publish_node(MARK, &input, 1000).await,
+            Err(MeshApiError::NotFound)
+        );
+    }
     let listed = service
         .execute_local_publish_node(LIST, b"{}", 1001)
         .await
@@ -610,19 +624,30 @@ async fn publish_node_mark_requires_a_rootful_linux_host() {
             .await
             .is_err()
     );
-    for (index, (mode, uid, os)) in [
-        ("device", None, "iOS"),
-        ("rootless", Some(1000), "Linux"),
-        ("rootful", Some(0), "macOS"),
-        ("rootful", Some(0), "Linux"),
+    for (index, (mode, uid, enrolled_os, hello_os, eligible)) in [
+        ("device", None, Some("Linux"), Some("Linux"), false),
+        ("rootless", Some(1000), Some("Linux"), None, false),
+        ("rootful", Some(0), Some("macOS"), Some("Linux"), false),
+        ("rootful", Some(0), None, Some("Linux"), false),
+        ("rootful", Some(0), Some("Debian GNU/Linux"), None, true),
     ]
     .into_iter()
     .enumerate()
     {
         let host = uuid::Uuid::from_u128(u128::try_from(index).unwrap() + 1);
         sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,reported_os) VALUES(?,'owner',?,?,1,?)")
-            .bind(host.as_bytes().as_slice()).bind(mode).bind(uid).bind(os)
+            .bind(host.as_bytes().as_slice()).bind(mode).bind(uid).bind(hello_os)
             .execute(&pool).await.unwrap();
+        if let Some(os) = enrolled_os {
+            sqlx::query(
+                "INSERT INTO remote_host_bootstrap(host_id,address,os) VALUES(?,'root@fixture',?)",
+            )
+            .bind(host.as_bytes().as_slice())
+            .bind(os)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
         sqlx::query("UPDATE mesh_nodes SET dataplane_host=? WHERE id=?")
             .bind(host.to_string())
             .bind(i64::try_from(selected.0).unwrap())
@@ -632,8 +657,8 @@ async fn publish_node_mark_requires_a_rootful_linux_host() {
         let result = service.execute_local_publish_node(MARK, &input, 1001).await;
         assert_eq!(
             result.is_ok(),
-            mode == "rootful" && os == "Linux",
-            "{mode} {os}"
+            eligible,
+            "{mode} {enrolled_os:?} {hello_os:?}"
         );
     }
     let listed = service

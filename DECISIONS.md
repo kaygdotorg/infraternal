@@ -5403,6 +5403,9 @@ access (#341 B19).
      - **Role assignment.** Only root or the account that runs the server
        can mark or unmark a node from the server machine. This local
        command uses the private control socket and needs no passkey.
+     - **Slice 1 eligibility (owner, 2026-11-30, #640 Q9).** Only Linux
+       nodes installed as root can be publish nodes. For a remote node,
+       use the platform and install mode the server holds from enrollment.
      - **Canvas.** Give Publish its own section alongside Mesh and
        Console. Open the publishing flow in that section.
      - **Service picker.** The infraternal agent lists listening TCP ports

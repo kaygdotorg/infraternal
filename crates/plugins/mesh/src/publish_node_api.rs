@@ -142,10 +142,16 @@ async fn resolve(
     tx: &mut Transaction<'_, Sqlite>,
     node: &str,
 ) -> Result<PublishNode, MeshApiError> {
+    // Only canonical positive decimal selectors can address an ID. A spelling
+    // such as "02" can still match a literal mesh name.
+    let number = node
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0 && id.to_string() == node);
     let mut matches =
         sqlx::query_as("SELECT id AS node_id,name FROM mesh_nodes WHERE name=? OR id=? LIMIT 2")
             .bind(node)
-            .bind(node.parse::<i64>().ok())
+            .bind(number)
             .fetch_all(&mut **tx)
             .await
             .map_err(storage_sql_error)?;
@@ -156,8 +162,8 @@ async fn resolve(
     }
 }
 
-/// Until the owner sets the full policy, allow only known Linux installations running as root.
-/// A phone or an unknown host mode or platform cannot qualify. Unmark always remains available.
+/// D408 requires a known Linux installation running as root in slice 1.
+/// Use the SSH enrollment record so a node's first Hello cannot grant eligibility.
 async fn eligible(tx: &mut Transaction<'_, Sqlite>, node: i64) -> Result<bool, MeshApiError> {
     #[cfg(target_os = "linux")]
     let server_is_rootful_linux = nix::unistd::Uid::effective().is_root();
@@ -166,10 +172,10 @@ async fn eligible(tx: &mut Transaction<'_, Sqlite>, node: i64) -> Result<bool, M
 
     sqlx::query_scalar(
         "SELECT CASE WHEN n.dataplane_host='server' THEN ? ELSE EXISTS (
-             SELECT 1 FROM remote_hosts h
+             SELECT 1 FROM remote_hosts h JOIN remote_host_bootstrap b ON b.host_id=h.id
              WHERE lower(hex(h.id))=replace(lower(n.dataplane_host),'-','')
-               AND h.mode='rootful' AND h.execution_uid=0
-               AND h.reported_os='Linux' AND h.revoked_at IS NULL
+               AND h.mode='rootful' AND h.execution_uid=0 AND h.revoked_at IS NULL
+               AND (b.os='Linux' OR b.os LIKE '% GNU/Linux')
          ) END FROM mesh_nodes n WHERE n.id=?",
     )
     .bind(server_is_rootful_linux)

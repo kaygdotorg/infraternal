@@ -1491,7 +1491,7 @@ mod tests {
 
         let service = service().await;
         let store = service.dataplane();
-        sqlx::query("UPDATE remote_hosts SET reported_os='Linux'")
+        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,os) SELECT id,'root@fixture','Linux' FROM remote_hosts")
             .execute(&service.pool_for_tests())
             .await
             .unwrap();
