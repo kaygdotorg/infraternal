@@ -22,7 +22,7 @@ struct Delivery {
     store: EnrollmentStore,
     embedded: EmbeddedAgent,
     hosts: RemoteHosts,
-    changed: Arc<tokio::sync::Notify>,
+    changed: tokio::sync::mpsc::Sender<()>,
 }
 
 /// One machine that must revoke a removed person's existing logins.
@@ -35,26 +35,39 @@ struct Pending {
 impl PeopleRemoval {
     /// Start one bounded dispatcher for existing and new cleanup work.
     pub(super) fn new(store: EnrollmentStore, embedded: EmbeddedAgent, hosts: RemoteHosts) -> Self {
-        let changed = Arc::new(tokio::sync::Notify::new());
+        let (changed, mut wake) = tokio::sync::mpsc::channel(1);
         let state = Arc::new(Delivery {
             store,
             embedded,
             hosts,
-            changed: changed.clone(),
+            changed,
         });
         let weak = Arc::downgrade(&state);
         tokio::spawn(async move {
             loop {
                 let Some(state) = weak.upgrade() else { return };
-                let more = state.deliver_one().await.unwrap_or(false);
-                drop(state);
-                if !more {
-                    // An offline host has no event in this task. Check slowly
-                    // for its return and wake early on a new account removal.
-                    tokio::select! {
-                        () = changed.notified() => {}
-                        () = tokio::time::sleep(Duration::from_secs(15)) => {}
+                let delay = match state.retry_delay().await {
+                    Ok(Some(0)) => {
+                        if state.deliver_one().await.is_ok() {
+                            continue;
+                        }
+                        Some(Duration::from_secs(15))
                     }
+                    Ok(wait) => wait.map(Duration::from_secs),
+                    Err(_) => Some(Duration::from_secs(15)),
+                };
+                drop(state);
+                // With an empty outbox, only a committed removal can wake us.
+                let changed = if let Some(delay) = delay {
+                    tokio::select! {
+                        changed = wake.recv() => changed,
+                        () = tokio::time::sleep(delay) => continue,
+                    }
+                } else {
+                    wake.recv().await
+                };
+                if changed.is_none() {
+                    return;
                 }
             }
         });
@@ -170,7 +183,7 @@ impl PeopleRemoval {
             }
             wake.publish(&user.to_string(), None);
             service.0.store.2.publish();
-            service.0.changed.notify_one();
+            let _ = service.0.changed.try_send(());
             drop(fences);
             service.0.store.publish_revoked_authority().await;
             if let Some(retirement) = retirement {
@@ -262,13 +275,18 @@ async fn erase_credentials(
 }
 
 impl Delivery {
+    /// Wait until the earliest unfinished job is due, or idle if all jobs finished.
+    async fn retry_delay(&self) -> Result<Option<u64>> {
+        let seconds: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(0,MIN(retry_at)-unixepoch()) FROM people_login_cleanup WHERE report IS NULL",
+        )
+        .fetch_one(&self.store.0)
+        .await?;
+        Ok(seconds.map(|seconds| seconds.unsigned_abs()))
+    }
+
     /// Deliver one due job. Retain its obligation before attempting any transport.
-    async fn deliver_one(&self) -> Result<bool> {
-        let due: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM people_login_cleanup WHERE report IS NULL AND retry_at<=unixepoch())")
-            .fetch_one(&self.store.0).await?;
-        if !due {
-            return Ok(false);
-        }
+    async fn deliver_one(&self) -> Result<()> {
         let mut tx = self.store.0.begin_with("BEGIN IMMEDIATE").await?;
         let next: Option<Pending> = sqlx::query_as(
             "UPDATE people_login_cleanup SET retry_at=unixepoch()+30 \
@@ -279,14 +297,14 @@ impl Delivery {
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
-        let Some(job) = next else { return Ok(false) };
+        let Some(job) = next else { return Ok(()) };
         let report = self.report(&job).await?;
         if let Some(report) = report {
             sqlx::query("UPDATE people_login_cleanup SET report=? WHERE person=? AND host=? AND report IS NULL")
                 .bind(serde_json::to_string(&report)?).bind(job.person).bind(job.host)
                 .execute(&self.store.0).await?;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Retire the person's logins without taking a shared host offline.

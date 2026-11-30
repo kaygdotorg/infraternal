@@ -120,7 +120,7 @@ pub struct CaAdministration {
     pending: Mutex<HashMap<String, PendingUnlock>>,
     crypto: Arc<Semaphore>,
     /// Wake the retry worker when an encrypted file could not be unlinked.
-    retirements: Arc<tokio::sync::Notify>,
+    retirements: std::sync::OnceLock<tokio::sync::mpsc::Sender<()>>,
     pub(crate) bootstrap: Option<Arc<crate::ca_bootstrap::BootstrapRuntime>>,
 }
 impl CaAdministration {
@@ -209,7 +209,7 @@ impl CaAdministration {
             copies,
             pending: Mutex::new(HashMap::new()),
             crypto: Arc::new(Semaphore::new(8)),
-            retirements: Arc::default(),
+            retirements: Default::default(),
             bootstrap: None,
         }
     }

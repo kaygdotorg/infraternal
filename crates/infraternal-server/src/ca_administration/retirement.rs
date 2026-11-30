@@ -10,7 +10,8 @@ impl CaAdministration {
             .ca_administration
             .set(authority.clone())
             .map_err(|_| CaError)?;
-        let changed = self.retirements.clone();
+        let (changed, mut wake) = tokio::sync::mpsc::channel(1);
+        self.retirements.set(changed).map_err(|_| CaError)?;
         tokio::spawn(async move {
             loop {
                 let Some(service) = authority.upgrade() else {
@@ -20,15 +21,8 @@ impl CaAdministration {
                 drop(service);
                 if result.is_err() {
                     tokio::time::sleep(Duration::from_secs(15)).await;
-                } else {
-                    while tokio::time::timeout(Duration::from_secs(60), changed.notified())
-                        .await
-                        .is_err()
-                    {
-                        if authority.strong_count() == 0 {
-                            return;
-                        }
-                    }
+                } else if wake.recv().await.is_none() {
+                    return;
                 }
             }
         });
@@ -39,7 +33,9 @@ impl CaAdministration {
     pub(crate) async fn finish_people_revocation(&self, user: &str, generation: i64) {
         if self.unlink_retired_copy(user, generation).await.is_err() {
             tracing::warn!("could not remove a retired CA wrap; will retry");
-            self.retirements.notify_one();
+            if let Some(wake) = self.retirements.get() {
+                let _ = wake.try_send(());
+            }
         }
     }
 
