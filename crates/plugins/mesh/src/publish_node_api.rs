@@ -54,15 +54,22 @@ struct PublishNode {
 /// Use the same eligibility and OS evidence for assignment and inventory (D408).
 /// Only rootful, active enrollments can contribute evidence. A node report is
 /// acceptable for local assignment when the server has no Linux enrollment check.
-const NODE_DETAILS: &str = "SELECT n.id AS node_id,n.name,
-    CASE WHEN (n.dataplane_host='server' AND ?) OR b.linux_at_enrollment=1 THEN 'verified'
-         WHEN h.reported_os='Linux' THEN 'reported'
-    END AS linux_source
-    FROM mesh_nodes n
-    LEFT JOIN remote_hosts h
-      ON h.id=unhex(n.dataplane_host,'-')
-      AND h.mode='rootful' AND h.execution_uid=0 AND h.revoked_at IS NULL
-    LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id";
+macro_rules! node_details_sql {
+    ($suffix:literal) => {
+        concat!(
+            "SELECT n.id AS node_id,n.name,
+                CASE WHEN (n.dataplane_host='server' AND ?) OR b.linux_at_enrollment=1 THEN 'verified'
+                     WHEN h.reported_os='Linux' THEN 'reported'
+                END AS linux_source
+            FROM mesh_nodes n
+            LEFT JOIN remote_hosts h
+              ON h.id=unhex(n.dataplane_host,'-')
+              AND h.mode='rootful' AND h.execution_uid=0 AND h.revoked_at IS NULL
+            LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id ",
+            $suffix
+        )
+    };
+}
 
 /// Check the same byte limit and whitespace rules at the CLI and on the server.
 #[must_use]
@@ -136,8 +143,8 @@ async fn list(pool: &SqlitePool, input: List) -> Result<Value, MeshApiError> {
     if input.after < 0 {
         return Err(MeshApiError::InvalidInput);
     }
-    let sql = format!("{NODE_DETAILS} WHERE n.publish_assigned=1 AND n.id>? ORDER BY n.id LIMIT ?");
-    let mut publish_nodes: Vec<PublishNode> = sqlx::query_as(&sql)
+    let sql = node_details_sql!("WHERE n.publish_assigned=1 AND n.id>? ORDER BY n.id LIMIT ?");
+    let mut publish_nodes: Vec<PublishNode> = sqlx::query_as(sql)
         .bind(server_is_rootful_linux())
         .bind(input.after)
         .bind(u32::try_from(PAGE_SIZE + 1).map_err(|_| MeshApiError::Storage)?)
@@ -164,8 +171,8 @@ async fn resolve(
         .parse::<i64>()
         .ok()
         .filter(|id| *id > 0 && id.to_string() == node);
-    let sql = format!("{NODE_DETAILS} WHERE n.name=? OR n.id=? LIMIT 2");
-    let mut matches = sqlx::query_as(&sql)
+    let sql = node_details_sql!("WHERE n.name=? OR n.id=? LIMIT 2");
+    let mut matches = sqlx::query_as(sql)
         .bind(server_is_rootful_linux())
         .bind(node)
         .bind(number)
