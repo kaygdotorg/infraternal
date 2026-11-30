@@ -214,6 +214,9 @@ pub struct MacUtun {
     /// costs a launchd start and several system tools, so an identical request is skipped
     /// (#146). Root mode leaves this empty.
     helper_applied: Arc<std::sync::Mutex<HelperApplied>>,
+    /// Publishes route metrics without blocking this tunnel on the root helper.
+    #[cfg(feature = "relay")]
+    relay_host_routes: Arc<user_mode::RelayHostRoutes>,
     /// The mesh resolver address and the names to answer there from the tunnel (user mode,
     /// #146, J1027 F2); empty until the first snapshot with DNS, and always empty in root mode.
     #[cfg(feature = "mesh-dns")]
@@ -236,6 +239,8 @@ impl MacUtun {
             mtu,
             filter,
             helper_applied: Arc::default(),
+            #[cfg(feature = "relay")]
+            relay_host_routes: Arc::default(),
             #[cfg(feature = "mesh-dns")]
             tunnel_dns: Arc::default(),
         })
@@ -590,7 +595,7 @@ impl HostNet for MacHostNet {
     #[cfg(feature = "relay")]
     async fn sync_relay_host_routes(utun: &MacUtun, limits: &BTreeMap<IpAddr, u16>) {
         if crate::macos_helper::user_mode() {
-            user_mode::sync_relay_host_routes(utun, limits).await;
+            utun.relay_host_routes.publish(utun, limits);
         }
     }
 

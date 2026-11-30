@@ -10,174 +10,220 @@ use super::{Config, MacUtun};
 use std::io;
 #[cfg(feature = "relay")]
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     net::IpAddr,
-    os::fd::{AsFd, BorrowedFd},
-    sync::Arc,
+    os::fd::AsFd,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
-
-/// Check that a failed helper clear is retried while its route is still stale.
-#[cfg(all(test, feature = "relay"))]
-mod relay_retry_tests {
-    use super::retry_stale_relay_routes;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// Retry a failed clear after it becomes eligible, and stop once it succeeds.
-    #[tokio::test]
-    async fn failed_relay_host_route_clear_is_retried() {
-        let calls = AtomicUsize::new(0);
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                retry_stale_relay_routes(|| {
-                    std::future::ready(calls.fetch_add(1, Ordering::Relaxed) == 0)
-                }),
-            )
-            .await
-            .is_ok(),
-            "retry stops after a successful clear"
-        );
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-    }
-}
+#[cfg(feature = "relay")]
+use tokio::sync::watch;
 
 /// The helper requests that already took effect on one utun.
 #[derive(Default)]
 pub(super) struct HelperApplied {
-    /// The last `address` or `mtu` request.
+    /// The last address or interface MTU request.
     pub(super) interface: Option<crate::macos_user_mode::Request>,
-    /// The last `resolver` request.
+    /// The last resolver request.
     pub(super) resolver: Option<crate::macos_user_mode::Request>,
-    /// Metrics the helper has accepted on this utun. A failed update remains eligible to retry.
-    #[cfg(feature = "relay")]
-    relay_routes: BTreeMap<IpAddr, u16>,
-    /// The current relayed peers, checked again before every retried clear.
-    #[cfg(feature = "relay")]
-    relay_wanted: BTreeSet<IpAddr>,
-    /// One retry task is waiting or making a helper request.
-    #[cfg(feature = "relay")]
-    relay_clear_retry: bool,
 }
 
-/// Add or update relayed host metrics and remove them when the peer returns to direct.
-///
-/// Direct peers keep using the helper's shared mesh prefix. An older or busy helper can refuse
-/// an override, but the packet adapter still returns PMTU feedback at the real relay limit.
+/// The current desired host-route metrics. Only the worker holds the applied copy.
 #[cfg(feature = "relay")]
-pub(super) async fn sync_relay_host_routes(utun: &MacUtun, limits: &BTreeMap<IpAddr, u16>) {
-    let tunnel = utun.clone();
-    let limits = limits.clone();
-    match tokio::task::spawn_blocking(move || apply_relay_host_routes(&tunnel, &limits)).await {
-        Ok(true) => {
-            // A sleeping retry must not keep the interface or its routes alive after stop.
+type RouteMetrics = BTreeMap<IpAddr, u16>;
+
+/// Coalesce relay route requests onto one worker for this utun.
+#[cfg(feature = "relay")]
+#[derive(Default)]
+pub(super) struct RelayHostRoutes(OnceLock<watch::Sender<RouteMetrics>>);
+
+#[cfg(feature = "relay")]
+impl RelayHostRoutes {
+    /// Publish the latest routes without waiting for the helper or its timeout.
+    pub(super) fn publish(&self, utun: &MacUtun, limits: &RouteMetrics) {
+        use crate::macos_user_mode::{MAX_MTU, MIN_MTU};
+        let desired = limits
+            .iter()
+            .map(|(&address, &budget)| {
+                let mtu = if address.is_ipv4() {
+                    budget.clamp(576, MIN_MTU)
+                } else {
+                    budget.clamp(MIN_MTU, MAX_MTU)
+                };
+                (address, mtu)
+            })
+            .collect();
+        let updates = self.0.get_or_init(|| {
+            let (send, receive) = watch::channel(RouteMetrics::new());
             let socket = Arc::downgrade(&utun.fd);
-            let state = Arc::downgrade(&utun.helper_applied);
-            tokio::spawn(retry_stale_relay_routes(move || {
+            tokio::spawn(maintain_relay_host_routes(receive, move |address, mtu| {
                 let socket = socket.clone();
-                let state = state.clone();
                 async move {
-                    match tokio::task::spawn_blocking(move || {
-                        let (Some(socket), Some(state)) = (socket.upgrade(), state.upgrade())
-                        else {
-                            return false;
-                        };
-                        let Ok(mut state) = state.lock() else {
-                            return false;
-                        };
-                        let pending = clear_stale_host_routes(&mut state, socket.get_ref().as_fd());
-                        state.relay_clear_retry = pending;
-                        pending
+                    tokio::task::spawn_blocking(move || {
+                        let socket = socket.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+                        let request = crate::macos_user_mode::Request::RelayHostRoute { address, mtu };
+                        crate::macos_helper::request(&request, Some(socket.get_ref().as_fd()))
+                            .map(|_| ())
                     })
                     .await
-                    {
-                        Ok(pending) => pending,
-                        Err(error) => {
-                            tracing::warn!(%error, "mesh relay host-route retry could not finish");
-                            true
-                        }
-                    }
+                    .map_err(io::Error::other)?
                 }
             }));
-        }
-        Ok(false) => {}
-        Err(error) => tracing::warn!(%error, "mesh relay host-route update could not finish"),
+            send
+        });
+        updates.send_if_modified(|current| {
+            if *current == desired {
+                return false;
+            }
+            *current = desired;
+            true
+        });
     }
 }
 
-/// Run the initial helper requests. Return whether a new clear retry task must start.
+/// Retry additions and clears in one order. A new wanted set interrupts backoff.
+/// A failed write may have reached the helper before it lost the reply, so a removed
+/// address still gets a clear request if any earlier attempt may have set its metric.
 #[cfg(feature = "relay")]
-fn apply_relay_host_routes(utun: &MacUtun, limits: &BTreeMap<IpAddr, u16>) -> bool {
-    use crate::macos_user_mode::{MAX_MTU, MIN_MTU, Request};
-    let Ok(mut applied) = utun.helper_applied.lock() else {
-        return false;
-    };
-    let descriptor = utun.fd.get_ref().as_fd();
-    applied.relay_wanted = limits.keys().copied().collect();
-    let stale = clear_stale_host_routes(&mut applied, descriptor);
-    for (&address, &budget) in limits {
-        let mtu = if address.is_ipv4() {
-            budget.clamp(576, MIN_MTU)
-        } else {
-            budget.clamp(MIN_MTU, MAX_MTU)
-        };
-        if applied.relay_routes.get(&address) == Some(&mtu) {
-            continue;
-        }
-        let request = Request::RelayHostRoute {
-            address,
-            mtu: Some(mtu),
-        };
-        match crate::macos_helper::request(&request, Some(descriptor)) {
-            Ok(_) => {
-                applied.relay_routes.insert(address, mtu);
-            }
-            Err(error) => {
-                tracing::warn!(%error, "mesh relay host-route metric could not be applied");
-            }
-        }
-    }
-    if stale && !applied.relay_clear_retry {
-        applied.relay_clear_retry = true;
-        return true;
-    }
-    false
-}
-
-/// Clear only overrides that the latest path choices no longer want.
-#[cfg(feature = "relay")]
-fn clear_stale_host_routes(applied: &mut HelperApplied, descriptor: BorrowedFd<'_>) -> bool {
-    let mut stale = false;
-    applied.relay_routes.retain(|&address, _| {
-        if applied.relay_wanted.contains(&address) {
-            return true;
-        }
-        let request = crate::macos_user_mode::Request::RelayHostRoute { address, mtu: None };
-        match crate::macos_helper::request(&request, Some(descriptor)) {
-            Ok(_) => false,
-            Err(error) => {
-                tracing::warn!(%error, "mesh relay host-route metric could not be cleared");
-                stale = true;
-                true
-            }
-        }
-    });
-    stale
-}
-
-/// Retry only pending clears with bounded backoff. The callback stops when its utun closes.
-#[cfg(feature = "relay")]
-async fn retry_stale_relay_routes<F>(mut attempt: impl FnMut() -> F)
-where
-    F: std::future::Future<Output = bool>,
+async fn maintain_relay_host_routes<F>(
+    mut updates: watch::Receiver<RouteMetrics>,
+    mut apply: impl FnMut(IpAddr, Option<u16>) -> F,
+) where
+    F: std::future::Future<Output = io::Result<()>>,
 {
-    let mut delay = Duration::from_millis(100);
+    let mut installed = BTreeMap::new();
+    let first_delay = Duration::from_millis(100);
+    let mut delay = first_delay;
     loop {
-        tokio::time::sleep(delay).await;
-        if !attempt().await {
-            return;
+        let wanted = updates.borrow_and_update().clone();
+        let clears: Vec<_> = installed
+            .keys()
+            .filter(|address| !wanted.contains_key(address))
+            .copied()
+            .collect();
+        let changes: Vec<_> = wanted
+            .into_iter()
+            .filter(|(address, mtu)| installed.get(address) != Some(&Some(*mtu)))
+            .map(|(address, mtu)| (address, Some(mtu)))
+            .collect();
+        let mut failed = false;
+        for (address, mtu) in clears.into_iter().map(|address| (address, None)).chain(changes) {
+            if updates.has_changed().unwrap_or(true) {
+                break;
+            }
+            match apply(address, mtu).await {
+                Ok(()) if mtu.is_none() => {
+                    installed.remove(&address);
+                }
+                Ok(()) => {
+                    installed.insert(address, mtu);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "mesh relay host-route metric update failed");
+                    installed.insert(address, None);
+                    failed = true;
+                }
+            }
         }
-        delay = delay.saturating_mul(2).min(Duration::from_secs(5));
+        if failed {
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {
+                    delay = delay.saturating_mul(2).min(Duration::from_secs(5));
+                }
+                changed = updates.changed() => {
+                    if changed.is_err() { return; }
+                    delay = first_delay;
+                }
+            }
+        } else {
+            if updates.changed().await.is_err() {
+                return;
+            }
+            delay = first_delay;
+        }
+    }
+}
+
+/// Exercise the same asynchronous queue with a helper that can refuse or stall.
+#[cfg(all(test, feature = "relay"))]
+mod relay_retry_tests {
+    use super::*;
+
+    /// Retry each refused update, including a clear, without a new publication.
+    #[tokio::test(start_paused = true)]
+    async fn failed_add_and_clear_are_retried() {
+        let address = IpAddr::from([10, 254, 0, 2]);
+        let (desired, wanted) = watch::channel(RouteMetrics::from([(address, 1104)]));
+        let (observed, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let mut attempts = 0;
+        let worker = tokio::spawn(maintain_relay_host_routes(wanted, move |address, mtu| {
+            observed.send((address, mtu)).unwrap();
+            attempts += 1;
+            std::future::ready(if attempts % 2 == 0 {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::WouldBlock.into())
+            })
+        }));
+        for expected in [Some(1104), Some(1104)] {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), calls.recv())
+                    .await
+                    .unwrap(),
+                Some((address, expected))
+            );
+        }
+        desired.send_replace(RouteMetrics::new());
+        for _ in 0..2 {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), calls.recv())
+                    .await
+                    .unwrap(),
+                Some((address, None))
+            );
+        }
+        drop(desired);
+        worker.await.unwrap();
+        assert!(calls.try_recv().is_err());
+    }
+
+    /// Publish two changes during a stalled write. Apply only the latest desired metric.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_add_reconciles_to_the_latest_routes() {
+        let address = IpAddr::from([10, 254, 0, 2]);
+        let (desired, wanted) = watch::channel(RouteMetrics::from([(address, 1104)]));
+        let (observed, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let mut first = Some(blocked);
+        let worker = tokio::spawn(maintain_relay_host_routes(wanted, move |address, mtu| {
+            let observed = observed.clone();
+            let blocked = first.take();
+            async move {
+                observed.send((address, mtu)).unwrap();
+                if let Some(wait) = blocked {
+                    wait.await.unwrap();
+                }
+                Ok(())
+            }
+        }));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), calls.recv())
+                .await
+                .unwrap(),
+            Some((address, Some(1104)))
+        );
+        desired.send_replace(RouteMetrics::from([(address, 1152)]));
+        desired.send_replace(RouteMetrics::new());
+        release.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), calls.recv())
+                .await
+                .unwrap(),
+            Some((address, None))
+        );
+        drop(desired);
+        worker.await.unwrap();
+        assert!(calls.try_recv().is_err());
     }
 }
 
