@@ -17,6 +17,7 @@ use std::{
     time::Duration,
 };
 
+/// Check that a failed helper clear is retried while its route is still stale.
 #[cfg(all(test, feature = "relay"))]
 mod relay_retry_tests {
     use super::retry_stale_relay_routes;

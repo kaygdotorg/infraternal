@@ -76,6 +76,7 @@ fn checksum(parts: &[&[u8]]) -> u16 {
     !u16::try_from(sum).unwrap_or_default()
 }
 
+/// Check the sizes, addresses and checksums of local relay MTU feedback.
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]

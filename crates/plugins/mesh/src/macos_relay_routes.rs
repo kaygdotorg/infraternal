@@ -141,6 +141,7 @@ fn mesh_contains(network: Network, local: IpAddr, address: IpAddr) -> bool {
     }
 }
 
+/// Check the addresses, route markers and rate limits the helper accepts.
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
