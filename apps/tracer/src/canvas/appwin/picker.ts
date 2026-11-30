@@ -184,7 +184,7 @@ export class Picker {
   }
 
   private rowEl(row: Row): HTMLElement {
-    const node = el("button", "cl-sx-main aw-row");
+    const node = el("button", "cl-sx-main aw-row ui-list-tint");
     node.type = "button";
     node.dataset.row = row.id;
     node.id = `aw-${row.id}`;
@@ -220,7 +220,7 @@ export class Picker {
       head.innerHTML = machine.os ? hostIconMarkup(machine.os, "ui-host-mark") : "";
       head.append(el("span", "", machine.name));
       group.append(head);
-      const ul = el("div", "cl-sx-list");
+      const ul = el("div", "cl-sx-list ui-row-card");
       for (const row of rows) {
         let node = this.rowEls.get(row.id);
         const fresh = !node;
