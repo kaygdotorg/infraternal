@@ -105,7 +105,7 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
   ] },
   { id: "sharing", title: "Sharing", icon: "sharing", admin: true, groups: [
     { id: "published-services", title: "Published Services" },
-    { id: "certificates", title: "Certificates", settings: ["renew-early"] },
+    { id: "certificates", title: "Certificates", settings: ["renew-early"], rowCard: true },
   ] },
   { id: "about", title: "About", icon: "about", groups: [
     { id: "version", title: "Version", panel: "about" },
