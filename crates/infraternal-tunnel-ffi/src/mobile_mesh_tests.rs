@@ -851,7 +851,9 @@ async fn tcp_flow_survives_an_authenticated_carrier_replacement() {
         let (b, b_worker) = Control::open(Arc::clone(&right), &acceptor).await;
         let plain = a.call(DeviceMeshAction::Identity, b"{}").await;
         assert!(plain.get("dns_names").is_none());
-        let named = a.call(DeviceMeshAction::Identity, br#"{"dns_names":true}"#).await;
+        let named = a
+            .call(DeviceMeshAction::Identity, br#"{"dns_names":true}"#)
+            .await;
         assert_eq!(named["dns_names"], true);
         let a_identity: PeerIdentity = serde_json::from_value(named).unwrap();
         let b_identity: PeerIdentity =
