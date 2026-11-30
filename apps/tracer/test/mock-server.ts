@@ -1057,7 +1057,7 @@ function handleControlFrame(connection: Connection, frame: WireFrame): void {
         sendFrame(connection.socket, 0, { type: "Result", callId: frame.callId, ok: true, json: new TextEncoder().encode(JSON.stringify(hostListReply())) });
         return;
       }
-      if (connection.welcomed && frame.callId > 0 && appwinEnabled && frame.actionId.startsWith("desktop.")) {
+      if (connection.welcomed && frame.callId > 0 && appwinEnabled && (frame.actionId.startsWith("desktop.") || frame.actionId === "remote.host.facts")) {
         let input: Record<string, unknown> = {};
         try { input = JSON.parse(new TextDecoder().decode(frame.inputJson)) as Record<string, unknown>; } catch { /* an empty input */ }
         if (appwinCall(connection.socket, frame.callId, frame.actionId, input)) return;
