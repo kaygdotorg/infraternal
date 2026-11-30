@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Launcher-bound helper handshake embedded in desktop helper fixtures (#615)."""
+"""Launcher-bound helper handshake shared by desktop helper fixtures (#615)."""
 
 import sys as _launcher_sys
 
