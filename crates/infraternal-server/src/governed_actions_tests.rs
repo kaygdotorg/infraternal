@@ -1,0 +1,1244 @@
+//! Governed actions through the real server: the release update actions and the publish node
+//! assignment behave the same for the web canvas, scoped API keys (HTTP, the remote CLI and MCP)
+//! and the local operator, behind one authority check with one audit entry per call (D318, D333,
+//! D400, D410, #686).
+//!
+//! The fixture is the production router on a real SQLite file, with an owner, a Mesh member and
+//! two publish-eligible nodes. Browsers are real WebSocket clients holding a session cookie, keys
+//! are real bearer requests, and the local operator speaks over the private control socket. The
+//! update actions run on the real updater against a loopback channel signed by throwaway keys;
+//! only the applier records instead of switching. Nothing here stubs the authority check.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::{ServerConfig, TlsFiles, open_database, router_with_agent};
+use crate::embedded::EmbeddedAgent;
+use crate::release_latest::test_services;
+use crate::release_payload::tests::{Bucket, Release};
+use axum::{Router, body::Body, extract::ConnectInfo, http::Request, http::StatusCode};
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use infraternal_plugin_api::Operation;
+use infraternal_plugin_release::{
+    applier::{RollbackPlan, Started, UpdateApplier},
+    latest::{DownloadError, ReleaseEngine, VerifiedLookup},
+    service::{ReleaseService, settings_reader},
+    update::{Confirmed, SERVER_IMAGE, Updater},
+};
+use infraternal_protocol::{Frame, decode_muxed_frame, encode_muxed_frame_into};
+use infraternal_test_support::SocketTempDir;
+use serde_json::{Value, json};
+use sqlx::SqlitePool;
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+use tower::ServiceExt;
+
+/// The browser origin the fixture server accepts.
+const ORIGIN: &str = "https://localhost:47362";
+/// The publish node actions, spelled here so these tests state the public contract.
+const PUBLISH_LIST: &str = "mesh.publish.assignment.list";
+/// See [`PUBLISH_LIST`].
+const PUBLISH_MARK: &str = "mesh.publish.assignment.mark";
+/// See [`PUBLISH_LIST`].
+const PUBLISH_UNMARK: &str = "mesh.publish.assignment.unmark";
+/// A tagged node a scoped role may cover.
+const COVERED: i64 = 101;
+/// A tagged node outside the member's role.
+const UNCOVERED: i64 = 102;
+
+/// The release the fixture server runs.
+const RUNNING: &str = "edge-20261114T000000Z";
+/// An older release, staged by version.
+const OLDER: &str = "edge-20261101T000000Z";
+/// A newer release, which the channel announces.
+const NEWER: &str = "edge-20261115T000000Z";
+
+/// Where a test holds the updater's download until the test lets it go.
+#[derive(Default)]
+struct Hold {
+    /// The address ending to stop at, once.
+    armed: Mutex<Option<String>>,
+    /// Signalled when a download stops there.
+    reached: tokio::sync::Notify,
+    /// Signalled to let it continue.
+    go: tokio::sync::Notify,
+}
+
+/// The server's own downloader and verifier, with a place to hold one download.
+struct HeldEngine {
+    inner: Arc<dyn ReleaseEngine>,
+    hold: Arc<Hold>,
+}
+
+impl ReleaseEngine for HeldEngine {
+    fn download<'a>(
+        &'a self,
+        address: &'a str,
+        destination: &'a Path,
+        max: u64,
+    ) -> Operation<'a, Result<(), DownloadError>> {
+        Box::pin(async move {
+            let held = {
+                let mut armed = self.hold.armed.lock().unwrap();
+                armed
+                    .take_if(|ending| address.ends_with(ending.as_str()))
+                    .is_some()
+            };
+            if held {
+                self.hold.reached.notify_one();
+                self.hold.go.notified().await;
+            }
+            self.inner.download(address, destination, max).await
+        })
+    }
+    fn verify_version(
+        &self,
+        file: &std::fs::File,
+        sums: &[u8],
+        signature: &[u8],
+    ) -> Result<(), &'static str> {
+        self.inner.verify_version(file, sums, signature)
+    }
+    fn verify_image(
+        &self,
+        version: &std::fs::File,
+        image: &std::fs::File,
+        name: &str,
+        sums: &[u8],
+        signature: &[u8],
+    ) -> Result<String, &'static str> {
+        self.inner
+            .verify_image(version, image, name, sums, signature)
+    }
+}
+
+/// An applier that records which release it was handed instead of switching the process.
+#[derive(Default)]
+struct Recorder(Mutex<Vec<String>>);
+
+impl Recorder {
+    /// Everything handed to the applier so far.
+    fn seen(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl UpdateApplier for Recorder {
+    fn apply(&self, release: Confirmed) -> Operation<'_, Result<Started, &'static str>> {
+        let to = release.version().to_owned();
+        self.0.lock().unwrap().push(to.clone());
+        Box::pin(async move {
+            Ok(Started {
+                to,
+                lost_since: None,
+            })
+        })
+    }
+    fn rollback(&self) -> Operation<'_, Result<Started, &'static str>> {
+        self.0.lock().unwrap().push("rollback".into());
+        Box::pin(async {
+            Ok(Started {
+                to: OLDER.into(),
+                lost_since: Some(1_700_000_000),
+            })
+        })
+    }
+    fn rollback_plan(&self) -> Option<RollbackPlan> {
+        Some(RollbackPlan {
+            to: OLDER.into(),
+            copy_taken_at: 1_700_000_000,
+        })
+    }
+}
+
+/// The throwaway signed channel behind one server, and what its updater did.
+struct Channel {
+    /// Serves both releases while the server runs.
+    _bucket: Bucket,
+    /// What reached the applier.
+    applied: Arc<Recorder>,
+    /// Holds one download.
+    hold: Arc<Hold>,
+    /// Keep the fixture keys and files alive.
+    _releases: [Release; 2],
+}
+
+impl Channel {
+    /// Sign [`OLDER`] and [`NEWER`], announce `NEWER` on edge, and give the server at `data` an
+    /// updater running [`RUNNING`] that trusts only these keys.
+    fn install(data: &Path, pool: &SqlitePool) -> Self {
+        let older = Release::with_version(4096, OLDER);
+        let newer = Release::with_version(4096, NEWER);
+        let mut files = older.files.clone();
+        files.extend(newer.files.clone());
+        files.insert(
+            "/releases/channels/edge.json".into(),
+            format!("{{\"version\":\"{NEWER}\"}}").into_bytes(),
+        );
+        let bucket = Bucket::new(files);
+        let hold = Arc::new(Hold::default());
+        let engine: Arc<dyn ReleaseEngine> = Arc::new(HeldEngine {
+            inner: test_services::engine(format!("{}{}", older.trust, newer.trust)),
+            hold: hold.clone(),
+        });
+        let updater = Updater::new(
+            data,
+            bucket.origin.clone(),
+            RUNNING.into(),
+            SERVER_IMAGE.into(),
+            engine.clone(),
+            settings_reader(pool.clone()),
+        );
+        let lookup = VerifiedLookup::new(data.to_owned(), bucket.origin.clone(), engine)
+            .with_updates(Ok(()))
+            .with_updater(Arc::new(updater));
+        let applied = Arc::new(Recorder::default());
+        let service =
+            ReleaseService::new(pool.clone(), Arc::new(lookup)).with_applier(applied.clone());
+        test_services::install(data, service);
+        Self {
+            _bucket: bucket,
+            applied,
+            hold,
+            _releases: [older, newer],
+        }
+    }
+}
+
+/// A running server and direct access to its database for arranging cases.
+struct Server {
+    app: Router,
+    address: SocketAddr,
+    pool: SqlitePool,
+    task: tokio::task::JoinHandle<()>,
+    /// Serves the local operator on the private control socket.
+    control: tokio::task::JoinHandle<()>,
+    /// The signed update channel behind the release actions.
+    channel: Channel,
+    /// The server's private data folder, removed when the value drops.
+    data: SocketTempDir,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.control.abort();
+    }
+}
+
+/// One random 43-character capability, the shape of both session cookies and API keys.
+fn capability() -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
+}
+
+/// The current Unix time.
+fn now() -> i64 {
+    super::unix_seconds().expect("current time")
+}
+
+/// Start the production router on a private data folder and serve it on a loopback port.
+async fn server() -> Server {
+    let data = SocketTempDir::new("restart/control.sock").expect("private test directory");
+    let data_dir: PathBuf = data.to_path_buf();
+    let (agent_socket, agent_peer) = tokio::net::UnixStream::pair().expect("socketpair");
+    let config = ServerConfig {
+        listen: SocketAddr::from(([127, 0, 0, 1], 47362)),
+        data_dir: data_dir.clone(),
+        public_origin: ORIGIN.to_owned(),
+        web_root: None,
+        tls: Some(TlsFiles {
+            certificate: PathBuf::from("unused.crt"),
+            private_key: PathBuf::from("unused.key"),
+        }),
+        behind_proxy: false,
+        trusted_proxies: Vec::new(),
+    };
+    let pool = open_database(&data_dir).await.expect("real SQLite");
+    // The update channel is in place before the server builds its plugins; people are added
+    // after, so the server still starts as a fresh one.
+    let channel = Channel::install(&data_dir, &pool);
+    let (app, _) = router_with_agent(config, EmbeddedAgent::from_test_socket(agent_socket))
+        .await
+        .expect("server router startup");
+    seed(&pool).await;
+    let control = serve_control(&data_dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener");
+    let address = listener.local_addr().expect("listener address");
+    let served = app.clone();
+    let task = tokio::spawn(async move {
+        // The embedded agent's far end stays open as long as the server does.
+        let _agent_peer = agent_peer;
+        axum::serve(
+            listener,
+            served.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .expect("serve");
+    });
+    Server {
+        app,
+        address,
+        pool,
+        task,
+        control,
+        channel,
+        data,
+    }
+}
+
+/// Serve the private control socket as the server's restart control does for operator actions:
+/// admit only the local operator, read the header and answer.
+fn serve_control(data: &Path) -> tokio::task::JoinHandle<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    use tokio::io::AsyncReadExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(data.join("restart"))
+        .expect("control folder");
+    let listener =
+        tokio::net::UnixListener::bind(data.join("restart/control.sock")).expect("control socket");
+    let data = data.to_owned();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.expect("control peer");
+            let peer = stream.peer_cred().expect("peer").uid();
+            if !crate::release_control::caller_allowed(peer, nix::unistd::geteuid().as_raw()) {
+                continue;
+            }
+            let mut header = [0; 3];
+            stream.read_exact(&mut header).await.expect("header");
+            let data = data.clone();
+            tokio::spawn(async move {
+                let release = crate::release_control::registered(&data);
+                let _ = crate::release_control::answer(&mut stream, release, &data).await;
+            });
+        }
+    })
+}
+
+/// An owner, a member, a second member, and two rootful Linux nodes under different tags.
+async fn seed(pool: &SqlitePool) {
+    for (id, owner) in [("owner", 1), ("member", 0), ("other", 0)] {
+        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,?,?,'fixture',?,?)")
+            .bind(id)
+            .bind(id)
+            .bind(owner)
+            .bind(id)
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("user");
+    }
+    sqlx::query("INSERT INTO plugin_settings(role,plugin,enabled,settings) VALUES('server','release',1,'{\"channel\":\"edge\"}')")
+        .execute(pool)
+        .await
+        .expect("edge channel");
+    for tag in ["web", "db"] {
+        sqlx::query("INSERT INTO mesh_tags(name,created_at) VALUES(?,1)")
+            .bind(tag)
+            .execute(pool)
+            .await
+            .expect("tag");
+    }
+    for (node, tag) in [(COVERED, "web"), (UNCOVERED, "db")] {
+        let host = uuid::Uuid::from_u128(u128::try_from(node).unwrap());
+        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)")
+            .bind(host.as_bytes().as_slice())
+            .execute(pool)
+            .await
+            .expect("host");
+        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,linux_at_enrollment) VALUES(?,'root@fixture',1)")
+            .bind(host.as_bytes().as_slice())
+            .execute(pool)
+            .await
+            .expect("bootstrap evidence");
+        sqlx::query("INSERT INTO mesh_nodes(id,name,public_key,dataplane_host) VALUES(?,?,?,?)")
+            .bind(node)
+            .bind(format!("node-{node}"))
+            .bind(vec![u8::try_from(node).unwrap(); 32])
+            .bind(host.to_string())
+            .execute(pool)
+            .await
+            .expect("node");
+        sqlx::query("INSERT INTO mesh_tag_members(tag_name,node_id) VALUES(?,?)")
+            .bind(tag)
+            .bind(node)
+            .execute(pool)
+            .await
+            .expect("membership");
+    }
+}
+
+impl Server {
+    /// A live browser session for `user` whose passkey tap is `age` seconds old.
+    async fn session(&self, user: &str, age: i64) -> String {
+        let token = capability();
+        sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES(?,?,'browser',?,?,1)")
+            .bind(crate::auth::hash(&token))
+            .bind(user)
+            .bind(now() + 3600)
+            .bind(now() - age)
+            .execute(&self.pool)
+            .await
+            .expect("session");
+        token
+    }
+
+    /// A live approved API key for `user` with exactly `scopes`.
+    async fn key(&self, user: &str, scopes: &[&str]) -> String {
+        let token = capability();
+        sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'fixture-cli',?,?,?,0)")
+            .bind(crate::auth::hash(&token))
+            .bind(user)
+            .bind(serde_json::to_string(scopes).unwrap())
+            .bind(now())
+            .bind(now() + 3600)
+            .execute(&self.pool)
+            .await
+            .expect("key");
+        token
+    }
+
+    /// Give `user` a Mesh role with `mesh.manage_nodes`, scoped to `tag` or global.
+    async fn mesh_role(&self, user: &str, tag: Option<&str>) {
+        let role = format!("{user}-nodes");
+        sqlx::query("INSERT INTO mesh_roles(name,created_at) VALUES(?,1)")
+            .bind(&role)
+            .execute(&self.pool)
+            .await
+            .expect("role");
+        sqlx::query("INSERT INTO mesh_role_actions(role_name,action,scope_tag) VALUES(?,'mesh.manage_nodes',?)")
+            .bind(&role)
+            .bind(tag)
+            .execute(&self.pool)
+            .await
+            .expect("role action");
+        sqlx::query("INSERT INTO mesh_user_roles(user_id,role_name) VALUES(?,?)")
+            .bind(user)
+            .bind(&role)
+            .execute(&self.pool)
+            .await
+            .expect("assignment");
+    }
+
+    /// Call one action as the HTTP API does, optionally naming the client surface.
+    async fn http(
+        &self,
+        key: &str,
+        surface: Option<&str>,
+        action: &str,
+        input: Value,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/actions/{action}"))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {key}"));
+        if let Some(surface) = surface {
+            request = request.header("infraternal-surface", surface);
+        }
+        let mut request = request
+            .body(Body::from(input.to_string()))
+            .expect("action request");
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50_000))));
+        let response = self
+            .app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("action response");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 256 * 1024)
+            .await
+            .expect("action body");
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    /// Call one action as the web canvas does: a real socket, the Hello exchange, one Call.
+    async fn web(&self, session: &str, action: &str, input: Value) -> (bool, Value) {
+        let mut request = format!("ws://{}/v1/ws", self.address)
+            .into_client_request()
+            .expect("websocket request");
+        request
+            .headers_mut()
+            .insert("origin", ORIGIN.parse().expect("origin"));
+        request.headers_mut().insert(
+            "cookie",
+            format!("__Host-infraternal={session}")
+                .parse()
+                .expect("cookie"),
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("browser socket");
+        let input = serde_json::to_vec(&input).expect("input");
+        let mut wire = Vec::new();
+        for frame in [
+            Frame::Hello {
+                version: 1,
+                caps: 0,
+                client_info: "governed-actions",
+            },
+            Frame::Call {
+                call_id: 7,
+                action_id: action,
+                input_json: &input,
+            },
+        ] {
+            encode_muxed_frame_into(0, &frame, &mut wire).expect("frame");
+            socket
+                .send(Message::Binary(wire.clone().into()))
+                .await
+                .expect("send");
+        }
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let message = socket
+                    .next()
+                    .await
+                    .expect("socket open")
+                    .expect("socket frame");
+                let Message::Binary(bytes) = message else {
+                    continue;
+                };
+                let decoded = decode_muxed_frame(&bytes).expect("muxed frame");
+                if let Frame::Result {
+                    call_id: 7,
+                    ok,
+                    json,
+                } = decoded.frame
+                {
+                    return (ok, serde_json::from_slice(json).expect("result JSON"));
+                }
+            }
+        })
+        .await
+        .expect("a result arrived");
+        let _ = socket.close(None).await;
+        reply
+    }
+
+    /// Every recorded attempt of a governed action, oldest first:
+    /// `(surface, actor, person, action, target, state)`.
+    async fn audit(&self) -> Vec<(String, String, String, String, String, String)> {
+        sqlx::query_as("SELECT surface,actor,COALESCE(person_id,''),action_id,COALESCE(target_id,''),state FROM action_audit ORDER BY id")
+            .fetch_all(&self.pool)
+            .await
+            .expect("action audit")
+    }
+
+    /// Whether the node holds the Publish role.
+    async fn assigned(&self, node: i64) -> bool {
+        sqlx::query_scalar("SELECT publish_assigned FROM mesh_nodes WHERE id=?")
+            .bind(node)
+            .fetch_one(&self.pool)
+            .await
+            .expect("node")
+    }
+}
+
+/// D333/D410: an approved key with the read scope reads update state over HTTP, with no tap.
+#[tokio::test]
+async fn a_scoped_key_reads_update_status_over_http() {
+    let server = server().await;
+    let key = server.key("owner", &["settings:read"]).await;
+    let (status, body) = server
+        .http(&key, None, "release.update.status", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["current"], infraternal_plugin_api::VERSION);
+    assert_eq!(
+        server.audit().await,
+        [(
+            "api".into(),
+            "key".into(),
+            "owner".into(),
+            "release.update.status".into(),
+            String::new(),
+            "complete".into()
+        )]
+    );
+}
+
+/// D410: an approved key with the write scope marks an eligible node, with no tap, and the call
+/// leaves one audit entry naming the key's person, the surface, the node and the outcome.
+#[tokio::test]
+async fn a_scoped_key_marks_a_publish_node_over_http() {
+    let server = server().await;
+    let key = server.key("owner", &["mesh:write"]).await;
+    let (status, body) = server
+        .http(
+            &key,
+            Some("mcp"),
+            PUBLISH_MARK,
+            json!({"node": format!("node-{COVERED}")}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["publish_node"]["node_id"], COVERED);
+    assert!(server.assigned(COVERED).await);
+    assert_eq!(
+        server.audit().await,
+        [(
+            "mcp".into(),
+            "key".into(),
+            "owner".into(),
+            PUBLISH_MARK.into(),
+            COVERED.to_string(),
+            "complete".into()
+        )]
+    );
+}
+
+/// D410: update writes are ordinary admin actions. A browser whose last tap is older than the
+/// 15-minute admin window is refused every one of them, a plain check included, and each refusal
+/// is recorded.
+#[tokio::test]
+async fn a_browser_outside_the_admin_window_is_refused_every_update_write() {
+    let server = server().await;
+    let stale = server.session("owner", 901).await;
+    let writes = [
+        ("release.update.check", json!({})),
+        ("release.update.apply", json!({})),
+        ("release.update.rollback", json!({})),
+        ("release.update.cancel", json!({})),
+        ("release.update.settings", json!({"quiet_minutes": 9})),
+        (PUBLISH_MARK, json!({"node": COVERED.to_string()})),
+    ];
+    for (action, input) in &writes {
+        let (ok, body) = server.web(&stale, action, input.clone()).await;
+        assert!(!ok, "{action} ran without the admin window: {body}");
+    }
+    assert!(!server.assigned(COVERED).await);
+    let audit = server.audit().await;
+    assert_eq!(audit.len(), writes.len(), "{audit:?}");
+    for ((action, _), row) in writes.iter().zip(&audit) {
+        assert_eq!(
+            (row.0.as_str(), row.3.as_str(), row.5.as_str()),
+            ("web", *action, "denied")
+        );
+    }
+    // Reads stay open to a live session.
+    let (ok, body) = server.web(&stale, "release.update.status", json!({})).await;
+    assert!(ok, "{body}");
+}
+
+/// D29/D410: a Mesh member whose role holds `mesh.manage_nodes` for one tag marks the node under
+/// that tag from the web and with a key, sees only covered nodes, and is refused every other node
+/// and every release action.
+#[tokio::test]
+async fn a_mesh_role_covers_only_its_tagged_nodes() {
+    let server = server().await;
+    server.mesh_role("member", Some("web")).await;
+    let browser = server.session("member", 0).await;
+    let key = server
+        .key("member", &["mesh:read", "mesh:write", "settings:write"])
+        .await;
+    let covered = json!({"node": COVERED.to_string()});
+    let uncovered = json!({"node": UNCOVERED.to_string()});
+    let (ok, body) = server.web(&browser, PUBLISH_MARK, covered.clone()).await;
+    assert!(ok, "{body}");
+    let (ok, _) = server.web(&browser, PUBLISH_MARK, uncovered.clone()).await;
+    assert!(!ok);
+    let (status, body) = server
+        .http(&key, None, PUBLISH_MARK, uncovered.clone())
+        .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert!(!server.assigned(UNCOVERED).await);
+    // The owner marks the other node; the member's list still names only the covered one.
+    let owner = server.session("owner", 0).await;
+    let (ok, body) = server.web(&owner, PUBLISH_MARK, uncovered).await;
+    assert!(ok, "{body}");
+    let (status, body) = server.http(&key, None, PUBLISH_LIST, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: Vec<i64> = body["publish_nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .filter_map(|node| node["node_id"].as_i64())
+        .collect();
+    assert_eq!(listed, [COVERED]);
+    let (status, _) = server
+        .http(
+            &key,
+            None,
+            "release.update.settings",
+            json!({"quiet_minutes": 9}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// The web canvas receives the whole bounded history (30 entries), as the local command does.
+#[tokio::test]
+async fn a_full_update_history_reaches_the_browser() {
+    let server = server().await;
+    let updates = server.data.join("updates");
+    std::fs::create_dir_all(&updates).expect("update folder");
+    let entries: Vec<Value> = (0..30)
+        .map(|at| {
+            json!({"at": 1_764_000_000 + at, "kind": "rolled_back",
+                "version": "edge-20261101T000000Z",
+                "detail": "the new release did not pass its health check within two minutes, so the previous release was restored together with its database copy"})
+        })
+        .collect();
+    std::fs::write(
+        updates.join("history.json"),
+        serde_json::to_vec(&entries).expect("history"),
+    )
+    .expect("history file");
+    let session = server.session("owner", 0).await;
+    let (ok, body) = server
+        .web(&session, "release.update.history", json!({}))
+        .await;
+    assert!(ok, "{body}");
+    assert_eq!(body["entries"].as_array().map(Vec::len), Some(30));
+}
+
+/// D371: the new scopes can be requested at sign-in, where a passkey tap approves them.
+#[tokio::test]
+async fn sign_in_offers_the_settings_and_mesh_scopes() {
+    let server = server().await;
+    let auth = crate::auth::Auth::new(server.pool.clone(), "localhost", ORIGIN)
+        .await
+        .expect("auth");
+    for scope in ["settings:read", "settings:write", "mesh:read", "mesh:write"] {
+        auth.device_start(
+            "cli",
+            vec![scope.to_owned()],
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            now(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{scope}: {error}"));
+    }
+}
+
+// ---- the same call on all five surfaces ------------------------------------------------------
+
+/// The five surfaces, with the audit's word for each.
+const SURFACES: [&str; 5] = ["local", "cli", "api", "web", "mcp"];
+
+/// What a person holds for each surface: a session for the web and a key for the bearer ones.
+/// The local operator needs neither.
+struct Held {
+    session: String,
+    key: String,
+}
+
+impl Server {
+    /// A fresh session and a key with every governed scope for `user`.
+    async fn held(&self, user: &str) -> Held {
+        Held {
+            session: self.session(user, 0).await,
+            key: self
+                .key(
+                    user,
+                    &["settings:read", "settings:write", "mesh:read", "mesh:write"],
+                )
+                .await,
+        }
+    }
+
+    /// Run one action on `surface`: the answer, or the refusal sentence.
+    async fn run(
+        &self,
+        surface: &str,
+        held: &Held,
+        action: &str,
+        input: Value,
+    ) -> Result<Value, String> {
+        use crate::release_control::{CallError, call};
+        let refused = |body: Value| body["error"].as_str().unwrap_or("?").to_owned();
+        match surface {
+            "local" => call(&self.data, action, &input)
+                .await
+                .map_err(|error| match error {
+                    CallError::Refused(reason) => reason,
+                    other => format!("{other:?}"),
+                }),
+            "web" => {
+                let (ok, body) = self.web(&held.session, action, input).await;
+                if ok { Ok(body) } else { Err(refused(body)) }
+            }
+            client => {
+                let header = (client != "api").then_some(client);
+                let (status, body) = self.http(&held.key, header, action, input).await;
+                if status == StatusCode::OK {
+                    Ok(body)
+                } else {
+                    Err(refused(body))
+                }
+            }
+        }
+    }
+
+    /// The changes recorded for `surface`: `(action, target, state, result)`, oldest first.
+    async fn changes(&self, surface: &str) -> Vec<(String, String, String, String)> {
+        sqlx::query_as("SELECT action_id,COALESCE(target_id,''),state,result FROM action_audit WHERE surface=? AND minute IS NULL ORDER BY id")
+            .bind(surface)
+            .fetch_all(&self.pool)
+            .await
+            .expect("changes")
+    }
+
+    /// How many calls of `action` from `surface` the counted entries hold in `state`.
+    async fn counted(&self, surface: &str, action: &str, state: &str) -> i64 {
+        sqlx::query_scalar("SELECT COALESCE(SUM(calls),0) FROM action_audit WHERE surface=? AND action_id=? AND state=? AND minute IS NOT NULL")
+            .bind(surface)
+            .bind(action)
+            .bind(state)
+            .fetch_one(&self.pool)
+            .await
+            .expect("counted")
+    }
+}
+
+/// The parts of an update state that a caller acts on.
+fn settled(state: &Value) -> Value {
+    json!({
+        "current": state["current"], "channel": state["channel"], "staged": state["staged"],
+        "hold": state["hold"], "automatic": state["automatic"],
+        "quiet_minutes": state["quiet_minutes"], "rollback": state["rollback"],
+    })
+}
+
+/// One audit row as [`Server::changes`] reads it.
+fn row(action: &str, target: &str, state: &str, result: &str) -> (String, String, String, String) {
+    (action.into(), target.into(), state.into(), result.into())
+}
+
+/// The seven update actions: the same authorised calls have the same effect from the local
+/// command, a remote command, the HTTP API, the web canvas and MCP, and each call is on record
+/// once with its surface, target and outcome.
+#[tokio::test]
+async fn the_update_actions_have_the_same_effect_on_all_five_surfaces() {
+    let server = server().await;
+    let mut seen = Vec::new();
+    for surface in SURFACES {
+        let held = server.held("owner").await;
+        let before = server.channel.applied.seen().len();
+        let go = |action: &'static str, input: Value| server.run(surface, &held, action, input);
+        let status = go("release.update.status", json!({})).await.unwrap();
+        let checked = go("release.update.check", json!({"version": OLDER}))
+            .await
+            .unwrap();
+        let set = go(
+            "release.update.settings",
+            json!({"automatic": false, "quiet_minutes": 7}),
+        )
+        .await
+        .unwrap();
+        let staged = go("release.update.status", json!({})).await.unwrap();
+        let wrong = go("release.update.apply", json!({"version": NEWER}))
+            .await
+            .unwrap_err();
+        let applied = go("release.update.apply", json!({"version": OLDER}))
+            .await
+            .unwrap();
+        let back = go("release.update.rollback", json!({})).await.unwrap();
+        let cancelled = go("release.update.cancel", json!({})).await.unwrap();
+        let history = go("release.update.history", json!({})).await.unwrap();
+        let restored = go(
+            "release.update.settings",
+            json!({"automatic": true, "quiet_minutes": 5}),
+        )
+        .await
+        .unwrap();
+        seen.push(json!({
+            "status": [status["current"], status["channel"]],
+            "check": [checked["outcome"], checked["version"], settled(&checked["state"])],
+            "set": settled(&set),
+            "staged": settled(&staged),
+            "wrong": wrong,
+            "apply": applied,
+            "rollback": back,
+            "cancel": settled(&cancelled),
+            "history": [history["entries"][0]["kind"], history["entries"][0]["version"]],
+            "restored": settled(&restored),
+        }));
+        assert_eq!(
+            server.channel.applied.seen()[before..],
+            [OLDER.to_owned(), "rollback".to_owned()],
+            "{surface}"
+        );
+        assert_eq!(
+            server.changes(surface).await,
+            [
+                row("release.update.check", OLDER, "complete", ""),
+                row("release.update.settings", "", "complete", ""),
+                row(
+                    "release.update.apply",
+                    NEWER,
+                    "failed",
+                    "a different release is staged"
+                ),
+                row("release.update.apply", OLDER, "complete", ""),
+                row("release.update.rollback", OLDER, "complete", ""),
+                row("release.update.cancel", "", "complete", ""),
+                row("release.update.settings", "", "complete", ""),
+            ],
+            "{surface}"
+        );
+        for (action, calls) in [("release.update.status", 2), ("release.update.history", 1)] {
+            assert_eq!(
+                server.counted(surface, action, "complete").await,
+                calls,
+                "{surface} {action}"
+            );
+        }
+    }
+    assert_eq!(seen[0]["check"][0], "staged");
+    assert_eq!(seen[0]["set"]["automatic"], false);
+    assert_eq!(seen[0]["wrong"], "a different release is staged");
+    for (surface, answers) in SURFACES.iter().zip(&seen) {
+        assert_eq!(answers, &seen[0], "{surface} differs from {}", SURFACES[0]);
+    }
+}
+
+/// Publish node mark, unmark and list: the same effect on all five surfaces, the same refusals for
+/// an ineligible and an unknown node, one action entry per call and one mesh ledger entry per
+/// change, each naming the surface. Retiring a node's host or removing the node ends its
+/// assignment, and every surface then answers that there is no such node.
+#[tokio::test]
+async fn the_publish_assignment_has_the_same_effect_on_all_five_surfaces() {
+    let server = server().await;
+    // A rootless host is not eligible.
+    let rootless = uuid::Uuid::from_u128(900);
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootless',1000,1)")
+        .bind(rootless.as_bytes().as_slice())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO mesh_nodes(id,name,public_key,dataplane_host) VALUES(103,'node-103',zeroblob(32),?)")
+        .bind(rootless.to_string())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    for surface in SURFACES {
+        let held = server.held("owner").await;
+        let go = |action: &'static str, input: Value| server.run(surface, &held, action, input);
+        let covered = json!({"node": format!("node-{COVERED}")});
+        let marked = go(PUBLISH_MARK, covered.clone()).await.unwrap();
+        assert_eq!(
+            (&marked["publish_node"]["node_id"], &marked["changed"]),
+            (&json!(COVERED), &json!(true)),
+            "{surface}"
+        );
+        assert!(server.assigned(COVERED).await);
+        let listed = go(PUBLISH_LIST, json!({})).await.unwrap();
+        assert_eq!(listed["publish_nodes"][0]["node_id"], COVERED, "{surface}");
+        let again = go(PUBLISH_MARK, covered.clone()).await.unwrap();
+        assert_eq!(again["changed"], false);
+        let cleared = go(PUBLISH_UNMARK, covered.clone()).await.unwrap();
+        assert_eq!(cleared["assigned"], false);
+        assert!(!server.assigned(COVERED).await);
+        let listed = go(PUBLISH_LIST, json!({})).await.unwrap();
+        assert_eq!(listed["publish_nodes"], json!([]), "{surface}");
+        for (node, refusal) in [
+            ("node-103", "publish node ineligible"),
+            ("nowhere", "not found"),
+        ] {
+            assert_eq!(
+                go(PUBLISH_MARK, json!({"node": node})).await.unwrap_err(),
+                refusal,
+                "{surface} {node}"
+            );
+        }
+        let id = COVERED.to_string();
+        assert_eq!(
+            server.changes(surface).await,
+            [
+                row(PUBLISH_MARK, &id, "complete", ""),
+                row(PUBLISH_MARK, &id, "complete", ""),
+                row(PUBLISH_UNMARK, &id, "complete", ""),
+                row(PUBLISH_MARK, "103", "failed", "publish node ineligible"),
+                row(PUBLISH_MARK, "nowhere", "failed", "not found"),
+            ],
+            "{surface}"
+        );
+        assert_eq!(server.counted(surface, PUBLISH_LIST, "complete").await, 2);
+        let ledger: Vec<(String, String)> = sqlx::query_as("SELECT action,user_id FROM mesh_audit WHERE json_extract(detail_json,'$.via')=? ORDER BY revision")
+            .bind(surface)
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            ledger,
+            [
+                (PUBLISH_MARK.to_owned(), "owner".to_owned()),
+                (PUBLISH_UNMARK.to_owned(), "owner".to_owned()),
+            ],
+            "{surface}"
+        );
+    }
+    // Two assigned nodes leave: one by retiring its host, which removes the node in the same
+    // transaction (#173), one by removing the node row.
+    let held = server.held("owner").await;
+    for node in ["node-101", "node-102"] {
+        server
+            .run("web", &held, PUBLISH_MARK, json!({ "node": node }))
+            .await
+            .unwrap();
+    }
+    let before = server
+        .run("web", &held, PUBLISH_LIST, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(before["publish_nodes"].as_array().map(Vec::len), Some(2));
+    sqlx::query("UPDATE remote_hosts SET revoked_at=2 WHERE id=?")
+        .bind(uuid::Uuid::from_u128(101).as_bytes().as_slice())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM mesh_nodes WHERE id=102")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    for surface in SURFACES {
+        let held = server.held("owner").await;
+        for node in ["node-101", "node-102"] {
+            for action in [PUBLISH_MARK, PUBLISH_UNMARK] {
+                assert_eq!(
+                    server
+                        .run(surface, &held, action, json!({ "node": node }))
+                        .await
+                        .unwrap_err(),
+                    "not found",
+                    "{surface} {action} {node}"
+                );
+            }
+        }
+        let listed = server
+            .run(surface, &held, PUBLISH_LIST, json!({}))
+            .await
+            .unwrap();
+        assert_eq!(listed["publish_nodes"], json!([]), "{surface}");
+    }
+}
+
+/// Every remote surface refuses, with a record, a person without the grant, a second person's key
+/// or session, a revoked grant, a key without the scope, an expired key and a revoked key. None of
+/// them changes anything.
+#[tokio::test]
+async fn a_missing_or_ended_authority_is_refused_and_recorded_on_every_remote_surface() {
+    let server = server().await;
+    let attempts = [
+        ("release.update.status", json!({})),
+        ("release.update.settings", json!({"automatic": false})),
+        (PUBLISH_MARK, json!({"node": COVERED.to_string()})),
+    ];
+    let denied = || async {
+        let calls: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(calls),0) FROM action_audit WHERE state='denied'",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+        calls
+    };
+    // A member without a role, and a second person: neither holds a grant.
+    for user in ["member", "other"] {
+        let held = server.held(user).await;
+        for surface in &SURFACES[1..] {
+            for (action, input) in &attempts {
+                let before = denied().await;
+                let refusal = server
+                    .run(surface, &held, action, input.clone())
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(refusal.as_str(), "not permitted" | "forbidden"),
+                    "{user} {surface} {action}: {refusal}"
+                );
+                assert_eq!(denied().await, before + 1, "{user} {surface} {action}");
+            }
+        }
+    }
+    // A revoked grant: the member's role covers the node until it is taken away.
+    server.mesh_role("member", Some("web")).await;
+    let member = server.held("member").await;
+    for surface in &SURFACES[1..] {
+        let covered = json!({"node": COVERED.to_string()});
+        server
+            .run(surface, &member, PUBLISH_MARK, covered.clone())
+            .await
+            .unwrap();
+        server
+            .run(surface, &member, PUBLISH_UNMARK, covered)
+            .await
+            .unwrap();
+    }
+    sqlx::query("DELETE FROM mesh_user_roles")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    // Keys that cannot: no scope, expired, revoked.
+    let read_only = server.key("owner", &["settings:read", "mesh:read"]).await;
+    let expired = server.key("owner", &["settings:write", "mesh:write"]).await;
+    let revoked = server.key("owner", &["settings:write", "mesh:write"]).await;
+    sqlx::query("UPDATE api_keys SET expires_at=? WHERE token_hash=?")
+        .bind(now() - 1)
+        .bind(crate::auth::hash(&expired))
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE api_keys SET dead=1 WHERE token_hash=?")
+        .bind(crate::auth::hash(&revoked))
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    for surface in ["cli", "api", "mcp"] {
+        for (action, input) in &attempts[1..] {
+            assert!(
+                server
+                    .run(surface, &member, action, input.clone())
+                    .await
+                    .is_err(),
+                "a revoked grant: {surface} {action}"
+            );
+            for key in [&read_only, &expired, &revoked] {
+                let before = denied().await;
+                let header = (surface != "api").then_some(surface);
+                let (status, body) = server.http(key, header, action, input.clone()).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{surface} {action} {body}");
+                assert_eq!(denied().await, before + 1, "{surface} {action}");
+            }
+        }
+    }
+    assert!(!server.assigned(COVERED).await);
+    assert_eq!(server.channel.applied.seen(), Vec::<String>::new());
+    let automatic = server
+        .run("local", &member, "release.update.status", json!({}))
+        .await
+        .unwrap()["automatic"]
+        .clone();
+    assert_eq!(automatic, true);
+}
+
+/// A release that changed between the check one surface saw and the apply it asks for is refused,
+/// whichever surface staged the other one.
+#[tokio::test]
+async fn a_changed_staged_release_is_not_applied() {
+    let server = server().await;
+    let held = server.held("owner").await;
+    server
+        .run(
+            "cli",
+            &held,
+            "release.update.check",
+            json!({"version": OLDER}),
+        )
+        .await
+        .unwrap();
+    server
+        .run(
+            "web",
+            &held,
+            "release.update.check",
+            json!({"version": NEWER}),
+        )
+        .await
+        .unwrap();
+    for surface in SURFACES {
+        let held = server.held("owner").await;
+        assert_eq!(
+            server
+                .run(
+                    surface,
+                    &held,
+                    "release.update.apply",
+                    json!({"version": OLDER})
+                )
+                .await
+                .unwrap_err(),
+            "a different release is staged",
+            "{surface}"
+        );
+    }
+    assert_eq!(server.channel.applied.seen(), Vec::<String>::new());
+}
+
+/// A key revoked while its check downloads stages nothing, and a key revoked while apply
+/// re-verifies switches nothing (D318: the check is asked again at the commit points).
+#[tokio::test]
+async fn authority_that_ends_during_slow_work_changes_nothing() {
+    let server = Arc::new(server().await);
+    let revoke = |key: String| {
+        let pool = server.pool.clone();
+        async move {
+            sqlx::query("UPDATE api_keys SET dead=1 WHERE token_hash=?")
+                .bind(crate::auth::hash(&key))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    let slow = |key: String, action: &'static str, input: Value| {
+        let server = server.clone();
+        tokio::spawn(async move { server.http(&key, Some("cli"), action, input).await })
+    };
+    let wait = || async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            server.channel.hold.reached.notified(),
+        )
+        .await
+        .expect("the download started");
+    };
+
+    // The image download of an explicit check.
+    let key = server.key("owner", &["settings:write"]).await;
+    *server.channel.hold.armed.lock().unwrap() = Some(format!("{NEWER}/{SERVER_IMAGE}"));
+    let check = slow(
+        key.clone(),
+        "release.update.check",
+        json!({"version": NEWER}),
+    );
+    wait().await;
+    revoke(key).await;
+    server.channel.hold.go.notify_one();
+    let (status, body) = check.await.unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let owner = server.held("owner").await;
+    let state = server
+        .run("local", &owner, "release.update.status", json!({}))
+        .await
+        .unwrap();
+    assert!(state["staged"].is_null(), "{state}");
+
+    // The channel read of apply's re-verification.
+    server
+        .run("local", &owner, "release.update.check", json!({}))
+        .await
+        .unwrap();
+    let key = server.key("owner", &["settings:write"]).await;
+    *server.channel.hold.armed.lock().unwrap() = Some("channels/edge.json".to_owned());
+    let apply = slow(key.clone(), "release.update.apply", json!({}));
+    wait().await;
+    revoke(key).await;
+    server.channel.hold.go.notify_one();
+    let (status, body) = apply.await.unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(server.channel.applied.seen(), Vec::<String>::new());
+    let outcomes: Vec<(String, String)> =
+        sqlx::query_as("SELECT action_id,state FROM action_audit WHERE actor='key' ORDER BY id")
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        outcomes,
+        [
+            ("release.update.check".to_owned(), "denied".to_owned()),
+            ("release.update.apply".to_owned(), "denied".to_owned()),
+        ]
+    );
+}

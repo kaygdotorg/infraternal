@@ -183,6 +183,46 @@ pub fn release_service(pool: sqlx::SqlitePool, state: &Path) -> ReleaseService {
     }
 }
 
+/// Release services that tests put in place of the production one, by data folder, so the whole
+/// server (browser socket, bearer API and control socket) runs against a throwaway signed channel
+/// and a recording applier.
+#[cfg(test)]
+pub(crate) mod test_services {
+    use infraternal_plugin_release::{latest::ReleaseEngine, service::ReleaseService};
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+    };
+
+    /// One entry per data folder a test serves.
+    static SERVICES: Mutex<Vec<(PathBuf, ReleaseService)>> = Mutex::new(Vec::new());
+
+    /// Use `service` for the server whose data folder is `state`.
+    pub(crate) fn install(state: &Path, service: ReleaseService) {
+        let state = state.canonicalize().expect("test data folder");
+        SERVICES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((state, service));
+    }
+
+    /// The service a test installed for `state`.
+    pub(super) fn installed(state: &Path) -> Option<ReleaseService> {
+        let state = state.canonicalize().ok()?;
+        SERVICES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(folder, _)| *folder == state)
+            .map(|(_, service)| service.clone())
+    }
+
+    /// The server's downloader and verifier, trusting only the fixture keys in `trust`.
+    pub(crate) fn engine(trust: String) -> Arc<dyn ReleaseEngine> {
+        Arc::new(super::Engine { trust: Some(trust) })
+    }
+}
+
 /// Build the release plugin for the server whose database is `pool`.
 ///
 /// The state folder is the database file's folder (in-memory fixtures get a path that does not
@@ -205,6 +245,8 @@ pub(crate) async fn plugin(
             Path::to_owned,
         );
     let service = release_service(pool.clone(), &state);
+    #[cfg(test)]
+    let service = test_services::installed(&state).unwrap_or(service);
     // The private control socket runs `infraternal server update` through this same service (D400).
     if !filename.is_empty() {
         let local = crate::release_control::LocalRelease::new(pool, service.clone());
