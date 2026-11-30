@@ -13,7 +13,8 @@
 /// 64 KiB (16 MiB for kind 101); outgoing ones to 64 KiB (4 MiB for video).
 ///
 /// At launch the file also runs command-line modes before anything else is set up:
-/// `--check-permissions` prints the privacy state and exits, `--launch-pid-file` (see
+/// `--check-permissions` prints the privacy state and exits, `--request-permission NAME`
+/// asks macOS for one grant first, `--launch-pid-file` (see
 /// `recordLaunchPIDIfRequested`), and, in the test build only, `--capture-still ID PID PATH.png`,
 /// which saves a screenshot of one window under this app's own permissions. Other flags:
 /// `--socket` (required outside the test build), `--peer-pid`, `--surface-capture`, `--encoder`,
@@ -41,6 +42,20 @@ do { try recordLaunchPIDIfRequested() }
 catch {
     FileHandle.standardError.write(Data("Desktop launch identity unavailable.\n".utf8))
     exit(1)
+}
+
+// A person's own request from the Mac app (D238, #580): show macOS's prompt for one
+// grant under this app's identity, answer with the state, and exit. Nothing is granted
+// without the person, and nothing is captured or posted.
+if let index = CommandLine.arguments.firstIndex(of: "--request-permission") {
+    switch CommandLine.arguments.dropFirst(index + 1).first.flatMap(DesktopPermission.init(rawValue:)) {
+    case .screenRecording: _ = CGRequestScreenCaptureAccess()
+    case .accessibility: requestAccessibilityPermission()
+    case nil: exit(2)
+    }
+    do { FileHandle.standardOutput.write(try permissionJSON() + Data([10])) }
+    catch { exit(1) }
+    exit(0)
 }
 
 // Diagnostic mode shares production attribution and exits before AppKit state,

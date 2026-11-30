@@ -1393,9 +1393,10 @@ impl<H: HostNet> RuntimeState<H> {
             .get(&key)
             .is_some_and(|counters| counters.handshake_secs != 0);
         if has_session {
-            self.set_endpoint(key, endpoint).await?;
+            self.set_endpoint(key, endpoint, true).await?;
         } else {
-            let mut peers = peer_for_policy(&policy, H::side_socket())?;
+            // The endpoint-less responder will learn the main-port-only relay shim.
+            let mut peers = peer_for_policy(&policy, false)?;
             if let Some(active) = peers
                 .iter_mut()
                 .find(|peer| peer.public_key.as_bytes() == &key.0)
@@ -1421,7 +1422,7 @@ impl<H: HostNet> RuntimeState<H> {
     /// Reports a stopped device, unknown peer, or rejected endpoint update.
     #[cfg(feature = "relay")]
     async fn force_handshake(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
-        self.set_endpoint(key, endpoint).await?;
+        self.set_endpoint(key, endpoint, true).await?;
         self.walks.abandon(key);
         self.relayed.insert(key, endpoint);
         self.initiate(key)
@@ -1885,7 +1886,7 @@ mod relay_tests {
         }
 
         fn side_socket() -> bool {
-            false
+            true
         }
 
         fn route_addresses(config: &Config) -> BTreeSet<IpAddr> {
@@ -2046,7 +2047,7 @@ mod relay_tests {
         .unwrap();
         let admission = Arc::clone(&factory.admission);
         let udp = factory.send.clone();
-        let peers = peers_for_config(&config, false).unwrap();
+        let peers = peers_for_config(&config, TestHost::side_socket()).unwrap();
         let keys = installed_keys(&peers);
         admission.write().await.install(keys, &peers);
         let (tx, rx) = TestHost::packet_pair(&utun).expect("packet pair");
@@ -2054,7 +2055,7 @@ mod relay_tests {
             .with_udp(factory)
             .with_private_key(secret)
             .with_listen_port(port)
-            .with_side_socket(false)
+            .with_side_socket(TestHost::side_socket())
             .with_ip_pair(tx, rx)
             .with_peers(peers)
             .build()
@@ -2087,6 +2088,171 @@ mod relay_tests {
             #[cfg(feature = "mesh-dns")]
             dns_integration: (),
         }
+    }
+
+    /// Make a valid IPv4 UDP frame for the fixture utun. The sizes exercise both send lanes.
+    fn relay_test_frame(size: u16) -> Vec<u8> {
+        let mut frame = vec![0; usize::from(size) + 4];
+        frame[..4].copy_from_slice(&2_u32.to_be_bytes());
+        let packet = &mut frame[4..];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&size.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[10, 254, 0, 1]);
+        packet[16..20].copy_from_slice(&[10, 254, 0, 2]);
+        packet[20..22].copy_from_slice(&40_000_u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&8_000_u16.to_be_bytes());
+        packet[24..26].copy_from_slice(&(size - 20).to_be_bytes());
+        frame
+    }
+
+    /// The connected relay shim takes only the main port. A small packet after bulk must
+    /// reach it immediately, even for a peer that negotiated the side socket on direct paths.
+    #[tokio::test]
+    async fn relay_shim_receives_each_bulk_and_reply_pair_in_order() {
+        use gotatun::{
+            noise::{Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter},
+            packet::Packet,
+        };
+        use std::time::Duration;
+        use tokio::net::{UdpSocket, UnixDatagram as AsyncUnixDatagram};
+
+        let peer_key = key(7);
+        let peer = Peer {
+            key: peer_key,
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 2),
+                ipv6: "fd01::2".parse().unwrap(),
+            },
+            endpoint: None,
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: true,
+        };
+        let mut state = start_runtime(test_config(peer, 1, Some("epoch-1"))).await;
+        let shim = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        shim.connect((Ipv4Addr::LOCALHOST, state.port))
+            .await
+            .unwrap();
+        state
+            .prepare_handshake(peer_key, shim.local_addr().unwrap())
+            .await
+            .unwrap();
+        let secret = StaticSecret::from([7; 32]);
+        let public = X25519PublicKey::from(&secret);
+        let mut remote = Tunn::new(
+            secret,
+            X25519PublicKey::from(&StaticSecret::from([99; 32])),
+            None,
+            None,
+            IndexTable::from_os_rng(),
+            Arc::new(RateLimiter::new(&public, 100)),
+        );
+        let init = remote
+            .format_handshake_initiation(false)
+            .unwrap()
+            .into_bytes();
+        shim.send(init.as_ref()).await.unwrap();
+        let mut received = [0; 1500];
+        let size = tokio::time::timeout(Duration::from_secs(2), shim.recv(&mut received))
+            .await
+            .expect("the connected shim receives the handshake")
+            .unwrap();
+        let response = Packet::from_bytes(bytes::BytesMut::from(&received[..size]))
+            .try_into_wg()
+            .unwrap();
+        let TunnResult::WriteToNetwork(finish) = remote.handle_incoming_packet(response) else {
+            panic!("the fixture must complete its WireGuard session");
+        };
+        shim.send(Packet::from(finish).into_bytes().as_ref())
+            .await
+            .unwrap();
+
+        let tunnel = state.utun.as_ref().unwrap();
+        let input =
+            AsyncUnixDatagram::from_std(UnixDatagram::from(tunnel._peer.try_clone().unwrap()))
+                .unwrap();
+        let bulk = relay_test_frame(304);
+        let reply = relay_test_frame(80);
+        for pair in 0..1_000 {
+            input.send(&bulk).await.unwrap();
+            let size = tokio::time::timeout(Duration::from_secs(1), shim.recv(&mut received))
+                .await
+                .expect("the large packet reaches the relay shim")
+                .unwrap();
+            assert_eq!(size, 336, "pair {pair} arrives with the large packet first");
+            let first = u64::from_le_bytes(received[8..16].try_into().unwrap());
+            // sleep: Exercise the original one-millisecond gap between the header and body.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            input.send(&reply).await.unwrap();
+            let size = tokio::time::timeout(Duration::from_secs(1), shim.recv(&mut received))
+                .await
+                .expect("the small packet reaches the same shim without a retransmit")
+                .unwrap();
+            assert_eq!(
+                size, 112,
+                "pair {pair} arrives with the small packet second"
+            );
+            let second = u64::from_le_bytes(received[8..16].try_into().unwrap());
+            assert_eq!(
+                second,
+                first + 1,
+                "the relay receives both counters in order"
+            );
+        }
+        state.restore_peer(peer_key).await.unwrap();
+        let restored = state
+            .device
+            .as_ref()
+            .unwrap()
+            .read(async |reader| reader.peers().await)
+            .await;
+        assert_eq!(
+            restored[0].peer.side_port,
+            Some(true),
+            "restoring the direct peer restores its negotiated side socket"
+        );
+        state.stop().await.unwrap();
+    }
+
+    /// A passive direct peer has no endpoint yet, but a fresh snapshot must retain its
+    /// negotiated side socket. Only the relay handshake callbacks suppress that setting.
+    #[tokio::test]
+    async fn passive_direct_peer_keeps_its_negotiated_side_socket() {
+        let peer = Peer {
+            key: key(8),
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 2),
+                ipv6: "fd01::2".parse().unwrap(),
+            },
+            endpoint: None,
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: true,
+        };
+        let mut state = start_runtime(test_config(peer.clone(), 1, Some("epoch-1"))).await;
+        let mut changed = peer;
+        changed.ipv4_only = true;
+        let next = test_config(changed, 2, Some("epoch-1"));
+        let budgets = TestHost::probe_paths(Some(&next));
+        let before = state.engine_addresses(&next).await;
+        state.apply(next, budgets, &before).await.unwrap();
+
+        assert!(state.relayed.is_empty());
+        let peers = state
+            .device
+            .as_ref()
+            .unwrap()
+            .read(async |reader| reader.peers().await)
+            .await;
+        assert_eq!(peers[0].peer.endpoint, None);
+        assert_eq!(peers[0].peer.side_port, Some(true));
+        state.stop().await.unwrap();
     }
 
     /// Key overlap (`previous_active == true`) routes relay operations to `active_peer_key`

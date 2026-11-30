@@ -430,8 +430,35 @@ pub fn installed_companion_executable(helper: &Path) -> io::Result<PathBuf> {
 /// telling which macOS privacy permissions are granted.
 ///
 /// # Errors
-/// Returns an error if `LaunchServices` fails, the companion exits, or its privacy state is invalid.
+/// Returns an error if `LaunchServices` fails or takes longer than 15 seconds, the
+/// companion exits, or its privacy state is invalid.
 pub fn check_permissions(executable: &Path) -> io::Result<Vec<u8>> {
+    permission_run(executable, &["--check-permissions"])
+}
+
+#[cfg(target_os = "macos")]
+/// Asks macOS to show its prompt for `permission` (`screen_recording` or
+/// `accessibility`) from the capture app's own identity, then returns the same answer
+/// as [`check_permissions`]. A person starts this from the app they are using; macOS
+/// still grants nothing without them.
+///
+/// # Errors
+/// Refuses another permission name, and fails as [`check_permissions`] does.
+pub fn request_permission(executable: &Path, permission: &str) -> io::Result<Vec<u8>> {
+    if !matches!(permission, "screen_recording" | "accessibility") {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    permission_run(executable, &["--request-permission", permission])
+}
+
+/// How long one permission question may take. The capture app answers at once, so
+/// this only ends a launch that macOS keeps from finishing.
+#[cfg(target_os = "macos")]
+const PERMISSION_WAIT: Duration = Duration::from_secs(15);
+
+#[cfg(target_os = "macos")]
+/// One run of the companion that ends with its two-boolean permission answer.
+fn permission_run(executable: &Path, arguments: &[&str]) -> io::Result<Vec<u8>> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -443,17 +470,20 @@ pub fn check_permissions(executable: &Path) -> io::Result<Vec<u8>> {
         .create_new(true)
         .mode(0o600)
         .open(&output_path)?;
-    let status = Command::new("/usr/bin/open")
+    let mut launcher = Command::new("/usr/bin/open")
         .args(["-n", "-W", "-g", "--stdin", "/dev/null", "--stdout"])
         .arg(&output_path)
         .args(["--stderr", "/dev/null"])
         .arg(&bundle)
         .arg("--args")
-        .arg("--check-permissions")
+        .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()?;
+        .spawn()?;
+    // `open -W` waits as long as the app runs, and a stalled launch never ends.
+    // Only the waiter is stopped here: it is the one process this call owns.
+    let status = wait_bounded(&mut launcher, PERMISSION_WAIT)?;
     if !status.success() {
         return Err(io::Error::other(
             "LaunchServices could not check desktop companion permissions.",
@@ -1280,6 +1310,29 @@ impl Drop for Native {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+/// Waits at most `limit` for `launcher` to end and returns its status. One that
+/// does not end in time is killed and reaped, and the error is
+/// [`io::ErrorKind::TimedOut`].
+fn wait_bounded(launcher: &mut Child, limit: Duration) -> io::Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = launcher.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = launcher.kill();
+            launcher.wait()?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "The capture app did not answer the permission check in time.",
+            ));
+        }
+        // sleep: a child process has no other bounded wait here.
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Waits up to 3 seconds for a plain child to exit, then kills it, and reaps it.
 /// Returns whether reaping succeeded.
 fn retire_child(mut child: Child) -> bool {
@@ -1528,6 +1581,34 @@ mod launch_tests {
             completed && companion_retired,
             "Native::drop must retire a stopped companion after its LaunchServices waiter exits"
         );
+    }
+}
+
+#[cfg(test)]
+/// A permission check ends in bounded time, whatever `LaunchServices` does (J1453).
+mod bounded_wait_tests {
+    use super::*;
+
+    /// A launcher that does not end in time is stopped and reaped at the limit.
+    #[test]
+    fn a_launcher_that_never_answers_is_stopped_at_the_limit() {
+        let mut launcher = Command::new("sleep").arg("5").spawn().unwrap();
+        let started = Instant::now();
+        let error = wait_bounded(&mut launcher, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(
+            launcher.try_wait().unwrap().is_some(),
+            "the launcher was left running"
+        );
+    }
+
+    /// A launcher that ends in time gives its own status.
+    #[test]
+    fn a_launcher_that_ends_gives_its_status() {
+        let mut launcher = Command::new("false").spawn().unwrap();
+        let status = wait_bounded(&mut launcher, Duration::from_secs(10)).unwrap();
+        assert!(!status.success());
     }
 }
 

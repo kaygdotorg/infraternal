@@ -2714,6 +2714,10 @@ access (#341 B19).
 261. **Observability, round 2 (owner, 2026-10-12, #193; extends D260).**
      Decided now, built later: logs, metrics and alerting come before
      container and Kubernetes support, which then plug into them.
+     *Amended by the owner on 2026-11-29 (#674):* Docker and Podman work
+     runs in parallel with observability. The container slice provides a
+     stable container identity, an event stream and a per-container vitals
+     hook. Containers plug into the shared logs, metrics and alerts later.
      - **Retention rule:** each machine keeps N days of logs, never more than
        5% of its free disk, whichever limit is reached first; N per kind of
        machine comes from the log-volume research. History the OS already
