@@ -58,7 +58,7 @@ export function renderUpdates(cx: Ctx, pane: HTMLElement, source: UpdatesSource)
   const back = button("Roll back", "secondary");
   actions.append(apply, check, back);
 
-  const settings = el("div", "ui-setting-list");
+  const settings = el("div", "ui-setting-list ui-row-card");
   const refuse = (error: unknown): string => (error instanceof Error ? error.message : "Update action failed. Check your connection and try again.");
   const channel = createSettingRow({
     id: "update-channel", title: "Channel", spec: CHANNEL, value: source.facts().channel,
@@ -78,6 +78,8 @@ export function renderUpdates(cx: Ctx, pane: HTMLElement, source: UpdatesSource)
     explain: "An update installs only after nobody has typed or opened a session for this long.",
     onSave: (v: SettingValue) => source.setQuietMinutes(Number(v)).then(() => undefined, refuse),
   });
+  channel.root.classList.add("ui-list-tint");
+  quiet.root.classList.add("ui-list-tint");
   settings.append(channel.root, quiet.root);
 
   const historyHead = heading("History");
