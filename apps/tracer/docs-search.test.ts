@@ -26,7 +26,7 @@ test("a page is cut at its headings; the opening has no heading and starts with 
 });
 
 test("the list of pages the build adds is navigation, not text", () => {
-  const page = searchPageOf("terminal", "Terminal", "Sessions.", '<p>Real text.</p><h2 id="pages">Pages in this section</h2><ul class="pages"><li><a><strong>Secret title</strong><span>Secret summary</span></a></li></ul>');
+  const page = searchPageOf("terminal", "Console", "Sessions.", '<p>Real text.</p><h2 id="pages">Pages in this section</h2><ul class="pages"><li><a><strong>Secret title</strong><span>Secret summary</span></a></li></ul>');
   expect(JSON.stringify(page)).not.toContain("Secret");
 });
 

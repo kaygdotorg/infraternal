@@ -139,7 +139,7 @@ for (const theme of ["ink", "paper"]) for (const { w, h, touch, dpr } of SIZES) 
         };
       }, section.list);
       expect(gap.heading, `${section.name}: the list follows its heading`).toContain("ui-ts-title");
-      expect(gap.token, `${section.name}: the heading gap token is 8 px at the standard size`).toBeCloseTo(8 * gap.factor, 2);
+      expect(gap.token, `${section.name}: the heading gap token is 12 px at the standard size`).toBeCloseTo(12 * gap.factor, 2);
       expect(Math.abs(gap.padding - gap.token), `${section.name}: heading gap equals the token`).toBeLessThanOrEqual(0.5);
       expect(Math.abs(gap.between), `${section.name}: nothing but the heading's own padding sits between it and its list`).toBeLessThanOrEqual(0.5);
       await page.screenshot({ path: resolve(captures, `${section.name.replace(/ /g, "-").toLowerCase()}-${theme}-${w}x${h}.png`) });
@@ -162,7 +162,7 @@ test("every section heading style in packages/ui uses the one heading padding", 
   }));
   const factor = await uiFactor(page);
   for (const pad of pads) {
-    expect(parseFloat(pad.top), `${pad.cls}: 6 px above (times the UI factor)`).toBeCloseTo(6 * factor, 2);
-    expect(parseFloat(pad.bottom), `${pad.cls}: the shared gap below`).toBeCloseTo(8 * factor, 2);
+    expect(parseFloat(pad.top), `${pad.cls}: 8 px above (times the UI factor)`).toBeCloseTo(8 * factor, 2);
+    expect(parseFloat(pad.bottom), `${pad.cls}: the shared gap below`).toBeCloseTo(12 * factor, 2);
   }
 });
