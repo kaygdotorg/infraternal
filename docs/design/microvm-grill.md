@@ -37,7 +37,7 @@ promising additions on the same performance host.
 
 | Project | Isolation and exposed interfaces | Licence | Maturity, supported hosts and VM state |
 | --- | --- | --- | --- |
-| **crosvm** | Rust VMM. On Linux, it can run virtual devices in separate Minijail processes with seccomp policies. Its device set includes GPU, USB, audio and shared file systems. [Architecture](https://doc.crosvm.dev/book/architecture/overview.html) | BSD-3-Clause. [Licence](https://github.com/google/crosvm/blob/main/LICENSE) | Used by ChromeOS and Android. Linux x86_64 and arm64 are relevant here. Upstream also documents Windows. The snapshot format is experimental and covers a limited device set. We found no documented cross-host live migration or macOS host support. [Project](https://github.com/google/crosvm) · [Snapshots](https://www.crosvm.dev/book/architecture/snapshotting.html) |
+| **crosvm** | Rust VMM. On Linux, it can run virtual devices in separate Minijail processes with seccomp policies. Its device set includes GPU, USB, audio and shared file systems. [Architecture](https://doc.crosvm.dev/book/architecture/overview.html) | BSD-3-Clause. [Licence](https://github.com/google/crosvm/blob/b4a952843aea56f36b1cdccea3cc3b92edc078b8/LICENSE) | Used by ChromeOS and Android. Linux x86_64 and arm64 are relevant here. Upstream also documents Windows. The snapshot format is experimental and covers a limited device set. We found no documented cross-host live migration or macOS host support. [Project](https://github.com/google/crosvm) · [Snapshots](https://www.crosvm.dev/book/architecture/snapshotting.html) |
 | **StratoVirt** | Rust KVM VMM with a QMP API. Its lightweight machine has a smaller device set than its standard boards. [openEuler guide](https://docs.openeuler.org/en/docs/26.09/virtualization/virtulization_platform/stratovirt/vm_management.html) | MulanPSL-2.0. OSI-approved, with notice and patent terms. Review any plan to link or bundle it with AGPL code. [Upstream notice](https://github.com/openeuler-mirror/stratovirt/blob/master/COPYRIGHT) · [Licence text](https://opensource.org/license/MulanPSL-2.0) | openEuler ships it for Linux. It documents file snapshots for its lightweight VM and TCP live migration for the standard Q35 (x86_64) and virt (arm64) boards. We found no documented macOS backend. [openEuler guide](https://docs.openeuler.org/en/docs/26.09/virtualization/virtulization_platform/stratovirt/vm_management.html) |
 | **Dragonball** | Rust VMM built into Kata’s Rust runtime. It uses rust-vmm components and includes both MMIO and PCI device paths. [Dragonball](https://github.com/kata-containers/kata-containers/blob/main/src/dragonball/README.md) | Apache-2.0. [Dragonball licence](https://github.com/kata-containers/kata-containers/blob/main/src/dragonball/README.md#license) | Ships with Kata on Linux x86_64 and arm64. We found no documented standalone snapshot or live migration flow or macOS host backend. [Kata hypervisors](https://github.com/kata-containers/kata-containers/blob/main/docs/design/virtualization.md) |
 | **libkrun** | Rust VMM library with Rust and C APIs. It exposes optional devices including virtio-fs and virtio-gpu. [Project](https://github.com/libkrun/libkrun) | Apache-2.0. [Licence](https://github.com/libkrun/libkrun/blob/main/LICENSE) | The stable 1.x line supports Linux KVM and Apple silicon HVF. The project recommends stable branches for production. A macOS snapshot and restore prototype has an open proposal. We found no documented stable snapshot or cross-host live migration API. [Releases](https://github.com/libkrun/libkrun/releases) · [Snapshot proposal](https://github.com/libkrun/libkrun/issues/748) |
@@ -49,7 +49,7 @@ notices. Firecracker uses both. QEMU as a whole ships under GPLv2. If we use
 QEMU, run it as a separate program and meet its licence terms if we ship it.
 Apple's framework is part of macOS. The infraternal helper would use the
 installed framework. [GNU licence guidance](https://www.gnu.org/licenses/license-compatibility.html) ·
-[Firecracker licence](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/LICENSE) ·
+[Firecracker licence and notices](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/NOTICE) ·
 [QEMU licence](https://github.com/qemu/qemu/blob/v11.1.2/LICENSE) ·
 [Apple framework](https://developer.apple.com/documentation/virtualization)
 
@@ -113,12 +113,13 @@ guest's measured state. Shared I/O memory still needs care.
     [Intel platforms](https://www.intel.com/content/www/us/en/support/articles/000091103/processors.html)
   - **Arm CCA.** Armv9-A implementation with Realm Management Extension
     and Realm Management Monitor firmware. [Arm CCA](https://www.arm.com/architecture/security-features/arm-confidential-compute-architecture)
-- **Do our hosts have it? Checked 2026-11-30: No.**
-  - `infraternal-perf-01-backup01`: AMD Ryzen 7 3700X (nested KVM, `svm` and
-    `sme` only; no `sev_snp`, no `/dev/sev*`).
-  - `infraternal-dev-01-compute01`: Intel Core i9-9900K (nested KVM, `vmx`; no
-    `tdx`, no `/dev/tdx*`).
-  - `infraternal-dev-02-std`: aarch64 VM with no `/dev/kvm` and no Arm CCA.
+- **Host check on 2026-11-30.** The job environments expose no confidential
+  guest support.
+  - `infraternal-perf-01-backup01` exposes an AMD Ryzen 7 3700X, `svm` and
+    `/dev/kvm`. It exposes neither an SNP CPU flag nor an SEV device.
+  - `infraternal-dev-01-compute01` exposes an Intel Core i9-9900K, `vmx` and
+    `/dev/kvm`. It exposes no TDX CPU flag.
+  - `infraternal-dev-02-std` is an arm64 VM without `/dev/kvm`.
 - **Engine readiness.** Cloud Hypervisor v55.0 supports SEV-SNP on KVM and
   removed its earlier TDX support pending a new implementation. Treat TDX
   as a separate future decision. [v55.0 release notes](https://github.com/cloud-hypervisor/cloud-hypervisor/releases/tag/v55.0)
