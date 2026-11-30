@@ -456,7 +456,7 @@ fn progress_line(
 
 /// Format one plain progress line when animation is unavailable.
 fn static_progress_line(label: &str) -> String {
-    format!("-> {label}.")
+    format!("{} {label}.", present::glyph(present::Glyph::Next, false))
 }
 
 impl Drop for Progress {
