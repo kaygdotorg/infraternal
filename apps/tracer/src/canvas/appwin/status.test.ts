@@ -45,13 +45,27 @@ test("a console user change says the person at the machine changed, in one line,
 test("a closed app, a missing permission, an unsupported browser and a failure each name the cause and the next step", () => {
   expect(describe({ kind: "closed" }, ctx).card).toMatchObject({ title: "Editor was closed", action: { id: "close" } });
   const perm = describe({ kind: "permission", what: "Screen Recording" }, ctx);
-  expect(perm.card?.hint).toContain("System Settings, Privacy & Security, Screen Recording");
+  expect(perm.card?.hint).toContain("System Settings, Privacy & Security, Screen & System Audio Recording");
   expect(perm.card?.action?.id).toBe("retry");
   expect(describe({ kind: "unsupported", reason: "decoder" }, ctx).card?.title).toBe("This browser can't show app windows");
   expect(describe({ kind: "failed", reason: "unreachable" }, ctx).card?.title).toBe("studio-mac can't be reached");
   expect(describe({ kind: "failed", reason: "decode" }, ctx).card?.title).toBe("Couldn't decode the video stream");
   expect(describe({ kind: "failed", reason: "refused" }, ctx).card?.title).toBe("Couldn't open Editor");
   expect(describe({ kind: "closed" }, { ...ctx, screen: true }).card?.title).toBe("The screen is not available");
+});
+
+test("the permission words name the capture app and the pane this Mac's System Settings shows", () => {
+  const control = (macos?: number) => permissionHint("Accessibility", "studio-mac", macos);
+  expect(control(27)).toContain("open System Settings, Privacy & Security, Device Control and Data Access, and turn on InfraternalCaptureHelper.");
+  expect(control(26)).toContain("open System Settings, Privacy & Security, Accessibility, and turn on InfraternalCaptureHelper.");
+  // Until the Mac has said its version, no pane is named.
+  expect(control()).toContain("open System Settings, Privacy & Security, and let InfraternalCaptureHelper use Accessibility.");
+  expect(control()).not.toContain("Device Control");
+  expect(permissionHint("Screen Recording", "studio-mac", 27)).toContain("Privacy & Security, Screen & System Audio Recording, and turn on InfraternalCaptureHelper.");
+  expect(permissionHint("Screen Recording", "studio-mac")).toContain("Privacy & Security, Screen & System Audio Recording, and turn on InfraternalCaptureHelper.");
+  expect(permissionHint("Screen Recording", "studio-mac", 14)).toContain("Privacy & Security, Screen Recording, and turn on InfraternalCaptureHelper.");
+  expect(describe({ kind: "permission", what: "Accessibility" }, { ...ctx, macos: 27 }).card?.hint).toBe(permissionHint("Accessibility", ctx.machine, 27));
+  expect(controlLine({ kind: "view-only", why: "accessibility" }, "studio-mac", 27)?.text).toBe(control(27));
 });
 
 test("an accessibility hint says the person can still watch", () => {
