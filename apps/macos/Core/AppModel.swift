@@ -78,6 +78,12 @@ final class AppModel: ObservableObject {
     var pollEvery: Duration = .seconds(2)
     /// The pause before a failed permission check is tried again.
     var retryPause: Duration = .seconds(1)
+    /// The shortest time between two reads made because the app came forward.
+    var focusCooldown: Duration = .seconds(2)
+    /// When the app last read because it came forward.
+    private var lastFocusRead: ContinuousClock.Instant?
+    /// How many permission reads are running.
+    private var permissionReads = 0
     /// Set when the person stops waiting.
     private var stoppedWaiting = false
 
@@ -488,7 +494,9 @@ final class AppModel: ObservableObject {
     /// permission here. Asking the capture app about Accessibility makes macOS start
     /// its prompt, which must follow the person's own action (D208).
     func readPermissionsIfAsked() async {
-        guard defaults.bool(forKey: Key.askedPermissions) else { return }
+        // A grant being waited for is checked already, and one read at a time is
+        // enough: each one starts the capture app.
+        guard defaults.bool(forKey: Key.askedPermissions), waitingFor == nil, permissionReads == 0 else { return }
         await readPermissions()
     }
 
@@ -496,6 +504,8 @@ final class AppModel: ObservableObject {
     /// while it opens something else, so a quick failure is tried twice more. A
     /// check that ran into its time limit is not.
     func readPermissions() async {
+        permissionReads += 1
+        defer { permissionReads -= 1 }
         let clock = ContinuousClock()
         var read: Permissions?
         for attempt in 1...3 {
@@ -579,9 +589,13 @@ final class AppModel: ObservableObject {
     }
 
     /// The person came back to the app, often from System Settings: read again
-    /// what they may have changed there.
+    /// what they may have changed there. Switching back and forth quickly reads
+    /// once, and a wait for a grant already does its own reading.
     func cameForward() async {
-        guard screen == .main else { return }
+        guard screen == .main, waitingFor == nil else { return }
+        let now = ContinuousClock.now
+        if let last = lastFocusRead, last.duration(to: now) < focusCooldown { return }
+        lastFocusRead = now
         await refresh()
         await readPermissionsIfAsked()
     }
