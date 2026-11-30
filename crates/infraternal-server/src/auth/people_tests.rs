@@ -1237,6 +1237,11 @@ async fn j1474_demoted_admin_keeps_no_admin_link() {
             .unwrap(),
     )
     .unwrap();
+    let pending = f
+        .auth
+        .people_invite_start(invite_secret(&link), None, NOW)
+        .await
+        .unwrap();
     bind_tap(
         &f.auth,
         &f.session,
@@ -1248,14 +1253,13 @@ async fn j1474_demoted_admin_keeps_no_admin_link() {
         .set_person_role(&f.session, id.clone(), Role::Member, NOW)
         .await
         .unwrap();
-    let start = f
-        .auth
-        .people_invite_start(invite_secret(&link), None, NOW)
-        .await;
-    let joined = match start {
-        Ok(start) => enroll_member(&f.auth, &start).await.is_ok(),
-        Err(_) => false,
-    };
+    assert!(matches!(
+        f.auth
+            .people_invite_start(invite_secret(&link), None, NOW)
+            .await,
+        Err(Error::Denied)
+    ));
+    let joined = enroll_member(&f.auth, &pending).await.is_ok();
     let admin_row: Option<bool> =
         sqlx::query_scalar("SELECT admin FROM users WHERE username='mallory'")
             .fetch_optional(&f.auth.pool)
@@ -1313,6 +1317,12 @@ async fn j1474_removed_admin_keeps_no_rotated_link() {
     )
     .await;
     removal.remove(&f.auth, &f.session, id, NOW).await.unwrap();
+    let audit: String = sqlx::query_scalar("SELECT detail_json FROM mesh_audit WHERE action='people.invite.revoked' AND resource=? AND user_id=?")
+        .bind(&invite_id).bind(&f.user).fetch_one(&f.auth.pool).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&audit).unwrap(),
+        json!({"outcome":"success","role":"admin","source":"browser"})
+    );
     let joined = match f
         .auth
         .people_invite_start(invite_secret(&held), None, NOW)
@@ -1384,6 +1394,7 @@ async fn people_cli_browser_approval_reports_taken_name() {
 
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
+    f.auth.set_test_http_time(NOW);
     let (socket, _peer) = UnixStream::pair().unwrap();
     let router = super::super::http::runtime_router(
         f.auth.clone(),

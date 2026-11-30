@@ -1318,6 +1318,12 @@ async fn people_refuses_to_revoke_last_ready_ca_copy_with_or_without_remote() {
     let mut authority = None;
     for attached in [false, true] {
         if attached {
+            // A ready row without a matching encrypted file cannot substitute for this copy.
+            sqlx::query("UPDATE ca_administrators SET active=1 WHERE user_id=?")
+                .bind(&owner_id)
+                .execute(&auth.pool)
+                .await
+                .unwrap();
             authority = Some(config.with_auth(auth.clone(), auth.pool.clone()).unwrap());
         }
         bind_tap(
