@@ -41,11 +41,11 @@ const KEY_ICON = '<circle cx="8.5" cy="12" r="3.5"/><path d="M12 12h9M18 12v3M15
 
 /** The command-line and AI-tool keys: name, kind, last used, when it runs out, and Revoke (with the compact confirmation). */
 function renderKeys(pane: HTMLElement, keys: readonly KeyDef[]): () => void {
-  const list = el("ul", "ui-sp-devices cl-keys");
+  const list = el("ul", "ui-sp-devices ui-row-card cl-keys");
   const paint = (): void => {
     list.replaceChildren();
     for (const key of keys.filter((k) => !revoked.has(k.id))) {
-      const li = el("li", "ui-sp-device");
+      const li = el("li", "ui-sp-device ui-list-tint");
       li.dataset.id = key.id;
       li.innerHTML = `<span class="ui-sp-kind" aria-hidden="true"><svg viewBox="0 0 24 24">${KEY_ICON}</svg></span><span class="ui-sp-names"><span class="ui-sp-name-row"><span class="ui-sp-name"></span></span><span class="ui-sp-sub"></span></span><span class="ui-sp-actions"></span>`;
       li.querySelector<HTMLElement>(".ui-sp-name")!.textContent = key.name;
@@ -63,7 +63,7 @@ function renderKeys(pane: HTMLElement, keys: readonly KeyDef[]): () => void {
       li.querySelector(".ui-sp-actions")!.append(revoke);
       list.append(li);
     }
-    if (!list.children.length) list.append(el("li", "cl-settings-later", "No keys. Make one from the command line."));
+    if (!list.children.length) list.append(el("li", "ui-sp-device ui-list-tint cl-settings-later", "No keys. Make one from the command line."));
   };
   paint();
   pane.append(list);

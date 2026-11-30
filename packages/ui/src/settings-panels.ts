@@ -263,14 +263,14 @@ export function renderDevices(container: HTMLElement, api: DevicesApi): () => vo
   const root = document.createElement("div");
   root.className = "ui-sp";
   const list = document.createElement("ul");
-  list.className = "ui-sp-devices";
+  list.className = "ui-sp-devices ui-row-card";
   container.append(root);
   root.append(list);
   const paint = (): void => {
     list.replaceChildren();
     for (const d of api.devices) {
       const li = document.createElement("li");
-      li.className = "ui-sp-device";
+      li.className = "ui-sp-device ui-list-tint";
       li.dataset.id = d.id;
       li.innerHTML = `<span class="ui-sp-kind" aria-hidden="true"><svg viewBox="0 0 24 24">${DEVICE_ICON[d.kind]}</svg><i class="ui-sp-dot" data-online="${d.online}"></i></span>
         <span class="ui-sp-names"><span class="ui-sp-name-row"><input class="ui-sp-name" type="text" spellcheck="false" autocomplete="off" maxlength="40"><span class="ui-sp-here"></span></span><span class="ui-sp-sub"></span></span><span class="ui-sp-actions"></span>`;
