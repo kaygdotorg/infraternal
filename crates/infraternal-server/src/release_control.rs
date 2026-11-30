@@ -76,7 +76,8 @@ pub fn is_update_action(action: &str) -> Option<&'static str> {
         .find(|id| *id == action)
 }
 
-/// Local mesh actions for subnet routes (D197 M3) and Publish role assignments (#640).
+/// Local mesh actions for subnet routes (D197 M3) and Publish role assignments (#640). The
+/// Publish actions are the ones every other surface runs, through the same check (D410).
 #[cfg(feature = "mesh")]
 pub const MESH_ACTIONS: [&str; 6] = [
     infraternal_plugin_mesh::publish_node_api::LIST,
@@ -164,10 +165,16 @@ impl SocketHost for LocalOperator {
     }
 }
 
-/// The running server's mesh service and the data folder it serves (see [`register_mesh`]).
+/// The running server's mesh service, its database and the data folder it serves (see
+/// [`register_mesh`]).
 #[cfg(feature = "mesh")]
-static REGISTERED_MESH: Mutex<Option<(PathBuf, infraternal_plugin_mesh::api::MeshService)>> =
-    Mutex::new(None);
+static REGISTERED_MESH: Mutex<
+    Option<(
+        PathBuf,
+        SqlitePool,
+        infraternal_plugin_mesh::api::MeshService,
+    )>,
+> = Mutex::new(None);
 
 /// Remember the mesh service of the server whose database is `pool`, for [`MESH_ACTIONS`].
 ///
@@ -195,25 +202,29 @@ pub async fn register_mesh(
     let state = state.canonicalize().unwrap_or_else(|_| state.to_owned());
     *REGISTERED_MESH
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((state, service));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((state, pool.clone(), service));
 }
 
-/// The mesh service registered for the data folder `data`, if any.
+/// The database and mesh service registered for the data folder `data`, if any.
 #[cfg(feature = "mesh")]
-fn registered_mesh(data: &Path) -> Option<infraternal_plugin_mesh::api::MeshService> {
+fn registered_mesh(data: &Path) -> Option<(SqlitePool, infraternal_plugin_mesh::api::MeshService)> {
     let data = data.canonicalize().ok()?;
     REGISTERED_MESH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
-        .filter(|(state, _)| *state == data)
-        .map(|(_, service)| service.clone())
+        .filter(|(state, _, _)| *state == data)
+        .map(|(_, pool, service)| (pool.clone(), service.clone()))
 }
 
-/// Run one mesh control action as the local operator (D400) for the server at `data`.
+/// Run one mesh control action as the local operator (D400) for the server at `data`: the
+/// publish node actions through the authority check, the route actions on their own local path.
 #[cfg(feature = "mesh")]
-async fn mesh_reply(data: &Path, action: &str, input: &Value) -> Value {
-    let Some(service) = registered_mesh(data) else {
+async fn mesh_reply(stream: &UnixStream, data: &Path, action: &str, input: &Value) -> Value {
+    let Some((pool, service)) = registered_mesh(data) else {
+        return json!({"ok":false,"error":"mesh unavailable"});
+    };
+    let Ok(operator) = LocalOperator::of(stream, pool) else {
         return json!({"ok":false,"error":"mesh unavailable"});
     };
     let input = serde_json::to_vec(input).unwrap_or_default();
@@ -223,9 +234,12 @@ async fn mesh_reply(data: &Path, action: &str, input: &Value) -> Value {
         .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
         .unwrap_or(0);
     let execute = async {
-        if action.starts_with("publish.node.") {
+        if infraternal_plugin_mesh::descriptor::PUBLISH_ACTIONS
+            .iter()
+            .any(|publish| publish.id == action)
+        {
             service
-                .execute_local_publish_node(action, &input, now)
+                .publish_assignment(operator.as_ref(), action, &input, now)
                 .await
         } else {
             service.execute_local_route(action, &input, now).await
@@ -312,7 +326,7 @@ pub async fn answer(
     if let Ok(request) = &request
         && let Some(action) = MESH_ACTIONS.iter().find(|id| **id == request.action)
     {
-        let reply = mesh_reply(data, action, &request.input).await;
+        let reply = mesh_reply(stream, data, action, &request.input).await;
         tracing::info!(
             action = *action,
             ok = reply["ok"].as_bool().unwrap_or(false),

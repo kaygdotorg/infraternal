@@ -210,6 +210,9 @@ pub mod publish_node_api;
 /// Administrator actions for subnet routes: list, approve, revoke (D197 M3).
 #[cfg(feature = "server")]
 pub mod route_api;
+/// A caller that asks the real grant, for this crate's publish node tests.
+#[cfg(all(test, feature = "server"))]
+mod test_caller;
 
 #[cfg(feature = "server")]
 pub mod node_coordination;

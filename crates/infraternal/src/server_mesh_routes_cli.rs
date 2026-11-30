@@ -5,9 +5,9 @@
 //! | `routes` | `mesh.route.list` |
 //! | `routes approve <NODE> <NETWORK> [--keep-source]` | `mesh.route.approve` |
 //! | `routes revoke <ROUTE>` | `mesh.route.revoke` |
-//! | `publish node list` | `publish.node.list` |
-//! | `publish node mark <NODE>` | `publish.node.mark` |
-//! | `publish node unmark <NODE>` | `publish.node.unmark` |
+//! | `publish node list` | `mesh.publish.assignment.list` |
+//! | `publish node mark <NODE>` | `mesh.publish.assignment.mark` |
+//! | `publish node unmark <NODE>` | `mesh.publish.assignment.unmark` |
 //!
 //! Like `server update`, these are a thin client over the running server's own actions, reached
 //! through its private control socket ([`infraternal_server::release_control`]): they work only on

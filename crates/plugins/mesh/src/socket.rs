@@ -20,7 +20,7 @@
 //! infraternal agent (see [`MeshPlugin::node_connected`]).
 use crate::{
     api::{MAX_MESH_FRAME_LEN, MeshApiError, MeshChange, MeshFilter, MeshService},
-    descriptor::DESCRIPTOR,
+    descriptor::{DESCRIPTOR, PUBLISH_ACTIONS},
 };
 use bytes::Bytes;
 use futures_util::{FutureExt, SinkExt};
@@ -613,7 +613,12 @@ where
             } else {
                 state.mesh.clone()
             };
-            let value = if requires_fresh && !host.fresh(now).await {
+            let value = if PUBLISH_ACTIONS.iter().any(|action| action.id == action_id) {
+                // Every surface shares this entry and its one authority check (D410, #686).
+                service
+                    .publish_assignment(host, action_id, input_json, now)
+                    .await
+            } else if requires_fresh && !host.fresh(now).await {
                 Err(MeshApiError::FreshRequired)
             } else {
                 service.execute(user_id, action_id, input_json, now).await

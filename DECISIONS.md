@@ -5426,6 +5426,14 @@ access (#341 B19).
        replaces D408's local-only assignment rule. The server still checks
        the node's eligibility. The enrolled node applies the assignment
        through its authenticated control channel.
+     - **Applied rule (orchestrator, 2026-11-30, applies D29; #686).** The
+       owner, or a Mesh role with `mesh.manage_nodes` that covers every tag
+       of the node, may mark and unmark it, the rule of other node edits. An
+       untagged node needs a role that is not scoped to a tag. The list shows
+       only covered nodes. Every mark and unmark is audited with the actor
+       and the surface. API keys use `mesh:read` and `mesh:write` for these
+       actions, and `settings:read` and `settings:write` for the update
+       actions (D371); the update actions stay owner only.
      - **Peer management.** Each peer is a control panel for other peers
        according to the person's grants. Root install, restart and database
        recovery are remote actions through the infraternal agent on the
