@@ -1040,9 +1040,6 @@
 .ui-settings-nav-row[aria-current="true"] { background: var(--hover); color: var(--fg); }
 .ui-settings-nav-row svg { width: var(--ui-icon); height: var(--ui-icon); flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .ui-settings-pane { min-width: 0; flex: 1; overflow: auto; padding: 0.375rem 1.125rem 0.875rem; overscroll-behavior: contain; }
-/* Settings uses the thin themed thumb on engines that keep a permanent scrollbar track. */
-.ui-settings-pane { scrollbar-width: thin; scrollbar-color: transparent transparent; }
-.ui-settings-pane[data-scrolling] { scrollbar-color: color-mix(in srgb, var(--fg-2) 45%, transparent) transparent; }
 @media (max-width: 520px) {
   .ui-settings-main { flex-direction: column; }
   .ui-settings-nav { width: auto; flex-direction: row; border-right: 0; border-bottom: 1px solid var(--line); }
@@ -1328,6 +1325,17 @@
   *:not(.terminal-host)::-webkit-scrollbar-thumb { background: transparent; border-radius: var(--r-xs); transition: background-color var(--t-panel) var(--ease-out); }
   *:not(.terminal-host)[data-scrolling]::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--fg-2) 45%, transparent); }
 }
+}
+/* Window scrollers use the standard thumb in both Chromium and Firefox. Setting the colour
+   explicitly suppresses a classic track and arrows, including in nested scrollports. The terminal
+   owns its scrollback, and controls such as the theme strip can still hide their thumb. */
+:where(.ui-settings-pane, .ui-window-body, .ui-window-body :not(.terminal-host, .terminal-host *)) {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+  transition: scrollbar-color var(--t-panel) var(--ease-out);
+}
+:where(.ui-settings-pane, .ui-window-body, .ui-window-body :not(.terminal-host, .terminal-host *))[data-scrolling] {
+  scrollbar-color: color-mix(in srgb, var(--fg-2) 45%, transparent) transparent;
 }
 @media (prefers-reduced-motion: reduce) {
   :where(*:not(.terminal-host)), *:not(.terminal-host)::-webkit-scrollbar-thumb { transition: none; }

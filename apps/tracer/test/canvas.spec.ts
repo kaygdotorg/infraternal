@@ -959,6 +959,38 @@ test("shared row tint reaches the card edges and follows the input's motion", as
   await expect(rows.last()).toHaveCSS("transition-duration", "0s, 0s");
 });
 
+/** A scroller inside any window has the same quiet thumb as Settings. Its width never shifts. */
+test("window scrollers have no visible native track at rest", async ({ page }) => {
+  await openCanvas(page);
+  const surface = page.locator(".ui-window-body").first();
+  await surface.evaluate((body) => {
+    const pane = document.createElement("div");
+    pane.id = "window-scroll-test";
+    pane.style.cssText = "position:absolute;inset:0;overflow:auto";
+    const content = document.createElement("div");
+    content.style.height = "300vh";
+    pane.append(content);
+    body.append(pane);
+  });
+  const pane = page.locator("#window-scroll-test");
+  const read = () => pane.evaluate((node) => {
+    const style = getComputedStyle(node);
+    const paint = document.createElement("canvas").getContext("2d")!;
+    const thumb = style.scrollbarColor.match(/^(?:rgba?|color)\([^)]*\)/)?.[0];
+    if (thumb) { paint.fillStyle = thumb; paint.fillRect(0, 0, 1, 1); }
+    return { colour: style.scrollbarColor, thumbAlpha: paint.getImageData(0, 0, 1, 1).data[3]! / 255,
+      width: style.scrollbarWidth, client: node.clientWidth };
+  });
+  const rest = await read();
+  expect(rest.colour).toBe("rgba(0, 0, 0, 0) rgba(0, 0, 0, 0)");
+  expect(rest.width).toBe("thin");
+  await pane.evaluate((node) => { node.scrollTop = 100; });
+  await expect(pane).toHaveAttribute("data-scrolling", "");
+  await expect.poll(async () => (await read()).thumbAlpha).toBeGreaterThan(0.35);
+  expect((await read()).client).toBe(rest.client);
+  await expect.poll(read).toEqual(rest);
+});
+
 // ---- nothing in the bottom-left corner -------------------------------------------------------
 test("a normal preview session never writes text bottom left: reload, a failing session check, state messages", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
