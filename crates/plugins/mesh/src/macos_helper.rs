@@ -631,8 +631,8 @@ fn relay_host_route(
                     .collect();
                 let active: BTreeSet<_> = names
                     .iter()
-                    .map(|name| nix::net::if_::if_nametoindex(name.as_str()))
-                    .collect::<Result<_, _>>()?;
+                    .filter_map(|name| nix::net::if_::if_nametoindex(name.as_str()).ok())
+                    .collect();
                 state.routes.retain(|(scope, _)| active.contains(scope));
                 if state.routes.len() == MAX_RELAY_ROUTE_RECORDS {
                     return Err(io::Error::other(

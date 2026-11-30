@@ -12,7 +12,9 @@ const CHANGES_PER_SECOND: u16 = 32;
 /// Shared across the short-lived helper processes while holding the root lock.
 #[derive(Default, serde::Deserialize, serde::Serialize)]
 pub(crate) struct RateLimit {
+    /// Kernel monotonic second for the current window.
     second: i64,
+    /// Attempts charged during that window.
     count: u16,
 }
 
@@ -37,6 +39,7 @@ pub(crate) fn validate(address: IpAddr, mtu: Option<u16>) -> Result<(), Refusal>
         || address.is_multicast()
         || address.is_loopback()
         || address == IpAddr::V4(Ipv4Addr::BROADCAST)
+        || matches!(address, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some())
     {
         return Err(Refusal::Invalid(
             "a relay host route needs a unicast mesh address".to_owned(),
@@ -242,6 +245,14 @@ mod tests {
         assert!(validate(v6, Some(1279)).is_err());
         assert!(validate(v6, Some(1280)).is_ok());
         assert!(validate(v6, Some(1501)).is_err());
+    }
+
+    /// The root request accepts only native IPv4 or native IPv6 addresses.
+    #[test]
+    fn ipv4_mapped_ipv6_is_refused_at_the_request_boundary() {
+        let mapped = "::ffff:10.254.0.27".parse().unwrap();
+        assert!(validate(mapped, Some(1280)).is_err());
+        assert!(validate(mapped, None).is_err());
     }
 
     /// Another helper process sees the same exhausted rate window.

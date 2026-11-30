@@ -589,16 +589,8 @@ impl HostNet for MacHostNet {
     /// Update the helper-owned routes without blocking packet I/O on the engine runtime.
     #[cfg(feature = "relay")]
     async fn sync_relay_host_routes(utun: &MacUtun, limits: &BTreeMap<IpAddr, u16>) {
-        if !crate::macos_helper::user_mode() {
-            return;
-        }
-        let utun = utun.clone();
-        let limits = limits.clone();
-        if let Err(error) =
-            tokio::task::spawn_blocking(move || user_mode::sync_relay_host_routes(&utun, &limits))
-                .await
-        {
-            tracing::warn!(%error, "mesh relay host-route update could not finish");
+        if crate::macos_helper::user_mode() {
+            user_mode::sync_relay_host_routes(utun, limits).await;
         }
     }
 

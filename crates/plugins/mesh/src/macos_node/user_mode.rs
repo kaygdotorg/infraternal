@@ -8,6 +8,35 @@
 
 use super::{Config, MacUtun};
 use std::io;
+#[cfg(feature = "relay")]
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+    os::fd::{AsFd, BorrowedFd},
+    sync::Arc,
+    time::Duration,
+};
+
+#[cfg(all(test, feature = "relay"))]
+mod relay_retry_tests {
+    use super::retry_stale_relay_routes;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Retry a failed clear after it becomes eligible, and stop once it succeeds.
+    #[tokio::test]
+    async fn failed_relay_host_route_clear_is_retried() {
+        let calls = AtomicUsize::new(0);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            retry_stale_relay_routes(|| {
+                std::future::ready(calls.fetch_add(1, Ordering::Relaxed) == 0)
+            }),
+        )
+        .await
+        .expect("retry stops after a successful clear");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+}
 
 /// The helper requests that already took effect on one utun.
 #[derive(Default)]
@@ -18,7 +47,13 @@ pub(super) struct HelperApplied {
     pub(super) resolver: Option<crate::macos_user_mode::Request>,
     /// Metrics the helper has accepted on this utun. A failed update remains eligible to retry.
     #[cfg(feature = "relay")]
-    relay_routes: std::collections::BTreeMap<std::net::IpAddr, u16>,
+    relay_routes: BTreeMap<IpAddr, u16>,
+    /// The current relayed peers, checked again before every retried clear.
+    #[cfg(feature = "relay")]
+    relay_wanted: BTreeSet<IpAddr>,
+    /// One retry task is waiting or making a helper request.
+    #[cfg(feature = "relay")]
+    relay_clear_retry: bool,
 }
 
 /// Add or update relayed host metrics and remove them when the peer returns to direct.
@@ -26,29 +61,56 @@ pub(super) struct HelperApplied {
 /// Direct peers keep using the helper's shared mesh prefix. An older or busy helper can refuse
 /// an override, but the packet adapter still returns PMTU feedback at the real relay limit.
 #[cfg(feature = "relay")]
-pub(super) fn sync_relay_host_routes(
-    utun: &MacUtun,
-    limits: &std::collections::BTreeMap<std::net::IpAddr, u16>,
-) {
+pub(super) async fn sync_relay_host_routes(utun: &MacUtun, limits: &BTreeMap<IpAddr, u16>) {
+    let tunnel = utun.clone();
+    let limits = limits.clone();
+    match tokio::task::spawn_blocking(move || apply_relay_host_routes(&tunnel, &limits)).await {
+        Ok(true) => {
+            // A sleeping retry must not keep the interface or its routes alive after stop.
+            let socket = Arc::downgrade(&utun.fd);
+            let state = Arc::downgrade(&utun.helper_applied);
+            tokio::spawn(retry_stale_relay_routes(move || {
+                let socket = socket.clone();
+                let state = state.clone();
+                async move {
+                    match tokio::task::spawn_blocking(move || {
+                        let (Some(socket), Some(state)) = (socket.upgrade(), state.upgrade())
+                        else {
+                            return false;
+                        };
+                        let Ok(mut state) = state.lock() else {
+                            return false;
+                        };
+                        let pending = clear_stale_host_routes(&mut state, socket.get_ref().as_fd());
+                        state.relay_clear_retry = pending;
+                        pending
+                    })
+                    .await
+                    {
+                        Ok(pending) => pending,
+                        Err(error) => {
+                            tracing::warn!(%error, "mesh relay host-route retry could not finish");
+                            true
+                        }
+                    }
+                }
+            }));
+        }
+        Ok(false) => {}
+        Err(error) => tracing::warn!(%error, "mesh relay host-route update could not finish"),
+    }
+}
+
+/// Run the initial helper requests. Return whether a new clear retry task must start.
+#[cfg(feature = "relay")]
+fn apply_relay_host_routes(utun: &MacUtun, limits: &BTreeMap<IpAddr, u16>) -> bool {
     use crate::macos_user_mode::{MAX_MTU, MIN_MTU, Request};
-    use std::os::fd::AsFd;
     let Ok(mut applied) = utun.helper_applied.lock() else {
-        return;
+        return false;
     };
     let descriptor = utun.fd.get_ref().as_fd();
-    applied.relay_routes.retain(|&address, _| {
-        if limits.contains_key(&address) {
-            return true;
-        }
-        let request = Request::RelayHostRoute { address, mtu: None };
-        match crate::macos_helper::request(&request, Some(descriptor)) {
-            Ok(_) => false,
-            Err(error) => {
-                tracing::warn!(%error, "mesh relay host-route metric could not be cleared");
-                true
-            }
-        }
-    });
+    applied.relay_wanted = limits.keys().copied().collect();
+    let stale = clear_stale_host_routes(&mut applied, descriptor);
     for (&address, &budget) in limits {
         let mtu = if address.is_ipv4() {
             budget.clamp(576, MIN_MTU)
@@ -70,6 +132,48 @@ pub(super) fn sync_relay_host_routes(
                 tracing::warn!(%error, "mesh relay host-route metric could not be applied");
             }
         }
+    }
+    if stale && !applied.relay_clear_retry {
+        applied.relay_clear_retry = true;
+        return true;
+    }
+    false
+}
+
+/// Clear only overrides that the latest path choices no longer want.
+#[cfg(feature = "relay")]
+fn clear_stale_host_routes(applied: &mut HelperApplied, descriptor: BorrowedFd<'_>) -> bool {
+    let mut stale = false;
+    applied.relay_routes.retain(|&address, _| {
+        if applied.relay_wanted.contains(&address) {
+            return true;
+        }
+        let request = crate::macos_user_mode::Request::RelayHostRoute { address, mtu: None };
+        match crate::macos_helper::request(&request, Some(descriptor)) {
+            Ok(_) => false,
+            Err(error) => {
+                tracing::warn!(%error, "mesh relay host-route metric could not be cleared");
+                stale = true;
+                true
+            }
+        }
+    });
+    stale
+}
+
+/// Retry only pending clears with bounded backoff. The callback stops when its utun closes.
+#[cfg(feature = "relay")]
+async fn retry_stale_relay_routes<F>(mut attempt: impl FnMut() -> F)
+where
+    F: std::future::Future<Output = bool>,
+{
+    let mut delay = Duration::from_millis(100);
+    loop {
+        tokio::time::sleep(delay).await;
+        if !attempt().await {
+            return;
+        }
+        delay = delay.saturating_mul(2).min(Duration::from_secs(5));
     }
 }
 
