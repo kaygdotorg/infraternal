@@ -13,6 +13,18 @@ struct InfraternalApp: App {
     /// Owns the join flow while SwiftUI redraws its status.
     @StateObject private var model = JoinModel()
 
+    /// Give the native tab labels the face used by the rest of the canvas.
+    init() {
+        let font = UIFont(name: "MapleMono-NF-SemiBold", size: 11) ?? .systemFont(ofSize: 11)
+        let scaled = UIFontMetrics(forTextStyle: .caption2).scaledFont(for: font)
+        let bar = UITabBarAppearance()
+        for layout in [bar.stackedLayoutAppearance, bar.inlineLayoutAppearance, bar.compactInlineLayoutAppearance] {
+            layout.normal.titleTextAttributes = [.font: scaled]
+            layout.selected.titleTextAttributes = [.font: scaled]
+        }
+        UITabBar.appearance().standardAppearance = bar
+    }
+
     /// Opens the device's Mesh and Settings tabs.
     var body: some Scene {
         WindowGroup {
@@ -73,11 +85,11 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         DeviceStanding.of(keepsJoin: kept != nil, joining: busy, tunnelUp: tunnelUp, forgetting: forgetting)
     }
 
-    /// The link state in a few words. While the tunnel is up the extension's report
-    /// speaks, because only it knows whether any peer answers.
-    var linkTitle: String { standing == .on ? report?.headline ?? status : status }
-    /// What the link state means.
-    var linkDetail: String { standing == .on ? report?.explanation ?? detail : detail }
+    /// Read the server connection separately from the peer list.
+    var linkTitle: String {
+        guard standing == .on else { return status }
+        return report?.headline ?? "Checking the server connection"
+    }
 
     /// The app-owned VPN profile currently loaded from Network Extension.
     private var manager: NETunnelProviderManager?
@@ -748,6 +760,10 @@ private struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// The selected destination and the screen the screenshot service can export.
     @State private var tab: AppTab = .mesh
+    /// The user's filter stays in place across live reports.
+    @State private var peerQuery = ""
+    /// A detail uses the same peer address as the engine's live report.
+    @State private var meshPath: [String] = []
     /// Preserves whether the review build's diagnostics rows are open.
     @State private var diagnosticsExpanded = false
 
@@ -755,10 +771,17 @@ private struct ContentView: View {
     var body: some View {
         TabView(selection: $tab) {
             Tab("Mesh", systemImage: "network", value: .mesh) {
-                NavigationStack {
+                NavigationStack(path: $meshPath) {
                     Form { meshSections(exporting: false) }
-                        .navigationTitle("Mesh")
-                        .navigationBarTitleDisplayMode(.inline)
+                        .canvasTitle("Mesh")
+                        .navigationDestination(for: String.self) { address in
+                            if let peer = model.report?.peers?.first(where: { $0.address == address }) {
+                                PeerDetails(peer: peer)
+                            } else {
+                                ContentUnavailableView("Peer unavailable", systemImage: "network")
+                                    .canvasTitle(address)
+                            }
+                        }
                 }
             }
             Tab("Settings", systemImage: "gearshape", value: .settings) {
@@ -768,7 +791,7 @@ private struct ContentView: View {
         .font(.canvas())
         .background {
             MeshScreenshot { width in
-                guard tab == .mesh else { return nil }
+                guard tab == .mesh, meshPath.isEmpty else { return nil }
                 return FullMeshPage.render(width: width, colorScheme: colorScheme,
                                            dynamicTypeSize: dynamicTypeSize) {
                     meshSections(exporting: true)
@@ -805,12 +828,14 @@ private struct ContentView: View {
                 }
             }
         }
-        Section("Device link") {
+        Section("This iPhone") {
             Label(
                 model.linkTitle,
-                systemImage: model.linkTitle.hasPrefix("Connected") ? "checkmark.circle.fill" : "network"
+                systemImage: model.report?.signedIn == true ? "checkmark.circle.fill" : "network"
             )
-            Text(model.linkDetail).font(.canvas(.footnote)).foregroundStyle(.secondary)
+            if model.standing != .on {
+                Text(model.detail).font(.canvas(.footnote)).foregroundStyle(.secondary)
+            }
         }
 #if INFRATERNAL_RELAY_DIAGNOSTICS
         if model.standing == .on {
@@ -824,17 +849,8 @@ private struct ContentView: View {
         if let waiting = model.waiting {
             ApprovalSections(waiting: waiting, approveHere: model.approveHere)
         }
-        if model.standing == .on, let peers = model.report?.peers, !peers.isEmpty {
-            Section("Mesh peers") {
-                ForEach(peers, id: \.address) { peer in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(peer.address)
-                        Text(peer.pathLabel).font(.canvas(.footnote))
-                        Text(peer.trafficSummary).font(.canvas(.footnote)).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
+        if model.standing == .on, let peers = model.report?.peers {
+            peerSections(peers, exporting: exporting)
         }
         Section {
             switch model.standing {
@@ -849,6 +865,56 @@ private struct ContentView: View {
             case .on:
                 Button("Disconnect", action: model.disconnect)
             }
+        }
+    }
+
+    /// Present an instant filter and keep the reachable group ahead of the rest.
+    @ViewBuilder
+    private func peerSections(_ peers: [PeerLine], exporting: Bool) -> some View {
+        let groups = MeshPeerGroups(peers: peers, query: peerQuery)
+        Section {
+            Text(groups.summary).font(.canvas(.footnote, semibold: true))
+            if !peers.isEmpty {
+                if exporting {
+                    if !peerQuery.isEmpty { Text(peerQuery) }
+                } else {
+                    Label {
+                        TextField("Filter peers", text: $peerQuery)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    } icon: {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        if !groups.reachable.isEmpty {
+            peerGroup("Reachable", peers: groups.reachable, exporting: exporting)
+        }
+        if !groups.noPath.isEmpty {
+            peerGroup("No path", peers: groups.noPath, exporting: exporting)
+        }
+        if !peers.isEmpty && groups.reachable.isEmpty && groups.noPath.isEmpty {
+            Section { Text("No matching peers").foregroundStyle(.secondary) }
+        }
+    }
+
+    /// Use the same one-line rows in the native form and its expanded PDF.
+    private func peerGroup(_ title: String, peers: [PeerLine], exporting: Bool) -> some View {
+        Section {
+            ForEach(peers, id: \.address) { peer in
+                if exporting {
+                    PeerRow(peer: peer)
+                } else {
+                    Button { meshPath.append(peer.address) } label: {
+                        PeerRow(peer: peer)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("peer-\(peer.address)")
+                }
+            }
+        } header: {
+            Text("\(title) (\(peers.count))").textCase(nil)
         }
     }
 
@@ -893,14 +959,72 @@ private struct ContentView: View {
 #endif
 }
 
+/// A peer's name and one marked state in a row that fits the phone.
+private struct PeerRow: View {
+    /// Latest facts for this peer.
+    let peer: PeerLine
+
+    /// Reserve enough space for the state before shortening a long machine name.
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(peer.label)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            HStack(spacing: 5) {
+                Image(systemName: peer.path == .noPath ? "circle" : "circle.fill")
+                    .font(.system(size: 7))
+                    .foregroundStyle(mark)
+                    .accessibilityHidden(true)
+                Text(peer.path.rawValue)
+                    .font(.canvas(.footnote))
+                    .foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+
+    /// The text still identifies the state when the marks have the same colour.
+    private var mark: Color {
+        switch peer.path {
+        case .direct: .green
+        case .relay: .blue
+        case .noPath: .secondary
+        }
+    }
+}
+
+/// The peer facts collected by the tunnel, with a row for each value.
+private struct PeerDetails: View {
+    /// The selected peer from the latest report.
+    let peer: PeerLine
+
+    /// Keep counters out of the list and put right-aligned values here.
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Path", value: peer.path.rawValue)
+                LabeledContent("Relay", value: peer.relay ?? "—")
+                LabeledContent("Handshake", value: peer.handshakeLabel)
+                LabeledContent("Sent", value: peer.sentLabel)
+                LabeledContent("Received", value: peer.receivedLabel)
+                LabeledContent("Address", value: peer.address)
+            }
+        }
+        .canvasTitle(peer.label)
+    }
+}
+
 /// Device details and actions that change this phone's enrollment.
 private struct DeviceSettings: View {
     /// The enrollment shown in Settings and the actions it supports.
     @ObservedObject var model: JoinModel
-    /// Holds the confirmation dialog before the app erases the enrollment.
+    /// The last row asks before it erases the enrollment.
     @State private var confirmingForget = false
 
-    /// Shows device details, the forget action and the font licence.
+    /// Shows device details, the font licence and a final destructive action.
     var body: some View {
         NavigationStack {
             Form {
@@ -909,25 +1033,47 @@ private struct DeviceSettings: View {
                     if let kept = model.kept {
                         LabeledContent("Server", value: kept.server)
                     }
-                    if model.standing == .off || model.standing == .on {
-                        Button("Forget this device", role: .destructive) { confirmingForget = true }
-                            .confirmationDialog(
-                                "Forget this device?",
-                                isPresented: $confirmingForget,
-                                titleVisibility: .visible
-                            ) {
-                                Button("Forget this device", role: .destructive, action: model.stop)
-                            } message: {
-                                Text("The phone deletes its key and VPN profile. Joining again adds a new device on the server; remove this one on the web.")
-                            }
-                    }
                 }
                 Section {
                     NavigationLink("Font licence") { FontLicence() }
                 }
+                if model.standing == .off || model.standing == .on {
+                    Section { forgetRow }
+                }
             }
-            .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
+            .canvasTitle("Settings")
+        }
+    }
+
+    /// Ask in the action's own card, with the destructive choice last.
+    @ViewBuilder
+    private var forgetRow: some View {
+        if confirmingForget {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Forget this device?").font(.canvas(semibold: true))
+                Text("This deletes the VPN profile and its key. Remove the device on the web to revoke its access.")
+                    .font(.canvas(.footnote))
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button("Keep") { confirmingForget = false }
+                        .buttonStyle(.borderless)
+                        .frame(minHeight: 44)
+                    Button("Forget", role: .destructive) {
+                        confirmingForget = false
+                        model.stop()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .frame(minHeight: 44)
+                }
+            }
+        } else {
+            Button(role: .destructive) { confirmingForget = true } label: {
+                Text("Forget this device")
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .contentShape(Rectangle())
+            }
         }
     }
 }

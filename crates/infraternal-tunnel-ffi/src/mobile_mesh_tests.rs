@@ -395,6 +395,7 @@ fn snapshot(a: &PeerIdentity, b: &PeerIdentity, left: bool, authority: &str) -> 
                 "ipv6":format!("fd01::{remote}")}, "endpoint":format!("127.0.0.1:{}",other.port)},
             "inbound":inbound,"outbound":outbound
         }},
+        "peer_names":{(remote.to_string()):"fixture-peer"},
         "removed":[]
     }))
     .unwrap()
@@ -848,8 +849,11 @@ async fn tcp_flow_survives_an_authenticated_carrier_replacement() {
     tokio::time::timeout(WAIT, async {
         let (a, a_worker) = Control::open(Arc::clone(&left), &acceptor).await;
         let (b, b_worker) = Control::open(Arc::clone(&right), &acceptor).await;
-        let a_identity: PeerIdentity =
-            serde_json::from_value(a.call(DeviceMeshAction::Identity, b"{}").await).unwrap();
+        let plain = a.call(DeviceMeshAction::Identity, b"{}").await;
+        assert!(plain.get("dns_names").is_none());
+        let named = a.call(DeviceMeshAction::Identity, br#"{"dns_names":true}"#).await;
+        assert_eq!(named["dns_names"], true);
+        let a_identity: PeerIdentity = serde_json::from_value(named).unwrap();
         let b_identity: PeerIdentity =
             serde_json::from_value(b.call(DeviceMeshAction::Identity, b"{}").await).unwrap();
         let epoch = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
@@ -868,6 +872,10 @@ async fn tcp_flow_survives_an_authenticated_carrier_replacement() {
             )
             .await["applied"],
             true
+        );
+        assert_eq!(
+            left.peer_paths().unwrap()[0].name.as_deref(),
+            Some("fixture-peer")
         );
         let a_flow = left.packet_flow().unwrap();
         let b_flow = right.packet_flow().unwrap();

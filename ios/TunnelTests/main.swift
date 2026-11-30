@@ -1141,21 +1141,27 @@ func theKeptJoinBelongsToItsProfile() async {
     report.expect(KeptJoin.load(from: defaults, profile: "a") == nil, "not cleared")
 }
 
-/// A server link alone is not "Connected": a peer must have answered recently.
-func onlyAnsweringPeersCountAsConnected() async {
-    func peer(_ age: UInt64?) -> PeerLine {
-        PeerLine(address: "10.254.0.9", endpoint: "10.0.0.1:20254", handshakeAgeSeconds: age, receivedBytes: 0, sentBytes: 148)
+/// Prove that the report counts paths separately from the server connection.
+func peerGroupsSeparateTheServerLink() async {
+    let peers = (1...250).map { index in
+        PeerLine(address: "10.254.0.\(index)", endpoint: "10.0.0.1:20254",
+                 handshakeAgeSeconds: index == 250 ? 180 : nil,
+                 receivedBytes: 0, sentBytes: 148, name: index == 1 ? nil : "machine-\(index)")
     }
-    func headline(signedIn: Bool, _ peers: [PeerLine]?) -> String {
-        MeshReport(keepsJoin: true, signedIn: signedIn, peers: peers).headline
-    }
-    report.expect(headline(signedIn: false, [peer(1)]) == "Connecting to the server", "link down")
-    for silent in [nil, [], [peer(nil)], [peer(181)]] as [[PeerLine]?] {
-        report.expect(headline(signedIn: true, silent) == "Signed in · no peer path yet", "\(String(describing: silent))")
-    }
-    report.expect(headline(signedIn: true, [peer(180), peer(nil)]) == "Connected · 1 of 2 peers", "one of two")
-    report.expect(peer(nil).pathLabel == "Direct", "the peer has a configured direct path")
-    report.expect(peer(nil).trafficSummary.hasPrefix("no\u{00a0}handshake\u{00a0}yet"), "there is no handshake yet")
+    let up = MeshReport(keepsJoin: true, signedIn: true, peers: nil)
+    report.expect(up.headline == "Connected to the server", "the server can answer before peers")
+    let down = MeshReport(keepsJoin: true, signedIn: false, peers: peers)
+    report.expect(down.headline == "Connecting to the server", "a peer list does not prove sign-in")
+    let groups = MeshPeerGroups(peers: peers, query: "")
+    report.expect(groups.summary == "1 of 250 reachable", "count all peers")
+    report.expect(groups.reachable.map(\.label) == ["machine-250"], "the last reachable peer leads")
+    report.expect(groups.noPath.count == 249, "a configured endpoint is not a working path")
+    let byName = MeshPeerGroups(peers: peers, query: " MACHINE-250 ")
+    report.expect(byName.reachable.count == 1 && byName.noPath.isEmpty, "filter on a machine name")
+    let byAddress = MeshPeerGroups(peers: peers, query: "10.254.0.2")
+    report.expect(byAddress.reachable.count == 1, "a named peer also matches its address")
+    report.expect(byName.summary == groups.summary, "retain the unfiltered total")
+    report.expect(peers.first?.label == "10.254.0.1", "an unnamed peer uses the address")
 }
 
 /// A VPN profile and extension that record what forgetting did to them.
@@ -1369,16 +1375,19 @@ func peerFactsKeepTheirUnits() async {
         address: "10.254.0.9", endpoint: "Relay via test.ssh.kayg.org",
         handshakeAgeSeconds: 8, receivedBytes: 1_572_864, sentBytes: 1_024
     )
-    report.expect(relay.pathLabel == "Relay via test.ssh.kayg.org", "show the relay name as the path")
-    report.expect(relay.trafficSummary ==
-                  "handshake\u{00a0}8\u{00a0}s\u{00a0}ago · sent\u{00a0}1.0\u{00a0}KiB · received\u{00a0}1.5\u{00a0}MiB",
-                  "wrap between whole facts and display binary units")
-    let direct = PeerLine(
+    report.expect(relay.path == .relay && relay.relay == "test.ssh.kayg.org", "keep path and relay separate")
+    report.expect(relay.handshakeLabel == "8\u{00a0}s\u{00a0}ago", "keep the handshake age together")
+    report.expect(relay.sentLabel == "1.0\u{00a0}KiB" && relay.receivedLabel == "1.5\u{00a0}MiB",
+                  "keep the binary units together")
+    let quiet = PeerLine(
         address: "10.254.0.9", endpoint: "10.0.0.1:20254",
-        handshakeAgeSeconds: nil, receivedBytes: 0, sentBytes: 148
+        handshakeAgeSeconds: 181, receivedBytes: 0, sentBytes: 148
     )
-    report.expect(direct.pathLabel == "Direct", "label a direct route")
-    report.expect(direct.trafficSummary.contains("148\u{00a0}B"), "show small byte counts exactly")
+    report.expect(quiet.path == .noPath, "a stale handshake is not a usable path")
+    report.expect(quiet.sentLabel == "148\u{00a0}B", "show small byte counts exactly")
+    let legacy = #"{"address":"10.254.0.9","receivedBytes":0,"sentBytes":0}"#
+    let decoded = try? JSONDecoder().decode(PeerLine.self, from: Data(legacy.utf8))
+    report.expect(decoded?.label == "10.254.0.9", "older reports without names still decode")
 }
 
 /// A provider stopped in its sleep callback starts with a fresh relay path.
@@ -1429,7 +1438,7 @@ let tests: [(String, () async -> Void)] = [
     ("a kept join offers no new join", aKeptJoinOffersNoNewJoin),
     ("only an erased join allows a new one", onlyAnErasedJoinAllowsANewOne),
     ("the kept join belongs to its profile", theKeptJoinBelongsToItsProfile),
-    ("only answering peers count as connected", onlyAnsweringPeersCountAsConnected),
+    ("peer groups separate the server link", peerGroupsSeparateTheServerLink),
     ("forgetting erases in every state", forgettingErasesInEveryState),
     ("a failed erase keeps the profile", aFailedEraseKeepsTheProfile),
     ("erasing removes the record and the mesh files", erasingRemovesTheRecordAndTheMeshFiles),

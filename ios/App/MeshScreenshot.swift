@@ -17,6 +17,22 @@ extension Font {
     }
 }
 
+extension View {
+    /// Give the visible title canvas type and retain the title for navigation history.
+    func canvasTitle(_ title: String) -> some View {
+        navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Text(title)
+                        .font(.canvas(semibold: true))
+                        .lineLimit(1)
+                        .accessibilityAddTraits(.isHeader)
+                }
+            }
+    }
+}
+
 /// Lets the user read the same font terms that ship inside the app bundle.
 struct FontLicence: View {
     /// Shows the bundled notices at the user’s chosen text size.
@@ -28,8 +44,7 @@ struct FontLicence: View {
                 .padding()
                 .textSelection(.enabled)
         }
-        .navigationTitle("Font licence")
-        .navigationBarTitleDisplayMode(.inline)
+        .canvasTitle("Font licence")
     }
 
     /// Read the unmodified copyright and licence from the release archive.
