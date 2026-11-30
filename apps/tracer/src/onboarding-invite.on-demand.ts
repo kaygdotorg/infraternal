@@ -57,10 +57,16 @@ export async function mountInvitedPerson(host: HTMLElement, token: string, joine
     back.hidden = true;
     body.replaceChildren();
     alert.textContent = "";
-    if (error instanceof AuthError && error.status === 409) {
+    if (error instanceof AuthError && error.code === "invite_signed_in") {
       title.textContent = "You're already signed in";
       lede.textContent = "Sign out first, or open the link in another browser.";
       action("Sign out", async () => { await logout(); location.reload(); });
+      return;
+    }
+    if (error instanceof AuthError && error.code === "people_full") {
+      title.textContent = "This server is full";
+      lede.textContent = "Ask the person who invited you to free a place, then try this link again.";
+      action("Try again", () => location.reload());
       return;
     }
     if (error instanceof AuthError && [400, 401, 404].includes(error.status ?? 0)) {
@@ -130,7 +136,11 @@ export async function mountInvitedPerson(host: HTMLElement, token: string, joine
         forgetInvite();
         joined(user);
       } catch (error: unknown) {
-        if (error instanceof AuthError && [401, 409].includes(error.status ?? 0)) {
+        if (error instanceof AuthError && (error.code === "invite_signed_in" || error.code === "people_full")) {
+          refusal(error);
+          return;
+        }
+        if (error instanceof AuthError && error.status === 401) {
           // A rejected credential can also mean the invite was used while this tab waited.
           try { await previewInvite(token); } catch (gone: unknown) { refusal(gone); return; }
         }

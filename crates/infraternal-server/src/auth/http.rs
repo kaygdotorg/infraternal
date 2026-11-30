@@ -461,14 +461,28 @@ async fn dispatch(
             Json(json!({"error":"invalid request"})),
         )
             .into_response(),
-        Err(Error::Conflict) => (
-            StatusCode::CONFLICT,
-            Json(json!({"error":"username already exists"})),
+        Err(Error::PeopleUsernameInvalid) => (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error":"username is invalid or reserved","code":"people_username_invalid"}),
+            ),
         )
             .into_response(),
-        Err(error @ (Error::PeopleFull | Error::InviteSignedIn)) => (
+        Err(Error::Conflict) => {
+            let mut body = json!({"error":"username already exists"});
+            if action == "people-invite" {
+                body["code"] = json!("people_username_taken");
+            }
+            (StatusCode::CONFLICT, Json(body)).into_response()
+        }
+        Err(Error::PeopleFull) => (
             StatusCode::CONFLICT,
-            Json(json!({"error":error.to_string()})),
+            Json(json!({"error":"all six places are taken","code":"people_full"})),
+        )
+            .into_response(),
+        Err(Error::InviteSignedIn) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"sign out before accepting the invite","code":"invite_signed_in"})),
         )
             .into_response(),
         Err(Error::RemoteUnavailable) => (

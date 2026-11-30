@@ -125,6 +125,9 @@ pub enum Error {
     Invalid,
     #[error("username already exists")]
     Conflict,
+    /// The inviter chose a malformed or reserved username.
+    #[error("username is invalid or reserved")]
+    PeopleUsernameInvalid,
     /// Six accounts and live invite reservations fill the Community server.
     #[error("all six places are taken")]
     PeopleFull,

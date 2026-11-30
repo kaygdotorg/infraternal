@@ -206,7 +206,7 @@ impl Auth {
         command: Option<&CommandGrant>,
     ) -> Result<NewInvite> {
         if !super::setup::valid_new_username(username) {
-            return Err(Error::Invalid);
+            return Err(Error::PeopleUsernameInvalid);
         }
         let session = hash(token);
         let action = TapAction::InvitePerson {

@@ -50,10 +50,18 @@ interface CredentialOutputs extends Record<string, unknown> {
   prf?: PrfOutputs;
 }
 
-/** Carries safe guidance, the HTTP code and an optional retry deadline. */
+/** Plain guidance for known People responses. The server supplies a code only. */
+const PEOPLE_ERROR_MESSAGES = {
+  people_username_invalid: "That username is invalid or reserved by the system. Choose another username.",
+  people_username_taken: "That username is already in use. Choose another username.",
+  people_full: "All six places are taken. Remove someone or cancel an invite to free one.",
+  invite_signed_in: "You're already signed in.",
+} as const;
+
+/** Carries safe guidance, HTTP status, and a deadline or People code when available. */
 export class AuthError extends Error {
   /** Capture the safe error details supplied by the auth adapter. */
-  constructor(message: string, readonly status?: number, readonly retryAt?: number) {
+  constructor(message: string, readonly status?: number, readonly retryAt?: number, readonly code?: keyof typeof PEOPLE_ERROR_MESSAGES) {
     super(message);
     this.name = "AuthError";
   }
@@ -655,6 +663,13 @@ async function post<Result = unknown>(action: string, body: unknown, headers: Re
     throw new AuthError("Couldn't reach the infraternal server. Check your connection and try again.");
   }
   if (!response.ok) {
+    if (action.startsWith("people-") || action === "registration-finish") {
+      const answer = await response.json().catch(() => undefined) as { code?: unknown } | undefined;
+      if (typeof answer?.code === "string" && Object.hasOwn(PEOPLE_ERROR_MESSAGES, answer.code)) {
+        const code = answer.code as keyof typeof PEOPLE_ERROR_MESSAGES;
+        throw new AuthError(PEOPLE_ERROR_MESSAGES[code], response.status, undefined, code);
+      }
+    }
     const message = response.status >= 500 ? "Server error while completing sign-in. Wait a moment and try again."
       : response.status === 429 ? "Too many attempts. Wait a minute and try again."
       : action === "setup-check" && response.status === 401 ? "That token doesn't match. Run the command shown on the setup screen."

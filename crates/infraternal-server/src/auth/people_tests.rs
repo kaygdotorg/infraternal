@@ -686,3 +686,52 @@ async fn review_people_audit_records_only_safe_facts() {
         assert!(!facts.contains(&hash(secret)));
     }
 }
+
+/// The auth API distinguishes invite and People refusals with stable codes.
+#[tokio::test]
+async fn review_people_http_errors_have_stable_codes() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let router = super::super::http::router(f.auth.clone());
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"owner","role":"member"}),
+        crate::runtime::unix_seconds().unwrap(),
+    )
+    .await;
+    let mut responses = Vec::new();
+    for (action, body) in [
+        ("people-invite", json!({"username":"root","role":"member"})),
+        ("people-invite", json!({"username":"owner","role":"member"})),
+        ("people-invite-preview", json!({"token":random()})),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/auth/{action}"))
+                    .header("origin", ORIGIN)
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("__Host-infraternal={}", f.session))
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        responses.push((status, value["code"].clone()));
+    }
+    assert_eq!(
+        responses,
+        vec![
+            (400, json!("people_username_invalid")),
+            (409, json!("people_username_taken")),
+            (409, json!("invite_signed_in"))
+        ]
+    );
+}
