@@ -238,8 +238,9 @@ async fn fetch_channel_metadata(
     Ok(Some(version))
 }
 
-/// Floors for a new install, kept in sync with scripts/release/install.sh by a fixture check.
+/// The first Edge version accepted by the public installer.
 const EDGE_INSTALL_FLOOR: &str = "edge-20261129T000000Z";
+/// The first Stable version accepted by the public installer.
 const STABLE_INSTALL_FLOOR: &str = "0.1.0";
 
 /// Compare validated versions without rounding arbitrarily long Stable version components.
@@ -259,9 +260,10 @@ fn meets_install_floor(channel: &str, version: &str) -> bool {
             got.len().cmp(&want.len()).then_with(|| got.cmp(want))
         })
         .find(|order| !order.is_eq())
-        .is_none_or(|order| order.is_gt())
+        .is_none_or(std::cmp::Ordering::is_gt)
 }
 
+/// Keep the server's install floors and Stable version length bound in sync with the shell installer.
 #[cfg(test)]
 #[test]
 fn mac_release_floors_match_the_public_installer() {

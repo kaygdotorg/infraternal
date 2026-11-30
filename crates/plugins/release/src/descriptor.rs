@@ -44,6 +44,7 @@ pub const CHANNEL_SET: ActionDef = ActionDef {
     api_scope: None,
     fresh_passkey: false,
 };
+/// Look up the selected channel and, on request, check whether it supports a Mac install.
 pub const LATEST: ActionDef = ActionDef {
     id: "release.latest",
     summary: "Show the newest verified release on the server's channel.",

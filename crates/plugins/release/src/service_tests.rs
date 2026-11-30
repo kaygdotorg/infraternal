@@ -64,6 +64,7 @@ async fn default_stable_refuses_silent_edge_and_persists_explicit_opt_in() {
     );
     assert_eq!(lookup.0.load(Ordering::Relaxed), 1);
 }
+/// A disabled release plugin refuses settings actions and starts no release lookup.
 #[tokio::test]
 async fn disabled_feature_starts_no_lookup_and_rejects_settings() {
     let (service, lookup) = fixture().await;

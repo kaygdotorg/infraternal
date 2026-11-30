@@ -28,6 +28,7 @@ fn sign_fixture(path: &Path, key: &Path, namespace: &str, data: &[u8]) -> Vec<u8
 #[tokio::test]
 async fn mac_install_uses_the_signed_pointer_floor_and_manifest() {
     use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
     let fixture = Release::new(16);
     let key = fixture.root.join("mac-fixture-key");
     assert!(
@@ -142,10 +143,12 @@ async fn mac_install_uses_the_signed_pointer_floor_and_manifest() {
             base16ct::HexDisplay(&Sha256::digest(&version_file))
         );
         if mac {
-            manifest.push_str(&format!(
-                "{:x}  infraternal-macos-arm64.zip\n",
+            writeln!(
+                manifest,
+                "{:x}  infraternal-macos-arm64.zip",
                 base16ct::HexDisplay(&Sha256::digest(b"fixture"))
-            ));
+            )
+            .unwrap();
         }
         let signature = sign_fixture(
             &fixture.root.join("new-sums"),
