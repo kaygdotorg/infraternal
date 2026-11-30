@@ -269,8 +269,10 @@ function statusBadge(label: string, tone: "ok" | "warn" | "danger" | "busy" | "m
   const span = document.createElement("span");
   span.className = "vm-status";
   span.dataset.tone = tone;
-  const path = mark === "check" ? GLYPH.check : mark === "spin" ? GLYPH.spin : mark === "alert" ? GLYPH.alert : GLYPH.stop;
-  span.innerHTML = `${svg(path, mark === "spin" ? "vm-spin" : undefined)}<span>${label}</span>`;
+  const markHtml = mark === "spin"
+    ? '<span class="ui-spinner" aria-hidden="true"></span>'
+    : svg(mark === "check" ? GLYPH.check : mark === "alert" ? GLYPH.alert : GLYPH.stop);
+  span.innerHTML = `${markHtml}<span>${label}</span>`;
   return span;
 }
 
@@ -615,8 +617,10 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
         const row = document.createElement("div");
         row.className = "vm-step";
         row.dataset.state = it.st;
-        const ic = it.st === "done" ? GLYPH.check : it.st === "active" ? GLYPH.spin : GLYPH.circle;
-        row.innerHTML = `<span class="vm-step-left">${svg(ic, it.st === "active" ? "vm-spin" : undefined)}<span>${it.label}</span></span><span class="vm-step-meta">${it.meta}</span>`;
+        const markHtml = it.st === "active"
+          ? '<span class="ui-spinner" aria-hidden="true"></span>'
+          : svg(it.st === "done" ? GLYPH.check : GLYPH.circle);
+        row.innerHTML = `<span class="vm-step-left">${markHtml}<span>${it.label}</span></span><span class="vm-step-meta">${it.meta}</span>`;
         steps.append(row);
       }
       progCard.append(steps, track);
@@ -771,8 +775,10 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
         const row = document.createElement("div");
         row.className = "vm-step";
         row.dataset.state = it.st;
-        const ic = it.st === "done" ? GLYPH.check : it.st === "active" ? GLYPH.spin : GLYPH.circle;
-        row.innerHTML = `<span class="vm-step-left">${svg(ic, it.st === "active" ? "vm-spin" : undefined)}<span>${it.label}</span></span><span class="vm-step-meta">${it.meta}</span>`;
+        const markHtml = it.st === "active"
+          ? '<span class="ui-spinner" aria-hidden="true"></span>'
+          : svg(it.st === "done" ? GLYPH.check : GLYPH.circle);
+        row.innerHTML = `<span class="vm-step-left">${markHtml}<span>${it.label}</span></span><span class="vm-step-meta">${it.meta}</span>`;
         steps.append(row);
       }
       progCard.append(steps, track);

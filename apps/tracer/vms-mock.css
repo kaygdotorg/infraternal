@@ -304,15 +304,6 @@
 .vm-status[data-tone="busy"] { color: var(--accent); }
 .vm-status[data-tone="muted"] { color: var(--ui-text-secondary); }
 
-/* Brisk 600 ms spinner for active start / move states (TASTE §3). */
-@keyframes vm-spin { to { transform: rotate(360deg); } }
-.vm-spin {
-  animation: vm-spin 600ms linear infinite;
-}
-@media (prefers-reduced-motion: reduce) {
-  .vm-spin { animation: none; }
-}
-
 /* Progress bar and staged checklist. */
 .vm-progress-track {
   height: 0.375rem;
