@@ -387,7 +387,7 @@ export function createSessionUi(cx: Ctx): SessionUiPart {
           const group = el("section", "cl-sx-group");
           group.setAttribute("role", "group");
           group.setAttribute("aria-label", STATE_LABEL[state]);
-          const ul = el("ul", "cl-sx-list");
+          const ul = el("ul", "cl-sx-list ui-row-card");
           for (const s of members) ul.append(this.row(host, s));
           group.append(el("h3", "cl-sx-eyebrow", STATE_LABEL[state]), ul);
           rows.push(group);
@@ -419,11 +419,11 @@ export function createSessionUi(cx: Ctx): SessionUiPart {
     }
 
     private row(host: string, s: SessionRecord): HTMLElement {
-      const li = el("li", "cl-sx-row");
+      const li = el("li", "cl-sx-row ui-list-tint");
       li.dataset.id = s.id;
       li.dataset.state = s.state;
       const current = this.rec.model.sessionId === s.id;
-      if (current) li.dataset.current = "";
+      if (current) { li.dataset.current = ""; li.dataset.selected = "true"; }
       const failed = s.state === "exited" && !s.gone && (s.exit?.code ?? 0) !== 0;
       const mark = s.gone ? "ended" : s.state === "exited" ? (failed ? "fail" : "ok") : s.activity;
       const detail = [
