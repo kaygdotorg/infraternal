@@ -791,7 +791,7 @@ fn write_rendered(output: Result<String, serde_json::Error>, to_stderr: bool, fi
 mod tests {
     //! Snapshots text output, terminal colour, wrapping, and the stable JSON envelope.
 
-    use infraternal_plugin_api::{JsonSchema, JsonSchemaType};
+    use infraternal_plugin_api::{JsonSchema, JsonSchemaType, present};
     use serde_json::json;
 
     use super::{
