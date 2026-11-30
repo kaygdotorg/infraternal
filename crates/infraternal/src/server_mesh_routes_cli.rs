@@ -1,27 +1,33 @@
-//! `infraternal server mesh routes …`: approve the networks machines advertise, from the server machine
-//! (D197 M3, #580, D400).
+//! Manage subnet routes (D197 M3, #580) and publish nodes (#640) from the server machine (D400).
 //!
 //! | command | action |
 //! |---|---|
 //! | `routes` | `mesh.route.list` |
 //! | `routes approve <NODE> <NETWORK> [--keep-source]` | `mesh.route.approve` |
 //! | `routes revoke <ROUTE>` | `mesh.route.revoke` |
+//! | `publish node list` | `publish.node.list` |
+//! | `publish node mark <NODE>` | `publish.node.mark` |
+//! | `publish node unmark <NODE>` | `publish.node.unmark` |
 //!
 //! Like `server update`, these are a thin client over the running server's own actions, reached
 //! through its private control socket ([`infraternal_server::release_control`]): they work only on
-//! the server machine, as root or the account the server runs as, with no passkey (D400). The web
-//! app and other devices call the same actions as the owner with a fresh passkey.
+//! the server machine, as root or the account the server runs as, with no passkey (D400).
+//! Subnet approvals from the web app and other devices use the owner's fresh passkey.
 //!
 //! `NODE` is a mesh name or node number. A name is resolved from the route list itself, so only a
 //! machine that advertises something can be named, and an unknown or ambiguous name is refused
 //! before anything is sent. A refused approval (an overlap, an unroutable network) prints the
 //! server's sentence and exits with a usage error.
 use crate::cli::output::{CommandResult, CommandState, Exit, emit};
+use infraternal_plugin_api::ActionPermission;
+use infraternal_plugin_mesh::publish_node_api::{
+    LIST as PUBLISH_LIST, MARK, UNMARK, valid_selector,
+};
 use infraternal_server::release_control::{CallError, call};
 use serde_json::{Value, json};
 use std::{path::Path, process::ExitCode};
 
-/// Run one `infraternal server mesh routes` command selected by `definition`.
+/// Run an operator route or publish node command over the server control socket.
 pub(crate) fn run(
     definition: &infraternal_plugin_api::ActionDefinition,
     matches: &clap::ArgMatches,
@@ -44,10 +50,18 @@ pub(crate) fn run(
             Exit::Failed,
         );
     };
-    let name = definition.command.last().map_or("", String::as_str);
+    let action = match &definition.contract.permission {
+        ActionPermission::One(action) => action.as_str(),
+        ActionPermission::Any { .. } => "",
+    };
     let result = crate::block_on(&runtime, async {
-        match name {
-            "approve" => {
+        match action {
+            PUBLISH_LIST => publish_nodes(&data).await,
+            MARK | UNMARK => {
+                let node = matches.get_one::<String>("node").map_or("", String::as_str);
+                change_publish_node(&data, action, node).await
+            }
+            "mesh.route.approve" => {
                 let node = matches
                     .get_one::<String>("node")
                     .map(String::as_str)
@@ -64,11 +78,16 @@ pub(crate) fn run(
                 )
                 .await
             }
-            "revoke" => {
+            "mesh.route.revoke" => {
                 let route = matches.get_one::<i64>("route").copied().unwrap_or(0);
                 revoke(&data, route).await
             }
-            _ => list(&data).await,
+            "mesh.route.list" => list(&data).await,
+            _ => Err((
+                "The command has no local server action.".into(),
+                "",
+                Exit::Failed,
+            )),
         }
     });
     match result {
@@ -272,4 +291,142 @@ async fn revoke(data: &Path, route: i64) -> Answer {
         String::new(),
         value,
     ))
+}
+
+/// List assigned nodes, including assignments that the target has yet to receive.
+async fn publish_nodes(data: &Path) -> Answer {
+    let mut publish_nodes = Vec::new();
+    let mut after = 0;
+    loop {
+        let mut page = call(data, PUBLISH_LIST, &json!({"after": after}))
+            .await
+            .map_err(from_publish_node_call)?;
+        let Value::Array(mut page_nodes) = page["publish_nodes"].take() else {
+            return Err(from_publish_node_call(CallError::Broken));
+        };
+        publish_nodes.append(&mut page_nodes);
+        let Some(next) = page["next_after"].as_i64() else {
+            break;
+        };
+        if next <= after {
+            return Err(from_publish_node_call(CallError::Broken));
+        }
+        after = next;
+    }
+    let rows: Vec<_> = publish_nodes
+        .iter()
+        .map(|node| {
+            vec![
+                node["node_id"].to_string(),
+                node["name"].as_str().unwrap_or("?").to_owned(),
+            ]
+        })
+        .collect();
+    let body = infraternal_plugin_api::present::table(
+        &["Node", "Machine"],
+        &rows,
+        2,
+        crate::cli::output::RenderOptions::detect(false).usable_width(),
+        None,
+    );
+    let message = if rows.is_empty() {
+        "No publish nodes are assigned.".to_owned()
+    } else {
+        format!("Publish nodes assigned: {}.", rows.len())
+    };
+    Ok((message, body, json!({"publish_nodes":publish_nodes})))
+}
+
+/// Change one assignment using the same resolved node identity for reads and writes.
+async fn change_publish_node(data: &Path, action: &str, node: &str) -> Answer {
+    if !valid_selector(node) {
+        return Err(from_publish_node_call(CallError::Refused(
+            "invalid input".into(),
+        )));
+    }
+    let value = call(data, action, &json!({"node":node}))
+        .await
+        .map_err(from_publish_node_call)?;
+    let name = value["publish_node"]["name"].as_str().unwrap_or(node);
+    let message = if value["assigned"] == true {
+        format!("{name} is a publish node.")
+    } else {
+        format!("Publish role cleared for {name}.")
+    };
+    Ok((message, String::new(), value))
+}
+
+/// Explain a role-management failure with the shared D303 exit codes.
+fn from_publish_node_call(error: CallError) -> (String, &'static str, Exit) {
+    const HELP: &str = "See infraternal publish node --help.";
+    match error {
+        CallError::NotAllowed => (
+            "Only root or the account the server runs as may manage publish node assignments here."
+                .into(),
+            "Run it on the server machine as root or as the server account.",
+            Exit::NotAllowed,
+        ),
+        CallError::Closed => (
+            "The server closed the connection without answering.".into(),
+            "Check that the running server supports publish node assignments.",
+            Exit::Unreachable,
+        ),
+        CallError::Refused(reason) => match reason.as_str() {
+            "not an update action" => (
+                "The running server does not support publish node assignments.".into(),
+                "Update the server, then run the command again.",
+                Exit::Unreachable,
+            ),
+            "invalid input" => (
+                "The server did not accept the node selector.".into(),
+                "Use a mesh name or node number that identifies exactly one node.",
+                Exit::Usage,
+            ),
+            "not found" => (
+                "No mesh node matches that selector.".into(),
+                HELP,
+                Exit::NotFound,
+            ),
+            "forbidden" => (
+                "Finish setting up the server owner first.".into(),
+                HELP,
+                Exit::NotAllowed,
+            ),
+            "publish node ineligible" => (
+                "Only a Linux node installed as root can become a publish node.".into(),
+                "Choose an eligible mesh node.",
+                Exit::Usage,
+            ),
+            "mesh unavailable" => (
+                "Mesh is unavailable on this server.".into(),
+                HELP,
+                Exit::Unreachable,
+            ),
+            _ => (format!("The server refused: {reason}."), HELP, Exit::Failed),
+        },
+        other => from_call(other),
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    //! Pin Publish's local usage errors and the older-server reply (#640).
+
+    use super::*;
+
+    /// A selector larger than the server frame fails as usage even with the server off.
+    #[tokio::test]
+    async fn publish_node_rejects_oversized_selector_before_contacting_the_server() {
+        let result = change_publish_node(Path::new("/"), MARK, &"x".repeat(4096)).await;
+        assert!(matches!(result, Err((_, _, Exit::Usage))));
+    }
+
+    /// A running server that predates Publish explains why the command is unavailable.
+    #[test]
+    fn publish_node_explains_older_server_refusal() {
+        let (message, _, exit) =
+            from_publish_node_call(CallError::Refused("not an update action".into()));
+        assert!(message.contains("does not support publish node assignments"));
+        assert_eq!(exit, Exit::Unreachable);
+    }
 }

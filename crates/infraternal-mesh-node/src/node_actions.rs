@@ -122,6 +122,14 @@ pub const ACTIONS: &[ActionDef] = &[
 /// The control actions an infraternal agent registers for its Mesh node.
 pub const CONTROL_ACTIONS: &[ActionDef] = &[
     action(
+        infraternal_plugin_api::mesh_publish::ACTION,
+        "Record the Publish role assignment",
+        r#"{"type":"object","properties":{"assigned":{"type":"boolean"}},"required":["assigned"],"additionalProperties":false}"#,
+        r#"{"type":"object","properties":{"accepted":{"type":"boolean"}},"required":["accepted"],"additionalProperties":false}"#,
+        Effect::Write,
+        &["Record the authenticated coordinator's assignment without changing mesh policy."],
+    ),
+    action(
         "mesh.relays",
         "Take the relay list, and the relay role when given",
         r#"{"type":"object"}"#,
@@ -363,6 +371,8 @@ pub enum Request {
     Peers(Page),
     /// The coordinator's relay list, already checked against its bounds (D402 Q2).
     Relays(Box<crate::relay_list::RelayList>),
+    /// Assignment metadata for status, separate from the mesh snapshot (D295).
+    PublishAssignment(infraternal_plugin_api::mesh_publish::Assignment),
 }
 /// Parse the same bounded strict object accepted by the authenticated dispatcher.
 /// # Errors
@@ -412,6 +422,9 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<Request, PluginError> 
         }
         "mesh.configure" => Ok(Request::Configure(Box::new(parse(input)?))),
         "mesh.peers" => Ok(Request::Peers(parse(input)?)),
+        infraternal_plugin_api::mesh_publish::ACTION => {
+            Ok(Request::PublishAssignment(parse(input)?))
+        }
         "mesh.relays" => {
             let list: crate::relay_list::RelayList = parse(input)?;
             if !list.valid() {
