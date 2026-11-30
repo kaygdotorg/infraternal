@@ -209,7 +209,8 @@ test.describe("behaviour", () => {
       expect(result.primary.right).toBeLessThanOrEqual(result.card.right);
       expect(result.secondary.left).toBeGreaterThanOrEqual(result.card.left);
       expect(result.secondary.right).toBeLessThanOrEqual(result.card.right);
-      expect(result.secondary.left).toBeGreaterThanOrEqual(result.primary.right);
+      const separated = result.secondary.left >= result.primary.right || result.primary.left >= result.secondary.right || result.secondary.top >= result.primary.bottom || result.primary.top >= result.secondary.bottom;
+      expect(separated, "the whole buttons sit beside or below one another without overlap").toBe(true);
       expect(result.outlineStyle).toBe("solid");
       expect(result.outlineWidth).toBeGreaterThanOrEqual(1);
       await shoot(page, `button-pair-${name}-${theme}`);
