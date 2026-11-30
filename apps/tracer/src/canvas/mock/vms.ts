@@ -113,7 +113,7 @@ const HOSTS: readonly VmHost[] = [
   { name: "build-01", os: "debian", arch: "x86_64", freeRamGib: 44.8, totalRamGib: 64, reserveRamGib: 2, freeDiskGib: 312, meshPath: "Direct", estMoveSeconds: 18 },
   { name: "nix-cache", os: "nixos", arch: "x86_64", freeRamGib: 22.4, totalRamGib: 32, reserveRamGib: 2, freeDiskGib: 184, meshPath: "Direct", estMoveSeconds: 18 },
   { name: "edge-arm", os: "ubuntu", arch: "x86_64", freeRamGib: 6.2, totalRamGib: 16, reserveRamGib: 2, freeDiskGib: 92, meshPath: "Relayed", estMoveSeconds: 95 },
-  { name: "studio-mac", os: "macos", arch: "arm64", freeRamGib: 18.0, totalRamGib: 32, reserveRamGib: 4, freeDiskGib: 420, meshPath: "Direct", estMoveSeconds: 15 },
+  { name: "studio-mac", os: "apple", arch: "arm64", freeRamGib: 18.0, totalRamGib: 32, reserveRamGib: 4, freeDiskGib: 420, meshPath: "Direct", estMoveSeconds: 15 },
 ];
 
 /** Initial managed VMs shown in non-empty states. */
@@ -283,7 +283,7 @@ function kvGroup(heading: string, rows: ReadonlyArray<KeyValueRow & { statusTone
   head.textContent = heading;
   const card = document.createElement("div");
   card.className = "vm-group-card";
-  const list = createKeyValueList();
+  const list = createKeyValueList(heading);
   list.set(rows.map(({ statusTone: _tone, ...rest }) => rest));
   const rowEls = list.root.querySelectorAll<HTMLElement>(".ui-kv-row");
   rows.forEach((r, idx) => {
