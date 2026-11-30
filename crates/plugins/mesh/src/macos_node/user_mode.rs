@@ -61,7 +61,8 @@ impl RelayHostRoutes {
                 async move {
                     tokio::task::spawn_blocking(move || {
                         let socket = socket.upgrade().ok_or(io::ErrorKind::NotConnected)?;
-                        let request = crate::macos_user_mode::Request::RelayHostRoute { address, mtu };
+                        let request =
+                            crate::macos_user_mode::Request::RelayHostRoute { address, mtu };
                         crate::macos_helper::request(&request, Some(socket.get_ref().as_fd()))
                             .map(|_| ())
                     })
@@ -107,7 +108,11 @@ async fn maintain_relay_host_routes<F>(
             .map(|(address, mtu)| (address, Some(mtu)))
             .collect();
         let mut failed = false;
-        for (address, mtu) in clears.into_iter().map(|address| (address, None)).chain(changes) {
+        for (address, mtu) in clears
+            .into_iter()
+            .map(|address| (address, None))
+            .chain(changes)
+        {
             if updates.has_changed().unwrap_or(true) {
                 break;
             }
