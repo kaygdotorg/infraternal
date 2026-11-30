@@ -26,10 +26,10 @@
  */
 import { createSpinner, hostIconMarkup, hostSourceIconMarkup, installFocusRing, mountChipInput, mountStepStatus, PaneStepper, Spring, springCheckbox, createKeyValueList } from "../../../../../packages/ui/src/index";
 import { triggeredByKeyboard } from "../../../../../packages/ui/src/input-source";
-import { copyFeedback, CLIPBOARD, swapIcon } from "../../../../../packages/ui/src/copy-feedback";
 import type { Chip, ChipInputController, HostPlatform, HostSource, StepStatusController, Tick, ToastController } from "../../../../../packages/ui/src/index";
 import { awaitingFresh, awaitingKey, foldEvent, pendingTarget, ProvisioningRun, targetIdFor } from "../../provisioning-client";
 import type { BootstrapEvent, FailureDetail, StartTarget, TargetView } from "../../provisioning-client";
+import { onDemand } from "../../on-demand";
 import type { FlowHost, FlowSurface } from "./flow-host";
 import { hostKeyPresentation } from "./host-key";
 import { ICON, escapeHtml, svg } from "./icons";
@@ -381,11 +381,6 @@ export class Wizard {
     this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back">Back</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="close"><span>Done</span></button>`);
   }
 
-  /** Use the same copy control for the Mac card and an SSH attempt that found a Mac. */
-  private macJoinBlock(): string {
-    return `<div class="auth-command ah-local-command" role="group" aria-label="Join command"><code data-join-command tabindex="0"></code><button class="icon-action" type="button" data-ah="copy-join-command" aria-label="Copy command">${swapIcon(CLIPBOARD)}</button></div>`;
-  }
-
   /** Both entry points keep the instruction hidden until the server can offer it. */
   private macReleaseBlock(instruction: string): string {
     return `<div data-mac-release data-instruction="${escapeHtml(instruction)}"><div aria-live="polite" data-mac-status></div><div data-mac-command></div></div>`;
@@ -397,36 +392,21 @@ export class Wizard {
     const status = section.querySelector<HTMLElement>("[data-mac-status]")!;
     const content = section.querySelector<HTMLElement>("[data-mac-command]")!;
     const stillHere = (): boolean => this.alive && !this.closing && this.current === page;
-    const retry = `<button class="ui-button ah-secondary" type="button" data-ah="retry-mac-release">Retry</button>`;
     status.innerHTML = `<p class="ah-lede">Checking for a signed Mac release…</p>`;
     content.replaceChildren();
     try {
-      const { channel, state } = await this.deps.service.macRelease();
+      const [{ renderMacRelease }, release] = await Promise.all([
+        onDemand(() => import("./mac-release.on-demand")),
+        this.deps.service.macRelease(),
+      ]);
       if (!stillHere()) return;
-      if (state === "empty") {
-        status.innerHTML = `<p class="ah-lede">No signed Mac release for ${channel === "edge" ? "Edge" : "Stable"}</p>
-          <p class="ah-text">Wait for a signed Mac release on this channel, then retry.</p>`;
-        content.innerHTML = retry;
-        return;
-      }
-      const local = page.dataset.page === "mac";
-      status.replaceChildren();
-      content.innerHTML = `<p class="${local ? "ah-lede" : "ah-text"}">${escapeHtml(section.dataset.instruction ?? "")}</p>
-        ${this.macJoinBlock()}${local ? '<p class="ah-text">Allow the mesh helper, then open the link in Terminal to approve the Mac with your passkey.</p>' : ""}`;
-      this.setMacJoinCommand(content, channel);
+      renderMacRelease(section, release, page.dataset.page === "mac");
+      if (release.state === "verified") return;
     } catch {
       if (!stillHere()) return;
       status.innerHTML = `<p class="ah-lede">Couldn't check for a signed Mac release.</p>`;
-      content.innerHTML = retry;
     }
-  }
-
-  /** Use the verified channel and pass only the server's public origin as a literal argument. */
-  private setMacJoinCommand(content: HTMLElement, channel: "edge" | "stable"): void {
-    const origin = location.origin.replaceAll("'", "'\\''");
-    const command = `curl -qfsSL --proto-redir =https https://infraternal.com/install | sh -s -- --channel ${channel} --join '${origin}'`;
-    content.querySelector<HTMLElement>("[data-join-command]")!.textContent = command;
-    content.querySelector<HTMLButtonElement>("[data-ah='copy-join-command']")!.dataset.command = command;
+    content.innerHTML = `<button class="ui-button ah-secondary" type="button" data-ah="retry-mac-release">Retry</button>`;
   }
 
   /** How a target relates to the listed hosts that are not added yet. */
@@ -1355,7 +1335,6 @@ export class Wizard {
     else if (action === "take-over") { if (this.fixing) this.takeOver(this.fixing); }
     else if (action === "back-failure") this.go("failure", -1);
     else if (action === "install") { this.installFrom = this.page === "choose" ? "choose" : "failure"; this.go("install"); }
-    else if (action === "copy-join-command") { const command = target.dataset.command; if (command) void copyFeedback(target, command, event.detail === 0); }
     else if (action === "retry-mac-release" && this.current?.contains(target)) {
       this.current.tabIndex = -1;
       this.current.focus({ preventScroll: true });
