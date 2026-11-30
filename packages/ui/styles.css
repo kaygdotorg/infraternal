@@ -526,6 +526,8 @@
   transition: background-color var(--t-press) ease, transform var(--t-press) var(--ease-out, ease-out);
 }
 .ui-window-pill:active { transform: scale(var(--ui-press-scale)); }
+/* A card without a frame lock can use all the header space left by its actions. */
+.ui-window:not(:has(> .ui-window-lock)) .ui-window-pill { max-width: 100%; }
 .ui-window-mark { display: grid; flex: none; place-items: center; width: var(--ui-icon); height: var(--ui-icon); color: var(--fg-2); }
 .ui-window-mark svg { width: 100%; height: 100%; fill: currentColor; stroke: none; }
 /* Line glyphs (a flow's mark, not a host platform) draw as the 1.5 stroke icons everywhere else. */
