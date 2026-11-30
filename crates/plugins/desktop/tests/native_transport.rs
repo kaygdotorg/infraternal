@@ -97,6 +97,8 @@ fn responsive_native_pipes_at_concurrent_scale() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Check that writes to one, ten and fifty companions that never read their
+/// input all end at the operation deadline, and print how long that took.
 #[test]
 #[ignore = "Native nonreading-pipe deadline at 1/10/50 companions; run alone"]
 fn nonreading_native_pipes_at_concurrent_scale() {
