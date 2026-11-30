@@ -160,7 +160,7 @@ export interface HostsApi {
   statuses?: StatusActionPref[];
 }
 
-/** One titled status group. `grouped` wraps its row in the shared card; the Account page keeps its current layout until that page is converted. */
+/** One titled status group. `grouped` wraps its row in the shared card used by Hosts and Account. */
 function statusBlock(pref: StatusActionPref, grouped = false): { block: HTMLElement; dispose(): void } {
   const block = document.createElement("section");
   block.dataset.kind = pref.id;
@@ -343,13 +343,13 @@ export function renderAccount(container: HTMLElement, api: AccountApi): () => vo
   root.className = "ui-sp";
   container.append(root);
   const lists = factSections(root, "Account", api.groups ?? []);
-  const statuses = (api.statuses ?? []).map((status) => statusBlock(status));
+  const statuses = (api.statuses ?? []).map((status) => statusBlock(status, true));
   root.append(...statuses.map((status) => status.block));
   const block = document.createElement("section");
   block.dataset.kind = "this-device";
   block.append(heading("This device"));
   const row = document.createElement("div");
-  row.className = "ui-sp-row ui-sp-status";
+  row.className = "ui-sp-row ui-sp-status ui-list-tint";
   row.innerHTML = '<span class="ui-sp-names"><span class="ui-sp-label"></span><span class="ui-sp-hint"></span></span>';
   (row.querySelector(".ui-sp-label") as HTMLElement).textContent = "Sign out of this device";
   (row.querySelector(".ui-sp-hint") as HTMLElement).textContent = "You will need your passkey to sign in again";
@@ -362,7 +362,10 @@ export function renderAccount(container: HTMLElement, api: AccountApi): () => vo
   button.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS.signOut}</svg>`;
   button.addEventListener("click", () => api.signOut(button));
   row.append(button);
-  block.append(row);
+  const card = document.createElement("div");
+  card.className = "ui-row-card";
+  card.append(row);
+  block.append(card);
   root.append(block);
   return () => { for (const l of lists) l.dispose(); for (const status of statuses) status.dispose(); root.remove(); };
 }
