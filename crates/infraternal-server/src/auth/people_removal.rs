@@ -191,16 +191,37 @@ async fn retire_host(
         "UPDATE remote_hosts SET revoked_at=MAX(created_at,?,unixepoch()) WHERE id=? AND mode='device'",
     )
     .bind(now).bind(host).execute(&mut **tx).await?.rows_affected() > 0;
-    if !device {
-        // As with an ordinary host retirement, this row also retires the
-        // host's mesh node. Keep the certificate for cleanup-only reconnect.
-        sqlx::query("INSERT INTO remote_login_cleanup(host_id,person_id) VALUES(?,?)")
-            .bind(host)
-            .bind(person)
-            .execute(&mut **tx)
-            .await?;
+    if device {
+        return Ok(true);
     }
-    Ok(device)
+
+    // Keep the certificate for cleanup-only reconnect while a receipt is due.
+    let inserted = sqlx::query(
+        "INSERT INTO remote_login_cleanup(host_id,person_id) VALUES(?,?) ON CONFLICT(host_id) DO NOTHING",
+    )
+    .bind(host)
+    .bind(person)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if inserted == 1 {
+        return Ok(false);
+    }
+
+    // A legacy live host may already have a confirmed receipt. Keep that
+    // receipt and retire the host directly, since no delivery is outstanding.
+    let retired = sqlx::query(
+        "UPDATE remote_hosts SET revoked_at=MAX(created_at,?,unixepoch())
+         WHERE id=? AND EXISTS(SELECT 1 FROM remote_login_cleanup WHERE host_id=? AND confirmed=1)",
+    )
+    .bind(now)
+    .bind(host)
+    .bind(host)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected()
+        == 1;
+    Ok(retired)
 }
 
 /// Remove bearer and credential rows together; keep the tombstone for audit and cleanup receipts.

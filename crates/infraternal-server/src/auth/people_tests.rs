@@ -864,3 +864,47 @@ async fn review_people_invalid_invite_precedes_seat_limit() {
         Err(Error::Denied)
     ));
 }
+/// A host cleanup receipt that already exists does not prevent account retirement.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn review_people_existing_confirmed_cleanup_keeps_removal_idempotent() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let (removal, _) = review_removal(&f);
+    let (person, host) = review_owned_host(&f, "rootless", Some(1000)).await;
+    sqlx::query("INSERT INTO remote_login_cleanup(host_id,person_id,confirmed) VALUES(?,?,1)")
+        .bind(host.as_bytes().as_slice())
+        .bind(&person)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    // The confirmed transition retires the machine. Recreate the legacy boundary
+    // with a live row and a confirmed receipt in the same fixture.
+    sqlx::query("UPDATE remote_hosts SET revoked_at=NULL WHERE id=?")
+        .bind(host.as_bytes().as_slice())
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        removal
+            .remove(&f.auth, &f.session, person, NOW)
+            .await
+            .unwrap()["ok"],
+        true
+    );
+    let receipts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM remote_login_cleanup WHERE host_id=? AND confirmed=1",
+    )
+    .bind(host.as_bytes().as_slice())
+    .fetch_one(&f.auth.pool)
+    .await
+    .unwrap();
+    let retired: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM remote_hosts WHERE id=?")
+            .bind(host.as_bytes().as_slice())
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert!(retired);
+    assert_eq!(receipts, 1);
+}
