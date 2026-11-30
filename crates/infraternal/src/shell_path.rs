@@ -146,13 +146,12 @@ mod tests {
             Some(Path::new("/Users/kayg/dotfiles/.zshrc").to_owned())
         );
         assert_eq!(
-            shell.path_line(Path::new(
-                "/Users/kayg/Library/Application Support/infraternal/bin"
-            )),
-            Ok(
-                "export PATH='/Users/kayg/Library/Application Support/infraternal/bin':\"$PATH\""
-                    .to_owned()
-            )
+            shell
+                .path_line(Path::new(
+                    "/Users/kayg/Library/Application Support/infraternal/bin"
+                ))
+                .expect("valid zsh path should produce a PATH assignment"),
+            "export PATH='/Users/kayg/Library/Application Support/infraternal/bin':\"$PATH\""
         );
     }
 
@@ -167,8 +166,10 @@ mod tests {
             Some(Path::new("/Users/kayg/.bash_profile").to_owned())
         );
         assert_eq!(
-            shell.path_line(Path::new("/Users/kayg/bin")),
-            Ok("export PATH='/Users/kayg/bin':\"$PATH\"".to_owned())
+            shell
+                .path_line(Path::new("/Users/kayg/bin"))
+                .expect("valid bash path should produce a PATH assignment"),
+            "export PATH='/Users/kayg/bin':\"$PATH\""
         );
     }
 
@@ -187,13 +188,12 @@ mod tests {
             Some(Path::new("/Users/kayg/config/fish/config.fish").to_owned())
         );
         assert_eq!(
-            shell.path_line(Path::new(
-                "/Users/kayg/Library/Application Support/infraternal/bin"
-            )),
-            Ok(
-                "set -gx PATH '/Users/kayg/Library/Application Support/infraternal/bin' $PATH"
-                    .to_owned()
-            )
+            shell
+                .path_line(Path::new(
+                    "/Users/kayg/Library/Application Support/infraternal/bin"
+                ))
+                .expect("valid fish path should produce a PATH assignment"),
+            "set -gx PATH '/Users/kayg/Library/Application Support/infraternal/bin' $PATH"
         );
     }
 
@@ -219,8 +219,10 @@ mod tests {
             None
         );
         assert_eq!(
-            shell.path_line(Path::new("/Users/kayg/bin")),
-            Ok("export PATH='/Users/kayg/bin':\"$PATH\"".to_owned())
+            shell
+                .path_line(Path::new("/Users/kayg/bin"))
+                .expect("valid manual path should produce a PATH assignment"),
+            "export PATH='/Users/kayg/bin':\"$PATH\""
         );
     }
 
