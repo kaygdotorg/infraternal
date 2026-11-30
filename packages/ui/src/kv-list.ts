@@ -30,6 +30,7 @@
 import { copyTextInPlace } from "./copy-feedback";
 import { ICONS } from "./icons";
 
+/** One fact in a shared list, with optional copy text, action, or detail panel. */
 export interface KeyValueRow {
   key: string;
   value: string;
