@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 import { blurPercent, blurPx, createThemeStore, restore } from "./model";
 import { THEMES } from "../../../../../packages/ui/src/themes";
-import { backgroundCss, customGradient, GRADIENT_IDS, gradientColours, gradientsFor, isSolid, SOLID_IDS, solidsFor } from "./gradients";
+import { backgroundCss, customGradient, GRADIENT_IDS, gradientsFor, isSolid, SOLID_IDS, solidsFor } from "./gradients";
 
 /** Standard appearance used as the starting point for store behavior tests. */
 const basics = { colors: "mocha", font: "maple-mono-nf", uiSize: 100 };
@@ -95,16 +95,12 @@ test("a theme holds its background: Solid starts solid, the others a gradient; i
   expect(store.changed("tinted")).toBe(true);
 });
 
-test("every scheme gets the same nine gradients, recoloured from its own palette, and text keeps its contrast over them", () => {
-  const lum = (hex: string): number => { const f = (v: number): number => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(parseInt(hex.slice(1, 3), 16)) + 0.7152 * f(parseInt(hex.slice(3, 5), 16)) + 0.0722 * f(parseInt(hex.slice(5, 7), 16)); };
-  const ratio = (a: string, b: string): number => (Math.max(lum(a), lum(b)) + 0.05) / (Math.min(lum(a), lum(b)) + 0.05);
+test("every scheme gets the same nine gradients, recoloured from its own palette", () => {
   for (const [id, theme] of Object.entries(THEMES)) {
     const list = gradientsFor(theme);
     expect(list.map((g) => g.id), id).toEqual([...GRADIENT_IDS]);
     expect(new Set(list.map((g) => g.css)).size, `${id}: no two gradients are the same`).toBe(list.length);
     for (const g of list) expect(g.css.length).toBeGreaterThan(20);
-    // The scheme's text over the strongest colour any gradient puts behind it, at full strength (the worst case).
-    for (const colour of gradientColours(theme)) expect(ratio(theme.fg, colour), `${id}: primary text over ${colour}`).toBeGreaterThanOrEqual(4.5);
   }
   expect(gradientsFor(THEMES.mocha!)[0]!.css).not.toBe(gradientsFor(THEMES.latte!)[0]!.css);
 });

@@ -7,13 +7,28 @@
  * with the backdrop's own fade, the way the mesh image always has. After the first call the module is held, so a slider drag paints in the same frame.
  */
 import type { CoreScreen } from "../../core-screen";
-import { THEMES } from "../../../../../packages/ui/src/themes";
+import { glassTint, THEMES } from "../../../../../packages/ui/src/themes";
 import { backgroundCss } from "./gradients";
+import { gradientGlass } from "./gradient-glass";
+import { GLASS_ROLE_VARS } from "../../../../../packages/ui/src/glass-rules.on-demand";
+import { hexToRgb } from "../../../../../packages/ui/src/glass-contrast";
 import { grainImage } from "./grain";
 import type { AppearanceTheme } from "./model";
 
 /** Puts the background image and the grain tile of `theme` on the page. */
 export function paintLook(core: CoreScreen, theme: AppearanceTheme): void {
-  core.setBackdrop(backgroundCss(theme.background, theme.custom, THEMES[theme.colors] ?? THEMES.mocha!, theme.customSolid));
-  document.documentElement.style.setProperty("--look-grain-url", grainImage(theme.grain));
+  const root = document.documentElement;
+  const scheme = THEMES[theme.colors] ?? THEMES.mocha!;
+  const glass = gradientGlass(scheme, theme.background, theme.tint);
+  root.toggleAttribute("data-look-gradient", glass !== undefined);
+  if (glass) {
+    root.style.setProperty("--gradient-window-tint", String(glass.window.alpha));
+    root.style.setProperty("--gradient-overlay", `rgb(${hexToRgb(glassTint(scheme)).join(" ")} / ${glass.overlay.alpha})`);
+    for (const role of Object.keys(GLASS_ROLE_VARS)) {
+      root.style.setProperty(`--gradient-window-${role}`, glass.window.colours[role]!);
+      root.style.setProperty(`--gradient-overlay-${role}`, glass.overlay.colours[role]!);
+    }
+  }
+  core.setBackdrop(backgroundCss(theme.background, theme.custom, scheme, theme.customSolid), glass?.palette);
+  root.style.setProperty("--look-grain-url", grainImage(theme.grain));
 }

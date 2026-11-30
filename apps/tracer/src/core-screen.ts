@@ -136,7 +136,7 @@ export interface CoreScreen {
    * `themed` (`act("bg:themed")`), which shows the canvas backdrop like `mesh` does but never runs the mesh painter, because the
    * theme draws its own gradient in plain CSS.
    */
-  setBackdrop(image: string): void;
+  setBackdrop(image: string, terminalPalette?: Theme): void;
   /** Renders a shared panel after its action-only code has loaded; the returned function stops its listeners and DOM. */
   settingsPanels: { render(id: SettingsPanelId, container: HTMLElement): () => void };
   /** The row that shows now. */
@@ -459,6 +459,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   // theme mesh. The dots sit on all three. `themed` (D322, #323) is a Theme's own background: it looks like mesh to the stylesheets, but the image is
   // CSS written by `setBackdrop`, so the mesh painter (WebGL) never runs for it.
   const validBackground = (v: string | null): v is "none" | "soft" | "mesh" | "themed" => v === "none" || v === "soft" || v === "mesh" || v === "themed";
+  let backdropPalette: Theme | undefined;
   let background: string = validBackground(params.get("bg")) ? params.get("bg")! : !options.accountId && validBackground(readLocal("tracer.background")) ? readLocal("tracer.background")! : "none";
   /** The terminal paints no background of its own where a window shows the canvas through it (and over the mesh). */
   const translucentTerminal = (): boolean => background === "mesh" || background === "themed" || windowLevel > 1;
@@ -471,6 +472,19 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   let terminalFocusTarget: HTMLElement | null = null;
   let resizeTimer = 0;
   let keyboardOpen = false;
+  /** The glass palette and terminal opacity in force at the time a terminal paints. */
+  const currentTerminalTheme = (): ITheme => terminalTheme(background === "themed" && backdropPalette ? backdropPalette : THEMES[currentThemeId]!, translucentTerminal());
+  let pendingTerminalTheme = false;
+  /** Coalesces the look and backdrop updates before repainting retained terminal rows. */
+  const repaintTerminals = (): void => {
+    if (pendingTerminalTheme) return;
+    pendingTerminalTheme = true;
+    window.setTimeout(() => {
+      pendingTerminalTheme = false;
+      const colors = currentTerminalTheme();
+      for (const client of clients) client.setTheme(colors);
+    }, 0);
+  };
   let meshKey = "";
   let backdropModule: Promise<typeof import("../../../packages/ui/src/backdrop")> | undefined;
 
@@ -519,8 +533,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     // The terminal's own recolour (every retained row is redrawn) is the heaviest part of a theme
     // switch. It runs in its own task, right after the tokens above, so the interface answers at once
     // and no single task is long (work stays under the 50 ms long-task line at 4x CPU).
-    const terminal = terminalTheme(active, translucentTerminal());
-    window.setTimeout(() => { for (const c of clients) c.setTheme(terminal); }, 0);
+    repaintTerminals();
     if (background === "mesh") return paintMesh();
     // `themed`: the theme owns the image (`setBackdrop`); only the mesh painter's memory is let go, its sheet is left alone.
     if (background === "themed") { meshKey = ""; void backdropModule?.then((renderer) => renderer.releaseBackdrop()); return Promise.resolve(); }
@@ -1716,7 +1729,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     terminalHost,
     status,
     probePanel,
-    theme: () => terminalTheme(THEMES[currentThemeId]!, translucentTerminal()),
+    theme: currentTerminalTheme,
     font: () => committedFont,
     bindTerminal(value) {
       api.registerTerminal(value);
@@ -1725,7 +1738,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     registerTerminal(value) {
       clients.add(value);
       value.setFont(shownFont);
-      value.setTheme(terminalTheme(THEMES[currentThemeId]!, translucentTerminal()));
+      value.setTheme(currentTerminalTheme());
       return () => { clients.delete(value); if (client === value) client = undefined; };
     },
     releaseSurface() { for (const c of clients) c.releaseSurface(); },
@@ -1754,7 +1767,12 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     inboxMount,
     act(action) { runAction(action, "pointer"); },
     appearance: () => ({ theme: currentThemeId, font: committedFont.id, card: cardLevel, windows: windowLevel, background }),
-    setBackdrop(image) { setMeshImages(image || "none", "none"); },
+    setBackdrop(image, palette) {
+      setMeshImages(image || "none", "none");
+      if (backdropPalette === palette) return;
+      backdropPalette = palette;
+      repaintTerminals();
+    },
     settingsPanels: { render: renderSettingsPanel },
     toolbarRow: () => (rowIndex === 0 ? "canvas" : "keys"),
     lockToolbarRow(row) { rowLock = row; autoRow(); },
