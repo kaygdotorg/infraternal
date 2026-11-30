@@ -152,6 +152,17 @@ pub enum ColorDepth {
     Truecolor,
 }
 
+/// The progress output allowed by the destination and its environment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProgressMode {
+    /// Do not print a progress line, as in CI.
+    Off,
+    /// Print one static ASCII hint when animation is unavailable.
+    StaticLine,
+    /// Animate the approved waiting dots on terminal stderr.
+    Animated,
+}
+
 /// Terminal styling allowed by the output destination and its environment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputStyle {
@@ -161,10 +172,8 @@ pub struct OutputStyle {
     pub color: ColorDepth,
     /// Whether the terminal is known to support OSC 8 hyperlinks.
     pub hyperlinks: bool,
-    /// Whether a live progress display may run on terminal stderr.
-    pub progress: bool,
-    /// Whether to print one static wait hint when live progress is unavailable.
-    pub progress_hint: bool,
+    /// Whether to show no progress, a static hint, or animated dots.
+    pub progress: ProgressMode,
 }
 
 impl OutputStyle {
@@ -209,14 +218,19 @@ impl OutputStyle {
         } else {
             ColorDepth::Ansi16
         };
-        let progress = enabled && !ci;
+        let progress = if ci {
+            ProgressMode::Off
+        } else if enabled {
+            ProgressMode::Animated
+        } else {
+            ProgressMode::StaticLine
+        };
         let hyperlinks = enabled && !ci && supports_hyperlinks(environment);
         Self {
             unicode: enabled,
             color,
             hyperlinks,
             progress,
-            progress_hint: !ci && !progress,
         }
     }
 }
@@ -358,7 +372,7 @@ pub fn state_tone(word: &str) -> Option<Tone> {
 pub fn role_for_label(label: &str, value: &str) -> Option<ColorRole> {
     let normalized: String = label
         .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
+        .filter(char::is_ascii_alphanumeric)
         .flat_map(char::to_lowercase)
         .collect();
     match normalized.as_str() {
@@ -1314,8 +1328,7 @@ mod tests {
                 unicode: true,
                 color: ColorDepth::Ansi16,
                 hyperlinks: false,
-                progress: true,
-                progress_hint: false,
+                progress: ProgressMode::Animated,
             }
         );
 
@@ -1327,8 +1340,7 @@ mod tests {
                 unicode: false,
                 color: ColorDepth::None,
                 hyperlinks: false,
-                progress: false,
-                progress_hint: true,
+                progress: ProgressMode::StaticLine,
             }
         );
 
@@ -1342,7 +1354,9 @@ mod tests {
 
         let pipe = OutputStyle::from_environment(false, &terminal);
         assert!(
-            !pipe.unicode && pipe.color == ColorDepth::None && !pipe.progress && pipe.progress_hint
+            !pipe.unicode
+                && pipe.color == ColorDepth::None
+                && pipe.progress == ProgressMode::StaticLine
         );
     }
 
@@ -1363,8 +1377,7 @@ mod tests {
                 unicode: true,
                 color: ColorDepth::Ansi16,
                 hyperlinks: false,
-                progress: false,
-                progress_hint: false,
+                progress: ProgressMode::Off,
             }
         );
     }

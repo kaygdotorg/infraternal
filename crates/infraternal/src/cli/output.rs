@@ -396,11 +396,15 @@ impl Progress {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let label = label.into();
-        if !style.progress {
-            if style.progress_hint {
-                eprintln!("{}", static_progress_line(&label));
+        match style.progress {
+            present::ProgressMode::Off => {
+                return Self { stop, worker: None };
             }
-            return Self { stop, worker: None };
+            present::ProgressMode::StaticLine => {
+                eprintln!("{}", static_progress_line(&label));
+                return Self { stop, worker: None };
+            }
+            present::ProgressMode::Animated => {}
         }
         let displayed = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
@@ -966,8 +970,7 @@ mod tests {
             unicode: true,
             color: present::ColorDepth::Ansi16,
             hyperlinks: false,
-            progress: true,
-            progress_hint: false,
+            progress: present::ProgressMode::Animated,
         };
         assert_eq!(
             progress_line("Waiting for approval", 2, style, present::Tone::Attention),
