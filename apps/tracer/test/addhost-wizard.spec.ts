@@ -176,20 +176,25 @@ test("the Mac card waits for the channel, and retries a failed check", async ({ 
 
 for (const channel of ["Edge", "Stable"]) {
   test(`the Mac card hides Copy when ${channel} has no signed Mac release`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
     await open(page);
     await page.route("**/__mock/bootstrap/mac-release", (route) =>
       route.fulfill({ json: { channel: channel.toLowerCase(), state: "empty" } }));
-    await openWizard(page);
-    await inWizard(page, "Mac").click();
-    const card = onScreen(page, "mac");
-    await expect(card.getByText(`No signed Mac release for ${channel}`)).toBeVisible();
-    await expect(card.getByText("Wait for a signed Mac release on this channel, then retry.")).toBeVisible();
-    await expect(card.locator("code")).toHaveCount(0);
-    await expect(card.getByRole("button", { name: "Copy command" })).toHaveCount(0);
-    await page.screenshot({ path: tracerEvidencePath("addhost-mac-release", `missing-${channel.toLowerCase()}-desktop.png`) });
-    await page.setViewportSize({ width: 393, height: 852 });
-    await expect(card.getByRole("button", { name: "Retry" })).toBeVisible();
-    await page.screenshot({ path: tracerEvidencePath("addhost-mac-release", `missing-${channel.toLowerCase()}-phone.png`) });
+    for (const [size, width, height] of [["desktop", 1440, 900], ["phone", 393, 852]] as const) {
+      await page.setViewportSize({ width, height });
+      await openWizard(page);
+      await inWizard(page, "Mac").click();
+      const card = onScreen(page, "mac");
+      await expect(card.getByText(`No signed Mac release for ${channel}`)).toBeInViewport();
+      await expect(card.getByText("Wait for a signed Mac release on this channel, then retry.")).toBeVisible();
+      await expect(card.locator("code")).toHaveCount(0);
+      await expect(card.getByRole("button", { name: "Copy command" })).toHaveCount(0);
+      await expect(card.getByRole("button", { name: "Retry" })).toBeInViewport();
+      await expect(wizard(page).locator(".ah-page.is-leaving")).toHaveCount(0);
+      await page.screenshot({ path: tracerEvidencePath("addhost-mac-release", `missing-${channel.toLowerCase()}-${size}.png`) });
+      await page.keyboard.press("Escape");
+      await gone(page);
+    }
   });
 }
 
