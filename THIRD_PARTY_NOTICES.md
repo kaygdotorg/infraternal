@@ -88,6 +88,22 @@ terms are in its `LICENSE.txt`.
 | Source Code Pro | github.com/adobe-fonts/source-code-pro 2.042R-u/1.062R-i/1.026R-vf | SIL OFL 1.1, `fonts/source-code-pro/OFL.txt` |
 | Cascadia Code | github.com/microsoft/cascadia-code v2407.24 | SIL OFL 1.1, `fonts/cascadia-code/OFL.txt` |
 
+## Fonts in the iPhone app
+
+The iPhone bundle ships the unmodified Maple Mono NF Regular and SemiBold faces
+from [Maple Mono v7.9](https://github.com/subframe7536/maple-font/releases/tag/v7.9).
+The archive's copyright notice and SIL Open Font License 1.1 are in
+[`ios/App/Fonts/MapleMono-NF-OFL.txt`](ios/App/Fonts/MapleMono-NF-OFL.txt)
+and copied into the app bundle. Settings shows this notice under Font licence.
+The faces keep their original names and ligatures. They remain under the OFL
+alongside the AGPL-3.0-only app.
+
+The release includes the Nerd Fonts v3.4.0 symbol set. See the
+[Nerd Fonts glyph licence audit](https://github.com/ryanoasis/nerd-fonts/blob/v3.4.0/license-audit.md#glyphicon-sources)
+for the attribution and terms of the individual symbol sets in the font. The
+glyph terms listed below also apply where those symbols are included in the
+iPhone faces.
+
 ## Nerd Symbols glyph sources
 
 `apps/tracer/fonts/` ships only these Nerd Symbols ranges from the Maple Mono NF

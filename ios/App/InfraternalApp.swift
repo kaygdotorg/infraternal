@@ -8,12 +8,12 @@ import UIKit
 import os
 
 @main
-/// The application entry point and root scene for the join screen.
+/// The application entry point and root scene for Mesh and Settings.
 struct InfraternalApp: App {
     /// Owns the join flow while SwiftUI redraws its status.
     @StateObject private var model = JoinModel()
 
-    /// Shows the app's single device-join screen.
+    /// Opens the device's Mesh and Settings tabs.
     var body: some Scene {
         WindowGroup {
             ContentView(model: model)
@@ -730,104 +730,118 @@ private extension TunnelStart.Status {
     }
 }
 
-/// The one screen for starting the join and reading the current extension state.
-private struct ContentView: View {
-    /// The join flow and display state owned by the root app scene.
-    @ObservedObject var model: JoinModel
-    /// Whether the person is being asked to confirm forgetting the join.
-    @State private var confirmingForget = false
-    /// Polling stops while the app is off the screen.
-    @Environment(\.scenePhase) private var scenePhase
+/// Tabs that contain a working part of the iPhone app.
+private enum AppTab: Hashable {
+    case mesh
+    case settings
+}
 
-    /// Presents server, device, join and measured memory state in one form.
+/// Keeps the tunnel observers alive when the user changes tabs.
+private struct ContentView: View {
+    @ObservedObject var model: JoinModel
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var tab: AppTab = .mesh
+    @State private var diagnosticsExpanded = false
+
     var body: some View {
-        NavigationStack {
-            Form {
-                // The address is asked only while a join can start. Later the
-                // kept join, or the request that waits, takes the top of the screen.
-                if model.standing.mayJoin {
-                    Section("Server") {
-                        TextField("https://server.example", text: $model.server)
-                            .textInputAutocapitalization(.never)
-                            .keyboardType(.URL)
-                            .autocorrectionDisabled()
-                        TextField("Device name", text: $model.deviceName)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                    }
-                }
-                Section("Device link") {
-                    Label(
-                        model.linkTitle,
-                        systemImage: model.linkTitle.hasPrefix("Connected") ? "checkmark.circle.fill" : "network"
-                    )
-                    Text(model.linkDetail).font(.footnote).foregroundStyle(.secondary)
-                }
-#if INFRATERNAL_RELAY_DIAGNOSTICS
-                if model.standing == .on {
-                    Section {
-                        DisclosureGroup("Diagnostics") {
-                            diagnosticsRows
-                        }
-                    }
-                }
-#endif
-                if let kept = model.kept {
-                    Section("This device") {
-                        LabeledContent("Name", value: kept.deviceName)
-                        LabeledContent("Server", value: kept.server)
-                    }
-                }
-                if let waiting = model.waiting {
-                    ApprovalSections(waiting: waiting, approveHere: model.approveHere)
-                }
-                if model.standing == .on, let peers = model.report?.peers, !peers.isEmpty {
-                    Section("Mesh peers") {
-                        ForEach(peers, id: \.address) { peer in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(peer.address)
-                                Text(peer.pathLabel).font(.footnote)
-                                Text(peer.trafficSummary).font(.footnote).foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                    }
-                }
-                Section {
-                    switch model.standing {
-                    case .notJoined:
-                        Button("Join device", action: model.beginJoin)
-                    case .joining:
-                        Button("Stop", role: .destructive, action: model.stop)
-                    case .off:
-                        Button("Connect") { Task { await model.connect() } }
-                    case .forgetting:
-                        Button("Forgetting") {}.disabled(true)
-                    case .on:
-                        Button("Disconnect", action: model.disconnect)
-                    }
-                    if model.standing == .off || model.standing == .on {
-                        Button("Forget this device", role: .destructive) { confirmingForget = true }
-                            .confirmationDialog(
-                                "Forget this device?",
-                                isPresented: $confirmingForget,
-                                titleVisibility: .visible
-                            ) {
-                                Button("Forget this device", role: .destructive, action: model.stop)
-                            } message: {
-                                Text("The phone deletes its key and VPN profile. Joining again adds a new device on the server; remove this one on the web.")
-                            }
-                    }
+        TabView(selection: $tab) {
+            Tab("Mesh", systemImage: "network", value: .mesh) {
+                NavigationStack {
+                    Form { meshSections(exporting: false) }
+                        .navigationTitle("Mesh")
+                        .navigationBarTitleDisplayMode(.inline)
                 }
             }
-            .navigationTitle("Infraternal")
-            .navigationBarTitleDisplayMode(.inline)
+            Tab("Settings", systemImage: "gearshape", value: .settings) {
+                DeviceSettings(model: model)
+            }
         }
-        .fontDesign(.monospaced)
+        .font(.canvas())
+        .background {
+            MeshScreenshot { width in
+                guard tab == .mesh else { return nil }
+                return FullMeshPage.render(width: width, colorScheme: colorScheme,
+                                           dynamicTypeSize: dynamicTypeSize) {
+                    meshSections(exporting: true)
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
         .task { await model.loadExistingProfile() }
         .task { await model.watchTunnel() }
         .task(id: scenePhase) {
             if scenePhase == .active { await model.watchMesh() }
+        }
+    }
+
+    /// Use the same row content for the live form and the expanded screenshot.
+    @ViewBuilder
+    private func meshSections(exporting: Bool) -> some View {
+        // The address is asked only while a join can start. Later the
+        // kept join, or the request that waits, takes the top of the screen.
+        if model.standing.mayJoin {
+            Section("Server") {
+                if exporting {
+                    Text(model.server.isEmpty ? "https://server.example" : model.server)
+                    Text(model.deviceName.isEmpty ? "Device name" : model.deviceName)
+                } else {
+                    TextField("https://server.example", text: $model.server)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                    TextField("Device name", text: $model.deviceName)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+            }
+        }
+        Section("Device link") {
+            Label(
+                model.linkTitle,
+                systemImage: model.linkTitle.hasPrefix("Connected") ? "checkmark.circle.fill" : "network"
+            )
+            Text(model.linkDetail).font(.canvas(.footnote)).foregroundStyle(.secondary)
+        }
+#if INFRATERNAL_RELAY_DIAGNOSTICS
+        if model.standing == .on {
+            Section {
+                DisclosureGroup("Diagnostics", isExpanded: $diagnosticsExpanded) {
+                    diagnosticsRows
+                }
+            }
+        }
+#endif
+        if let waiting = model.waiting {
+            ApprovalSections(waiting: waiting, approveHere: model.approveHere)
+        }
+        if model.standing == .on, let peers = model.report?.peers, !peers.isEmpty {
+            Section("Mesh peers") {
+                ForEach(peers, id: \.address) { peer in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(peer.address)
+                        Text(peer.pathLabel).font(.canvas(.footnote))
+                        Text(peer.trafficSummary).font(.canvas(.footnote)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+        Section {
+            switch model.standing {
+            case .notJoined:
+                Button("Join device", action: model.beginJoin)
+            case .joining:
+                Button("Stop", role: .destructive, action: model.stop)
+            case .off:
+                Button("Connect") { Task { await model.connect() } }
+            case .forgetting:
+                Button("Forgetting") {}.disabled(true)
+            case .on:
+                Button("Disconnect", action: model.disconnect)
+            }
         }
     }
 
@@ -848,7 +862,7 @@ private struct ContentView: View {
                 Button("Read measurements") { Task { await model.measure(.refresh) } }
             } else {
                 Text("Leave the VPN connected and the phone idle. Return here to finish the sample.")
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.canvas(.footnote)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Button(model.idleStart == nil ? "Start idle sample" : "Finish idle sample") {
@@ -863,13 +877,49 @@ private struct ContentView: View {
                 }
             }
             if let feedback = model.diagnosticsFeedback, feedback != "Report copied" {
-                Text(feedback).font(.footnote).foregroundStyle(.secondary)
+                Text(feedback).font(.canvas(.footnote)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
         .disabled(model.diagnosticsBusy)
     }
 #endif
+}
+
+/// Device details and actions that change this phone's enrollment.
+private struct DeviceSettings: View {
+    @ObservedObject var model: JoinModel
+    @State private var confirmingForget = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("This device") {
+                    LabeledContent("Name", value: model.kept?.deviceName ?? model.deviceName)
+                    if let kept = model.kept {
+                        LabeledContent("Server", value: kept.server)
+                    }
+                    if model.standing == .off || model.standing == .on {
+                        Button("Forget this device", role: .destructive) { confirmingForget = true }
+                            .confirmationDialog(
+                                "Forget this device?",
+                                isPresented: $confirmingForget,
+                                titleVisibility: .visible
+                            ) {
+                                Button("Forget this device", role: .destructive, action: model.stop)
+                            } message: {
+                                Text("The phone deletes its key and VPN profile. Joining again adds a new device on the server; remove this one on the web.")
+                            }
+                    }
+                }
+                Section {
+                    NavigationLink("Font licence") { FontLicence() }
+                }
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
 }
 
 /// The match words of a waiting request and the three ways to approve it: on
@@ -889,7 +939,7 @@ private struct ApprovalSections: View {
                     Text(word)
                 }
             }
-            .font(.title3.weight(.semibold))
+            .font(.canvas(.title3, semibold: true))
             .frame(maxWidth: .infinity)
             .padding(.vertical, 4)
             .accessibilityElement(children: .ignore)
