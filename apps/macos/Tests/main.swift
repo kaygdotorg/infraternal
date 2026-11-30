@@ -1183,5 +1183,78 @@ await checks.asyncTest("a cancel during the pause asks nothing more") {
     checks.equal(asked, 1)
 }
 
+/// A capture app whose answers a test can hold back.
+let heldPermissions = """
+held() { i=0; while [ -e "$here/hold-$1" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done; }
+case "$2" in
+status) echo '\(statusLine(install: "user", helper: "current", server: "https://w.example", agentRunning: true))' ;;
+permissions) held check; echo '{"event":"permissions","screen_recording":false,"accessibility":false}' ;;
+request) held request; echo '{"event":"permissions","screen_recording":false,"accessibility":false}' ;;
+esac
+"""
+
+/// Presses "Stop waiting" and returns how long the wait still ran.
+@MainActor
+func stop(_ app: AppModel, _ waiting: Task<Void, Never>) async -> Duration {
+    let started = ContinuousClock.now
+    app.stopWaiting()
+    checks.equal(app.waitingFor, nil)
+    await waiting.value
+    return started.duration(to: .now)
+}
+
+await checks.asyncTest("stop waiting during the first check opens nothing and ends at once") {
+    let command = try FakeCommand(heldPermissions)
+    try Data().write(to: command.folder.appendingPathComponent("hold-check"))
+    let mac = FakeMac(home: command.folder)
+    let app = model(command, mac)
+    let waiting = Task { await app.allow(.screenRecording) }
+    checks.expect(await eventually { questions(command) == 1 }, "the check began")
+    let left = await stop(app, waiting)
+    checks.expect(left < .seconds(2), "the wait ran on for \(left)")
+    checks.equal(mac.calls, [])
+    checks.equal(command.calls, ["__app permissions"])
+    checks.equal(app.row(for: .screenRecording), .off)
+}
+
+await checks.asyncTest("stop waiting during the request opens no pane") {
+    let command = try FakeCommand(heldPermissions)
+    try Data().write(to: command.folder.appendingPathComponent("hold-request"))
+    let mac = FakeMac(home: command.folder)
+    let app = model(command, mac)
+    let waiting = Task { await app.allow(.screenRecording) }
+    checks.expect(await eventually { command.calls.contains("__app request screen_recording") }, "it asked")
+    let left = await stop(app, waiting)
+    checks.expect(left < .seconds(2), "the wait ran on for \(left)")
+    checks.equal(mac.calls, [])
+}
+
+await checks.asyncTest("stop waiting between checks ends at once and names the next step") {
+    let command = try FakeCommand(heldPermissions)
+    let mac = FakeMac(home: command.folder)
+    let app = model(command, mac)
+    app.pollEvery = .seconds(8)
+    let waiting = Task { await app.allow(.screenRecording) }
+    checks.expect(await eventually { questions(command) == 2 }, "the wait began")
+    try? await Task.sleep(for: .milliseconds(300))
+    let left = await stop(app, waiting)
+    checks.expect(left < .seconds(2), "the wait ran on for \(left)")
+    checks.expect(app.message?.contains("Screen Recording is still off") == true, app.message ?? "nil")
+}
+
+await checks.asyncTest("a wait started right after a stopped one is its own") {
+    let command = try FakeCommand(heldPermissions)
+    let hold = command.folder.appendingPathComponent("hold-check")
+    try Data().write(to: hold)
+    let app = model(command, FakeMac(home: command.folder))
+    let first = Task { await app.allow(.screenRecording) }
+    checks.expect(await eventually { questions(command) == 1 }, "the check began")
+    app.stopWaiting()
+    let second = Task { await app.allow(.accessibility) }
+    await first.value
+    checks.equal(app.waitingFor, .accessibility)
+    _ = await stop(app, second)
+}
+
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
 exit(checks.failed == 0 ? 0 : 1)

@@ -84,8 +84,10 @@ final class AppModel: ObservableObject {
     private var lastFocusRead: ContinuousClock.Instant?
     /// How many permission reads are running.
     private var permissionReads = 0
-    /// Set when the person stops waiting.
-    private var stoppedWaiting = false
+    /// The running wait for a grant.
+    private var wait: Task<Void, Never>?
+    /// Set once the running wait opened its System Settings pane.
+    private var openedPane = false
 
     /// The command inside this app, the one binary the app and Terminal share.
     let command: URL
@@ -525,14 +527,28 @@ final class AppModel: ObservableObject {
         guard waitingFor == nil else { return }
         message = nil
         granted = nil
-        stoppedWaiting = false
+        openedPane = false
         waitingFor = permission
-        defer { waitingFor = nil }
+        let guided = Task { await guide(permission) }
+        wait = guided
+        await withTaskCancellationHandler { await guided.value } onCancel: { guided.cancel() }
+        // A wait that was stopped has already given up its place, maybe to the next.
+        if wait == guided {
+            wait = nil
+            waitingFor = nil
+        }
+    }
+
+    /// The steps of one wait. Cancelling its task ends it after the step it is in,
+    /// and stops a check that is running.
+    private func guide(_ permission: Permission) async {
         if permission.request != nil {
             defaults.set(true, forKey: Key.askedPermissions)
         }
         // Already granted: say so, and open nothing.
-        if await isGranted(permission) {
+        let already = await isGranted(permission)
+        if Task.isCancelled { return }
+        if already {
             granted = permission
             return
         }
@@ -546,24 +562,41 @@ final class AppModel: ObservableObject {
                 if case let .permissions(permissions) = event { self.permissions = permissions }
             }
         }
+        if Task.isCancelled { return }
         platform.openSettingsPane(permission.pane)
+        openedPane = true
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: Self.patience)
-        while !stoppedWaiting && clock.now < deadline {
-            if await isGranted(permission) {
+        while clock.now < deadline {
+            let on = await isGranted(permission)
+            if Task.isCancelled { return }
+            if on {
                 granted = permission
                 return
             }
             if unanswered(permission) { return }
             // sleep: macOS announces no grant to another app.
             try? await Task.sleep(for: pollEvery)
+            if Task.isCancelled { return }
         }
-        message = "\(permission.name) is still off. In System Settings > \(permission.paneName()), "
-            + "turn on \(permission.entry), then choose Allow again."
+        message = stillOff(permission)
     }
 
-    /// Stops waiting for a grant.
-    func stopWaiting() { stoppedWaiting = true }
+    /// Stops waiting for a grant, at once.
+    func stopWaiting() {
+        guard let permission = waitingFor else { return }
+        wait?.cancel()
+        wait = nil
+        waitingFor = nil
+        // The person has the pane in front of them: say what is left to do there.
+        if openedPane { message = stillOff(permission) }
+    }
+
+    /// The next step for a grant that did not arrive.
+    private func stillOff(_ permission: Permission) -> String {
+        "\(permission.name) is still off. In System Settings > \(permission.paneName()), "
+            + "turn on \(permission.entry), then choose Allow again."
+    }
 
     /// What the row of one permission shows.
     func row(for permission: Permission) -> PermissionRow {
