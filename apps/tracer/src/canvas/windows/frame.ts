@@ -55,7 +55,7 @@ export function makeWindow(cx: Ctx, c: ViewRec, m: WindowModel): WinRec {
   if (m.kind === "terminal" && !m.noAccess && cx.adapters.inventory && header) {
     actions.push({ id: "sessions", label: "Sessions", icon: SESSION_ICON.sessions, onSelect: (e) => cx.sessionUi?.toggleManager(rec, e.currentTarget as HTMLElement) });
   }
-  if (m.kind !== "node" && m.kind !== "settings" && m.kind !== "docs" && !readOnly) actions.push({ id: "close", label: "Close", icon: ICON.close, onSelect: () => cx.win.close(rec) });
+  if (m.kind !== "node" && m.kind !== "settings" && m.kind !== "docs" && m.kind !== "vms" && !readOnly) actions.push({ id: "close", label: "Close", icon: ICON.close, onSelect: () => cx.win.close(rec) });
   // "Read about this window" comes first when the docs adapter has something to say about the window (#304, D317: a Settings window's
   // "?" lands on its heading). Never on a terminal, on any device (owner, 2026-11-06: "they're just terminals? don't blindly add
   // elements where it does not make sense"; TASTE "every control earns its place"). A terminal's page is reached from ⌘K, in the

@@ -61,6 +61,7 @@ import { rebuildSettingsView } from "../settings-rows/rebuild";
 import { onRoutesSource } from "../mesh/networks";
 import { createRowsDocs } from "../settings-rows/docs-adapter";
 import type { loadPhoneContext } from "../toolbar/phone-context-loader";
+import { createVmsMock, parseVmState, type VmMockController } from "./vms";
 
 const CLOSE = '<path d="m7 7 10 10M17 7 7 17"/>';
 
@@ -141,6 +142,10 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
   }
 
   const phoneContext = options.phoneContext ? await options.phoneContext : undefined;
+  let canvasRef: CanvasController | undefined;
+  const vmsMock: VmMockController | undefined = query.get("vms") === "1"
+    ? createVmsMock(core, () => canvasRef?.cx, parseVmState(query.get("vm-state")))
+    : undefined;
   const canvas: CanvasController = createCanvas(core, {
     ...(phoneContext ? { phoneContext } : {}),
     float: true,
@@ -150,6 +155,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
       ...(startupDemo ? { startupHints: startupDemo.hints } : {}),
       sessions, inventory, details: () => onDemand(() => import("./details.on-demand")).then((m) => m.createMockDetails(world, inventory)), mesh, store: new MemoryCanvasStore(), sharing: createMockSharing(world), settings: mockSettings,
       docs: createRowsDocs(() => docs),
+      ...(vmsMock ? { vms: { render: (model, body, rec) => vmsMock.render(model, body, rec) } } : {}),
       containers: { host: "build-01", rows: () => (world.role === "operator" ? CONTAINERS : []) },
       // `?privilege=<scenario>`: the machine details offer the privileged-access consent (the product has no service for it yet).
       // `?removal=1`: the host row's "Remove host…" (D309). The product's removal asks for a passkey; the test double only asks and says so.
@@ -160,6 +166,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
     },
   });
   const cx = canvas.cx;
+  canvasRef = canvas;
   // `?removal=1` also gives specs a way to open the glass confirmation card on any element, to measure where it may sit
   // (confirm-card-bounds.spec.ts); no screen offers this, and the product build leaves the mock out.
   if (new URLSearchParams(location.search).get("removal") === "1") (window as unknown as { __removalCard?: (anchor: HTMLElement) => void }).__removalCard = (anchor) => { confirmHostRemoval("edge-arm", anchor, () => undefined); };
@@ -186,6 +193,11 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
         if (v.id !== "settings") return v;
         return buildSettingsMapView(mockSettings.map(), m, v);
       });
+      if (vmsMock) {
+        const last = built[built.length - 1]!;
+        const lb = boxOf(last, m);
+        built.splice(built.length - 1, 0, vmsMock.buildView(m, m.narrow ? 0 : lb.x + lb.w, m.narrow ? lb.y + lb.h : lb.y));
+      }
       return built;
     });
     cx.sharing?.reset();
@@ -288,7 +300,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
     void onDemand(() => import("./account/mount.on-demand")).then((m) => { if (!signal.aborted) account = m.createAccountMock(core, dataMode); });
   }
   const removeProvider = core.addPaletteProvider(() => {
-    const out: PaletteEntry[] = [...sessionScenes.entries(), ...connection.entries(), ...(version?.entries() ?? []), ...(updates?.entries() ?? []), ...(mesh.routes?.entries() ?? []), ...(account?.entries() ?? []), ...(startupDemo?.entries() ?? [])];
+    const out: PaletteEntry[] = [...sessionScenes.entries(), ...connection.entries(), ...(version?.entries() ?? []), ...(updates?.entries() ?? []), ...(mesh.routes?.entries() ?? []), ...(account?.entries() ?? []), ...(startupDemo?.entries() ?? []), ...(vmsMock?.entries() ?? [])];
     scenes.forEach((sc, i) => out.push({ group: "Mockup", glyph: "◇", label: `Mockup: scene ${i + 1} – ${sc.name.toLowerCase()}`, hint: "scenes", action: `proto:scene:${i + 1}` }));
     out.push({ group: "Mockup", glyph: "◇", label: "Mockup: transparency", hint: "all card and window levels side by side", action: "proto:transparency" });
     out.push({ group: "Mockup", glyph: "◇", label: "Mockup: simulate device switch", hint: "continue from another device", action: "proto:devicechip" });
@@ -308,6 +320,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
     if (kind === "routes" && value) { mesh.routes?.run(value); return; }
     if (kind === "conn" && value) { connection.run(value); return; }
     if (kind === "acct" && value) { account?.run(action.split(":").slice(2).join(":")); return; }
+    if (kind === "vm" && value) { vmsMock?.run(value); return; }
     if (kind === "startup") { startupDemo?.replay(); return; }
     if (kind === "transparency") mountTransparencyCompare(core);
     else if (kind === "devicechip") showContinueChip();
@@ -344,6 +357,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
   // The pill demo starts where a terminal window is on screen (scene 3: Console), so the new window opens beside it.
   const startScene = Math.min(scenes.length - 1, Math.max(0, ((options.scene ?? (setupDemo || startupDemo ? 3 : 1)) | 0) - 1));
   goScene(startScene);
+  if (vmsMock) vmsMock.setState(parseVmState(query.get("vm-state")));
   // The settings mockup opens on its first window (Settings › Appearance › Theme), or on `at=<component>.<group>[.<setting>]`.
   if (query.get("at")) window.setTimeout(() => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: `canvas:settings:${query.get("at") ?? "appearance"}`, source: "keyboard" } })), 900);
   if (setupDemo && query.get("autopilot") !== "0") window.setTimeout(() => { void runAutopilot(openAddHost); }, 500);
@@ -424,6 +438,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
       waiting?.dispose();
       setupDemo?.dispose();
       startupDemo?.dispose();
+      vmsMock?.dispose();
       events.abort();
       window.clearInterval(streamTimer);
       window.clearInterval(seedTimer);

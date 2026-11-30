@@ -167,6 +167,8 @@ export interface Adapters {
   startupHints?: import("./sessions/startup-hints").StartupHints;
   /** Which docs heading explains a window ("?" in its action group, `⌥⌘/`, ⌘K); absent, and none of the three is offered (#304). */
   docs?: import("./docs/docs-adapter").DocsAdapter;
+  /** Renders VMs canvas section windows in the preview mockup (#673); absent in production builds. */
+  vms?: { render(model: WindowModel, body: HTMLElement, rec: WinRec): (() => void) | void };
 }
 
 /** Loads the app-window runtime only after the desktop stream is wanted and supported. */
