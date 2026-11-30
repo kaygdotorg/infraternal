@@ -85,6 +85,19 @@ async fn disabled_feature_starts_no_lookup_and_rejects_settings() {
     }
     assert_eq!(lookup.0.load(Ordering::Relaxed), 0);
 }
+
+/// An installer lookup is distinct from a check for any signed server release.
+#[tokio::test]
+async fn latest_mac_lookup_does_not_accept_the_ordinary_latest_answer() {
+    let (service, lookup) = fixture().await;
+    assert_eq!(
+        service
+            .call(LATEST.id, br#"{"platform":"macos"}"#, None)
+            .await,
+        Err("Mac release checks are unavailable")
+    );
+    assert_eq!(lookup.0.load(Ordering::Relaxed), 0);
+}
 struct Host;
 impl SocketHost for Host {
     fn user_id(&self) -> &'static str {

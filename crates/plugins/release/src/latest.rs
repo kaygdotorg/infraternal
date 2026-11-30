@@ -64,6 +64,27 @@ pub trait ReleaseEngine: Send + Sync {
         destination: &'a Path,
         max: u64,
     ) -> Operation<'a, Result<(), DownloadError>>;
+    /// Download a channel pointer with its signature from that same HTTP response.
+    fn download_channel<'a>(
+        &'a self,
+        address: &'a str,
+        destination: &'a Path,
+        max: u64,
+    ) -> Operation<'a, Result<Option<String>, DownloadError>> {
+        Box::pin(async move {
+            self.download(address, destination, max)
+                .await
+                .map(|()| None)
+        })
+    }
+    /// Verify the exact channel and release version with the installer signing namespace.
+    fn authentic_channel(&self, _channel: &str, _version: &str, _signature: &str) -> bool {
+        false
+    }
+    /// Test membership in a manifest the caller has already authenticated.
+    fn manifest_lists(&self, _name: &str, _sums: &[u8]) -> bool {
+        false
+    }
     /// Verify the signed manifest and exact VERSION descriptor without changing its offset.
     /// # Errors
     /// Refuses unauthenticated metadata or a mismatched VERSION digest.
@@ -122,16 +143,24 @@ impl VerifiedLookup {
     }
 
     /// Fetch and authenticate `channel`'s newest release metadata in a private, self-cleaning staging folder.
-    async fn check(&self, channel: &str) -> Result<Value, &'static str> {
+    async fn check(&self, channel: &str, mac: bool) -> Result<Value, &'static str> {
         if !matches!(channel, "stable" | "edge") {
             return Err("invalid release channel setting");
         }
         // Random private staging is owned by this future and removed even when a feature switch cancels it.
         let staging = Staging::new(&self.state).map_err(|_| "release check storage unavailable")?;
-        let Some(verified) =
-            fetch_metadata(self.engine.as_ref(), &self.origin, &staging.path, channel).await?
+        let Some(verified) = fetch_channel_metadata(
+            self.engine.as_ref(),
+            &self.origin,
+            &staging.path,
+            channel,
+            mac,
+        )
+        .await?
         else {
-            return Ok(if channel == "stable" {
+            return Ok(if mac {
+                json!({"channel":channel,"state":"empty"})
+            } else if channel == "stable" {
                 json!({"channel":channel,"state":"empty","message":STABLE_EMPTY,"next":EDGE_OPT_IN})
             } else {
                 json!({"channel":channel,"state":"empty","message":"no edge release yet"})
@@ -158,23 +187,88 @@ pub(crate) async fn fetch_metadata(
     directory: &Path,
     channel: &str,
 ) -> Result<Option<String>, &'static str> {
+    fetch_channel_metadata(engine, origin, directory, channel, false).await
+}
+
+/// One metadata acquisition path; a Mac install adds the pointer signature, version floor and bundle checks.
+async fn fetch_channel_metadata(
+    engine: &dyn ReleaseEngine,
+    origin: &str,
+    directory: &Path,
+    channel: &str,
+    mac: bool,
+) -> Result<Option<String>, &'static str> {
     let pointer = directory.join("pointer.json");
-    let result = engine
-        .download(
-            &format!("{origin}/releases/channels/{channel}.json"),
-            &pointer,
-            65536,
-        )
-        .await;
-    match result {
+    let address = format!("{origin}/releases/channels/{channel}.json");
+    let result = if mac {
+        engine.download_channel(&address, &pointer, 65536).await
+    } else {
+        engine
+            .download(&address, &pointer, 65536)
+            .await
+            .map(|()| None)
+    };
+    let signature = match result {
         Err(DownloadError::Missing) => return Ok(None),
         Err(error) => return Err(error.reason()),
-        Ok(()) => (),
-    }
+        Ok(signature) => signature,
+    };
     let bytes = std::fs::read(&pointer).map_err(|_| "release pointer could not be read")?;
-    let version = crate::pointer::parse(&bytes, channel)?;
-    fetch_signed(engine, origin, directory, &version).await?;
+    let version = if mac {
+        let Ok(version) = crate::pointer::parse_for(&bytes, channel, true) else {
+            return Ok(None);
+        };
+        if !meets_install_floor(channel, &version)
+            || !signature.is_some_and(|header| engine.authentic_channel(channel, &version, &header))
+        {
+            return Ok(None);
+        }
+        version
+    } else {
+        crate::pointer::parse(&bytes, channel)?
+    };
+    match fetch_signed_manifest(engine, origin, directory, &version).await {
+        Err(SignedError::Untrusted(_)) if mac => return Ok(None),
+        Err(error) => return Err(error.reason()),
+        Ok(sums) if mac && !engine.manifest_lists("infraternal-macos-arm64.zip", &sums) => {
+            return Ok(None);
+        }
+        Ok(_) => (),
+    }
     Ok(Some(version))
+}
+
+/// Floors for a new install, kept in sync with scripts/release/install.sh by a fixture check.
+const EDGE_INSTALL_FLOOR: &str = "edge-20261129T000000Z";
+const STABLE_INSTALL_FLOOR: &str = "0.1.0";
+
+/// Compare validated versions without rounding arbitrarily long Stable version components.
+fn meets_install_floor(channel: &str, version: &str) -> bool {
+    if channel == "edge" {
+        return version >= EDGE_INSTALL_FLOOR;
+    }
+    if version.len() > 64 {
+        return false;
+    }
+    version
+        .split('.')
+        .zip(STABLE_INSTALL_FLOOR.split('.'))
+        .map(|(got, want)| {
+            let got = got.trim_start_matches('0');
+            let want = want.trim_start_matches('0');
+            got.len().cmp(&want.len()).then_with(|| got.cmp(want))
+        })
+        .find(|order| !order.is_eq())
+        .is_none_or(|order| order.is_gt())
+}
+
+#[cfg(test)]
+#[test]
+fn mac_release_floors_match_the_public_installer() {
+    let installer = include_str!("../../../../scripts/release/install.sh");
+    assert!(installer.contains(&format!(r#"$0 >= "{EDGE_INSTALL_FLOOR}""#)));
+    assert!(installer.contains(&format!("minimum={STABLE_INSTALL_FLOOR} ")));
+    assert!(installer.contains("length($0) <= 64"));
 }
 
 /// Download one release's signed metadata (`SHA256SUMS`, `SHA256SUMS.sig`, `VERSION`)
@@ -189,6 +283,34 @@ pub(crate) async fn fetch_signed(
     directory: &Path,
     version: &str,
 ) -> Result<(), &'static str> {
+    fetch_signed_manifest(engine, origin, directory, version)
+        .await
+        .map(drop)
+        .map_err(SignedError::reason)
+}
+
+/// Missing or untrusted release metadata differs from a transport or local storage failure.
+enum SignedError {
+    Untrusted(&'static str),
+    Unavailable(&'static str),
+}
+impl SignedError {
+    /// Keep the existing diagnostics for callers that ask for a release rather than an availability state.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Untrusted(reason) | Self::Unavailable(reason) => reason,
+        }
+    }
+}
+
+/// Return the same signed bytes used to verify VERSION so the Mac lookup can check an asset name.
+async fn fetch_signed_manifest(
+    engine: &dyn ReleaseEngine,
+    origin: &str,
+    directory: &Path,
+    version: &str,
+) -> Result<Vec<u8>, SignedError> {
+    use SignedError::{Unavailable, Untrusted};
     let base = format!("{origin}/releases/{version}");
     for (name, limit) in [
         ("SHA256SUMS", 65536),
@@ -198,7 +320,10 @@ pub(crate) async fn fetch_signed(
         engine
             .download(&format!("{base}/{name}"), &directory.join(name), limit)
             .await
-            .map_err(|e| e.reason())?;
+            .map_err(|e| match e {
+                DownloadError::Missing => Untrusted(e.reason()),
+                DownloadError::Refused(_) => Unavailable(e.reason()),
+            })?;
     }
     // Verification reads at most 64 KiB of manifest and 128 bytes of VERSION.
     // Keep this bounded operation in the owning future: a detached blocking worker
@@ -206,30 +331,34 @@ pub(crate) async fn fetch_signed(
     (|| {
         use std::{io::Read, os::unix::fs::OpenOptionsExt};
         let sums = std::fs::read(directory.join("SHA256SUMS"))
-            .map_err(|_| "release manifest could not be read")?;
+            .map_err(|_| Unavailable("release manifest could not be read"))?;
         let signature = std::fs::read(directory.join("SHA256SUMS.sig"))
-            .map_err(|_| "release signature could not be read")?;
+            .map_err(|_| Unavailable("release signature could not be read"))?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
             .open(directory.join("VERSION"))
-            .map_err(|_| "release VERSION could not be read")?;
+            .map_err(|_| Unavailable("release VERSION could not be read"))?;
         if !file
             .metadata()
             .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= 128)
         {
-            return Err("release VERSION is unsafe");
+            return Err(Untrusted("release VERSION is unsafe"));
         }
-        engine.verify_version(&file, &sums, &signature)?;
+        engine
+            .verify_version(&file, &sums, &signature)
+            .map_err(Untrusted)?;
         // Authentication preserves the offset. Read this same descriptor so pathname replacement cannot change identity.
         let mut declared = Vec::with_capacity(128);
         file.take(129)
             .read_to_end(&mut declared)
-            .map_err(|_| "release VERSION could not be read")?;
+            .map_err(|_| Unavailable("release VERSION could not be read"))?;
         if declared != format!("{version}\n").as_bytes() {
-            return Err("signed VERSION does not match the release pointer");
+            return Err(Untrusted(
+                "signed VERSION does not match the release pointer",
+            ));
         }
-        Ok(())
+        Ok(sums)
     })()
 }
 
@@ -362,9 +491,22 @@ impl VerifiedLookup {
 impl ReleaseLookup for VerifiedLookup {
     fn latest<'a>(&'a self, channel: &'a str) -> Operation<'a, Result<Value, &'static str>> {
         Box::pin(async move {
-            tokio::time::timeout(std::time::Duration::from_secs(60), self.check(channel))
-                .await
-                .map_err(|_| "release check exceeded its time limit")?
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                self.check(channel, false),
+            )
+            .await
+            .map_err(|_| "release check exceeded its time limit")?
+        })
+    }
+    fn latest_mac<'a>(&'a self, channel: &'a str) -> Operation<'a, Result<Value, &'static str>> {
+        Box::pin(async move {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                self.check(channel, true),
+            )
+            .await
+            .map_err(|_| "Mac release check exceeded its time limit")?
         })
     }
     fn updater(&self) -> Result<Arc<crate::update::Updater>, &'static str> {

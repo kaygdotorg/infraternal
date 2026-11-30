@@ -167,7 +167,8 @@ fn verify_digest_expected(fd: &File, expected: [u8; 32]) -> Result<(), ReleaseEr
     Ok(())
 }
 
-fn checksum(name: &str, sums: &[u8]) -> Result<[u8; 32], ReleaseError> {
+/// Find a file's digest after validating the manifest's names, hashes and uniqueness.
+pub(crate) fn checksum(name: &str, sums: &[u8]) -> Result<[u8; 32], ReleaseError> {
     if sums.is_empty() || sums.len() > MAX_SUMS || !sums.ends_with(b"\n") || !valid_name(name) {
         return Err(ReleaseError::Checksums);
     }
@@ -217,7 +218,44 @@ fn hex(v: u8) -> Result<u8, ReleaseError> {
     }
 }
 
+/// Verify the manifest using the release signing namespace.
 pub(crate) fn verify_signature(sums: &[u8], armor: &[u8], trust: &str) -> Result<(), ReleaseError> {
+    verify_signature_in(sums, armor, trust, NAMESPACE)
+}
+
+/// Verify the installer transcript with the same key, scoped to the channel namespace.
+#[cfg(feature = "release")]
+pub(crate) fn verify_channel(
+    channel: &str,
+    version: &str,
+    header: &str,
+    trust: &str,
+) -> Result<(), ReleaseError> {
+    if !(80..=512).contains(&header.len()) || !header.is_ascii() {
+        return Err(ReleaseError::Signature);
+    }
+    let mut armor = String::from("-----BEGIN SSH SIGNATURE-----\n");
+    for line in header.as_bytes().chunks(70) {
+        armor.push_str(std::str::from_utf8(line).map_err(|_| ReleaseError::Signature)?);
+        armor.push('\n');
+    }
+    armor.push_str("-----END SSH SIGNATURE-----\n");
+    let transcript = format!("{channel}\n{version}\n");
+    verify_signature_in(
+        transcript.as_bytes(),
+        armor.as_bytes(),
+        trust,
+        b"infraternal-channel",
+    )
+}
+
+/// Read an SSHSIG in the expected namespace and verify it with a trusted release key.
+fn verify_signature_in(
+    data: &[u8],
+    armor: &[u8],
+    trust: &str,
+    namespace: &[u8],
+) -> Result<(), ReleaseError> {
     if armor.len() > MAX_SIGNATURE {
         return Err(ReleaseError::Signature);
     }
@@ -251,7 +289,7 @@ pub(crate) fn verify_signature(sums: &[u8], armor: &[u8], trust: &str) -> Result
     if raw.len() != 32 || !key.is_empty() {
         return Err(ReleaseError::Signature);
     }
-    if field(&mut input, NAMESPACE.len())? != NAMESPACE
+    if field(&mut input, namespace.len())? != namespace
         || !field(&mut input, 0)?.is_empty()
         || field(&mut input, 6)? != b"sha512"
     {
@@ -279,9 +317,9 @@ pub(crate) fn verify_signature(sums: &[u8], armor: &[u8], trust: &str) -> Result
     if !trusted {
         return Err(ReleaseError::Untrusted);
     }
-    let hash: [u8; 64] = Sha512::digest(sums).into();
+    let hash: [u8; 64] = Sha512::digest(data).into();
     let mut message = b"SSHSIG".to_vec();
-    for value in [NAMESPACE, b"", b"sha512", hash.as_slice()] {
+    for value in [namespace, b"", b"sha512", hash.as_slice()] {
         message.extend_from_slice(
             &u32::try_from(value.len())
                 .map_err(|_| ReleaseError::Signature)?
