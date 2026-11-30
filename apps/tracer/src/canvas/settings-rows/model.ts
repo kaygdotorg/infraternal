@@ -38,12 +38,16 @@ export interface Showing {
   devices: boolean;
   /** Whether the server lists subnet routes to this person (its owner): the Mesh Networks window is shown only then (D197 M3). */
   networks?: boolean;
+  /** Whether the server gives this person (its owner) the update controls: the Machines Updates window is shown for them (#211). */
+  updates?: boolean;
 }
 
 /** True when the window has a themes editor, a panel the source offers, a backed setting, or data to list. */
 export function hasContent(comp: ComponentDef, group: GroupDef, showing: Showing): boolean {
   if (group.themes) return true;
   if (group.networks) return showing.networks === true;
+  // Without the controls the window can still list facts the source holds, so this only adds a reason to show it.
+  if (group.updates && showing.updates === true) return true;
   const panels = group.panel === undefined ? [] : typeof group.panel === "string" ? [group.panel] : group.panel;
   if (panels.some((id) => id !== "devices" || showing.devices)) return true;
   if ((group.settings ?? []).some((id) => showing.backed(id))) return true;
