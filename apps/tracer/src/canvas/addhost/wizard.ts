@@ -406,7 +406,7 @@ export class Wizard {
       if (!stillHere()) return;
       status.innerHTML = `<p class="ah-lede">Couldn't check for a signed Mac release.</p>`;
     }
-    content.innerHTML = `<button class="ui-button ah-secondary" type="button" data-ah="retry-mac-release">Retry</button>`;
+    content.innerHTML = `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="retry-mac-release">Retry</button>`;
   }
 
   /** How a target relates to the listed hosts that are not added yet. */
