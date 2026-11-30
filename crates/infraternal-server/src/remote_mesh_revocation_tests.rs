@@ -47,7 +47,7 @@ impl NodeChannel for PeerChannel {
                 return Err("host facts disabled");
             }
             if matches!(
-                action,
+                action.as_str(),
                 "mesh.relays" | infraternal_plugin_api::mesh_publish::ACTION
             ) {
                 // This receiver predates both standalone role actions. It refuses
