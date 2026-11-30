@@ -1,4 +1,4 @@
-/// The name a phone suggests for itself when it joins (#580).
+/// The name a phone or Mac suggests for itself when it joins (#580).
 
 import Foundation
 
@@ -11,8 +11,8 @@ enum DeviceName {
 
     /// Keeps letters without their accents, digits, periods, underscores and
     /// hyphens, drops apostrophes, and joins the other parts with one hyphen. A
-    /// name with nothing usable becomes "iPhone".
-    static func suggested(from name: String) -> String {
+    /// name with nothing usable becomes `fallback`.
+    static func suggested(from name: String, fallback: String = "iPhone") -> String {
         let plain = name.folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US_POSIX"))
         var result = ""
         var gap = false
@@ -25,6 +25,6 @@ enum DeviceName {
                 gap = true
             }
         }
-        return result.isEmpty ? "iPhone" : String(result.prefix(longest))
+        return result.isEmpty ? fallback : String(result.prefix(longest))
     }
 }

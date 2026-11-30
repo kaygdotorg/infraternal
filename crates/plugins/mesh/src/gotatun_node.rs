@@ -1292,9 +1292,15 @@ impl RuntimeState {
 
     /// Install `endpoint` on the peer whose key currently owns its host routes: a relay address,
     /// or the next direct-path candidate of a walk (#515). Keys, routes and keepalive stay as the
-    /// configuration says; only the address the next packet goes to changes. Check a candidate
-    /// inside an approved subnet against its current kernel route before installing it.
-    async fn set_endpoint(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
+    /// configuration says. Relay shims accept only the main UDP port, so the side socket is
+    /// disabled for a relayed peer. Check a candidate inside an approved subnet against its
+    /// current kernel route before installing it.
+    async fn set_endpoint(
+        &mut self,
+        key: PublicKey,
+        endpoint: SocketAddr,
+        via_relay: bool,
+    ) -> io::Result<()> {
         let device = self.device.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         // A late walk or relay callback must not recreate an identity removed by apply.
         if !self.installed_keys.contains(&key) {
@@ -1325,7 +1331,7 @@ impl RuntimeState {
                     .find(|policy| active_peer_key(&policy.peer) == key)
             })
             .ok_or(io::ErrorKind::NotFound)?;
-        let mut peers = peer_for_policy(policy)?;
+        let mut peers = peer_for_policy_with(policy, crate::side_socket::enabled() && !via_relay)?;
         let active = peers
             .iter_mut()
             .find(|peer| peer.public_key.as_bytes() == &key.0)
@@ -1404,7 +1410,10 @@ impl RuntimeState {
         let mut moved = Vec::with_capacity(started.len());
         for walk in started {
             if walk.engine_at != Some(walk.address)
-                && self.set_endpoint(walk.key, walk.address).await.is_err()
+                && self
+                    .set_endpoint(walk.key, walk.address, false)
+                    .await
+                    .is_err()
             {
                 // The engine could not be moved; the next applied snapshot starts the walk again.
                 self.walks.abandon(walk.key);
@@ -1459,7 +1468,7 @@ impl RuntimeState {
             .step(std::time::Instant::now(), &observed(&counters));
         let mut installed = Vec::with_capacity(moves.len());
         for (key, endpoint) in moves {
-            match self.set_endpoint(key, endpoint).await {
+            match self.set_endpoint(key, endpoint, false).await {
                 Ok(()) => installed.push(key),
                 Err(error) if error.kind() == io::ErrorKind::AddrInUse => self.walks.abandon(key),
                 // The engine still holds the old address; the walk's next step tries again.
@@ -1488,7 +1497,7 @@ impl RuntimeState {
             .get(&key)
             .is_some_and(|counters| counters.handshake_secs != 0);
         if has_session {
-            return self.set_endpoint(key, endpoint).await;
+            return self.set_endpoint(key, endpoint, true).await;
         }
         let policy =
             self.config
@@ -1499,7 +1508,8 @@ impl RuntimeState {
                     })
                 })
                 .ok_or(io::ErrorKind::NotFound)?;
-        let mut peers = peer_for_policy(policy)?;
+        // The endpoint-less responder will learn the main-port-only relay shim.
+        let mut peers = peer_for_policy_with(policy, false)?;
         // Drop the direct-path attempt still in flight: GotaTun's forced handshake would wait
         // for it rather than send a fresh initiation. An endpoint-less responder learns the
         // relay shim's address from the authenticated initiation, so only one side initiates.
@@ -1559,7 +1569,7 @@ impl RuntimeState {
         }
         self.walks.abandon(key);
         self.relayed.insert(key, endpoint);
-        self.set_endpoint(key, endpoint).await?;
+        self.set_endpoint(key, endpoint, true).await?;
         self.initiate(key)
     }
 
@@ -1720,10 +1730,12 @@ impl RuntimeState {
                         })
             })
             .map(|(_, policy)| {
-                let mut peers = peer_for_policy(policy)?;
                 let key = active_peer_key(&policy.peer);
                 let engine_at = before.get(&key).copied().unwrap_or_default();
                 let relay = self.relayed.get(&key).copied();
+                // A new snapshot can keep the relay endpoint. Keep its main-port rule too.
+                let mut peers =
+                    peer_for_policy_with(policy, crate::side_socket::enabled() && relay.is_none())?;
                 if let Some(at) = kept_address(&policy.peer, engine_at, relay)
                     && let Some(active) = peers
                         .iter_mut()

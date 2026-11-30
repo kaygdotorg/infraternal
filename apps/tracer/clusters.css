@@ -706,6 +706,8 @@
 #keybar .phone-context-button[data-context-action="close"] { color: var(--danger); }
 #keybar .phone-context-button:disabled { opacity: 0.5; }
 .phone-context-nav .phone-context-button { flex: 1; }
+/* The selected view keeps enough room for its icon and full name on a narrow phone. */
+.phone-context-nav .phone-context-button[aria-current="page"] { flex: 2; }
 .phone-context-nav .phone-context-button:not([aria-current]) .phone-context-text { display: none; }
 .phone-context-compact-actions, .phone-context-actions #keytray { display: none; }
 [data-phone-typing] .phone-context-actions { border-bottom: 0; }

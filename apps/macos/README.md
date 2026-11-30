@@ -1,0 +1,66 @@
+# infraternal for Mac (D238, #580)
+
+A SwiftUI app with one window. It sets this Mac up in one flow, shows an honest
+status, repairs and removes the install, and links the `infraternal` command into
+Terminal. The Console area opens the server's web app in the browser; the native
+Metal canvas replaces that area (`App/CanvasArea.swift`).
+
+## How it is put together
+
+The app bundles one copy of the command:
+
+```
+Infraternal.app/Contents/
+  MacOS/Infraternal                         the SwiftUI app
+  Helpers/infraternal                       the command, also used in Terminal
+  Helpers/infraternal-desktop-helper        app windows
+  Helpers/InfraternalCaptureHelper.app      screen capture and input
+```
+
+The app keeps no host record. It runs `Helpers/infraternal __app <verb>`, which
+prints one JSON event per line and uses the same user-mode install, receipt, lock
+and rollback as `infraternal up`
+(`crates/infraternal/src/up_macos_app.rs`). The app and Terminal are one host.
+
+| Step | What runs |
+|---|---|
+| Check the address | `__app check <server>` |
+| Join | `__app join <server> <name>`; the passkey page opens in the system sign-in window |
+| Administrator approval | when `join` or `repair` prints `helper_needed`, after its checks: root reads the bundled command as the person, checks its signature, runs `__mesh-helper-install` |
+| Status | `__app status` every 5 seconds while the window can be seen |
+| Repair | `__app repair` |
+| Uninstall | `uninstall --yes --json` |
+
+"Connected" needs a peer handshake in the last three minutes. A server link alone
+shows "Signed in · no peer path yet", as on the iPhone.
+
+## Layout
+
+- `Core/`: the app model and logic, without a UI framework, tested in
+  `Tests/main.swift` with a fake Mac behind `MacPlatform`.
+- `Shared/`: SwiftUI the iPhone can use too. `Platform.swift` is the only file
+  there that names a platform framework; `scripts/macos-app-portability` checks it.
+- `App/`: the Mac's views, and `MacSystem.swift` for its system calls.
+- `../../ios/Shared/DeviceName.swift`: the host-name rule shared with the iPhone app.
+
+## The command in Terminal
+
+**Add infraternal to Terminal** links `~/.local/bin/infraternal` to the installed
+command. When that folder is not on the PATH, the app offers one line for the
+account's login shell: `~/.zshrc` (or under `ZDOTDIR`), the first bash login file,
+or fish's `config.fish`, in the form `infraternal up` writes. The app remembers the
+line it added and removes it on uninstall; it never touches another line.
+
+## Build and test on a Mac
+
+```sh
+scripts/macos-app-test
+# The signed, notarized disk image, inside the Nix dev shell on the build Mac.
+# The certificate arrives on standard input; see docs/operations/release.md.
+nix develop -c scripts/release/macos-signed /absolute/output --asc-dir "$HOME/.config/asc" --app-dmg
+```
+
+## Not in this version
+
+The app does not update itself. A newer disk image replaces the app; **Repair**
+then updates the installed command and helper to the new build.
