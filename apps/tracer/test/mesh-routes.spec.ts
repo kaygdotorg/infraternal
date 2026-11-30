@@ -366,15 +366,15 @@ test.describe("behaviour", () => {
     await context.close();
   });
 
-  test("on a phone the window header is a back button and a heading", async ({ browser }) => {
+  test("on a phone the Networks title names its Settings parent", async ({ browser }) => {
     const context = await browser.newContext({ viewport: { width: 393, height: 852 }, deviceScaleFactor: 3, hasTouch: true, isMobile: true });
     const page = await open(context, "ink");
     await scenario(page, "window");
     await windowOf(page);
-    const crumbs = page.locator(".cl-crumbs");
-    await expect(crumbs).toBeVisible();
-    await expect(crumbs.locator(".cl-crumb[data-level=row] .cl-crumb-name")).toHaveText("Mesh");
-    await expect(crumbs.locator(".cl-crumb[data-level=group] .cl-crumb-name")).toHaveText("Networks");
+    const pill = page.locator('[data-window-id="s-mesh-networks"] .ui-window-pill');
+    await expect(pill.locator(".ui-window-host")).toHaveText("Networks");
+    await expect(pill.locator(".ui-window-session")).toHaveText("Mesh");
+    await expect(page.locator(".cl-crumbs")).toHaveCount(0);
     await context.close();
   });
 

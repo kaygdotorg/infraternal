@@ -561,6 +561,14 @@
 .ui-window-pill:active { transform: scale(var(--ui-press-scale)); }
 /* A card without a frame lock can use all the header space left by its actions. */
 .ui-window:not(:has(> .ui-window-lock)) .ui-window-pill { max-width: 100%; }
+/* The caption shares a baseline even with separate heading and interface fonts. The mark's
+   baseline is the bottom of a cap-height slot, so its glyph centres on the heading's capital ink. */
+.ui-window-caption {
+  display: inline-flex; align-items: baseline; min-width: 0; gap: 0.5rem;
+  font-family: var(--font-heading, inherit);
+}
+.ui-window-mark-slot { display: block; position: relative; flex: none; width: var(--ui-icon); height: 1cap; }
+.ui-window-mark-slot[hidden] { display: none; }
 .ui-window-mark { display: grid; flex: none; place-items: center; width: var(--ui-icon); height: var(--ui-icon); color: var(--fg-2); }
 .ui-window-mark svg { width: 100%; height: 100%; fill: currentColor; stroke: none; }
 /* Line glyphs (a flow's mark, not a host platform) draw as the 1.5 stroke icons everywhere else. */
@@ -569,6 +577,7 @@
    width. Opacity and transform only; `data-setup` on the mark says which of ring, tick, hidden (a flight carries a copy)
    or rest the slot is in, and hides the icon underneath until the ring is done. */
 .ui-window-mark { position: relative; }
+.ui-window-mark-slot > .ui-window-mark { position: absolute; inset-inline-start: 0; top: 50%; transform: translateY(-50%); }
 .ui-window-mark[data-setup] > svg { transition: opacity var(--t-panel) var(--ease-out); }
 .ui-window-mark[data-setup="ring"] > svg, .ui-window-mark[data-setup="tick"] > svg, .ui-window-mark[data-setup="hidden"] > svg { opacity: 0; }
 .ui-setup-ring { position: absolute; inset: 0; display: block; color: var(--fg-2); pointer-events: none; transition: opacity var(--t-panel) var(--ease-out); }
@@ -597,14 +606,14 @@
   .ui-setup-check path { transition: none; }
   .ui-setup-fill, .ui-setup-ring, .ui-window-mark[data-setup] > svg { transition-duration: var(--t-press); }
 }
-.ui-window-title { display: inline-flex; min-width: 0; overflow: hidden; }
-.ui-window-user { color: var(--ui-text-secondary); font-weight: var(--fw-secondary); }
+.ui-window-title { display: inline-flex; align-items: baseline; min-width: 0; }
+.ui-window-user { color: var(--ui-text-secondary); font-family: var(--font-ui, inherit); font-weight: var(--fw-secondary); }
 .ui-window-host { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* The title gives way before the actions do, and the session name before the host: flex-shrink 100000 keeps
    .ui-window-title from losing even a fraction of a pixel (which triggers ellipsis on monospace text) while
    the session still has width to yield (TASTE §4). */
 .ui-window-title { flex: 0 1 auto; }
-.ui-window-session { flex: 0 100000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--fg-3); font-weight: var(--fw-secondary); }
+.ui-window-session { flex: 0 100000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--fg-3); font-family: var(--font-ui, inherit); font-weight: var(--fw-secondary); }
 /* In a narrow header the login goes first (it is the quietest part of the name). */
 .ui-window-head { container-type: inline-size; }
 @container (max-width: 35rem) { .ui-window-user { display: none; } }
@@ -632,7 +641,7 @@
    never cut while there is room. The session name is secondary and goes whole (never as a lone "· …") in a phone-width card. */
 @media (pointer: coarse) {
   .ui-window-pill { max-width: 100%; }
-  @container (max-width: 25rem) { .ui-window-session { display: none; } }
+  @container (max-width: 25rem) { .ui-window:not([data-kind="settings"]) .ui-window-session { display: none; } }
   /* One visible size for every header pill (TASTE: window header pills are one size): the title pill and the actions pill are
      36 px tall, and the 44 px touch target comes from invisible padding around each (::after), never from a bigger pill. */
   .ui-window-pill, .ui-window-actions { height: 2.25rem; }
@@ -661,9 +670,9 @@
   .ui-window-actions[data-collapsible] > .ui-window-action.ui-window-more { display: grid; }
   /* The title's room is the pill's half of the header: the window's mark and session name give way first, at any narrow
      width (a half on a phone too), so the title is never squeezed out. */
-  .ui-window-session { display: none; }
+  .ui-window:not([data-kind="settings"]) .ui-window-session { display: none; }
   /* The mark names the machine's system and leads the pill on a phone, whatever the width (TASTE: the window pill names the machine by its system). */
-  @media (pointer: fine) { .ui-window-mark { display: none; } }
+  @media (pointer: fine) { .ui-window-mark-slot { display: none; } }
 }
 /* The anchored popover (anchored-popover.ts) floats inside its stage at the coordinates the placement computes. */
 .ui-anchored-popover { position: absolute; z-index: var(--z-overlay); overflow: hidden; border-radius: var(--r-md); }

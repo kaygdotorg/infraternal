@@ -82,7 +82,7 @@ for (const [name, viewport, scale, mobile] of [
 }
 
 async function open(page: Page, extra = ""): Promise<void> {
-  await page.goto(`${URL}${extra.includes("&at=") ? extra : `&at=appearance${extra}`}`);
+  await page.goto(`${URL}&legacy-crumbs=1${extra.includes("&at=") ? extra : `&at=appearance${extra}`}`);
   await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
   await expect(page.locator(".cl-crumbs:not([hidden])")).toBeVisible({ timeout: 20_000 });
   await page.waitForTimeout(1800);
