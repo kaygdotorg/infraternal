@@ -17,9 +17,12 @@ Use this small set of symbols. Put a symbol before the word or action it describ
 
 Long work uses one progress line on terminal stderr. It starts after 300 ms,
 uses the next-action arrow, and cycles its final dots as `.`, `..`, and `...`.
-It clears before the final result prints. When progress is unavailable outside
-CI, print one static ASCII next-action line. Do not animate in pipes, with
-`NO_COLOR`, with a missing or dumb `TERM`, in a non-UTF-8 locale, or in CI.
+Animate only when both stdout and stderr are terminals and the command prints
+human-readable output. It clears before the final result prints. When progress
+cannot animate outside CI, print one static ASCII next-action line. This
+includes a piped stdout stream and `--json`; JSON stays unchanged on stdout.
+Do not animate with `NO_COLOR`, with a missing or dumb `TERM`, in a non-UTF-8
+locale, or in CI. CI prints no progress line.
 
 Do not use bullet symbols, including `•`, or hyphen bullets. Use `→` for each
 next action. Wrap later lines under the action text. Keep the words and data
@@ -59,6 +62,10 @@ is an accent; state words and values remain readable without it. Do not use
 color when the output is not a terminal, `TERM=dumb`, the locale is not UTF-8,
 or `NO_COLOR` is non-empty. CI uses the 16-color palette but turns off truecolor,
 progress, and OSC 8 links.
+
+The palette has no dim role. Keep state marks, state words, names, sizes,
+addresses, paths, errors, and next actions at full contrast. Keep ordinary
+prose uncolored.
 
 `NO_COLOR` is an established convention for disabling ANSI color. `FORCE_COLOR`
 is a separate, informal convention that can force color in pipes. This CLI does
@@ -108,9 +115,10 @@ next action when one is available.
 - Keep one shared symbol table and one shared ASCII fallback for all commands.
 - Use the approved five symbols and the `->` fallback for next actions.
 - Use one arrow-led line with cycling dots on terminal stderr for long steps.
-  Keep animation off in pipes, CI, non-UTF-8 locales, and with non-empty
-  `NO_COLOR`. Show one static ASCII line when those fallback modes disable
-  animation, except in CI.
+  Animate only when both stdout and stderr are terminals and the output is not
+  `--json`. Keep animation off in pipes, CI, non-UTF-8 locales, and with
+  non-empty `NO_COLOR`. Show one static ASCII line when those fallback modes
+  disable animation, except in CI.
 - Add OSC 8 links to visible HTTP and HTTPS URLs only when the terminal check
   identifies support. Keep the full URL visible in every mode.
 - Use truecolor accents when `COLORTERM` advertises them. Fall back to the same
