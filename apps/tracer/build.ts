@@ -70,8 +70,8 @@ await Promise.all([
   cp("docs-reader.css", `${dist}/docs-reader.css`),
   // The person's card (D283) loads its own styles when it is first wanted, so they are not part of the first screen (D188).
   cp("account.css", `${dist}/account.css`),
-  // The mockups' dev-only stylesheets: in the preview build only.
-  ...(clustersPreview ? [cp("data-toggle.css", `${dist}/data-toggle.css`), cp("vms-mock.css", `${dist}/vms-mock.css`)] : []),
+  // The mockups' dev-only data toggle: in the preview build only.
+  ...(clustersPreview ? [cp("data-toggle.css", `${dist}/data-toggle.css`)] : []),
   cp("../../packages/ui/styles.css", `${dist}/ui.css`),
   cp("fonts", `${dist}/fonts`, { recursive: true, filter: (source) => !source.endsWith(".sh") && !source.endsWith(".py") }),
   cp("licenses", `${dist}/licenses`, { recursive: true }),

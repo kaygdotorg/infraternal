@@ -46,6 +46,29 @@ struct PublishNode {
     node_id: i64,
     /// Current mesh name.
     name: String,
+    /// Whether the server verified Linux or received a Linux report from the node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    linux_source: Option<String>,
+}
+
+/// Use the same eligibility and OS evidence for assignment and inventory (D408).
+/// Only rootful, active enrollments can contribute evidence. A node report is
+/// acceptable for local assignment when the server has no Linux enrollment check.
+macro_rules! node_details_sql {
+    ($suffix:literal) => {
+        concat!(
+            "SELECT n.id AS node_id,n.name,
+                CASE WHEN (n.dataplane_host='server' AND ?) OR b.linux_at_enrollment=1 THEN 'verified'
+                     WHEN h.reported_os='Linux' THEN 'reported'
+                END AS linux_source
+            FROM mesh_nodes n
+            LEFT JOIN remote_hosts h
+              ON h.id=unhex(n.dataplane_host,'-')
+              AND h.mode='rootful' AND h.execution_uid=0 AND h.revoked_at IS NULL
+            LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id ",
+            $suffix
+        )
+    };
 }
 
 /// Check the same byte limit and whitespace rules at the CLI and on the server.
@@ -85,7 +108,7 @@ pub(crate) async fn execute_local(
         .map_err(storage_sql_error)?;
     let auditor = route_api::authorize(&mut tx, Actor::Local, now).await?;
     let node = resolve(&mut tx, &node).await?;
-    if assigned && !eligible(&mut tx, node.node_id).await? {
+    if assigned && node.linux_source.is_none() {
         return Err(MeshApiError::PublishIneligible);
     }
     let changed =
@@ -120,14 +143,14 @@ async fn list(pool: &SqlitePool, input: List) -> Result<Value, MeshApiError> {
     if input.after < 0 {
         return Err(MeshApiError::InvalidInput);
     }
-    let mut publish_nodes: Vec<PublishNode> = sqlx::query_as(
-        "SELECT id AS node_id,name FROM mesh_nodes WHERE publish_assigned=1 AND id>? ORDER BY id LIMIT ?",
-    )
-    .bind(input.after)
-    .bind(u32::try_from(PAGE_SIZE + 1).map_err(|_| MeshApiError::Storage)?)
-    .fetch_all(pool)
-    .await
-    .map_err(storage_sql_error)?;
+    let sql = node_details_sql!("WHERE n.publish_assigned=1 AND n.id>? ORDER BY n.id LIMIT ?");
+    let mut publish_nodes: Vec<PublishNode> = sqlx::query_as(sql)
+        .bind(server_is_rootful_linux())
+        .bind(input.after)
+        .bind(u32::try_from(PAGE_SIZE + 1).map_err(|_| MeshApiError::Storage)?)
+        .fetch_all(pool)
+        .await
+        .map_err(storage_sql_error)?;
     if publish_nodes.len() > PAGE_SIZE {
         publish_nodes.truncate(PAGE_SIZE);
         let after = publish_nodes.last().ok_or(MeshApiError::Storage)?.node_id;
@@ -142,13 +165,20 @@ async fn resolve(
     tx: &mut Transaction<'_, Sqlite>,
     node: &str,
 ) -> Result<PublishNode, MeshApiError> {
-    let mut matches =
-        sqlx::query_as("SELECT id AS node_id,name FROM mesh_nodes WHERE name=? OR id=? LIMIT 2")
-            .bind(node)
-            .bind(node.parse::<i64>().ok())
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(storage_sql_error)?;
+    // Only canonical positive decimal selectors can address an ID. A spelling
+    // such as "02" can still match a literal mesh name.
+    let number = node
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0 && id.to_string() == node);
+    let sql = node_details_sql!("WHERE n.name=? OR n.id=? LIMIT 2");
+    let mut matches = sqlx::query_as(sql)
+        .bind(server_is_rootful_linux())
+        .bind(node)
+        .bind(number)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(storage_sql_error)?;
     match matches.len() {
         0 => Err(MeshApiError::NotFound),
         1 => matches.pop().ok_or(MeshApiError::NotFound),
@@ -156,25 +186,14 @@ async fn resolve(
     }
 }
 
-/// Until the owner sets the full policy, allow only known Linux installations running as root.
-/// A phone or an unknown host mode or platform cannot qualify. Unmark always remains available.
-async fn eligible(tx: &mut Transaction<'_, Sqlite>, node: i64) -> Result<bool, MeshApiError> {
+/// Check the server's own Linux installation directly, without remote host evidence.
+fn server_is_rootful_linux() -> bool {
     #[cfg(target_os = "linux")]
-    let server_is_rootful_linux = nix::unistd::Uid::effective().is_root();
+    {
+        nix::unistd::Uid::effective().is_root()
+    }
     #[cfg(not(target_os = "linux"))]
-    let server_is_rootful_linux = false;
-
-    sqlx::query_scalar(
-        "SELECT CASE WHEN n.dataplane_host='server' THEN ? ELSE EXISTS (
-             SELECT 1 FROM remote_hosts h
-             WHERE lower(hex(h.id))=replace(lower(n.dataplane_host),'-','')
-               AND h.mode='rootful' AND h.execution_uid=0
-               AND h.reported_os='Linux' AND h.revoked_at IS NULL
-         ) END FROM mesh_nodes n WHERE n.id=?",
-    )
-    .bind(server_is_rootful_linux)
-    .bind(node)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(storage_sql_error)
+    {
+        false
+    }
 }

@@ -70,3 +70,38 @@ test("a machine without a direct address is not asked for windows", async () => 
     else Reflect.deleteProperty(globalThis, "window");
   }
 });
+
+/** The version that names a System Settings pane comes from the Mac's own facts, asked once and only when needed (#580). */
+test("a Mac's version is read from its facts once, and the list repaints when it is known", async () => {
+  const calls: Array<{ action: string; body: Record<string, unknown> }> = [];
+  const answers: Record<string, () => Promise<Record<string, unknown>>> = {
+    mac: () => Promise.resolve({ os: "macOS", version: "27.2.1" }),
+    other: () => Promise.resolve({ os: "Debian GNU/Linux", version: "13" }),
+    away: () => Promise.reject(new Error("host offline")),
+  };
+  const connection = {
+    isWelcomed: true,
+    call(action: string, body: Record<string, unknown>) {
+      calls.push({ action, body });
+      return answers[String(body.host_id)]!();
+    },
+    onWelcome() { return () => undefined; },
+  } as unknown as StreamConnection;
+  const machines = new Machines(connection, () => [host]);
+  let changes = 0;
+  machines.onChange(() => { changes++; });
+  expect(calls).toHaveLength(0);
+  expect(machines.macosMajor("mac")).toBeUndefined();
+  expect(machines.macosMajor("mac")).toBeUndefined();
+  await Bun.sleep(0);
+  expect(machines.macosMajor("mac")).toBe(27);
+  expect(changes).toBe(1);
+  for (const id of ["other", "away"]) {
+    expect(machines.macosMajor(id)).toBeUndefined();
+    await Bun.sleep(0);
+    // A machine that cannot say is not asked again at once.
+    expect(machines.macosMajor(id)).toBeUndefined();
+  }
+  expect(calls).toEqual(["mac", "other", "away"].map((id) => ({ action: "remote.host.facts", body: { host_id: id } })));
+  expect(changes).toBe(1);
+});

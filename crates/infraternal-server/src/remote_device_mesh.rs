@@ -18,9 +18,14 @@ use uuid::Uuid;
 /// Admitted devices may receive only these existing coordinator actions.
 fn mesh_action(action: &str, input: &[u8]) -> Option<&'static str> {
     let action = DeviceMeshAction::decode(action)?;
-    if action == DeviceMeshAction::Identity
+    let forbidden = match action {
+        DeviceMeshAction::Identity => Some("routes"),
+        DeviceMeshAction::Relays => Some("serve"),
+        _ => None,
+    };
+    if let Some(field) = forbidden
         && !serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(input)
-            .is_ok_and(|fields| !fields.contains_key("routes"))
+            .is_ok_and(|fields| !fields.contains_key(field))
     {
         return None;
     }
@@ -357,6 +362,11 @@ mod tests {
         assert_eq!(mesh_action("mesh.identity", br#"{ "routes": true }"#), None);
         assert_eq!(mesh_action("host.facts.read", b"{}"), None);
         assert_eq!(mesh_action("mesh.up", b"{}"), None);
+        assert_eq!(
+            mesh_action("mesh.relays", br#"{"relays":[]}"#),
+            Some("mesh.relays"),
+        );
+        assert_eq!(mesh_action("mesh.relays", br#"{"serve":{}}"#), None);
         assert_eq!(mesh_action("ssh.identity", b"{}"), None);
     }
 }

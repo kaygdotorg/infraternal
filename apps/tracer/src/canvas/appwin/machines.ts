@@ -26,6 +26,15 @@ export interface MachineState {
   at: number;
 }
 
+/** The major version of macOS in a machine's facts, or `undefined` for another system or shape. */
+export function macosMajorOf(facts: Record<string, unknown>): number | undefined {
+  if (facts.os !== "macOS" || typeof facts.version !== "string") return undefined;
+  const major = /^(\d{1,3})(?:\.|$)/.exec(facts.version)?.[1];
+  return major === undefined ? undefined : Number(major);
+}
+
+/** A machine that could not say its version is asked again no sooner than this. */
+const VERSION_RETRY_MS = 30_000;
 /** A copy older than this is asked for again when someone looks. */
 export const STALE_MS = 3000;
 /** The picker's poll. */
@@ -48,6 +57,10 @@ export class Machines {
   private readonly inflight = new Map<string, Promise<void>>();
   private timer = 0;
   private pollers = 0;
+  /** Each Mac's major macOS version, once its facts have said it. */
+  private readonly majors = new Map<string, number>();
+  /** When each machine was last asked for its version. */
+  private readonly majorAsked = new Map<string, number>();
   /** The page's app icons, by content hash; shared by the picker and the window pills. */
   readonly icons: AppIcons;
   private readonly offIcons: () => void;
@@ -70,6 +83,28 @@ export class Machines {
 
   onChange(listener: () => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   private emit(): void { for (const l of [...this.listeners]) l(); }
+
+  /**
+   * The major version of macOS on machine `id`, for words that name a System Settings pane. `undefined` until the
+   * machine's own facts answered: the first look asks them, and `onChange` fires once the version is known.
+   */
+  macosMajor(id: string): number | undefined {
+    const known = this.majors.get(id);
+    const asked = this.majorAsked.get(id);
+    if (known !== undefined || !this.connection.isWelcomed || (asked !== undefined && performance.now() - asked < VERSION_RETRY_MS)) return known;
+    this.majorAsked.set(id, performance.now());
+    void this.connection.call("remote.host.facts", { host_id: id }).then(
+      (facts) => {
+        const major = macosMajorOf(facts);
+        if (major === undefined) return;
+        this.majors.set(id, major);
+        this.emit();
+      },
+      // The words stay general until a later look gets an answer.
+      () => undefined,
+    );
+    return undefined;
+  }
 
   /**
    * The call itself. A call made while the socket is down is never sent and would stay pending for ever (and, being shared,
@@ -143,5 +178,5 @@ export class Machines {
   }
 
   /** Stops polling and clears machine state, listeners, and cached app icons. */
-  dispose(): void { window.clearInterval(this.timer); this.timer = 0; this.listeners.clear(); this.states.clear(); this.offIcons(); this.icons.dispose(); }
+  dispose(): void { window.clearInterval(this.timer); this.timer = 0; this.listeners.clear(); this.states.clear(); this.majors.clear(); this.majorAsked.clear(); this.offIcons(); this.icons.dispose(); }
 }

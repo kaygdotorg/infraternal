@@ -5403,6 +5403,11 @@ access (#341 B19).
      - **Role assignment.** Only root or the account that runs the server
        can mark or unmark a node from the server machine. This local
        command uses the private control socket and needs no passkey.
+     - **Slice 1 eligibility (owner, 2026-11-30, #640 Q9).** Only Linux
+       nodes installed as root can be publish nodes. Enrollment records the
+       install mode. When a rootful node lacks a server-verified OS, the
+       local operator can mark it based on its Linux report. Publish shows
+       that source when marking and listing the node.
      - **Canvas.** Give Publish its own section alongside Mesh and
        Console. Open the publishing flow in that section.
      - **Service picker.** The infraternal agent lists listening TCP ports
@@ -5410,6 +5415,31 @@ access (#341 B19).
        knows the process. The user can select a port from the list or
        enter one directly.
        [Publish grill](docs/design/publish-grill.md#e6-where-does-publish-fit)
+
+410. **Every peer can manage other peers by grant (owner, 2026-11-30, #686;
+     amends D408 and clarifies D400 under D333):**
+     - **One registry.** D16 and D318 already decide this. The CLI, public
+       API, MCP, web canvas and native apps use the same action definitions
+       and authority checks.
+     - **Publish assignment.** A person with the required role and grant
+       can mark or unmark an eligible mesh node from any surface. This
+       replaces D408's local-only assignment rule. The server still checks
+       the node's eligibility. The enrolled node applies the assignment
+       through its authenticated control channel.
+     - **Peer management.** Each peer is a control panel for other peers
+       according to the person's grants. Root install, restart and database
+       recovery are remote actions through the infraternal agent on the
+       target machine. Target-side privilege and safety checks still apply.
+       A local step stays local when the target has no usable enrolled
+       control path or its OS requires a person at that machine. Examples
+       are first enrolment with no available remote bootstrap and a macOS
+       permission prompt that a person must click on that Mac.
+     - **Proof.** Apply D333. An approved key runs actions within its scope
+       without another tap, except for the actions that D333 lists as
+       requiring a tap each time. In the browser a tap opens the 15-minute
+       admin window. Release update writes and Publish node assignment
+       are ordinary admin actions. D400 still allows the local operator
+       to run updates without a passkey. Its remote proof follows D333.
 
 412. **Virtual Machines use Cloud Hypervisor on Linux and join the mesh by
      default (owner, 2026-11-30, #673, refines D178 and extends D34):**

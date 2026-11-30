@@ -14,6 +14,7 @@ use crate::wire::HostId;
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
+    sign::{CertifiedKey, SingleCertAndKey},
 };
 use std::{io, sync::Arc, time::Duration};
 
@@ -50,8 +51,10 @@ const CLIENT_DATAGRAM_SEND: usize = 256 * 1024;
 /// against 270-570 Mbit/s direct (J1254, J536b's matrix): every burst lost its
 /// tail and TCP never grew past about 8.5 KB in flight. 64 KiB took the same
 /// pair to 67-77 Mbit/s; 256 KiB added nothing (46.7 Mbit/s in one run).
+#[cfg(feature = "runtime")]
 const SERVER_DATAGRAM_RECEIVE: usize = 64 * 1024;
 /// Relay-side send ceiling. Shared queue budgets bound aggregate retained data.
+#[cfg(feature = "runtime")]
 const SERVER_DATAGRAM_SEND: usize = 128 * 1024;
 
 /// One end's certificate chain and key, plus the deployment CA roots.
@@ -78,6 +81,7 @@ impl Credentials {
     /// CA certificates. The PEM text holding the key is not kept.
     /// # Errors
     /// Refuses unparsable PEM, a key that does not match the leaf, or no roots.
+    #[cfg(feature = "runtime")]
     pub fn from_pem(identity: &str, roots: &[String]) -> io::Result<Self> {
         let leaf = openssl::x509::X509::from_pem(identity.as_bytes()).map_err(|_| denied())?;
         let key =
@@ -109,6 +113,7 @@ impl Credentials {
 
 /// When a connected peer's verified leaf stops being valid, as Unix seconds.
 #[must_use]
+#[cfg(feature = "runtime")]
 pub fn peer_not_after(connection: &quinn::Connection) -> Option<i64> {
     let chain = connection
         .peer_identity()?
@@ -118,6 +123,7 @@ pub fn peer_not_after(connection: &quinn::Connection) -> Option<i64> {
 }
 
 /// Read the expiry of an already verified host certificate, in Unix seconds.
+#[cfg(feature = "runtime")]
 pub(crate) fn leaf_not_after(der: &[u8]) -> Option<i64> {
     let leaf = openssl::x509::X509::from_der(der).ok()?;
     let epoch = openssl::asn1::Asn1Time::from_unix(0).ok()?;
@@ -125,6 +131,48 @@ pub(crate) fn leaf_not_after(der: &[u8]) -> Option<i64> {
     i64::from(difference.days)
         .checked_mul(86_400)?
         .checked_add(i64::from(difference.secs))
+}
+
+/// A relay client's certificate and signer, with the roots it trusts for relay leaves.
+pub struct ClientCredentials {
+    identity: CertifiedKey,
+    roots: Vec<CertificateDer<'static>>,
+}
+
+impl ClientCredentials {
+    /// Use an existing signing key, including a device key that cannot be exported.
+    ///
+    /// # Errors
+    /// Returns an error for empty roots, an empty chain, an unreadable leaf, or a key mismatch.
+    pub fn with_signer(
+        identity: CertifiedKey,
+        roots: Vec<CertificateDer<'static>>,
+    ) -> io::Result<Self> {
+        if roots.is_empty() {
+            return Err(denied());
+        }
+        match identity.keys_match() {
+            Ok(()) | Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => {
+                Ok(Self { identity, roots })
+            }
+            Err(_) => Err(denied()),
+        }
+    }
+}
+
+impl TryFrom<Credentials> for ClientCredentials {
+    type Error = io::Error;
+
+    /// Build a signer for a host's exported private key.
+    fn try_from(credentials: Credentials) -> io::Result<Self> {
+        let provider = rustls::crypto::ring::default_provider();
+        let identity = CertifiedKey::from_der(credentials.chain, credentials.key, &provider)
+            .map_err(|_| denied())?;
+        Ok(Self {
+            identity,
+            roots: credentials.roots,
+        })
+    }
 }
 
 fn denied() -> io::Error {
@@ -171,11 +219,13 @@ fn transport(
 /// Relay side: require a client certificate from the deployment CA.
 /// # Errors
 /// Refuses invalid roots or identity.
+#[cfg(feature = "runtime")]
 pub fn server_config(credentials: Credentials) -> io::Result<quinn::ServerConfig> {
     quic_server_config(stream_server_config(credentials)?)
 }
 
 /// Add QUIC's transport policy to the shared TLS configuration.
+#[cfg(feature = "runtime")]
 pub(crate) fn quic_server_config(tls: rustls::ServerConfig) -> io::Result<quinn::ServerConfig> {
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|_| denied())?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -184,6 +234,7 @@ pub(crate) fn quic_server_config(tls: rustls::ServerConfig) -> io::Result<quinn:
 }
 
 /// Build the mutual TLS configuration shared by both relay listeners.
+#[cfg(feature = "runtime")]
 pub(crate) fn stream_server_config(credentials: Credentials) -> io::Result<rustls::ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
@@ -209,20 +260,16 @@ pub const RELAY_URI: &str = "urn:infraternal:relay:";
 /// An unparsable certificate is not a relay leaf.
 #[must_use]
 pub fn is_relay_leaf(leaf: &[u8]) -> bool {
-    openssl::x509::X509::from_der(leaf)
-        .ok()
-        .and_then(|leaf| leaf.subject_alt_names())
-        .is_some_and(|names| {
-            names
-                .iter()
-                .filter_map(openssl::x509::GeneralNameRef::uri)
-                .filter(|uri| {
-                    uri.strip_prefix(RELAY_URI)
-                        .is_some_and(|id| HostId::parse(id).is_some())
-                })
-                .count()
-                == 1
-        })
+    let der = CertificateDer::from(leaf);
+    webpki::EndEntityCert::try_from(&der).is_ok_and(|cert| {
+        cert.valid_uri_names()
+            .filter(|uri| {
+                uri.strip_prefix(RELAY_URI)
+                    .is_some_and(|id| HostId::parse(id).is_some())
+            })
+            .count()
+            == 1
+    })
 }
 
 /// The deployment CA's own server verification (chain, purpose, name, expiry), then the
@@ -282,6 +329,16 @@ impl ServerCertVerifier for RelayVerifier {
 /// # Errors
 /// Refuses invalid roots or identity.
 pub fn client_config(credentials: Credentials) -> io::Result<quinn::ClientConfig> {
+    client_config_with_signer(credentials.try_into()?)
+}
+
+/// Build a QUIC relay dial configuration using a host or device signer.
+///
+/// # Errors
+/// Refuses invalid deployment roots or transport settings.
+pub fn client_config_with_signer(
+    credentials: ClientCredentials,
+) -> io::Result<quinn::ClientConfig> {
     let tls = stream_client_config(credentials)?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|_| denied())?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
@@ -290,7 +347,9 @@ pub fn client_config(credentials: Credentials) -> io::Result<quinn::ClientConfig
 }
 
 /// Build the host identity and relay verifier shared by both relay dials.
-pub(crate) fn stream_client_config(credentials: Credentials) -> io::Result<rustls::ClientConfig> {
+pub(crate) fn stream_client_config(
+    credentials: ClientCredentials,
+) -> io::Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
         roots(&credentials.roots)?,
@@ -303,8 +362,7 @@ pub(crate) fn stream_client_config(credentials: Credentials) -> io::Result<rustl
         .map_err(|_| denied())?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(RelayVerifier(verifier)))
-        .with_client_auth_cert(credentials.chain, credentials.key)
-        .map_err(|_| denied())?;
+        .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(credentials.identity)));
     tls.alpn_protocols = vec![ALPN.to_vec()];
     // Link requests change relay state; never send them as replayable 0-RTT.
     tls.enable_early_data = false;
@@ -314,6 +372,7 @@ pub(crate) fn stream_client_config(credentials: Credentials) -> io::Result<rustl
 /// The host named by a connected client's verified leaf. A leaf with no host
 /// URI, or with more than one, names nobody.
 #[must_use]
+#[cfg(feature = "runtime")]
 pub fn peer_host(connection: &quinn::Connection) -> Option<HostId> {
     let chain = connection
         .peer_identity()?
@@ -323,6 +382,7 @@ pub fn peer_host(connection: &quinn::Connection) -> Option<HostId> {
 }
 
 /// Extract the sole host identity from an already verified leaf.
+#[cfg(feature = "runtime")]
 pub(crate) fn leaf_host(der: &[u8]) -> Option<HostId> {
     let leaf = openssl::x509::X509::from_der(der).ok()?;
     let mut hosts = leaf

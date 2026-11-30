@@ -22,6 +22,7 @@ import type { HostEntry } from "../sessions/adapter";
 import { ICON } from "../views/icons";
 import { entryTitle, matches, type Entry } from "./inventory";
 import { canStream, type Machines } from "./machines";
+import { permissionSteps } from "./status";
 import { EASE_OUT } from "../../../../../packages/ui/src/motion";
 
 /** The ease-out curve for rows that glide to a new place. */
@@ -286,12 +287,12 @@ export class Picker {
     if (p?.screenRecording === false) {
       const note = el("p", "cl-sx-empty aw-note aw-perm");
       note.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${LOCK_ICON}</svg>`;
-      note.append(`Allow Screen Recording for infraternal on ${machine.name}: System Settings, Privacy & Security.`);
+      note.append(`To see windows from ${machine.name}: on ${machine.name}, ${permissionSteps("Screen Recording", this.machines.macosMajor(machine.id))}.`);
       out.push(note);
     } else if (p?.accessibility === false) {
       const note = el("p", "cl-sx-empty aw-note aw-perm");
       note.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${LOCK_ICON}</svg>`;
-      note.append(`To control ${machine.name} too, allow Accessibility for infraternal: System Settings, Privacy & Security.`);
+      note.append(`To control ${machine.name} too: on ${machine.name}, ${permissionSteps("Accessibility", this.machines.macosMajor(machine.id))}.`);
       out.push(note);
     }
     return out;

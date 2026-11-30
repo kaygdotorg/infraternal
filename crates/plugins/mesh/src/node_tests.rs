@@ -18,7 +18,7 @@ fn kernel_wireguard_node_selects_required_nft_frontend() {
     assert_eq!(node.firewall.backend(), Some(crate::firewall::Backend::Nft));
 }
 
-/// Retirement removes the `GotaTun` private key file itself (#260 J143 P3-3).
+/// Retirement removes the private key and its standalone Publish marker.
 #[test]
 fn retirement_removes_the_private_key_file() {
     let directory = crate::node_state::tests::Directory::new();
@@ -26,6 +26,7 @@ fn retirement_removes_the_private_key_file() {
     store.write_private_key(&[5; 32]).expect("key");
     let key = directory.0.join("mesh-private-key");
     assert!(key.exists());
+    crate::node_state::set_publish_assignment(&directory.0, true).expect("publish assignment");
     let retirement = Retirement {
         interface: false,
         interface_index: None,
@@ -35,6 +36,12 @@ fn retirement_removes_the_private_key_file() {
     };
     assert_eq!(retirement.execute().expect("retire"), Vec::<&str>::new());
     assert!(!key.exists(), "retirement leaves no private key behind");
+    assert!(
+        !directory
+            .0
+            .join(infraternal_plugin_api::mesh_publish::FILE)
+            .exists()
+    );
 }
 
 /// A completed journal must not recreate the key after host-uninstall retirement (#367).

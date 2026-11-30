@@ -108,11 +108,6 @@ export function makeBody(cx: Ctx, rec: WinRec): void {
     body.classList.add("cl-flow");
     return;
   }
-  if (m.kind === "vms") {
-    const release = cx.adapters.vms?.render(m, body, rec);
-    if (release) rec.cleanup = release;
-    return;
-  }
   if (m.kind === "logs") {
     // Logs windows are rare (no product path opens one yet), so their body loads on demand (D188), like Settings.
     // A feed pushes only to a window with `pushLog`, so nothing arrives before the body has mounted its backlog.

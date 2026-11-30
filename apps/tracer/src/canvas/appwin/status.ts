@@ -70,15 +70,33 @@ export interface StateView {
   mark?: { glyph: "paused"; tip: string };
 }
 
-/** The sentence for a permission, in the words System Settings uses, with where to go. */
-export function permissionHint(what: "Screen Recording" | "Accessibility", machine: string): string {
-  return what === "Screen Recording"
-    ? `On ${machine}, open System Settings, Privacy & Security, Screen Recording and allow infraternal. Then try again.`
-    : `Controlling ${machine} needs Accessibility. On ${machine}, open System Settings, Privacy & Security, Accessibility and allow infraternal. You can still watch.`;
+/**
+ * What the person at the Mac does to give a permission, in the words its System Settings uses. The capture app,
+ * `InfraternalCaptureHelper`, holds both grants (D208). `macos` is that Mac's major version: macOS 15 renamed the
+ * Screen Recording pane and macOS 27 the Accessibility pane (J1412, #580), so the Accessibility pane is named only
+ * once the Mac has said its version.
+ */
+export function permissionSteps(what: "Screen Recording" | "Accessibility", macos?: number): string {
+  const privacy = "open System Settings, Privacy & Security";
+  if (what === "Screen Recording") {
+    const pane = macos !== undefined && macos < 15 ? "Screen Recording" : "Screen & System Audio Recording";
+    return `${privacy}, ${pane}, and turn on InfraternalCaptureHelper`;
+  }
+  if (macos === undefined) return `${privacy}, and let InfraternalCaptureHelper use Accessibility`;
+  const pane = macos >= 27 ? "Device Control and Data Access" : "Accessibility";
+  return `${privacy}, ${pane}, and turn on InfraternalCaptureHelper`;
 }
 
-/** Turns a stream state into what the window shows, in plain words. `ctx` names the machine and app, and says whether this is a whole-screen window. */
-export function describe(state: StreamState, ctx: { machine: string; app: string; screen: boolean }): StateView {
+/** The sentence for a missing permission, with where to go on that Mac. */
+export function permissionHint(what: "Screen Recording" | "Accessibility", machine: string, macos?: number): string {
+  const steps = `On ${machine}, ${permissionSteps(what, macos)}.`;
+  return what === "Screen Recording"
+    ? `${steps} Then try again.`
+    : `Controlling ${machine} needs Accessibility. ${steps} You can still watch.`;
+}
+
+/** Turns a stream state into what the window shows, in plain words. `ctx` names the machine and app, says whether this is a whole-screen window, and gives the Mac's major version when it is known. */
+export function describe(state: StreamState, ctx: { machine: string; app: string; screen: boolean; macos?: number }): StateView {
   const subject = ctx.screen ? "the screen" : ctx.app;
   switch (state.kind) {
     case "idle":
@@ -96,7 +114,7 @@ export function describe(state: StreamState, ctx: { machine: string; app: string
       if (state.why === "console-user-changed") return { dot: "offline", keepPicture: false, card: { mark: "window", title: `The person at ${ctx.machine} changed`, hint: ctx.screen ? "Open the screen again to see it." : `${ctx.app} is still open on ${ctx.machine}. Open it again to see it.`, action: { label: "Close window", id: "close" } } };
       return { dot: "offline", keepPicture: false, card: { mark: "window", title: ctx.screen ? "The screen is not available" : `${ctx.app} was closed`, hint: ctx.screen ? `${ctx.machine} stopped sharing it.` : `The window is gone from ${ctx.machine}.`, action: { label: "Close window", id: "close" } } };
     case "permission":
-      return { dot: "offline", keepPicture: false, card: { mark: "lock", title: `${ctx.machine} needs permission`, hint: permissionHint(state.what, ctx.machine), action: { label: "Try again", id: "retry" } } };
+      return { dot: "offline", keepPicture: false, card: { mark: "lock", title: `${ctx.machine} needs permission`, hint: permissionHint(state.what, ctx.machine, ctx.macos), action: { label: "Try again", id: "retry" } } };
     case "unsupported":
       return { dot: "offline", keepPicture: false, card: { mark: "unsupported", title: "This browser can't show app windows", hint: state.reason === "codec" ? "It cannot decode this video format. A current Chrome, Edge, Safari or Firefox can." : "It needs video decoding in the page. A current Chrome, Edge, Safari or Firefox can." } };
     case "failed":
@@ -105,12 +123,12 @@ export function describe(state: StreamState, ctx: { machine: string; app: string
 }
 
 /** The words about control, or nothing: the pill's icon carries `mark`, its warm tooltip carries `text`. */
-export function controlLine(control: ControlState, machine: string): { text: string; mark: "controlled" | "view" | "paused" } | undefined {
+export function controlLine(control: ControlState, machine: string, macos?: number): { text: string; mark: "controlled" | "view" | "paused" } | undefined {
   switch (control.kind) {
     case "none": return undefined;
     case "requesting": return { text: "Taking control", mark: "controlled" };
     case "controlled": return { text: "Controlled from infraternal", mark: "controlled" };
-    case "view-only": return { text: control.why === "accessibility" ? permissionHint("Accessibility", machine) : control.why === "rights" ? "View only" : "Another viewer is in control", mark: "view" };
+    case "view-only": return { text: control.why === "accessibility" ? permissionHint("Accessibility", machine, macos) : control.why === "rights" ? "View only" : "Another viewer is in control", mark: "view" };
     case "paused": return { text: `Paused while someone uses ${machine}`, mark: "paused" };
   }
 }
