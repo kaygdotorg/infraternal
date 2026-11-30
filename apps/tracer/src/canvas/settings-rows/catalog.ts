@@ -97,8 +97,8 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
     { id: "app-windows", title: "App Windows", settings: ["app-windows"], rowCard: true },
   ] },
   { id: "mesh", title: "Mesh", icon: "mesh", admin: true, groups: [
-    { id: "keys", title: "Keys", docs: { page: "reference/keys", heading: "connection-keys" }, settings: ["connection-keys", "machine-identity", "renewal-window"] },
-    { id: "names", title: "Names", settings: ["name-suffix"] },
+    { id: "keys", title: "Keys", docs: { page: "reference/keys", heading: "connection-keys" }, settings: ["connection-keys", "machine-identity", "renewal-window"], rowCard: true },
+    { id: "names", title: "Names", settings: ["name-suffix"], rowCard: true },
     { id: "access", title: "Access" },
     { id: "networks", title: "Networks", networks: true },
     { id: "connections", title: "Connections" },
