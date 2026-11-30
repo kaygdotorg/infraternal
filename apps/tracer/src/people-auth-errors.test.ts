@@ -26,8 +26,8 @@ test("a reserved name reaches the People window with its own message", async () 
   const fetchBefore = globalThis.fetch;
   const asked: string[] = [];
   try {
-    globalThis.fetch = Object.assign((url: string) => {
-      asked.push(url);
+    globalThis.fetch = Object.assign((input: Parameters<typeof fetch>[0]) => {
+      asked.push(input instanceof Request ? input.url : String(input));
       return Promise.resolve(Response.json({ error: "invalid request", code: "people_username_invalid" }, { status: 400 }));
     }, { preconnect: fetchBefore.preconnect });
     const message = await changePeople("00000000-0000-4000-8000-000000000000", "probe",
