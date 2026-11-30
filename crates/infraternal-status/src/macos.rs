@@ -278,15 +278,20 @@ pub(super) fn mesh(unit: &Unit, activity: Activity, net_class: &Path) -> crate::
             Ok(bytes)
         });
     match snapshot {
-        Ok(bytes) if crate::waiting_for_server_configuration(&bytes) => crate::mesh_waiting(),
+        Ok(bytes) if crate::waiting_for_server_configuration(&bytes) => {
+            crate::with_publish_assignment(crate::mesh_waiting(), state)
+        }
         Ok(bytes) if link_is_up(net_class, &bytes) => {
             let detail = crate::peer_count(&bytes).map_or_else(
                 || "peers unknown".to_owned(),
                 |count| format!("peers: {count}"),
             );
-            crate::row("mesh", "Running", detail)
+            crate::with_publish_assignment(crate::row("mesh", "Running", detail), state)
         }
-        Ok(_) => crate::row("mesh", "Stopped", "interface is down"),
+        Ok(_) => crate::with_publish_assignment(
+            crate::row("mesh", "Stopped", "interface is down"),
+            state,
+        ),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             crate::row("mesh", "Not set up", "")
         }

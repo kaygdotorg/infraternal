@@ -34,6 +34,12 @@ pub mod packet_flow;
 /// Active node and its settings scoped to one authenticated device control session.
 #[cfg(target_vendor = "apple")]
 mod mobile_mesh;
+/// One relay driver scoped to an admitted mobile node.
+#[cfg(target_vendor = "apple")]
+mod mobile_relay;
+/// Bounded bytes for the platform-owned relay WebSocket.
+#[cfg(target_vendor = "apple")]
+pub mod relay_carrier;
 
 uniffi::setup_scaffolding!();
 

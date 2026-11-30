@@ -594,6 +594,19 @@ access (#341 B19).
      horizontally. A keyboard shortcut cycles the active card; arrow keys
      pan the canvas when no card has focus. **The active card shows an
      accent-colour border highlight** (#46).
+     - **Amended by the owner (2026-11-29, J1441/#675):** A wheel, trackpad
+       or one-finger touch scroll over any window stays with that window for
+       the whole gesture, including momentum and fresh gestures at its edge.
+       This also applies to a window with no scroll range, its header and its
+       edge: that input has no canvas effect. Option/Alt+wheel moves the canvas
+       only from empty canvas; it does not override a window. The canvas still
+       moves through the explicit gestures: two fingers on touch, Space+drag
+       or middle-drag on desktop, and the canvas pan affordances. On a phone,
+       two fingers still pan, a one-finger drag on empty canvas still pans in a
+       free canvas (D377), and the canvas row still moves the canvas. One
+       finger over a full-width window still scrolls its content in either
+       direction when it can; at an edge or with no scroll range it does
+       nothing to the canvas. Pinch still changes the window's font size.
 119. **Windows on a tiling canvas (W1–W2):** a terminal (later VNC) view is
      called a **window** ("card" stays the styling term). Windows tile in
      rows and columns inside groups that live on an infinite canvas you can
@@ -2349,6 +2362,24 @@ access (#341 B19).
        (canvas nodes) is settled. Until then no iOS work starts; new
        protocol and sync work keeps native clients in mind (intent-based
        layout edits, byte-buffer frames).
+     - **Amendment (owner, 2026-11-29, #580):** Build the macOS app in
+       parallel with the iOS app. Use SwiftUI and the same Rust client core.
+       The macOS app must include the CLI. This replaces the 2026-11-24
+       decision on #580 to defer the macOS GUI. The Mac design questions
+       still need the owner's answers and approval.
+     - **Follow-up (owner, 2026-11-29, #580):** Ship the bundled CLI and use
+       the signed release channel for Mac distribution. Turn automatic
+       updates on by default. The owner accepted the first slice and asked
+       to settle onboarding and the Mac packet
+       path before implementation.
+     - **Window (owner, 2026-11-29, #580):** The first Mac app is a full
+       window app with the native Metal canvas from this decision.
+     - **Permission setup (owner, 2026-11-29, #580; extends D208 and
+       D239):** Both the Mac app and `infraternal up` detect each missing
+       macOS permission as it is needed. Say why in one line. Open the
+       correct System Settings pane. Use a `→` progress line while
+       waiting. Confirm when the process that uses the permission sees
+       the grant. See the [proposed transcript](docs/design/macos-app-follow-up-grill.md#proposed-interactive-cli-transcript).
 239. **`infraternal up`: the CLI is a client through the canvas (owner grill, 2026-10-11; extends D235, D237):**
      - **Commands (Q31):** `infraternal up`, `down` and `status`; the
        installer also provides `infra` as a short alias.
@@ -5319,3 +5350,93 @@ access (#341 B19).
        is measured against an in-process hand-off on the perf VM; the data
        path goes in-process only if the hop costs something noticeable.
        `relay_path` must build on macOS in slice 1.
+
+403. **The owner authorizes Publish DNS failover (owner, 2026-11-29,
+     #640):**
+     - **DNS authority:** an owner device signs the DNS policy for each
+       hostname. The policy lists the approved publish node addresses and
+       the rules for removing and restoring them. A new address needs a
+       new owner signature.
+     - **Failover:** an independent updater verifies the policy and removes
+       failed A or AAAA addresses based on health checks. It can restore
+       approved addresses when they recover. The infraternal server holds
+       no DNS credential.
+     - **Route expiry.** D406 sets the public route lease.
+       [Publish grill](docs/design/publish-grill.md)
+
+406. **A public route has a 30 s lease (owner, 2026-11-29, #640, follows
+     D403):**
+     - **Renewal.** The publish node requests a policy renewal every 5 s.
+       The public route can serve traffic for up to 30 s from the last
+       accepted renewal. At expiry the publish node refuses new requests
+       and closes open streams. A known revocation takes effect immediately.
+     - **Loss detection.** The publish node treats a closed connection or a
+       missed authenticated renewal deadline as loss of contact and
+       closes sign-in routes. The public lease continues to run from the
+       last accepted renewal. Recovery requires fresh approved policy.
+     - **Verification.** When the Publish slice is built, test renewal, loss
+       detection, expiry, and recovery through Traefik. Include a 10 s
+       packet drop and a drop that lasts beyond the lease. Check new
+       requests and open streams for both access settings.
+       [Publish grill](docs/design/publish-grill.md#e2-what-should-happen-when-the-publish-node-loses-contact-with-the-server)
+
+407. **The publish node shares UDP 443 across three protocols (owner,
+     2026-11-29, #640, updates the port layout in D391 and D402):**
+     - **Ownership.** Only publish nodes bind port 443 for managed ingress.
+       Traefik owns TCP 443. The infraternal publish process owns UDP 443
+       and sorts traffic by the first bytes and connection state.
+       Other nodes keep their own mesh port.
+     - **UDP paths.** The publish node sends WireGuard and QUIC relay
+       traffic to their roles when those roles run on the node. HTTP/3 is
+       available in the first Publish slice. The node passes HTTP/3
+       datagrams to Traefik on a local UDP port and returns Traefik's replies
+       from UDP 443. Traefik terminates HTTP/3.
+     - **Verification.** Compare direct Traefik with the forwarding path.
+       Check HTTP/3, WireGuard and relay together and measure the added
+       latency, CPU, memory and effect on throughput.
+       [Publish grill](docs/design/publish-grill.md#e5-how-does-the-publish-node-share-udp-443)
+
+408. **Publish is its own canvas section (owner, 2026-11-29, #640):**
+     - **Names.** Use Publish for the feature and publish node for the
+       node role in the CLI, canvas, and docs. Edge is the release channel
+       name. Console is the canvas section for terminals and app windows.
+     - **Role assignment.** Only root or the account that runs the server
+       can mark or unmark a node from the server machine. This local
+       command uses the private control socket and needs no passkey.
+     - **Slice 1 eligibility (owner, 2026-11-30, #640 Q9).** Only Linux
+       nodes installed as root can be publish nodes. Enrollment records the
+       install mode. When a rootful node lacks a server-verified OS, the
+       local operator can mark it based on its Linux report. Publish shows
+       that source when marking and listing the node.
+     - **Canvas.** Give Publish its own section alongside Mesh and
+       Console. Open the publishing flow in that section.
+     - **Service picker.** The infraternal agent lists listening TCP ports
+       with their processes and shows a recognized service name when it
+       knows the process. The user can select a port from the list or
+       enter one directly.
+       [Publish grill](docs/design/publish-grill.md#e6-where-does-publish-fit)
+
+410. **Every peer can manage other peers by grant (owner, 2026-11-30, #686;
+     amends D408 and clarifies D400 under D333):**
+     - **One registry.** D16 and D318 already decide this. The CLI, public
+       API, MCP, web canvas and native apps use the same action definitions
+       and authority checks.
+     - **Publish assignment.** A person with the required role and grant
+       can mark or unmark an eligible mesh node from any surface. This
+       replaces D408's local-only assignment rule. The server still checks
+       the node's eligibility. The enrolled node applies the assignment
+       through its authenticated control channel.
+     - **Peer management.** Each peer is a control panel for other peers
+       according to the person's grants. Root install, restart and database
+       recovery are remote actions through the infraternal agent on the
+       target machine. Target-side privilege and safety checks still apply.
+       A local step stays local when the target has no usable enrolled
+       control path or its OS requires a person at that machine. Examples
+       are first enrolment with no available remote bootstrap and a macOS
+       permission prompt that a person must click on that Mac.
+     - **Proof.** Apply D333. An approved key runs actions within its scope
+       without another tap, except for the actions that D333 lists as
+       requiring a tap each time. In the browser a tap opens the 15-minute
+       admin window. Release update writes and Publish node assignment
+       are ordinary admin actions. D400 still allows the local operator
+       to run updates without a passkey. Its remote proof follows D333.

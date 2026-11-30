@@ -6,7 +6,7 @@
  *    open, and with extra controls on the right (the canvas buttons beside "+"), which is the layout that used to pull
  *    the pill off-centre;
  *  - the disabled "Continue" has no filter or fractional transform in its ancestry, and its own text-shadow is none;
- *  - the disabled and enabled labels reach at least 3:1 (4.5:1 enabled) against their fill, from computed colours;
+ *  - the disabled and enabled labels reach at least 4.5:1 against their fill, from computed colours;
  *  - review screenshots go to the external job evidence directory (the top bar and footer at 2x in ink and paper).
  */
 import { tracerEvidencePath } from "./evidence-path";
@@ -115,7 +115,7 @@ async function atRest(page: Page): Promise<void> {
 const primary = (page: Page) => page.locator(".ah-float").getByRole("button", { name: "Continue", exact: true });
 
 test.describe("the add-host primary label is crisp and legible", () => {
-  for (const theme of ["ink", "paper"]) test(`${theme}: disabled Continue has no filter, halo or fractional transform in its ancestry; contrast at least 3:1`, async ({ page }) => {
+  for (const theme of ["ink", "paper"]) test(`${theme}: disabled Continue has no filter, halo or fractional transform in its ancestry; contrast at least 4.5:1`, async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await openWizard(page, theme);
     const button = primary(page);
@@ -144,7 +144,7 @@ test.describe("the add-host primary label is crisp and legible", () => {
     expect(computed.textShadow, "the glass halo must not reach a solid label").toBe("none");
     const ratio = contrast(computed.color, computed.background);
     console.log(`${theme} disabled Continue contrast ${ratio.toFixed(2)}:1 (${computed.color} on ${computed.background})`);
-    expect(ratio).toBeGreaterThanOrEqual(3);
+    expect(ratio).toBeGreaterThanOrEqual(4.5);
   });
 
   for (const theme of ["ink", "paper"]) test(`${theme}: enabled Continue has no halo, contrast at least 4.5:1`, async ({ page }) => {

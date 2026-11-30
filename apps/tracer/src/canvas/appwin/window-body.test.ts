@@ -62,6 +62,23 @@ function pending(admit = false, afterSend?: (input: VideoInput, count: number) =
   } };
 }
 
+/** The Mac's version is asked for only when words that name a pane are on screen (#580). */
+test("a window asks for the Mac's version only while it shows permission words", () => {
+  let asked = 0;
+  const binding = Object.assign(Object.create(prototype), {
+    lastState: { kind: "live" }, lastControl: { kind: "controlled" },
+    o: { machine: "studio-mac", app: "Editor", target: { type: "window" }, macos: () => { asked++; return 27; } },
+  }) as { lastState: unknown; lastControl: unknown; words(): { macos?: number } };
+  expect(binding.words().macos).toBeUndefined();
+  expect(asked).toBe(0);
+  binding.lastState = { kind: "permission", what: "Screen Recording" };
+  expect(binding.words().macos).toBe(27);
+  binding.lastState = { kind: "live" };
+  binding.lastControl = { kind: "view-only", why: "accessibility" };
+  expect(binding.words().macos).toBe(27);
+  expect(asked).toBe(2);
+});
+
 test("the first key that admits a control request also waits for approval", async () => {
   const f = pending(true);
   f.state({ kind: "none" });

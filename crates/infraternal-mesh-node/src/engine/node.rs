@@ -1191,6 +1191,21 @@ impl<H: NodeHost> Node<H> {
         self.state.worker.as_ref()?.direct_probes()
     }
 
+    /// Initiate a fresh handshake on the current direct endpoint after a network move.
+    /// # Errors
+    /// Reports a stopped worker.
+    #[cfg(feature = "relay")]
+    pub fn recheck_direct(
+        &self,
+        key: crate::policy::model::PublicKey,
+    ) -> io::Result<tokio::sync::oneshot::Receiver<bool>> {
+        self.state
+            .worker
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .recheck_direct(key)
+    }
+
     /// Return this node's saved 32-byte mesh private key for deriving relay pair tokens (D402 Q8).
     /// # Errors
     /// Fails when the node has no saved key yet.
