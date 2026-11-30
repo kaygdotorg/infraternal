@@ -159,17 +159,27 @@ impl Auth {
             id: id.clone(),
             role,
         };
-        spend_admin_tap(self, &mut tx, &hash(token), &action, now, command).await?;
+        let actor = spend_admin_tap(self, &mut tx, &hash(token), &action, now, command).await?;
         let updated =
             sqlx::query("UPDATE users SET admin=? WHERE id=? AND owner=0 AND removed_at IS NULL")
                 .bind(role.admin())
-                .bind(id)
+                .bind(&id)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
         if updated != 1 {
             return Err(Error::Denied);
         }
+        audit_people(
+            &mut tx,
+            &actor,
+            &id,
+            "people.role.changed",
+            Some(role.admin()),
+            command.is_some(),
+            now,
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -231,11 +241,21 @@ impl Auth {
         .bind(&id)
         .bind(username)
         .bind(hash(&secret))
-        .bind(inviter)
+        .bind(&inviter)
         .bind(role.admin())
         .bind(now)
         .bind(DAY)
         .fetch_one(&mut *tx)
+        .await?;
+        audit_people(
+            &mut tx,
+            &inviter,
+            &id,
+            "people.invite.created",
+            Some(role.admin()),
+            command.is_some(),
+            now,
+        )
         .await?;
         let invite = self.people_invite_link(id, expires, &secret)?;
         tx.commit().await?;
@@ -252,9 +272,9 @@ impl Auth {
         let secret = random();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let action = TapAction::RotatePeopleInvite { id: id.clone() };
-        spend_admin_tap(self, &mut tx, &hash(token), &action, now, None).await?;
-        let expires: i64 = sqlx::query_scalar(
-            "UPDATE people_invites SET token_hash=?, expires=MAX(?,unixepoch())+?              WHERE id=? AND expires>MAX(?,unixepoch()) RETURNING expires",
+        let actor = spend_admin_tap(self, &mut tx, &hash(token), &action, now, None).await?;
+        let (expires, admin): (i64, bool) = sqlx::query_as(
+            "UPDATE people_invites SET token_hash=?, expires=MAX(?,unixepoch())+?              WHERE id=? AND expires>MAX(?,unixepoch()) RETURNING expires,admin",
         )
         .bind(hash(&secret))
         .bind(now)
@@ -264,6 +284,16 @@ impl Auth {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::Denied)?;
+        audit_people(
+            &mut tx,
+            &actor,
+            &id,
+            "people.invite.rotated",
+            Some(admin),
+            false,
+            now,
+        )
+        .await?;
         let invite = self.people_invite_link(id, expires, &secret)?;
         tx.commit().await?;
         Ok(invite)
@@ -290,17 +320,25 @@ impl Auth {
     ) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let action = TapAction::CancelPeopleInvite { id: id.clone() };
-        spend_admin_tap(self, &mut tx, &hash(token), &action, now, command).await?;
-        let removed =
-            sqlx::query("DELETE FROM people_invites WHERE id=? AND expires>MAX(?,unixepoch())")
-                .bind(id)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-        if removed != 1 {
-            return Err(Error::Denied);
-        }
+        let actor = spend_admin_tap(self, &mut tx, &hash(token), &action, now, command).await?;
+        let admin: bool = sqlx::query_scalar(
+            "DELETE FROM people_invites WHERE id=? AND expires>MAX(?,unixepoch()) RETURNING admin",
+        )
+        .bind(&id)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Denied)?;
+        audit_people(
+            &mut tx,
+            &actor,
+            &id,
+            "people.invite.revoked",
+            Some(admin),
+            command.is_some(),
+            now,
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -429,6 +467,40 @@ pub(super) async fn spend_admin_tap(
     Ok(user)
 }
 
+/// Record a successful People change inside the writer transaction. Only stable
+/// identities and the requested role go in the audit trail.
+pub(super) async fn audit_people(
+    tx: &mut Transaction<'_, Sqlite>,
+    actor: &str,
+    target: &str,
+    action: &'static str,
+    admin: Option<bool>,
+    via_cli: bool,
+    now: i64,
+) -> Result<()> {
+    let role = admin.map(|is_admin| {
+        if is_admin {
+            Role::Admin.name()
+        } else {
+            Role::Member.name()
+        }
+    });
+    let source = if via_cli { "cli" } else { "browser" };
+    let detail = serde_json::json!({"source":source,"outcome":"success","role":role});
+    sqlx::query(
+        "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
+         VALUES (?,?,?,0,MAX(?,unixepoch()),?)",
+    )
+    .bind(actor)
+    .bind(action)
+    .bind(target)
+    .bind(now)
+    .bind(detail.to_string())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Exchange a reservation for a user inside the passkey and recovery envelope write.
 pub(super) async fn redeem(
     tx: &mut Transaction<'_, Sqlite>,
@@ -465,6 +537,16 @@ pub(super) async fn redeem(
     .bind(admin)
     .bind(now)
     .execute(&mut **tx)
+    .await?;
+    audit_people(
+        tx,
+        &registration.user,
+        &registration.user,
+        "people.invite.accepted",
+        Some(admin),
+        false,
+        now,
+    )
     .await?;
     Ok(())
 }

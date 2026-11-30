@@ -414,6 +414,27 @@ async fn dispatch(
         address.0
     });
     let result = execute(&state, &action, &headers, source, session.is_some(), value).await;
+    if result.is_err()
+        && matches!(
+            action.as_str(),
+            "people-invite"
+                | "people-invite-rotate"
+                | "people-invite-cancel"
+                | "people-role"
+                | "people-remove"
+                | "people-command-start"
+                | "people-command-review"
+                | "people-command-approve"
+                | "registration-finish"
+        )
+    {
+        // Only these fixed action names are logged. Request data stays private.
+        tracing::info!(
+            auth_action = action.as_str(),
+            outcome = "refused",
+            "Account action refused"
+        );
+    }
     let response = match result {
         Ok(response) => response,
         Err(Error::Throttled) => (

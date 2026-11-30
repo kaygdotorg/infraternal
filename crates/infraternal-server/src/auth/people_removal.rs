@@ -1,7 +1,7 @@
 //! Retire an account and deliver only its login cleanup on shared machines (#643, D398).
 use super::{
     Auth, Error, Result, TapAction, hash,
-    people::{CommandGrant, spend_admin_tap},
+    people::{CommandGrant, audit_people, spend_admin_tap},
 };
 use crate::{
     access_report::{AccessReport, Reason},
@@ -116,6 +116,16 @@ impl PeopleRemoval {
         let sessions = sqlx::query("UPDATE terminal_sessions SET closed_at=MAX(?,unixepoch()) WHERE user_id=? AND closed_at IS NULL")
             .bind(now).bind(&target).execute(&mut *tx).await?.rows_affected();
 
+        audit_people(
+            &mut tx,
+            &actor,
+            &target,
+            "people.person.removed",
+            None,
+            command.is_some(),
+            now,
+        )
+        .await?;
         erase_credentials(&mut tx, &target).await?;
         let owned: Vec<Vec<u8>> = sqlx::query_scalar(
             "SELECT id FROM remote_hosts WHERE owner_id=? AND revoked_at IS NULL AND NOT EXISTS( \

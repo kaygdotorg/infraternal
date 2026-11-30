@@ -490,3 +490,199 @@ async fn people_cli_requires_a_request_bound_browser_tap() {
         Err(Error::Denied)
     ));
 }
+
+/// The browser and CLI write audit records for the same People operations.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn review_people_audit_records_only_safe_facts() {
+    use crate::auth::{
+        people_command::{PeopleCommands, Request},
+        people_removal::PeopleRemoval,
+    };
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let removal = PeopleRemoval::new(
+        crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
+        EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::from_source(None),
+    );
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"asha","role":"member"}),
+        NOW,
+    )
+    .await;
+    let original = serde_json::to_value(
+        f.auth
+            .create_people_invite(&f.session, "asha", Role::Member, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let id = str_field(&original, "id");
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite.rotate","id":id}),
+        NOW,
+    )
+    .await;
+    let invite = serde_json::to_value(
+        f.auth
+            .rotate_people_invite(&f.session, id.to_owned(), NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let start = f
+        .auth
+        .people_invite_start(invite_secret(&invite), None, NOW)
+        .await
+        .unwrap();
+    enroll_member(&f.auth, &start).await.unwrap();
+
+    let key = random();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'test-cli','[\"people:write\"]',?,?,?)")
+        .bind(hash(&key)).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
+        .execute(&f.auth.pool).await.unwrap();
+    let commands = PeopleCommands::default();
+    let request = commands
+        .start(
+            &f.auth,
+            &key,
+            Request::Role {
+                username: "asha".to_owned(),
+                role: Role::Admin,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let request_secret = str_field(&request, "request");
+    let review = commands
+        .review(&f.auth, &f.session, request_secret, NOW)
+        .await
+        .unwrap();
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.command","request":review["request"]}),
+        NOW,
+    )
+    .await;
+    commands
+        .approve(&f.auth, &removal, &f.session, request_secret, NOW)
+        .await
+        .unwrap();
+
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.remove","id":id}),
+        NOW,
+    )
+    .await;
+    removal
+        .remove(&f.auth, &f.session, id.to_owned(), NOW)
+        .await
+        .unwrap();
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"ravi","role":"member"}),
+        NOW,
+    )
+    .await;
+    let cancelled = serde_json::to_value(
+        f.auth
+            .create_people_invite(&f.session, "ravi", Role::Member, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let cancelled_id = str_field(&cancelled, "id");
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite.cancel","id":cancelled_id}),
+        NOW,
+    )
+    .await;
+    f.auth
+        .cancel_people_invite(&f.session, cancelled_id.to_owned(), NOW)
+        .await
+        .unwrap();
+
+    let rows: Vec<(String,String,String,String)> = sqlx::query_as(
+        "SELECT user_id,action,resource,detail_json FROM mesh_audit WHERE action LIKE 'people.%' ORDER BY id"
+    ).fetch_all(&f.auth.pool).await.unwrap();
+    let expected = [
+        (
+            f.user.as_str(),
+            "people.invite.created",
+            id,
+            "browser",
+            Some("member"),
+        ),
+        (
+            f.user.as_str(),
+            "people.invite.rotated",
+            id,
+            "browser",
+            Some("member"),
+        ),
+        (id, "people.invite.accepted", id, "browser", Some("member")),
+        (
+            f.user.as_str(),
+            "people.role.changed",
+            id,
+            "cli",
+            Some("admin"),
+        ),
+        (
+            f.user.as_str(),
+            "people.person.removed",
+            id,
+            "browser",
+            None,
+        ),
+        (
+            f.user.as_str(),
+            "people.invite.created",
+            cancelled_id,
+            "browser",
+            Some("member"),
+        ),
+        (
+            f.user.as_str(),
+            "people.invite.revoked",
+            cancelled_id,
+            "browser",
+            Some("member"),
+        ),
+    ];
+    assert_eq!(rows.len(), 7);
+    for ((actor, action, target, detail), (who, did, to, source, role)) in rows.iter().zip(expected)
+    {
+        assert_eq!(
+            (actor.as_str(), action.as_str(), target.as_str()),
+            (who, did, to)
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(detail).unwrap(),
+            json!({"source":source,"outcome":"success","role":role})
+        );
+    }
+    let facts = serde_json::to_string(&rows).unwrap();
+    for secret in [
+        invite_secret(&original),
+        invite_secret(&invite),
+        request_secret,
+        &key,
+    ] {
+        assert!(!facts.contains(secret));
+        assert!(!facts.contains(&hash(secret)));
+    }
+}
