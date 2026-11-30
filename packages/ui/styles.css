@@ -771,6 +771,8 @@
   min-height: var(--ui-control-h); padding: 0.25rem 0; border-bottom: 1px solid var(--line);
 }
 .ui-kv-row:last-child { border-bottom: 0; }
+/* A shared fact group is one card. The generic card supplies its rounded corners and separators; rows keep the text inset. */
+.ui-row-card > .ui-kv-row { padding-inline: var(--ui-row-separator-inset); border-bottom: 0; }
 /* A row's pane (`panel` in kv-list.ts) takes the whole row under the key and the value. */
 .ui-kv-row > .ui-kv-panel { flex: 0 0 100%; min-width: 0; }
 /* Titled sections inside one list: the quiet eyebrow of the settings headings, no box or rule of its own. */
