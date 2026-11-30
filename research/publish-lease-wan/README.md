@@ -9,7 +9,7 @@ nonce check. It uses the 96 B request and 109 B reply from the cost probe.
 - The client runs on compute01 and the server runs on dev-02. Each case
   makes its own user, PID, mount and network namespace on each host. The
   namespace has a point-to-point TUN with a 1,200 B MTU and no default route.
-- The relay binds only to the assigned NetBird address and UDP port. It
+- The relay binds to `wt0`, the assigned NetBird address and its UDP port. It
   carries the TUN packets to the other VM. The inner TCP connection
   crosses the WAN through that packet path. The HTTPS proxy binds the
   TUN address. The origin binds loopback.
@@ -38,8 +38,9 @@ nonce check. It uses the 96 B request and 109 B reply from the cost probe.
    fresh fixture bearer to both sides as a private file named `bearer`.
    Put `routes.yml` on the server. Use a TLS router matching
    `Path("/fixture/renew")`, set its entry point to `https`, and send it
-   to `http://127.0.0.1:44080`. Use absolute private paths for the TLS
-   certificate and key.
+   to `http://127.0.0.1:44080`. Configure the fixture certificate as the
+   default certificate for clients that use an IP without SNI. Use absolute
+   private paths for the TLS certificate and key.
 3. After the ping run exits on both VMs, start each server case with
    `./case.sh server <case> 1860`. Then start the client cases with
    `./case.sh client <case> 1860`. Names are `healthy`, `loss1`, `loss5`,

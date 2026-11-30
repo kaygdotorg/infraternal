@@ -18,6 +18,8 @@ IFF_NO_PI = 0x1000
 def outer(args):
     """Bind the UDP carrier to the local overlay IP before entering the namespace."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        # Never fall back to the physical uplink if the overlay route goes away.
+        udp.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"wt0\0")
         udp.bind((args.local, args.port))
         udp.connect((args.peer, args.port))
         command = [
