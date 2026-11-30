@@ -173,6 +173,7 @@ impl Auth {
         let retirement = if role.admin() {
             None
         } else {
+            cancel_issued_invites(&mut tx, &actor, &id, command.is_some(), now).await?;
             self.retire_people_ca(&mut tx, &actor, &id, command.is_some(), now)
                 .await?
         };
@@ -291,9 +292,10 @@ impl Auth {
         let action = TapAction::RotatePeopleInvite { id: id.clone() };
         let actor = spend_admin_tap(self, &mut tx, &hash(token), &action, now, None).await?;
         let (expires, admin): (i64, bool) = sqlx::query_as(
-            "UPDATE people_invites SET token_hash=?, expires=MAX(?,unixepoch())+?              WHERE id=? AND expires>MAX(?,unixepoch()) RETURNING expires,admin",
+            "UPDATE people_invites SET token_hash=?, inviter=?, expires=MAX(?,unixepoch())+?              WHERE id=? AND expires>MAX(?,unixepoch()) RETURNING expires,admin",
         )
         .bind(hash(&secret))
+        .bind(&actor)
         .bind(now)
         .bind(DAY)
         .bind(&id)
@@ -368,7 +370,7 @@ impl Auth {
     ) -> Result<InvitePreview> {
         super::crypto::valid_secret(secret)?;
         sqlx::query_as(
-            "SELECT i.id,i.username,u.display_name AS inviter,i.admin,i.expires              FROM people_invites i JOIN users u ON u.id=i.inviter              WHERE i.token_hash=? AND i.expires>MAX(?,unixepoch())",
+            "SELECT i.id,i.username,u.display_name AS inviter,i.admin,i.expires              FROM people_invites i JOIN users u ON u.id=i.inviter              WHERE i.token_hash=? AND i.expires>MAX(?,unixepoch()) AND u.removed_at IS NULL AND (u.owner=1 OR u.admin=1)",
         )
         .bind(hash(secret))
         .bind(now)
@@ -518,6 +520,40 @@ pub(super) async fn audit_people(
     Ok(())
 }
 
+/// Invalidate all capabilities issued by a person losing People authority and audit each live link.
+pub(super) async fn cancel_issued_invites(
+    tx: &mut Transaction<'_, Sqlite>,
+    actor: &str,
+    issuer: &str,
+    via_cli: bool,
+    now: i64,
+) -> Result<()> {
+    let cancelled: Vec<(String, bool, i64)> =
+        sqlx::query_as("DELETE FROM people_invites WHERE inviter=? RETURNING id,admin,expires")
+            .bind(issuer)
+            .fetch_all(&mut **tx)
+            .await?;
+    let now: i64 = sqlx::query_scalar("SELECT MAX(?,unixepoch())")
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await?;
+    for (id, admin, expires) in cancelled {
+        if expires > now {
+            audit_people(
+                tx,
+                actor,
+                &id,
+                "people.invite.revoked",
+                Some(admin),
+                via_cli,
+                now,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Exchange a reservation for a user inside the passkey and recovery envelope write.
 pub(super) async fn redeem(
     tx: &mut Transaction<'_, Sqlite>,
@@ -527,7 +563,7 @@ pub(super) async fn redeem(
     now: i64,
 ) -> Result<()> {
     let admin: bool = sqlx::query_scalar(
-        "DELETE FROM people_invites WHERE id=? AND username=? AND token_hash=?          AND expires>MAX(?,unixepoch()) AND ?>MAX(?,unixepoch()) RETURNING admin",
+        "DELETE FROM people_invites WHERE id=? AND username=? AND token_hash=?          AND expires>MAX(?,unixepoch()) AND ?>MAX(?,unixepoch()) AND EXISTS (SELECT 1 FROM users u WHERE u.id=people_invites.inviter AND u.removed_at IS NULL AND (u.owner=1 OR u.admin=1)) RETURNING admin",
     )
     .bind(&registration.user)
     .bind(&registration.username)

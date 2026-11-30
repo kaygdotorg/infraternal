@@ -1182,3 +1182,144 @@ async fn review_people_retire_owned_phone_and_machine() {
     .unwrap();
     assert!(pending);
 }
+
+/// J1474 probe: enroll an Admin through an owner invite and return (session, account id).
+async fn j1474_admin(f: &Fixture, name: &str) -> (String, String) {
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":name,"role":"admin"}),
+        NOW,
+    )
+    .await;
+    let invite = serde_json::to_value(
+        f.auth
+            .create_people_invite(&f.session, name, Role::Admin, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let start = f
+        .auth
+        .people_invite_start(invite_secret(&invite), None, NOW)
+        .await
+        .unwrap();
+    let session = enroll_member(&f.auth, &start).await.unwrap();
+    (session, str_field(&start, "user_id").to_owned())
+}
+
+/// J1474 probe: a link a demoted Admin made must not create an Admin.
+#[tokio::test]
+async fn j1474_demoted_admin_keeps_no_admin_link() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let (admin, id) = j1474_admin(&f, "asha").await;
+    bind_tap(
+        &f.auth,
+        &admin,
+        json!({"kind":"people.invite","username":"mallory","role":"admin"}),
+        NOW,
+    )
+    .await;
+    let link = serde_json::to_value(
+        f.auth
+            .create_people_invite(&admin, "mallory", Role::Admin, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.role","id":id,"role":"member"}),
+        NOW,
+    )
+    .await;
+    f.auth
+        .set_person_role(&f.session, id.clone(), Role::Member, NOW)
+        .await
+        .unwrap();
+    let start = f
+        .auth
+        .people_invite_start(invite_secret(&link), None, NOW)
+        .await;
+    let joined = match start {
+        Ok(start) => enroll_member(&f.auth, &start).await.is_ok(),
+        Err(_) => false,
+    };
+    let admin_row: Option<bool> =
+        sqlx::query_scalar("SELECT admin FROM users WHERE username='mallory'")
+            .fetch_optional(&f.auth.pool)
+            .await
+            .unwrap();
+    println!("J1474 demoted-admin link: joined={joined} new_account_admin={admin_row:?}");
+    assert!(
+        !joined,
+        "a demoted Admin's link still created an account (admin={admin_row:?})"
+    );
+}
+
+/// J1474 probe: a removed Admin who rotated the Owner's invite must not keep a working link.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn j1474_removed_admin_keeps_no_rotated_link() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let (removal, _) = review_removal(&f);
+    let (admin, id) = j1474_admin(&f, "asha").await;
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"ravi","role":"admin"}),
+        NOW,
+    )
+    .await;
+    let first = serde_json::to_value(
+        f.auth
+            .create_people_invite(&f.session, "ravi", Role::Admin, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let invite_id = str_field(&first, "id").to_owned();
+    bind_tap(
+        &f.auth,
+        &admin,
+        json!({"kind":"people.invite.rotate","id":invite_id}),
+        NOW,
+    )
+    .await;
+    let held = serde_json::to_value(
+        f.auth
+            .rotate_people_invite(&admin, invite_id.clone(), NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.remove","id":id}),
+        NOW,
+    )
+    .await;
+    removal.remove(&f.auth, &f.session, id, NOW).await.unwrap();
+    let joined = match f
+        .auth
+        .people_invite_start(invite_secret(&held), None, NOW)
+        .await
+    {
+        Ok(start) => enroll_member(&f.auth, &start).await.is_ok(),
+        Err(_) => false,
+    };
+    let admin_row: Option<bool> =
+        sqlx::query_scalar("SELECT admin FROM users WHERE username='ravi'")
+            .fetch_optional(&f.auth.pool)
+            .await
+            .unwrap();
+    println!("J1474 removed-admin rotated link: joined={joined} new_account_admin={admin_row:?}");
+    assert!(
+        !joined,
+        "a removed Admin's rotated link still created an account (admin={admin_row:?})"
+    );
+}
