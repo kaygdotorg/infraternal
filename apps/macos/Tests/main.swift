@@ -1256,5 +1256,13 @@ await checks.asyncTest("a wait started right after a stopped one is its own") {
     _ = await stop(app, second)
 }
 
+checks.test("the Accessibility pane carries the name this macOS shows") {
+    checks.equal(Permission.accessibility.paneName(major: 27), "Privacy & Security > Device Control and Data Access")
+    checks.equal(Permission.accessibility.paneName(major: 26), "Privacy & Security > Accessibility")
+    // The permission keeps its name on every release.
+    checks.equal(Permission.accessibility.name, "Accessibility")
+    checks.equal(Permission.screenRecording.paneName(major: 27), "Privacy & Security > Screen & System Audio Recording")
+}
+
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")
 exit(checks.failed == 0 ? 0 : 1)
