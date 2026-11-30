@@ -27,6 +27,7 @@ export type VmMockState =
   | "stop"
   | "remove"
   | "no-memory"
+  | "no-disk"
   | "cli";
 
 /** All supported mockup states in review order. */
@@ -42,6 +43,7 @@ export const VM_MOCK_STATES: readonly VmMockState[] = [
   "stop",
   "remove",
   "no-memory",
+  "no-disk",
   "cli",
 ] as const;
 
@@ -111,8 +113,8 @@ const SIZES: readonly VmSize[] = [
 /** Enrolled hosts with live free memory, free disk and mesh path state. */
 const HOSTS: readonly VmHost[] = [
   { name: "build-01", os: "debian", arch: "x86_64", freeRamGib: 44.8, totalRamGib: 64, reserveRamGib: 2, freeDiskGib: 312, meshPath: "Direct", estMoveSeconds: 18 },
-  { name: "nix-cache", os: "nixos", arch: "x86_64", freeRamGib: 22.4, totalRamGib: 32, reserveRamGib: 2, freeDiskGib: 184, meshPath: "Direct", estMoveSeconds: 18 },
-  { name: "edge-arm", os: "ubuntu", arch: "x86_64", freeRamGib: 6.2, totalRamGib: 16, reserveRamGib: 2, freeDiskGib: 92, meshPath: "Relayed", estMoveSeconds: 95 },
+  { name: "nix-cache", os: "nixos", arch: "x86_64", freeRamGib: 22.4, totalRamGib: 32, reserveRamGib: 2, freeDiskGib: 64, meshPath: "Direct", estMoveSeconds: 18 },
+  { name: "edge-arm", os: "ubuntu", arch: "x86_64", freeRamGib: 10.2, totalRamGib: 16, reserveRamGib: 2, freeDiskGib: 92, meshPath: "Relayed", estMoveSeconds: 95 },
   { name: "studio-mac", os: "apple", arch: "arm64", freeRamGib: 18.0, totalRamGib: 32, reserveRamGib: 4, freeDiskGib: 420, meshPath: "Direct", estMoveSeconds: 15 },
 ];
 
@@ -321,6 +323,13 @@ function cardGroup(heading: string, inner: HTMLElement): HTMLElement {
   return wrap;
 }
 
+/** Reports the resource that would prevent a start on this host. */
+function resourceShortage(host: VmHost, request: Pick<VmSize, "ramGib" | "diskGib">): "no-memory" | "no-disk" | undefined {
+  if (host.freeRamGib - host.reserveRamGib < request.ramGib) return "no-memory";
+  if (host.freeDiskGib < request.diskGib) return "no-disk";
+  return undefined;
+}
+
 /** Public handle for the VMs canvas mockup. */
 export interface VmMockController {
   /** Builds the VMs view placed beside Console, Mesh and Settings on the canvas. */
@@ -348,8 +357,8 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
   const vms: VmRecord[] = initialVms();
   let selectedVmId = vms[0]!.id;
   let pickedImage = IMAGES[0]!.id;
-  let pickedSize: VmSize["id"] = "medium";
-  let pickedHost = HOSTS[0]!.name;
+  let pickedSize: VmSize["id"] = initialState === "no-memory" || initialState === "no-disk" ? "large" : "medium";
+  let pickedHost = initialState === "no-memory" ? "edge-arm" : initialState === "no-disk" ? "nix-cache" : HOSTS[0]!.name;
   let moveTarget = "nix-cache";
   let keepData = true;
   const mounts = new Map<string, { body: HTMLElement; cleanup: () => void }>();
@@ -364,14 +373,12 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
     }
   };
 
-  const setState = (next: VmMockState): void => {
+  /** Shows the selected state and, on a narrow display, brings its window into view. */
+  const setState = (next: VmMockState, vmId?: string): void => {
     state = next;
-    if (next === "stop") selectedVmId = "vm_01j9w8t4n1";
+    if (vmId) selectedVmId = vmId;
+    else if (next === "stop") selectedVmId = "vm_01j9w8t4n1";
     else if (next !== "empty") selectedVmId = "vm_01j9x4m2k8";
-    if (next === "no-memory") {
-      pickedSize = "large";
-      pickedHost = "edge-arm";
-    }
     if (next === "move-done") {
       vms[0]!.host = "nix-cache";
       vms[0]!.os = "nixos";
@@ -383,7 +390,13 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
     }
     rerenderAll();
     const cx = getCtx();
-    if (cx?.views.has("vms")) cx.nav.flyView("vms", true);
+    const view = cx?.views.get("vms");
+    if (!cx || !view) return;
+    const detail = view.wins.get("vm-detail");
+    if (cx.state.metrics.narrow && next !== "empty" && detail) {
+      cx.win.setActive(detail);
+      cx.nav.focusWindow(detail, true);
+    } else cx.nav.flyView("vms", true);
   };
 
   const openConsole = (vm: VmRecord): void => {
@@ -460,8 +473,7 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       }
       row.append(main, tail);
       row.addEventListener("click", () => {
-        selectedVmId = vm.id;
-        setState(vm.state === "stopped" ? "stop" : "running");
+        setState(vm.state === "stopped" ? "stop" : "running", vm.id);
       });
       list.append(row);
     }
@@ -532,7 +544,7 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
         row.addEventListener("click", () => { pickedImage = img.id; rerenderAll(); });
         imgList.append(row);
       }
-      pane.append(cardGroup("1. Image", imgList));
+      pane.append(cardGroup("Image", imgList));
 
       const sizeList = document.createElement("div");
       sizeList.className = "vm-list-card";
@@ -546,7 +558,7 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
         row.addEventListener("click", () => { pickedSize = sz.id; rerenderAll(); });
         sizeList.append(row);
       }
-      pane.append(cardGroup("2. Size", sizeList));
+      pane.append(cardGroup("Size", sizeList));
 
       const hostList = document.createElement("div");
       hostList.className = "vm-list-card";
@@ -556,22 +568,21 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
         row.type = "button";
         row.className = "vm-row";
         const sel = h.name === pickedHost;
-        const fits = h.freeRamGib >= chosenSize.ramGib;
+        const shortage = resourceShortage(h, chosenSize);
         row.dataset.selected = String(sel);
-        const tailTone = fits ? "ok" : "warn";
-        row.innerHTML = `<span class="vm-row-main"><span class="vm-radio">${sel ? svg(GLYPH.check) : ""}</span>${hostIconMarkup(h.os, "ui-host-mark")}<span class="vm-row-copy"><span class="vm-row-name">${h.name}</span><span class="vm-row-meta">${h.freeRamGib} GiB RAM free · ${h.freeDiskGib} GiB disk free</span></span></span><span class="vm-row-tail" data-tone="${tailTone}">${fits ? "Fits" : "Low RAM"}</span>`;
+        const tailTone = shortage ? "warn" : "ok";
+        row.innerHTML = `<span class="vm-row-main"><span class="vm-radio">${sel ? svg(GLYPH.check) : ""}</span>${hostIconMarkup(h.os, "ui-host-mark")}<span class="vm-row-copy"><span class="vm-row-name">${h.name}</span><span class="vm-row-meta">${h.freeRamGib} GiB RAM free · ${h.freeDiskGib} GiB disk free</span></span></span><span class="vm-row-tail" data-tone="${tailTone}">${shortage === "no-memory" ? "Low RAM" : shortage ? "Low disk" : "Fits"}</span>`;
         row.addEventListener("click", () => { pickedHost = h.name; rerenderAll(); });
         hostList.append(row);
       }
-      pane.append(cardGroup("3. Where", hostList));
+      pane.append(cardGroup("Where", hostList));
 
       const host = hostOf(pickedHost);
       const btns = document.createElement("div");
       btns.className = "vm-btn-row";
       btns.append(
         textBtn("Create and start", () => {
-          if (host.freeRamGib < chosenSize.ramGib) setState("no-memory");
-          else setState("starting");
+          setState(resourceShortage(host, chosenSize) ?? "starting");
         }, "primary", GLYPH.play),
       );
       pane.append(btns);
@@ -588,7 +599,7 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       title.textContent = "agent-sandbox";
       const sub = document.createElement("p");
       sub.className = "vm-sub";
-      sub.textContent = "Starting on build-01 · 0.3 s elapsed";
+      sub.textContent = `Starting on ${pickedHost} · 0.3 s elapsed`;
       text.append(title, sub);
       const actions = document.createElement("div");
       actions.className = "vm-head-actions";
@@ -626,10 +637,11 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       progCard.append(steps, track);
       pane.append(cardGroup("Boot progress", progCard));
 
+      const size = SIZES.find((s) => s.id === pickedSize) ?? SIZES[1]!;
       pane.append(kvGroup("Configuration", [
-        { key: "Host", value: "build-01" },
-        { key: "Image", value: "debian-13" },
-        { key: "Size", value: "4 vCPU · 8 GiB · 40 GiB" },
+        { key: "Host", value: pickedHost },
+        { key: "Image", value: pickedImage },
+        { key: "Size", value: `${size.vcpu} vCPU · ${size.ramGib} GiB · ${size.diskGib} GiB` },
         { key: "Network", value: "Outbound only" },
       ], disposers));
       return;
@@ -661,11 +673,6 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       if (state === "move-done") {
         pane.append(noticeBox(`Moved ${vm.name} to ${vm.host} in 19.2 s. Previous copy on build-01 was removed.`, "ok"));
       }
-
-      const btns = document.createElement("div");
-      btns.className = "vm-btn-row";
-      btns.append(textBtn("Open Console", () => openConsole(vm), "primary", GLYPH.console));
-      pane.append(btns);
 
       pane.append(kvGroup("Usage", [
         { key: "State", value: "Running", mark: "ok", statusTone: "ok" },
@@ -707,10 +714,11 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
         const row = document.createElement("button");
         row.type = "button";
         row.className = "vm-row";
-        const compatible = h.arch === "x86_64" && h.freeRamGib >= vm.ramGib;
+        const shortage = resourceShortage(h, { ramGib: vm.ramGib, diskGib: vm.diskUsedGib });
+        const compatible = h.arch === "x86_64" && !shortage;
         const sel = h.name === moveTarget;
         row.dataset.selected = String(sel);
-        const tailText = h.arch !== "x86_64" ? "arm64 mismatch" : h.freeRamGib < vm.ramGib ? "Low RAM" : `${h.meshPath} · ~${h.estMoveSeconds} s`;
+        const tailText = h.arch !== "x86_64" ? "arm64 mismatch" : shortage === "no-memory" ? "Low RAM" : shortage ? "Low disk" : `${h.meshPath} · ~${h.estMoveSeconds} s`;
         const tailTone = !compatible ? "danger" : h.meshPath === "Relayed" ? "warn" : "ok";
         row.innerHTML = `<span class="vm-row-main"><span class="vm-radio">${sel ? svg(GLYPH.check) : ""}</span>${hostIconMarkup(h.os, "ui-host-mark")}<span class="vm-row-copy"><span class="vm-row-name">${h.name}</span><span class="vm-row-meta">${h.freeRamGib} GiB RAM free · ${h.freeDiskGib} GiB disk free</span></span></span><span class="vm-row-tail" data-tone="${tailTone}">${tailText}</span>`;
         row.addEventListener("click", () => {
@@ -746,7 +754,8 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       title.textContent = `Moving ${vm.name}`;
       const sub = document.createElement("p");
       sub.className = "vm-sub";
-      sub.textContent = "build-01 → nix-cache · Direct mesh · ~6 s left";
+      const target = hostOf(moveTarget);
+      sub.textContent = `${vm.host} → ${target.name} · ${target.meshPath} mesh · ~${Math.round(target.estMoveSeconds * 0.32)} s left`;
       text.append(title, sub);
       const actions = document.createElement("div");
       actions.className = "vm-head-actions";
@@ -768,8 +777,8 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       const items: readonly { label: string; meta: string; st: "done" | "active" | "pending" }[] = [
         { label: "Stopped guest on build-01", meta: "0.8 s", st: "done" },
         { label: "Streaming allocated disk blocks", meta: "2.9 / 4.2 GiB", st: "active" },
-        { label: "Start and verify on nix-cache", meta: "waiting", st: "pending" },
-        { label: "Remove old copy on build-01", meta: "waiting", st: "pending" },
+        { label: `Start and verify on ${target.name}`, meta: "waiting", st: "pending" },
+        { label: `Remove old copy on ${vm.host}`, meta: "waiting", st: "pending" },
       ];
       for (const it of items) {
         const row = document.createElement("div");
@@ -785,8 +794,8 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       pane.append(cardGroup("Transfer progress", progCard));
 
       pane.append(kvGroup("Transfer", [
-        { key: "Path", value: "Direct mesh", mark: "ok", statusTone: "ok" },
-        { key: "Rate", value: "2.4 Gbit/s" },
+        { key: "Path", value: `${target.meshPath} mesh` },
+        { key: "Rate", value: target.meshPath === "Direct" ? "2.4 Gbit/s" : "0.31 Gbit/s" },
         { key: "Copied", value: "2.9 / 4.2 GiB (68%)" },
       ], disposers));
       return;
@@ -906,17 +915,23 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       return;
     }
 
-    if (state === "no-memory") {
+    if (state === "no-memory" || state === "no-disk") {
+      const host = hostOf(pickedHost);
+      const size = SIZES.find((s) => s.id === pickedSize) ?? SIZES[1]!;
+      const memory = state === "no-memory";
+      const resource = memory ? "memory" : "disk space";
+      const requested = memory ? size.ramGib : size.diskGib;
+      const available = memory ? host.freeRamGib - host.reserveRamGib : host.freeDiskGib;
       const head = document.createElement("div");
       head.className = "vm-head";
       const text = document.createElement("div");
       text.className = "vm-head-text";
       const title = document.createElement("h2");
       title.className = "vm-title";
-      title.textContent = "Not enough memory on edge-arm";
+      title.textContent = `Not enough ${resource} on ${host.name}`;
       const sub = document.createElement("p");
       sub.className = "vm-sub";
-      sub.textContent = "Resource admission refused this start.";
+      sub.textContent = "The machine did not start.";
       text.append(title, sub);
       const actions = document.createElement("div");
       actions.className = "vm-head-actions";
@@ -924,20 +939,17 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       head.append(text, actions);
       pane.append(head);
 
-      pane.append(noticeBox("Requested 16 GiB RAM, but edge-arm has 6.2 GiB free (2 GiB reserved for the host). No VM was started.", "danger"));
-
-      pane.append(kvGroup("Host memory on edge-arm", [
-        { key: "Requested", value: "16 GiB", mark: "warn", statusTone: "danger" },
-        { key: "Free now", value: "6.2 GiB" },
-        { key: "Host reserve", value: "2 GiB" },
-        { key: "Total", value: "16 GiB", meter: 61 },
+      pane.append(kvGroup(`Available ${resource}`, [
+        { key: "Requested", value: `${requested} GiB`, mark: "warn", statusTone: "danger" },
+        { key: "Available to VMs", value: `${available.toFixed(1)} GiB` },
+        ...(memory ? [{ key: "Host reserve", value: `${host.reserveRamGib} GiB` }] : []),
       ], disposers));
 
       const btns = document.createElement("div");
       btns.className = "vm-btn-row";
       btns.append(
-        textBtn("Start on build-01 (44.8 GiB free)", () => { pickedHost = "build-01"; setState("starting"); }, "primary", GLYPH.play),
-        textBtn("Use Small (2 GiB) on edge-arm", () => { pickedSize = "small"; setState("starting"); }),
+        textBtn("Start on build-01", () => { pickedHost = "build-01"; setState(resourceShortage(hostOf(pickedHost), size) ?? "starting"); }, "primary", GLYPH.play),
+        textBtn("Use Small", () => { pickedSize = "small"; setState(resourceShortage(host, SIZES[0]!) ?? "starting"); }),
       );
       pane.append(btns);
       return;
@@ -1008,6 +1020,7 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
         stop: "VMs: stopped machine",
         remove: "VMs: remove (keep or delete data)",
         "no-memory": "VMs: not enough memory on host",
+        "no-disk": "VMs: not enough disk space on host",
         cli: "VMs: CLI preview",
       };
       return VM_MOCK_STATES.map((st) => ({
@@ -1019,7 +1032,12 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       }));
     },
     run(action: string): void {
-      setState(parseVmState(action));
+      const next = parseVmState(action);
+      if (next === "no-memory" || next === "no-disk") {
+        pickedHost = next === "no-memory" ? "edge-arm" : "nix-cache";
+        pickedSize = "large";
+      }
+      setState(next);
     },
     dispose(): void {
       for (const entry of mounts.values()) entry.cleanup();

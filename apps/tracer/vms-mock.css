@@ -233,7 +233,7 @@
   font: var(--ui-type-name);
   font-weight: 500;
   word-break: keep-all;
-  overflow-wrap: break-word;
+  overflow-wrap: normal;
 }
 .vm-row-meta {
   color: var(--ui-text-secondary);
