@@ -91,6 +91,16 @@ pub(crate) struct Bucket {
     task: Option<thread::JoinHandle<()>>,
 }
 impl Bucket {
+    /// Serve HTTP 500 for every request, including the channel pointer.
+    #[cfg(feature = "release")]
+    pub(crate) fn failing() -> Self {
+        Self::on(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            HashMap::new(),
+            Some("500 Internal Server Error"),
+            String::new(),
+        )
+    }
     pub(crate) fn new(files: HashMap<String, Vec<u8>>) -> Self {
         Self::with_response(files, false)
     }
@@ -100,7 +110,7 @@ impl Bucket {
         Self::on(
             TcpListener::bind(address).unwrap(),
             files,
-            false,
+            None,
             String::new(),
         )
     }
@@ -110,7 +120,7 @@ impl Bucket {
         Self::on(
             TcpListener::bind("127.0.0.1:0").unwrap(),
             files,
-            false,
+            None,
             headers,
         )
     }
@@ -119,7 +129,7 @@ impl Bucket {
         Self::on(
             TcpListener::bind("127.0.0.1:0").unwrap(),
             files,
-            refused,
+            refused.then_some("403 Forbidden"),
             String::new(),
         )
     }
@@ -127,7 +137,7 @@ impl Bucket {
     fn on(
         listener: TcpListener,
         files: HashMap<String, Vec<u8>>,
-        refused: bool,
+        refusal: Option<&'static str>,
         headers: String,
     ) -> Self {
         listener.set_nonblocking(true).unwrap();
@@ -148,9 +158,13 @@ impl Bucket {
                         let path = request.split_whitespace().nth(1).unwrap();
                         count.fetch_add(1, Ordering::Relaxed);
                         let files = data.lock().unwrap();
-                        let body = if refused { None } else { files.get(path) };
-                        let status = if refused {
-                            "403 Forbidden"
+                        let body = if refusal.is_some() {
+                            None
+                        } else {
+                            files.get(path)
+                        };
+                        let status = if let Some(refusal) = refusal {
+                            refusal
                         } else if body.is_some() {
                             "200 OK"
                         } else {

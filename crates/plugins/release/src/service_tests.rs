@@ -9,6 +9,51 @@ impl ReleaseLookup for Lookup {
         Box::pin(async move { Ok(json!({"channel":channel})) })
     }
 }
+
+/// A Mac lookup held open so the test can switch channels during the request.
+#[derive(Default)]
+struct HeldMacLookup {
+    entered: tokio::sync::Notify,
+    finish: tokio::sync::Notify,
+}
+
+impl ReleaseLookup for HeldMacLookup {
+    fn latest<'a>(&'a self, _channel: &'a str) -> Operation<'a, Result<Value, &'static str>> {
+        Box::pin(async { Err("unexpected ordinary release check") })
+    }
+
+    fn latest_mac<'a>(&'a self, channel: &'a str) -> Operation<'a, Result<Value, &'static str>> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            self.finish.notified().await;
+            Ok(json!({"channel": channel, "state": "verified"}))
+        })
+    }
+}
+
+/// An answer from the old channel cannot reach the install card after a channel change.
+#[tokio::test]
+async fn changing_channel_invalidates_the_mac_lookup() {
+    let (service, _) = fixture().await;
+    let lookup = Arc::new(HeldMacLookup::default());
+    let service = ReleaseService::new(service.pool, lookup.clone());
+    let (result, ()) = tokio::join!(
+        service.call(LATEST.id, br#"{"platform":"macos"}"#, None),
+        async {
+            lookup.entered.notified().await;
+            service
+                .call(
+                    CHANNEL_SET.id,
+                    br#"{"channel":"edge","confirmed":true}"#,
+                    None,
+                )
+                .await
+                .unwrap();
+            lookup.finish.notify_one();
+        }
+    );
+    assert_eq!(result, Err("the release channel changed during the check"));
+}
 async fn fixture() -> (ReleaseService, Arc<Lookup>) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)

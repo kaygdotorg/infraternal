@@ -945,6 +945,22 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
   });
 }
 
+test("the SSH-found Mac hides the command when the check fails or Edge has no signed release", async ({ page }) => {
+  await open(page);
+  let checks = 0;
+  await page.route("**/__mock/bootstrap/mac-release", (route) => ++checks === 1
+    ? route.fulfill({ status: 500 })
+    : route.fulfill({ json: { channel: "edge", state: "empty" } }));
+  await openWizard(page);
+  await addTyped(page, "mac-ssh.lab");
+  const failure = onScreen(page, "failure");
+  await expect(failure.getByText("Couldn't check for a signed Mac release.")).toBeVisible();
+  await expect(failure.locator("[data-join-command]")).toHaveCount(0);
+  await failure.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(failure.getByText("No signed Mac release for Edge")).toBeVisible();
+  await expect(failure.locator("[data-join-command]")).toHaveCount(0);
+});
+
 // #394 (owner, production): a root add of minipc01 showed the exit-71 paragraph, and the progress row wrapped it in red.
 for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 }, { width: 375, height: 667 }]) {
   test(`an install this server didn't make is named once, with its location only in Details at ${viewport.width}`, async ({ page }) => {

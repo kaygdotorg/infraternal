@@ -49,6 +49,12 @@ export function parseInstallCommand(value: unknown): InstallCommand | undefined 
   return { command: value.command, expiresInSeconds: value.expires_in_seconds };
 }
 
+/** Request the installer-specific release verdict over the signed-in product connection. */
+export async function readMacRelease(link: { readonly isWelcomed: boolean; call(action: string, input: Record<string, unknown>): Promise<unknown> }): Promise<unknown> {
+  if (!link.isWelcomed) throw new Error("The server connection is not ready.");
+  return link.call("release.latest", { platform: "macos" });
+}
+
 /**
  * One same-origin request that is never cached. With `init` it sends the body as JSON. It does not look at the status: callers
  * decide what each status means. If the network fails it throws a `ServiceError` of kind "network".

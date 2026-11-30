@@ -198,7 +198,46 @@ async fn mac_install_uses_the_signed_pointer_floor_and_manifest() {
         assert_eq!(result["channel"], channel);
         assert_eq!(result["state"], expected, "{channel} {version} {pointer}");
         assert_eq!(bucket.requests.load(Ordering::Relaxed), count);
+        if channel == "edge" && expected == "verified" {
+            let untrusted = VerifiedLookup::new(
+                fixture.root.clone(),
+                bucket.origin.clone(),
+                Arc::new(Engine {
+                    trust: Some(fixture.trust.clone()),
+                }),
+            );
+            assert_eq!(
+                untrusted.latest_mac(channel).await.unwrap()["state"],
+                "empty"
+            );
+            assert_eq!(bucket.requests.load(Ordering::Relaxed), count + 1);
+            bucket.files.lock().unwrap().insert(
+                format!("{path}/SHA256SUMS.sig"),
+                b"bad manifest signature".to_vec(),
+            );
+            assert_eq!(lookup.latest_mac(channel).await.unwrap()["state"], "empty");
+            assert_eq!(bucket.requests.load(Ordering::Relaxed), count + 5);
+        }
     }
+}
+
+/// An HTTP failure asks the caller to retry and never masquerades as an empty channel.
+#[tokio::test]
+async fn mac_install_reports_an_http_failure() {
+    let fixture = Release::new(16);
+    let bucket = Bucket::failing();
+    let lookup = VerifiedLookup::new(
+        fixture.root.clone(),
+        bucket.origin.clone(),
+        Arc::new(Engine {
+            trust: Some(fixture.trust.clone()),
+        }),
+    );
+    assert_eq!(
+        lookup.latest_mac("edge").await,
+        Err("the builds host refused the download.")
+    );
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

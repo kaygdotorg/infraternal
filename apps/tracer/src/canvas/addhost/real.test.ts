@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Tests the real provisioning adapters against server-shaped responses and local sockets. */
 import { afterEach, describe, expect, test } from "bun:test";
-import { createRealProvisioning, parseDiscovered, parseInstallCommand, parseServerKey } from "./real";
+import { createRealProvisioning, parseDiscovered, parseInstallCommand, parseServerKey, readMacRelease } from "./real";
 import { ProvisioningRun, type FailureDetail } from "../../provisioning-client";
 import { ServiceError } from "./service";
 
@@ -10,6 +10,21 @@ afterEach(() => { globalThis.fetch = realFetch; });
 const answer = (status: number, body: string, type = "application/json"): void => {
   globalThis.fetch = (async () => new Response(body, { status, headers: { "content-type": type } })) as unknown as typeof fetch;
 };
+
+test("Mac availability refuses an invalid channel or state", async () => {
+  for (const reply of [{ channel: "beta", state: "verified" }, { channel: "edge", state: "ready" }, null]) {
+    await expect(createRealProvisioning(async () => reply).macRelease()).rejects.toBeInstanceOf(ServiceError);
+  }
+});
+
+test("the live Mac check requests the Mac release verdict on the product connection", async () => {
+  const link = { isWelcomed: true, async call(action: string, input: Record<string, unknown>) {
+    expect(action).toBe("release.latest");
+    expect(input).toEqual({ platform: "macos" });
+    return { channel: "edge", state: "empty" };
+  } };
+  expect(await createRealProvisioning(() => readMacRelease(link)).macRelease()).toEqual({ channel: "edge", state: "empty" });
+});
 
 describe("parsing the server's data", () => {
   test("a discovery row keeps only known fields and valid ids", () => {
