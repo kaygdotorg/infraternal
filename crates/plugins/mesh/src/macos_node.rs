@@ -593,10 +593,14 @@ impl HostNet for MacHostNet {
 
     /// Update the helper-owned routes without blocking packet I/O on the engine runtime.
     #[cfg(feature = "relay")]
-    async fn sync_relay_host_routes(utun: &MacUtun, limits: &BTreeMap<IpAddr, u16>) {
+    fn sync_relay_host_routes<'a>(
+        utun: &'a MacUtun,
+        limits: &'a BTreeMap<IpAddr, u16>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'a {
         if crate::macos_helper::user_mode() {
             utun.relay_host_routes.publish(utun, limits);
         }
+        std::future::ready(())
     }
 
     #[cfg(feature = "mesh-dns")]

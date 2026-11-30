@@ -135,8 +135,8 @@ async fn maintain_relay_host_routes<F>(
                 () = tokio::time::sleep(delay) => {
                     delay = delay.saturating_mul(2).min(Duration::from_secs(5));
                 }
-                changed = updates.changed() => {
-                    if changed.is_err() { return; }
+                notice = updates.changed() => {
+                    if notice.is_err() { return; }
                     delay = first_delay;
                 }
             }
