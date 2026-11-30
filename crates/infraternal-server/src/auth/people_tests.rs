@@ -908,3 +908,29 @@ async fn review_people_existing_confirmed_cleanup_keeps_removal_idempotent() {
     assert!(retired);
     assert_eq!(receipts, 1);
 }
+
+/// A stale administrative row cannot read or modify People after retirement.
+#[tokio::test]
+async fn review_people_tombstoned_admin_authority_is_refused() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    sqlx::query("UPDATE users SET removed_at=unixepoch() WHERE id=?")
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let list = f.auth.people_list(&f.session, NOW).await;
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"asha","role":"member"}),
+        NOW,
+    )
+    .await;
+    let change = f
+        .auth
+        .create_people_invite(&f.session, "asha", Role::Member, NOW)
+        .await;
+    assert!(matches!(list, Err(Error::Denied)));
+    assert!(matches!(change, Err(Error::Denied)));
+}
