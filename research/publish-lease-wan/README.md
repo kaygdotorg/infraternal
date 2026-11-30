@@ -16,9 +16,10 @@ nonce check. It uses the 96 B request and 109 B reply from the cost probe.
 - Run one 10-minute unshaped ping first from the client namespace to the
   server namespace. Use 601 pings at one-second intervals. Use the same
   TUN link and UDP port as the healthy renewal case.
-- Run four independent connections in each case for 1,860 s. The seven
-  cases use distinct UDP ports. They share one physical WAN. The random
-  loss rates apply to packets in each direction. The delay cases add
+- Run four independent connections in each of the six steady cases for
+  1,860 s. These cases and the outage case use distinct UDP ports. They
+  share one physical WAN. The random loss rates apply to packets in
+  each direction. The delay cases add
   100 or 300 ms to client egress only. The outage case drops the client's
   traffic in both directions for 10, 20 or 37 s, with three cut phases per
   duration.
