@@ -78,8 +78,16 @@ final class AppModel: ObservableObject {
     var pollEvery: Duration = .seconds(2)
     /// The pause before a failed permission check is tried again.
     var retryPause: Duration = .seconds(1)
-    /// Set when the person stops waiting.
-    private var stoppedWaiting = false
+    /// The shortest time between two reads made because the app came forward.
+    var focusCooldown: Duration = .seconds(2)
+    /// When the app last read because it came forward.
+    private var lastFocusRead: ContinuousClock.Instant?
+    /// How many permission reads are running.
+    private var permissionReads = 0
+    /// The running wait for a grant.
+    private var wait: Task<Void, Never>?
+    /// Set once the running wait opened its System Settings pane.
+    private var openedPane = false
 
     /// The command inside this app, the one binary the app and Terminal share.
     let command: URL
@@ -488,7 +496,9 @@ final class AppModel: ObservableObject {
     /// permission here. Asking the capture app about Accessibility makes macOS start
     /// its prompt, which must follow the person's own action (D208).
     func readPermissionsIfAsked() async {
-        guard defaults.bool(forKey: Key.askedPermissions) else { return }
+        // A grant being waited for is checked already, and one read at a time is
+        // enough: each one starts the capture app.
+        guard defaults.bool(forKey: Key.askedPermissions), waitingFor == nil, permissionReads == 0 else { return }
         await readPermissions()
     }
 
@@ -496,17 +506,14 @@ final class AppModel: ObservableObject {
     /// while it opens something else, so a quick failure is tried twice more. A
     /// check that ran into its time limit is not.
     func readPermissions() async {
-        let clock = ContinuousClock()
-        var read: Permissions?
-        for attempt in 1...3 {
-            let started = clock.now
+        permissionReads += 1
+        defer { permissionReads -= 1 }
+        let read = await firstAnswer(pause: retryPause, slow: Self.slowCheck) { () -> Permissions? in
+            var answer: Permissions?
             await events(["permissions"]) { event in
-                if case let .permissions(permissions) = event { read = permissions }
+                if case let .permissions(permissions) = event { answer = permissions }
             }
-            let slow = started.duration(to: clock.now) > Self.slowCheck
-            if read != nil || slow || attempt == 3 || Task.isCancelled { break }
-            // sleep: whatever else macOS was launching needs a moment.
-            try? await Task.sleep(for: retryPause)
+            return answer
         }
         guard !Task.isCancelled else { return }
         permissions = read
@@ -520,14 +527,28 @@ final class AppModel: ObservableObject {
         guard waitingFor == nil else { return }
         message = nil
         granted = nil
-        stoppedWaiting = false
+        openedPane = false
         waitingFor = permission
-        defer { waitingFor = nil }
+        let guided = Task { await guide(permission) }
+        wait = guided
+        await withTaskCancellationHandler { await guided.value } onCancel: { guided.cancel() }
+        // A wait that was stopped has already given up its place, maybe to the next.
+        if wait == guided {
+            wait = nil
+            waitingFor = nil
+        }
+    }
+
+    /// The steps of one wait. Cancelling its task ends it after the step it is in,
+    /// and stops a check that is running.
+    private func guide(_ permission: Permission) async {
         if permission.request != nil {
             defaults.set(true, forKey: Key.askedPermissions)
         }
         // Already granted: say so, and open nothing.
-        if await isGranted(permission) {
+        let already = await isGranted(permission)
+        if Task.isCancelled { return }
+        if already {
             granted = permission
             return
         }
@@ -541,24 +562,41 @@ final class AppModel: ObservableObject {
                 if case let .permissions(permissions) = event { self.permissions = permissions }
             }
         }
+        if Task.isCancelled { return }
         platform.openSettingsPane(permission.pane)
+        openedPane = true
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: Self.patience)
-        while !stoppedWaiting && clock.now < deadline {
-            if await isGranted(permission) {
+        while clock.now < deadline {
+            let on = await isGranted(permission)
+            if Task.isCancelled { return }
+            if on {
                 granted = permission
                 return
             }
             if unanswered(permission) { return }
             // sleep: macOS announces no grant to another app.
             try? await Task.sleep(for: pollEvery)
+            if Task.isCancelled { return }
         }
-        message = "\(permission.name) is still off. In System Settings > \(permission.paneName()), "
-            + "turn on \(permission.entry), then choose Allow again."
+        message = stillOff(permission)
     }
 
-    /// Stops waiting for a grant.
-    func stopWaiting() { stoppedWaiting = true }
+    /// Stops waiting for a grant, at once.
+    func stopWaiting() {
+        guard let permission = waitingFor else { return }
+        wait?.cancel()
+        wait = nil
+        waitingFor = nil
+        // The person has the pane in front of them: say what is left to do there.
+        if openedPane { message = stillOff(permission) }
+    }
+
+    /// The next step for a grant that did not arrive.
+    private func stillOff(_ permission: Permission) -> String {
+        "\(permission.name) is still off. In System Settings > \(permission.paneName()), "
+            + "turn on \(permission.entry), then choose Allow again."
+    }
 
     /// What the row of one permission shows.
     func row(for permission: Permission) -> PermissionRow {
@@ -579,9 +617,13 @@ final class AppModel: ObservableObject {
     }
 
     /// The person came back to the app, often from System Settings: read again
-    /// what they may have changed there.
+    /// what they may have changed there. Switching back and forth quickly reads
+    /// once, and a wait for a grant already does its own reading.
     func cameForward() async {
-        guard screen == .main else { return }
+        guard screen == .main, waitingFor == nil else { return }
+        let now = ContinuousClock.now
+        if let last = lastFocusRead, last.duration(to: now) < focusCooldown { return }
+        lastFocusRead = now
         await refresh()
         await readPermissionsIfAsked()
     }
