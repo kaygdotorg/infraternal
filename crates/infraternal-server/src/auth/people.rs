@@ -59,6 +59,7 @@ struct Person {
     display_name: String,
     owner: bool,
     admin: bool,
+    ca_pending: bool,
 }
 
 /// A reservation shown to administrators without its secret.
@@ -117,7 +118,9 @@ impl Auth {
 /// Read only labels, roles and reservation expiry inside the authority snapshot.
 async fn roster_in(tx: &mut Transaction<'_, Sqlite>, caller: &str, now: i64) -> Result<Value> {
     let people: Vec<Person> = sqlx::query_as(
-            "SELECT id,username,display_name,owner,admin FROM users WHERE removed_at IS NULL ORDER BY owner DESC,joined_at,id",
+            "SELECT id,username,display_name,owner,admin,
+                    EXISTS(SELECT 1 FROM ca_administrators WHERE user_id=users.id AND active=1 AND copy_pending=1) AS ca_pending
+             FROM users WHERE removed_at IS NULL ORDER BY owner DESC,joined_at,id",
         )
         .fetch_all(&mut **tx)
         .await?;
@@ -171,6 +174,7 @@ impl Auth {
             return Err(Error::Denied);
         }
         let retirement = if role.admin() {
+            super::people_ca::grant_people_ca(&mut tx, &actor, &id, command.is_some(), now).await?;
             None
         } else {
             cancel_issued_invites(&mut tx, &actor, &id, command.is_some(), now).await?;
@@ -593,6 +597,10 @@ pub(super) async fn redeem(
     .bind(now)
     .execute(&mut **tx)
     .await?;
+    if admin {
+        super::people_ca::grant_people_ca(tx, &registration.user, &registration.user, false, now)
+            .await?;
+    }
     audit_people(
         tx,
         &registration.user,

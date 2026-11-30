@@ -58,6 +58,8 @@ export interface AuthorityStatus {
   initialized: boolean;
   locked: boolean | null;
   clock_healthy?: boolean;
+  /** The signed-in administrator must seal a copy before they can unlock a cold server. */
+  pending_copy?: boolean;
   roots?: AuthorityRootStatus[];
 }
 

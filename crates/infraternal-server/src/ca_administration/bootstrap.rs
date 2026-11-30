@@ -18,6 +18,9 @@ impl CaAdministration {
         let mut tx = self.pool.begin().await.map_err(|_| CaError)?;
         let membership = require_live(&mut tx, &session_hash, now).await?;
         tx.rollback().await.map_err(|_| CaError)?;
+        if membership.copy_pending && self.source.load().is_err() {
+            return Err(CaError);
+        }
         let salt = rand::random::<[u8; 32]>();
         let mut pending = self.pending.lock().await;
         pending.retain(|_, entry| entry.expires > now);
@@ -112,7 +115,8 @@ impl CaAdministration {
     /// of the CA for the member. With no CA yet it creates the first one. If a CA exists
     /// only cold, it refuses rather than mint a replacement. After the file work it
     /// re-checks authority against the clock, installs the signing key and activates
-    /// the runtime. The transaction is rolled back at the end: it only holds the lock.
+    /// the runtime. A pending generation becomes unlock-capable only after its
+    /// copy is durable and the transaction commits.
     async fn bootstrap_publish(
         &self,
         entry: PendingUnlock,
@@ -147,12 +151,14 @@ impl CaAdministration {
         require_binding(&current, &entry.membership)?;
         let member = current.user().to_owned();
         let generation = u64::try_from(current.generation()).map_err(|_| CaError)?;
-        let runtime = self.bootstrap.as_ref().ok_or(CaError)?;
-        let config = runtime.config.clone();
+        let config = self
+            .bootstrap
+            .as_ref()
+            .map(|runtime| runtime.config.clone());
         let existing = self.source.load().ok();
         // A cold retained issuer must be unlocked through its existing copy;
         // bootstrap can never mint a replacement or bypass a cold-start lock.
-        if existing.is_none() && self.source.issuer().is_ok() {
+        if existing.is_none() && (current.copy_pending || self.source.issuer().is_ok()) {
             return Err(CaError);
         }
         let copies = if existing.is_some() {
@@ -177,7 +183,7 @@ impl CaAdministration {
                 Ok(material)
             } else {
                 crate::ca_bootstrap::publish_first(
-                    &config,
+                    &config.ok_or(CaError)?,
                     &member,
                     generation,
                     &salt,
@@ -199,8 +205,21 @@ impl CaAdministration {
             return Err(CaError);
         }
         crate::ca_bootstrap::install(&self.source, material)?;
-        tx.rollback().await.map_err(|_| CaError)?;
-        runtime.activate().await
+        if current.copy_pending {
+            sqlx::query(
+                "UPDATE ca_administrators SET copy_pending=0 WHERE user_id=? AND generation=?",
+            )
+            .bind(current.user())
+            .bind(current.generation())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| CaError)?;
+        }
+        tx.commit().await.map_err(|_| CaError)?;
+        if let Some(runtime) = &self.bootstrap {
+            runtime.activate().await?;
+        }
+        Ok(())
     }
     // Recover only public trust after an interrupted finalization. Keeping the
     // signing lock permits a new fresh proof; retained trust is never replaced.

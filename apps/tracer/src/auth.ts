@@ -494,7 +494,7 @@ export interface PeopleLink {
 export interface PeopleRoster {
   caller: string;
   can_remove?: boolean;
-  people: { id: string; username: string; display_name: string; owner: boolean; admin: boolean }[];
+  people: { id: string; username: string; display_name: string; owner: boolean; admin: boolean; ca_pending?: boolean }[];
   invites: { id: string; username: string; admin: boolean; expires: number }[];
   max: number;
 }

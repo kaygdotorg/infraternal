@@ -1,4 +1,4 @@
-//! Revoke People CA authority in the same write as the account change (D168, #643).
+//! Grant and revoke People CA authority in the same write as the account change (D168, #643).
 use super::{Auth, Error, Result, people::audit_people};
 #[cfg(feature = "remote")]
 use crate::ca_administration::CaAdministration;
@@ -24,6 +24,29 @@ impl CaRetirement {
                 .await;
         }
     }
+}
+
+/// Record a grant with the People role. The recipient completes their own passkey
+/// ceremony before this generation can unlock a cold server.
+pub(super) async fn grant_people_ca(
+    tx: &mut Transaction<'_, Sqlite>,
+    actor: &str,
+    person: &str,
+    via_cli: bool,
+    now: i64,
+) -> Result<()> {
+    let granted = sqlx::query(
+        "INSERT INTO ca_administrators(user_id,generation,active,copy_pending) VALUES (?,1,1,1)
+         ON CONFLICT(user_id) DO UPDATE SET generation=generation+1,active=1,copy_pending=1
+         WHERE ca_administrators.active=0",
+    )
+    .bind(person)
+    .execute(&mut **tx)
+    .await?;
+    if granted.rows_affected() != 0 {
+        audit_people(tx, actor, person, "people.ca.granted", None, via_cli, now).await?;
+    }
+    Ok(())
 }
 
 impl Auth {

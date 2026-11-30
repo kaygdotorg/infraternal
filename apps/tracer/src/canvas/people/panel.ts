@@ -168,7 +168,9 @@ export function renderPeople(pane: HTMLElement, core: CoreScreen, model: PeopleM
         reveal.inert = !isOpen;
         if (!isOpen) { removal?.close(); removal = undefined; }
         if (tabs && tabs.selected !== value.role) tabs.select(value.role, true);
-        li.querySelector(".pp-effect")!.textContent = ROLE_EFFECT[value.role];
+        li.querySelector(".pp-effect")!.textContent = value.caPending
+          ? "Can unlock the server after their next sign-in and passkey confirmation."
+          : ROLE_EFFECT[value.role];
         facts.set([{ key: "Username", value: value.username }]);
         dangerName.textContent = `Remove ${value.name}`;
       },

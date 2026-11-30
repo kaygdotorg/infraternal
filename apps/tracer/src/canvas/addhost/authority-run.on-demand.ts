@@ -8,6 +8,9 @@ export const UNLOCK_FAILED = "Passkey confirmation did not finish. Try again.";
 import type { CoreScreen } from "../../core-screen";
 import { ServiceError, type AuthorityStatus, type ProvisioningService } from "./service";
 
+/** Tell a new admin what must happen before their passkey can seal a copy. */
+export const CA_GRANT_WAIT = "Another admin must unlock host connections before you can set up your passkey.";
+
 export const UNLOCKED = "Host connections unlocked";
 export const ACTION_UNLOCK = "canvas:unlockauthority";
 const STALE_MS = 30_000;

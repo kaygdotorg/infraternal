@@ -282,7 +282,14 @@ async fn people_role_changes_preserve_the_owner() {
         .await
         .unwrap();
     let admin = enroll_member(&f.auth, &start).await.unwrap();
-    assert!(f.auth.people_list(&admin, NOW).await.is_ok());
+    let roster = f.auth.people_list(&admin, NOW).await.unwrap();
+    let recipient = roster["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|person| person["username"] == "asha")
+        .unwrap();
+    assert_eq!(recipient["ca_pending"], true);
     bind_tap(
         &f.auth,
         &admin,
@@ -634,6 +641,7 @@ async fn review_people_audit_records_only_safe_facts() {
             Some("member"),
         ),
         (id, "people.invite.accepted", id, "browser", Some("member")),
+        (f.user.as_str(), "people.ca.granted", id, "cli", None),
         (
             f.user.as_str(),
             "people.role.changed",
@@ -648,6 +656,7 @@ async fn review_people_audit_records_only_safe_facts() {
             "browser",
             None,
         ),
+        (f.user.as_str(), "people.ca.revoked", id, "browser", None),
         (
             f.user.as_str(),
             "people.invite.created",
@@ -663,7 +672,7 @@ async fn review_people_audit_records_only_safe_facts() {
             Some("member"),
         ),
     ];
-    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.len(), expected.len());
     for ((actor, action, target, detail), (who, did, to, source, role)) in rows.iter().zip(expected)
     {
         assert_eq!(

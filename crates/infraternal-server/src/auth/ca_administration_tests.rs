@@ -1168,3 +1168,95 @@ async fn ca_role_ceremonies_are_bound_to_their_change_once_and_expire() {
         "a role tap was replayed"
     );
 }
+
+/// People promotion permits only the recipient to complete the pending copy,
+/// then that same passkey can unlock the current issuer on a cold start.
+#[tokio::test]
+async fn people_admin_seals_pending_copy_and_unlocks_cold() {
+    let mut f = bootstrap_fixture().await;
+    let owner = f.auth.session.clone();
+    let first = f.administration.bootstrap_start(&owner, NOW).await.unwrap();
+    let proof = f.auth.software.login(&first, ORIGIN, true);
+    f.administration
+        .bootstrap_finish(
+            &owner,
+            str_field(&first, "ceremony"),
+            proof,
+            Zeroizing::new([7; 32]),
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    let auth = &f.auth.auth;
+    let (user, token, mut software) = registered_recipient(auth).await;
+    bind_tap(
+        auth,
+        &owner,
+        json!({"kind":"people.role","id":user,"role":"admin"}),
+        NOW,
+    )
+    .await;
+    auth.set_person_role(&owner, user.clone(), super::super::people::Role::Admin, NOW)
+        .await
+        .unwrap();
+    assert!(
+        f.administration
+            .administrator(&token, NOW)
+            .await
+            .unwrap()
+            .copy_pending
+    );
+
+    let cold = Arc::new(MemoryCaSource::cold_start(f.source.issuer().unwrap()));
+    let copies = Arc::new(CaCopies::new(&f.root.join("fresh-ca/active")).unwrap());
+    let cold_admin = CaAdministration::new(auth.clone(), auth.pool.clone(), cold.clone(), copies);
+    assert!(cold_admin.bootstrap_start(&token, NOW).await.is_err());
+
+    let pending = f.administration.bootstrap_start(&token, NOW).await.unwrap();
+    let proof = software.login(&pending, ORIGIN, true);
+    assert!(
+        f.administration
+            .bootstrap_finish(
+                &owner,
+                str_field(&pending, "ceremony"),
+                proof.clone(),
+                Zeroizing::new([9; 32]),
+                NOW,
+            )
+            .await
+            .is_err()
+    );
+    f.administration
+        .bootstrap_finish(
+            &token,
+            str_field(&pending, "ceremony"),
+            proof,
+            Zeroizing::new([9; 32]),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !f.administration
+            .administrator(&token, NOW)
+            .await
+            .unwrap()
+            .copy_pending
+    );
+
+    let unlock = cold_admin.start(&token, NOW).await.unwrap();
+    let proof = software.login(&unlock, ORIGIN, true);
+    cold_admin
+        .finish(
+            &token,
+            str_field(&unlock, "ceremony"),
+            proof,
+            Zeroizing::new([9; 32]),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert!(cold.load().is_ok());
+    let _ = std::fs::remove_dir_all(&f.root);
+}

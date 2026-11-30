@@ -34,7 +34,7 @@
  */
 import type { CoreScreen } from "../../core-screen";
 import type { AuthorityControl, AuthorityOptions, AuthorityState } from "./authority-unlock";
-import { ACTION_UNLOCK } from "./authority-run.on-demand";
+import { ACTION_UNLOCK, CA_GRANT_WAIT } from "./authority-run.on-demand";
 import type { AuthorityRootStatus, AuthorityStatus } from "./service";
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import type { InboxItem } from "../../../../../packages/ui/src/inbox";
@@ -72,7 +72,9 @@ export function makeAuthorityControl(core: CoreScreen, options: AuthorityOptions
   const listeners = new Set<() => void>();
   const emit = (): void => { for (const listener of [...listeners]) listener(); };
   const service = options.service;
-  const canUnlock = options.canUnlock ?? ((): boolean => true);
+  const isAdmin = options.canUnlock ?? ((): boolean => true);
+  const canUnlock = (): boolean => isAdmin() && !status?.pending_copy;
+  const canSeal = (): boolean => isAdmin() && status?.pending_copy === true && status.locked === false;
   // "The server restarted, confirm to reconnect your hosts" is news only when a host exists whose connection is
   // locked. A brand-new account has none, so neither the toast nor the inbox card is shown (#512); the palette row
   // stays, because the first host needs the unlock too. Absent answer means a host exists.
@@ -92,6 +94,7 @@ export function makeAuthorityControl(core: CoreScreen, options: AuthorityOptions
   // The item waits in the inbox only once the sign-in toast is over (dismissed, expired, replaced or used), and not
   // while the ceremony runs, so the card never flickers behind the passkey prompt.
   let offered = false;
+  let offeredGrant = false;
   let toastOver = false;
   let toastOpen = false;
   /** Our sign-in toast only: other toasts in the stack (an error beside it) are not ours to dismiss. */
@@ -111,10 +114,23 @@ export function makeAuthorityControl(core: CoreScreen, options: AuthorityOptions
       id: "authority-locked", icon: ICONS.lock, title: UNLOCK_TITLE, body: LOCKED_DETAIL, canAct: true,
       actions: [{ label: "Unlock", primary: true, run: () => { void unlock(); } }],
     });
+    if (status?.pending_copy && isAdmin() && !busy) items.unshift({
+      id: "authority-pending-copy", icon: ICONS.lock, title: "Set up server unlock",
+      body: canSeal() ? "Confirm with your passkey so you can unlock host connections after a restart." : CA_GRANT_WAIT,
+      actions: canSeal() ? [{ label: "Set up", primary: true, run: () => { void unlock(); } }] : [],
+    });
     const inbox = items.length ? inboxFor(core) : existingInbox(core);
     inbox?.set("authority", items);
   };
   const offerToast = (): void => {
+    if (status?.pending_copy && isAdmin() && !offeredGrant) {
+      offeredGrant = true;
+      core.toast.show({
+        message: canSeal() ? "Confirm your passkey to set up server unlock." : CA_GRANT_WAIT,
+        duration: TOAST_MS, dismissible: true, icon: ICONS.lock,
+        ...(canSeal() ? { action: { label: "Set up", onSelect: () => { void unlock(); } } } : {}),
+      });
+    }
     if (offered || state !== "locked" || !canUnlock() || !hasHosts()) return;
     offered = true;
     toastOpen = true;
@@ -142,7 +158,8 @@ export function makeAuthorityControl(core: CoreScreen, options: AuthorityOptions
   }).then(() => { pending = undefined; });
 
   const unlock = async (): Promise<void> => {
-    if (busy || state !== "locked") return;
+    const sealing = canSeal();
+    if (busy || (!sealing && (state !== "locked" || !canUnlock()))) return;
     busy = true;
     publish();
     // A failed chunk load leaves the lock as it was; the next try loads again.
@@ -151,7 +168,8 @@ export function makeAuthorityControl(core: CoreScreen, options: AuthorityOptions
       // A successful ceremony is the answer: say so before the toast, so the palette and Settings never contradict it
       // while the status call below is in flight. That call still confirms (or corrects) the state from the server.
       if (result.ok) { state = "unlocked"; emit(); }
-      m.announce(core.toast, result);
+      if (result.ok && sealing) core.toast.show({ message: "Your passkey can now unlock host connections." });
+      else m.announce(core.toast, result);
     }).catch(() => undefined);
     busy = false;
     await refresh();

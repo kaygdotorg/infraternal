@@ -167,7 +167,7 @@ impl CaAdministration {
                 .await
                 .map_err(|_| CaError)??;
         }
-        sqlx::query("INSERT INTO ca_administrators(user_id,generation,active) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET generation=excluded.generation,active=excluded.active")
+        sqlx::query("INSERT INTO ca_administrators(user_id,generation,active) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET generation=excluded.generation,active=excluded.active,copy_pending=0")
             .bind(&change.user_id).bind(generation).bind(change.administrator).execute(&mut *tx).await.map_err(|_|CaError)?;
         tx.commit().await.map_err(|_| CaError)
     }
@@ -188,7 +188,7 @@ impl CaAdministration {
             .map_err(|_| CaError)?
             .to_vec();
         let members = sqlx::query_as::<_, (String, i64)>(
-            "SELECT user_id,generation FROM ca_administrators WHERE active=1 AND user_id!=?",
+            "SELECT user_id,generation FROM ca_administrators WHERE active=1 AND copy_pending=0 AND user_id!=?",
         )
         .bind(excluded)
         .fetch_all(&mut **tx)

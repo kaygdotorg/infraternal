@@ -221,6 +221,9 @@ impl CaAdministration {
         let mut tx = self.pool.begin().await.map_err(|_| CaError)?;
         let membership = require_live(&mut tx, &session_hash, now).await?;
         tx.rollback().await.map_err(|_| CaError)?;
+        if membership.copy_pending {
+            return Err(CaError);
+        }
         let generation = u64::try_from(membership.generation()).map_err(|_| CaError)?;
         let copies = self.copy_store()?;
         let member = membership.user().to_owned();

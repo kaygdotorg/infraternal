@@ -19,6 +19,7 @@ export interface Person {
   name: string;
   role: Role;
   you: boolean;
+  caPending?: boolean;
 }
 
 /** The status and stable identity of an open link. */
@@ -78,7 +79,7 @@ export async function loadPeople(): Promise<PeopleModel> {
   return {
     people: () => roster.people.map((person) => ({
       id: person.id, username: person.username, name: person.display_name || person.username,
-      role: person.owner ? "owner" : person.admin ? "admin" : "member", you: person.id === user,
+      role: person.owner ? "owner" : person.admin ? "admin" : "member", you: person.id === user, caPending: person.ca_pending === true,
     })),
     invites: () => open().map((invite) => ({
       id: invite.id, username: invite.username, role: invite.admin ? "admin" : "member", expiresIn: timeLeft(invite.expires),

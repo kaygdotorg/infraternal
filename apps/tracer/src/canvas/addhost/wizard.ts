@@ -37,7 +37,7 @@ import { failureDiagnostics, failureLine, guideFor, looksLikeSshConfig, parseSsh
 import type { Guide, ParsedTarget } from "./model";
 import { matchListed } from "./model";
 import { ServiceError } from "./service";
-import { runUnlock } from "./authority-run.on-demand";
+import { CA_GRANT_WAIT, runUnlock } from "./authority-run.on-demand";
 import type { AddHostSink, DiscoveredHost, EnrolledHost, InstallCommand, ProvisioningService, SavedKey, ServerKey } from "./service";
 import { EASE_OUT } from "../../../../../packages/ui/src/motion";
 
@@ -569,6 +569,7 @@ export class Wizard {
     try {
       const status = await this.deps.service.authorityStatus!();
       if (!this.alive || this.closing) return;
+      if (status.pending_copy && status.locked !== false) { this.showError(CA_GRANT_WAIT); return; }
       this.authorityRoot = root;
       this.authorityInitialized = status.initialized;
       if (status.locked !== false) this.go("authority");
