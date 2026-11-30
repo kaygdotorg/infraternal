@@ -330,7 +330,7 @@ export async function mountAddHostPrototype(core: CoreScreen, canvas: CanvasCont
       const sources = host.sources.map((source) => `<span class="ah-src" role="img" title="${SOURCE_LABELS[source]}" aria-label="${SOURCE_LABELS[source]}">${hostSourceIconMarkup(source)}</span>`).join("");
       const checked = this.selected.some((item) => item.id === host.id);
       const mark = typed ? svg(ICON.typed, "ah-os-mark is-line") : hostIconMarkup(platformOf(host), "ah-os-mark");
-      return `<label class="ah-row${host.alreadyAdded ? " is-added" : ""}" data-host="${escapeHtml(host.id)}">
+      return `<label class="ah-row ui-list-tint${host.alreadyAdded ? " is-added" : ""}" data-host="${escapeHtml(host.id)}" data-selected="${checked}">
         <span class="ah-check check"><input type="checkbox" value="${escapeHtml(host.id)}" ${host.alreadyAdded ? "disabled" : ""} ${checked ? "checked" : ""}
           aria-label="${escapeHtml(host.id)}, ${escapeHtml(status.label)}" /></span>
         ${mark}
@@ -346,7 +346,8 @@ export async function mountAddHostPrototype(core: CoreScreen, canvas: CanvasCont
       page.innerHTML = `<h1 class="ah-title">Add hosts</h1>
         <p class="ah-lede">Hosts this server can reach. Nothing logs in until you continue.</p>
         <div class="ah-field">${svg(ICON.servers, "ah-field-icon")}</div>
-        <div class="ah-list" role="group" aria-label="Hosts"></div>`;
+        <h2 class="ui-kv-group">Hosts</h2>
+        <div class="ah-list ui-row-card" role="group" aria-label="Hosts"></div>`;
       this.chips = mountChipInput(page.querySelector<HTMLElement>(".ah-field")!, {
         label: "Hosts to add",
         placeholder: "Find or type user@host",
@@ -406,6 +407,8 @@ export async function mountAddHostPrototype(core: CoreScreen, canvas: CanvasCont
           const want = this.selected.some((host) => host.id === id);
           const input = this.current.querySelector<HTMLInputElement>(`.ah-row[data-host="${CSS.escape(id)}"] input`);
           if (input && input.checked !== want) { input.checked = want; tick.set(want); }
+          const row = this.current.querySelector<HTMLElement>(`.ah-row[data-host="${CSS.escape(id)}"]`);
+          if (row) { row.dataset.selected = String(want); row.style.backgroundColor = want ? "color-mix(in oklab, var(--accent) 16%, transparent)" : ""; }
         }
         this.applyFilter();
       }
@@ -414,7 +417,7 @@ export async function mountAddHostPrototype(core: CoreScreen, canvas: CanvasCont
 
     private renderList(page: HTMLElement): void {
       const list = page.querySelector<HTMLElement>(".ah-list")!;
-      list.innerHTML = `<label class="ah-row ah-candidate" hidden>
+      list.innerHTML = `<label class="ah-row ah-candidate ui-list-tint" hidden>
           <span class="ah-check check"><input type="checkbox" data-candidate aria-label="Add the typed host" /></span>
           ${svg(ICON.plus, "ah-os-mark is-line")}
           <span class="ah-main"><span class="ah-name">Add <span class="ah-manual-target"></span></span>
@@ -422,6 +425,11 @@ export async function mountAddHostPrototype(core: CoreScreen, canvas: CanvasCont
         </label>
         ${this.all().map((host) => this.hostRow(host)).join("")}
         <p class="ah-none" hidden>No discovered host matches.</p>`;
+      for (const row of list.querySelectorAll<HTMLElement>(".ah-row[data-host]")) {
+        const selected = row.querySelector<HTMLInputElement>("input")?.checked ?? false;
+        row.dataset.selected = String(selected);
+        row.style.backgroundColor = selected ? "color-mix(in oklab, var(--accent) 16%, transparent)" : "";
+      }
       this.ticks = new Map();
       for (const input of list.querySelectorAll<HTMLInputElement>(".ah-row[data-host] input")) this.ticks.set(input.value, springCheckbox(input));
       for (const input of list.querySelectorAll<HTMLInputElement>(".ah-candidate input")) springCheckbox(input);

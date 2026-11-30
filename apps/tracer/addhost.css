@@ -162,8 +162,9 @@
 .ah-reveal[data-open="true"] { grid-template-rows: 1fr; opacity: 1; }
 .ah-reveal-in { min-height: 0; overflow: hidden; }
 
-/* ── List: plain rows, selection only in the checkbox ─────────────────────── */
+/* ── Discovery rows: one inset card, with selection in both the row and checkbox. ── */
 .ah-list { display: grid; margin: 0.875rem -0.625rem 0; container-type: inline-size; }
+.ah-list.ui-row-card { display: flex; flex-direction: column; gap: 0; margin-inline: 0; }
 .ah-row {
   display: grid;
   grid-template-columns: var(--ah-check) var(--ah-icon) minmax(0, 1fr) auto;
@@ -174,7 +175,7 @@
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
-@media (hover: hover) and (pointer: fine) { .ah-row:not(.is-added):hover { background: var(--hover); } }
+@media (hover: hover) and (pointer: fine) { .ah-row.is-added:hover { background: none; } }
 .ah-row.is-added { cursor: default; }
 .ah-row.is-added :is(.ah-name, .ah-meta, .ah-os-mark) { color: var(--fg-3); }
 .ah-check { display: grid; width: var(--ah-check); height: var(--ah-check); place-items: center; }

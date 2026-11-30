@@ -338,7 +338,7 @@ export class Wizard {
     const sources = host.sources.map((source) => `<span class="ah-src" role="img" title="${SOURCE_LABELS[source]}" aria-label="${SOURCE_LABELS[source]}">${hostSourceIconMarkup(source)}</span>`).join("");
     const checked = this.selected.some((item) => item.id === entry.id);
     const facts = [host.operatingSystem, host.architecture].filter(Boolean).map((item, index) => `<span>${index ? "· " : ""}${escapeHtml(item!)}</span>`).join("") || `<span>${escapeHtml(entry.address)}</span>`;
-    return `<label class="ah-row${added ? " is-added" : ""}" data-host="${escapeHtml(entry.id)}">
+    return `<label class="ah-row ui-list-tint${added ? " is-added" : ""}" data-host="${escapeHtml(entry.id)}" data-selected="${checked}">
       <span class="ah-check check"><input type="checkbox" value="${escapeHtml(entry.id)}" ${added ? "disabled" : ""} ${checked ? "checked" : ""}
         aria-label="${escapeHtml(entry.label)}${status.label ? `, ${escapeHtml(status.label)}` : ""}" /></span>
       ${hostIconMarkup(entry.os, "ah-os-mark")}
@@ -356,7 +356,8 @@ export class Wizard {
       <p class="ah-lede">Pick a host, type <span class="ah-code">user@host</span>, or paste your SSH config. We won't sign in to anything until you continue.</p>
       <div class="ah-field">${svg(ICON.servers, "ah-field-icon")}</div>
       <p class="ah-hint" id="ah-host-hint">Type user@host, or user@host:2222 for another port</p>
-      <div class="ah-list" role="group" aria-label="Hosts"></div>`;
+      <h2 class="ui-kv-group">Hosts</h2>
+      <div class="ah-list ui-row-card" role="group" aria-label="Hosts"></div>`;
     this.token = "";
     this.chips = mountChipInput(page.querySelector<HTMLElement>(".ah-field")!, {
       label: "Hosts to add",
@@ -453,6 +454,8 @@ export class Wizard {
         const want = this.selected.some((entry) => entry.id === id);
         const input = page.querySelector<HTMLInputElement>(`.ah-row[data-host="${CSS.escape(id)}"] input`);
         if (input && input.checked !== want) { input.checked = want; tick.set(want); }
+        const row = page.querySelector<HTMLElement>(`.ah-row[data-host="${CSS.escape(id)}"]`);
+        if (row) { row.dataset.selected = String(want); row.style.backgroundColor = want ? "color-mix(in oklab, var(--accent) 16%, transparent)" : ""; }
       }
     }
     this.refreshDiscovery(page);
@@ -468,6 +471,11 @@ export class Wizard {
     list.innerHTML = `${rows.map(({ entry, added }) => this.rowOf(entry, added)).join("")}
       ${note}
       <p class="ah-none" hidden>No host matches.</p>`;
+    for (const row of list.querySelectorAll<HTMLElement>(".ah-row[data-host]")) {
+      const selected = row.querySelector<HTMLInputElement>("input")?.checked ?? false;
+      row.dataset.selected = String(selected);
+      row.style.backgroundColor = selected ? "color-mix(in oklab, var(--accent) 16%, transparent)" : "";
+    }
     const spin = list.querySelector<HTMLElement>(".ah-spin");
     if (spin) spin.replaceWith(createSpinner());
     this.ticks = new Map();
