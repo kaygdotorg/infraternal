@@ -9,6 +9,9 @@ mod cli;
 mod component_cli;
 #[cfg(feature = "plugin-agent")]
 mod embedded_cli;
+/// Where a command sends a governed action: this machine's server or a signed-in one (#686).
+#[cfg(feature = "release")]
+mod governed_channel;
 #[cfg(feature = "remote")]
 mod host_remove;
 #[cfg(feature = "release")]

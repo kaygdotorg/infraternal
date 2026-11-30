@@ -71,7 +71,8 @@ pub fn plugin() -> PluginDefinition {
     plugin
 }
 
-/// Declare the local operator's assignment and listing commands (#640).
+/// Declare the assignment and listing commands (#640): the local operator's on the server
+/// machine, and with `--server` a signed-in key's (D410). Each carries its registry entry.
 #[cfg(all(
     feature = "cli-plugin",
     feature = "release",
@@ -79,18 +80,23 @@ pub fn plugin() -> PluginDefinition {
     feature = "proxy"
 ))]
 fn publish_node_actions() -> [ActionDefinition; 3] {
+    use infraternal_plugin_mesh::descriptor::{PUBLISH_LIST, PUBLISH_MARK, PUBLISH_UNMARK};
     use infraternal_plugin_mesh::publish_node_api::{LIST, MARK, UNMARK};
+    const WHERE: &str = "Run this on the server machine as root or as the account that runs the server, or from another machine with --server and a signed-in key.";
     let data = || {
         (
             "data".to_owned(),
             JsonSchema::string("Data directory of the running server."),
         )
     };
-    let list = ActionDefinition::new(
+    let mut list = ActionDefinition::new(
         ["publish", "node", "list"],
         "List the publish nodes.",
-        "Run this on the server machine as root or as the account that runs the server.",
-        ["The list shows role assignments. Use mesh status on a node to check its local state."],
+        WHERE,
+        [
+            "The list shows role assignments. Use mesh status on a node to check its local state.",
+            "With --server the key needs mesh:read, and the list names only nodes your account covers.",
+        ],
         JsonSchema::object([data()], std::iter::empty::<String>()),
         JsonSchema::command_result(),
         ActionContract::new(
@@ -101,12 +107,16 @@ fn publish_node_actions() -> [ActionDefinition; 3] {
         ),
     )
     .with_cli_handler(CliHandler::PublishNode);
-    let change = |verb, description, id| {
-        ActionDefinition::new(
+    list.hosted = Some(PUBLISH_LIST);
+    let change = |verb, description, id, definition| {
+        let mut action = ActionDefinition::new(
             ["publish", "node", verb],
             description,
-            "Run this on the server machine as root or as the account that runs the server.",
-            ["Give the mesh name or node number."],
+            WHERE,
+            [
+                "Give the mesh name or node number.",
+                "With --server the key needs mesh:write, and your account must be the owner or hold a Mesh role that covers the node.",
+            ],
             JsonSchema::object(
                 [
                     (
@@ -126,15 +136,23 @@ fn publish_node_actions() -> [ActionDefinition; 3] {
             ),
         )
         .with_cli_handler(CliHandler::PublishNode)
-        .with_cli_positionals(["node"])
+        .with_cli_positionals(["node"]);
+        action.hosted = Some(definition);
+        action
     };
     [
         list,
-        change("mark", "Make a mesh node a publish node.", MARK),
+        change(
+            "mark",
+            "Make a mesh node a publish node.",
+            MARK,
+            PUBLISH_MARK,
+        ),
         change(
             "unmark",
             "Remove the Publish role from a mesh node.",
             UNMARK,
+            PUBLISH_UNMARK,
         ),
     ]
 }

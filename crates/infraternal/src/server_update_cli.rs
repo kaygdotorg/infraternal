@@ -13,23 +13,23 @@
 //! | `history` | `release.update.history` |
 //! | `settings [--quiet-minutes N] [--automatic on\|off]` | `release.update.settings` |
 //!
-//! They reach the running server through its private control socket
-//! ([`infraternal_server::release_control`]), so they work only on the server machine, as root or
-//! the account the server runs as, and need no passkey there (D400). Every command prints the
-//! stable result envelope with `--json`, and a short readable report otherwise.
+//! On the server machine they reach the running server through its private control socket
+//! ([`infraternal_server::release_control`]), as root or the account the server runs as, with no
+//! passkey (D400). With `--server` they reach a signed-in server with this machine's saved key
+//! (`settings:read`, `settings:write`; D333, D410). Both run the same actions through the same
+//! check ([`crate::governed_channel`]). Every command prints the stable result envelope with
+//! `--json`, and a short readable report otherwise.
 //!
 //! `apply` and `rollback` wait, by default, until the server has switched and the new version has
 //! passed its health check (or the server went back by itself), reading the outcome from the
 //! status the server records. The warm restart closes the connection that asked, so a missing
 //! answer to those two requests is expected and is not an error.
 use crate::cli::output::{CommandResult, CommandState, Exit, emit};
-use infraternal_plugin_release::descriptor::UPDATE_WAIT_MINUTES;
-use infraternal_server::release_control::{CallError, call};
+use crate::governed_channel::{Explained, ServerChannel};
+use infraternal_plugin_release::descriptor::{UPDATE_STATUS, UPDATE_WAIT_MINUTES};
+use infraternal_server::release_control::CallError;
 use serde_json::{Value, json};
-use std::{path::Path, process::ExitCode, time::Duration};
-
-/// How often `apply` and `rollback` read the status while they wait.
-const POLL: Duration = Duration::from_secs(1);
+use std::{process::ExitCode, time::Duration};
 
 /// Run one `infraternal server update <name>` command selected by `definition`.
 ///
@@ -60,10 +60,19 @@ pub(crate) fn run(
         Ok(input) => input,
         Err(refused) => return failure(&command, json_output, &refused),
     };
-    let data = crate::server_data_directory(
-        matches.get_one::<String>("data").map(String::as_str),
-        infraternal_status::Roots::detect,
-    );
+    let channel = match ServerChannel::open(matches)
+        .and_then(|channel| channel.require(source).map(|()| channel))
+    {
+        Ok(channel) => channel,
+        Err(explained) => return failure(&command, json_output, &Failure::explained(explained)),
+    };
+    // Waiting for a switch reads the status, which a key needs its own scope for.
+    if !no_wait
+        && matches!(name.as_str(), "apply" | "rollback")
+        && let Err(explained) = channel.require(UPDATE_STATUS)
+    {
+        return failure(&command, json_output, &Failure::explained(explained));
+    }
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -72,12 +81,21 @@ pub(crate) fn run(
     };
     let report = crate::block_on(&runtime, async {
         if matches!(name.as_str(), "apply" | "rollback") {
-            switch(&data, name, source.id, &input, version.as_deref(), no_wait).await
+            switch(
+                &channel,
+                name,
+                source.id,
+                &input,
+                version.as_deref(),
+                no_wait,
+            )
+            .await
         } else {
-            call(&data, source.id, &input)
+            channel
+                .call(source.id, &input)
                 .await
                 .map(|value| present(name, value))
-                .map_err(|error| Failure::from_call(&error))
+                .map_err(|error| Failure::of(&channel, &error))
         }
     });
     match report {
@@ -157,12 +175,26 @@ impl Failure {
             exit: Exit::Failed,
         }
     }
+    /// A refusal the channel already worded.
+    fn explained((message, next, exit): Explained) -> Self {
+        Self {
+            message,
+            next,
+            exit,
+        }
+    }
+    /// A failed call, in the words of the channel it went through.
+    fn of(channel: &ServerChannel, error: &CallError) -> Self {
+        channel
+            .explain(error)
+            .map_or_else(|| Self::from_call(error), Self::explained)
+    }
     /// Map a control-socket failure to its sentence, next step and exit code.
     fn from_call(error: &CallError) -> Self {
         match error {
             CallError::NotRunning => Self {
                 message: "No running server answered in that data directory.".into(),
-                next: "Start the server, or pass --data with the data directory of the running server.",
+                next: "Start the server, pass --data with its data directory, or add --server to use your signed-in key.",
                 exit: Exit::Unreachable,
             },
             CallError::NotAllowed => Self {
@@ -338,22 +370,28 @@ fn present(name: &str, value: Value) -> Report {
 /// The status is read first, so the outcome can be told apart from the previous switch's, and so
 /// the target is known even when the warm restart closes the connection before the answer.
 async fn switch(
-    data: &Path,
+    channel: &ServerChannel,
     name: &str,
     action: &str,
     input: &Value,
     version: Option<&str>,
     no_wait: bool,
 ) -> Result<Report, Failure> {
-    let status = infraternal_plugin_release::descriptor::UPDATE_STATUS.id;
-    let before = call(data, status, &json!({}))
-        .await
-        .map_err(|error| Failure::from_call(&error))?;
-    let started = match call(data, action, input).await {
+    let status = UPDATE_STATUS.id;
+    // A key without the read scope may still start a switch it does not wait for.
+    let before = if no_wait && !channel.permits(UPDATE_STATUS) {
+        Value::Null
+    } else {
+        channel
+            .call(status, &json!({}))
+            .await
+            .map_err(|error| Failure::of(channel, &error))?
+    };
+    let started = match channel.call(action, input).await {
         Ok(started) => Some(started),
         // The warm restart closes this connection; the switch has started.
         Err(CallError::Closed) => None,
-        Err(error) => return Err(Failure::from_call(&error)),
+        Err(error) => return Err(Failure::of(channel, &error)),
     };
     let target = started
         .as_ref()
@@ -382,8 +420,8 @@ async fn switch(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(UPDATE_WAIT_MINUTES * 60);
     loop {
         // Polling, not a fixed wait: the server answers again as soon as its successor listens.
-        tokio::time::sleep(POLL).await;
-        if let Ok(now) = call(data, status, &json!({})).await
+        tokio::time::sleep(channel.poll_interval()).await;
+        if let Ok(now) = channel.call(status, &json!({})).await
             && let Some(report) = finished(name, &before, &now, &target, &started)
         {
             return Ok(report);
