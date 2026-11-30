@@ -1548,6 +1548,7 @@ mod launch_tests {
                 Instant::now() < published,
                 "the instance never published its pid"
             );
+            // sleep: the other process writes its file on its own schedule.
             thread::sleep(Duration::from_millis(10));
         }
         // The capture app writes this file for its own user only.
