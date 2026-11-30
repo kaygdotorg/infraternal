@@ -163,7 +163,7 @@ async fn resolve(
 }
 
 /// D408 requires a known Linux installation running as root in slice 1.
-/// Use the SSH enrollment record so a node's first Hello cannot grant eligibility.
+/// Use the server's SSH enrollment check. Hello and inventory only update display facts.
 async fn eligible(tx: &mut Transaction<'_, Sqlite>, node: i64) -> Result<bool, MeshApiError> {
     #[cfg(target_os = "linux")]
     let server_is_rootful_linux = nix::unistd::Uid::effective().is_root();
@@ -175,7 +175,7 @@ async fn eligible(tx: &mut Transaction<'_, Sqlite>, node: i64) -> Result<bool, M
              SELECT 1 FROM remote_hosts h JOIN remote_host_bootstrap b ON b.host_id=h.id
              WHERE lower(hex(h.id))=replace(lower(n.dataplane_host),'-','')
                AND h.mode='rootful' AND h.execution_uid=0 AND h.revoked_at IS NULL
-               AND (b.os='Linux' OR b.os LIKE '% GNU/Linux')
+               AND b.linux_at_enrollment=1
          ) END FROM mesh_nodes n WHERE n.id=?",
     )
     .bind(server_is_rootful_linux)

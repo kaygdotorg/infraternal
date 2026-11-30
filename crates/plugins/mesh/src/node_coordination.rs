@@ -1491,7 +1491,7 @@ mod tests {
 
         let service = service().await;
         let store = service.dataplane();
-        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,os) SELECT id,'root@fixture','Linux' FROM remote_hosts")
+        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,linux_at_enrollment) SELECT id,'root@fixture',1 FROM remote_hosts")
             .execute(&service.pool_for_tests())
             .await
             .unwrap();
@@ -1547,7 +1547,7 @@ mod tests {
             .execute(&service.pool_for_tests())
             .await
             .unwrap();
-        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,os) SELECT id,'root@fixture','Linux' FROM remote_hosts")
+        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,linux_at_enrollment) SELECT id,'root@fixture',1 FROM remote_hosts")
             .execute(&service.pool_for_tests()).await.unwrap();
         let channel = Channel::new();
         let worker = tokio::spawn(run(

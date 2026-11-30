@@ -734,7 +734,7 @@ async fn issue_invitation(
         // Only the SSH bootstrap entry points pass a destination. Their
         // preflight has already verified the host runs Linux.
         sqlx::query(
-            "INSERT INTO remote_host_bootstrap(host_id,address,trust_lookup,os) VALUES(?,?,?,'Linux')",
+            "INSERT INTO remote_host_bootstrap(host_id,address,trust_lookup,linux_at_enrollment) VALUES(?,?,?,1)",
         )
         .bind(request.host_id.as_bytes().as_slice())
         .bind(address)

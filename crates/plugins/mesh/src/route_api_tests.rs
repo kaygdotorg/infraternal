@@ -475,7 +475,7 @@ async fn publish_assignments_reach_only_the_selected_node() {
     sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)")
         .bind(remote.as_bytes().as_slice()).execute(&pool).await.unwrap();
     sqlx::query(
-        "INSERT INTO remote_host_bootstrap(host_id,address,os) VALUES(?,'root@fixture','Linux')",
+        "INSERT INTO remote_host_bootstrap(host_id,address,linux_at_enrollment) VALUES(?,'root@fixture',1)",
     )
     .bind(remote.as_bytes().as_slice())
     .execute(&pool)
@@ -624,12 +624,18 @@ async fn publish_node_mark_requires_a_rootful_linux_host() {
             .await
             .is_err()
     );
-    for (index, (mode, uid, enrolled_os, hello_os, eligible)) in [
-        ("device", None, Some("Linux"), Some("Linux"), false),
-        ("rootless", Some(1000), Some("Linux"), None, false),
-        ("rootful", Some(0), Some("macOS"), Some("Linux"), false),
+    for (index, (mode, uid, bootstrap, hello_os, eligible)) in [
+        ("device", None, Some((true, None)), Some("Linux"), false),
+        ("rootless", Some(1000), Some((true, None)), None, false),
+        (
+            "rootful",
+            Some(0),
+            Some((false, Some("Debian GNU/Linux"))),
+            Some("Linux"),
+            false,
+        ),
         ("rootful", Some(0), None, Some("Linux"), false),
-        ("rootful", Some(0), Some("Debian GNU/Linux"), None, true),
+        ("rootful", Some(0), Some((true, None)), None, true),
     ]
     .into_iter()
     .enumerate()
@@ -638,12 +644,13 @@ async fn publish_node_mark_requires_a_rootful_linux_host() {
         sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,reported_os) VALUES(?,'owner',?,?,1,?)")
             .bind(host.as_bytes().as_slice()).bind(mode).bind(uid).bind(hello_os)
             .execute(&pool).await.unwrap();
-        if let Some(os) = enrolled_os {
+        if let Some((verified_linux, inventory_os)) = bootstrap {
             sqlx::query(
-                "INSERT INTO remote_host_bootstrap(host_id,address,os) VALUES(?,'root@fixture',?)",
+                "INSERT INTO remote_host_bootstrap(host_id,address,linux_at_enrollment,os) VALUES(?,'root@fixture',?,?)",
             )
             .bind(host.as_bytes().as_slice())
-            .bind(os)
+            .bind(verified_linux)
+            .bind(inventory_os)
             .execute(&pool)
             .await
             .unwrap();
@@ -658,7 +665,7 @@ async fn publish_node_mark_requires_a_rootful_linux_host() {
         assert_eq!(
             result.is_ok(),
             eligible,
-            "{mode} {enrolled_os:?} {hello_os:?}"
+            "{mode} {bootstrap:?} {hello_os:?}"
         );
     }
     let listed = service
