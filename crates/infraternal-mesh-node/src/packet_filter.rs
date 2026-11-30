@@ -50,6 +50,8 @@ use crate::{
     },
 };
 use infraternal_mesh::{networks::Network, proxy_ports::MeshProxyIngress};
+#[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+use std::sync::atomic::AtomicU16;
 use std::{
     collections::{BTreeMap, HashMap},
     hash::BuildHasher,
@@ -254,6 +256,12 @@ pub struct PacketFilter {
     /// the kernel table that forwards and masquerades them is in place. Shared with every published
     /// snapshot, so turning it off refuses forwarded packets at once, open flows included.
     forwarding: Arc<AtomicBool>,
+    /// Avoid a lookup for direct-only traffic or a packet that fits every active relay.
+    #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+    relay_mtu_floor: AtomicU16,
+    /// Address-specific budgets from the active relay paths. Direct peers have no entry.
+    #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+    relay_mtus: RwLock<BTreeMap<IpAddr, u16>>,
     /// Test seam: called by the sweep just before it visits each peer's cell, so a test can
     /// pause the sweep part-way through and check what a packet can do meanwhile.
     #[cfg(test)]
@@ -309,6 +317,10 @@ impl PacketFilter {
             tables: Mutex::new(BTreeMap::new()),
             writer: Mutex::new(()),
             forwarding,
+            #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+            relay_mtu_floor: AtomicU16::new(u16::MAX),
+            #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+            relay_mtus: RwLock::default(),
             #[cfg(test)]
             sweep_probe: Mutex::new(None),
         }
@@ -487,6 +499,40 @@ impl PacketFilter {
     /// Every later packet is admitted only while the grant that opened its flow remains present.
     pub fn check(&self, packet: &mut [u8], direction: Direction) -> bool {
         self.check_at(packet, direction, Instant::now())
+    }
+
+    /// Replace the active relay path limits after applying the worker's accepted snapshot.
+    #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+    pub(crate) fn set_relay_mtus(&self, mtus: BTreeMap<IpAddr, u16>) {
+        let floor = mtus.values().copied().min().unwrap_or(u16::MAX);
+        *self
+            .relay_mtus
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mtus;
+        self.relay_mtu_floor.store(floor, Ordering::Release);
+    }
+
+    /// Find the active limit only when a host packet exceeds its destination's budget.
+    #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+    pub(crate) fn oversized_relay_packet(&self, packet: &[u8]) -> Option<u16> {
+        if packet.len() <= usize::from(self.relay_mtu_floor.load(Ordering::Acquire)) {
+            return None;
+        }
+        let address = match packet.first()? >> 4 {
+            4 => IpAddr::V4(Ipv4Addr::from(
+                <[u8; 4]>::try_from(packet.get(16..20)?).ok()?,
+            )),
+            6 => IpAddr::V6(Ipv6Addr::from(
+                <[u8; 16]>::try_from(packet.get(24..40)?).ok()?,
+            )),
+            _ => return None,
+        };
+        self.relay_mtus
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&address)
+            .copied()
+            .filter(|mtu| packet.len() > usize::from(*mtu))
     }
 
     /// Test seam for deterministic flow-expiry checks.
@@ -2655,13 +2701,45 @@ fn recompute_transport_checksum(packet: &mut [u8], parsed: &ParsedPacket) {
 }
 
 /// Add network-order 16-bit words to a folded one's-complement checksum accumulator.
-fn add_checksum_bytes(sum: &mut u32, bytes: &[u8]) {
+pub(crate) fn add_checksum_bytes(sum: &mut u32, bytes: &[u8]) {
     for pair in bytes.chunks(2) {
         *sum += u32::from(u16::from_be_bytes([
             pair[0],
             pair.get(1).copied().unwrap_or(0),
         ]));
     }
+}
+
+/// Return the complete packet for a local ICMP error only if it can be quoted safely.
+#[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+pub(crate) fn pmtu_quote(packet: &[u8]) -> Option<&[u8]> {
+    let parsed = parse_packet(packet)?;
+    let FlowKey {
+        source,
+        destination,
+        protocol,
+        ..
+    } = parsed.key;
+    if source.is_unspecified()
+        || destination.is_unspecified()
+        || source.is_multicast()
+        || destination.is_multicast()
+        || source == IpAddr::V4(Ipv4Addr::BROADCAST)
+        || destination == IpAddr::V4(Ipv4Addr::BROADCAST)
+        || parsed.fragment.is_some_and(|fragment| !fragment.first)
+    {
+        return None;
+    }
+    if matches!(protocol, ICMP | ICMPV6) {
+        let kind = *packet.get(parsed.transport_offset)?;
+        // Never reply to another error, including older v4 redirects and source quench.
+        if (protocol == ICMP && matches!(kind, 3 | 4 | 5 | 11 | 12))
+            || (protocol == ICMPV6 && kind < 128)
+        {
+            return None;
+        }
+    }
+    packet.get(..parsed.packet_end)
 }
 
 #[cfg(test)]

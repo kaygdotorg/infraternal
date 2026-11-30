@@ -106,6 +106,73 @@ fn legacy_shard(peer: NodeId) -> usize {
     usize::try_from(hasher.finish() & 63).expect("legacy shard index")
 }
 
+/// A 1232-byte echo gets local feedback on a narrow relay and goes through on direct.
+#[cfg(all(unix, feature = "relay"))]
+#[tokio::test]
+async fn packet_flow_reports_relay_mtu_then_restores_the_direct_budget() {
+    use crate::engine::packet_flow::PacketFlow;
+    use gotatun::{packet::PacketBufPool, tun::IpRecv};
+    use std::sync::Arc;
+
+    let filter = Arc::new(
+        PacketFilter::new(
+            &config(TrafficPolicy::All, TrafficPolicy::All),
+            MeshProxyIngress::default(),
+        )
+        .expect("packet policy"),
+    );
+    let (flow, _tx, mut rx) = PacketFlow::pair(1280, Arc::clone(&filter));
+    let mut pool = PacketBufPool::new(4);
+    let small = icmp4(LOCAL4, PEER4, 8, 1);
+    let mut large = icmp4(LOCAL4, PEER4, 8, 2);
+    large.resize(1260, 0);
+    large[2..4].copy_from_slice(&1260_u16.to_be_bytes());
+    large[6] = 0x40;
+
+    filter.set_relay_mtus(BTreeMap::from([(IpAddr::V4(PEER4), 1104)]));
+    flow.submit_batch(vec![large.clone(), small.clone()])
+        .await
+        .expect("submit relay packets");
+    let sent: Vec<_> = tokio::time::timeout(Duration::from_secs(1), rx.recv(&mut pool))
+        .await
+        .expect("small packet arrives")
+        .expect("read platform packet")
+        .collect();
+    assert_eq!(sent.len(), 1);
+    let sent = sent
+        .into_iter()
+        .next()
+        .expect("one small packet")
+        .into_bytes();
+    assert_eq!(sent.as_ref(), small.as_slice());
+    let mut feedback = Vec::new();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), flow.receive(&mut feedback))
+            .await
+            .expect("feedback returns to the platform"),
+        1
+    );
+    assert_eq!(&feedback[0].as_ref()[20..22], &[3, 4]);
+    assert_eq!(&feedback[0].as_ref()[26..28], &1104_u16.to_be_bytes());
+
+    filter.set_relay_mtus(BTreeMap::new());
+    flow.submit_batch(vec![large.clone()])
+        .await
+        .expect("submit direct packet");
+    let sent: Vec<_> = tokio::time::timeout(Duration::from_secs(1), rx.recv(&mut pool))
+        .await
+        .expect("large packet arrives")
+        .expect("read platform packet")
+        .collect();
+    assert_eq!(sent.len(), 1);
+    let sent = sent
+        .into_iter()
+        .next()
+        .expect("one large packet")
+        .into_bytes();
+    assert_eq!(sent.as_ref(), large.as_slice());
+}
+
 /// Build a minimal IPv4 TCP packet with a valid TCP checksum.
 fn tcp4(
     source: Ipv4Addr,

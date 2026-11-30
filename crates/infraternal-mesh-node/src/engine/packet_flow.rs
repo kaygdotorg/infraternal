@@ -41,6 +41,8 @@ impl PacketFlow {
     pub fn pair(mtu: u16, filter: Arc<PacketFilter>) -> (Self, FlowTx, FlowRx) {
         let (outbound, from_host) = mpsc::channel(QUEUE_PACKETS);
         let (to_host, inbound) = mpsc::channel(QUEUE_PACKETS);
+        #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+        let feedback = to_host.clone();
         let (mtu, current) = watch::channel(mtu);
         let admitting = Arc::new(AtomicBool::new(true));
         (
@@ -58,6 +60,8 @@ impl PacketFlow {
             },
             FlowRx {
                 queue: from_host,
+                #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+                feedback,
                 mtu: current.into(),
                 filter,
                 admitting,
@@ -160,6 +164,9 @@ impl IpSend for FlowTx {
 pub struct FlowRx {
     /// Bounded platform input.
     queue: mpsc::Receiver<Vec<u8>>,
+    /// Deliver locally generated ICMP feedback without sending it to a peer.
+    #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+    feedback: mpsc::Sender<Packet<[u8]>>,
     /// Live packet size ceiling.
     mtu: MtuWatcher,
     /// Current outbound grants.
@@ -186,9 +193,21 @@ impl IpRecv for FlowRx {
             };
             target.copy_from_slice(&bytes);
             packet.truncate(bytes.len());
-            if self.filter.check(packet.buf_mut(), Direction::HostToMesh)
-                && let Ok(packet) = packet.try_into_ip()
-            {
+            if !self.filter.check(packet.buf_mut(), Direction::HostToMesh) {
+                continue;
+            }
+            #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+            if let Some(mtu) = self.filter.oversized_relay_packet(&bytes) {
+                // Quote the platform bytes, before policy rewrites an SSH port.
+                if let Some(bytes) = super::relay_mtu::packet_too_big(&bytes, mtu) {
+                    let mut reply = pool.get();
+                    reply[..bytes.len()].copy_from_slice(&bytes);
+                    reply.truncate(bytes.len());
+                    let _ = self.feedback.try_send(reply);
+                }
+                continue;
+            }
+            if let Ok(packet) = packet.try_into_ip() {
                 return Ok(std::iter::once(packet));
             }
         }

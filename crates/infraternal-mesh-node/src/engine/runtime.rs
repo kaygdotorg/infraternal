@@ -178,6 +178,23 @@ pub trait HostNet: Send + Sync + Sized + 'static {
         None
     }
 
+    /// Keep the shared interface at its direct-path MTU while applying a per-peer relay limit.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    fn keep_interface_mtu_on_relay() -> bool {
+        false
+    }
+
+    /// Sync host-route overrides owned by a platform helper. Local PMTU feedback stays active
+    /// even if the helper cannot apply a metric.
+    #[cfg(feature = "relay")]
+    fn sync_relay_host_routes<'a>(
+        _utun: &'a Self::Tunnel,
+        _limits: &'a BTreeMap<IpAddr, u16>,
+    ) -> impl Future<Output = ()> + Send + 'a {
+        std::future::ready(())
+    }
+
     /// Bind a DNS listener for the snapshot's local resolver address.
     #[cfg(feature = "mesh-dns")]
     /// # Errors
@@ -1037,6 +1054,8 @@ impl<H: HostNet> RuntimeState<H> {
                 H::filter(self.utun.as_ref().ok_or(io::ErrorKind::NotConnected)?)
                     .publish_policy(policy);
                 self.config = Some(config);
+                #[cfg(feature = "relay")]
+                self.publish_relay_mtus().await;
                 return Ok(RuntimeInfo {
                     interface,
                     port: self.port,
@@ -1309,6 +1328,8 @@ impl<H: HostNet> RuntimeState<H> {
         #[cfg(not(feature = "relay"))]
         let readdressed = walks::readdressed(old_config.as_ref(), &config);
         self.config = Some(config);
+        #[cfg(feature = "relay")]
+        self.publish_relay_mtus().await;
         self.rehandshake_all(readdressed);
         Ok(RuntimeInfo {
             interface,
@@ -1367,8 +1388,32 @@ impl<H: HostNet> RuntimeState<H> {
         );
         PathBudgets {
             route_mtus,
-            interface_mtu,
+            interface_mtu: if H::keep_interface_mtu_on_relay() {
+                base.interface_mtu
+            } else {
+                interface_mtu
+            },
         }
+    }
+
+    /// Give host packets the unrounded address-family limit of their current relay leg.
+    /// The OS route retains IPv6's 1280-byte floor, which can exceed that leg's real limit.
+    #[cfg(feature = "relay")]
+    async fn publish_relay_mtus(&mut self) {
+        let Some(utun) = self.utun.as_ref() else {
+            return;
+        };
+        let mut limits = BTreeMap::new();
+        if let Some(config) = self.config.as_ref() {
+            for policy in installed_peers(config) {
+                let key = crate::candidate_walks::active_peer_key(&policy.peer);
+                if let Some(&mtu) = self.relay_mtus.get(&key) {
+                    limits.extend(policy.peer.routed_addresses().map(|address| (address, mtu)));
+                }
+            }
+        }
+        H::filter(utun).set_relay_mtus(limits.clone());
+        H::sync_relay_host_routes(utun, &limits).await;
     }
 
     /// Preserve a completed session on `endpoint`, or clear an incomplete direct handshake so
@@ -1451,7 +1496,7 @@ impl<H: HostNet> RuntimeState<H> {
     async fn restore_peer(&mut self, key: PublicKey) -> io::Result<()> {
         self.walks.abandon(key);
         self.relayed.remove(&key);
-        let cleared_mtu = self.relay_mtus.remove(&key).is_some();
+        let cleared_mtu = self.relay_mtus.contains_key(&key);
         let peers = self
             .config
             .as_ref()
@@ -1473,9 +1518,8 @@ impl<H: HostNet> RuntimeState<H> {
                 .await
                 .map_err(|_| io::Error::other("WireGuard relay peer could not be restored."))?;
         }
-        if cleared_mtu && let Some(config) = self.config.as_ref() {
-            let effective = self.effective_budgets(config, &self.base_budgets);
-            self.refresh_unchanged_mesh_mtus(effective).await?;
+        if cleared_mtu {
+            self.set_relay_route_mtu(key, None).await?;
         }
         Ok(())
     }
@@ -1522,6 +1566,7 @@ impl<H: HostNet> RuntimeState<H> {
             }
             return Err(error);
         }
+        self.publish_relay_mtus().await;
         Ok(())
     }
 }

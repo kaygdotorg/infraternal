@@ -112,7 +112,26 @@ impl IpRecv for UtunRx {
                     if answer_resolver_query(self, packet.as_ref()) {
                         continue;
                     }
+                    // For an oversized packet, keep the original transport headers in the
+                    // quote even if the outbound policy later rewrites its SSH port.
+                    #[cfg(feature = "relay")]
+                    let feedback = self
+                        .filter
+                        .oversized_relay_packet(packet.as_ref())
+                        .map(|mtu| super::relay_mtu::packet_too_big(packet.as_ref(), mtu));
                     if !self.filter.check(packet.buf_mut(), Direction::HostToMesh) {
+                        continue;
+                    }
+                    #[cfg(feature = "relay")]
+                    if let Some(reply) = feedback {
+                        if let Some(reply) = reply {
+                            let family = utun_family(&reply)?;
+                            let mut frame = Vec::with_capacity(reply.len() + 4);
+                            frame.extend_from_slice(&family.to_be_bytes());
+                            frame.extend_from_slice(&reply);
+                            // The host will retry its traffic if the utun is congested.
+                            let _ = write(self.fd.get_ref(), &frame);
+                        }
                         continue;
                     }
                     let packet = packet

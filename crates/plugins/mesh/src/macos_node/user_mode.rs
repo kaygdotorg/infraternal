@@ -16,6 +16,61 @@ pub(super) struct HelperApplied {
     pub(super) interface: Option<crate::macos_user_mode::Request>,
     /// The last `resolver` request.
     pub(super) resolver: Option<crate::macos_user_mode::Request>,
+    /// Metrics the helper has accepted on this utun. A failed update remains eligible to retry.
+    #[cfg(feature = "relay")]
+    relay_routes: std::collections::BTreeMap<std::net::IpAddr, u16>,
+}
+
+/// Add or update relayed host metrics and remove them when the peer returns to direct.
+///
+/// Direct peers keep using the helper's shared mesh prefix. An older or busy helper can refuse
+/// an override, but the packet adapter still returns PMTU feedback at the real relay limit.
+#[cfg(feature = "relay")]
+pub(super) fn sync_relay_host_routes(
+    utun: &MacUtun,
+    limits: &std::collections::BTreeMap<std::net::IpAddr, u16>,
+) {
+    use crate::macos_user_mode::{MAX_MTU, MIN_MTU, Request};
+    use std::os::fd::AsFd;
+    let Ok(mut applied) = utun.helper_applied.lock() else {
+        return;
+    };
+    let descriptor = utun.fd.get_ref().as_fd();
+    applied.relay_routes.retain(|&address, _| {
+        if limits.contains_key(&address) {
+            return true;
+        }
+        let request = Request::RelayHostRoute { address, mtu: None };
+        match crate::macos_helper::request(&request, Some(descriptor)) {
+            Ok(_) => false,
+            Err(error) => {
+                tracing::warn!(%error, "mesh relay host-route metric could not be cleared");
+                true
+            }
+        }
+    });
+    for (&address, &budget) in limits {
+        let mtu = if address.is_ipv4() {
+            budget.clamp(576, MIN_MTU)
+        } else {
+            budget.clamp(MIN_MTU, MAX_MTU)
+        };
+        if applied.relay_routes.get(&address) == Some(&mtu) {
+            continue;
+        }
+        let request = Request::RelayHostRoute {
+            address,
+            mtu: Some(mtu),
+        };
+        match crate::macos_helper::request(&request, Some(descriptor)) {
+            Ok(_) => {
+                applied.relay_routes.insert(address, mtu);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "mesh relay host-route metric could not be applied");
+            }
+        }
+    }
 }
 
 /// Ask the user-mode helper to set the utun's MTU and, with a snapshot, its addresses and

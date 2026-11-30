@@ -580,6 +580,28 @@ impl HostNet for MacHostNet {
         ))
     }
 
+    /// A relay limit belongs to its peer's route, so other peers keep the direct link MTU.
+    #[cfg(feature = "relay")]
+    fn keep_interface_mtu_on_relay() -> bool {
+        true
+    }
+
+    /// Update the helper-owned routes without blocking packet I/O on the engine runtime.
+    #[cfg(feature = "relay")]
+    async fn sync_relay_host_routes(utun: &MacUtun, limits: &BTreeMap<IpAddr, u16>) {
+        if !crate::macos_helper::user_mode() {
+            return;
+        }
+        let utun = utun.clone();
+        let limits = limits.clone();
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || user_mode::sync_relay_host_routes(&utun, &limits))
+                .await
+        {
+            tracing::warn!(%error, "mesh relay host-route update could not finish");
+        }
+    }
+
     #[cfg(feature = "mesh-dns")]
     fn bind_dns(config: &Config) -> io::Result<crate::dns::Resolver> {
         crate::dns::Resolver::bind(config)

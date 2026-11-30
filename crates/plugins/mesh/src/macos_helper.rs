@@ -60,6 +60,11 @@
 //! unused private range to a utun of its own through `open` and `address`; this request adds no
 //! reach beyond that. The agent's packet filter still decides which flows may start.
 //!
+//! **Relay host routes (#676):** only an exact unicast destination already covered by the
+//! caller's installed mesh prefix. The helper records each override it adds in root-owned
+//! volatile state and checks its kernel scope and marker before updating or removing it.
+//! A single root lock serializes changes and enforces a rate limit across helper processes.
+//!
 //! **What it cannot do:** it cannot reach another person's utun, choose a public route, or
 //! replace a resolver file it did not write (the existing marker check). It never writes to
 //! standard output or error, so nothing but the reply reaches the socket.
@@ -79,9 +84,11 @@ use nix::sys::socket::{
 };
 use nix::sys::time::TimeVal;
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, IoSlice, IoSliceMut, Read, Write},
+    net::IpAddr,
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
         unix::{
@@ -111,6 +118,15 @@ const ROOT_MODE_PLISTS: [&str; 2] = [rules::DAEMON_PLIST, rules::legacy::DAEMON_
 
 /// Set once when this process runs the mesh node in user mode.
 static USER_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Lock shared by every relay host-route helper process. Only root can open it.
+const RELAY_ROUTE_LOCK: &str = "/var/run/kayg.infraternal.mesh-relay.lock";
+/// Root-only rate limit and record of exact scoped host routes created by the helper.
+const RELAY_ROUTE_STATE: &str = "/var/run/kayg.infraternal.mesh-relay.json";
+/// Bound bookkeeping even if a caller opens many own utun interfaces.
+const MAX_RELAY_ROUTE_RECORDS: usize = 4096;
+/// Bound bytes read from the persisted rate limit and record.
+const MAX_RELAY_ROUTE_STATE: u64 = 256 * 1024;
 
 /// Switch this process's mesh node to user mode before the node starts.
 ///
@@ -422,6 +438,10 @@ fn handle(
             ifconfig(&[&interface, "mtu", &mtu.to_string()])?;
             Ok((ok, None))
         }
+        Request::RelayHostRoute { address, mtu } => {
+            relay_host_route(utun, *address, *mtu)?;
+            Ok((ok, None))
+        }
         Request::Resolver { suffixes } => resolver(utun, suffixes),
         Request::Networks { networks } => route_networks(utun, networks, uid),
         Request::ClearResolver => {
@@ -478,6 +498,196 @@ fn utun_name(utun: Option<BorrowedFd<'_>>) -> io::Result<String> {
     } else {
         Err(io::ErrorKind::InvalidData.into())
     }
+}
+
+/// Disk state shared by helper invocations while holding `RELAY_ROUTE_LOCK`.
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct RelayRouteState {
+    /// Rate limit shared across helper invocations for the registered user.
+    limit: crate::macos_relay_routes::RateLimit,
+    /// Host routes added by this helper, keyed by kernel scope and address.
+    routes: BTreeSet<(u32, IpAddr)>,
+}
+
+impl RelayRouteState {
+    /// Read bounded root-owned state without following a symlink.
+    fn read() -> io::Result<Self> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(RELAY_ROUTE_STATE)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error),
+        };
+        check_relay_state_file(&file)?;
+        if file.metadata()?.len() > MAX_RELAY_ROUTE_STATE {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let state: Self = serde_json::from_reader(file.take(MAX_RELAY_ROUTE_STATE))?;
+        if state.routes.len() > MAX_RELAY_ROUTE_RECORDS {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(state)
+    }
+
+    /// Atomically publish the rate limit and owned route set as mode 0600.
+    fn publish(&self) -> io::Result<()> {
+        publish_file(
+            Path::new(RELAY_ROUTE_STATE),
+            &serde_json::to_vec(self)?,
+            0o600,
+        )
+    }
+}
+
+/// Reject links, special files and insecure ownership before reading or locking root state.
+fn check_relay_state_file(file: &File) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o777 != 0o600
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+/// Apply the validated relay route operation to the scope of the passed descriptor.
+fn relay_host_route(
+    utun: Option<BorrowedFd<'_>>,
+    address: IpAddr,
+    mtu: Option<u16>,
+) -> io::Result<()> {
+    use crate::macos_relay_routes::{self, Change};
+    let interface = utun_name(utun)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(RELAY_ROUTE_LOCK)?;
+    check_relay_state_file(&lock)?;
+    let _lock = nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, error)| io::Error::from(error))?;
+    let mut state = RelayRouteState::read()?;
+    let now = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)?.tv_sec();
+    if !state.limit.take(now) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "the relay route helper is rate limited",
+        ));
+    }
+    state.publish()?;
+
+    let index = nix::net::if_::if_nametoindex(interface.as_str())?;
+    let local = nix::ifaddrs::getifaddrs()?
+        .filter(|entry| entry.interface_name == interface)
+        .find_map(|entry| {
+            let socket = entry.address?;
+            if address.is_ipv4() {
+                socket
+                    .as_sockaddr_in()
+                    .map(|socket| IpAddr::V4(socket.ip()))
+            } else {
+                socket
+                    .as_sockaddr_in6()
+                    .map(|socket| IpAddr::V6(socket.ip()))
+                    .filter(|ip| matches!(ip, IpAddr::V6(ip) if rules::ipv6_route(*ip).is_ok()))
+            }
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the caller's utun has no mesh address",
+            )
+        })?;
+    let output = routing_table_output(address.is_ipv4())?;
+    let mut routes = rules::parse_route_entries(&output, address.is_ipv4()).map_err(invalid)?;
+    for (route, marked) in &mut routes {
+        *marked &=
+            route.interface == interface && state.routes.contains(&(index, route.network.address));
+    }
+    // Routes disappear with the utun. Forget records for missing or replaced routes in this scope.
+    state.routes.retain(|(scope, host)| {
+        *scope != index
+            || host.is_ipv4() != address.is_ipv4()
+            || routes
+                .iter()
+                .any(|(route, marked)| *marked && route.network.address == *host)
+    });
+
+    let change =
+        macos_relay_routes::plan(&interface, local, address, mtu, &routes).map_err(invalid)?;
+    match change {
+        Some(Change::Add(mtu)) => {
+            if state.routes.len() == MAX_RELAY_ROUTE_RECORDS {
+                let names: BTreeSet<_> = nix::ifaddrs::getifaddrs()?
+                    .map(|entry| entry.interface_name)
+                    .filter(|name| crate::macos_node::valid_utun_name(name))
+                    .collect();
+                let active: BTreeSet<_> = names
+                    .iter()
+                    .map(|name| nix::net::if_::if_nametoindex(name.as_str()))
+                    .collect::<Result<_, _>>()?;
+                state.routes.retain(|(scope, _)| active.contains(scope));
+                if state.routes.len() == MAX_RELAY_ROUTE_RECORDS {
+                    return Err(io::Error::other(
+                        "the relay route helper is out of route records",
+                    ));
+                }
+            }
+            change_relay_host_route(&interface, address, "add", Some(mtu))?;
+            state.routes.insert((index, address));
+            if let Err(error) = state.publish() {
+                let _ = change_relay_host_route(&interface, address, "delete", None);
+                return Err(error);
+            }
+        }
+        Some(Change::Update(mtu)) => {
+            change_relay_host_route(&interface, address, "change", Some(mtu))?;
+        }
+        Some(Change::Clear) => {
+            change_relay_host_route(&interface, address, "delete", None)?;
+            state.routes.remove(&(index, address));
+            state.publish()?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Pass only an exact destination and owned interface scope to the kernel routing utility.
+fn change_relay_host_route(
+    interface: &str,
+    address: IpAddr,
+    operation: &str,
+    mtu: Option<u16>,
+) -> io::Result<()> {
+    let ip = address.to_string();
+    let family = if address.is_ipv4() { "-inet" } else { "-inet6" };
+    let mut args = vec!["-n", operation, family, "-ifscope", interface, "-host", &ip];
+    let mtu_text = mtu.map(|mtu| mtu.to_string());
+    if let Some(mtu) = mtu_text.as_deref() {
+        args.extend([
+            "-interface",
+            interface,
+            "-static",
+            "-proto1",
+            "-proto2",
+            "-mtu",
+            mtu,
+        ]);
+    }
+    if !system_tool("/sbin/route", &args)?.status.success() {
+        return Err(io::Error::other(
+            "the relay host route metric could not be applied",
+        ));
+    }
+    Ok(())
 }
 
 /// Point the resolver for the allowed suffixes at the mesh resolver address of the caller's
@@ -724,6 +934,11 @@ fn route(operation: &str, network: Network, interface: &str) -> io::Result<()> {
 /// Read the routing table for one family through `netstat -rn`. Root mode's subnet routes read it
 /// too ([`crate::macos_node`]).
 pub(crate) fn routing_table(ipv4: bool) -> io::Result<Vec<Route>> {
+    rules::parse_routes(&routing_table_output(ipv4)?, ipv4).map_err(invalid)
+}
+
+/// Read one address family with the flags used to verify scoped relay host-route ownership.
+fn routing_table_output(ipv4: bool) -> io::Result<String> {
     let output = system_tool(
         "/usr/sbin/netstat",
         &["-rn", "-f", if ipv4 { "inet" } else { "inet6" }],
@@ -731,7 +946,7 @@ pub(crate) fn routing_table(ipv4: bool) -> io::Result<Vec<Route>> {
     if !output.status.success() {
         return Err(io::Error::other("the routing table could not be read"));
     }
-    rules::parse_routes(&String::from_utf8_lossy(&output.stdout), ipv4).map_err(invalid)
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Every interface address of one family as a network, with its interface name.
@@ -1120,7 +1335,9 @@ fn remove_registration(uid: Option<u32>) -> io::Result<()> {
         // An administrator's removal also takes the helper of a build before #580.
         retire_legacy_helper(None)?;
     }
-    remove_helper_socket()
+    remove_helper_socket()?;
+    remove_root_file(Path::new(RELAY_ROUTE_STATE))?;
+    remove_root_file(Path::new(RELAY_ROUTE_LOCK))
 }
 
 /// Unlink the current socket after removal so new clients cannot connect to it.

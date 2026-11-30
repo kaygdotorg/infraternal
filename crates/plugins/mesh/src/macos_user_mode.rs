@@ -154,6 +154,14 @@ pub enum Request {
         /// Interface MTU, [`MIN_MTU`] to [`MAX_MTU`].
         mtu: u16,
     },
+    /// Add or update a relay host-route metric inside the attached utun's mesh prefix.
+    /// Clear removes only a host route created by this request type.
+    RelayHostRoute {
+        /// A single unicast address. The helper determines the prefix and interface itself.
+        address: IpAddr,
+        /// The new route MTU, or no value to remove the relay override.
+        mtu: Option<u16>,
+    },
     /// Point the system resolver for `suffixes` at the mesh resolver address, which the agent
     /// answers from the attached utun (#146, J1027 F2). The helper derives the address from the
     /// utun's own mesh IPv6 address and checks the mesh route sends it into that utun, so the
@@ -184,7 +192,11 @@ impl Request {
     pub const fn needs_utun(&self) -> bool {
         matches!(
             self,
-            Self::Address { .. } | Self::Mtu { .. } | Self::Resolver { .. } | Self::Networks { .. }
+            Self::Address { .. }
+                | Self::Mtu { .. }
+                | Self::RelayHostRoute { .. }
+                | Self::Resolver { .. }
+                | Self::Networks { .. }
         )
     }
 }
@@ -341,6 +353,9 @@ pub fn validate(request: &Request) -> Result<(), Refusal> {
     match request {
         Request::Open | Request::ClearResolver | Request::Remove => Ok(()),
         Request::Mtu { mtu } => validate_mtu(*mtu),
+        Request::RelayHostRoute { address, mtu } => {
+            crate::macos_relay_routes::validate(*address, *mtu)
+        }
         Request::Address {
             ipv4,
             ipv4_prefix,
@@ -567,6 +582,17 @@ impl Route {
 /// Refuses a row whose destination looks like an address but cannot be read, so the overlap
 /// check fails closed rather than missing a network.
 pub fn parse_routes(output: &str, ipv4: bool) -> Result<Vec<Route>, Refusal> {
+    Ok(parse_route_entries(output, ipv4)?
+        .into_iter()
+        .map(|(route, _)| route)
+        .collect())
+}
+
+/// Parse the routing table and recognize host routes installed by the relay metric helper.
+///
+/// Static host routes bearing both private protocol flags are this helper's marker. The helper
+/// also requires an exact address, scope, attached utun and an installed mesh prefix.
+pub(crate) fn parse_route_entries(output: &str, ipv4: bool) -> Result<Vec<(Route, bool)>, Refusal> {
     let mut routes = Vec::new();
     let mut in_family = false;
     for line in output.lines() {
@@ -602,10 +628,15 @@ pub fn parse_routes(output: &str, ipv4: bool) -> Result<Vec<Route>, Refusal> {
             parse_ipv6_destination(destination)
         };
         match network {
-            Some(network) => routes.push(Route {
-                network,
-                interface: interface.to_owned(),
-            }),
+            Some(network) => routes.push((
+                Route {
+                    network,
+                    interface: interface.to_owned(),
+                },
+                ['H', 'S', 'I', '1', '2']
+                    .iter()
+                    .all(|flag| flags.contains(*flag)),
+            )),
             None if destination.starts_with("link#") => {}
             None => {
                 return Err(Refusal::Invalid(format!(
@@ -1027,6 +1058,44 @@ mod tests {
         assert!(Request::Mtu { mtu: 1280 }.needs_utun());
         assert!(!Request::ClearResolver.needs_utun());
         assert!(!Request::Remove.needs_utun());
+    }
+
+    /// A relay host route can use a smaller IPv4 MTU than the shared utun.
+    #[test]
+    fn relay_host_route_change_needs_the_utun() {
+        let request = serde_json::json!({
+            "version": PROTOCOL_VERSION,
+            "request": {"relay-host-route": {"address": "10.254.0.27", "mtu": 1104}}
+        });
+        let request = decode_request(request.to_string().as_bytes())
+            .expect("a scoped relay host route accepts the IPv4 relay MTU");
+        assert!(request.needs_utun());
+        let wrong = serde_json::json!({
+            "version": PROTOCOL_VERSION,
+            "request": {"relay-host-route": {"address": "10.254.0.27", "mtu": 1104, "interface": "en0"}}
+        });
+        assert_eq!(
+            decode_request(wrong.to_string().as_bytes()),
+            Err(Refusal::Malformed)
+        );
+    }
+
+    /// The route flags must show a static, scoped host with both helper markers.
+    #[test]
+    fn only_the_expected_kernel_route_flags_pass_the_marker_check() {
+        let routes = parse_route_entries(
+            "Internet:\nDestination Gateway Flags Netif\n\
+             10.254.0.27 link#7 UHSI12 utun7\n\
+             10.254.0.28 link#7 UHSI2 utun7\n\
+             10.254.0.29 link#7 UHS12 utun7\n\
+             10.254/16 link#7 USI12 utun7\n",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            routes.iter().map(|(_, marked)| *marked).collect::<Vec<_>>(),
+            [true, false, false, false]
+        );
     }
 
     /// The helper never routes public space, a block wider than its private range, or odd MTUs.
