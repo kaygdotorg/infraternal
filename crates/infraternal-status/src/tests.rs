@@ -245,6 +245,7 @@ fn state<'a>(status: &'a NodeStatus, name: &str) -> (&'a str, &'a str) {
 
 const MESH: &str = r#"{"enabled":true,"config":{"peers":{"3":{},"4":{}}}}"#;
 
+/// Set up an installed system server and an active mesh link in the test tree.
 fn production_server(fixture: &Fixture) {
     // The unit description is the bare "infraternal server" and the real
     // command line sits in a drop-in that resets ExecStart.

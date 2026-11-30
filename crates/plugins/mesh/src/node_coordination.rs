@@ -946,7 +946,6 @@ mod tests {
             self.0.fetch_sub(1, Ordering::AcqRel);
         }
     }
-    /// An in-memory node channel whose identity, refusals and replies a test controls.
     /// Which Publish control protocol the test receiver speaks.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum PublishReceiver {
@@ -956,6 +955,7 @@ mod tests {
         Previous,
     }
 
+    /// An in-memory node channel whose identity, refusals and replies a test controls.
     struct Channel {
         server: bool,
         legacy_host_facts: bool,
