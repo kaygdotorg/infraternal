@@ -44,7 +44,7 @@ fn cancelled_capture_releases_native_write_and_reply_waits() {
         fs::write(
             &executable,
             format!(
-                "#!/usr/bin/env python3\n{}# Role: block at a known native write or reply boundary.\nimport signal, struct, sys\nsource = sys.stdin.buffer\n{read}\npublish_marker(sys.argv[0] + '.ready', b'ready')\nsignal.pause()\n",
+                "#!/usr/bin/env python3\n{}# Role: block at a known native write or reply boundary.\nimport signal, struct, sys\npublish_marker(sys.argv[0] + '.started', b'started')\nsource = sys.stdin.buffer\n{read}\npublish_marker(sys.argv[0] + '.ready', b'ready')\nsignal.pause()\n",
                 include_str!("fixtures/atomic_marker.py")
             ),
         )
@@ -52,6 +52,22 @@ fn cancelled_capture_releases_native_write_and_reply_waits() {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let mut companion = native::Native::spawn(&executable).unwrap();
         drop(publication);
+        // Wait for the Python interpreter to start before opening the timed
+        // encode/call worker. Under heavy CPU load interpreter startup can
+        // exceed the three-second product operation deadline and retire the
+        // companion before the fixture ever reaches its read boundary (#682).
+        let started_marker = executable.with_extension("py.started");
+        let start_deadline = Instant::now() + Duration::from_secs(60);
+        while !started_marker.exists() && Instant::now() < start_deadline {
+            // sleep: poll for the fixture's startup marker; the loop is bounded above.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let was_started = started_marker.exists();
+        if !was_started {
+            drop(companion);
+            fs::remove_dir_all(&dir).unwrap();
+            panic!("fixture did not start before {mode} boundary");
+        }
         let cancellation = Arc::new(AtomicBool::new(false));
         companion.cancel_on(Arc::clone(&cancellation));
         let (sent, received) = mpsc::channel();
@@ -66,11 +82,15 @@ fn cancelled_capture_releases_native_write_and_reply_waits() {
             sent.send(reply).unwrap();
         });
         let ready = executable.with_extension("py.ready");
-        // Event wait for the fixture to reach its blocking boundary. Interpreter
-        // start-up stretches under load, so the bound is generous; cancelling
-        // before the boundary would test a different state.
+        // Event wait for the fixture to reach its blocking boundary. Break
+        // early if the worker already returned so a failure does not wait 60 s.
         let deadline = Instant::now() + Duration::from_secs(60);
+        let mut early = None;
         while !ready.exists() && Instant::now() < deadline {
+            if let Ok(reply) = received.try_recv() {
+                early = Some(reply);
+                break;
+            }
             // sleep: poll for the fixture's ready marker; the loop is bounded above.
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -80,13 +100,19 @@ fn cancelled_capture_releases_native_write_and_reply_waits() {
         // cancellation would return `TimedOut` after the three-second deadline, which
         // the kind assertion below still rejects. The bound therefore only needs to
         // survive load, not to separate the two outcomes.
-        let completed = received.recv_timeout(Duration::from_secs(20));
+        let completed = match early {
+            Some(reply) => Ok(reply),
+            None => received.recv_timeout(Duration::from_secs(20)),
+        };
         // A failed assertion still joins after the ordinary three-second deadline
         // and native retirement, so this fixture cannot leave a worker behind.
         worker.join().unwrap();
         let was_ready = ready.exists();
         fs::remove_dir_all(&dir).unwrap();
-        assert!(was_ready, "fixture did not reach {mode} boundary");
+        assert!(
+            was_ready,
+            "fixture did not reach {mode} boundary (worker={completed:?})"
+        );
         assert!(
             completed.is_ok(),
             "{mode} cancellation did not retire the native worker: {:?}",
