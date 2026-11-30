@@ -123,15 +123,25 @@ test("the Mac card shows one copyable command and Back returns to SSH", async ({
       const button = panel.querySelector("[data-ah='copy-join-command']")!.getBoundingClientRect();
       const hint = panel.querySelector(".ah-text")!.getBoundingClientRect();
       const text = code.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(code);
+      code.scrollLeft = code.scrollWidth;
+      const copyAfterScroll = panel.querySelector("[data-ah='copy-join-command']")!.getBoundingClientRect();
       return {
         centreDelta: Math.abs(text.y + text.height / 2 - button.y - button.height / 2),
         hintGap: hint.top - command.bottom,
-        overflow: code.scrollWidth - code.clientWidth,
+        lines: range.getClientRects().length,
+        scrollLeft: code.scrollLeft,
+        copyShift: Math.abs(button.x - copyAfterScroll.x),
+        outerOverflow: panel.scrollWidth - panel.clientWidth,
       };
     });
     expect(layout.centreDelta).toBeLessThanOrEqual(0.5);
     expect(layout.hintGap).toBeGreaterThan(0);
-    expect(layout.overflow).toBeLessThanOrEqual(1);
+    expect(layout.lines).toBe(1);
+    expect(layout.scrollLeft).toBeGreaterThan(0);
+    expect(layout.copyShift).toBeLessThanOrEqual(0.5);
+    expect(layout.outerOverflow).toBeLessThanOrEqual(1);
     await inWizard(page, "Back").click();
     await expect(onScreen(page, "discovery").getByRole("textbox", { name: "Hosts to add" })).toBeVisible();
     await page.keyboard.press("Escape");

@@ -386,7 +386,7 @@ export class Wizard {
 
   /** Use the same copy control for the Mac card and an SSH attempt that found a Mac. */
   private macJoinBlock(): string {
-    return `<div class="auth-command ah-local-command" role="group" aria-label="Join command"><code data-join-command></code><button class="icon-action" type="button" data-ah="copy-join-command" aria-label="Copy command">${swapIcon(CLIPBOARD)}</button></div>`;
+    return `<div class="auth-command ah-local-command" role="group" aria-label="Join command"><code data-join-command tabindex="0"></code><button class="icon-action" type="button" data-ah="copy-join-command" aria-label="Copy command">${swapIcon(CLIPBOARD)}</button></div>`;
   }
 
   /** Use the server's channel and pass only its public origin as a literal argument. */
