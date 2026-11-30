@@ -1,6 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /* VMs canvas section mockup (#673). Preview-only stylesheet copied only when INFRATERNAL_CLUSTERS_PREVIEW=1. */
 
+/* The VMs review has no frame meter. On phones the scene button would cover
+   window actions. The phone dock still opens the palette and its review states. */
+.perf-hud { display: none; }
+@media (pointer: coarse), (max-width: 719px) {
+  .cl-mockup { display: none; }
+}
+
 .vm-pane {
   position: relative;
   display: flex;

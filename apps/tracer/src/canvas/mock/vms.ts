@@ -115,7 +115,6 @@ const HOSTS: readonly VmHost[] = [
   { name: "build-01", os: "debian", arch: "x86_64", freeRamGib: 44.8, totalRamGib: 64, reserveRamGib: 2, freeDiskGib: 312, meshPath: "Direct", estMoveSeconds: 18 },
   { name: "nix-cache", os: "nixos", arch: "x86_64", freeRamGib: 22.4, totalRamGib: 32, reserveRamGib: 2, freeDiskGib: 64, meshPath: "Direct", estMoveSeconds: 18 },
   { name: "edge-arm", os: "ubuntu", arch: "x86_64", freeRamGib: 10.2, totalRamGib: 16, reserveRamGib: 2, freeDiskGib: 92, meshPath: "Relayed", estMoveSeconds: 95 },
-  { name: "studio-mac", os: "apple", arch: "arm64", freeRamGib: 18.0, totalRamGib: 32, reserveRamGib: 4, freeDiskGib: 420, meshPath: "Direct", estMoveSeconds: 15 },
 ];
 
 /** Initial managed VMs shown in non-empty states. */
@@ -477,7 +476,7 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       });
       list.append(row);
     }
-    pane.append(cardGroup("Enrolled VMs", list));
+    pane.append(list);
   };
 
   const renderDetail = (pane: HTMLElement, disposers: (() => void)[]): void => {
