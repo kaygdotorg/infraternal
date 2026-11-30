@@ -133,7 +133,7 @@ single-flow p99 against the pin. In mix90, TCP goodput rose from
 1.007 Gbit/s to 1.120 at 50% and 1.116 at 25%. The gains of 11.3% and
 10.8% cleared the 1.1% A/A gap. Bulk TCP p99 went from 17.315 ms to
 16.822 and 17.052 ms. Both p99 moves were within the 9.4% A/A gap, so
-question 5 keeps `db9d51d0` as the production pin.
+the experiment kept the production pin at `db9d51d0` at the time.
 
 Separate diagnostic windows recorded 15.39–17.50 ms p99 from packet
 receipt to preparation. The sampled prepare-to-crypto dispatch and
