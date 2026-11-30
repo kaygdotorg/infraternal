@@ -15,9 +15,11 @@ Use this small set of symbols. Put a symbol before the word or action it describ
 | Waiting | `…` | Show the word without a symbol. |
 | Next action | `→` | `->` |
 
-Long work uses a Braille spinner on terminal stderr. The spinner does not
-replace the final result. It starts after 300 ms and clears before the result
-prints.
+Long work uses one progress line on terminal stderr. It starts after 300 ms,
+uses the next-action arrow, and cycles its final dots as `.`, `..`, and `...`.
+It clears before the final result prints. When progress is unavailable outside
+CI, print one static ASCII next-action line. Do not animate in pipes, with
+`NO_COLOR`, with a missing or dumb `TERM`, in a non-UTF-8 locale, or in CI.
 
 Do not use bullet symbols, including `•`, or hyphen bullets. Use `→` for each
 next action. Wrap later lines under the action text. Keep the words and data
@@ -31,16 +33,32 @@ An empty `NO_COLOR` value has no effect.
 
 ## Color
 
-Use color only on a state symbol or spinner. The approval QR code may use a
-light background so a terminal can scan it. Keep prose, headings, table cells,
-and next actions uncolored. Use green for done or running, cyan for stopped or
-unknown, yellow for waiting or unavailable, and red for a failure or refusal.
-Use a truecolor accent when `COLORTERM` is `truecolor` or `24bit`. Use the
-matching 16-color ANSI value when truecolor is not available. Do not use color
-when the output is not a terminal, `TERM=dumb`, the locale is not UTF-8, or
-`NO_COLOR` is non-empty. CI keeps the 16-color state-symbol fallback and turns
-off truecolor, progress, and OSC 8 links. Truecolor is an accent on the same
-semantic colors; it does not add color to prose, tables, or next actions.
+Use color for state words and for values with a known role. Keep ordinary prose,
+headings, and next actions uncolored. A word keeps its color when it appears in
+a sentence or a table. Color does not replace the state word or the state mark.
+
+| Role | Truecolor | ANSI light / dark | Examples |
+| --- | --- | --- | --- |
+| Running, ready, connected | Green `#22882a` | `32` / `92` | `running`, `ready`, `connected` |
+| Stopped, idle, unknown | Cyan `#23828a` | `36` / `96` | `stopped`, `idle`, `unknown` |
+| Waiting or needs attention | Yellow `#897422` | `33` / `93` | `waiting`, `pending` |
+| Failed or refused | Red `#da3636` | `31` / `91` | `failed`, `refused` |
+| Names | Blue `#3475cf` | `34` / `94` | peer, node, server, and device names |
+| Sizes | Magenta `#b538de` | `35` / `95` | byte counts and human sizes |
+| Addresses | Teal `#21846c` | `36` / `96` | IP addresses and endpoints |
+| Paths | Amber `#a9652a` | `33` / `93` | files, directories, and sockets |
+
+Use the balanced truecolor palette when `COLORTERM` is `truecolor` or `24bit`.
+Each listed color meets the WCAG 2.2 AA contrast minimum of 4.5:1 against black
+and white. Tests check every truecolor role against both backgrounds. Use the
+16-color palette when truecolor is not available. If the final `COLORFGBG`
+index is `7` or `15`, use normal ANSI colors for a light background. Use bright
+ANSI colors for a standard dark background or when the background is unknown.
+ANSI RGB values come from the terminal theme, so their contrast can vary. Color
+is an accent; state words and values remain readable without it. Do not use
+color when the output is not a terminal, `TERM=dumb`, the locale is not UTF-8,
+or `NO_COLOR` is non-empty. CI uses the 16-color palette but turns off truecolor,
+progress, and OSC 8 links.
 
 `NO_COLOR` is an established convention for disabling ANSI color. `FORCE_COLOR`
 is a separate, informal convention that can force color in pipes. This CLI does
@@ -53,9 +71,10 @@ remain the fallback when that capability is absent.
 Check the output stream that receives the message. A TTY check decides whether
 the stream is interactive. Treat a missing or empty `TERM`, or `TERM=dumb`, as
 plain output. Use `LC_ALL`, then `LC_CTYPE`, then `LANG` to decide whether the
-effective locale declares UTF-8. Use `COLORTERM` only to choose truecolor. CI
-disables progress, OSC 8 links, and truecolor. It keeps the approved Unicode
-symbols and 16-color state accents.
+effective locale declares UTF-8. Use `COLORTERM` to choose truecolor. Use
+`COLORFGBG` only when it names a standard light or dark background for the
+16-color palette. CI disables progress, OSC 8 links, and truecolor. It keeps
+the approved Unicode symbols and 16-color role accents.
 
 OSC 8 has no standard capability query. Use a conservative environment check:
 known `TERM_PROGRAM` values, known Kitty, Ghostty, and WezTerm `TERM` values,
@@ -88,17 +107,19 @@ next action when one is available.
 
 - Keep one shared symbol table and one shared ASCII fallback for all commands.
 - Use the approved five symbols and the `->` fallback for next actions.
-- Use a short Braille spinner on terminal stderr for long steps. Keep it off in
-  pipes, CI, non-UTF-8 locales, and with non-empty `NO_COLOR`.
+- Use one arrow-led line with cycling dots on terminal stderr for long steps.
+  Keep animation off in pipes, CI, non-UTF-8 locales, and with non-empty
+  `NO_COLOR`. Show one static ASCII line when those fallback modes disable
+  animation, except in CI.
 - Add OSC 8 links to visible HTTP and HTTPS URLs only when the terminal check
   identifies support. Keep the full URL visible in every mode.
 - Use truecolor accents when `COLORTERM` advertises them. Fall back to the same
-  semantic 16-color values on terminals without truecolor.
+  semantic role colors on terminals without truecolor.
 - Remove bullet markers from next actions and elevation prompts.
 - Disable state symbols, Unicode frames, and ANSI color for pipes, dumb or
   missing terminal metadata, non-UTF-8 locales, and non-empty `NO_COLOR`.
-- Keep the existing bordered, width-aware tables and the current semantic
-  colors.
+- Use the role-color table for state words, names, sizes, addresses, and paths.
+- Check the truecolor accents against light and dark terminal backgrounds.
 - Keep `--json` byte-for-byte compatible at the schema and field level.
 - Keep errors in plain language and include a concrete next action when it is
   known.
@@ -124,8 +145,9 @@ conservative environment check and keeps each full URL visible.
 The Cargo Book separates terminal controls for color, Unicode, hyperlinks, and
 progress. The GitHub CLI documents human output and formatted fields for
 scripts. The `uv` CLI documents automatic color and a way to disable progress.
-These examples support keeping human output readable and making optional
-behavior explicit.
+WCAG 2.2 describes the 4.5:1 contrast target for normal text; the truecolor
+palette uses that target against black and white backgrounds. These examples
+support keeping human output readable and making optional behavior explicit.
 
 - [Command Line Interface Guidelines](https://clig.dev/)
 - [NO_COLOR convention](https://no-color.org/)
@@ -135,6 +157,7 @@ behavior explicit.
 - [OSC 8 terminal hyperlink notes](https://iterm2.com/feature-reporting/Hyperlinks_in_Terminal_Emulators.html)
 - [OSC 8 support detection convention](https://github.com/zkat/supports-hyperlinks)
 - [Terminal truecolor conventions](https://github.com/termstandard/colors)
+- [WCAG 2.2 contrast minimum](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html)
 - [GitHub CLI formatting](https://cli.github.com/manual/gh_help_formatting)
 - [GitHub CLI configuration](https://cli.github.com/manual/gh_config)
 - [uv CLI reference](https://docs.astral.sh/uv/reference/cli/)

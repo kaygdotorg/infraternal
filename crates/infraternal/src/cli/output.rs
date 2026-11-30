@@ -341,7 +341,7 @@ pub fn interrupted_notice(command: &str) -> Vec<u8> {
 pub struct RenderOptions {
     /// Whether the destination supports Unicode terminal glyphs.
     pub terminal: bool,
-    /// The color depth allowed for semantic state marks.
+    /// The color depth allowed for state words and semantic value roles.
     pub color: present::ColorDepth,
     /// Whether visible HTTP URLs can use OSC 8 links.
     pub hyperlinks: bool,
@@ -387,7 +387,7 @@ pub struct Progress {
 }
 
 impl Progress {
-    /// Start the shared spinner after a short step has had time to finish.
+    /// Start the shared dot line after a short step has had time to finish.
     #[must_use]
     pub fn start(
         label: impl Into<String>,
@@ -395,13 +395,17 @@ impl Progress {
         tone: present::Tone,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let label = label.into();
         if !style.progress {
+            if style.progress_hint {
+                eprintln!("{}", static_progress_line(&label));
+            }
             return Self { stop, worker: None };
         }
         let displayed = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let thread_displayed = Arc::clone(&displayed);
-        let label = label.into();
+        let fallback_label = label.clone();
         let worker = thread::Builder::new()
             .name("cli-progress".to_owned())
             .spawn(move || {
@@ -413,15 +417,13 @@ impl Progress {
                         break;
                     }
                     thread_displayed.store(true, Ordering::Release);
-                    let mark = present::spinner_frame(frame);
-                    let color =
-                        present::color_prefix(tone, style.color == present::ColorDepth::Truecolor);
                     let mut stderr = io::stderr().lock();
-                    let _ = write!(stderr, "\r\u{1b}[2K{color}{mark}\u{1b}[0m {label}");
+                    let line = progress_line(&label, frame, style, tone);
+                    let _ = write!(stderr, "\r\u{1b}[2K{line}");
                     let _ = stderr.flush();
                     drop(stderr);
                     frame += 1;
-                    thread::park_timeout(Duration::from_millis(100));
+                    thread::park_timeout(Duration::from_millis(250));
                 }
                 if thread_displayed.load(Ordering::Acquire) {
                     let mut stderr = io::stderr().lock();
@@ -430,12 +432,35 @@ impl Progress {
                 }
             })
             .ok();
+        if worker.is_none() {
+            eprintln!("{}", static_progress_line(&fallback_label));
+        }
         Self { stop, worker }
     }
 }
 
+/// Format one terminal progress frame with the shared arrow, dots, and state color.
+fn progress_line(
+    label: &str,
+    frame: usize,
+    style: present::OutputStyle,
+    tone: present::Tone,
+) -> String {
+    let color = present::tone_color_prefix(tone, style.color);
+    let mark = present::glyph(present::Glyph::Next, style.unicode);
+    format!(
+        "{color}{mark} {label}{}\u{1b}[0m",
+        present::progress_dots(frame)
+    )
+}
+
+/// Format one plain progress line when animation is unavailable.
+fn static_progress_line(label: &str) -> String {
+    format!("-> {label}.")
+}
+
 impl Drop for Progress {
-    /// Stop and join the spinner before the command prints its final result.
+    /// Stop and join the progress writer before the command prints its final result.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
@@ -474,16 +499,16 @@ pub fn render_pretty<T: Serialize>(
     let mark = if options.color != present::ColorDepth::None && !mark.is_empty() {
         format!(
             "{}{mark}\u{1b}[0m",
-            present::color_prefix(
-                result.state.tone(),
-                options.color == present::ColorDepth::Truecolor,
-            )
+            present::tone_color_prefix(result.state.tone(), options.color)
         )
     } else {
         mark.to_owned()
     };
     let indent = if mark.is_empty() { 0 } else { 2 };
     let mut headline_lines = present::wrap(message, width.saturating_sub(indent));
+    for line in &mut headline_lines {
+        *line = present::style_state_words(line, options.color);
+    }
     if !mark.is_empty() {
         headline_lines[0] = format!("{mark} {}", headline_lines[0]);
         for line in headline_lines.iter_mut().skip(1) {
@@ -495,11 +520,12 @@ pub fn render_pretty<T: Serialize>(
 
     if let Some(body) = &result.body {
         if !body.is_empty() {
-            sections.push(if result.frame_body {
+            let body = if result.frame_body {
                 present::panel(body, 0, width, options.terminal)
             } else {
                 body.clone()
-            });
+            };
+            sections.push(present::style_preformatted(&body, options.color));
         }
     } else {
         let data = serde_json::to_value(&result.data)?;
@@ -507,7 +533,12 @@ pub fn render_pretty<T: Serialize>(
     }
 
     if let Some(details) = &result.details {
-        sections.push(present::pairs(&[("Details", details.clone())], 0, width));
+        sections.push(present::styled_pairs(
+            &[("Details", details.clone())],
+            0,
+            width,
+            options.color,
+        ));
     }
     let next = result.text_next.as_ref().unwrap_or(&result.next);
     if !next.is_empty() {
@@ -521,7 +552,8 @@ pub fn render_pretty<T: Serialize>(
                 }
             })
             .collect();
-        sections.push(present::next_steps(&items, 0, width, options.terminal));
+        let next = present::next_steps(&items, 0, width, options.terminal);
+        sections.push(present::style_state_words(&next, options.color));
     }
     let output = sections
         .iter()
@@ -539,7 +571,12 @@ fn render_data(data: &serde_json::Value, options: RenderOptions) -> Vec<String> 
         return if is_empty_value(data) {
             Vec::new()
         } else {
-            vec![present::wrap(&scalar_text(data), width).join("\n") + "\n"]
+            vec![
+                present::style_state_words(
+                    &present::wrap(&scalar_text(data), width).join("\n"),
+                    options.color,
+                ) + "\n",
+            ]
         };
     };
     let mut sections = Vec::new();
@@ -553,7 +590,7 @@ fn render_data(data: &serde_json::Value, options: RenderOptions) -> Vec<String> 
             .iter()
             .map(|(label, value)| (label.as_str(), value.clone()))
             .collect();
-        sections.push(present::pairs(&rows, 0, width));
+        sections.push(present::styled_pairs(&rows, 0, width, options.color));
     }
     let structured: Vec<_> = fields
         .iter()
@@ -572,12 +609,13 @@ fn render_data(data: &serde_json::Value, options: RenderOptions) -> Vec<String> 
             if let Some((header, rows)) = object_rows(items) {
                 let labels: Vec<String> = header.iter().map(|key| humanize(key)).collect();
                 let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-                block.push_str(&present::terminal_table(
+                block.push_str(&present::styled_terminal_table(
                     &labels,
                     &rows,
                     indent,
                     width,
                     options.terminal,
+                    options.color,
                 ));
             } else {
                 let items: Vec<String> = items
@@ -585,12 +623,8 @@ fn render_data(data: &serde_json::Value, options: RenderOptions) -> Vec<String> 
                     .filter(|item| !is_empty_value(item))
                     .map(scalar_text)
                     .collect();
-                block.push_str(&present::next_steps(
-                    &items,
-                    indent,
-                    width,
-                    options.terminal,
-                ));
+                let next = present::next_steps(&items, indent, width, options.terminal);
+                block.push_str(&present::style_state_words(&next, options.color));
             }
         } else if let Some(nested) = value.as_object() {
             let rows: Vec<(String, String)> = nested
@@ -602,7 +636,7 @@ fn render_data(data: &serde_json::Value, options: RenderOptions) -> Vec<String> 
                 .iter()
                 .map(|(label, value)| (label.as_str(), value.clone()))
                 .collect();
-            block.push_str(&present::pairs(&rows, indent, width));
+            block.push_str(&present::styled_pairs(&rows, indent, width, options.color));
         }
         sections.push(block);
     }
@@ -795,7 +829,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CommandResult, CommandState, Exit, RenderOptions, emit_to, render_json, render_pretty,
+        CommandResult, CommandState, Exit, RenderOptions, emit_to, progress_line, render_json,
+        render_pretty, static_progress_line,
     };
 
     /// Plain output used by pipe and fallback snapshots.
@@ -859,11 +894,12 @@ mod tests {
         .expect("render status");
         assert!(
             output.starts_with(
-                "\u{1b}[32m✓\u{1b}[0m This sentence is deliberately long enough to wrap\n  across"
+                "\u{1b}[92m✓\u{1b}[0m This sentence is deliberately long enough to wrap\n  across"
             ),
             "{output:?}"
         );
-        assert!(output.contains("│ server  running │"), "{output:?}");
+        assert!(output.contains("\u{1b}[94mserver\u{1b}[0m"), "{output:?}");
+        assert!(output.contains("\u{1b}[92mrunning\u{1b}[0m"), "{output:?}");
         // NO_COLOR uses the approved ASCII fallback and keeps the state word.
         let unstyled = render_pretty(
             &result,
@@ -915,6 +951,48 @@ mod tests {
         );
     }
 
+    /// A long wait uses the approved three-step dot cycle.
+    #[test]
+    fn waiting_progress_cycles_one_two_and_three_dots() {
+        assert_eq!(present::progress_dots(0), ".");
+        assert_eq!(present::progress_dots(1), "..");
+        assert_eq!(present::progress_dots(2), "...");
+        assert_eq!(present::progress_dots(3), ".");
+        assert_eq!(
+            static_progress_line("Waiting for approval"),
+            "-> Waiting for approval."
+        );
+        let style = present::OutputStyle {
+            unicode: true,
+            color: present::ColorDepth::Ansi16,
+            hyperlinks: false,
+            progress: true,
+            progress_hint: false,
+        };
+        assert_eq!(
+            progress_line("Waiting for approval", 2, style, present::Tone::Attention),
+            "\u{1b}[93m→ Waiting for approval...\u{1b}[0m"
+        );
+        if std::env::var_os("J1436_PRINT_ROLE_TRANSCRIPT").is_some() {
+            println!("=== TTY progress frames ===");
+            for frame in 0..3 {
+                println!(
+                    "{}",
+                    progress_line(
+                        "Waiting for approval",
+                        frame,
+                        style,
+                        present::Tone::Attention
+                    )
+                );
+            }
+            println!(
+                "=== Pipe progress ===\n{}",
+                static_progress_line("Waiting for approval")
+            );
+        }
+    }
+
     /// A capable terminal gets OSC 8 links and truecolor without changing visible text.
     #[test]
     fn terminal_output_links_urls_and_uses_truecolor_accents() {
@@ -935,7 +1013,7 @@ mod tests {
         )
         .expect("render linked result");
         assert!(
-            output.starts_with("\u{1b}[38;2;74;222;128m✓\u{1b}[0m"),
+            output.starts_with("\u{1b}[38;2;34;136;42m✓\u{1b}[0m"),
             "{output:?}"
         );
         assert!(
@@ -947,6 +1025,247 @@ mod tests {
         assert!(output.contains("Open "));
         assert!(output.contains("https://test.ssh.kayg.org/join"));
         assert!(output.contains(" to continue."));
+    }
+
+    /// A terminal colors state words and values by role while text mode keeps every value plain.
+    #[test]
+    fn terminal_output_colors_state_and_role_values() {
+        let result = CommandResult::new(
+            "status",
+            CommandState::Ready,
+            "This node is connected.",
+            json!({
+                "name": "mesh0",
+                "size": "1.5 MB",
+                "address": "100.64.0.2",
+                "path": "/var/lib/infraternal",
+                "state": "running",
+                "state_stopped": "stopped",
+                "state_waiting": "waiting",
+                "state_failed": "failed"
+            }),
+        );
+        let colored = render_pretty(
+            &result,
+            RenderOptions {
+                terminal: true,
+                color: present::ColorDepth::Ansi16,
+                hyperlinks: false,
+                width: 100,
+            },
+        )
+        .expect("render colored status");
+        assert!(
+            colored.contains("\u{1b}[92mconnected\u{1b}[0m"),
+            "{colored:?}"
+        );
+        assert!(
+            colored.contains("\u{1b}[92mrunning\u{1b}[0m"),
+            "{colored:?}"
+        );
+        assert!(
+            colored.contains("\u{1b}[96mstopped\u{1b}[0m"),
+            "{colored:?}"
+        );
+        assert!(
+            colored.contains("\u{1b}[93mwaiting\u{1b}[0m"),
+            "{colored:?}"
+        );
+        assert!(colored.contains("\u{1b}[91mfailed\u{1b}[0m"), "{colored:?}");
+        assert!(colored.contains("\u{1b}[94mmesh0\u{1b}[0m"), "{colored:?}");
+        assert!(colored.contains("\u{1b}[95m1.5 MB\u{1b}[0m"), "{colored:?}");
+        assert!(
+            colored.contains("\u{1b}[96m100.64.0.2\u{1b}[0m"),
+            "{colored:?}"
+        );
+        assert!(
+            colored.contains("\u{1b}[93m/var/lib/infraternal\u{1b}[0m"),
+            "{colored:?}"
+        );
+
+        let plain = render_pretty(&result, PLAIN).expect("render plain status");
+        assert!(!plain.contains('\u{1b}'), "{plain:?}");
+        for value in [
+            "connected",
+            "mesh0",
+            "1.5 MB",
+            "100.64.0.2",
+            "/var/lib/infraternal",
+        ] {
+            assert!(plain.contains(value), "missing {value:?} from {plain:?}");
+        }
+        if std::env::var_os("J1436_PRINT_ROLE_TRANSCRIPT").is_some() {
+            let truecolor = render_pretty(
+                &result,
+                RenderOptions {
+                    terminal: true,
+                    color: present::ColorDepth::Truecolor,
+                    hyperlinks: false,
+                    width: 100,
+                },
+            )
+            .expect("render truecolor status");
+            let light = render_pretty(
+                &result,
+                RenderOptions {
+                    terminal: true,
+                    color: present::ColorDepth::Ansi16Light,
+                    hyperlinks: false,
+                    width: 100,
+                },
+            )
+            .expect("render light-terminal status");
+            println!("=== TTY, dark background ===\n{colored}");
+            println!("=== TTY, light background ===\n{light}");
+            println!("=== TTY, truecolor ===\n{truecolor}");
+            println!("=== Pipe ===\n{plain}");
+        }
+    }
+
+    /// A preformatted panel keeps its columns aligned when role colors are added.
+    #[test]
+    fn terminal_output_colors_preformatted_and_table_values() {
+        let body = status().with_body("Name  mesh0\nPath  /var/lib/infraternal\n");
+        let pairs = render_pretty(
+            &body,
+            RenderOptions {
+                terminal: true,
+                color: present::ColorDepth::Truecolor,
+                hyperlinks: false,
+                width: 80,
+            },
+        )
+        .expect("render role-colored rows");
+        assert!(pairs.contains("\u{1b}[38;2;52;117;207mmesh0\u{1b}[0m"));
+        assert!(pairs.contains("\u{1b}[38;2;169;101;42m/var/lib/infraternal\u{1b}[0m"));
+
+        let peers = CommandResult::new(
+            "mesh peers",
+            CommandState::Ready,
+            "The mesh peers are connected.",
+            json!({
+                "peers": [
+                    {"name": "mesh0", "state": "running", "address": "100.64.0.2"},
+                    {"name": "mesh1", "state": "stopped", "address": "100.64.0.3"}
+                ]
+            }),
+        );
+        let table = render_pretty(
+            &peers,
+            RenderOptions {
+                terminal: true,
+                color: present::ColorDepth::Ansi16,
+                hyperlinks: false,
+                width: 100,
+            },
+        )
+        .expect("render role-colored peer table");
+        assert!(table.contains("\u{1b}[94mmesh0\u{1b}[0m"), "{table:?}");
+        assert!(table.contains("\u{1b}[92mrunning\u{1b}[0m"), "{table:?}");
+        assert!(table.contains("\u{1b}[96m100.64.0.2\u{1b}[0m"), "{table:?}");
+    }
+
+    /// Role-colored addresses remain clickable when OSC 8 is available.
+    #[test]
+    fn role_colored_urls_remain_clickable() {
+        assert_eq!(
+            present::style_role_value(
+                "https://mesh.example/",
+                present::ColorRole::Address,
+                present::ColorDepth::Truecolor
+            ),
+            "\u{1b}[38;2;33;132;108mhttps://mesh.example/\u{1b}[0m"
+        );
+        let result = CommandResult::new(
+            "status",
+            CommandState::Ready,
+            "The server is connected.",
+            json!({"server": "https://mesh.example/"}),
+        );
+        let output = render_pretty(
+            &result,
+            RenderOptions {
+                terminal: true,
+                color: present::ColorDepth::Truecolor,
+                hyperlinks: true,
+                width: 80,
+            },
+        )
+        .expect("render linked server address");
+        assert!(output.contains("\u{1b}[38;2;33;132;108mhttps://mesh.example/\u{1b}[0m"));
+        assert!(output.contains(
+            "\u{1b}]8;;https://mesh.example/\u{1b}\\\u{1b}[38;2;33;132;108mhttps://mesh.example/\u{1b}[0m\u{1b}]8;;\u{1b}\\"
+        ));
+    }
+
+    /// Truecolor accents keep readable contrast on both light and dark terminals.
+    #[test]
+    fn truecolor_role_palette_contrasts_on_black_and_white() {
+        let result = CommandResult::new(
+            "status",
+            CommandState::Ready,
+            "This node is connected.",
+            json!({
+                "name": "mesh0",
+                "size": "1.5 MB",
+                "address": "100.64.0.2",
+                "path": "/var/lib/infraternal",
+                "state": "running",
+                "state_stopped": "stopped",
+                "state_waiting": "waiting",
+                "state_failed": "failed"
+            }),
+        );
+        let output = render_pretty(
+            &result,
+            RenderOptions {
+                terminal: true,
+                color: present::ColorDepth::Truecolor,
+                hyperlinks: false,
+                width: 100,
+            },
+        )
+        .expect("render truecolor status");
+        let palette = [
+            ([34, 136, 42], "running"),
+            ([35, 130, 138], "stopped"),
+            ([137, 116, 34], "waiting"),
+            ([218, 54, 54], "failed"),
+            ([52, 117, 207], "mesh0"),
+            ([181, 56, 222], "1.5 MB"),
+            ([33, 132, 108], "100.64.0.2"),
+            ([169, 101, 42], "/var/lib/infraternal"),
+        ];
+        for (rgb, text) in palette {
+            let escape = format!(
+                "\u{1b}[38;2;{};{};{}m{text}\u{1b}[0m",
+                rgb[0], rgb[1], rgb[2]
+            );
+            assert!(
+                output.contains(&escape),
+                "missing {escape:?} from {output:?}"
+            );
+            let luminance = relative_luminance(rgb);
+            let black = (luminance + 0.05) / 0.05;
+            let white = 1.05 / (luminance + 0.05);
+            assert!(
+                black >= 4.5 && white >= 4.5,
+                "{rgb:?}: {black:.2}/{white:.2}"
+            );
+        }
+    }
+
+    /// Calculate relative luminance for the WCAG contrast checks above.
+    fn relative_luminance(rgb: [u8; 3]) -> f64 {
+        let linear = rgb.map(|value| {
+            let channel = f64::from(value) / 255.0;
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722
     }
 
     /// A refusal includes its reason and a way to recover.

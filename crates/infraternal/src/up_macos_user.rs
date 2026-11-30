@@ -464,14 +464,13 @@ async fn wait_for_local_network(state: &Path) -> Option<LocalNetwork> {
     let steps = vec![
         "Click Allow in the macOS Local Network prompt to connect directly to nearby mesh machines."
             .to_owned(),
-        format!("Waiting up to {} seconds.", LOCAL_NETWORK_WAIT.as_secs()),
     ];
     eprint!(
         "\n{}",
         infraternal_plugin_api::present::next_steps(&steps, 0, 80, style.unicode)
     );
     let progress = Progress::start(
-        "Waiting for Local Network access",
+        format!("Waiting up to {} seconds", LOCAL_NETWORK_WAIT.as_secs()),
         style,
         infraternal_plugin_api::present::Tone::Attention,
     );
@@ -1108,7 +1107,7 @@ async fn enroll_and_start(
         let link = join_approval_link(server, &approval.user_code);
         print_approval(json_output, &short_key, &approval.user_code, &link)?;
         let progress = Progress::start(
-            "Waiting for device approval",
+            "Waiting for approval",
             infraternal_plugin_api::present::OutputStyle::detect(io::stderr().is_terminal()),
             infraternal_plugin_api::present::Tone::Attention,
         );

@@ -524,7 +524,7 @@ pub(crate) async fn run(
         let link = join_approval_link(&server, &approval.user_code);
         print_approval(json_output, &short_key, &approval.user_code, &link)?;
         let progress = Progress::start(
-            "Waiting for device approval",
+            "Waiting for approval",
             infraternal_plugin_api::present::OutputStyle::detect(io::stderr().is_terminal()),
             infraternal_plugin_api::present::Tone::Attention,
         );
@@ -1012,15 +1012,10 @@ fn print_approval(
     } else {
         String::new()
     };
-    let link = present::hyperlink_urls(link, options.hyperlinks);
-    let waiting = present::next_steps(
-        &["Waiting for approval".to_owned()],
-        0,
-        options.usable_width(),
-        options.terminal,
-    );
+    let link = present::style_role_value(link, present::ColorRole::Address, options.color);
+    let link = present::hyperlink_urls(&link, options.hyperlinks);
     let out = format!(
-        "Open this link to approve the machine with your passkey.\n{link}\n\n{codes}\n{qr}\n{waiting}"
+        "Open this link to approve the machine with your passkey.\n{link}\n\n{codes}\n{qr}\n\n"
     );
     let write = |stream: &mut dyn Write| {
         stream
