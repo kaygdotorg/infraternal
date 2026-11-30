@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# Role: sign, notarize and staple a staged macOS build, and nothing else [D321, #580].
+#
+#   scripts/release/macos-sign-staged STAGE_DIRECTORY OUTPUT_DIRECTORY < credentials.json
+#
+# STAGE_DIRECTORY is what `scripts/macos-release OUTPUT --stage --app-dmg` wrote:
+# `components/` (infraternal, infraternal-desktop-helper, InfraternalCaptureHelper.app),
+# `image/Infraternal.app` and `BUILD` (version, short commit). This script builds nothing
+# and runs no downloaded tool: only Apple's security, codesign, notarytool, stapler,
+# hdiutil, spctl, ditto and shasum.
+#
+# Credentials come only from stdin, one JSON object:
+#   {"p12_b64": "...", "p12_pass": "...",
+#    "notary_key_b64": "...", "notary_key_id": "...", "notary_issuer_id": "..."}
+# The certificate goes into a temporary keychain made for this run; the p12 and the
+# notary key are mode-0600 files in a private folder, and both are deleted, with the
+# keychain, however the script ends. No other keychain is opened or changed. Nothing
+# secret is printed or placed in another program's arguments, and the signer's name and
+# team identifier are kept out of the output.
+set -euo pipefail
+umask 077
+
+[[ $# -eq 2 && "$1" = /* && "$2" = /* && "$2" != / ]] || {
+    printf 'usage: scripts/release/macos-sign-staged /absolute/stage /absolute/output < credentials.json\n' >&2
+    exit 2
+}
+stage="${1%/}"
+output="${2%/}"
+[[ "$(uname -s)-$(uname -m)" = Darwin-arm64 ]] || { printf 'sign on an arm64 Mac\n' >&2; exit 2; }
+[[ ! -e "$output" && ! -L "$output" ]] || { printf 'the output already exists\n' >&2; exit 1; }
+components="$stage/components"
+app="$stage/image/Infraternal.app"
+for piece in "$components/infraternal" "$components/infraternal-desktop-helper" \
+    "$components/InfraternalCaptureHelper.app" "$app" "$stage/BUILD"; do
+    [[ -e "$piece" ]] || { printf 'the stage lacks %s\n' "${piece#"$stage"/}" >&2; exit 1; }
+done
+{ read -r version; read -r commit; } <"$stage/BUILD"
+[[ "$version" =~ ^[0-9A-Za-z.+-]+$ && "$commit" =~ ^[0-9a-f]{7,40}$ ]] || { printf 'bad BUILD file\n' >&2; exit 1; }
+unset DEVELOPER_DIR TOOLCHAINS SDKROOT
+
+# One Mac build or signing run at a time, as scripts/macos-release does.
+if [[ -z "${INFRATERNAL_MAC_LOCK_HELD:-}" ]]; then
+    exec /usr/bin/env INFRATERNAL_MAC_LOCK_HELD=1 \
+        /usr/bin/lockf -k -t 1800 /tmp/mac-bench.lock "$0" "$stage" "$output"
+fi
+
+secrets="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-sign.XXXXXX")"
+work="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-sign-work.XXXXXX")"
+keychain="$HOME/Library/Keychains/infraternal-signing-staged-$$.keychain-db"
+original_search_list=()
+search_list_changed=0
+cleanup() {
+    result=$?
+    trap - EXIT
+    if [[ "$search_list_changed" -eq 1 ]]; then
+        /usr/bin/security list-keychains -d user -s "${original_search_list[@]}" >/dev/null 2>&1 || true
+    fi
+    if [[ -e "$keychain" ]]; then
+        /usr/bin/security delete-keychain "$keychain" >/dev/null 2>&1 || true
+        rm -f -- "$keychain" || true
+    fi
+    rm -rf -- "$secrets" "$work" || true
+    exit "$result"
+}
+trap cleanup EXIT
+
+# Read the credentials, make the keychain and import the certificate. Passwords reach
+# `security` only on its standard input.
+identity="$(/usr/bin/python3 -I -c '
+import base64, json, os, re, secrets, subprocess, sys
+keychain, folder = sys.argv[1], sys.argv[2]
+data = json.load(sys.stdin)
+def private(name, content):
+    path = os.path.join(folder, name)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, content)
+    finally:
+        os.close(fd)
+    return path
+def security(commands):
+    subprocess.run(["/usr/bin/security", "-i"], input=commands, text=True, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+word = secrets.token_hex(24)
+p12 = private("cert.p12", base64.b64decode(data["p12_b64"]))
+private("notary.p8", base64.b64decode(data["notary_key_b64"]))
+private("notary.ids", (data["notary_key_id"] + "\n" + data["notary_issuer_id"] + "\n").encode("ascii"))
+password = data["p12_pass"]
+if any(c in password for c in "\r\n \"\x27"):
+    sys.exit("the certificate password has a character `security -i` cannot take")
+security(f"create-keychain -p {word} {keychain}\n"
+         f"unlock-keychain -p {word} {keychain}\n"
+         f"set-keychain-settings -t 7200 {keychain}\n")
+security(f"import {p12} -k {keychain} -P {password} -T /usr/bin/codesign\n"
+         f"set-key-partition-list -S apple-tool:,apple:,codesign: -s -k {word} {keychain}\n")
+os.unlink(p12)
+found = subprocess.run(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning", keychain],
+                       text=True, capture_output=True).stdout
+ids = re.findall(r"^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+\"Developer ID Application:", found, re.MULTILINE)
+if len(ids) != 1:
+    sys.exit(f"expected one Developer ID Application identity, found {len(ids)}")
+print(ids[0])
+' "$keychain" "$secrets")"
+
+while IFS= read -r entry; do
+    entry="${entry#*\"}"
+    original_search_list+=("${entry%\"*}")
+done < <(/usr/bin/security list-keychains -d user)
+/usr/bin/security list-keychains -d user -s "$keychain" ${original_search_list[@]+"${original_search_list[@]}"}
+search_list_changed=1
+{ read -r key_id; read -r issuer_id; } <"$secrets/notary.ids"
+notary=(--key "$secrets/notary.p8" --key-id "$key_id" --issuer "$issuer_id")
+/usr/bin/xcrun notarytool history "${notary[@]}" >/dev/null 2>&1 || {
+    printf 'notarytool credential check failed\n' >&2
+    exit 1
+}
+
+# Apple's tools can name signing identifiers in their messages: keep their output in a
+# private file and name only the failed step.
+apple() {
+    local step="$1"
+    shift
+    "$@" >"$work/apple-diagnostic" 2>&1 || { printf 'failed: %s\n' "$step" >&2; exit 1; }
+}
+# Sign with the hardened runtime and no entitlements.
+sign() {
+    apple "sign ${1##*/}" /usr/bin/codesign --force --options runtime --timestamp \
+        --keychain "$keychain" --sign "$identity" "$1"
+    apple "verify ${1##*/}" /usr/bin/codesign --verify --strict "$1"
+}
+# Have Apple accept one archive or image.
+notarize() {
+    /usr/bin/xcrun notarytool submit "$1" "${notary[@]}" --wait --output-format json \
+        >"$work/notary.json" 2>"$work/apple-diagnostic" || { printf 'could not notarize\n' >&2; exit 1; }
+    status="$(/usr/bin/python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("status", ""))' "$work/notary.json")"
+    [[ "$status" = Accepted ]] || { printf 'notarization was not accepted (%s)\n' "${status:-unknown}" >&2; exit 1; }
+    printf 'notarytool status: %s\n' "$status"
+}
+# The team that signed `$1`, never printed.
+team_of() { /usr/bin/codesign -dv --verbose=4 "$1" 2>&1 | /usr/bin/sed -n 's/^TeamIdentifier=//p'; }
+# Verify `$2` against the designated requirement for identifier `$1`.
+require() {
+    apple "requirement of ${2##*/}" /usr/bin/codesign --verify --strict \
+        -R "=identifier \"$1\" and anchor apple generic and certificate leaf[subject.OU] = \"$team\"" "$2"
+}
+
+# The command set.
+release="$work/infraternal-macos-arm64-${version}-${commit}"
+/usr/bin/ditto "$components" "$release"
+ln -sf infraternal "$release/infra"
+sign "$release/infraternal"
+sign "$release/infraternal-desktop-helper"
+sign "$release/InfraternalCaptureHelper.app"
+team="$(team_of "$release/infraternal")"
+[[ -n "$team" && "$team" != "not set" ]] || { printf 'no team identifier\n' >&2; exit 1; }
+[[ "$(team_of "$release/infraternal-desktop-helper")" = "$team" &&
+    "$(team_of "$release/InfraternalCaptureHelper.app")" = "$team" ]] || { printf 'team mismatch\n' >&2; exit 1; }
+require infraternal-desktop-helper "$release/infraternal-desktop-helper"
+require com.infraternal.desktop.helper "$release/InfraternalCaptureHelper.app"
+if /usr/bin/grep -a -q -F 'INFRATERNAL CAPTURE APP TEST BUILD' \
+    "$release/InfraternalCaptureHelper.app/Contents/MacOS/InfraternalCaptureHelper"; then
+    printf 'the capture app has its test modes; not a release\n' >&2
+    exit 1
+fi
+/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$release" "$work/submission.zip"
+notarize "$work/submission.zip"
+apple "staple capture app" /usr/bin/xcrun stapler staple "$release/InfraternalCaptureHelper.app"
+(cd "$release" && /usr/bin/shasum -a 256 infraternal infraternal-desktop-helper \
+    InfraternalCaptureHelper.app/Contents/MacOS/InfraternalCaptureHelper >SHA256SUMS)
+mkdir "$work/result"
+zip="infraternal-macos-arm64-${version}-${commit}.zip"
+/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$release" "$work/result/$zip"
+
+# The app carries the signed command set, then is signed, notarized and stapled.
+image="$work/image"
+mkdir "$image"
+chmod 0755 "$image"
+/usr/bin/ditto "$app" "$image/Infraternal.app"
+app="$image/Infraternal.app"
+for piece in infraternal infraternal-desktop-helper InfraternalCaptureHelper.app; do
+    rm -rf -- "$app/Contents/Helpers/$piece"
+    /usr/bin/ditto "$release/$piece" "$app/Contents/Helpers/$piece"
+done
+chmod -R u+rwX,go+rX,go-w "$app"
+sign "$app"
+apple "verify app" /usr/bin/codesign --verify --deep --strict "$app"
+[[ "$(team_of "$app")" = "$team" ]] || { printf 'team mismatch in the app\n' >&2; exit 1; }
+require kayg.infraternal "$app/Contents/Helpers/infraternal"
+/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$work/app.zip"
+notarize "$work/app.zip"
+apple "staple app" /usr/bin/xcrun stapler staple "$app"
+ln -s /Applications "$image/Applications"
+
+dmg="Infraternal-${version}-${commit}-arm64.dmg"
+for attempt in 1 2 3; do
+    if /usr/bin/hdiutil create -quiet -volname Infraternal -srcfolder "$image" -fs HFS+ -format UDZO \
+        "$work/result/$dmg"; then
+        break
+    fi
+    [[ "$attempt" -lt 3 ]] || { printf 'the disk image could not be created\n' >&2; exit 1; }
+    rm -f -- "$work/result/$dmg"
+    sleep 15
+done
+apple "sign disk image" /usr/bin/codesign --force --timestamp --keychain "$keychain" \
+    --sign "$identity" "$work/result/$dmg"
+notarize "$work/result/$dmg"
+apple "staple disk image" /usr/bin/xcrun stapler staple "$work/result/$dmg"
+apple "validate app ticket" /usr/bin/xcrun stapler validate "$app"
+apple "validate image ticket" /usr/bin/xcrun stapler validate "$work/result/$dmg"
+apple "Gatekeeper app" /usr/sbin/spctl -a -t exec -vv "$app"
+apple "Gatekeeper image" /usr/sbin/spctl -a -t open --context context:primary-signature \
+    -vv "$work/result/$dmg"
+printf 'Gatekeeper accepts the app and the disk image\n'
+
+(cd "$work/result" && /usr/bin/shasum -a 256 "$zip" "$dmg" >SHA256SUMS)
+chmod 0644 "$work/result/"*
+mkdir -p "$(dirname "$output")"
+mv "$work/result" "$output"
+chmod 0755 "$output"
+printf 'Release asset: %s/%s\n' "$output" "$zip" "$output" "$dmg"
+printf 'SHA256SUMS:\n'
+/bin/cat "$output/SHA256SUMS"
