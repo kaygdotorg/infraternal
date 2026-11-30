@@ -1408,15 +1408,17 @@ async fn people_cli_browser_approval_reports_taken_name() {
         .bind(hash(&key)).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
         .execute(&f.auth.pool).await.unwrap();
     let send = |path: &str, body: Value| {
-        router.clone().oneshot(
-            Request::post(path)
+        let request = Request::post(path).header("content-type", "application/json");
+        let request = if path == "/auth/people-command-start" {
+            request.header("authorization", format!("Bearer {key}"))
+        } else {
+            request
                 .header("origin", ORIGIN)
-                .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {key}"))
                 .header("cookie", format!("__Host-infraternal={}", f.session))
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        };
+        router
+            .clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
     };
     let started = send(
         "/auth/people-command-start",
