@@ -363,8 +363,8 @@ test.describe("title first in a narrow half (TASTE, D212)", () => {
     expect(m.visible, "no action button shows in the header").toEqual([]);
     // The pill stops short of the lock at the frame's centre (TASTE: window chrome), so a 224 px half keeps room for the title:
     // four characters of the host, where five actions left it one. The pill carries a 14 px connection icon since #212 (owner,
-    // 2026-11-01: "connection states is approved"), which took about 9 px of the 43 the title had; measured 34.3 px at a UI size
-    // of 0.99 and 39.1 px at 1.1, so the room is 34 px at the standard size and grows with the UI (#283).
+    // 2026-11-01: "connection states is approved"), which took about 9 px of the 43 the title had; it measured 34.3 px at the old
+    // 90 % size (0.99 of 16 px) and 39.1 px at the old 100 % size (1.1 of 16 px). The new default is 1.0, so the title keeps 34 px.
     expect(m.titleW, "the title keeps room for the host").toBeGreaterThanOrEqual(Math.floor(34 * (await uiFactor(page))));
     await half.locator(".ui-window-more").evaluate((b) => (b as HTMLElement).click());
     await expect(page.locator(".ui-window-menu .ui-window-menu-item")).toHaveCount(4, { timeout: 5000 });

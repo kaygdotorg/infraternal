@@ -197,9 +197,9 @@ export function startThemes(core: CoreScreen, options: StartThemesOptions = {}):
   // on the test double pins the colours. Anything else follows this device's light or dark setting.
   const urlTheme = query.get("theme") !== null;
   let themeChosen = Boolean(legacy?.theme && Object.hasOwn(THEMES, legacy.theme)) || cachedThemeChosen(cachedLook);
-  const restoredCache = restore(cache);
+  const restoredCache = restore(cachedLook ?? cache);
   const startFollowing = !themeChosen && !urlTheme && restoredCache !== undefined;
-  const store = createThemeStore({ colors: now.theme, font: now.font, uiSize }, startFollowing ? withSystemColors(restoredCache) : cache);
+  const store = createThemeStore({ colors: now.theme, font: now.font, uiSize }, startFollowing ? withSystemColors(restoredCache) : cachedLook ?? cache);
   legacyThemePatch(store, legacy, cachedLook);
   shared = store;
 
