@@ -106,7 +106,7 @@ mod tests {
         assert!(packet_too_big(&original, 1260).is_none());
     }
 
-    /// Advertise the measured budget and keep the ICMPv6 packet within 1280 bytes.
+    /// Advertise the measured budget and keep the `ICMPv6` packet within 1280 bytes.
     #[test]
     fn oversized_ipv6_udp_gets_packet_too_big() {
         let mut original = vec![0_u8; 1280];
