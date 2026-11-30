@@ -657,7 +657,9 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     }
   };
 
-  const selectPaletteOption = (nextIndex: number): void => {
+  /** Moves the active descendant. Keyboard travel paints at once even with a pointer resting over the list. */
+  const selectPaletteOption = (nextIndex: number, keyboard = true): void => {
+    paletteResults.toggleAttribute("data-keyboard-tint", keyboard);
     if (!visibleOptions.length) return;
     const boundedIndex = Math.max(0, Math.min(visibleOptions.length - 1, nextIndex));
     const previousOption = visibleOptions[selected];
@@ -1044,7 +1046,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     if (!(target instanceof Element)) return;
     const result = target.closest<HTMLButtonElement>(".result");
     const index = result ? visibleOptions.indexOf(result) : -1;
-    if (index >= 0 && index !== selected) selectPaletteOption(index);
+    if (index >= 0 && (index !== selected || paletteResults.hasAttribute("data-keyboard-tint"))) selectPaletteOption(index, false);
   });
   // Hover intent: the face of a font row is fetched and decoded as soon as the pointer rests on it
   // (the long part of a cold font switch is the fetch and decode, not the apply), so choosing it is warm.
