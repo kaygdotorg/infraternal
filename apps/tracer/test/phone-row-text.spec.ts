@@ -22,7 +22,7 @@ async function openCanvas(page: Page): Promise<void> {
   await page.waitForFunction(() => (window as unknown as { __tracerClusters?: unknown }).__tracerClusters, null, { timeout: 30_000 });
 }
 
-/** The computed font size of the first element matching `selector`, in px at a 16 px root (the unit D372 names sizes in: a desktop root is 17.6 px). */
+/** The computed font size of the first element matching `selector`, in px at a 16 px root (the unit D372 names sizes in: desktop and touch roots start at 16 px). */
 async function fontPx(page: Page, selector: string): Promise<number> {
   const target = page.locator(selector).first();
   await expect(target, `${selector} is on screen`).toBeVisible();

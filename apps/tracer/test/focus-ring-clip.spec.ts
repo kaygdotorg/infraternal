@@ -177,7 +177,7 @@ test("every setup and sign-in focus ring is whole: not clipped, not covered", as
     const top = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
     return { aboveTitle: top(".auth-pane").top - top(".auth-steps").bottom, belowFields: top(".auth-footer").top - top(".auth-pane").bottom };
   });
-  // The gaps are lengths of the interface (rem), so they are 30 and 26 px times the UI's factor (1.1 on a desktop).
+  // The gaps are lengths of the interface (rem), so they are 30 and 26 px times the UI's factor (1 at the desktop default).
   const factor = await uiFactor(page);
   expect(gaps.aboveTitle).toBeCloseTo(30 * factor, 1);
   expect(gaps.belowFields).toBeGreaterThanOrEqual(26 * factor - 0.01);

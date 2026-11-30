@@ -169,6 +169,26 @@ test("a saved list comes back as it was, and Reset still goes to the starting po
   expect(again.themes().find((t) => t.id === "tinted")!.colors).toBe("mocha");
 });
 
+test("old account sizes keep their displayed desktop size once", () => {
+  const old = structuredClone(createThemeStore(basics).snapshot()) as unknown as {
+    uiSizeBase?: number;
+    basics: { uiSize: number };
+    themes: Array<{ uiSize: number }>;
+  };
+  delete old.uiSizeBase;
+  old.basics.uiSize = 90;
+  old.themes[0]!.uiSize = 100;
+  old.themes[1]!.uiSize = 90;
+
+  const migrated = createThemeStore(basics, old);
+  expect(migrated.snapshot().uiSizeBase).toBe(1);
+  expect(migrated.snapshot().basics.uiSize).toBe(100);
+  expect(migrated.themes().map((theme) => theme.uiSize)).toEqual([110, 100, 110]);
+
+  const reopened = createThemeStore(basics, migrated.snapshot());
+  expect(reopened.themes().map((theme) => theme.uiSize)).toEqual([110, 100, 110]);
+});
+
 /** A remote account look supplies both the theme list and the built-in Reset baseline on every device. */
 test("loading an account look replaces device basics and uses them for Reset", () => {
   const accountBasics = { colors: "latte", font: "maple-mono-nf", uiSize: 100 };

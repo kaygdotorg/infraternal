@@ -6,7 +6,7 @@
  *
  *   root font size = 16 px x `--ui-base` x `--ui-scale`         (styles.css)
  *
- * - `--ui-base` is the interface's base size: 1.1 on a desktop (owner, 2026-11-01: "110% should be the new 100% and default"),
+ * - `--ui-base` is the interface's base size: 1 on a desktop (owner, 2026-11-30: the slider's old 90% is the new 100%), and
  *   1 on a touch screen (a phone already has larger text and 44 px rows of its own).
  * - `--ui-scale` is the slider, relative to that base: 100 % is the standard and the default, and then the property is removed.
  * - On signed-in pages, the canvas look owns the account's choice; the small local cache is used only before its document arrives. Auth and isolated
@@ -16,18 +16,25 @@
  * - Code that sets a length in pixels from a constant (a popover's widest width, a window's default width) multiplies it by
  *   `currentUiScale()`: the factor the page shows now, base and slider together.
  *
- * Migration: before the base existed the slider was relative to 16 px and stored under `tracer.ui-size`. It is now stored under
- * `tracer.ui-size.v2`, relative to the base, and an old value keeps the size it showed: 110 % of 16 px is today's 100 %
- * (`migrateLegacy`). Someone who left the old slider at 100 % was on the default, and gets the new default.
+ * A saved size from the old desktop base keeps its displayed size when the base changes: 90% becomes 100%, and 100% becomes
+ * 110%, snapped to the slider's 5% step and range. A small base marker in the account look makes this a one-time change.
+ * `tracer.ui-size.v2` is moved to `.v3` with the same conversion. The earlier `tracer.ui-size` key came before the 1.1 base and
+ * remains a separate migration.
  */
 import { readLocal, writeLocal } from "./local-pref";
 
 export const UI_SIZE = { min: 50, max: 150, step: 5, standard: 100 } as const;
 export const UI_SIZE_EVENT = "tracer:ui-size";
-/** The base a desktop is drawn at (styles.css `--ui-base`), and what the legacy values were relative to being 1. */
-export const UI_BASE = 1.1;
-const KEY = "tracer.ui-size.v2";
+/** The base a desktop is drawn at (styles.css `--ui-base`); touch screens use the same base. */
+export const UI_BASE = 1;
+/** The current local key for a size saved relative to `UI_BASE`. */
+const KEY = "tracer.ui-size.v3";
+/** The local key used when the desktop base was 1.1. */
+const PREVIOUS_BASE_KEY = "tracer.ui-size.v2";
+/** The earlier local key whose sizes were percentages of the 16 px root. */
 const LEGACY_KEY = "tracer.ui-size";
+/** The former desktop base used to preserve displayed pixels during migration. */
+const PREVIOUS_UI_BASE = 1.1;
 
 /** The signed-in canvas supplies and records the account's size without a second local source of truth. */
 export interface UiSizePreference { read(): number; write(percent: number): void }
@@ -43,7 +50,10 @@ export function bindUiSizePreference(preference: UiSizePreference): () => void {
 /** A size snapped to the slider's steps and kept in range. */
 export const clampUiSize = (percent: number): number => Math.min(UI_SIZE.max, Math.max(UI_SIZE.min, Math.round(percent / UI_SIZE.step) * UI_SIZE.step));
 
-/** An old stored size (a percentage of 16 px) as a size relative to the base: the same pixels, to the slider's step. */
+/** A size saved against the old 1.1 base, converted to the new base while keeping its displayed pixels. */
+export const migratePreviousUiBase = (percent: number): number => clampUiSize((percent * PREVIOUS_UI_BASE) / UI_BASE);
+
+/** A pre-base size (a percentage of 16 px) as a size relative to today's base, to the slider's step. */
 export const migrateLegacy = (legacy: number): number => legacy === UI_SIZE.standard ? UI_SIZE.standard : clampUiSize(legacy / UI_BASE);
 
 /** Reads the account size when signed in and falls back to the legacy local value. */
@@ -51,6 +61,13 @@ export function readUiSize(): number {
   if (accountPreference) return accountPreference.read();
   const stored = Number(readLocal(KEY));
   if (readLocal(KEY) !== null && Number.isFinite(stored) && stored > 0) return clampUiSize(stored);
+  const previousBase = Number(readLocal(PREVIOUS_BASE_KEY));
+  if (readLocal(PREVIOUS_BASE_KEY) !== null && Number.isFinite(previousBase) && previousBase > 0) {
+    const size = migratePreviousUiBase(previousBase);
+    writeLocal(KEY, String(size));
+    try { localStorage.removeItem(PREVIOUS_BASE_KEY); } catch { /* storage may be blocked */ }
+    return size;
+  }
   const legacy = Number(readLocal(LEGACY_KEY));
   if (readLocal(LEGACY_KEY) === null || !Number.isFinite(legacy) || legacy <= 0) return UI_SIZE.standard;
   const size = migrateLegacy(legacy);
@@ -69,7 +86,7 @@ function paint(percent: number): void {
 let factor: number | undefined;
 let watching = false;
 /**
- * The factor the page shows now (the root's font size over 16 px: the base and the slider together, 1.1 at the default on a
+ * The factor the page shows now (the root's font size over 16 px: the base and the slider together, 1 at the new default on a
  * desktop). Cached: it only changes with the slider or when the pointer kind flips (a base of 1 on touch).
  */
 export function currentUiScale(): number {
