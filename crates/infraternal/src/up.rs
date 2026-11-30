@@ -70,6 +70,9 @@ const MAX_RESPONSE_BYTES: usize = 8 * 1024;
 const MAX_INVITATION_BYTES: usize = 8 * 1024;
 const MAX_KEY_BYTES: usize = 4 * 1024;
 const MAX_HANDOFF_BYTES: usize = 16 * 1024;
+#[cfg(any(target_os = "macos", test))]
+/// User-mode Mac refresh message shared with a Linux regression test.
+const MACOS_USER_REFRESH_MESSAGE: &str = "this Mac already runs infraternal in user mode with another build; updating its CLI, mesh helper, infraternal-desktop-helper, InfraternalCaptureHelper.app, and infraternal agent to this one.";
 /// Keep the private handoff bounded while supporting a small administrator list.
 const MAX_HOST_FIREWALL_RULES: usize = 32;
 /// Reject oversized rule strings before they reach the root installer.
@@ -1644,9 +1647,9 @@ fn fail(json_output: bool, failure: Failure) -> ExitCode {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        Failure, JoinInvitation, Mode, SUDO_CANDIDATES, ToolError, approval_qr, encode_handoff,
-        install_system_service, invoke_sudo, machine_key_short, map_remote_failure, read_handoff,
-        sudo_command, trusted_program,
+        Failure, JoinInvitation, MACOS_USER_REFRESH_MESSAGE, Mode, SUDO_CANDIDATES, ToolError,
+        approval_qr, encode_handoff, install_system_service, invoke_sudo, machine_key_short,
+        map_remote_failure, read_handoff, sudo_command, trusted_program,
     };
     use crate::cli::output::Exit;
     use std::{
@@ -2191,6 +2194,20 @@ mod tests {
         assert_eq!(Failure::Expired.exit_code(), 3);
         assert_eq!(Failure::Unreachable.exit_code(), 5);
         assert_eq!(Failure::Partial.exit_code(), 6);
+    }
+
+    /// Check that the Mac refresh prompt names each replaced component.
+    #[test]
+    fn macos_user_refresh_message_names_every_replaced_component() {
+        for component in [
+            "CLI",
+            "mesh helper",
+            "infraternal-desktop-helper",
+            "InfraternalCaptureHelper.app",
+            "infraternal agent",
+        ] {
+            assert!(MACOS_USER_REFRESH_MESSAGE.contains(component));
+        }
     }
 
     #[test]

@@ -29,11 +29,15 @@
 //! the install folders, the enrollment and the mesh key keep their paths, so the node keeps its
 //! identity.
 
+/// The macOS app's join, status, repair and cleanup entries (D238, #580).
+#[path = "up_macos_app.rs"]
+pub(crate) mod app;
+
 use super::{
-    Cancellation, Failure, JoinMode, SUDO_CANDIDATES, approval_display_is_terminal,
-    join_approval_link, joined_message, local_hostname, machine_key_short, machine_start_body,
-    map_remote_failure, needs_terminal, print_approval, server_url, start_approval, trusted_tool,
-    wait_for_approval,
+    Cancellation, Failure, JoinMode, MACOS_USER_REFRESH_MESSAGE, SUDO_CANDIDATES,
+    approval_display_is_terminal, join_approval_link, joined_message, local_hostname,
+    machine_key_short, machine_start_body, map_remote_failure, needs_terminal, print_approval,
+    server_url, start_approval, trusted_tool, wait_for_approval,
 };
 use crate::cli::output::{CommandResult, CommandState, Exit, emit};
 use crate::install_check;
@@ -368,10 +372,17 @@ pub(crate) async fn run(
         eprintln!("Could not lock this account for installation: {error}");
         Failure::InstallConflict
     })?;
-    if let Some(outcome) =
-        refresh_existing(&paths, uid, &sudo, &executable, json_output, cancelled).await
+    if let Some(outcome) = refresh_existing(
+        &paths,
+        uid,
+        HelperStep::Sudo(&sudo),
+        &executable,
+        json_output,
+        cancelled,
+    )
+    .await
     {
-        return outcome;
+        return outcome.map(|refreshed| emit(refreshed.result(&paths), json_output, Exit::Ok));
     }
     let helper_existed = preflight(&paths, uid).map_err(|error| {
         eprintln!("{error}");
@@ -395,7 +406,15 @@ pub(crate) async fn run(
         &origin,
         &hostname,
         &executable,
-        json_output,
+        |approval| {
+            print_approval(
+                json_output,
+                approval.machine_key,
+                approval.user_code,
+                approval.link,
+            )
+        },
+        || {},
         cancelled,
     )
     .await?;
@@ -506,20 +525,25 @@ async fn poll_local_network(
 
 /// Bring an existing user-mode install up to this build without changing its enrollment.
 ///
-/// The root-owned mesh helper can speak an older protocol than the user agent, so `up` first
-/// refreshes that helper when needed. A signed release also replaces the CLI, desktop helper,
-/// and capture app as one staged set; the state directory, session socket cache, and login
-/// reservations belong to running user sessions and must remain in place during refresh.
-/// Matching files are detected by bytes rather than version so a repaired helper is copied even
-/// when the protocol version did not change.
+/// The helper is a root-owned copy of the binary from install time, and it refuses an agent
+/// that speaks another protocol version. Without this, an agent update that changed the
+/// protocol broke the mesh and `up` refused to repair it ("already exists"), leaving only
+/// uninstall and re-join. So when this account already has a user-mode install (its receipt
+/// and a helper registered for its uid) and the helper or the installed agent binary differs
+/// from the running binary, `up` refreshes the mesh helper with one `sudo` prompt and replaces
+/// the CLI, `infraternal-desktop-helper`, and `InfraternalCaptureHelper.app` as one staged set.
+/// It then restarts the infraternal agent while keeping the enrollment, state directory, session
+/// socket cache, and login reservations. Comparing bytes instead of version numbers also repairs
+/// a helper when the protocol did not change. When all files already match, `None` lets
+/// [`preflight`] report the existing install.
 async fn refresh_existing(
     paths: &Paths,
     uid: u32,
-    sudo: &Path,
+    helper: HelperStep<'_>,
     executable: &Path,
     json_output: bool,
     cancelled: &Cancellation,
-) -> Option<Result<ExitCode, Failure>> {
+) -> Option<Result<Refreshed, Failure>> {
     if !exists(&paths.receipt()).ok()? || macos_helper::registered_uid().ok()? != Some(uid) {
         return None;
     }
@@ -542,25 +566,17 @@ async fn refresh_existing(
     // "Current" means what `up` would install now: the same bytes, and the type, owner and
     // modes it gives them (#615). A file that lost its execute bit, gained shared write access,
     // or became a symlink is repaired through staging even when its bytes match.
-    let mesh_helper_current = !old_helper
-        && install_check::installed_executable(Path::new(macos_user_mode::HELPER_BINARY), 0)
-        && install_check::same_bytes(Path::new(macos_user_mode::HELPER_BINARY), executable);
-    let agent_current = !old_names.agent_plist
-        && agent_listed
-        && install_check::installed_executable(&paths.binary, uid)
-        && install_check::same_bytes(&paths.binary, executable);
+    let mesh_helper_current = !old_helper && helper_matches(executable);
+    let agent_listed_current = !old_names.agent_plist && agent_listed;
+    let agent_current = agent_listed_current && agent_matches(paths, uid, executable);
     #[cfg(feature = "desktop")]
-    let desktop_current = match &desktop_artifacts {
-        Some(artifacts) => {
-            install_check::installed_executable(&paths.desktop_helper, uid)
-                && install_check::same_bytes(&paths.desktop_helper, &artifacts.helper)
-                && install_check::same_tree(&paths.capture_app, &artifacts.app, uid)
-        }
-        None => {
-            !exists(&paths.desktop_helper).unwrap_or(true)
-                && !exists(&paths.capture_app).unwrap_or(true)
-        }
-    };
+    let desktop_current = desktop_matches(
+        paths,
+        uid,
+        desktop_artifacts
+            .as_ref()
+            .map(|artifacts| (artifacts.helper.as_path(), artifacts.app.as_path())),
+    );
     #[cfg(not(feature = "desktop"))]
     let desktop_current = true;
     #[cfg(feature = "desktop")]
@@ -576,43 +592,72 @@ async fn refresh_existing(
     if mesh_helper_current && agent_current && desktop_current {
         return None;
     }
+    // An older build never replaces a newer one: going back is an uninstall and a join.
+    if app::pending_for(paths, uid, executable) == "newer_installed" {
+        eprintln!(
+            "infraternal: this Mac already runs a newer infraternal build, which was kept. To go back to an older build, run infraternal uninstall, then infraternal up."
+        );
+        return Some(Err(Failure::InstallConflict));
+    }
     let moving = old_helper || old_names.agent_plist || !agent_listed;
     if moving {
         eprintln!(
             "infraternal: this Mac runs infraternal under its old names; moving it to kayg.infraternal. Its enrollment and mesh key are kept."
         );
     } else {
-        eprintln!(
-            "infraternal: this Mac already runs infraternal in user mode with another build; updating its mesh helper and infraternal agent to this one."
-        );
+        eprintln!("infraternal: {MACOS_USER_REFRESH_MESSAGE}");
     }
-    // The helper is refreshed first with the cancellation-aware elevation path.
-    if !mesh_helper_current
-        && let Err(failure) = install_helper(
-            sudo,
-            executable,
-            uid,
-            ElevationPrompt::MacosUserHelperRefresh,
-            json_output,
-            cancelled,
-        )
-        .await
-    {
-        eprintln!("{}", interrupted_refresh_message(false));
-        return Some(Err(failure));
-    }
-    // Stage the signed bundle as one release set. This changes only binaries and the Local
-    // Network answer when migrating names; the session socket cache and login reservations stay.
-    #[cfg(feature = "desktop")]
-    let refreshed = (|| {
-        cancelled.check()?;
-        replace_user_bundle(paths, uid, executable, desktop_artifacts.as_ref(), moving)
-    })();
-    #[cfg(not(feature = "desktop"))]
-    let refreshed = (|| {
-        cancelled.check()?;
-        replace_user_bundle(paths, uid, executable, moving)
-    })();
+    // The signed bundle is staged as one release set before the helper is touched. This
+    // changes only binaries and the Local Network answer when migrating names; the session
+    // socket cache and login reservations stay.
+    let changed = staged_change(
+        || {
+            cancelled.check()?;
+            #[cfg(feature = "desktop")]
+            let staged = stage_user_bundle(paths, executable, desktop_artifacts.as_ref());
+            #[cfg(not(feature = "desktop"))]
+            let staged = stage_user_bundle(paths, executable);
+            staged
+        },
+        async || {
+            if mesh_helper_current {
+                return Ok(());
+            }
+            match helper {
+                HelperStep::Sudo(sudo) => {
+                    install_helper(
+                        sudo,
+                        executable,
+                        uid,
+                        ElevationPrompt::MacosUserHelperRefresh,
+                        json_output,
+                        cancelled,
+                    )
+                    .await
+                }
+                HelperStep::App(input) => {
+                    app::helper_from_app(input, executable, uid, cancelled).await
+                }
+            }
+        },
+        |updates| {
+            if let Err(error) = cancelled.check() {
+                cleanup_staged(&updates);
+                return Err(error);
+            }
+            replace_user_paths(paths, uid, updates, moving)
+        },
+        |updates| cleanup_staged(&updates),
+    )
+    .await;
+    let refreshed = match changed {
+        Ok(()) => Ok(()),
+        Err(ChangeStop::Elevate(failure)) => {
+            eprintln!("{}", interrupted_refresh_message(false));
+            return Some(Err(failure));
+        }
+        Err(ChangeStop::Stage(error) | ChangeStop::Publish(error)) => Err(error),
+    };
     if cancelled.received().is_some() {
         eprintln!("{}", interrupted_refresh_message(refreshed.is_ok()));
         return Some(Err(Failure::Failed));
@@ -631,31 +676,13 @@ async fn refresh_existing(
         None
     };
     Some(match refreshed {
-        Ok(()) => Ok(emit(
-            CommandResult::new(
-                "up",
-                CommandState::Ready,
-                "This Mac's user-mode install now runs this build; its enrollment is unchanged.",
-                json!({
-                    "mode": "user",
-                    "refreshed": true,
-                    "helper_refreshed": !mesh_helper_current,
-                    "agent_refreshed": !agent_current,
-                    "desktop_refreshed": !desktop_current,
-                    "service": AGENT_LABEL,
-                    "status": "active",
-                    "path": paths.binary.display().to_string(),
-                    "migrated_names": moving,
-                    "local_network": local_network.map(LocalNetwork::word),
-                }),
-            )
-            .with_body(format!(
-                "User mode updated to this build.\nService: active ({AGENT_LABEL})\nCommand: {}",
-                paths.binary.display()
-            )),
-            json_output,
-            Exit::Ok,
-        )),
+        Ok(()) => Ok(Refreshed {
+            helper: !mesh_helper_current,
+            agent: !agent_current,
+            desktop: !desktop_current,
+            migrated_names: moving,
+            local_network,
+        }),
         Err(error) => {
             eprintln!("{error}");
             eprintln!(
@@ -664,6 +691,80 @@ async fn refresh_existing(
             Err(Failure::Partial)
         }
     })
+}
+
+/// What a refresh of an existing user-mode install replaced.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one field of the `up` result"
+)]
+struct Refreshed {
+    /// The root mesh helper was replaced.
+    helper: bool,
+    /// The infraternal agent's binary was replaced.
+    agent: bool,
+    /// The app-window helper or capture app was replaced.
+    desktop: bool,
+    /// The install moved from the pre-#580 names.
+    migrated_names: bool,
+    /// The Local Network answer read after a move of names.
+    local_network: Option<LocalNetwork>,
+}
+
+impl Refreshed {
+    /// The `up` command's result for a refresh that finished.
+    fn result(&self, paths: &Paths) -> CommandResult<serde_json::Value> {
+        CommandResult::new(
+            "up",
+            CommandState::Ready,
+            "This Mac's user-mode install now runs this build; its enrollment is unchanged.",
+            json!({
+                "mode": "user",
+                "refreshed": true,
+                "helper_refreshed": self.helper,
+                "agent_refreshed": self.agent,
+                "desktop_refreshed": self.desktop,
+                "service": AGENT_LABEL,
+                "status": "active",
+                "path": paths.binary.display().to_string(),
+                "migrated_names": self.migrated_names,
+                "local_network": self.local_network.map(LocalNetwork::word),
+            }),
+        )
+        .with_body(format!(
+            "User mode updated to this build.\nService: active ({AGENT_LABEL})\nCommand: {}",
+            paths.binary.display()
+        ))
+    }
+}
+
+/// Whether the installed root helper is the one `executable` would install.
+fn helper_matches(executable: &Path) -> bool {
+    let binary = Path::new(macos_user_mode::HELPER_BINARY);
+    install_check::installed_executable(binary, 0) && install_check::same_bytes(binary, executable)
+}
+
+/// Whether the installed infraternal agent binary is `executable`, as `up` installs it.
+fn agent_matches(paths: &Paths, uid: u32, executable: &Path) -> bool {
+    install_check::installed_executable(&paths.binary, uid)
+        && install_check::same_bytes(&paths.binary, executable)
+}
+
+/// Whether the installed app-window pieces are `source` (the helper and the capture
+/// app), or are absent when the build carries none.
+#[cfg(feature = "desktop")]
+fn desktop_matches(paths: &Paths, uid: u32, source: Option<(&Path, &Path)>) -> bool {
+    match source {
+        Some((helper, app)) => {
+            install_check::installed_executable(&paths.desktop_helper, uid)
+                && install_check::same_bytes(&paths.desktop_helper, helper)
+                && install_check::same_tree(&paths.capture_app, app, uid)
+        }
+        None => {
+            !exists(&paths.desktop_helper).unwrap_or(true)
+                && !exists(&paths.capture_app).unwrap_or(true)
+        }
+    }
 }
 
 /// One staged replacement in the signed user-mode release set.
@@ -697,15 +798,13 @@ impl UpdatePath {
     }
 }
 
-/// Stage the CLI and all signed desktop pieces before replacing any live path.
+/// Stage the CLI and all signed desktop pieces beside the live paths, replacing none.
 #[cfg(feature = "desktop")]
-fn replace_user_bundle(
+fn stage_user_bundle(
     paths: &Paths,
-    uid: u32,
     executable: &Path,
     artifacts: Option<&super::macos::DesktopArtifacts>,
-    moving: bool,
-) -> io::Result<()> {
+) -> io::Result<Vec<UpdatePath>> {
     use infraternal_shim::code_identity;
 
     let mut updates = Vec::new();
@@ -740,14 +839,13 @@ fn replace_user_bundle(
         cleanup_staged(&updates);
         return Err(error);
     }
-    replace_user_paths(paths, uid, updates, moving)
+    Ok(updates)
 }
 
 /// Stage the CLI when this build was compiled without macOS desktop support.
 #[cfg(not(feature = "desktop"))]
-fn replace_user_bundle(paths: &Paths, uid: u32, executable: &Path, moving: bool) -> io::Result<()> {
-    let update = stage_update_path(executable, &paths.binary, None)?;
-    replace_user_paths(paths, uid, vec![update], moving)
+fn stage_user_bundle(paths: &Paths, executable: &Path) -> io::Result<Vec<UpdatePath>> {
+    Ok(vec![stage_update_path(executable, &paths.binary, None)?])
 }
 
 /// Stage a checked executable and, for signed releases, recheck its requirement.
@@ -1078,14 +1176,33 @@ fn migrate_agent(paths: &Paths, uid: u32) -> io::Result<()> {
     }
 }
 
+/// What a person needs in order to approve this Mac: the server's page and the two
+/// values to compare there. The link is a live approval capability, so whoever
+/// presents it must show it only to the person at this Mac (#263).
+struct ApprovalView<'a> {
+    /// The first sixteen characters of the machine key, grouped as the page shows them.
+    machine_key: &'a str,
+    /// The code in the approval link.
+    user_code: &'a str,
+    /// The server page that approves this Mac after a passkey.
+    link: &'a str,
+    /// How long the server keeps this approval.
+    lifetime: Duration,
+}
+
 /// The approval, enrollment and activation, all under the install's rollback.
+///
+/// `present` shows the approval to the person (a terminal block, or an event for
+/// the app); a refusal there stops the join before anything is written. `approved`
+/// runs once the server accepted the person's passkey, before enrollment.
 async fn enroll_and_start(
     install: &mut Install,
     server: &url::Url,
     origin: &str,
     hostname: &str,
     executable: &Path,
-    json_output: bool,
+    present: impl FnOnce(&ApprovalView<'_>) -> Result<(), Failure>,
+    approved: impl FnOnce(),
     cancelled: &Cancellation,
 ) -> Result<(String, String), Failure> {
     let host_id = uuid::Uuid::new_v4();
@@ -1099,7 +1216,12 @@ async fn enroll_and_start(
         let body = machine_start_body(host_id, hostname, &fingerprint, join)?;
         let approval = start_approval(server, &body).await?;
         let link = join_approval_link(server, &approval.user_code);
-        print_approval(json_output, &short_key, &approval.user_code, &link)?;
+        present(&ApprovalView {
+            machine_key: &short_key,
+            user_code: &approval.user_code,
+            link: &link,
+            lifetime: approval.lifetime,
+        })?;
         let invitation = wait_for_approval(server, &approval, host_id, origin, join, None).await?;
         Ok::<_, Failure>((invitation, key_pkcs8, fingerprint, short_key))
     };
@@ -1107,6 +1229,7 @@ async fn enroll_and_start(
         .during(approval)
         .await
         .map_err(|_| Failure::Failed)??;
+    approved();
     let invitation_bytes =
         Zeroizing::new(serde_json::to_vec(&invitation.0).map_err(|_| Failure::Failed)?);
     invitation.wipe();
@@ -1132,6 +1255,43 @@ async fn enroll_and_start(
             Failure::Partial
         })?;
     Ok((fingerprint, short_key))
+}
+
+/// Which step of a refresh stopped it.
+#[derive(Debug)]
+enum ChangeStop<E> {
+    /// Staging the user files failed.
+    Stage(io::Error),
+    /// The administrator step did not happen.
+    Elevate(E),
+    /// Publishing the staged files failed; the previous ones were restored.
+    Publish(io::Error),
+}
+
+/// Run a refresh in the one order that keeps the install whole: stage every user file,
+/// then run the administrator step that replaces the root helper, then publish. A failure
+/// before publishing leaves helper and agent on the same build; `discard` removes what was
+/// staged when the administrator step does not happen.
+async fn staged_change<S, E>(
+    stage: impl FnOnce() -> io::Result<S>,
+    elevate: impl AsyncFnOnce() -> Result<(), E>,
+    publish: impl FnOnce(S) -> io::Result<()>,
+    discard: impl FnOnce(S),
+) -> Result<(), ChangeStop<E>> {
+    let staged = stage().map_err(ChangeStop::Stage)?;
+    if let Err(error) = elevate().await {
+        discard(staged);
+        return Err(ChangeStop::Elevate(error));
+    }
+    publish(staged).map_err(ChangeStop::Publish)
+}
+
+/// How a refresh gets the root mesh helper replaced.
+enum HelperStep<'a> {
+    /// The terminal's one `sudo` prompt.
+    Sudo(&'a Path),
+    /// The Mac app asks macOS for administrator approval and answers over our input.
+    App(&'a mut app::Input),
 }
 
 /// Describe which user-mode installation remains when refresh is interrupted.
@@ -1530,6 +1690,41 @@ fn write_new(path: &Path, contents: &[u8], mode: u32) -> io::Result<fs::Metadata
 /// Local rollback tests use disposable account homes and never write to launchd.
 #[cfg(test)]
 mod rollback_tests {
+    /// Run the three steps with recording closures; `fail` names the step that fails.
+    fn changes(fail: &str) -> (Vec<&'static str>, bool) {
+        let log = std::cell::RefCell::new(Vec::new());
+        let step = |name: &'static str| {
+            log.borrow_mut().push(name);
+            if name == fail {
+                Err(io::Error::other(name))
+            } else {
+                Ok(())
+            }
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let done = runtime.block_on(super::staged_change(
+            || step("stage"),
+            async || step("helper"),
+            |()| step("publish"),
+            |()| log.borrow_mut().push("discard"),
+        ));
+        (log.into_inner(), done.is_ok())
+    }
+
+    /// The root helper is replaced only after every user file is staged, so a staging
+    /// failure leaves helper and agent on the same build (J1447 P1-1).
+    #[test]
+    fn a_refresh_stages_everything_before_it_touches_the_helper() {
+        assert_eq!(changes(""), (vec!["stage", "helper", "publish"], true));
+        assert_eq!(changes("stage"), (vec!["stage"], false));
+        assert_eq!(
+            changes("helper"),
+            (vec!["stage", "helper", "discard"], false)
+        );
+    }
+
     use super::*;
 
     /// A private test home that is removed even if a rollback assertion fails.
@@ -2163,6 +2358,10 @@ mod uninstall_tests {
             home: root.clone(),
             base: root.clone(),
             binary: root.join("bin/infraternal"),
+            #[cfg(feature = "desktop")]
+            desktop_helper: root.join("bin/infraternal-desktop-helper"),
+            #[cfg(feature = "desktop")]
+            capture_app: root.join("bin/InfraternalCaptureHelper.app"),
             data: root.join("agent"),
             state: root.join("state"),
             logs: root.join("logs"),

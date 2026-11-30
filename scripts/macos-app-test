@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Run the Mac app's tests, type-check the whole app and check that its shared
+# SwiftUI also builds for the iPhone, on a Mac (#580).
+# They need only the Swift compiler: no Rust build, signing or network.
+set -euo pipefail
+
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+[[ "$(uname -s)" = Darwin ]] || { printf 'macos-app-test needs a Mac with the Swift compiler\n' >&2; exit 2; }
+# Inside `nix develop`, Nix points at an SDK without Swift; use Apple's toolchain.
+unset DEVELOPER_DIR TOOLCHAINS SDKROOT
+
+out="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-app-test.XXXXXX")"
+trap 'rm -rf -- "$out"' EXIT
+core=("$repo"/apps/macos/Core/*.swift "$repo/ios/Shared/DeviceName.swift")
+/usr/bin/xcrun --sdk macosx swiftc -swift-version 5 -o "$out/app-tests" \
+    "${core[@]}" "$repo/apps/macos/Shared/Platform.swift" "$repo"/apps/macos/App/Mac*.swift \
+    "$repo"/apps/macos/Tests/*.swift
+"$out/app-tests"
+/usr/bin/xcrun --sdk macosx swiftc -swift-version 5 -typecheck -parse-as-library \
+    -target arm64-apple-macos14.0 "${core[@]}" "$repo"/apps/macos/Shared/*.swift "$repo"/apps/macos/App/*.swift
+"$repo/scripts/macos-app-portability"
+/usr/bin/python3 -I "$repo/scripts/macos-app-doc-check"
+printf 'macos-app-test: PASS\n'

@@ -1,6 +1,9 @@
 //! Defines the process entry point and dispatches metadata-registered actions.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+/// What the macOS app is told about this Mac's mesh (#580).
+#[cfg(any(test, all(machine_up, target_os = "macos")))]
+mod app_report;
 mod cli;
 #[cfg(all(feature = "plugin-agent", target_os = "linux"))]
 mod component_cli;
@@ -102,6 +105,8 @@ use cli::output::{render_json, write_output};
 use infraternal_plugin_api::{
     ActionAvailability, ActionDefinition, ActionRegistry, CliHandler, JsonSchema, JsonSchemaType,
 };
+#[cfg(feature = "remote")]
+use infraternal_plugin_remote::enrollment::JoinRefusalReason;
 use serde::Serialize;
 use serde_json::json;
 
@@ -243,6 +248,11 @@ fn run_invocation() -> ExitCode {
     }
     #[cfg(machine_up)]
     if let Some(result) = uninstall::elevated_if_requested() {
+        return result;
+    }
+    // The macOS app's own entries (D238, #580): one JSON event per line, no terminal.
+    #[cfg(all(machine_up, target_os = "macos"))]
+    if let Some(result) = up::macos_user::app::run_if_requested() {
         return result;
     }
     // A person removing their own macOS user-mode install (#146); root mode is handled below.
@@ -3419,6 +3429,9 @@ fn run_remote_agent(
             Err(error) => {
                 let class = match remote::Failure::of(&error) {
                     Some(remote::Failure::Dns(_)) => "DNS",
+                    Some(remote::Failure::JoinRefused(
+                        JoinRefusalReason::CertificateNotYetValid,
+                    )) => "CLOCK",
                     Some(remote::Failure::Connect) => "CONNECT",
                     Some(remote::Failure::Tls) => "TLS",
                     Some(remote::Failure::Upgrade) => "UPGRADE",
@@ -3531,9 +3544,11 @@ fn run_remote_agent(
                 .as_ref()
                 .err()
                 .map_or(Exit::Failed, |error| match remote::Failure::of(error) {
-                    Some(remote::Failure::Tls | remote::Failure::IdentityMismatch) => {
-                        Exit::NotAllowed
-                    }
+                    Some(
+                        remote::Failure::Tls
+                        | remote::Failure::IdentityMismatch
+                        | remote::Failure::JoinRefused(JoinRefusalReason::CertificateNotYetValid),
+                    ) => Exit::NotAllowed,
                     Some(remote::Failure::Dns(_) | remote::Failure::Connect) => Exit::Unreachable,
                     #[cfg(target_os = "linux")]
                     Some(remote::Failure::NoLocalAccount) => Exit::NotAllowed,
