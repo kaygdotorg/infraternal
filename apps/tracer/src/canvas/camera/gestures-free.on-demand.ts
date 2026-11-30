@@ -1,5 +1,5 @@
 /**
- * The free canvas's gestures (the canvas lock off, D177): a wheel pans, Ctrl/Cmd+wheel zooms about the pointer, a drag pans,
+ * The free canvas's gestures (the canvas lock off, D177): a wheel over empty canvas pans, Ctrl/Cmd+wheel zooms about the pointer, a drag pans,
  * two fingers pinch, a tap on a view's region flies in when zoomed out and a tap on bare canvas clears the active window.
  *
  * Its own chunk (D188): the canvas starts locked to windows and only the lock toggle, the overview, a free view (Mesh) or the

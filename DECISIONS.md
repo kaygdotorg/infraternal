@@ -594,6 +594,19 @@ access (#341 B19).
      horizontally. A keyboard shortcut cycles the active card; arrow keys
      pan the canvas when no card has focus. **The active card shows an
      accent-colour border highlight** (#46).
+     - **Amended by the owner (2026-11-29, J1441/#675):** A wheel, trackpad
+       or one-finger touch scroll over any window stays with that window for
+       the whole gesture, including momentum and fresh gestures at its edge.
+       This also applies to a window with no scroll range, its header and its
+       edge: that input has no canvas effect. Option/Alt+wheel moves the canvas
+       only from empty canvas; it does not override a window. The canvas still
+       moves through the explicit gestures: two fingers on touch, Space+drag
+       or middle-drag on desktop, and the canvas pan affordances. On a phone,
+       two fingers still pan, a one-finger drag on empty canvas still pans in a
+       free canvas (D377), and the canvas row still moves the canvas. One
+       finger over a full-width window still scrolls its content in either
+       direction when it can; at an edge or with no scroll range it does
+       nothing to the canvas. Pinch still changes the window's font size.
 119. **Windows on a tiling canvas (W1–W2):** a terminal (later VNC) view is
      called a **window** ("card" stays the styling term). Windows tile in
      rows and columns inside groups that live on an infinite canvas you can
