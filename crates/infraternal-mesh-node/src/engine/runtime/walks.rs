@@ -52,10 +52,12 @@ pub async fn update_peers<H: HostNet>(
     }
     let changed = changed_peers(&previous, next)
         .map(|policy| {
-            let mut peers = peer_for_policy(policy, H::side_socket())?;
             let key = active_peer_key(&policy.peer);
             let engine = before.get(&key).copied().unwrap_or_default();
             let relay = relayed.get(&key).copied();
+            // A snapshot can keep a relay endpoint or its waiting responder. Neither uses
+            // the side socket because the shim only accepts the main engine source port.
+            let mut peers = peer_for_policy(policy, H::side_socket() && relay.is_none())?;
             if let Some(active) = peers
                 .iter_mut()
                 .find(|peer| peer.public_key.as_bytes() == &key.0)
@@ -227,7 +229,10 @@ impl<H: HostNet> RuntimeState<H> {
         let mut moved = Vec::with_capacity(started.len());
         for walk in started {
             if walk.engine_at != Some(walk.address)
-                && self.set_endpoint(walk.key, walk.address).await.is_err()
+                && self
+                    .set_endpoint(walk.key, walk.address, false)
+                    .await
+                    .is_err()
             {
                 // The engine could not be moved; the next applied snapshot starts the walk again.
                 self.walks.abandon(walk.key);
@@ -279,7 +284,7 @@ impl<H: HostNet> RuntimeState<H> {
             .step(std::time::Instant::now(), &observed(&counters));
         let mut installed = Vec::with_capacity(moves.len());
         for (key, endpoint) in moves {
-            match self.set_endpoint(key, endpoint).await {
+            match self.set_endpoint(key, endpoint, false).await {
                 Ok(()) => installed.push(key),
                 Err(error) if error.kind() == io::ErrorKind::AddrInUse => self.walks.abandon(key),
                 // The engine still holds the old address; the walk's next step tries again.
@@ -303,6 +308,7 @@ impl<H: HostNet> RuntimeState<H> {
         &self,
         key: PublicKey,
         endpoint: SocketAddr,
+        via_relay: bool,
     ) -> io::Result<()> {
         let address = endpoint.ip().to_canonical();
         if self.routes.contains(&address) {
@@ -322,7 +328,8 @@ impl<H: HostNet> RuntimeState<H> {
                 installed_peers(config).find(|policy| active_peer_key(&policy.peer) == key)
             })
             .ok_or(io::ErrorKind::NotFound)?;
-        let mut peers = peer_for_policy(policy, H::side_socket())?;
+        // The connected relay shim cannot receive datagrams from a second UDP source.
+        let mut peers = peer_for_policy(policy, H::side_socket() && !via_relay)?;
         let active = peers
             .iter_mut()
             .find(|peer| peer.public_key.as_bytes() == &key.0)

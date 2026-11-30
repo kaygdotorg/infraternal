@@ -326,13 +326,7 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
         lines.push(retained_approvals());
     }
     let body = lines.join("\n");
-    let mut data = json!({"host_id": host, "server_retired": server, "remaining": left});
-    if cfg!(target_os = "macos") {
-        data["retained_approvals"] = json!({
-            "app": CAPTURE_APP_ID,
-            "permissions": ["screen_recording", "accessibility"],
-        });
-    }
+    let mut data = removal_data(host, server, &left, &plan.notes);
     if let Some(backup) = backup {
         data["saved_state"] = json!(backup);
     }
@@ -349,6 +343,21 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
         result = result.with_next_step("The server may still list this host. In the machine list, select Remove, then Forget if cleanup is pending.");
     }
     emit(result, json_output, Exit::Ok)
+}
+
+/// The machine-readable facts of a finished removal. `notes` are the review's own
+/// sentences about what stays for the person to act on: kept macOS permissions with
+/// the commands that remove them, a shell PATH line, files left in place.
+fn removal_data(host: &str, server: bool, left: &[String], notes: &[String]) -> Value {
+    let mut data =
+        json!({"host_id": host, "server_retired": server, "remaining": left, "notes": notes});
+    if cfg!(target_os = "macos") {
+        data["retained_approvals"] = json!({
+            "app": CAPTURE_APP_ID,
+            "permissions": ["screen_recording", "accessibility"],
+        });
+    }
+    data
 }
 
 /// The capture app's bundle identifier, as macOS records its privacy approvals.
@@ -713,6 +722,19 @@ mod tests {
             plan.preview(false, false).data["remove"][2],
             "Delete enrollment and keys in /install/enroll\\u{1b}ment"
         );
+    }
+
+    /// A caller that shows its own words, such as the Mac app, gets every note the person
+    /// must act on after removal, exactly as written (#580).
+    #[test]
+    fn a_finished_removal_reports_what_the_person_still_has_to_do() {
+        let notes = [
+            "If your shell configuration includes this PATH line, remove it.".to_owned(),
+            retained_approvals(),
+        ];
+        let data = removal_data("host", true, &[], &notes);
+        assert_eq!(data["notes"], json!(notes));
+        assert_eq!(data["server_retired"], true);
     }
 
     /// Uninstall tells which macOS permissions stay and how to remove them (#615, owner decision
