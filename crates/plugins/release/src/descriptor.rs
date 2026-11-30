@@ -227,6 +227,10 @@ pub const UPDATE_ACTIONS: [ActionDef; 7] = [
     UPDATE_HISTORY,
     UPDATE_SETTINGS,
 ];
+/// Largest release frame on a plugin socket. The reply that decides it is the update history: the
+/// file it comes from is read up to 32 KiB, and the web canvas, the HTTP API and MCP must receive
+/// the whole of it as the local command does. A request is bounded far below this by the service.
+const MAX_FRAME: usize = 40 * 1024;
 /// The release plugin's declaration: channel actions, `release.latest`, the update status action and the `release.update` topic.
 pub const DESCRIPTOR: PluginDescriptor = PluginDescriptor {
     id: "release",
@@ -260,7 +264,7 @@ pub const DESCRIPTOR: PluginDescriptor = PluginDescriptor {
         requires: &["server"],
         default_enabled: true,
     }],
-    max_frame_len: 4096,
+    max_frame_len: MAX_FRAME,
     unavailable: br#"{"error":"release unavailable"}"#,
     unavailable_event: br#"{"type":"error","error":"release unavailable"}"#,
 };
