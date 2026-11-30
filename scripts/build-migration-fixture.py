@@ -684,6 +684,12 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
             "INSERT INTO people_login_cleanup(person, host, retry_at) VALUES (?, ?, ?)",
             ("u-bob", b"", T0 + 600),
         )
+    if "ca_copy_retirements" in table_names(conn):
+        # Alice has since received generation 2, while the old wrap awaits deletion.
+        conn.execute(
+            "INSERT INTO ca_copy_retirements(user_id, generation) VALUES (?, ?)",
+            ("u-alice", 1),
+        )
     conn.commit()
 
 
