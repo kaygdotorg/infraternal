@@ -823,7 +823,8 @@ test("copyable values: the highlight hugs the text with even padding, on keys an
     const row = [...document.querySelectorAll(".canvas-popover .ui-kv-row")].find((node) => node.textContent!.includes("Virtualization"))!;
     const span = row.querySelector(`.ui-kv-${which} .ui-kv-text`)!;
     const text = document.createRange();
-    text.selectNodeContents([...span.childNodes].find((node) => node.nodeType === 3)!);
+    // Include wrap tokens in the glyph bounds. Values draw those spans to keep each word intact.
+    text.selectNodeContents(span);
     const box = span.getBoundingClientRect(), glyphs = text.getBoundingClientRect();
     return { left: glyphs.left - box.left, right: box.right - glyphs.right };
   }, kind);

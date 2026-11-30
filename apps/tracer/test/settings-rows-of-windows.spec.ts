@@ -42,10 +42,40 @@ for (const [name, viewport, scale, mobile] of [
       await page.evaluate(() => window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: "canvas:settings:machines.updates", source: "keyboard" } })));
       const rows = page.locator('[data-window-id="s-machines-updates"] .ui-kv-row');
       await expect(rows).toHaveCount(3, { timeout: 15_000 });
-      const behind = page.locator('[data-window-id="s-machines-updates"] .ui-kv-row', { has: page.locator(".ui-kv-key", { hasText: "Behind" }) }).locator(".ui-kv-value");
-      await expect(behind).toHaveText("1 machine");
+      const behind = rows.filter({ has: page.locator(".ui-kv-key", { hasText: "Behind" }) });
+      await expect(behind.locator(".ui-kv-value")).toHaveText("1 machine");
+      await expect(behind).toBeInViewport();
+      const settingsWindow = page.locator('[data-window-id="s-machines-updates"]');
+      await expect(settingsWindow.locator(".ui-window-lock")).toHaveCount(0);
+      const title = settingsWindow.locator(".ui-window-host");
+      expect(await title.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0.5);
       await expectKeyValueWrapping(rows, `Settings Updates ${name} ${theme}`);
+      await page.evaluate(() => document.fonts.ready);
+      /** Measures the text and the row at its current width. */
+      const measure = () => behind.evaluate((row) => {
+        const bounds = row.getBoundingClientRect();
+        const key = row.querySelector(".ui-kv-key")!.getBoundingClientRect();
+        const value = row.querySelector(".ui-kv-value")!.getBoundingClientRect();
+        return { width: bounds.width, keyLeft: key.left - bounds.left, keyBottom: key.bottom - bounds.top,
+          keyTop: key.top - bounds.top, valueLeft: value.left - bounds.left, valueRight: value.right - bounds.left,
+          valueTop: value.top - bounds.top };
+      });
+      const wide = await measure();
+      near(wide.keyLeft, 0, "the key starts at the row edge");
+      near(wide.valueRight, wide.width, "the fitting value ends at the row edge");
+      expect(wide.valueTop).toBeLessThan(wide.keyBottom);
+      expect(wide.valueTop).toBeGreaterThan(wide.keyTop - 4);
       await page.screenshot({ path: tracerEvidencePath("J1416", `settings-one-machine-${name}-${theme}.png`) });
+      await behind.evaluate((row) => (row as HTMLElement).style.width = "7rem");
+      const narrow = await measure();
+      near(narrow.valueLeft, narrow.keyLeft, "the stacked value starts under its key");
+      expect(narrow.valueTop).toBeGreaterThanOrEqual(narrow.keyBottom);
+      await expectKeyValueWrapping(behind, `narrow Settings Updates ${name} ${theme}`);
+      await behind.evaluate((row) => (row as HTMLElement).style.removeProperty("width"));
+      const restored = await measure();
+      for (const edge of Object.keys(wide) as (keyof typeof wide)[]) {
+        near(restored[edge], wide[edge], `restored ${edge}`);
+      }
       await context.close();
     });
   }

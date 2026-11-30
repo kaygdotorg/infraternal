@@ -254,6 +254,8 @@ export function createPhoneContextBar(
     hosts.hidden = !mesh && !canvas;
     for (const [id, tab] of tabs) {
       tab.hidden = !views.has(id);
+      // The current view shows its label. Only the icon-only tabs need a tooltip.
+      tab.toggleAttribute("data-tip-off", id === state.currentView);
       if (id === state.currentView) tab.setAttribute("aria-current", "page"); else tab.removeAttribute("aria-current");
     }
   }
