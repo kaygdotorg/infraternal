@@ -2349,6 +2349,24 @@ access (#341 B19).
        (canvas nodes) is settled. Until then no iOS work starts; new
        protocol and sync work keeps native clients in mind (intent-based
        layout edits, byte-buffer frames).
+     - **Amendment (owner, 2026-11-29, #580):** Build the macOS app in
+       parallel with the iOS app. Use SwiftUI and the same Rust client core.
+       The macOS app must include the CLI. This replaces the 2026-11-24
+       decision on #580 to defer the macOS GUI. The Mac design questions
+       still need the owner's answers and approval.
+     - **Follow-up (owner, 2026-11-29, #580):** Ship the bundled CLI and use
+       the signed release channel for Mac distribution. Turn automatic
+       updates on by default. The owner accepted the first slice and asked
+       to settle onboarding and the Mac packet
+       path before implementation.
+     - **Window (owner, 2026-11-29, #580):** The first Mac app is a full
+       window app with the native Metal canvas from this decision.
+     - **Permission setup (owner, 2026-11-29, #580; extends D208 and
+       D239):** Both the Mac app and `infraternal up` detect each missing
+       macOS permission as it is needed. Say why in one line. Open the
+       correct System Settings pane. Use a `→` progress line while
+       waiting. Confirm when the process that uses the permission sees
+       the grant. See the [proposed transcript](docs/design/macos-app-follow-up-grill.md#proposed-interactive-cli-transcript).
 239. **`infraternal up`: the CLI is a client through the canvas (owner grill, 2026-10-11; extends D235, D237):**
      - **Commands (Q31):** `infraternal up`, `down` and `status`; the
        installer also provides `infra` as a short alias.
@@ -2710,6 +2728,10 @@ access (#341 B19).
 261. **Observability, round 2 (owner, 2026-10-12, #193; extends D260).**
      Decided now, built later: logs, metrics and alerting come before
      container and Kubernetes support, which then plug into them.
+     *Amended by the owner on 2026-11-29 (#674):* Docker and Podman work
+     runs in parallel with observability. The container slice provides a
+     stable container identity, an event stream and a per-container vitals
+     hook. Containers plug into the shared logs, metrics and alerts later.
      - **Retention rule:** each machine keeps N days of logs, never more than
        5% of its free disk, whichever limit is reached first; N per kind of
        machine comes from the log-volume research. History the OS already

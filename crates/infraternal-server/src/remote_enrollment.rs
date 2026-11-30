@@ -166,6 +166,8 @@ impl<S: CaKeySource + ?Sized + 'static> RemoteEnrollment<S> {
         let certificate = self
             .signer()
             .map_err(|_| join_refused(host, JoinRefusalReason::CaLocked, "ca_signer_available"))?
+            // Backdate by five minutes to cover the observed five-second clock lag after
+            // approval, with room for normal clock drift.
             .sign_host_backdated(host, &csr, now, None)
             .map_err(|_| join_refused(host, JoinRefusalReason::SigningFailed, "ca_sign_host"))?;
         #[cfg(test)]

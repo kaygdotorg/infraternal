@@ -833,6 +833,51 @@ pub(crate) async fn post_json(
     request_started: &mut bool,
     preference: Option<&str>,
 ) -> Result<ClientResponse, ClientFailure> {
+    send_json(
+        "POST",
+        url,
+        path,
+        body,
+        root,
+        max_response_bytes,
+        request_started,
+        preference,
+    )
+    .await
+}
+
+/// Reads a server's public health answer over the same TLS and HTTP path, with the
+/// platform CA store. The Mac app checks an address this way before it asks for
+/// administrator approval, so a mistyped server costs nothing (#580).
+#[cfg(all(target_os = "macos", machine_up))]
+pub(crate) async fn get_health(
+    url: &url::Url,
+    max_response_bytes: usize,
+) -> Result<ClientResponse, ClientFailure> {
+    send_json(
+        "GET",
+        url,
+        "/healthz",
+        bytes::Bytes::new(),
+        None,
+        max_response_bytes,
+        &mut false,
+        None,
+    )
+    .await
+}
+
+/// The one bounded request behind [`post_json`] and `get_health`.
+async fn send_json(
+    method: &'static str,
+    url: &url::Url,
+    path: &str,
+    body: bytes::Bytes,
+    root: Option<&X509>,
+    max_response_bytes: usize,
+    request_started: &mut bool,
+    preference: Option<&str>,
+) -> Result<ClientResponse, ClientFailure> {
     use http_body_util::BodyExt;
 
     let name = url.host_str().ok_or(ClientFailure::HttpHandshake)?;
@@ -871,7 +916,7 @@ pub(crate) async fn post_json(
     }));
     let request_body = SecretBytes(body);
     let mut request = hyper::Request::builder()
-        .method("POST")
+        .method(method)
         .uri(path)
         .header(
             header::HOST,

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Role: build, sign, notarize and verify the arm64 macOS CLI and capture helper [D321].
+# Role: build, sign, notarize and verify the arm64 macOS CLI and capture helper [D321],
+# and with --app-dmg the macOS app around them, as a notarized disk image (D238, #580).
 # The helper uses Accessibility APIs that are unavailable to App Sandbox
 # clients; capture, Accessibility and event posting are granted through TCC.
 # No JIT or unsigned-memory exceptions are needed, so all executables use the
@@ -37,6 +38,7 @@ usage: scripts/macos-release ABSOLUTE_OUTPUT_DIRECTORY [options]
   --asc-dir PATH                 directory with AuthKey_<id>.p8, key-id.txt, issuer-id.txt
   --notary-profile NAME          notarytool profile stored in the dedicated keychain
   --skip-notarize                build, sign and verify signatures only (NOT a release)
+  --app-dmg                      also build Infraternal.app and its disk image
 EOF
     exit 2
 }
@@ -58,6 +60,7 @@ notary_profile_explicit=0
 # named UNNOTARIZED and is never a release. It exists to prove the build and
 # signing path while the notarization credential is unavailable.
 skip_notarize=0
+app_dmg=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --keychain)
@@ -87,6 +90,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-notarize)
             skip_notarize=1
+            shift
+            ;;
+        --app-dmg)
+            app_dmg=1
             shift
             ;;
         *) usage ;;
@@ -390,6 +397,10 @@ if [[ -n "${INFRATERNAL_RELEASE_VERSION:-}" ]]; then
     export INFRATERNAL_RELEASE_BUILD=1
 fi
 source scripts/release/feature-sets
+# Orders two builds of one version, so the Mac app never replaces a newer install
+# with an older one (#580). The source's commit time is the same on every rebuild.
+INFRATERNAL_MACOS_BUILD="$(git show -s --format=%ct HEAD)"
+export INFRATERNAL_MACOS_BUILD
 cargo build --locked --release --target "$target_triple" "${release_macos_host_cargo_args[@]}"
 cargo build --locked --release --target "$target_triple" "${release_macos_helper_cargo_args[@]}"
 
@@ -440,9 +451,9 @@ apple_check "sign macOS executable or app" /usr/bin/codesign --force --options r
 apple_check "sign macOS executable or app" /usr/bin/codesign --force --options runtime --timestamp --keychain "$keychain" \
     --sign "$identity" "$release_root/InfraternalCaptureHelper.app"
 
-if [[ "$skip_notarize" -eq 0 ]]; then
-    /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$release_root" "$scratch/submission.zip"
-    /usr/bin/xcrun notarytool submit "$scratch/submission.zip" \
+# Submit one archive or disk image to Apple's notary service and require acceptance.
+notarize() {
+    /usr/bin/xcrun notarytool submit "$1" \
         "${notary_auth_args[@]}" \
         --wait --output-format json >"$scratch/notary-response.json" 2>"$scratch/apple-diagnostic" || {
         printf 'could not complete notarization\n' >&2
@@ -457,6 +468,11 @@ print(json.load(open(sys.argv[1], encoding="utf-8")).get("status", ""))
         exit 1
     }
     printf 'notarytool status: %s\n' "$notary_status"
+}
+
+if [[ "$skip_notarize" -eq 0 ]]; then
+    /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$release_root" "$scratch/submission.zip"
+    notarize "$scratch/submission.zip"
 
     # Only the app bundle can carry a ticket; the two bare executables are
     # checked online by Gatekeeper.
@@ -518,10 +534,63 @@ mkdir -p "$(dirname "$output")"
 result_dir="$scratch/result"
 mkdir "$result_dir"
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$release_root" "$result_dir/$archive_name"
-(
-    cd "$result_dir"
-    /usr/bin/shasum -a 256 "$archive_name" > SHA256SUMS
-)
+assets=("$archive_name")
+
+if [[ "$app_dmg" -eq 1 ]]; then
+    # The app carries the same signed command set in Contents/Helpers. It is signed
+    # and stapled first, so a copy dragged out of the image passes Gatekeeper
+    # offline; then the image itself is signed, notarized and stapled.
+    dmg_name="Infraternal-${version}-${short_commit}-arm64${flavor}.dmg"
+    image_root="$scratch/image"
+    mkdir "$image_root"
+    chmod 0755 "$image_root"
+    app="$image_root/Infraternal.app"
+    "$root/scripts/macos-app-bundle" "$app" "$release_root" "$version" "$short_commit"
+    apple_check "sign macOS app" /usr/bin/codesign --force --options runtime --timestamp --keychain "$keychain" \
+        --sign "$identity" "$app"
+    printf 'codesign --verify --deep --strict: Infraternal.app\n'
+    apple_check "verify macOS app" /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
+    [[ "$(team_id_of "$app")" = "$cli_team" ]] || {
+        printf 'the app is signed by another team than its command\n' >&2
+        exit 1
+    }
+    # The app's administrator step runs only a command that meets this requirement.
+    printf 'app helper-install requirement check: Contents/Helpers/infraternal\n'
+    apple_check "verify app helper-install requirement" /usr/bin/codesign --verify --strict --verbose=2 \
+        -R "=identifier \"kayg.infraternal\" and anchor apple generic and certificate leaf[subject.OU] = \"$cli_team\"" \
+        "$app/Contents/Helpers/infraternal"
+    if [[ "$skip_notarize" -eq 0 ]]; then
+        /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$scratch/app.zip"
+        notarize "$scratch/app.zip"
+        apple_check "staple macOS app" /usr/bin/xcrun stapler staple "$app"
+    fi
+    ln -s /Applications "$image_root/Applications"
+    # hdiutil can answer "Resource busy" while macOS still scans the new files, so
+    # it gets three tries; its messages stay in the log.
+    for attempt in 1 2 3; do
+        if /usr/bin/hdiutil create -volname Infraternal -srcfolder "$image_root" \
+            -fs HFS+ -format UDZO "$result_dir/$dmg_name"; then
+            break
+        fi
+        [[ "$attempt" -lt 3 ]] || { printf 'the disk image could not be created\n' >&2; exit 1; }
+        rm -f -- "$result_dir/$dmg_name"
+        sleep 15
+    done
+    apple_check "sign disk image" /usr/bin/codesign --force --timestamp --keychain "$keychain" --sign "$identity" \
+        "$result_dir/$dmg_name"
+    if [[ "$skip_notarize" -eq 0 ]]; then
+        notarize "$result_dir/$dmg_name"
+        apple_check "staple disk image" /usr/bin/xcrun stapler staple "$result_dir/$dmg_name"
+        printf 'stapler validate: app and disk image\n'
+        apple_check "validate macOS app ticket" /usr/bin/xcrun stapler validate "$app"
+        apple_check "validate disk image ticket" /usr/bin/xcrun stapler validate "$result_dir/$dmg_name"
+        printf 'spctl -a -vv: Infraternal.app\n'
+        apple_check "assess macOS app" /usr/sbin/spctl -a -t exec -vv "$app"
+        printf 'spctl -a -t open: disk image\n'
+        apple_check "assess disk image" /usr/sbin/spctl -a -t open --context context:primary-signature -vv "$result_dir/$dmg_name"
+    fi
+    assets+=("$dmg_name")
+fi
 # The signed-release builder needs the exact CLI bytes that Apple saw, and
 # a receipt tying both payloads to the requested release version and commit.
 if [[ -n "${INFRATERNAL_RELEASE_VERSION:-}" && "$skip_notarize" -eq 0 ]]; then
@@ -530,9 +599,16 @@ if [[ -n "${INFRATERNAL_RELEASE_VERSION:-}" && "$skip_notarize" -eq 0 ]]; then
     install -m 755 "$release_root/infraternal" "$result_dir/infraternal-aarch64-darwin"
     printf '%s\n' "$version" > "$result_dir/VERSION"
     printf 'source %s\nversion %s\nnotarization Accepted\n' "$commit" "$version" > "$result_dir/MACOS-BUILD"
-    (cd "$result_dir" && /usr/bin/shasum -a 256 VERSION MACOS-BUILD infraternal-aarch64-darwin "$archive_name" > SHA256SUMS)
+    assets=(VERSION MACOS-BUILD infraternal-aarch64-darwin "$archive_name")
+    # The Linux builder accepts only the four handoff entries above. Keep an
+    # optional disk image usable with its own checksum in this combined build.
+    if [[ "$app_dmg" -eq 1 ]]; then
+        (cd "$result_dir" && /usr/bin/shasum -a 256 "$dmg_name" > "$dmg_name.sha256")
+    fi
 fi
+(cd "$result_dir" && /usr/bin/shasum -a 256 "${assets[@]}" > SHA256SUMS)
 mv "$result_dir" "$output"
 printf 'Release asset: %s/%s\n' "$output" "$archive_name"
+[[ "$app_dmg" -eq 0 ]] || printf 'Release asset: %s/%s\n' "$output" "$dmg_name"
 printf 'SHA256SUMS:\n'
 /bin/cat "$output/SHA256SUMS"
