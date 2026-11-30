@@ -5461,6 +5461,10 @@ access (#341 B19).
        clear it during setup. Show the mesh name and address on a joined
        machine's Running screen.
      - **Host limits.** Refuse a start by default only if free memory or disk
-       falls short of the request after the host reserve. The Mac engine and
-       slice are open.
+       falls short of the request after the host reserve.
+     - **Mac hosts (owner, 2026-11-30, Q16).** Use our own small signed
+       Apple Virtualization.framework helper in slice 2. Linux hosts and
+       Cloud Hypervisor stay in slice 1. Apple enforces the configured
+       guest vCPU count, RAM size and virtual disk capacity.
+       [Mac resource limits](docs/design/microvm-macos-grill.md#are-these-full-vms-and-what-can-we-limit)
        [Virtual Machines grill](docs/design/microvm-grill.md)

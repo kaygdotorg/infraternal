@@ -2,12 +2,33 @@
 
 [Owner question on #673](https://git.kayg.org/kayg/infraternal/issues/673) · 2026-11-30
 
-**Recommendation.** Ship the Linux engine in slice 1. Evaluate a small signed
-helper that calls Apple's Virtualization.framework in slice 2. The framework
-runs persistent Linux machines, supports the devices we need for a serial
-console and disk, and gives us a documented save and restore API. Use vfkit
-as a runnable comparison. Keep Apple's Containerization and Shuru as
-comparisons for a separate Linux container or sandbox feature.
+**Owner decision, 2026-11-30 (Q16).** Linux hosts use Cloud Hypervisor in
+slice 1. Mac hosts use our own small signed helper on Apple's
+Virtualization.framework in slice 2. Use vfkit as a runnable comparison.
+Apple's Containerization and Shuru remain comparisons for a separate sandbox
+or Linux container feature.
+
+## Are these full VMs, and what can we limit?
+
+Yes. A Mac-hosted machine boots its own arm64 Linux kernel with virtual CPUs,
+memory and devices. It has a separate guest operating system and can use a
+persistent disk. [Apple Linux VM sample](https://developer.apple.com/documentation/virtualization/running-linux-in-a-virtual-machine)
+
+| Resource | What Apple's public API provides |
+| --- | --- |
+| vCPUs | `cpuCount` sets how many virtual CPUs the guest can use. Apple validates the count against the allowed range. This does not reserve physical cores or set a scheduling quota. [CPU count](https://developer.apple.com/documentation/virtualization/vzvirtualmachineconfiguration/cpucount) |
+| Memory | `memorySize` sets the guest's physical addressable memory at boot. Apple reserves the corresponding virtual memory on the host and supplies pages as needed. This limits guest RAM. The host also uses memory for the VM process and virtual devices. [Memory size](https://developer.apple.com/documentation/virtualization/vzvirtualmachineconfiguration/memorysize) |
+| Disk capacity | The backing image sets the guest block device's capacity. For a raw image, file offsets map directly to virtual disk offsets. A sparse image can use less space on the Mac than its advertised capacity. [Disk images](https://developer.apple.com/documentation/virtualization/vzdiskimagestoragedeviceattachment) |
+| Memory balloon | The virtio balloon can request a lower guest memory target within the boot limit. A guest driver must return the pages. If it does not, the assigned memory stays the same. [Balloon device](https://developer.apple.com/documentation/virtualization/vzvirtiotraditionalmemoryballoondeviceconfiguration) · [Memory target](https://developer.apple.com/documentation/virtualization/vzvirtiotraditionalmemoryballoondevice/targetvirtualmachinememorysize) |
+| CPU shares and fractional caps | The published VM configuration has a vCPU count. It exposes no CPU weights, shares or cap below one vCPU's worth of CPU time. [VM configuration](https://developer.apple.com/documentation/virtualization/vzvirtualmachineconfiguration) |
+| Disk I/O rates | The published block device and local image APIs expose the attachment and its cache and sync modes. They expose no IOPS or bytes-per-second limit. [Virtio block device](https://developer.apple.com/documentation/virtualization/vzvirtioblockdeviceconfiguration) · [Disk image options](https://developer.apple.com/documentation/virtualization/vzdiskimagestoragedeviceattachment) |
+
+Our helper would validate the requested CPU count and RAM, create a
+fixed-capacity disk image, and track configured capacity and actual host
+use. It would check host memory and disk reserves before each start. It
+could enable ballooning for guest images that support it. The helper would
+offer whole vCPUs, a guest RAM limit and a virtual disk capacity. Hard
+fractional CPU or disk I/O caps need a separate, proven mechanism.
 
 ## Which apps run?
 

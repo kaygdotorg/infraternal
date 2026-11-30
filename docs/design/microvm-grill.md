@@ -323,9 +323,9 @@ rounds informed the choice.
   - **QEMU `microvm`:** slowest boot (1,907 ms) and highest memory (164.5 MiB).
   - **libkrun:** consider it for macOS GPU-container sandboxes if that use
     case comes up. The snapshot proposal is still open.
-- **macOS hosts:** Recommend a small signed helper using Apple's
-  Virtualization.framework in slice 2. Round 1 measured 217 ms and 99.3 MiB.
-  See the [Apple silicon survey and measurements](microvm-macos-grill.md).
+- **macOS hosts:** On 2026-11-30 the owner approved our own small signed
+  Apple Virtualization.framework helper for slice 2 (Q16). Round 1 measured
+  217 ms and 99.3 MiB. See the [Mac resource limits and measurements](microvm-macos-grill.md).
 
 ---
 
@@ -388,8 +388,5 @@ $ infraternal vm new --image debian-13 --size large --host edge-arm
 
 ## 6. Open questions for the owner
 
-1. **Mac hosts.** Approve a signed Apple Virtualization.framework helper for
-   slice 2. The [Apple silicon review](microvm-macos-grill.md) covers the launch
-   options, guest limits and M1 measurements. Linux can ship independently.
-2. **Mockup approval.** Review the clickable Virtual Machines states on
+1. **Mockup approval.** Review the clickable Virtual Machines states on
    desktop and phone in Ink and Paper. The CLI preview is already approved.
