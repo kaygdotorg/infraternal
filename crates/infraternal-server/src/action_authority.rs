@@ -1,0 +1,514 @@
+//! The server's single authority check for governed actions, and the audit entry it writes
+//! (D318, D333, D400, D410, #686).
+//!
+//! Each adapter authenticates its caller its own way and then holds a [`Gate`]: the browser socket
+//! with its session, the bearer HTTP adapter with an API key (the remote command, the HTTP API
+//! and MCP), and the private control socket with the kernel's peer credentials. All three ask the
+//! same question in [`Gate::verify`], in this order:
+//!
+//! 1. **Is the caller live?** A session that is unlocked and unexpired, a key that is neither
+//!    expired nor revoked, or a local uid that is root or the server's own account.
+//! 2. **Does the caller hold the grant on the target?** The action's [`Grant`], evaluated in the
+//!    same transaction. A key also needs the action's scope.
+//! 3. **Is the proof enough (D333)?** A browser change needs a passkey tap in the last 15
+//!    minutes. A key inside its scope needs no further tap and can never start a tap-each-time
+//!    action. The local operator needs neither a grant nor a tap (D400): that account can already
+//!    replace the server's binary and database.
+//!
+//! An admitted caller is asked again at the handler's commit points ([`Admission::check`] and
+//! [`Admission::recheck`]), so revocation, expiry and a closed window take effect during slow work.
+//!
+//! **Audit.** Every attempt leaves one entry in `action_audit`: the surface, the actor, the
+//! person, the action, the resolved target and the outcome. A change has its own row. Reads and
+//! refusals are counted per caller, action, outcome and minute, so repeating them cannot grow the
+//! table at the caller's request rate. Entries live [`AUDIT_RETENTION_SECONDS`]. Each outcome is
+//! also logged, because rolling an update back restores the database copy taken before it (D295)
+//! and with it the audit as it was then.
+
+use crate::auth::Auth;
+use infraternal_plugin_api::{
+    ADMIN_WINDOW_SECONDS, ActionDef, Operation,
+    authority::{ActionCall, Admission, Grant, Proof, Refusal, Surface},
+    fresh_session_tx,
+    storage::begin_immediate,
+};
+use sqlx::{Sqlite, SqlitePool, Transaction};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicI64, Ordering},
+};
+
+/// Audit rows are kept for 90 days.
+pub(crate) const AUDIT_RETENTION_SECONDS: i64 = 90 * 86_400;
+/// Most counted-read rows kept. Changes and refusals are never evicted before their age.
+const COUNTED_READ_MAX_ROWS: i64 = 100_000;
+/// A change still `pending` after this never finished: the caller went away or the server
+/// restarted in the middle.
+const PENDING_SECONDS: i64 = 3600;
+/// Retention runs at most this often, piggybacked on an audit write; there is no idle task.
+const PRUNE_INTERVAL_SECONDS: i64 = 3600;
+/// When this process last pruned the action audit.
+static LAST_PRUNE: AtomicI64 = AtomicI64::new(i64::MIN);
+
+/// Whether a local caller with kernel uid `peer` is the local operator of a server whose process
+/// runs as `server` (D400): root, or the server's own account. Nobody else.
+#[must_use]
+pub fn caller_allowed(peer: u32, server: u32) -> bool {
+    peer == 0 || peer == server
+}
+
+/// Who an adapter authenticated. Each variant carries only what the check reads again.
+#[derive(Clone)]
+pub(crate) enum Caller {
+    /// A process on the server machine, identified by the kernel's peer credentials.
+    #[cfg_attr(
+        not(any(feature = "release", test)),
+        expect(
+            dead_code,
+            reason = "only the control socket, built with `release`, has a local operator"
+        )
+    )]
+    Local {
+        /// The peer's effective uid, from `SO_PEERCRED`.
+        uid: u32,
+    },
+    /// A signed-in browser.
+    Session {
+        /// The account the session belongs to.
+        person: String,
+        /// The one-way hash of the session cookie.
+        token_hash: String,
+    },
+    /// An API key: the remote command, the HTTP API or MCP.
+    Key {
+        /// The key store, which owns expiry, renewal and revocation.
+        auth: Auth,
+        /// The account that approved the key.
+        person: String,
+        /// The one-way hash of the key.
+        key_hash: String,
+    },
+}
+
+impl Caller {
+    /// The audit's actor kind and identifier. Never a secret.
+    fn actor(&self) -> (&'static str, String) {
+        match self {
+            Self::Local { uid } => ("local", format!("uid:{uid}")),
+            Self::Session { token_hash, .. } => ("session", token_hash.clone()),
+            Self::Key { key_hash, .. } => ("key", key_hash.clone()),
+        }
+    }
+
+    /// The account an authenticated remote caller claims, for the record of a refusal.
+    fn person(&self) -> Option<&str> {
+        match self {
+            Self::Local { .. } => None,
+            Self::Session { person, .. } | Self::Key { person, .. } => Some(person),
+        }
+    }
+}
+
+/// One caller's way into the check. An adapter builds it from what it authenticated and calls
+/// [`Gate::admit`] for each governed call.
+#[derive(Clone)]
+pub(crate) struct Gate {
+    /// The server database.
+    pub(crate) pool: SqlitePool,
+    /// Where the caller came from, for the audit.
+    pub(crate) surface: Surface,
+    /// The authenticated caller.
+    pub(crate) caller: Caller,
+}
+
+impl Gate {
+    /// Admit one call, or record why not.
+    ///
+    /// A remote call whose attempt cannot be recorded does not run. The local operator's call
+    /// runs even then (D400): that account can already do everything on this machine, and this
+    /// socket is the way back when the database cannot be written, for example on a full disk.
+    /// Its attempt and outcome are then only in the log.
+    ///
+    /// # Errors
+    /// The check's refusal, or [`Refusal::Unavailable`] when it could not be made or recorded.
+    pub(crate) async fn admit(&self, call: &ActionCall<'_>) -> Result<Arc<dyn Admission>, Refusal> {
+        match self.admit_recorded(call).await {
+            Err(Refusal::Unavailable) if self.is_local_operator() => {
+                tracing::warn!(
+                    action = call.action.id,
+                    "the action audit could not be written; the local operator's action runs and is logged only"
+                );
+                Ok(Arc::new(Admitted {
+                    gate: self.clone(),
+                    action: call.action,
+                    person: None,
+                    pending: None,
+                    unrecorded: true,
+                    target: Mutex::new(call.target.clone()),
+                    refused: Mutex::new(None),
+                }))
+            }
+            verdict => verdict,
+        }
+    }
+
+    /// Whether this caller is the local operator, by the kernel's word.
+    fn is_local_operator(&self) -> bool {
+        matches!(self.caller, Caller::Local { uid } if caller_allowed(uid, nix::unistd::geteuid().as_raw()))
+    }
+
+    /// [`Gate::admit`] with the attempt on record.
+    async fn admit_recorded(&self, call: &ActionCall<'_>) -> Result<Arc<dyn Admission>, Refusal> {
+        let now = now()?;
+        let mut tx = begin_immediate(&self.pool).await.map_err(unavailable)?;
+        let verdict = self.verify(&mut tx, &call.action, call.grant).await;
+        match verdict {
+            Ok(person) => {
+                // A read is counted when it ends; a change is on record before it can happen.
+                let pending = if call.action.proof() == Proof::Live {
+                    None
+                } else {
+                    let (actor, actor_id) = self.caller.actor();
+                    Some(
+                        sqlx::query_scalar("INSERT INTO action_audit(surface,actor,actor_id,person_id,action_id,target_id,state,occurred_at) VALUES(?,?,?,?,?,?,'pending',?) RETURNING id")
+                            .bind(self.surface.label())
+                            .bind(actor)
+                            .bind(actor_id)
+                            .bind(person.as_deref())
+                            .bind(call.action.id)
+                            .bind(call.target.as_deref())
+                            .bind(now)
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(unavailable)?,
+                    )
+                };
+                tx.commit().await.map_err(unavailable)?;
+                Ok(Arc::new(Admitted {
+                    gate: self.clone(),
+                    action: call.action,
+                    person,
+                    pending,
+                    unrecorded: false,
+                    target: Mutex::new(call.target.clone()),
+                    refused: Mutex::new(None),
+                }))
+            }
+            Err(refusal) => {
+                // The commit also keeps the tombstone the key check writes for an expired key.
+                self.count(
+                    &mut tx,
+                    &call.action,
+                    self.caller.person(),
+                    call.target.as_deref(),
+                    ("denied", refusal.code()),
+                    now,
+                )
+                .await
+                .map_err(unavailable)?;
+                tx.commit().await.map_err(unavailable)?;
+                self.log(&call.action, "denied", refusal.code());
+                prune_if_due(&self.pool, now).await;
+                Err(refusal)
+            }
+        }
+    }
+
+    /// The check itself, inside the caller's writer transaction. Returns the account the call
+    /// acts for.
+    async fn verify(
+        &self,
+        tx: &mut Transaction<'static, Sqlite>,
+        action: &ActionDef,
+        grant: &dyn Grant,
+    ) -> Result<Option<String>, Refusal> {
+        match &self.caller {
+            Caller::Local { uid } => {
+                if !caller_allowed(*uid, nix::unistd::geteuid().as_raw()) {
+                    return Err(Refusal::NotPermitted);
+                }
+                // D400: no grant and no tap. The owner is who the change is recorded for.
+                sqlx::query_scalar("SELECT id FROM users WHERE owner=1 ORDER BY id LIMIT 1")
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(unavailable)
+            }
+            Caller::Session { person, token_hash } => {
+                let now = now()?;
+                let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>MAX(?,unixepoch()))")
+                    .bind(token_hash)
+                    .bind(person)
+                    .bind(now)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(unavailable)?;
+                // The grant is asked before the proof: a tap cannot help a person without one.
+                if !live || !grant.held(tx, person).await? {
+                    return Err(Refusal::NotPermitted);
+                }
+                match action.proof() {
+                    Proof::Live => {}
+                    Proof::AdminWindow => {
+                        let fresh =
+                            fresh_session_tx(tx, token_hash, person, now, ADMIN_WINDOW_SECONDS)
+                                .await
+                                .map_err(unavailable)?;
+                        if !fresh {
+                            return Err(Refusal::ProofRequired);
+                        }
+                    }
+                    // Spent only by that action's own bound ceremony (D336), never here.
+                    Proof::EachTime => return Err(Refusal::ProofRequired),
+                }
+                Ok(Some(person.clone()))
+            }
+            Caller::Key {
+                auth,
+                person,
+                key_hash,
+            } => {
+                let Some(scope) = action.api_scope.filter(|_| action.key_callable()) else {
+                    return Err(Refusal::NotPermitted);
+                };
+                let holder = auth
+                    .api_authorize_key_hash_tx(tx, key_hash, scope, None)
+                    .await
+                    .map_err(|_| Refusal::Unavailable)?;
+                if holder.as_deref() != Some(person.as_str()) || !grant.held(tx, person).await? {
+                    return Err(Refusal::NotPermitted);
+                }
+                Ok(Some(person.clone()))
+            }
+        }
+    }
+
+    /// Count one read or refusal in its row for this caller, action, outcome and minute.
+    async fn count(
+        &self,
+        tx: &mut Transaction<'static, Sqlite>,
+        action: &ActionDef,
+        person: Option<&str>,
+        target: Option<&str>,
+        (state, result): (&str, &str),
+        now: i64,
+    ) -> Result<(), sqlx::Error> {
+        let (actor, actor_id) = self.caller.actor();
+        sqlx::query("INSERT INTO action_audit(surface,actor,actor_id,person_id,action_id,target_id,state,result,occurred_at,completed_at,minute) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(actor,actor_id,surface,action_id,state,result,minute) WHERE minute IS NOT NULL DO UPDATE SET calls=calls+1,completed_at=excluded.completed_at")
+            .bind(self.surface.label())
+            .bind(actor)
+            .bind(actor_id)
+            .bind(person)
+            .bind(action.id)
+            .bind(target)
+            .bind(state)
+            .bind(result)
+            .bind(now)
+            .bind(now)
+            .bind(now - now.rem_euclid(60))
+            .execute(&mut **tx)
+            .await
+            .map(|_| ())
+    }
+
+    /// Log one outcome. The line survives a database restore; it names no secret and no input.
+    fn log(&self, action: &ActionDef, state: &str, result: &str) {
+        tracing::info!(
+            action = action.id,
+            surface = self.surface.label(),
+            actor = self.caller.actor().0,
+            state,
+            result,
+            "governed_action"
+        );
+    }
+}
+
+/// A call that passed the check, and the handle on its audit entry.
+struct Admitted {
+    /// The caller, asked again at every commit point.
+    gate: Gate,
+    /// The admitted action.
+    action: ActionDef,
+    /// The account the call acts for.
+    person: Option<String>,
+    /// The open row of a change; reads have none.
+    pending: Option<i64>,
+    /// The local operator's call on a database that could not be written: logged only.
+    unrecorded: bool,
+    /// The target as the handler resolved it.
+    target: Mutex<Option<String>>,
+    /// Set when a later check refused, so the entry says denied rather than failed.
+    refused: Mutex<Option<Refusal>>,
+}
+
+impl Admitted {
+    /// Remember a later refusal for the audit entry and pass the answer on.
+    fn note<T>(&self, verdict: Result<T, Refusal>) -> Result<(), Refusal> {
+        verdict.map(|_| ()).inspect_err(|refusal| {
+            *self
+                .refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*refusal);
+        })
+    }
+
+    /// Write the outcome: complete the open row, or count a read. A refusal found after
+    /// admission is counted like any other refusal, replacing the open row.
+    async fn record(&self, state: &str, result: &str, now: i64) -> Result<(), sqlx::Error> {
+        let target = self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut tx = begin_immediate(&self.gate.pool).await?;
+        match self.pending {
+            Some(id) if state != "denied" => {
+                sqlx::query("UPDATE action_audit SET state=?,result=?,target_id=?,completed_at=? WHERE id=? AND state='pending'")
+                    .bind(state)
+                    .bind(result)
+                    .bind(target.as_deref())
+                    .bind(now)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            pending => {
+                if let Some(id) = pending {
+                    sqlx::query("DELETE FROM action_audit WHERE id=? AND state='pending'")
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                self.gate
+                    .count(
+                        &mut tx,
+                        &self.action,
+                        self.person.as_deref(),
+                        target.as_deref(),
+                        (state, result),
+                        now,
+                    )
+                    .await?;
+            }
+        }
+        tx.commit().await
+    }
+}
+
+impl Admission for Admitted {
+    fn person(&self) -> Option<&str> {
+        self.person.as_deref()
+    }
+
+    fn surface(&self) -> Surface {
+        self.gate.surface
+    }
+
+    fn name_target(&self, target: String) {
+        *self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target);
+    }
+
+    fn recheck<'a>(&'a self, grant: &'a dyn Grant) -> Operation<'a, Result<(), Refusal>> {
+        Box::pin(async move {
+            // The local operator's identity is fixed for the connection; asking again needs no
+            // database, which a recovery may be unable to write.
+            if self.gate.is_local_operator() {
+                return Ok(());
+            }
+            let mut tx = begin_immediate(&self.gate.pool)
+                .await
+                .map_err(unavailable)?;
+            let verdict = self.gate.verify(&mut tx, &self.action, grant).await;
+            tx.commit().await.map_err(unavailable)?;
+            self.note(verdict)
+        })
+    }
+
+    fn check<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'static, Sqlite>,
+        grant: &'a dyn Grant,
+    ) -> Operation<'a, Result<(), Refusal>> {
+        Box::pin(async move {
+            let verdict = self.gate.verify(tx, &self.action, grant).await;
+            self.note(verdict)
+        })
+    }
+
+    fn finish(&self, outcome: Result<(), &'static str>) -> Operation<'_, ()> {
+        Box::pin(async move {
+            let refused = *self
+                .refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (state, result) = match (outcome, refused) {
+                (Ok(()), _) => ("complete", ""),
+                (Err(_), Some(refusal)) => ("denied", refusal.code()),
+                (Err(reason), None) => ("failed", reason),
+            };
+            self.gate.log(&self.action, state, result);
+            let Ok(now) = now() else { return };
+            if self.unrecorded {
+                return;
+            }
+            // The effect has already happened or not; a lost record is reported, not retried.
+            if self.record(state, result, now).await.is_err() {
+                tracing::warn!(
+                    action = self.action.id,
+                    "an action's audit entry could not be completed"
+                );
+            }
+            prune_if_due(&self.gate.pool, now).await;
+        })
+    }
+}
+
+/// Apply the retention bounds to the action audit.
+pub(crate) async fn prune(pool: &SqlitePool, now: i64) -> Result<(), sqlx::Error> {
+    let mut tx = begin_immediate(pool).await?;
+    sqlx::query("UPDATE action_audit SET state='failed',result='unfinished',completed_at=? WHERE state='pending' AND occurred_at<?")
+        .bind(now)
+        .bind(now.saturating_sub(PENDING_SECONDS))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM action_audit WHERE occurred_at<?")
+        .bind(now.saturating_sub(AUDIT_RETENTION_SECONDS))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM action_audit WHERE minute IS NOT NULL AND state<>'denied' AND minute<=(SELECT minute FROM action_audit WHERE minute IS NOT NULL AND state<>'denied' ORDER BY minute DESC LIMIT 1 OFFSET ?)")
+        .bind(COUNTED_READ_MAX_ROWS)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+/// One caller per interval wins the swap and prunes; a failed prune retries next interval.
+async fn prune_if_due(pool: &SqlitePool, now: i64) {
+    let last = LAST_PRUNE.load(Ordering::Acquire);
+    if now < last.saturating_add(PRUNE_INTERVAL_SECONDS)
+        || LAST_PRUNE
+            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return;
+    }
+    let _ = prune(pool, now).await;
+}
+
+/// The server's clock for session expiry and audit times.
+fn now() -> Result<i64, Refusal> {
+    crate::runtime::unix_seconds().map_err(|_| Refusal::Unavailable)
+}
+
+/// Every storage failure of the check refuses without detail.
+fn unavailable(_: sqlx::Error) -> Refusal {
+    Refusal::Unavailable
+}
+
+/// The check on its own, against the shipped schema.
+#[cfg(test)]
+#[path = "action_authority_tests.rs"]
+mod tests;

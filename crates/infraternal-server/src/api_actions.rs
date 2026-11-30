@@ -64,8 +64,9 @@ fn bearer_only(headers: &HeaderMap) -> Option<&str> {
 /// then, whatever any key does afterwards. Reads (`Effect::Read`) are therefore not one row
 /// per call: they are counted in `api_read_audit`, one row per key, action and minute, and
 /// only that table has a row cap. Changing rows stay bounded by the per-key rate limit
-/// (at most 30 a minute per key) times the 90 days; denials by one a minute per key.
-pub(crate) const AUDIT_RETENTION_SECONDS: i64 = 90 * 86_400;
+/// (at most 30 a minute per key) times the 90 days; denials by one a minute per key. Governed
+/// actions keep the same rules in their own table ([`crate::action_authority`]).
+pub(crate) use crate::action_authority::AUDIT_RETENTION_SECONDS;
 const READ_AUDIT_MAX_ROWS: i64 = 100_000;
 /// No key action stays open this long: HTTP actions time out after 15 s, the bootstrap
 /// stream finishes its row as soon as the batch starts, and a removal request expires after

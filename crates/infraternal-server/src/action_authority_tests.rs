@@ -1,0 +1,483 @@
+//! The one check against the shipped schema: who is admitted for each proof, what a later check
+//! sees after authority ends, and the single audit entry each attempt leaves.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+use infraternal_plugin_api::{
+    DryRun, Effect, Permission, SchemaRef, Target,
+    authority::{Owner, dispatch},
+};
+
+/// An ordinary admin change inside the `settings:write` scope.
+const CHANGE: ActionDef = ActionDef {
+    id: "fixture.change",
+    summary: "Change",
+    instructions: &["Change."],
+    input: SchemaRef("Empty"),
+    output: SchemaRef("Empty"),
+    permission: Permission::One("server.configure"),
+    effect: Effect::Write,
+    target: Target::Global,
+    dry_run: DryRun::Unsupported,
+    opens: None,
+    api_scope: Some("settings:write"),
+    fresh_passkey: false,
+};
+/// A read inside the `settings:read` scope.
+const READ: ActionDef = ActionDef {
+    id: "fixture.read",
+    effect: Effect::Read,
+    api_scope: Some("settings:read"),
+    ..CHANGE
+};
+/// One of D333's tap-each-time changes.
+const EACH_TIME: ActionDef = ActionDef {
+    id: "fixture.each",
+    fresh_passkey: true,
+    ..CHANGE
+};
+/// A change no key may start: it declares no scope.
+const UNSCOPED: ActionDef = ActionDef {
+    id: "fixture.unscoped",
+    api_scope: None,
+    ..CHANGE
+};
+
+/// The shipped schema with an owner and a member, and the key store on it.
+async fn fixture() -> (SqlitePool, Auth) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let auth = Auth::new(pool.clone(), "localhost", "https://localhost")
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'x','owner','Owner'),('member','member',0,'x','member','Member')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    (pool, auth)
+}
+
+/// A session for `person` whose tap is `age` seconds old.
+async fn session(pool: &SqlitePool, person: &str, hash: &str, age: i64) -> Gate {
+    sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES(?,?,'browser',unixepoch()+600,unixepoch()-?,1)")
+        .bind(hash)
+        .bind(person)
+        .bind(age)
+        .execute(pool)
+        .await
+        .unwrap();
+    Gate {
+        pool: pool.clone(),
+        surface: Surface::Web,
+        caller: Caller::Session {
+            person: person.into(),
+            token_hash: hash.into(),
+        },
+    }
+}
+
+/// A live key for `person` with `scopes`, claimed by `claimed`.
+async fn key(
+    pool: &SqlitePool,
+    auth: &Auth,
+    person: &str,
+    claimed: &str,
+    hash: &str,
+    scopes: &str,
+) -> Gate {
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'cli',?,unixepoch(),unixepoch()+600,0)")
+        .bind(hash)
+        .bind(person)
+        .bind(scopes)
+        .execute(pool)
+        .await
+        .unwrap();
+    Gate {
+        pool: pool.clone(),
+        surface: Surface::Cli,
+        caller: Caller::Key {
+            auth: auth.clone(),
+            person: claimed.into(),
+            key_hash: hash.into(),
+        },
+    }
+}
+
+/// The local operator with kernel uid `uid`.
+fn local(pool: &SqlitePool, uid: u32) -> Gate {
+    Gate {
+        pool: pool.clone(),
+        surface: Surface::Local,
+        caller: Caller::Local { uid },
+    }
+}
+
+/// Ask the gate to admit `action` on the server itself.
+async fn admit(gate: &Gate, action: ActionDef) -> Result<Arc<dyn Admission>, Refusal> {
+    gate.admit(&ActionCall {
+        action,
+        target: None,
+        grant: &Owner,
+    })
+    .await
+}
+
+/// `(actor, action, state, result, calls)` for every entry, oldest first.
+async fn audit(pool: &SqlitePool) -> Vec<(String, String, String, String, i64)> {
+    sqlx::query_as("SELECT actor,action_id,state,result,calls FROM action_audit ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// D400: root or the server's own account needs neither a grant nor a tap; any other local
+/// account is refused and recorded.
+#[tokio::test]
+async fn only_the_local_operator_passes_without_a_grant_or_a_tap() {
+    let (pool, _) = fixture().await;
+    let me = nix::unistd::geteuid().as_raw();
+    for action in [CHANGE, READ, EACH_TIME, UNSCOPED] {
+        let admitted = admit(&local(&pool, me), action).await.unwrap();
+        assert_eq!(admitted.person(), Some("owner"));
+        assert_eq!(admitted.surface(), Surface::Local);
+    }
+    let other = if me == 0 { 1000 } else { me + 1 };
+    assert_eq!(
+        admit(&local(&pool, other), READ).await.err(),
+        Some(Refusal::NotPermitted)
+    );
+    let last = audit(&pool).await.pop().unwrap();
+    assert_eq!(
+        (last.0.as_str(), last.2.as_str(), last.3.as_str()),
+        ("local", "denied", "not_permitted")
+    );
+}
+
+/// D333 for the browser: a read needs a live session, a change needs the 15-minute window, a
+/// tap-each-time change is never covered by it, and a member holds no server grant.
+#[tokio::test]
+async fn a_browser_needs_the_grant_and_for_a_change_the_admin_window() {
+    let (pool, _) = fixture().await;
+    let fresh = session(&pool, "owner", "fresh", 0).await;
+    let edge = session(&pool, "owner", "edge", ADMIN_WINDOW_SECONDS - 5).await;
+    let stale = session(&pool, "owner", "stale", ADMIN_WINDOW_SECONDS + 1).await;
+    let member = session(&pool, "member", "member", 0).await;
+    assert!(admit(&fresh, CHANGE).await.is_ok());
+    assert!(admit(&edge, CHANGE).await.is_ok());
+    assert!(admit(&stale, READ).await.is_ok());
+    assert_eq!(
+        admit(&stale, CHANGE).await.err(),
+        Some(Refusal::ProofRequired)
+    );
+    assert_eq!(
+        admit(&fresh, EACH_TIME).await.err(),
+        Some(Refusal::ProofRequired)
+    );
+    for action in [READ, CHANGE] {
+        assert_eq!(
+            admit(&member, action).await.err(),
+            Some(Refusal::NotPermitted)
+        );
+    }
+    sqlx::query("UPDATE sessions SET unlocked=0 WHERE token_hash='fresh'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(admit(&fresh, READ).await.err(), Some(Refusal::NotPermitted));
+}
+
+/// D333 for keys: the scope, a live key of the claimed person and the grant; no tap; never a
+/// tap-each-time or unscoped action.
+#[tokio::test]
+async fn a_key_needs_its_scope_a_live_owner_and_never_starts_a_tap_each_time_action() {
+    let (pool, auth) = fixture().await;
+    let write = key(
+        &pool,
+        &auth,
+        "owner",
+        "owner",
+        "write",
+        r#"["settings:write"]"#,
+    )
+    .await;
+    let read = key(
+        &pool,
+        &auth,
+        "owner",
+        "owner",
+        "read",
+        r#"["settings:read"]"#,
+    )
+    .await;
+    let member = key(
+        &pool,
+        &auth,
+        "member",
+        "member",
+        "member",
+        r#"["settings:write"]"#,
+    )
+    .await;
+    let forged = key(
+        &pool,
+        &auth,
+        "member",
+        "owner",
+        "forged",
+        r#"["settings:write"]"#,
+    )
+    .await;
+    assert!(admit(&write, CHANGE).await.is_ok());
+    assert!(admit(&read, READ).await.is_ok());
+    for (gate, action) in [
+        (&read, CHANGE),
+        (&write, READ),
+        (&write, EACH_TIME),
+        (&write, UNSCOPED),
+        (&member, CHANGE),
+        (&forged, CHANGE),
+    ] {
+        assert_eq!(
+            admit(gate, action).await.err(),
+            Some(Refusal::NotPermitted),
+            "{}",
+            action.id
+        );
+    }
+    sqlx::query("UPDATE api_keys SET expires_at=unixepoch()-1 WHERE token_hash='write'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        admit(&write, CHANGE).await.err(),
+        Some(Refusal::NotPermitted)
+    );
+    let dead: bool = sqlx::query_scalar("SELECT dead FROM api_keys WHERE token_hash='write'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(dead, "an expired key stays ended");
+}
+
+/// Authority that ends during slow work refuses at the next check, and the one entry says denied.
+#[tokio::test]
+async fn a_later_check_refuses_ended_authority_and_the_entry_says_denied() {
+    let (pool, auth) = fixture().await;
+    for (gate, end) in [
+        (
+            session(&pool, "owner", "slow", 0).await,
+            "UPDATE sessions SET fresh=0 WHERE token_hash='slow'",
+        ),
+        (
+            key(
+                &pool,
+                &auth,
+                "owner",
+                "owner",
+                "slow-key",
+                r#"["settings:write"]"#,
+            )
+            .await,
+            "UPDATE api_keys SET dead=1 WHERE token_hash='slow-key'",
+        ),
+    ] {
+        let admitted = admit(&gate, CHANGE).await.unwrap();
+        assert_eq!(admitted.recheck(&Owner).await, Ok(()));
+        sqlx::query(end).execute(&pool).await.unwrap();
+        let mut tx = begin_immediate(&pool).await.unwrap();
+        assert!(admitted.check(&mut tx, &Owner).await.is_err());
+        drop(tx);
+        admitted.finish(Err("not permitted")).await;
+    }
+    let states: Vec<_> = audit(&pool)
+        .await
+        .into_iter()
+        .map(|row| (row.0, row.2, row.3))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("session".into(), "denied".into(), "proof_required".into()),
+            ("key".into(), "denied".into(), "not_permitted".into()),
+        ]
+    );
+}
+
+/// Each change has its own entry; repeated reads and refusals share a counted entry.
+#[tokio::test]
+async fn changes_have_their_own_entry_and_repeats_of_reads_and_refusals_are_counted() {
+    let (pool, _) = fixture().await;
+    let gate = session(&pool, "owner", "counted", 0).await;
+    let stale = session(&pool, "owner", "counted-stale", 10_000).await;
+    for answer in [Ok(()), Err("a different release is staged")] {
+        let admitted = admit(&gate, CHANGE).await.unwrap();
+        admitted.name_target("edge-1".into());
+        admitted.finish(answer).await;
+    }
+    for _ in 0..3 {
+        let host = Host(gate.clone());
+        dispatch(
+            &host,
+            ActionCall {
+                action: READ,
+                target: None,
+                grant: &Owner,
+            },
+            |_| async { Ok::<_, &'static str>(()) },
+        )
+        .await
+        .unwrap();
+        assert!(admit(&stale, CHANGE).await.is_err());
+    }
+    let rows = audit(&pool).await;
+    let total = |action: &str, state: &str| -> (usize, i64) {
+        let matching: Vec<_> = rows
+            .iter()
+            .filter(|row| row.1 == action && row.2 == state)
+            .collect();
+        (matching.len(), matching.iter().map(|row| row.4).sum())
+    };
+    assert_eq!(total("fixture.change", "complete"), (1, 1));
+    assert_eq!(total("fixture.change", "failed"), (1, 1));
+    // A minute boundary may split a count in two; the calls are all there.
+    assert!(matches!(total("fixture.change", "denied"), (1 | 2, 3)));
+    assert!(matches!(total("fixture.read", "complete"), (1 | 2, 3)));
+    let targets: Vec<String> = sqlx::query_scalar(
+        "SELECT target_id FROM action_audit WHERE state='complete' AND action_id='fixture.change'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(targets, ["edge-1"]);
+}
+
+/// Retention closes a change that never finished and removes entries past their age.
+#[tokio::test]
+async fn retention_closes_unfinished_entries_and_removes_old_ones() {
+    let (pool, _) = fixture().await;
+    let gate = session(&pool, "owner", "retained", 0).await;
+    let _abandoned = admit(&gate, CHANGE).await.unwrap();
+    let later = crate::runtime::unix_seconds().unwrap() + PENDING_SECONDS + 1;
+    prune(&pool, later).await.unwrap();
+    let rows = audit(&pool).await;
+    assert_eq!(
+        (rows[0].2.as_str(), rows[0].3.as_str()),
+        ("failed", "unfinished")
+    );
+    prune(&pool, later + AUDIT_RETENTION_SECONDS).await.unwrap();
+    assert_eq!(audit(&pool).await, Vec::new());
+}
+
+/// When the audit cannot be written, no remote call runs, and the local operator's recovery
+/// actions still do (D400).
+#[tokio::test]
+async fn an_unwritable_audit_stops_remote_callers_and_not_the_local_operator() {
+    let (pool, _) = fixture().await;
+    let browser = session(&pool, "owner", "unwritable", 0).await;
+    sqlx::query("DROP TABLE action_audit")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        admit(&browser, CHANGE).await.err(),
+        Some(Refusal::Unavailable)
+    );
+    let operator = local(&pool, nix::unistd::geteuid().as_raw());
+    for action in [CHANGE, READ] {
+        let admitted = admit(&operator, action).await.unwrap();
+        assert_eq!(admitted.recheck(&Owner).await, Ok(()));
+        admitted.finish(Ok(())).await;
+    }
+}
+
+/// What the check costs a read and a change on a real WAL database, printed for the perf record.
+#[tokio::test]
+#[ignore = "measurement: run alone and read the METRIC line; not a pass or fail limit"]
+async fn measure_the_check_on_a_file_database() {
+    let path = std::env::temp_dir().join(format!("authority-{}.sqlite", uuid::Uuid::new_v4()));
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(8)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'x','owner','Owner')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let host = Host(session(&pool, "owner", "measured", 0).await);
+    for (name, action) in [("read", READ), ("change", CHANGE)] {
+        let mut times = Vec::with_capacity(500);
+        for _ in 0..500 {
+            let started = std::time::Instant::now();
+            dispatch(
+                &host,
+                ActionCall {
+                    action,
+                    target: None,
+                    grant: &Owner,
+                },
+                |_| async { Ok::<_, &'static str>(()) },
+            )
+            .await
+            .unwrap();
+            times.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "METRIC action_check kind={name} samples=500 p50_ms={:.3} p99_ms={:.3} arch={} load={}",
+            times[250],
+            times[495],
+            std::env::consts::ARCH,
+            std::fs::read_to_string("/proc/loadavg").unwrap().trim()
+        );
+    }
+    pool.close().await;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.clone().into_os_string();
+        file.push(suffix);
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// A host that admits through one gate, as an adapter does.
+struct Host(Gate);
+
+impl infraternal_plugin_api::SocketHost for Host {
+    fn user_id(&self) -> &'static str {
+        "owner"
+    }
+    fn token_hash(&self) -> &'static str {
+        "fixture"
+    }
+    fn authorized<'a>(
+        &'a self,
+        operation: Operation<'a, Result<(), ()>>,
+    ) -> Operation<'a, Result<(), ()>> {
+        operation
+    }
+    fn fresh(&self, _: i64) -> Operation<'_, bool> {
+        Box::pin(async { false })
+    }
+    fn live(&self) -> Operation<'_, bool> {
+        Box::pin(async { true })
+    }
+    fn may_configure(&self) -> Operation<'_, bool> {
+        Box::pin(async { false })
+    }
+    fn admit<'a>(
+        &'a self,
+        call: &'a ActionCall<'_>,
+    ) -> Operation<'a, Result<Arc<dyn Admission>, Refusal>> {
+        Box::pin(self.0.admit(call))
+    }
+}
