@@ -470,7 +470,7 @@ async fn dispatch(
             .into_response(),
         Err(Error::Conflict) => {
             let mut body = json!({"error":"username already exists"});
-            if action == "people-invite" {
+            if matches!(action.as_str(), "people-invite" | "people-command-approve") {
                 body["code"] = json!("people_username_taken");
             }
             (StatusCode::CONFLICT, Json(body)).into_response()

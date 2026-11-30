@@ -1373,3 +1373,74 @@ async fn j1474_reserved_name_at_tap_start_has_a_typed_code() {
         "the web gets no typed code for a reserved name"
     );
 }
+
+/// The approval page receives a taken-name code when the name becomes occupied.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn people_cli_browser_approval_reports_taken_name() {
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let router = super::super::http::runtime_router(
+        f.auth.clone(),
+        None,
+        crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
+        EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::from_source(None),
+    );
+    let key = random();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'test-cli','[\"people:write\"]',?,?,?)")
+        .bind(hash(&key)).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
+        .execute(&f.auth.pool).await.unwrap();
+    let send = |path: &str, body: Value| {
+        router.clone().oneshot(
+            Request::post(path)
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {key}"))
+                .header("cookie", format!("__Host-infraternal={}", f.session))
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let started = send(
+        "/auth/people-command-start",
+        json!({"kind":"invite","username":"asha"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started.status(), 200);
+    let started: Value =
+        serde_json::from_slice(&started.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let token = str_field(&started, "request");
+
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"asha","role":"member"}),
+        NOW,
+    )
+    .await;
+    f.auth
+        .create_people_invite(&f.session, "asha", Role::Member, NOW)
+        .await
+        .unwrap();
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.command","request":hash(token)}),
+        NOW,
+    )
+    .await;
+    let refused = send("/auth/people-command-approve", json!({"token":token}))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+    let refused: Value =
+        serde_json::from_slice(&refused.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(refused["code"], "people_username_taken");
+}
