@@ -1323,3 +1323,44 @@ async fn j1474_removed_admin_keeps_no_rotated_link() {
         "a removed Admin's rotated link still created an account (admin={admin_row:?})"
     );
 }
+
+/// J1474 probe: what the web client receives at the first request of a People tap.
+#[tokio::test]
+async fn j1474_reserved_name_at_tap_start_has_a_typed_code() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let router = super::super::http::router(f.auth.clone());
+    let mut seen = Vec::new();
+    for username in ["asha", "root"] {
+        let body = json!({"user_id":f.user,"action":{"kind":"people.invite","username":username,"role":"member"}});
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/auth/login-start")
+                    .header("origin", ORIGIN)
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("__Host-infraternal={}", f.session))
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        println!(
+            "J1474 login-start {username}: status={status} code={} error={}",
+            value["code"], value["error"]
+        );
+        seen.push((status, value["code"].clone()));
+    }
+    assert_eq!(seen[0].0, 200, "control: an ordinary name starts the tap");
+    assert_eq!(
+        seen[1].1,
+        json!("people_username_invalid"),
+        "the web gets no typed code for a reserved name"
+    );
+}

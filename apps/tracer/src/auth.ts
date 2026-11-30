@@ -663,7 +663,7 @@ async function post<Result = unknown>(action: string, body: unknown, headers: Re
     throw new AuthError("Couldn't reach the infraternal server. Check your connection and try again.");
   }
   if (!response.ok) {
-    if (action.startsWith("people-") || action === "registration-finish") {
+    if (action.startsWith("people-") || action === "registration-finish" || action === "login-start") {
       const answer = await response.json().catch(() => undefined) as { code?: unknown } | undefined;
       if (typeof answer?.code === "string" && Object.hasOwn(PEOPLE_ERROR_MESSAGES, answer.code)) {
         const code = answer.code as keyof typeof PEOPLE_ERROR_MESSAGES;

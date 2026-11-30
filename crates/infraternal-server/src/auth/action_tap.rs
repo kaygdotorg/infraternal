@@ -78,7 +78,7 @@ impl TapAction {
                 api_key_lifetime_days,
             } if !(1..=365).contains(api_key_lifetime_days) => Err(Error::Invalid),
             Self::InvitePerson { username, .. } if !super::setup::valid_new_username(username) => {
-                Err(Error::Invalid)
+                Err(Error::PeopleUsernameInvalid)
             }
             Self::PeopleCommand { request } => super::crypto::valid_secret(request),
             Self::RotatePeopleInvite { id }

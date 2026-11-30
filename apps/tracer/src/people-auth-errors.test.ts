@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Exercise the typed People responses before they reach a card or join page. */
 import { expect, test } from "bun:test";
-import { previewInvite } from "./auth";
+import { changePeople, previewInvite } from "./auth";
 
 test("People refusals distinguish the server code even on the same HTTP status", async () => {
   const fetchBefore = globalThis.fetch;
@@ -17,6 +17,23 @@ test("People refusals distinguish the server code even on the same HTTP status",
       });
       await expect(previewInvite("example")).rejects.toMatchObject({ code, message, status });
     }
+  } finally {
+    globalThis.fetch = fetchBefore;
+  }
+});
+
+test("a reserved name reaches the People window with its own message", async () => {
+  const fetchBefore = globalThis.fetch;
+  const asked: string[] = [];
+  try {
+    globalThis.fetch = Object.assign((url: string) => {
+      asked.push(url);
+      return Promise.resolve(Response.json({ error: "invalid request", code: "people_username_invalid" }, { status: 400 }));
+    }, { preconnect: fetchBefore.preconnect });
+    const message = await changePeople("00000000-0000-4000-8000-000000000000", "probe",
+      { kind: "people.invite", username: "root", role: "member" }).then(() => "accepted", (error: Error) => error.message);
+    expect(asked).toEqual(["/auth/login-start"]);
+    expect(message).toContain("reserved");
   } finally {
     globalThis.fetch = fetchBefore;
   }
