@@ -104,6 +104,56 @@ test("the toolbar button and the palette open the wizard", async ({ page }) => {
   await expect(wizard(page)).toBeVisible();
 });
 
+test("the Mac card shows one copyable command and Back returns to SSH", async ({ page, context }) => {
+  await open(page);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  for (const [width, height] of [[1440, 900], [393, 852], [375, 667]]) {
+    await page.setViewportSize({ width: width!, height: height! });
+    await openWizard(page);
+    await inWizard(page, "Mac").click();
+    const card = onScreen(page, "mac");
+    await expect(card.getByRole("heading", { name: "Add a Mac" })).toBeVisible();
+    const command = `curl -qfsSL --proto-redir =https https://infraternal.com/install | sh -s -- --channel stable --join '${new URL(page.url()).origin}'`;
+    await expect(card.locator("code")).toHaveText(command);
+    await card.getByRole("button", { name: "Copy command" }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
+    const layout = await card.evaluate((panel) => {
+      const code = panel.querySelector("code")!;
+      const command = panel.querySelector(".ah-local-command")!.getBoundingClientRect();
+      const button = panel.querySelector("[data-ah='copy-join-command']")!.getBoundingClientRect();
+      const hint = panel.querySelector(".ah-text")!.getBoundingClientRect();
+      const text = code.getBoundingClientRect();
+      return {
+        centreDelta: Math.abs(text.y + text.height / 2 - button.y - button.height / 2),
+        hintGap: hint.top - command.bottom,
+        overflow: code.scrollWidth - code.clientWidth,
+      };
+    });
+    expect(layout.centreDelta).toBeLessThanOrEqual(0.5);
+    expect(layout.hintGap).toBeGreaterThan(0);
+    expect(layout.overflow).toBeLessThanOrEqual(1);
+    await inWizard(page, "Back").click();
+    await expect(onScreen(page, "discovery").getByRole("textbox", { name: "Hosts to add" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await gone(page);
+  }
+});
+
+test("the Mac command follows the server release channel", async ({ page }) => {
+  await open(page, "&updates=1");
+  await openWizard(page);
+  await inWizard(page, "Mac").click();
+  const command = onScreen(page, "mac").locator("code");
+  await expect(command).toContainText("--channel stable");
+  await inWizard(page, "Back").click();
+  await page.evaluate(() => {
+    const fixture = window as unknown as { __updatesDouble: { setScenario(id: string): void } };
+    fixture.__updatesDouble.setScenario("edge");
+  });
+  await inWizard(page, "Mac").click();
+  await expect(command).toContainText("--channel edge");
+});
+
 test("network access: detected, shown by name, and the host lands in Console and the sidebar", async ({ page }) => {
   await open(page);
   await openWizard(page);

@@ -107,6 +107,7 @@ export function sitePage(chrome: Chrome): string {
 <link rel="icon" href="/docs/icons/dark.svg" type="image/svg+xml" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="/docs/icons/dark-32.png" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="/docs/icons/apple-touch-icon.png" sizes="180x180">
+<link rel="stylesheet" href="/docs/docs-theme.css">
 <link rel="stylesheet" href="/docs/docs.css">
 <link rel="stylesheet" href="/docs/doc.css">
 <link rel="stylesheet" href="/docs/site.css">

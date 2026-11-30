@@ -7,10 +7,10 @@ license.workspace = true
 
 [features]
 default = []
-# Ciphertext-only relay over QUIC DATAGRAM frames, its client and the
-# authenticated address probe codec. Every engine is already in the binary
-# (quinn, rustls, ring, openssl; D176); the feature only gates our code.
-runtime = ["dep:bytes", "dep:openssl", "dep:quinn", "dep:ring", "dep:rustls", "dep:tokio", "dep:tokio-rustls"]
+# Node relay clients use the existing rustls, ring, and WebPKI TLS stack on every host.
+client-runtime = ["dep:bytes", "dep:quinn", "dep:ring", "dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:webpki"]
+# The relay service still reads the server's PEM identity and tracks verified leaf expiry.
+runtime = ["client-runtime", "dep:openssl"]
 # Disposable certificates for tests and namespace fixtures; never shipped.
 test-support = ["runtime"]
 
@@ -25,7 +25,8 @@ openssl = { workspace = true, optional = true }
 quinn = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time", "net", "macros", "io-util"], optional = true }
+webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, optional = true }
 
 tokio-rustls = { workspace = true, optional = true }
 

@@ -1311,6 +1311,20 @@ pub(crate) fn local_enrolled_host(data: &Path, uid: u32) -> io::Result<uuid::Uui
     Ok(identity.host_id)
 }
 
+/// Check whether the Mac's private enrollment names this host, user and HTTPS origin.
+#[cfg(all(machine_up, target_os = "macos"))]
+pub(crate) fn local_enrollment_matches(
+    data: &Path,
+    uid: u32,
+    host: uuid::Uuid,
+    origin: &str,
+) -> io::Result<bool> {
+    let (identity, _) = load_snapshot(data)?;
+    Ok(identity.execution_uid == uid
+        && identity.host_id == host
+        && identity.public_origin.as_deref() == Some(origin))
+}
+
 /// Read and migrate the private fixture identity.
 #[cfg(test)]
 fn migrate_identity(data: &Path) -> io::Result<StoredIdentity> {

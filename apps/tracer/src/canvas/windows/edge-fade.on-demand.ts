@@ -55,8 +55,6 @@ const snap = (v: number): number => Math.round(v * 2) / 2;
 export function createEdgeFade(cx: Ctx): EdgeFade {
   const spans = new Map<ViewRec, WindowSpan[]>();
   const active = new Map<HTMLElement, WrittenStops>();
-  const isCoarse = typeof matchMedia === "function" ? matchMedia("(pointer: coarse)") : undefined;
-
   const clearEl = (el: HTMLElement): void => {
     el.removeAttribute("data-edge-fade");
     el.style.removeProperty("--cl-fade-l0");
@@ -118,7 +116,7 @@ export function createEdgeFade(cx: Ctx): EdgeFade {
     const { tx, z, vw } = t;
     if (vw <= 0 || z <= 0) return;
     // Matches `--r-lg` (1.125 rem) in screen pixels at the current UI scale without a layout read.
-    const fadePx = 18 * currentUiScale() * (isCoarse?.matches ? 1 : 1.1);
+    const fadePx = 18 * currentUiScale();
     const next = new Set<HTMLElement>();
 
     for (const c of cx.views.values()) {

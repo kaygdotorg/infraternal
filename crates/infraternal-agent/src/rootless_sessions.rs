@@ -236,12 +236,32 @@ async fn step<T>(
 /// its proof (its Hello followed by `ShellStopped`). This side bounds each step
 /// it can observe separately: connecting, delivering the request, and each
 /// part of the proof. No clock covers the whole stop. A sealed exit record is
-/// already proof; refusal, a missing rendezvous, an unsupported capability or
-/// a step that hangs fail honestly.
+/// already proof, including when a shim publishes it as the exchange closes.
+/// A closed endpoint without proof, a refusal or a hung step still fails.
 async fn stop(path: PathBuf, id: [u8; 16]) -> io::Result<()> {
     if infraternal_shim::ended::read(&path)?.is_some() {
         return Ok(());
     }
+    let result = stop_live(&path, id).await;
+    // A shim can seal retirement after the first check and close before it
+    // accepts this request or sends proof. A closed socket alone proves nothing.
+    if result.as_ref().is_err_and(|error| {
+        sessions::gone(error)
+            || matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::UnexpectedEof
+            )
+    }) && infraternal_shim::ended::read(&path)?.is_some()
+    {
+        return Ok(());
+    }
+    result
+}
+
+/// Ask a running shim for proof over its dedicated endpoint or the older control link.
+async fn stop_live(path: &Path, id: [u8; 16]) -> io::Result<()> {
     match step(
         "connect to the shell stop endpoint",
         tokio::net::UnixStream::connect(path.with_extension("stop")),
@@ -285,7 +305,7 @@ async fn stop(path: PathBuf, id: [u8; 16]) -> io::Result<()> {
     // their ordinary capacity remains an honest refusal, never exit proof.
     let mut session = step(
         "connect to the older shim",
-        sessions::connect_with(path.clone(), id, SHELL_CLEANUP),
+        sessions::connect_with(path.to_owned(), id, SHELL_CLEANUP),
     )
     .await?;
     if session.caps != SHELL_CLEANUP {
@@ -420,6 +440,36 @@ mod tests {
         shim.abort();
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(revoked.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// A shim can publish its exit proof and close while a stop request is in flight.
+    #[tokio::test]
+    async fn a_stop_exchange_closed_by_retirement_requires_a_sealed_record() {
+        use tokio::io::AsyncReadExt;
+
+        for sealed in [false, true] {
+            let directory = socket_fixture_root("shim.stop");
+            let path = directory.path().join("shim.sock");
+            let listener = tokio::net::UnixListener::bind(path.with_extension("stop")).unwrap();
+            let socket = path.clone();
+            let shim = tokio::spawn(async move {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                let mut request = [0];
+                peer.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request, b"!");
+                if sealed {
+                    infraternal_shim::ended::record(&socket, -9, 0).unwrap();
+                }
+                // Dropping the peer simulates retirement before any reply.
+            });
+            let result = stop(path, uuid::Uuid::new_v4().into_bytes()).await;
+            shim.await.unwrap();
+            if sealed {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            }
+        }
     }
 
     /// Dedicated cleanup counts as confirmed only with the bound identity and proof that the shim

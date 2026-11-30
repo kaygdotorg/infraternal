@@ -5,9 +5,8 @@
  * - Touch (393×852): one finger only ever scrolls the content under it, never the canvas, not even at the content's end or
  *   with a sideways drag; two fingers move the canvas.
  * - Desktop (1440×900), with wheel events shaped like a trackpad or Magic Mouse swipe (pixel deltas, many small steps, a
- *   decaying momentum tail): a sideways swipe over scrollable content never moves the canvas, and one that starts over
- *   chrome (a window's pill) does. The modifier plus wheel (`CANVAS_WHEEL_MODIFIER`) moves the canvas from anywhere,
- *   so an ordinary mouse can reach it too.
+ *   decaying momentum tail): a sideways swipe over scrollable content or a window's pill never moves the canvas. Option/Alt
+ *   plus wheel moves it only over empty canvas background (`CANVAS_WHEEL_MODIFIER`), never over content or a window.
  *
  * Nothing here asserts wall-clock speed. Captures go to the external evidence directory.
  */
@@ -110,7 +109,7 @@ test.describe("phone: touch", () => {
     mkdirSync(OUT, { recursive: true });
     const page = await open(context);
     const box = (await page.locator(`${PAGE} .dr-scroll`).boundingBox())!;
-    const index = await stopIndex(page);
+    const before = await canvasState(page), index = await stopIndex(page);
     // The page is the last window of the view, so the canvas can only move back: drag the content right.
     await twoFingers(page, context, box.x + box.width / 2, box.y + box.height / 2, 240);
     await expect.poll(() => stopIndex(page)).toBe(index - 1);
@@ -185,7 +184,7 @@ test.describe("desktop: trackpad, Magic Mouse and mouse", () => {
     await page.waitForTimeout(500);
   }
 
-  test("a sideways swipe over scrollable content scrolls the content, and over a window's pill moves the canvas", async ({ context }) => {
+  test("a sideways swipe over scrollable content or a window's pill never moves the canvas", async ({ context }) => {
     test.setTimeout(90_000);
     mkdirSync(OUT, { recursive: true });
     const page = await open(context);
@@ -196,28 +195,30 @@ test.describe("desktop: trackpad, Magic Mouse and mouse", () => {
     await swipe(page, -60, 0);
     expect(await canvasState(page), "over the page a sideways swipe did not move the canvas").toBe(before);
     expect(await stopIndex(page)).toBe(index);
-    // The same swipe over the pill (chrome) is the canvas's.
+    // The same swipe over the pill stays with the window, even though the header has no scroll range.
     const pill = (await page.locator(`${PAGE} .ui-window-pill`).boundingBox())!;
     await page.mouse.move(pill.x + pill.width / 2, pill.y + pill.height / 2);
-    await swipe(page, -60, 0); // the page is the view's last window: only the previous one can be reached
-    await expect.poll(() => stopIndex(page), "over chrome a sideways swipe moves to the neighbouring window").not.toBe(index);
-    await page.screenshot({ path: `${OUT}/desktop-swipe-chrome.png` });
+    await swipe(page, -60, 0);
+    expect(await canvasState(page), "the window header did not move the canvas").toBe(before);
+    expect(await stopIndex(page)).toBe(index);
+    await page.screenshot({ path: `${OUT}/desktop-swipe-window-header.png` });
   });
 
-  test("the modifier plus the wheel moves the canvas from over content; without it the wheel scrolls the content", async ({ context }) => {
+  test("the modifier plus the wheel over a window is a no-op", async ({ context }) => {
     test.setTimeout(90_000);
     mkdirSync(OUT, { recursive: true });
     const page = await open(context);
     const box = (await page.locator(`${PAGE} .dr-scroll`).boundingBox())!;
-    const index = await stopIndex(page);
+    const before = await canvasState(page), index = await stopIndex(page);
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.keyboard.down(CANVAS_WHEEL_MODIFIER);
     await page.mouse.wheel(0, -300); // (the previous window: this is the last one) an ordinary mouse wheel only has a vertical axis
     await page.keyboard.up(CANVAS_WHEEL_MODIFIER);
-    await expect.poll(() => stopIndex(page), "modifier + wheel moves the canvas").not.toBe(index);
-    // sleep: the camera spring and a gesture's momentum settle; no event marks the end
-    await page.waitForTimeout(600);
-    expect(await pageTop(page), "and the page under the pointer did not scroll").toBe(0);
+    // sleep: allow any wrongly started camera spring to show itself; no event marks a missing movement
+    await page.waitForTimeout(500);
+    expect(await stopIndex(page), "modifier + wheel over a window does not move the canvas").toBe(index);
+    expect(await canvasState(page)).toBe(before);
+    expect(await pageTop(page), "modifier + wheel did not scroll the page").toBe(0);
   });
 
   test("the canvas modifier is Option/Alt on every OS (D377)", () => {
@@ -258,17 +259,20 @@ test.describe("desktop: trackpad, Magic Mouse and mouse", () => {
     await page.screenshot({ path: `${OUT}/desktop-wide-block-end.png` });
   });
 
-  test("Option/Alt plus the wheel over a wide block moves the canvas and the block stays", async ({ context }) => {
+  test("Option/Alt plus the wheel over a wide block is a no-op", async ({ context }) => {
     test.setTimeout(90_000);
     const page = await open(context);
     const at = await addWideBlock(page);
-    const index = await stopIndex(page);
+    const before = await canvasState(page), index = await stopIndex(page);
     await page.mouse.move(at.x, at.y);
     await page.keyboard.down("Alt");
     await page.mouse.wheel(0, -300);
     await page.keyboard.up("Alt");
-    await expect.poll(() => stopIndex(page), "Alt + wheel moves the canvas").not.toBe(index);
-    expect(await blockLeft(page), "the block did not scroll").toBe(0);
+    // sleep: allow any wrongly started camera spring to show itself; no event marks a missing movement
+    await page.waitForTimeout(500);
+    expect(await canvasState(page), "Alt + wheel over a window did not move the canvas").toBe(before);
+    expect(await stopIndex(page)).toBe(index);
+    expect(await blockLeft(page), "Alt + wheel did not scroll the block").toBe(0);
   });
 
   test("Shift plus the wheel scrolls content sideways and does not move the canvas (D377)", async ({ context }) => {

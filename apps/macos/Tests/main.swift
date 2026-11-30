@@ -871,6 +871,7 @@ await checks.asyncTest("a permission the person turned off again is offered agai
     let grant = command.folder.appendingPathComponent("grant")
     try Data().write(to: grant)
     let app = model(command, FakeMac(home: command.folder))
+    app.focusCooldown = .zero
     await app.start()
     await app.allow(.screenRecording)
     checks.equal(app.row(for: .screenRecording), .justGranted)
@@ -1062,6 +1063,205 @@ await checks.asyncTest("one failed read is tried again before the row says it") 
     await app.readPermissions()
     checks.equal(app.row(for: .screenRecording), .off)
     checks.equal(command.calls.count, 2)
+}
+
+/// A capture app that logs each question and answers it only once a test lets it.
+let slowPermissions = """
+case "$2" in
+status) echo '\(statusLine(install: "user", helper: "current", server: "https://w.example", agentRunning: true))' ;;
+permissions)
+  i=0; while [ -e "$here/hold" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done
+  echo '{"event":"permissions","screen_recording":false,"accessibility":false}' ;;
+request) echo '{"event":"permissions","screen_recording":false,"accessibility":false}' ;;
+esac
+"""
+
+/// How often the capture app was asked what it may do.
+func questions(_ command: FakeCommand) -> Int {
+    command.calls.filter { $0 == "__app permissions" }.count
+}
+
+/// Leaves the app as one on which the person has asked for a permission.
+@MainActor
+func askOnce(_ app: AppModel, _ command: FakeCommand) async {
+    app.pollEvery = .milliseconds(20)
+    let asking = Task { await app.allow(.screenRecording) }
+    _ = await eventually { questions(command) >= 2 }
+    app.stopWaiting()
+    await asking.value
+}
+
+await checks.asyncTest("coming forward while the app waits for a grant asks nothing more") {
+    let command = try FakeCommand(slowPermissions)
+    let app = model(command, FakeMac(home: command.folder))
+    await app.start()
+    app.focusCooldown = .zero
+    app.pollEvery = .seconds(30)
+    let allowing = Task { await app.allow(.screenRecording) }
+    checks.expect(await eventually { questions(command) >= 2 }, "the wait began")
+    try? await Task.sleep(for: .milliseconds(300))
+    let before = command.calls.count
+    await app.cameForward()
+    app.openInBrowser()
+    try? await Task.sleep(for: .milliseconds(300))
+    checks.equal(command.calls.count, before)
+    app.stopWaiting()
+    allowing.cancel()
+}
+
+await checks.asyncTest("a read that is still running is not started a second time") {
+    let command = try FakeCommand(slowPermissions)
+    let app = model(command, FakeMac(home: command.folder))
+    await app.start()
+    await askOnce(app, command)
+    app.focusCooldown = .zero
+    let before = questions(command)
+    let hold = command.folder.appendingPathComponent("hold")
+    try Data().write(to: hold)
+    let first = Task { await app.cameForward() }
+    checks.expect(await eventually { questions(command) == before + 1 }, "the first read began")
+    let second = Task {
+        await app.cameForward()
+        await app.readPermissionsIfAsked()
+    }
+    try? await Task.sleep(for: .milliseconds(300))
+    checks.equal(questions(command), before + 1)
+    try FileManager.default.removeItem(at: hold)
+    await first.value
+    await second.value
+}
+
+await checks.asyncTest("quick switches back to the app read once, and a later one reads again") {
+    let command = try FakeCommand(slowPermissions)
+    let app = model(command, FakeMac(home: command.folder))
+    await app.start()
+    await askOnce(app, command)
+    let before = command.calls.count
+    app.focusCooldown = .seconds(30)
+    for _ in 0..<5 { await app.cameForward() }
+    // One status read and one permission read.
+    checks.equal(command.calls.count, before + 2)
+    app.focusCooldown = .milliseconds(50)
+    try? await Task.sleep(for: .milliseconds(100))
+    await app.cameForward()
+    checks.equal(command.calls.count, before + 4)
+}
+
+await checks.asyncTest("a quick failure is asked again, three times at most") {
+    var asked = 0
+    let answer: Int? = await firstAnswer(pause: .milliseconds(1), slow: .seconds(5)) {
+        asked += 1
+        return nil
+    }
+    checks.equal(answer, nil)
+    checks.equal(asked, 3)
+}
+
+await checks.asyncTest("a failure that took as long as the time limit is not asked again") {
+    var asked = 0
+    let answer: Int? = await firstAnswer(pause: .milliseconds(1), slow: .milliseconds(50)) {
+        asked += 1
+        try? await Task.sleep(for: .milliseconds(120))
+        return nil
+    }
+    checks.equal(answer, nil)
+    checks.equal(asked, 1)
+}
+
+await checks.asyncTest("a cancel during the pause asks nothing more") {
+    var asked = 0
+    let asking = Task { @MainActor () -> Int? in
+        await firstAnswer(pause: .seconds(30), slow: .seconds(5)) {
+            asked += 1
+            return nil
+        }
+    }
+    checks.expect(await eventually { asked == 1 }, "the first attempt was made")
+    try? await Task.sleep(for: .milliseconds(100))
+    asking.cancel()
+    _ = await asking.value
+    checks.equal(asked, 1)
+}
+
+/// A capture app whose answers a test can hold back.
+let heldPermissions = """
+held() { i=0; while [ -e "$here/hold-$1" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done; }
+case "$2" in
+status) echo '\(statusLine(install: "user", helper: "current", server: "https://w.example", agentRunning: true))' ;;
+permissions) held check; echo '{"event":"permissions","screen_recording":false,"accessibility":false}' ;;
+request) held request; echo '{"event":"permissions","screen_recording":false,"accessibility":false}' ;;
+esac
+"""
+
+/// Presses "Stop waiting" and returns how long the wait still ran.
+@MainActor
+func stop(_ app: AppModel, _ waiting: Task<Void, Never>) async -> Duration {
+    let started = ContinuousClock.now
+    app.stopWaiting()
+    checks.equal(app.waitingFor, nil)
+    await waiting.value
+    return started.duration(to: .now)
+}
+
+await checks.asyncTest("stop waiting during the first check opens nothing and ends at once") {
+    let command = try FakeCommand(heldPermissions)
+    try Data().write(to: command.folder.appendingPathComponent("hold-check"))
+    let mac = FakeMac(home: command.folder)
+    let app = model(command, mac)
+    let waiting = Task { await app.allow(.screenRecording) }
+    checks.expect(await eventually { questions(command) == 1 }, "the check began")
+    let left = await stop(app, waiting)
+    checks.expect(left < .seconds(2), "the wait ran on for \(left)")
+    checks.equal(mac.calls, [])
+    checks.equal(command.calls, ["__app permissions"])
+    checks.equal(app.row(for: .screenRecording), .off)
+}
+
+await checks.asyncTest("stop waiting during the request opens no pane") {
+    let command = try FakeCommand(heldPermissions)
+    try Data().write(to: command.folder.appendingPathComponent("hold-request"))
+    let mac = FakeMac(home: command.folder)
+    let app = model(command, mac)
+    let waiting = Task { await app.allow(.screenRecording) }
+    checks.expect(await eventually { command.calls.contains("__app request screen_recording") }, "it asked")
+    let left = await stop(app, waiting)
+    checks.expect(left < .seconds(2), "the wait ran on for \(left)")
+    checks.equal(mac.calls, [])
+}
+
+await checks.asyncTest("stop waiting between checks ends at once and names the next step") {
+    let command = try FakeCommand(heldPermissions)
+    let mac = FakeMac(home: command.folder)
+    let app = model(command, mac)
+    app.pollEvery = .seconds(8)
+    let waiting = Task { await app.allow(.screenRecording) }
+    checks.expect(await eventually { questions(command) == 2 }, "the wait began")
+    try? await Task.sleep(for: .milliseconds(300))
+    let left = await stop(app, waiting)
+    checks.expect(left < .seconds(2), "the wait ran on for \(left)")
+    checks.expect(app.message?.contains("Screen Recording is still off") == true, app.message ?? "nil")
+}
+
+await checks.asyncTest("a wait started right after a stopped one is its own") {
+    let command = try FakeCommand(heldPermissions)
+    let hold = command.folder.appendingPathComponent("hold-check")
+    try Data().write(to: hold)
+    let app = model(command, FakeMac(home: command.folder))
+    let first = Task { await app.allow(.screenRecording) }
+    checks.expect(await eventually { questions(command) == 1 }, "the check began")
+    app.stopWaiting()
+    let second = Task { await app.allow(.accessibility) }
+    await first.value
+    checks.equal(app.waitingFor, .accessibility)
+    _ = await stop(app, second)
+}
+
+checks.test("the Accessibility pane carries the name this macOS shows") {
+    checks.equal(Permission.accessibility.paneName(major: 27), "Privacy & Security > Device Control and Data Access")
+    checks.equal(Permission.accessibility.paneName(major: 26), "Privacy & Security > Accessibility")
+    // The permission keeps its name on every release.
+    checks.equal(Permission.accessibility.name, "Accessibility")
+    checks.equal(Permission.screenRecording.paneName(major: 27), "Privacy & Security > Screen & System Audio Recording")
 }
 
 print("MACOS_APP_TESTS passed=\(checks.passed) failed=\(checks.failed)")

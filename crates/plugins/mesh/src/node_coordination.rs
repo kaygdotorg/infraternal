@@ -392,6 +392,11 @@ pub async fn run(
     // Whether this node reports its IPv6 state (#578, J1142), and what it last said. A node's state
     // changes when it applies a snapshot, so each configure reply is read for it below.
     let mut ipv6_reporting = false;
+    // Publish intent travels independently of policy and its durable snapshot (D295).
+    let mut publish_sent = None;
+    let mut publish_removed = false;
+    let mut publish_unsupported = false;
+    let mut publish_retry = None;
     let mut known_ipv4_only = false;
     let mut presence_updates = service.subscribe_presence();
     let mut rotation_updates = service.subscribe_rotation_progress();
@@ -419,6 +424,9 @@ pub async fn run(
         if refresh_identity {
             refresh_identity = false;
             relays.reset();
+            publish_sent = None;
+            publish_unsupported = false;
+            publish_retry = None;
             let identity = read_identity(channel.as_ref()).await;
             if let Some(probe) = identity {
                 let identity = probe.identity;
@@ -473,6 +481,7 @@ pub async fn run(
                 // as a removed membership, is final until an owner acts (J284 P3-a).
                 attach_retry = matches!(attached, Err(crate::store::ROTATION_IN_PROGRESS))
                     .then_some(UNKNOWN_SUPPORT_RETRY);
+                publish_removed = matches!(attached, Err(crate::store::MEMBERSHIP_REMOVED));
                 if let Ok((node, updated)) = attached {
                     binding = Some(node);
                     // Ask before the first snapshot, so a new node's first peers already carry candidates.
@@ -512,6 +521,7 @@ pub async fn run(
                     ipv6_reporting = false;
                 }
             } else {
+                publish_removed = store.membership_removed(channel.id()).await;
                 binding = None;
                 installed = None;
                 current_identity = None;
@@ -551,7 +561,9 @@ pub async fn run(
         } else {
             None
         };
+        let mut assignment = publish_removed.then_some((None, false));
         if let Some((config, snapshot)) = config {
+            let assigned = snapshot.publish_assigned(config.node);
             let old = installed
                 .as_ref()
                 .and_then(|snapshot| snapshot.config(config.node).ok());
@@ -599,8 +611,12 @@ pub async fn run(
                         }
                     }
                 }
-                // A reset needs a full snapshot so the receiver irreversibly fences old peers.
-                let delta_base = if authority_changed {
+                // The receiver fences an old authority on a full snapshot and accepts
+                // changes to its exposure identity only on that same path.
+                let exposure_changed = old
+                    .as_ref()
+                    .is_some_and(|old| old.exposure != config.exposure);
+                let delta_base = if authority_changed || exposure_changed {
                     None
                 } else {
                     old.as_ref()
@@ -718,6 +734,35 @@ pub async fn run(
                     Err(_) => ack_retry = Some((config.node, config.version)),
                 }
             }
+            if installed.is_some() {
+                assignment = Some((Some(config.node), assigned));
+            }
+        }
+        // A removed node may still have a live authenticated channel. Send
+        // the clear even when it has no configuration to acknowledge.
+        if let Some(assignment) = assignment
+            && !publish_unsupported
+            && publish_sent != Some(assignment)
+            && publish_retry.is_none()
+        {
+            use infraternal_plugin_api::mesh_publish::ACTION;
+            let input = if assignment.1 {
+                br#"{"assigned":true}"#.to_vec()
+            } else {
+                br#"{"assigned":false}"#.to_vec()
+            };
+            match channel.call(ACTION, input).await {
+                Ok(reply)
+                    if parse_coordination_reply::<serde_json::Value>(&reply)
+                        .is_some_and(|value| value["accepted"] == true) =>
+                {
+                    publish_sent = Some(assignment);
+                }
+                Err(infraternal_plugin_api::node_channel::CALL_REFUSED) if !channel.is_server() => {
+                    publish_unsupported = true;
+                }
+                _ => publish_retry = Some(tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY),
+            }
         }
         if binding.is_none() {
             // Local off and membership removal own listener teardown too.
@@ -788,7 +833,13 @@ pub async fn run(
             result=rotation_updates.changed()=>if result.is_err() {return;},
             result=relay_updates.changed()=>if result.is_err() {return;},
             () = watch_optional(serve_updates.as_mut()) => {},
-            () = watch_optional(agent_restarts.as_mut()) => relays.reset(),
+            () = watch_optional(agent_restarts.as_mut()) => {
+                relays.reset();
+                publish_sent = None;
+                publish_unsupported = false;
+                publish_retry = None;
+            },
+            () = sleep_until_optional(publish_retry) => { publish_retry = None; }
             () = tokio::time::sleep(std::time::Duration::from_secs(5)), if ack_retry.is_some() => {
                 if let Some((node, revision)) = ack_retry
                     && service.finalize_applied(node, revision).await.is_ok()
@@ -903,6 +954,15 @@ mod tests {
             self.0.fetch_sub(1, Ordering::AcqRel);
         }
     }
+    /// Which Publish control protocol the test receiver speaks.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PublishReceiver {
+        /// A current receiver understands the separate role action.
+        Current,
+        /// A previous release recognizes only the old mesh snapshot format.
+        Previous,
+    }
+
     /// An in-memory node channel whose identity, refusals and replies a test controls.
     struct Channel {
         server: bool,
@@ -950,6 +1010,12 @@ mod tests {
         /// The node's side-socket report (#260, J1211): `None` is an older node that does not report,
         /// `Some(true)` a node that takes marked datagrams on its second socket.
         side_port: Mutex<Option<bool>>,
+        /// Assignment payloads observed separately from the policy snapshots.
+        publish_actions: Mutex<Vec<bool>>,
+        /// Wake a test after the next independent assignment action.
+        publish_received: tokio::sync::Semaphore,
+        /// Enforce the strict pre-Publish exposure shape.
+        publish_receiver: PublishReceiver,
     }
     impl Channel {
         fn new() -> Arc<Self> {
@@ -991,6 +1057,9 @@ mod tests {
                 legacy_hides_rotation: AtomicBool::new(false),
                 ipv4_only: Mutex::new(None),
                 side_port: Mutex::new(None),
+                publish_actions: Mutex::new(Vec::new()),
+                publish_received: tokio::sync::Semaphore::new(0),
+                publish_receiver: PublishReceiver::Current,
             })
         }
         /// A test channel that presents the candidate key and advertises rotation support.
@@ -1199,6 +1268,19 @@ mod tests {
                         .map(|name| format!(r#"{{"hostname":"{name}"}}"#).into_bytes())
                         .ok_or("host facts disabled");
                 }
+                if action == infraternal_plugin_api::mesh_publish::ACTION {
+                    let parsed: infraternal_plugin_api::mesh_publish::Assignment =
+                        serde_json::from_slice(&input).unwrap();
+                    if parsed.assigned {
+                        assert!(!self.frames.lock().unwrap().is_empty());
+                    }
+                    self.publish_actions.lock().unwrap().push(parsed.assigned);
+                    self.publish_received.add_permits(1);
+                    if self.publish_receiver == PublishReceiver::Previous {
+                        return Err(infraternal_plugin_api::node_channel::CALL_REFUSED);
+                    }
+                    return Ok(br#"{"accepted":true}"#.to_vec());
+                }
                 if action == crate::relay_list::ACTION {
                     // This modelled node predates relay lists (D402): it refuses the action,
                     // and the worker stops asking until it reads the identity again.
@@ -1220,6 +1302,22 @@ mod tests {
                             .get("server")
                             .is_none()
                     );
+                }
+                if self.publish_receiver == PublishReceiver::Previous {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    #[allow(dead_code)]
+                    struct LegacyExposure {
+                        machine_name: String,
+                        dns_suffix: String,
+                    }
+                    let wire: serde_json::Value = serde_json::from_slice(&input).unwrap();
+                    if let Some(exposure) = wire.get("exposure")
+                        && serde_json::from_value::<Option<LegacyExposure>>(exposure.clone())
+                            .is_err()
+                    {
+                        return Err(infraternal_plugin_api::node_channel::CALL_REFUSED);
+                    }
                 }
                 let chunk: crate::dataplane::Chunk = serde_json::from_slice(&input).unwrap();
                 self.configure_attempts
@@ -1316,6 +1414,202 @@ mod tests {
         worker.abort();
         let _ = worker.await;
     }
+    /// A previous release refuses the role action while continuing to accept ordinary policy.
+    #[tokio::test]
+    async fn publish_node_role_refusal_does_not_block_old_node_configuration() {
+        let service = service().await;
+        let store = service.dataplane();
+        let mut channel = Channel::new();
+        Arc::get_mut(&mut channel).unwrap().publish_receiver = PublishReceiver::Previous;
+        let (node, _) = store
+            .attach(channel.id(), PublicKey([2; 32]), None, false)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE mesh_nodes SET publish_assigned=1 WHERE id=?")
+            .bind(i64::try_from(node.0).unwrap())
+            .execute(&service.pool_for_tests())
+            .await
+            .unwrap();
+        service.invalidate_dataplane().await;
+        let worker = tokio::spawn(run(
+            store.clone(),
+            service.clone(),
+            channel.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        channel.wait().await;
+        let role_refusal = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            channel.publish_received.acquire(),
+        )
+        .await
+        .expect("the coordinator should send a separate Publish action")
+        .unwrap();
+        role_refusal.forget();
+        assert_eq!(*channel.publish_actions.lock().unwrap(), [true]);
+        let before = store.config(node).await.unwrap();
+        let next = if before.default_policy == crate::dataplane::DefaultPolicy::Allow {
+            crate::dataplane::DefaultPolicy::Deny
+        } else {
+            crate::dataplane::DefaultPolicy::Allow
+        };
+        service
+            .execute(
+                "owner",
+                "mesh.default.set",
+                &serde_json::to_vec(
+                    &serde_json::json!({"default_policy":next,"expected_revision":before.version}),
+                )
+                .unwrap(),
+                1_800_000_000,
+            )
+            .await
+            .unwrap();
+        let after = store.config(node).await.unwrap();
+        assert_ne!(after.default_policy, before.default_policy);
+        channel.wait_for_config_version(after.version, false).await;
+        assert_eq!(*channel.publish_actions.lock().unwrap(), [true]);
+        assert!(
+            channel
+                .identity_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| {
+                    let probe: serde_json::Value = serde_json::from_slice(request).unwrap();
+                    probe.get("publish_role").is_none()
+                })
+        );
+        worker.abort();
+        let _ = worker.await;
+    }
+
+    /// A current node sees mark and unmark without receiving a new packet policy snapshot.
+    #[tokio::test]
+    async fn publish_node_role_changes_leave_the_installed_packet_policy_alone() {
+        use crate::publish_node_api::{MARK, UNMARK};
+
+        let service = service().await;
+        let store = service.dataplane();
+        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,linux_at_enrollment) SELECT id,'root@fixture',1 FROM remote_hosts")
+            .execute(&service.pool_for_tests())
+            .await
+            .unwrap();
+        let channel = Channel::new();
+        let worker = tokio::spawn(run(
+            store.clone(),
+            service.clone(),
+            channel.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        let next_role = || async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                channel.publish_received.acquire(),
+            )
+            .await
+            .expect("role update received")
+            .unwrap()
+            .forget();
+        };
+        next_role().await;
+        let node = store.node_for_host(channel.id()).await.unwrap();
+        let baseline = channel.frames.lock().unwrap().len();
+        for action in [MARK, UNMARK] {
+            let input =
+                serde_json::to_vec(&serde_json::json!({"node":node.0.to_string()})).unwrap();
+            assert_eq!(
+                service
+                    .execute_local_publish_node(action, &input, 1000)
+                    .await
+                    .unwrap()["changed"],
+                true
+            );
+            next_role().await;
+        }
+        assert_eq!(
+            *channel.publish_actions.lock().unwrap(),
+            [false, true, false]
+        );
+        assert_eq!(channel.frames.lock().unwrap().len(), baseline);
+        worker.abort();
+        let _ = worker.await;
+    }
+
+    /// Removal clears an assigned node on its live authenticated control channel.
+    #[tokio::test]
+    async fn publish_node_removal_clears_the_cached_assignment() {
+        use crate::publish_node_api::MARK;
+
+        let service = service().await;
+        let store = service.dataplane();
+        sqlx::query("UPDATE remote_hosts SET reported_os='Linux'")
+            .execute(&service.pool_for_tests())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,linux_at_enrollment) SELECT id,'root@fixture',1 FROM remote_hosts")
+            .execute(&service.pool_for_tests()).await.unwrap();
+        let channel = Channel::new();
+        let worker = tokio::spawn(run(
+            store.clone(),
+            service.clone(),
+            channel.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        let next_role = || async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                channel.publish_received.acquire(),
+            )
+            .await
+            .expect("role update received")
+            .unwrap()
+            .forget();
+        };
+        next_role().await;
+        let node = store.node_for_host(channel.id()).await.unwrap();
+        let mark = serde_json::to_vec(&serde_json::json!({"node":node.0.to_string()})).unwrap();
+        service
+            .execute_local_publish_node(MARK, &mark, 1000)
+            .await
+            .unwrap();
+        next_role().await;
+
+        let remove = serde_json::to_vec(&serde_json::json!({"node_id":node.0})).unwrap();
+        service
+            .execute("owner", "mesh.node.delete", &remove, 1001)
+            .await
+            .unwrap();
+        next_role().await;
+        assert_eq!(
+            *channel.publish_actions.lock().unwrap(),
+            [false, true, false]
+        );
+        worker.abort();
+        let _ = worker.await;
+
+        let reconnect = Channel::new();
+        reconnect.enabled.store(false, Ordering::Release);
+        let worker = tokio::spawn(run(
+            store,
+            service,
+            reconnect.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reconnect.publish_received.acquire(),
+        )
+        .await
+        .expect("removed host receives the clear even without an active mesh identity")
+        .unwrap()
+        .forget();
+        assert_eq!(*reconnect.publish_actions.lock().unwrap(), [false]);
+        assert!(reconnect.frames.lock().unwrap().is_empty());
+        worker.abort();
+        let _ = worker.await;
+    }
+
     /// Owner report 2026-10-17 (#236): minipc01 appeared as "mesh-<host id>" and the server as "server".
     #[tokio::test]
     async fn placeholder_names_become_the_machines_names() {

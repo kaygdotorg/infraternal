@@ -31,24 +31,70 @@ async function touchContext(context: BrowserContext): Promise<Page> {
   return page;
 }
 
-test("desktop: horizontal trackpad scrolling pans the canvas over a terminal and rests on whole pixels", async ({ page }) => {
+test("desktop: horizontal trackpad scrolling over a terminal or header never pans the canvas", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await openCanvas(page);
-  const terminal = await page.locator(".ui-window").first().locator(".terminal-host").boundingBox();
+  const window = page.locator(".ui-window").first();
+  const terminal = await window.locator(".terminal-host").boundingBox();
+  const before = (await offset(page)).x;
   await page.mouse.move(terminal!.x + 200, terminal!.y + 200);
   for (let index = 0; index < 10; index++) await page.mouse.wheel(48, 0);
   await expect.poll(async () => (await offset(page)).moving).toBe(false);
+  expect((await offset(page)).x, "the trackpad did not pan from the terminal").toBe(before);
+  // Vertical scrolling over the terminal stays with the terminal, not the canvas.
+  await page.mouse.wheel(0, 120);
+  const pill = (await window.locator(".ui-window-pill").boundingBox())!;
+  await page.mouse.move(pill.x + pill.width / 2, pill.y + pill.height / 2);
+  await page.mouse.wheel(48, 0);
+  expect((await offset(page)).x, "the header did not pan the canvas").toBe(before);
+
+  const bare = await page.evaluate(() => {
+    for (let y = 60; y < 880; y += 16) for (let x = 16; x < 1424; x += 16) {
+      const hit = document.elementFromPoint(x, y);
+      if (hit?.closest(".canvas-viewport") && !hit.closest(".ui-window, button, .cl-label, .cl-edge, .cl-port, .cl-chip, [role=toolbar]")) return { x, y };
+    }
+    return undefined;
+  });
+  expect(bare, "a point of empty canvas exists").toBeDefined();
+  await page.mouse.move(bare!.x, bare!.y);
+  await page.mouse.wheel(48, 0);
+  await expect.poll(async () => (await offset(page)).moving).toBe(false);
   const rest = await offset(page);
-  expect(rest.x).toBeLessThan(-200);
+  expect(rest.x).toBeLessThan(before - 20);
   expect(rest.x).toBeGreaterThanOrEqual(rest.minX);
   // Whole device pixels at rest: crisp text (TASTE §5).
   const dpr = await page.evaluate(() => devicePixelRatio);
   expect(Math.abs(rest.x * dpr - Math.round(rest.x * dpr))).toBeLessThan(1e-6);
   expect(rest.transform).toMatch(/^translate3d\(-?\d+(\.\d+)?px, 0px, 0px\)$/);
-  // Vertical scrolling over the terminal stays with the terminal, not the canvas.
+});
+
+test("desktop: a window's scrollable body still scrolls and never hands its edge to the canvas", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openCanvas(page);
+  const window = page.locator(".ui-window").first();
+  await window.locator(".ui-window-body").evaluate((body) => {
+    const scroller = document.createElement("div");
+    scroller.id = "window-wheel-scroller";
+    scroller.style.cssText = "position:absolute;inset:12px;z-index:20;overflow:auto;background:transparent";
+    const content = document.createElement("div");
+    content.style.cssText = "height:900px;width:100%";
+    scroller.append(content);
+    body.append(scroller);
+  });
+  const scroller = page.locator("#window-wheel-scroller");
+  const box = (await scroller.boundingBox())!;
   const before = (await offset(page)).x;
-  await page.mouse.wheel(0, 120);
-  expect((await offset(page)).x).toBe(before);
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.wheel(0, 180);
+  await expect.poll(() => scroller.evaluate((node) => node.scrollTop)).toBeGreaterThan(50);
+  expect((await offset(page)).x, "the canvas stayed still while the window content scrolled").toBe(before);
+  await scroller.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+  const end = await scroller.evaluate((node) => node.scrollTop);
+  await page.mouse.wheel(0, 180);
+  // sleep: allow any wrongly started canvas spring to show itself; no event marks a missing movement
+  await page.waitForTimeout(500);
+  expect(await scroller.evaluate((node) => node.scrollTop), "the window stayed at its scroll end").toBe(end);
+  expect((await offset(page)).x, "scrolling past the window's edge did not pan the canvas").toBe(before);
 });
 
 test("desktop: a click on an inactive window activates it without moving focus into it", async ({ page }) => {
@@ -64,13 +110,21 @@ test("desktop: a click on an inactive window activates it without moving focus i
   expect(await page.evaluate(() => document.documentElement.dataset.focusRing ?? "off")).toBe("off");
 });
 
-test("touch: a tap activates without the keyboard, two fingers pan the canvas", async ({ browser }) => {
+test("touch: one finger stays with a window; two fingers pan the canvas", async ({ browser }) => {
   const context = await browser.newContext({ hasTouch: true, isMobile: true, deviceScaleFactor: 3, viewport: { width: 393, height: 852 } });
   const page = await touchContext(context);
   await openCanvas(page);
   const cdp = await context.newCDPSession(page);
   const touch = (type: "touchStart" | "touchMove" | "touchEnd", points: Array<{ x: number; y: number; id: number }>) =>
     cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points });
+  const terminal = (await page.locator(".ui-window").first().locator(".terminal-host").boundingBox())!;
+  const oneFinger = { x: terminal.x + terminal.width / 2, y: terminal.y + terminal.height / 2 };
+  const before = (await offset(page)).x;
+  await touch("touchStart", [{ ...oneFinger, id: 1 }]);
+  for (let step = 1; step <= 8; step++) await touch("touchMove", [{ x: oneFinger.x, y: oneFinger.y - step * 18, id: 1 }]);
+  await touch("touchEnd", []);
+  await expect.poll(async () => (await offset(page)).moving, { timeout: 4_000 }).toBe(false);
+  expect((await offset(page)).x, "one finger over a window did not pan the canvas").toBe(before);
   const box = (await page.locator(".canvas-viewport").boundingBox())!;
   const y = box.y + box.height / 2;
   // Two-finger pan to the left by 240 px.
@@ -492,7 +546,7 @@ test("lock: the icon appears near a window's top edge, locks with a click, stays
   await expect(lock.locator(".ui-lock-shackle")).toHaveCSS("transform", /matrix/);
 });
 
-test("lock: wheel and canvas gestures inside the locked window never pan; outside it still does; other windows are ignored", async ({ page }) => {
+test("lock: wheel over either window never pans; canvas gestures that start inside the locked window stay ignored", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await openCanvas(page);
   const window0 = page.locator(".ui-window").first();
@@ -509,11 +563,11 @@ test("lock: wheel and canvas gestures inside the locked window never pan; outsid
   await page.mouse.move(box.x + 20, box.y + 300, { steps: 6 });
   await page.mouse.up({ button: "middle" });
   expect((await offset(page)).x).toBe(0);
-  // Over another window the canvas still pans.
+  // Every window owns wheel input, including an unlocked neighbour.
   const second = (await page.locator(".ui-window").nth(1).boundingBox())!;
   await page.mouse.move(second.x + 200, second.y + 300);
   for (let index = 0; index < 8; index++) await page.mouse.wheel(60, 0);
-  await expect.poll(async () => (await offset(page)).x).toBeLessThan(-100);
+  expect((await offset(page)).x, "a wheel over another window did not pan the canvas").toBe(0);
   // A click on another window does not take the input: the locked window stays the active one.
   const other = page.locator(".ui-window").nth(1);
   const otherBox = (await other.boundingBox())!;
@@ -625,7 +679,7 @@ test("shortcuts: ? morphs the capsule into the list, current area first, one sho
   expect(Math.abs(box.y - pillBox.y)).toBeLessThan(1.5);
   expect(box.width).toBeGreaterThan(pillBox.width);
   const titles = await panel.locator(".ui-shortcuts-title").allTextContents();
-  expect(titles).toEqual(["Canvas", "Terminal", "Everywhere"]);
+  expect(titles).toEqual(["Canvas", "Console", "Everywhere"]);
   const labels = await panel.locator(".ui-shortcuts-label").allTextContents();
   expect(new Set(labels).size).toBe(labels.length);
   // One shortcut per action: the palette shows Ctrl+K here, never ⌘K as well.
@@ -769,7 +823,8 @@ test("copyable values: the highlight hugs the text with even padding, on keys an
     const row = [...document.querySelectorAll(".canvas-popover .ui-kv-row")].find((node) => node.textContent!.includes("Virtualization"))!;
     const span = row.querySelector(`.ui-kv-${which} .ui-kv-text`)!;
     const text = document.createRange();
-    text.selectNodeContents([...span.childNodes].find((node) => node.nodeType === 3)!);
+    // Include wrap tokens in the glyph bounds. Values draw those spans to keep each word intact.
+    text.selectNodeContents(span);
     const box = span.getBoundingClientRect(), glyphs = text.getBoundingClientRect();
     return { left: glyphs.left - box.left, right: box.right - glyphs.right };
   }, kind);
@@ -780,6 +835,160 @@ test("copyable values: the highlight hugs the text with even padding, on keys an
   }
   // Wrapped values keep a highlight per line: the decoration is cloned across the lines.
   expect(await page.evaluate(() => getComputedStyle(document.querySelector(".ui-kv-text")!).getPropertyValue("box-decoration-break"))).toBe("clone");
+});
+
+// Compare the first glyph line and the whole row while the copy confirmation is on screen.
+for (const stacked of [false, true]) test(`copy feedback keeps the ${stacked ? "stacked" : "inline"} value on its original line`, async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openCanvas(page);
+  await page.locator(".ui-window").first().locator(".ui-window-pill").click();
+  await page.evaluate(() => Object.defineProperty(navigator.clipboard, "writeText", { value: async () => {} }));
+  const value = page.locator(".canvas-popover .ui-kv-value").first();
+  if (stacked) await value.evaluate((node) => {
+    const text = node.querySelector(".ui-kv-text")!;
+    text.removeAttribute("data-short");
+    text.textContent = "/a/long/path/ with separators / for a copy layout check / more text to force multiple lines";
+  });
+  const measure = () => value.evaluate((node) => {
+    const line = (element?: Element | null) => {
+      if (!element) return null;
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      const ranges: DOMRect[] = [];
+      while (walker.nextNode()) {
+        const range = document.createRange();
+        range.selectNodeContents(walker.currentNode);
+        ranges.push(...Array.from(range.getClientRects()));
+      }
+      const first = ranges[0];
+      if (!first) return null;
+      const sameLine = ranges.filter((r) => Math.abs(r.top - first.top) <= 1);
+      return { top: first.top, bottom: first.bottom, left: first.left, right: Math.max(...sameLine.map((r) => r.right)) };
+    };
+    const { offsetLeft, offsetTop, offsetWidth, offsetHeight } = node.parentElement!;
+    return { value: line(node.querySelector(".ui-kv-text"))!, key: line(node.parentElement!.querySelector(".ui-kv-key .ui-kv-text"))!, copied: line(node.querySelector(".ui-copied")), row: { offsetLeft, offsetTop, offsetWidth, offsetHeight } };
+  });
+  await expect(value).toBeVisible();
+  await value.evaluate(async () => { await document.fonts.ready; });
+  const before = await measure();
+  expect(before.value.top > before.key.bottom).toBe(stacked);
+  await value.focus();
+  await value.press("Enter");
+  await expect(value.locator(".ui-copied")).toHaveText("Copied");
+  const during = await measure();
+  const edge = stacked ? "left" : "right";
+  for (const coordinate of [edge, "top", "bottom"] as const) {
+    expect(Math.abs(during.copied![coordinate] - during.value[coordinate]), coordinate).toBeLessThanOrEqual(1);
+  }
+  expect(during.row).toEqual(before.row);
+  await expect(value.locator(".ui-kv-text")).toHaveCSS("opacity", "1");
+  expect((await measure()).row).toEqual(before.row);
+});
+
+/** A grouped list uses the shipped shared CSS to paint flush edges and keep keyboard travel instant. */
+test("shared row tint reaches the card edges and follows the input's motion", async ({ page }) => {
+  await openCanvas(page);
+  await page.evaluate(() => {
+    const card = document.createElement("div");
+    card.className = "ui-row-card";
+    card.style.cssText = "position:fixed;top:20px;left:20px;width:320px;z-index:9999";
+    for (const label of ["First", "Middle", "Last"]) {
+      const row = document.createElement("button");
+      row.className = "ui-list-tint";
+      row.textContent = label;
+      card.append(row);
+    }
+    document.body.append(card);
+  });
+  const card = page.locator(".ui-row-card").last();
+  const rows = card.locator("button");
+  const geometry = await card.evaluate((node) => {
+    const box = node.getBoundingClientRect(), css = getComputedStyle(node);
+    return [...node.children].map((row) => {
+      const r = row.getBoundingClientRect(), style = getComputedStyle(row);
+      return {
+        left: r.left - box.left, right: box.right - r.right,
+        top: r.top - box.top, bottom: box.bottom - r.bottom,
+        outer: parseFloat(css.borderTopLeftRadius) - parseFloat(css.borderLeftWidth),
+        border: parseFloat(css.borderLeftWidth),
+        tl: parseFloat(style.borderTopLeftRadius), tr: parseFloat(style.borderTopRightRadius),
+        bl: parseFloat(style.borderBottomLeftRadius), br: parseFloat(style.borderBottomRightRadius),
+      };
+    });
+  });
+  for (const r of geometry) {
+    expect(r.left).toBeCloseTo(r.border, 1);
+    expect(r.right).toBeCloseTo(r.border, 1);
+  }
+  expect(geometry[0]).toMatchObject({ top: geometry[0]!.border, tl: geometry[0]!.outer, tr: geometry[0]!.outer, bl: 0, br: 0 });
+  expect(geometry[1]).toMatchObject({ tl: 0, tr: 0, bl: 0, br: 0 });
+  expect(geometry[2]).toMatchObject({ bottom: geometry[2]!.border, tl: 0, tr: 0, bl: geometry[2]!.outer, br: geometry[2]!.outer });
+  const middle = rows.nth(1);
+  const nextTint = () => middle.evaluate((node) => new Promise<{ property: string; duration: number; easing: string } | null>((resolve) => {
+    node.addEventListener("transitionrun", (event) => {
+      const timing = node.getAnimations()[0]?.effect?.getTiming();
+      resolve({ property: (event as TransitionEvent).propertyName, duration: Number(timing?.duration), easing: timing?.easing ?? "" });
+    }, { once: true });
+    setTimeout(() => resolve(null), 500);
+  }));
+  await middle.scrollIntoViewIfNeeded();
+  await page.mouse.move(1000, 10);
+  await expect.poll(() => middle.evaluate((node) => node.getAnimations().length)).toBe(0);
+  const enter = nextTint();
+  await middle.hover();
+  expect(await enter).toMatchObject({ property: "background-color" });
+  await expect(middle).toHaveCSS("transition-timing-function", "cubic-bezier(0.23, 1, 0.32, 1), cubic-bezier(0.23, 1, 0.32, 1)");
+  expect((await enter)!.duration).toBeCloseTo(120);
+  await expect.poll(() => middle.evaluate((node) => node.getAnimations().length)).toBe(0);
+  const leave = nextTint();
+  await page.mouse.move(1000, 10);
+  expect(await leave).toMatchObject({ property: "background-color", duration: 120 });
+  await expect.poll(() => middle.evaluate((node) => node.getAnimations().length)).toBe(0);
+  const select = nextTint();
+  await middle.evaluate((node) => node.setAttribute("aria-pressed", "true"));
+  expect(await select).toMatchObject({ property: "background-color", duration: 120 });
+  await expect.poll(() => middle.evaluate((node) => node.getAnimations().length)).toBe(0);
+  const deselect = nextTint();
+  await middle.evaluate((node) => node.setAttribute("aria-pressed", "false"));
+  expect(await deselect).toMatchObject({ property: "background-color", duration: 120 });
+  await rows.first().focus();
+  await page.keyboard.press("Tab");
+  await expect(middle).toBeFocused();
+  await expect(middle).toHaveCSS("transition-duration", "0s, 0s");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await rows.last().hover();
+  await expect(rows.last()).toHaveCSS("transition-duration", "0s, 0s");
+});
+
+/** A scroller inside any window has the same quiet thumb as Settings. Its width never shifts. */
+test("window scrollers have no visible native track at rest", async ({ page }) => {
+  await openCanvas(page);
+  const surface = page.locator(".ui-window-body").first();
+  await surface.evaluate((body) => {
+    const pane = document.createElement("div");
+    pane.id = "window-scroll-test";
+    pane.style.cssText = "position:absolute;inset:0;overflow:auto";
+    const content = document.createElement("div");
+    content.style.height = "300vh";
+    pane.append(content);
+    body.append(pane);
+  });
+  const pane = page.locator("#window-scroll-test");
+  const read = () => pane.evaluate((node) => {
+    const style = getComputedStyle(node);
+    const paint = document.createElement("canvas").getContext("2d")!;
+    const thumb = style.scrollbarColor.match(/^(?:rgba?|color)\([^)]*\)/)?.[0];
+    if (thumb) { paint.fillStyle = thumb; paint.fillRect(0, 0, 1, 1); }
+    return { colour: style.scrollbarColor, thumbAlpha: paint.getImageData(0, 0, 1, 1).data[3]! / 255,
+      width: style.scrollbarWidth, client: node.clientWidth };
+  });
+  const rest = await read();
+  expect(rest.colour).toBe("rgba(0, 0, 0, 0) rgba(0, 0, 0, 0)");
+  expect(rest.width).toBe("thin");
+  await pane.evaluate((node) => { node.scrollTop = 100; });
+  await expect(pane).toHaveAttribute("data-scrolling", "");
+  await expect.poll(async () => (await read()).thumbAlpha).toBeGreaterThan(0.35);
+  expect((await read()).client).toBe(rest.client);
+  await expect.poll(read).toEqual(rest);
 });
 
 // ---- nothing in the bottom-left corner -------------------------------------------------------

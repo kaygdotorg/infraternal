@@ -47,8 +47,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var reconnect: Task<Void, Never>?
     /// Watches the default network so a usable replacement need not wait for a keepalive timeout.
     private var pathMonitor: NWPathMonitor?
+    /// Relay path and sleep state for this provider run.
+    private var relayUnderlay = RelayUnderlayState()
     /// The readable device label sent to the server for owner approval.
     private var hostname = "iPhone"
+#if INFRATERNAL_RELAY_DIAGNOSTICS
+    /// Local identity for diagnostics across two reads of the same provider.
+    private let diagnosticsInstance = UUID()
+#endif
 
     /// Brings up a route-free tunnel, then resumes the saved enrollment unless the
     /// app started the tunnel to join anew.
@@ -65,6 +71,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.profile = profile
             stopping = false
             enrolled = nil
+            relayUnderlay.reset()
         }
         let forget = (options?["forget"] as? NSNumber)?.boolValue ?? false
         let join = (options?["join"] as? NSNumber)?.boolValue ?? false
@@ -192,6 +199,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             answerReport(completionHandler)
             return
         }
+#if INFRATERNAL_RELAY_DIAGNOSTICS
+        if message.command == "diagnostics" {
+            completionHandler(try? JSONEncoder().encode(readDiagnostics()))
+            return
+        }
+#endif
         if message.command == "enrolment" {
             // An installed node means the server accepted a join. Another key now
             // would add a second device and drop this one.
@@ -466,7 +479,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.sessionLock.withLock { self.startPackets(for: mesh) }
                 }
             )
-            watchUnderlay(for: keeper)
+            watchUnderlay(for: keeper, mesh: mesh)
             reconnect = Task { [weak self] in
                 if await keeper.run() { self?.retireMesh(mesh) }
             }
@@ -480,6 +493,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func startPackets(for mesh: DeviceMeshSession) {
         guard meshSession === mesh, packetPump == nil, let endpoint = try? mesh.packetFlow() else {
             return
+        }
+        do {
+            try mesh.startRelay(platform: PlatformRelayWebSocket(session: httpSession))
+        } catch {
+            logger.error("The relay worker could not start.")
         }
         packetPump = PacketPump(system: packetFlow, endpoint: endpoint, refused: { [weak self, weak mesh] in
             guard let mesh else { return }
@@ -497,10 +515,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     /// Start watching after the interface is installed. The caller holds the session lock.
-    private func watchUnderlay(for keeper: ControlKeeper<HTTPSDeviceControl>) {
+    private func watchUnderlay(for keeper: ControlKeeper<HTTPSDeviceControl>, mesh: DeviceMeshSession) {
         let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak keeper] path in
-            keeper?.pathChanged(to: Underlay(path))
+        monitor.pathUpdateHandler = { [weak self, weak keeper, weak mesh] path in
+            let underlay = Underlay(path)
+            keeper?.pathChanged(to: underlay)
+            guard let self, let mesh else { return }
+            self.sessionLock.withLock {
+                guard self.meshSession === mesh,
+                      let available = self.relayUnderlay.observe(underlay) else { return }
+                mesh.setRelayUnderlay(available: available)
+            }
         }
         pathMonitor = monitor
         monitor.start(queue: DispatchQueue(label: "infraternal.tunnel.underlay"))
@@ -510,6 +535,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func stopWatchingUnderlay() {
         pathMonitor?.cancel()
         pathMonitor = nil
+        relayUnderlay.reset()
+    }
+
+    /// End relay dials and sockets while the system suspends the provider.
+    override func sleep(completionHandler: @escaping () -> Void) {
+        sessionLock.withLock {
+            relayUnderlay.suspend()
+            meshSession?.setRelayUnderlay(available: false)
+        }
+        completionHandler()
+    }
+
+    /// Recheck the physical network after sleep even when the interface stayed the same.
+    override func wake() {
+        sessionLock.withLock {
+            let path = pathMonitor.map { Underlay($0.currentPath) }
+            if let available = relayUnderlay.resume(on: path) {
+                meshSession?.setRelayUnderlay(available: available)
+            }
+        }
     }
 
     /// Tear down only this enrollment so a stale attempt cannot clear a newer provider session.
@@ -571,15 +616,55 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// Reads the physical footprint the OS uses for its extension memory limit.
     private func processFootprint() -> UInt64? {
+        processVMInfo()?.info.phys_footprint
+    }
+
+    /// Read the kernel's task counters and length so callers can check optional fields.
+    private func processVMInfo() -> (info: task_vm_info_data_t, bytesRead: Int)? {
         var info = task_vm_info_data_t()
-        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let wordSize = MemoryLayout<integer_t>.size
+        let capacity = MemoryLayout<task_vm_info_data_t>.size / wordSize
+        var count = mach_msg_type_number_t(capacity)
         let result = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: capacity) {
                 task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
             }
         }
-        return result == KERN_SUCCESS ? info.phys_footprint : nil
+        guard result == KERN_SUCCESS else { return nil }
+        return (info, Int(count) * wordSize)
     }
+
+#if INFRATERNAL_RELAY_DIAGNOSTICS
+    /// Read cumulative counters only when the app asks. The raw monotonic clock spans sleep.
+    private func readDiagnostics() -> ExtensionDiagnostics {
+        let memory = processVMInfo()
+        let peak: UInt64?
+        if let memory,
+           let offset = MemoryLayout<task_vm_info_data_t>.offset(of: \.ledger_phys_footprint_peak),
+           memory.bytesRead >= offset + MemoryLayout<Int64>.size,
+           memory.info.ledger_phys_footprint_peak > 0 {
+            peak = max(memory.info.phys_footprint, UInt64(memory.info.ledger_phys_footprint_peak))
+        } else {
+            peak = nil
+        }
+        var power = task_power_info_data_t()
+        let capacity = MemoryLayout<task_power_info_data_t>.size / MemoryLayout<integer_t>.size
+        var count = mach_msg_type_number_t(capacity)
+        let result = withUnsafeMutablePointer(to: &power) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                task_info(mach_task_self_, task_flavor_t(TASK_POWER_INFO), $0, &count)
+            }
+        }
+        return ExtensionDiagnostics(
+            instance: diagnosticsInstance,
+            clockNanoseconds: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW),
+            footprint: memory?.info.phys_footprint,
+            peakFootprint: peak,
+            interruptWakeups: result == KERN_SUCCESS ? power.task_interrupt_wakeups : nil,
+            platformIdleWakeups: result == KERN_SUCCESS ? power.task_platform_idle_wakeups : nil
+        )
+    }
+#endif
 }
 
 /// A Rust join and the identity key it was approved for.
@@ -734,8 +819,41 @@ private final class HTTPSDeviceControl: ControlConnection {
     func close() { bridge.close() }
 }
 
+/// Opens the enrolled relay route with the system's HTTPS trust.
+private final class PlatformRelayWebSocket: DeviceRelayWebSocket, @unchecked Sendable {
+    /// The provider's HTTPS session, with its existing trust and cookie policy.
+    private let session: URLSession
+
+    /// Use the same session as the device control carrier.
+    init(session: URLSession) { self.session = session }
+
+    /// Start a bounded byte pump for one dial. Rust owns the inner TLS session.
+    func openRelaySocket(carrier: RelayHttpsCarrier) throws {
+        guard let address = URL(string: carrier.websocketUrl()) else {
+            throw TunnelError.Network
+        }
+        let socket = session.webSocketTask(with: address)
+        socket.maximumMessageSize = 64 * 1024
+        socket.resume()
+        Task {
+            let connection = RelaySocketKeeper(socket: socket, carrier: carrier)
+            await carrier.waitForEnd()
+            connection.close()
+        }
+    }
+}
+
+/// The Rust relay TLS stream uses the same platform pump as the control stream.
+extension RelayHttpsCarrier: CiphertextCarrier {}
+
 /// The platform WebSocket is the bridge's transport.
-extension URLSessionWebSocketTask: MessageSocket {
+extension URLSessionWebSocketTask: RelayPingSocket {
+    /// Ask the current WebSocket for a Pong.
+    func probe(_ completion: @escaping @Sendable (Bool) -> Void) {
+        sendPing { error in completion(error == nil) }
+    }
+
+
     /// The next binary message. The device route sends no other kind.
     func receiveData() async throws -> Data? {
         guard case .data(let bytes) = try await receive() else { return nil }

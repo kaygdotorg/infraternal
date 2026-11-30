@@ -98,3 +98,21 @@ struct Permissions: Equatable {
         }
     }
 }
+
+/// Asks up to three times, `pause` apart, until there is an answer. An attempt
+/// that took longer than `slow` ran into its own time limit and is not repeated.
+@MainActor
+func firstAnswer<Answer>(pause: Duration, slow: Duration, _ ask: @MainActor () async -> Answer?) async -> Answer? {
+    let clock = ContinuousClock()
+    for attempt in 1...3 {
+        let started = clock.now
+        let answer = await ask()
+        if answer != nil || attempt == 3 || Task.isCancelled || started.duration(to: clock.now) > slow {
+            return answer
+        }
+        // sleep: whatever else macOS was launching needs a moment.
+        try? await Task.sleep(for: pause)
+        if Task.isCancelled { break }
+    }
+    return nil
+}

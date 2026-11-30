@@ -23,12 +23,12 @@ test("the group of a matching row moves to the front; every other order is kept"
   const rows = [
     { group: "Settings", label: "Offer To Switch" },
     { group: "Settings", label: "Theme" },
-    { group: "Docs", label: "Terminal › The Infraternal Multiplexer", title: "The Infraternal Multiplexer" },
+    { group: "Docs", label: "Console › The Infraternal Multiplexer", title: "The Infraternal Multiplexer" },
     { group: "Docs", label: "Offer to switch", title: undefined },
     { group: "Fonts", label: "Geist Mono" },
   ];
   expect(rankByTitle(rows, "infraternal multiplexer").map((row) => row.label)).toEqual([
-    "Terminal › The Infraternal Multiplexer", "Offer to switch", "Offer To Switch", "Theme", "Geist Mono",
+    "Console › The Infraternal Multiplexer", "Offer to switch", "Offer To Switch", "Theme", "Geist Mono",
   ]);
 });
 
@@ -44,7 +44,7 @@ test("exact and prefix titles rank before unordered and typo matches", () => {
 });
 
 test("with no title match the very same list comes back", () => {
-  const rows = [{ group: "Settings", label: "Offer To Switch" }, { group: "Docs", label: "Terminal › The Infraternal Multiplexer", title: "The Infraternal Multiplexer" }];
+  const rows = [{ group: "Settings", label: "Offer To Switch" }, { group: "Docs", label: "Console › The Infraternal Multiplexer", title: "The Infraternal Multiplexer" }];
   expect(rankByTitle(rows, "switch")).toBe(rows);
   expect(rankByTitle(rows, "")).toBe(rows);
 });

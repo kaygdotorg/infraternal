@@ -86,6 +86,8 @@ pub fn counters(peers: Vec<PeerStats>) -> CounterMap {
 /// One installed peer as a person looking for a missing direct path reads it (#580).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerPath {
+    /// The coordinator node id used to find this peer's relay path.
+    pub node: crate::policy::model::NodeId,
     /// The peer's mesh IPv4 address.
     pub address: std::net::Ipv4Addr,
     /// Where packets are sent now: the address the engine holds, else the configured one.
@@ -105,9 +107,9 @@ pub struct PeerPath {
 pub fn peer_paths(config: &Config, counters: &CounterMap, now_secs: u64) -> Vec<PeerPath> {
     config
         .peers
-        .values()
-        .filter(|policy| policy.has_network_access())
-        .map(|policy| {
+        .iter()
+        .filter(|(_, policy)| policy.has_network_access())
+        .map(|(&node, policy)| {
             let peer = &policy.peer;
             let seen = counters.get(&peer.key).or_else(|| {
                 peer.previous_key
@@ -115,6 +117,7 @@ pub fn peer_paths(config: &Config, counters: &CounterMap, now_secs: u64) -> Vec<
                     .and_then(|previous| counters.get(previous))
             });
             PeerPath {
+                node,
                 address: peer.addresses.ipv4,
                 endpoint: seen.and_then(|seen| seen.endpoint).or(peer.endpoint),
                 handshake_age_secs: seen
@@ -179,6 +182,7 @@ mod path_tests {
             peer_paths(&config, &counters, 1_012),
             vec![
                 PeerPath {
+                    node: crate::policy::model::NodeId(2),
                     address: "10.254.0.2".parse().unwrap(),
                     endpoint: Some("203.0.113.9:4000".parse().unwrap()),
                     handshake_age_secs: Some(12),
@@ -186,6 +190,7 @@ mod path_tests {
                     sent_bytes: 7,
                 },
                 PeerPath {
+                    node: crate::policy::model::NodeId(3),
                     address: "10.254.0.3".parse().unwrap(),
                     endpoint: None,
                     handshake_age_secs: None,

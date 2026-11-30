@@ -23,7 +23,7 @@ const STARVING_OUTPUT: usize = 128 * 1024;
 const SPAM_SNAPSHOT: usize = REPAINT_CREDIT as usize / 4;
 /// A generous guard for a missing fixture event, never a performance assertion.
 pub(super) const EVENT_GUARD: Duration = Duration::from_secs(3);
-/// Allow the paused timer and shim socket to report expiry and EOF.
+/// Allow for the paused timer's tick when checking capture expiry.
 const CAPTURE_EXPIRY_OBSERVATION_SLACK: Duration = Duration::from_millis(8);
 
 /// Include a credit-starved shim frame even when returned output left no bytes in flight.
@@ -216,6 +216,42 @@ async fn wait_for_link_close(fixture: &mut RelayFixture) {
     })
     .await
     .expect("the 250 ms starvation recovery did not detach its shim link");
+}
+
+/// Wait for shim EOF with the relay clock held at the last allowed capture tick.
+///
+/// Let the relay process pending I/O and timers before holding the clock.
+/// At the capture bound, a blocking task keeps Tokio from advancing while
+/// the socket driver delivers EOF. Its wall-clock timeout bounds a broken test.
+async fn read_capture_eof_by(peer: &mut UnixStream, end: Instant) -> io::Result<usize> {
+    // Tokio rounds timers up to a millisecond tick. Wake one tick early so
+    // the final advance can stop exactly at the requested bound.
+    tokio::time::sleep_until(end - Duration::from_millis(1)).await;
+
+    let (done, wait) = std::sync::mpsc::sync_channel::<()>(0);
+    let mut guard = tokio::task::spawn_blocking(move || wait.recv_timeout(EVENT_GUARD));
+    let remaining = end
+        .checked_duration_since(Instant::now())
+        .expect("the fixture passed the capture deadline before observing EOF");
+    tokio::time::advance(remaining).await;
+
+    let mut byte = [0];
+    let closed = tokio::select! {
+        biased;
+        _ = &mut guard => return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the shim did not close at the paused capture deadline",
+        )),
+        result = peer.read(&mut byte) => result,
+    };
+    assert_eq!(
+        Instant::now(),
+        end,
+        "capture deadline clock must stay paused"
+    );
+    drop(done);
+    let _ = guard.await.expect("capture observation guard panicked");
+    closed
 }
 
 /// Accept a replacement shim link and complete its ordered input-state fence.
@@ -871,11 +907,11 @@ async fn capture_wait_stays_bounded_after_credit_returns() {
 
     // Deliberately withhold the snapshot until the relay closes the shim link.
     let end = started + relay::STARVATION + CAPTURE_EXPIRY_OBSERVATION_SLACK;
-    let closed = tokio::time::timeout_at(end, fixture.peer.read(&mut [0; 1])).await;
+    let closed = read_capture_eof_by(&mut fixture.peer, end).await;
     stop_relay(&mut fixture).await;
 
     assert!(
-        matches!(closed, Ok(Ok(0))),
+        matches!(closed, Ok(0)),
         "returned credit disarmed the in-flight capture deadline: {closed:?}"
     );
 }
@@ -890,11 +926,11 @@ async fn capture_wait_stays_bounded_with_available_bulk_credit() {
 
     // The capture replaces unreturned output. No unaffordable frame has armed a bulk timer.
     let end = started + relay::STARVATION + CAPTURE_EXPIRY_OBSERVATION_SLACK;
-    let closed = tokio::time::timeout_at(end, fixture.peer.read(&mut [0; 1])).await;
+    let closed = read_capture_eof_by(&mut fixture.peer, end).await;
     stop_relay(&mut fixture).await;
 
     assert!(
-        matches!(closed, Ok(Ok(0))),
+        matches!(closed, Ok(0)),
         "capture started without a deadline while bulk credit was available: {closed:?}"
     );
 }
@@ -920,12 +956,8 @@ async fn capture_wait_stays_bounded_for_a_coalesced_follow_up() {
     );
 
     let end = Instant::now() + relay::STARVATION + CAPTURE_EXPIRY_OBSERVATION_SLACK;
-    // Advance Tokio's paused clock through the capture budget, then wait for EOF.
-    // EVENT_GUARD only catches a broken fixture; the virtual timestamp keeps the bound.
-    tokio::time::advance(relay::STARVATION + CAPTURE_EXPIRY_OBSERVATION_SLACK).await;
-    let closed = tokio::time::timeout(EVENT_GUARD, fixture.peer.read(&mut [0; 1])).await;
-    let closed_by_deadline = Instant::now() <= end;
-    if matches!(closed, Ok(Ok(0))) {
+    let closed = read_capture_eof_by(&mut fixture.peer, end).await;
+    if matches!(closed, Ok(0)) {
         accept_relinked_peer(&mut fixture).await;
         assert_eq!(
             read_shim(&mut fixture.reader, &mut fixture.peer).await,
@@ -935,8 +967,8 @@ async fn capture_wait_stays_bounded_for_a_coalesced_follow_up() {
     stop_relay(&mut fixture).await;
 
     assert!(
-        matches!(closed, Ok(Ok(0))) && closed_by_deadline,
-        "the coalesced follow-up must detach by its capture deadline if its snapshot never arrives: {closed:?}; closed_by_deadline={closed_by_deadline}"
+        matches!(closed, Ok(0)),
+        "the coalesced follow-up must detach by its capture deadline if its snapshot never arrives: {closed:?}"
     );
 }
 
@@ -974,12 +1006,12 @@ async fn capture_expiry_cancels_snapshot_writer_admission() {
     .await
     .unwrap();
     let end = armed_by + relay::STARVATION + CAPTURE_EXPIRY_OBSERVATION_SLACK;
-    let closed = tokio::time::timeout_at(end, fixture.peer.read(&mut [0; 1])).await;
+    let closed = read_capture_eof_by(&mut fixture.peer, end).await;
     assert!(matches!(
         queued.try_recv(),
         Ok(PriorityMessage::InputAck { seq: 1, .. })
     ));
-    if matches!(closed, Ok(Ok(0))) {
+    if matches!(closed, Ok(0)) {
         assert!(matches!(
             tokio::time::timeout(EVENT_GUARD, queued.recv()).await,
             Ok(Some(PriorityMessage::Release { .. }))
@@ -996,7 +1028,7 @@ async fn capture_expiry_cancels_snapshot_writer_admission() {
     stop_relay(&mut fixture).await;
 
     assert!(
-        matches!(closed, Ok(Ok(0))),
+        matches!(closed, Ok(0)),
         "writer backpressure delayed capture expiry: {closed:?}"
     );
 }

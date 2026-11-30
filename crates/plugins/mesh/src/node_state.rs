@@ -1002,6 +1002,15 @@ impl Store {
     pub fn save(&self, state: &State) -> io::Result<()> {
         self.save_checked(state, None)
     }
+    /// Clear the separate Publish marker from this installation's validated mesh directory.
+    /// # Errors
+    /// Reports unsafe directory ownership, or a failed unlink or directory sync.
+    pub(crate) fn clear_publish_assignment(&self) -> io::Result<()> {
+        let directory = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let _writer = lock_mesh_store_writer(directory, &self.directory_lease)?;
+        set_publish_assignment(directory, false)
+    }
+
     /// Save a complete snapshot against the exact accepted config it replaces.
     ///
     /// This narrow compare-and-set permits a same-authority full snapshot to lower its revision,
@@ -1465,6 +1474,31 @@ pub(crate) fn write_public(path: &Path, body: &[u8]) -> io::Result<()> {
     result
 }
 
+/// Check the small standalone Publish marker. It is a cache for status only.
+pub(crate) fn publish_assigned(directory: &Path) -> bool {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(directory.join(infraternal_plugin_api::mesh_publish::FILE))
+        .is_ok_and(|file| infraternal_plugin_api::mesh_publish::is_assigned(&file))
+}
+
+/// Durably record or clear Publish intent in the validated node directory.
+/// # Errors
+/// Returns a write, removal or directory sync failure so the coordinator can retry.
+pub(crate) fn set_publish_assignment(directory: &Path, assigned: bool) -> io::Result<()> {
+    use infraternal_plugin_api::mesh_publish::{ASSIGNED, FILE};
+    let path = directory.join(FILE);
+    if assigned {
+        return write_public(&path, ASSIGNED);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => fs::File::open(directory)?.sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Overwrite an existing private public-state file after runtime peers are already fenced.
 ///
 /// This is the last safe write when a directory rename fails: truncation can leave invalid JSON,
@@ -1778,10 +1812,39 @@ pub(crate) mod tests {
         addresses: serde_json::Value,
         default_policy: serde_json::Value,
         #[serde(default)]
-        exposure: Option<serde_json::Value>,
+        exposure: Option<PreviousReleaseExposure>,
         peers: serde_json::Value,
         #[serde(default)]
         peer_names: Option<serde_json::Value>,
+    }
+
+    /// The previous release also decodes the exposure object's fields strictly.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct PreviousReleaseExposure {
+        machine_name: String,
+        dns_suffix: String,
+    }
+
+    /// A marked node must leave its public mesh snapshot readable on rollback (D295, #640).
+    #[test]
+    fn marked_publish_node_preserves_the_previous_release_snapshot() {
+        let directory = Directory::new();
+        let (store, _) = Store::open(&directory.0).expect("empty state");
+        let mut state = binding_state(crate::policy::model::PublicKey([4; 32]));
+        state.config.as_mut().expect("bound configuration").exposure =
+            Some(crate::dataplane::ExposureIdentity {
+                machine_name: "host-2".to_owned(),
+                dns_suffix: "internal".to_owned(),
+            });
+        store.save(&state).expect("save ordinary mesh state");
+        set_publish_assignment(&directory.0, true).expect("save the separate Publish marker");
+        assert!(publish_assigned(&directory.0));
+        let body = fs::read(&store.path).expect("read public snapshot");
+        let previous = serde_json::from_slice::<PreviousReleaseState>(&body)
+            .expect("previous release reads a marked node's snapshot");
+        assert!(previous.config.expect("saved config").exposure.is_some());
     }
 
     /// #382 P2 (J418): a node that saved an authority epoch and a pending reset must leave a

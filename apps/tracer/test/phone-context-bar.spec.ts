@@ -176,6 +176,8 @@ test("active phone view labels fit at 393 px and 320 px", async ({ browser }) =>
         if (!(await tab.isVisible())) continue;
         await tab.tap();
         await expect(tab).toHaveAttribute("aria-current", "page");
+        await expect(tab).toHaveAttribute("data-tip-off", "");
+        await expect(nav.locator('[data-tip-off]')).toHaveCount(1);
         const label = await tab.locator(".phone-context-text").evaluate((element) => {
           const text = element as HTMLElement;
           return { value: text.textContent, visibleWidth: text.clientWidth, fullWidth: text.scrollWidth };

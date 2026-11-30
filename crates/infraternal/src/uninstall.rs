@@ -371,15 +371,39 @@ const CAPTURE_APP_ID: &str = "com.infraternal.desktop.helper";
 /// Simplified Technical English: short sentences, one instruction each, active voice. Plain text,
 /// the same in the review and in the result.
 fn retained_approvals() -> String {
+    let version = fs::read_to_string(MACOS_VERSION_FILE).ok();
+    retained_approvals_for(version.as_deref().and_then(product_major))
+}
+
+/// [`retained_approvals`] for one major version of macOS.
+fn retained_approvals_for(major: Option<u32>) -> String {
+    // The pane is named as this Mac shows it; macOS 27 renamed it (J1412, #580). The
+    // permission itself, and the `tccutil` word, stay Accessibility.
+    let pane = if major.is_some_and(|major| major >= 27) {
+        "Device Control and Data Access"
+    } else {
+        "Accessibility"
+    };
     format!(
         "macOS keeps the Screen Recording and Accessibility permissions for InfraternalCaptureHelper.\n\
          To remove them, open System Settings > Privacy & Security.\n\
          In Screen & System Audio Recording, turn off InfraternalCaptureHelper.\n\
-         In Accessibility, turn off InfraternalCaptureHelper.\n\
+         In {pane}, turn off InfraternalCaptureHelper.\n\
          Or run these commands in Terminal:\n  \
          tccutil reset ScreenCapture {CAPTURE_APP_ID}\n  \
          tccutil reset Accessibility {CAPTURE_APP_ID}"
     )
+}
+
+/// Where macOS states its own version.
+const MACOS_VERSION_FILE: &str = "/System/Library/CoreServices/SystemVersion.plist";
+
+/// The major number of the `ProductVersion` string in macOS's version file; `None`
+/// when the file has another shape.
+fn product_major(plist: &str) -> Option<u32> {
+    let after = plist.split_once("<key>ProductVersion</key>")?.1;
+    let value = after.split_once("<string>")?.1.split_once("</string>")?.0;
+    value.split('.').next()?.trim().parse().ok()
 }
 
 /// Show native paths without interpolating raw terminal control characters.
@@ -724,6 +748,42 @@ mod tests {
         );
     }
 
+    /// The note names the pane as the person's macOS shows it (J1412, #580). The permission
+    /// itself keeps the name Accessibility.
+    #[test]
+    fn retained_approvals_name_the_pane_this_macos_shows() {
+        for (major, pane) in [
+            (Some(27), "Device Control and Data Access"),
+            (Some(28), "Device Control and Data Access"),
+            (Some(26), "Accessibility"),
+            (Some(14), "Accessibility"),
+            (None, "Accessibility"),
+        ] {
+            let note = retained_approvals_for(major);
+            let line = format!("In {pane}, turn off InfraternalCaptureHelper.");
+            assert!(note.lines().any(|found| found == line), "{major:?}: {note}");
+            assert!(
+                note.starts_with("macOS keeps the Screen Recording and Accessibility permissions")
+            );
+        }
+    }
+
+    /// The version comes from the system's own version file.
+    #[test]
+    fn the_macos_major_version_is_read_from_the_version_file() {
+        let file = "<dict>\n\t<key>ProductName</key>\n\t<string>macOS</string>\n\t\
+                    <key>ProductVersion</key>\n\t<string>27.2.1</string>\n</dict>\n";
+        assert_eq!(product_major(file), Some(27));
+        assert_eq!(product_major(&file.replace("27.2.1", "26")), Some(26));
+        for broken in [
+            "",
+            "<key>ProductVersion</key>",
+            &file.replace("27.2.1", "next"),
+        ] {
+            assert_eq!(product_major(broken), None, "{broken}");
+        }
+    }
+
     /// A caller that shows its own words, such as the Mac app, gets every note the person
     /// must act on after removal, exactly as written (#580).
     #[test]
@@ -742,7 +802,7 @@ mod tests {
     /// Technical English (one instruction per line, no sentence over 20 words).
     #[test]
     fn retained_approvals_name_the_app_and_how_to_remove_them() {
-        let note = retained_approvals();
+        let note = retained_approvals_for(Some(26));
         assert!(note.starts_with(
             "macOS keeps the Screen Recording and Accessibility permissions for InfraternalCaptureHelper."
         ));

@@ -46,8 +46,12 @@ impl NodeChannel for PeerChannel {
                 // A node without host facts: the coordinator keeps its stored name (#236).
                 return Err("host facts disabled");
             }
-            if action == "mesh.relays" {
-                // A node that predates relay lists (D402) refuses them.
+            if matches!(
+                action.as_str(),
+                "mesh.relays" | infraternal_plugin_api::mesh_publish::ACTION
+            ) {
+                // This receiver predates both standalone role actions. It refuses
+                // either one and keeps accepting policy snapshots and revocations.
                 return Err(infraternal_plugin_api::node_channel::CALL_REFUSED);
             }
             assert_eq!(action, "mesh.configure");

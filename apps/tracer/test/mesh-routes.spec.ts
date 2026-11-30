@@ -198,6 +198,43 @@ test.describe("behaviour", () => {
     await context.close();
   });
 
+  for (const [name, viewport, scale] of SIZES) for (const theme of ["ink", "paper"] as const) {
+    test(`${name} ${theme}: a long paired action label stays on one line and the secondary action looks like a button`, async ({ browser }) => {
+      const context = await browser.newContext({ viewport, deviceScaleFactor: scale, ...(name === "phone" ? { hasTouch: true, isMobile: true } : {}) });
+      const page = await open(context, theme);
+      const waiting = card(page, "10.20.0.0/16");
+      if (name === "phone") await bringIntoView(page, waiting);
+      const primary = waiting.locator('.cl-node-actions [data-button="primary"]');
+      const secondary = waiting.locator('.cl-node-actions [data-button="secondary"]');
+      await primary.evaluate((button) => { button.textContent = "Create named subnet"; });
+      const result = await primary.evaluate((button) => {
+        const pair = button.parentElement!, card = button.closest<HTMLElement>(".ui-window")!, other = pair.querySelector<HTMLElement>('[data-button="secondary"]')!;
+        const lineCount = (element: Element): number => { const range = document.createRange(); range.selectNodeContents(element); return range.getClientRects().length; };
+        const rect = (element: Element) => { const r = element.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }; };
+        const outline = getComputedStyle(other);
+        return {
+          primaryLines: lineCount(button), secondaryLines: lineCount(other),
+          pair: { width: pair.clientWidth, scrollWidth: pair.scrollWidth },
+          card: rect(card), primary: rect(button), secondary: rect(other),
+          outlineStyle: outline.borderTopStyle, outlineWidth: parseFloat(outline.borderTopWidth),
+        };
+      });
+      expect(result.primaryLines, "the long primary label is on one line").toBe(1);
+      expect(result.secondaryLines, "the secondary label is on one line").toBe(1);
+      expect(result.pair.scrollWidth, "the pair fits its content row").toBeLessThanOrEqual(result.pair.width);
+      expect(result.primary.left).toBeGreaterThanOrEqual(result.card.left);
+      expect(result.primary.right).toBeLessThanOrEqual(result.card.right);
+      expect(result.secondary.left).toBeGreaterThanOrEqual(result.card.left);
+      expect(result.secondary.right).toBeLessThanOrEqual(result.card.right);
+      const separated = result.secondary.left >= result.primary.right || result.primary.left >= result.secondary.right || result.secondary.top >= result.primary.bottom || result.primary.top >= result.secondary.bottom;
+      expect(separated, "the whole buttons sit beside or below one another without overlap").toBe(true);
+      expect(result.outlineStyle).toBe("solid");
+      expect(result.outlineWidth).toBeGreaterThanOrEqual(1);
+      await shoot(page, `button-pair-${name}-${theme}`);
+      await context.close();
+    });
+  }
+
   test("Approve makes the network a target, Decline sends the advertisement away", async ({ browser }) => {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await open(context, "ink");
@@ -329,15 +366,15 @@ test.describe("behaviour", () => {
     await context.close();
   });
 
-  test("on a phone the window header is a back button and a heading", async ({ browser }) => {
+  test("on a phone the Networks title names its Settings parent", async ({ browser }) => {
     const context = await browser.newContext({ viewport: { width: 393, height: 852 }, deviceScaleFactor: 3, hasTouch: true, isMobile: true });
     const page = await open(context, "ink");
     await scenario(page, "window");
     await windowOf(page);
-    const crumbs = page.locator(".cl-crumbs");
-    await expect(crumbs).toBeVisible();
-    await expect(crumbs.locator(".cl-crumb[data-level=row] .cl-crumb-name")).toHaveText("Mesh");
-    await expect(crumbs.locator(".cl-crumb[data-level=group] .cl-crumb-name")).toHaveText("Networks");
+    const pill = page.locator('[data-window-id="s-mesh-networks"] .ui-window-pill');
+    await expect(pill.locator(".ui-window-host")).toHaveText("Networks");
+    await expect(pill.locator(".ui-window-session")).toHaveText("Mesh");
+    await expect(page.locator(".cl-crumbs")).toHaveCount(0);
     await context.close();
   });
 

@@ -23,7 +23,7 @@ export interface WindowMenuOptions {
   /** The dialog's accessible name. Default "Window actions". */
   label?: string;
   side?: "below" | "above";
-  align?: "start" | "end";
+  align?: "start" | "centre" | "end";
   /** Size to the rows instead of the full width (a short menu). */
   hug?: boolean;
   maxWidth?: number;
