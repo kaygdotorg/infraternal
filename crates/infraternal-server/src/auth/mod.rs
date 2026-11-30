@@ -23,6 +23,7 @@ pub(crate) use devices::check_join_machine_sample;
 mod http;
 /// Community invitations and administrator actions.
 mod people;
+/// Retires CA authority when People changes an administrator's role.
 mod people_ca;
 /// Passkey approval and receipt delivery for CLI People requests.
 #[cfg(feature = "remote")]

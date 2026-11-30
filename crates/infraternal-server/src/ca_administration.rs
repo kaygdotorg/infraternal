@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, Semaphore};
 use zeroize::Zeroizing;
 
 mod bootstrap;
+/// Deletes revoked generations after their database write commits.
 mod retirement;
 mod roles;
 
@@ -123,8 +124,8 @@ pub struct CaAdministration {
     pub(crate) bootstrap: Option<Arc<crate::ca_bootstrap::BootstrapRuntime>>,
 }
 impl CaAdministration {
-    // A process-owned mutation retains admission and the writer transaction if
-    // HTTP disconnects. The purpose registry is consumed before this clone exists.
+    /// Retain the resources for a consumed ceremony if its HTTP caller disconnects.
+    /// The process-owned operation needs no copy of the pending ceremony registry.
     fn operation(&self) -> Self {
         Self {
             auth: self.auth.clone(),
