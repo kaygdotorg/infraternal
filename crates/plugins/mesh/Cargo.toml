@@ -26,7 +26,7 @@ agent = [
 # Relayed pairs through the seam C shim and relay address observation [313].
 relay = ["agent", "dep:socket2", "dep:infraternal-plugin-relay", "infraternal-plugin-relay/runtime", "infraternal-mesh/relay", "infraternal-mesh-node/relay"]
 # In-memory relay credentials are used by isolated protocol and namespace fixtures.
-test-support = ["agent", "infraternal-plugin-relay?/test-support"]
+test-support = ["agent", "infraternal-plugin-relay?/test-support", "infraternal-mesh-node/test-support"]
 # Hickory's wire types and DNS snapshot fields are shared by both mesh roles [D327, #266].
 mesh-dns = ["dep:hickory-proto", "dep:url", "infraternal-mesh-node/mesh-dns"]
 

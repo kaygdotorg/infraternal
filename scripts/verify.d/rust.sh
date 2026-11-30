@@ -330,7 +330,7 @@ rust_check_macos_compile() {
 # L3). Once the FFI crates exist they pull it in, and this stays as a direct check.
 IOS_LINK_FEATURES=quic,join
 # Check the features used by the packet path, beyond the default wire models.
-IOS_MESH_NODE_FEATURES=engine,mesh-dns
+IOS_MESH_NODE_FEATURES=engine,mesh-dns,relay
 rust_ios_client_crates() {
     local crate
     IOS_CLIENT_CRATES=()

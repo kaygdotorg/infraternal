@@ -32,7 +32,15 @@ use crate::{
     relay_list::{RelayEntry, RelayList},
     relay_path::{
         self, EndpointUpdater, Event, RelayPaths, RelaySpec, RouteMtuUpdater, TcpFallback,
+        resolve_relays as resolve,
     },
+};
+#[cfg(test)]
+use infraternal_mesh_node::relay_peers::Pair;
+use infraternal_mesh_node::{
+    candidate_walks::active_peer_key as active_key,
+    peer_stats::CounterMap,
+    relay_peers::{GRACE, Reason, Schedule, label},
 };
 use infraternal_plugin_relay::{
     relay::{Admission, Limits, Relay},
@@ -41,16 +49,12 @@ use infraternal_plugin_relay::{
     wire::HostId,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     io,
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, OnceLock, RwLock},
     time::{Duration, SystemTime},
 };
-
-/// How long a pair may go without a handshake after its configuration was installed before
-/// it is relayed: one `WireGuard` handshake attempt (5 s) plus a margin for the first retry.
-pub const GRACE: Duration = Duration::from_millis(5_500);
 
 /// The enrolled host leaf a node presents to relays, as DER.
 pub struct HostLeaf {
@@ -113,36 +117,6 @@ fn test_credentials(_websocket: Option<OpenCarrier>) -> Option<CredentialSource>
     None
 }
 
-/// Why a pair is relayed, for `mesh peers`, `relay status` and the logs (D285).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reason {
-    /// No `WireGuard` handshake within [`GRACE`] of installing the peer.
-    NoHandshake,
-}
-
-impl Reason {
-    /// The plain sentence shown after "because".
-    #[must_use]
-    pub fn sentence(self) -> &'static str {
-        match self {
-            Self::NoHandshake => "no direct handshake within 5 seconds",
-        }
-    }
-}
-
-/// What the manager knows about one peer.
-#[derive(Clone)]
-struct Pair {
-    /// The peer as its configuration was installed (endpoint, keys).
-    peer: Peer,
-    /// When that configuration was installed; a later handshake proves the direct path.
-    installed: SystemTime,
-    /// Set once the pair is relayed, with the reason.
-    relayed: Option<Reason>,
-    /// Bumped on every reinstall, so a stale deadline task does nothing.
-    generation: u64,
-}
-
 /// The running relay role.
 struct Role {
     relay: Relay,
@@ -169,8 +143,7 @@ struct State {
     paths: Option<Paths>,
     /// The relay each relayed pair uses now, by pair label, from the paths' events.
     active: HashMap<HostId, Option<usize>>,
-    pairs: BTreeMap<NodeId, Pair>,
-    generation: u64,
+    schedule: Schedule,
     /// The relay list changed; the next start replaces the paths.
     starting: bool,
     /// Bumped by every start; a start that finishes after a newer one began closes its own.
@@ -219,22 +192,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// The stable label a pair uses in [`RelayPaths`]: the peer's coordinator node id in the
-/// last eight bytes. Labels never leave this node (the relay sees only pair tokens).
-fn label(node: NodeId) -> HostId {
-    let mut bytes = [0; 16];
-    bytes[8..].copy_from_slice(&node.0.to_be_bytes());
-    HostId(bytes)
-}
-
-/// The key the peer's sessions use now: the previous one while an overlap still routes on it.
-fn active_key(peer: &Peer) -> crate::policy::model::PublicKey {
-    match (peer.previous_active, peer.previous_key) {
-        (true, Some(previous)) => previous,
-        _ => peer.key,
-    }
 }
 
 /// Hands the relay paths the node's engine callbacks, taking the owner lock only for the
@@ -336,7 +293,7 @@ impl RelayManager {
             state.relays.clone_from(&list.relays);
             state.starting = true;
             if list.relays.is_empty() {
-                for pair in state.pairs.values_mut() {
+                for pair in state.schedule.pairs.values_mut() {
                     pair.relayed = None;
                 }
                 state.active.clear();
@@ -345,6 +302,7 @@ impl RelayManager {
         let pending: Vec<(NodeId, u64, Duration)> = if first_relays {
             let now = SystemTime::now();
             state
+                .schedule
                 .pairs
                 .iter()
                 .filter(|(_, pair)| pair.relayed.is_none())
@@ -371,7 +329,7 @@ impl RelayManager {
             state.paths_generation = state.paths_generation.wrapping_add(1);
             state.paths_starting = None;
             state.starting = false;
-            state.pairs.clear();
+            state.schedule.pairs.clear();
             state.active.clear();
             state.paths.take().map(|paths| paths.running)
         };
@@ -552,76 +510,25 @@ impl RelayManager {
         &self,
         config: Option<&Config>,
         started: SystemTime,
-        counters: Option<&EngineCounters>,
+        counters: Option<&CounterMap>,
     ) {
         let Some(config) = config else {
             return;
         };
-        let now = started;
-        let current = SystemTime::now();
-        let mut due = Vec::new();
-        let mut released = Vec::new();
-        let relays_listed;
-        {
+        let (relays_listed, changes) = {
             let mut state = lock(&self.state);
-            relays_listed = !state.relays.is_empty();
-            let peers: BTreeMap<NodeId, &Peer> = config
-                .peers
-                .iter()
-                .filter(|(_, policy)| policy.has_network_access())
-                .map(|(node, policy)| (*node, &policy.peer))
-                .collect();
-            state.pairs.retain(|node, pair| {
-                let Some(peer) = peers.get(node) else {
-                    // A judge may have inserted its shim but not marked this pair relayed yet.
-                    released.push(*node);
-                    return false;
-                };
-                let same_keys = peer.key == pair.peer.key
-                    && peer.previous_key == pair.peer.previous_key
-                    && peer.previous_active == pair.peer.previous_active;
-                let keep = if pair.relayed.is_some() {
-                    same_keys
-                } else {
-                    **peer == pair.peer
-                        || same_keys
-                            && live_session(
-                                counters.and_then(|counters| counters.get(&active_key(peer))),
-                                current,
-                            )
-                };
-                if keep {
-                    pair.peer = (*peer).clone();
-                } else {
-                    // Also retire a shim created by a judge that is still awaiting its relay.
-                    released.push(*node);
-                }
-                keep
-            });
-            for (node, peer) in peers {
-                if state.pairs.contains_key(&node) {
-                    continue;
-                }
-                state.generation += 1;
-                let generation = state.generation;
-                state.pairs.insert(
-                    node,
-                    Pair {
-                        peer: peer.clone(),
-                        installed: now,
-                        relayed: None,
-                        generation,
-                    },
-                );
-                due.push((node, generation));
-            }
-        }
+            let listed = !state.relays.is_empty();
+            let changes = state
+                .schedule
+                .apply(config, started, SystemTime::now(), counters);
+            (listed, changes)
+        };
         let paths = lock(&self.state)
             .paths
             .as_ref()
             .map(|paths| paths.running.clone());
         if let Some(paths) = paths {
-            for node in released {
+            for node in changes.released {
                 let paths = paths.clone();
                 self.spawn(async move { paths.release(label(node)).await });
             }
@@ -629,7 +536,7 @@ impl RelayManager {
         if !relays_listed {
             return;
         }
-        for (node, generation) in due {
+        for (node, generation) in changes.due {
             self.deadline(node, generation, GRACE);
         }
     }
@@ -650,6 +557,7 @@ impl RelayManager {
             })
             .unwrap_or_default();
         let relayed: Vec<serde_json::Value> = state
+            .schedule
             .pairs
             .iter()
             .filter_map(|(node, pair)| {
@@ -711,30 +619,6 @@ impl RelayManager {
     }
 }
 
-/// Maximum relays a node connects to at once: one home relay plus at most three standbys (D402 Q9).
-pub(super) const MAX_CONNECTED_RELAYS: usize = 4;
-
-/// How long a `WireGuard` session stays usable after its handshake (`REJECT_AFTER_TIME`). A
-/// changed pair whose session is younger than this still has its direct path.
-const SESSION: Duration = Duration::from_secs(180);
-
-/// The engine's per-peer counters, by the key the peer's sessions use.
-pub(super) type EngineCounters = infraternal_mesh_node::peer_stats::CounterMap;
-
-/// Whether `counters` show a session with the peer younger than [`SESSION`] at `now`.
-fn live_session(
-    counters: Option<&infraternal_mesh_node::peer_stats::Counters>,
-    now: SystemTime,
-) -> bool {
-    counters
-        .filter(|counters| counters.handshake_secs != 0)
-        .and_then(|counters| {
-            std::time::UNIX_EPOCH.checked_add(Duration::from_secs(counters.handshake_secs))
-        })
-        .and_then(|handshake| now.duration_since(handshake).ok())
-        .is_some_and(|age| age < SESSION)
-}
-
 /// What one start of the relay paths runs with.
 struct PathsStart {
     relays: Vec<RelayEntry>,
@@ -755,7 +639,11 @@ fn begin_paths(state: &Arc<Mutex<State>>) -> Option<PathsStart> {
         .cloned()
         .or_else(|| test_credentials(None))?;
     let mut state = lock(state);
-    let wanted = state.pairs.values().any(|pair| pair.relayed.is_some());
+    let wanted = state
+        .schedule
+        .pairs
+        .values()
+        .any(|pair| pair.relayed.is_some());
     let replace = std::mem::take(&mut state.starting) && state.paths.is_some();
     let first = state.paths.is_none()
         && state.paths_starting.is_none()
@@ -824,7 +712,7 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
                 open,
                 credentials: {
                     let credentials = credentials.clone();
-                    Arc::new(move || credentials().map(HostLeaf::credentials))
+                    Arc::new(move || credentials()?.credentials().try_into())
                 },
             });
         let source = credentials.clone();
@@ -897,37 +785,6 @@ fn node_pair_secret(node: &crate::node::Node) -> io::Result<relay_path::PairSecr
     relay_path::PairSecret::from_private(&key)
 }
 
-/// Resolve each listed relay to its first IPv4 address (the relay path is IPv4-only), bounded
-/// to one home relay and at most three standby connections (D402 Q9).
-async fn resolve(relays: &[RelayEntry]) -> Vec<RelaySpec> {
-    let mut specs = Vec::with_capacity(relays.len().min(MAX_CONNECTED_RELAYS));
-    for relay in relays {
-        if specs.len() >= MAX_CONNECTED_RELAYS {
-            break;
-        }
-        let listed = relay
-            .addresses
-            .iter()
-            .find(|address| address.is_ipv4())
-            .map(|address| SocketAddr::new(*address, relay.port));
-        let address = match listed {
-            Some(address) => Some(address),
-            None => tokio::net::lookup_host((relay.name.as_str(), relay.port))
-                .await
-                .ok()
-                .and_then(|mut found| found.find(SocketAddr::is_ipv4)),
-        };
-        if address.is_some() || relay.websocket {
-            specs.push(RelaySpec {
-                address,
-                websocket: relay.websocket,
-                name: relay.name.clone(),
-            });
-        }
-    }
-    specs
-}
-
 /// The deadline of one installed peer: relay it if it has had no handshake since then, or
 /// at once when `relayed` (it was relayed before and its paths were replaced).
 async fn judge(
@@ -940,6 +797,7 @@ async fn judge(
     let (pair, paths) = {
         let state = lock(state);
         let Some(pair) = state
+            .schedule
             .pairs
             .get(&node)
             .filter(|pair| pair.generation == generation)
@@ -971,6 +829,7 @@ async fn judge(
         // No relay connection yet: this pair is the first that needs one. Mark it, start the
         // paths, and they relay it as soon as they run (see `run_paths`).
         if let Some(entry) = lock(state)
+            .schedule
             .pairs
             .get_mut(&node)
             .filter(|entry| entry.generation == generation)
@@ -1003,6 +862,7 @@ async fn judge(
 /// remain the only timers for every pair that has not failed yet.
 fn take_rejudges(state: &mut State) -> Vec<(NodeId, u64)> {
     state
+        .schedule
         .pairs
         .iter_mut()
         .filter_map(|(node, pair)| pair.relayed.take().map(|_| (*node, pair.generation)))
@@ -1021,6 +881,7 @@ async fn mark_relayed_if_current(
     let current = {
         let mut state = lock(state);
         if let Some(pair) = state
+            .schedule
             .pairs
             .get_mut(&node)
             .filter(|pair| pair.generation == generation)
@@ -1086,34 +947,15 @@ mod tests {
         let waiting = NodeId(1);
         let failed = NodeId(2);
         let mut state = State::default();
-        state.pairs.insert(waiting, pair(11, None));
+        state.schedule.pairs.insert(waiting, pair(11, None));
         state
+            .schedule
             .pairs
             .insert(failed, pair(12, Some(Reason::NoHandshake)));
 
         assert_eq!(take_rejudges(&mut state), vec![(failed, 12)]);
-        assert_eq!(state.pairs[&waiting].relayed, None);
-        assert_eq!(state.pairs[&failed].relayed, None);
-    }
-
-    /// A session counts as live only while its handshake is younger than 180 s; no handshake,
-    /// no counters or a clock before the handshake never count.
-    #[test]
-    fn a_live_session_is_a_handshake_younger_than_three_minutes() {
-        let at = |secs| {
-            std::time::UNIX_EPOCH
-                .checked_add(Duration::from_secs(secs))
-                .unwrap_or(std::time::UNIX_EPOCH)
-        };
-        let counters = |handshake_secs| infraternal_mesh_node::peer_stats::Counters {
-            handshake_secs,
-            ..infraternal_mesh_node::peer_stats::Counters::default()
-        };
-        assert!(live_session(Some(&counters(1_000)), at(1_100)));
-        assert!(!live_session(Some(&counters(1_000)), at(1_180)));
-        assert!(!live_session(Some(&counters(0)), at(100)));
-        assert!(!live_session(None, at(100)));
-        assert!(!live_session(Some(&counters(1_000)), at(900)));
+        assert_eq!(state.schedule.pairs[&waiting].relayed, None);
+        assert_eq!(state.schedule.pairs[&failed].relayed, None);
     }
 
     /// The relay reason reads as the end of "because ...".
@@ -1137,7 +979,7 @@ mod tests {
             })
             .collect();
         let specs = resolve(&relays).await;
-        assert_eq!(specs.len(), MAX_CONNECTED_RELAYS);
+        assert_eq!(specs.len(), relay_path::MAX_CONNECTED_RELAYS);
         assert_eq!(specs[0].name, "relay-1.example.org");
         assert_eq!(specs[3].name, "relay-4.example.org");
     }
@@ -1242,7 +1084,7 @@ mod mesh_down_review_tests {
         {
             let manager = plugin.relays.as_ref().expect("relay manager");
             let mut state = lock(&manager.state);
-            state.pairs.insert(
+            state.schedule.pairs.insert(
                 NodeId(1),
                 Pair {
                     peer: Peer {
@@ -1271,7 +1113,7 @@ mod mesh_down_review_tests {
 
         let manager = plugin.relays.as_ref().expect("relay manager");
         let state = lock(&manager.state);
-        assert!(state.pairs.is_empty());
+        assert!(state.schedule.pairs.is_empty());
         assert!(state.active.is_empty());
         assert!(!state.starting);
     }
@@ -1332,7 +1174,7 @@ mod stale_relay_path_review_tests {
     use infraternal_plugin_relay::testing::{Authority, Purpose};
     use tokio::sync::mpsc;
 
-    /// A data-plane adapter whose callbacks succeed without touching a WireGuard device.
+    /// A data-plane adapter whose callbacks succeed without touching a `WireGuard` device.
     struct TestUpdater;
 
     impl EndpointUpdater for TestUpdater {
@@ -1370,7 +1212,7 @@ mod stale_relay_path_review_tests {
     }
 
     /// Start idle relay paths; the empty relay list sends no network traffic.
-    async fn idle_paths(host: HostId) -> Arc<RelayPaths> {
+    fn idle_paths(host: HostId) -> Arc<RelayPaths> {
         let mut authority = Authority::new();
         let credentials = authority.issue(Purpose::Host(host));
         let (events, _receiver) = mpsc::channel(16);
@@ -1391,7 +1233,7 @@ mod stale_relay_path_review_tests {
     async fn stale_relay_judgement_releases_its_shim() {
         let node = NodeId(5);
         let host = label(node);
-        let paths = idle_paths(host).await;
+        let paths = idle_paths(host);
         let mut updater = TestUpdater;
         let local = paths
             .relay_with_endpoint(&mut updater, host, &test_peer(3))

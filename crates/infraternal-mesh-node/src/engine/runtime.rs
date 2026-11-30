@@ -416,6 +416,14 @@ pub enum WorkerCommand {
         /// Result of updating the endpoint and spawning the handshake.
         reply: sync::SyncSender<io::Result<()>>,
     },
+    /// Check the current direct endpoints after the physical network changes.
+    #[cfg(feature = "relay")]
+    RecheckDirect {
+        /// The peer to check, using its current endpoint.
+        key: PublicKey,
+        /// Whether a new authenticated handshake completed in time.
+        answered: tokio::sync::oneshot::Sender<bool>,
+    },
     /// Remove any relay endpoint override and restore `key` from the accepted configuration.
     #[cfg(feature = "relay")]
     RestorePeer {
@@ -812,6 +820,21 @@ impl Worker {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         Some((probes.clone(), taken))
+    }
+
+    /// Ask the worker to send a fresh handshake to the peer's current direct endpoint.
+    /// # Errors
+    /// Reports a stopped worker.
+    #[cfg(feature = "relay")]
+    pub fn recheck_direct(
+        &self,
+        key: PublicKey,
+    ) -> io::Result<tokio::sync::oneshot::Receiver<bool>> {
+        let (answered, result) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(WorkerCommand::RecheckDirect { key, answered })
+            .map_err(|_| io::ErrorKind::NotConnected)?;
+        Ok(result)
     }
 
     /// Return a relay callback that points `key` at `endpoint` and initiates a handshake.
@@ -1443,6 +1466,26 @@ impl<H: HostNet> RuntimeState<H> {
         Ok(())
     }
 
+    /// Prove the current direct endpoint, even when a young session would suppress a
+    /// regular handshake. The old session can still carry packets while this runs.
+    #[cfg(feature = "relay")]
+    fn recheck_direct(&mut self, key: PublicKey, answered: tokio::sync::oneshot::Sender<bool>) {
+        let Some(device) = &self.device else { return };
+        if self.relayed.contains_key(&key) {
+            return;
+        }
+        let device = Arc::clone(device);
+        let key = X25519PublicKey::from(key.0);
+        self.handshakes.spawn(async move {
+            let result = tokio::time::timeout(
+                crate::candidate_walks::HANDSHAKE_WAIT,
+                device.rehandshake(&key),
+            )
+            .await;
+            let _ = answered.send(matches!(result, Ok(Ok(()))));
+        });
+    }
+
     /// Remove the relay endpoint override and restore `key` from the accepted configuration.
     /// Never re-inserts a peer that has since lost network access.
     /// # Errors
@@ -1696,6 +1739,8 @@ pub async fn run_worker<H: HostNet>(
                         let _ = reply.send(result);
                     }
                     #[cfg(feature = "relay")]
+                    WorkerCommand::RecheckDirect { key, answered } => state.recheck_direct(key, answered),
+                    #[cfg(feature = "relay")]
                     WorkerCommand::RestorePeer { key, reply } => {
                         let result = state.restore_peer(key).await;
                         let _ = reply.send(result);
@@ -1797,8 +1842,10 @@ mod relay_tests {
             rules::TrafficPolicy,
         },
     };
+    #[cfg(feature = "mesh-dns")]
+    use std::net::Ipv6Addr;
     use std::{
-        net::{Ipv4Addr, Ipv6Addr},
+        net::Ipv4Addr,
         os::{fd::OwnedFd, unix::net::UnixDatagram},
         sync::atomic::{AtomicBool, Ordering},
     };
