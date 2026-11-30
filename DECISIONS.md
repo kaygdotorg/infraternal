@@ -5404,8 +5404,10 @@ access (#341 B19).
        can mark or unmark a node from the server machine. This local
        command uses the private control socket and needs no passkey.
      - **Slice 1 eligibility (owner, 2026-11-30, #640 Q9).** Only Linux
-       nodes installed as root can be publish nodes. For a remote node,
-       use the platform and install mode the server holds from enrollment.
+       nodes installed as root can be publish nodes. Enrollment records the
+       install mode. When a rootful node lacks a server-verified OS, the
+       local operator can mark it based on its Linux report. Publish shows
+       that source when marking and listing the node.
      - **Canvas.** Give Publish its own section alongside Mesh and
        Console. Open the publishing flow in that section.
      - **Service picker.** The infraternal agent lists listening TCP ports

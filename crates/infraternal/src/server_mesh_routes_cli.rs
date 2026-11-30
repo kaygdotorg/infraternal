@@ -91,11 +91,15 @@ pub(crate) fn run(
         }
     });
     match result {
-        Ok((message, body, data)) => emit(
-            CommandResult::new(&command, CommandState::Ready, message, data).with_panel(body),
-            json_output,
-            Exit::Ok,
-        ),
+        Ok((message, body, data)) => {
+            let result = CommandResult::new(&command, CommandState::Ready, message, data);
+            let result = if action == MARK {
+                result.with_body(body)
+            } else {
+                result.with_panel(body)
+            };
+            emit(result, json_output, Exit::Ok)
+        }
         Err((message, next, exit)) => refuse(&command, json_output, &message, next, exit),
     }
 }
@@ -319,11 +323,17 @@ async fn publish_nodes(data: &Path) -> Answer {
             vec![
                 node["node_id"].to_string(),
                 node["name"].as_str().unwrap_or("?").to_owned(),
+                match node["linux_source"].as_str() {
+                    Some("verified") => "Linux",
+                    Some("reported") => "Linux (reported by the node)",
+                    _ => "Unknown",
+                }
+                .to_owned(),
             ]
         })
         .collect();
     let body = infraternal_plugin_api::present::table(
-        &["Node", "Machine"],
+        &["Node", "Machine", "Operating system"],
         &rows,
         2,
         crate::cli::output::RenderOptions::detect(false).usable_width(),
@@ -353,7 +363,12 @@ async fn change_publish_node(data: &Path, action: &str, node: &str) -> Answer {
     } else {
         format!("Publish role cleared for {name}.")
     };
-    Ok((message, String::new(), value))
+    let body = if action == MARK && value["publish_node"]["linux_source"] == "reported" {
+        "The server could not verify the operating system itself.\n".to_owned()
+    } else {
+        String::new()
+    };
+    Ok((message, body, value))
 }
 
 /// Explain a role-management failure with the shared D303 exit codes.

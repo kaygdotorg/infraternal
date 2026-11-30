@@ -611,7 +611,7 @@ async fn publish_node_refuses_an_ambiguous_numeric_selector() {
     assert_eq!(audit, 0);
 }
 
-/// Phone, rootless and unknown nodes cannot receive the Publish role (D408, #640).
+/// Publish allows rootful Linux nodes and exposes how the server knows their OS (D408, #640).
 #[tokio::test]
 async fn publish_node_mark_requires_a_rootful_linux_host() {
     use crate::publish_node_api::{LIST, MARK};
@@ -624,25 +624,34 @@ async fn publish_node_mark_requires_a_rootful_linux_host() {
             .await
             .is_err()
     );
-    for (index, (mode, uid, bootstrap, hello_os, eligible)) in [
-        ("device", None, Some((true, None)), Some("Linux"), false),
-        ("rootless", Some(1000), Some((true, None)), None, false),
+    let root = Some(0);
+    let linux = Some("Linux");
+    let verified = Some((true, None));
+    let inventory_only = Some((false, Some("Debian GNU/Linux")));
+    for (index, (mode, uid, bootstrap, hello_os, revoked_at, linux_source)) in [
+        ("device", None, verified, linux, None, None),
+        ("rootless", Some(1000), None, linux, None, None),
+        ("rootful", root, inventory_only, None, None, None),
+        ("rootful", root, None, Some("macOS"), None, None),
+        ("rootful", root, None, linux, Some(2_i64), None),
+        ("rootful", root, None, linux, None, Some("reported")),
         (
             "rootful",
-            Some(0),
-            Some((false, Some("Debian GNU/Linux"))),
-            Some("Linux"),
-            false,
+            root,
+            inventory_only,
+            linux,
+            None,
+            Some("reported"),
         ),
-        ("rootful", Some(0), None, Some("Linux"), false),
-        ("rootful", Some(0), Some((true, None)), None, true),
+        ("rootful", root, verified, None, None, Some("verified")),
+        ("rootful", root, verified, linux, None, Some("verified")),
     ]
     .into_iter()
     .enumerate()
     {
         let host = uuid::Uuid::from_u128(u128::try_from(index).unwrap() + 1);
-        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,reported_os) VALUES(?,'owner',?,?,1,?)")
-            .bind(host.as_bytes().as_slice()).bind(mode).bind(uid).bind(hello_os)
+        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,reported_os,revoked_at) VALUES(?,'owner',?,?,1,?,?)")
+            .bind(host.as_bytes().as_slice()).bind(mode).bind(uid).bind(hello_os).bind(revoked_at)
             .execute(&pool).await.unwrap();
         if let Some((verified_linux, inventory_os)) = bootstrap {
             sqlx::query(
@@ -662,11 +671,21 @@ async fn publish_node_mark_requires_a_rootful_linux_host() {
             .await
             .unwrap();
         let result = service.execute_local_publish_node(MARK, &input, 1001).await;
-        assert_eq!(
-            result.is_ok(),
-            eligible,
-            "{mode} {bootstrap:?} {hello_os:?}"
-        );
+        if let Some(source) = linux_source {
+            let marked = result.unwrap();
+            assert_eq!(marked["publish_node"]["linux_source"], source);
+            let listed = service
+                .execute_local_publish_node(LIST, b"{}", 1002)
+                .await
+                .unwrap();
+            assert_eq!(listed["publish_nodes"], json!([marked["publish_node"]]));
+        } else {
+            assert_eq!(
+                result,
+                Err(MeshApiError::PublishIneligible),
+                "{mode} {bootstrap:?} {hello_os:?} {revoked_at:?}"
+            );
+        }
     }
     let listed = service
         .execute_local_publish_node(LIST, b"{}", 1002)
