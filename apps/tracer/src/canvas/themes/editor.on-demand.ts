@@ -26,6 +26,7 @@ import { UI_SIZE } from "../../../../../packages/ui/src/ui-scale";
 import { el } from "../dom";
 import { lookBridge, themeStore } from "./controller";
 import { MAX_THEMES } from "./model";
+import { gradientGlass } from "./gradient-glass";
 import { grainImage } from "./grain";
 import { FAMILIES, familyOf, versionIn } from "./colors";
 import { backgroundCss, CUSTOM_ID, customGradient, DEFAULT_GRADIENT, gradientsFor, isSolid, MAX_STOPS, MIN_STOPS, SOLID_CUSTOM_ID, solidsFor } from "./gradients";
@@ -261,10 +262,11 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
   const cards = (): ThemeCard[] => store.themes().map((p) => {
     const theme = THEMES[p.colors] ?? THEMES.mocha!;
     const face = fontById(p.font) ?? FONTS[0]!;
+    const glass = gradientGlass(theme, p.background, p.tint);
     return {
-      id: p.id, name: p.name, tint: p.tint, blur: p.blur, grainImage: grainImage(p.grain), fontFamily: face.family, fontWeight: face.bodyWeight, uiSize: p.uiSize,
+      id: p.id, name: p.name, tint: p.tint, effectiveTint: glass ? Math.round(glass.window.alpha * 100) : p.tint, blur: p.blur, grainImage: grainImage(p.grain), fontFamily: face.family, fontWeight: face.bodyWeight, uiSize: p.uiSize,
       description: `${face.label}, ${theme.name}, ${p.background === "solid" ? "solid background" : p.background === SOLID_CUSTOM_ID ? "your own solid colour" : isSolid(p.background) ? `${p.background.slice(6)} solid` : p.background === CUSTOM_ID ? "your own gradient" : `${p.background} gradient`}, UI size ${p.uiSize}%`,
-      colors: halfOf(theme), background: backgroundCss(p.background, p.custom, theme, p.customSolid), resettable: store.changed(p.id),
+      colors: halfOf(glass?.palette ?? theme), background: backgroundCss(p.background, p.custom, theme, p.customSolid), resettable: store.changed(p.id),
     };
   });
   let shown = "";

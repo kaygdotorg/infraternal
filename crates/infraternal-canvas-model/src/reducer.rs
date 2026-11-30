@@ -763,6 +763,11 @@ mod tests {
         );
         let intent = json!({"type":"look.set","look":look()});
         assert!(valid_intent(&intent));
+        let mut based = look();
+        based["uiSizeBase"] = json!(1);
+        assert!(valid_intent(&json!({"type":"look.set","look":based})));
+        based["uiSizeBase"] = json!(1.1);
+        assert!(!valid_intent(&json!({"type":"look.set","look":based})));
         reduce(&mut doc, &intent, &[]).unwrap();
         assert_eq!(doc.0["look"], look());
         assert!(doc.valid());

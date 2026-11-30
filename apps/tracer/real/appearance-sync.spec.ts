@@ -234,7 +234,9 @@ function observeCanvasWire(page: Page, serverOrigin: string) {
 function legacyLookCache(): unknown {
   const saved = createThemeStore({ colors: "mocha", font: "maple-mono-nf", uiSize: 100 }).snapshot();
   const selected = saved.themes.find((theme) => theme.id === saved.selected);
-  return { ...saved, themes: selected ? [selected] : [] };
+  const old = { ...saved, themes: selected ? [selected] : [] } as unknown as Record<string, unknown>;
+  delete old.uiSizeBase;
+  return old;
 }
 
 test("theme and font changes reach the same account live and after reload without moving either camera", async ({ browser }) => {
@@ -739,18 +741,20 @@ test("legacy appearance values migrate once into the new account document", asyn
     const document = (await cache(page)).canonical;
     const look = document.look as unknown as {
       selected: string;
+      uiSizeBase?: number;
       uiFont?: "mono" | "sans";
       themes: Array<{ id: string; font: string; colors: string; uiSize: number; tint: number; blur: number; background: string }>;
       windowSizes?: { phone: string; desktop: string };
       extendedInfo?: boolean;
     };
     const selected = look.themes.find((theme) => theme.id === look.selected)!;
-    const legacyKeys = ["tracer.look", "tracer.theme", "tracer.font", "tracer.ui-size.v2", "tracer.ui-size", "tracer.window-size.phone", "tracer.window-size.desktop", "tracer.extended-info", "tracer.card", "tracer.windows", "tracer.background", "tracer.ui-font"];
+    const legacyKeys = ["tracer.look", "tracer.theme", "tracer.font", "tracer.ui-size.v3", "tracer.ui-size.v2", "tracer.ui-size", "tracer.window-size.phone", "tracer.window-size.desktop", "tracer.extended-info", "tracer.card", "tracer.windows", "tracer.background", "tracer.ui-font"];
     const remaining = await page.evaluate((keys) => keys.filter((key) => localStorage.getItem(key) !== null), legacyKeys);
     const uiFontPreference = await page.evaluate(() => localStorage.getItem("tracer.ui-font"));
     expect(selected.colors).toBe("latte");
     expect(selected.font).toBe("geist-mono");
-    expect(selected.uiSize).toBe(125);
+    expect(look.uiSizeBase).toBe(1);
+    expect(selected.uiSize).toBe(140);
     expect(selected).toMatchObject({ tint: 75, blur: 25, background: "aurora" });
     expect(look.uiFont).toBe("sans");
     expect(look.windowSizes).toEqual({ phone: "full", desktop: "wide" });
@@ -790,9 +794,9 @@ test("superseded appearance levels seed one fresh theme only when there is no sa
       extendedInfo?: boolean;
     };
     const selected = look.themes.find((theme) => theme.id === look.selected)!;
-    const legacyKeys = ["tracer.theme", "tracer.font", "tracer.ui-size.v2", "tracer.ui-size", "tracer.card", "tracer.windows", "tracer.background", "tracer.window-size.phone", "tracer.window-size.desktop", "tracer.extended-info"];
+    const legacyKeys = ["tracer.theme", "tracer.font", "tracer.ui-size.v3", "tracer.ui-size.v2", "tracer.ui-size", "tracer.card", "tracer.windows", "tracer.background", "tracer.window-size.phone", "tracer.window-size.desktop", "tracer.extended-info"];
     const remaining = await page.evaluate((keys) => keys.filter((key) => localStorage.getItem(key) !== null), legacyKeys);
-    expect(selected).toMatchObject({ colors: "latte", font: "geist-mono", uiSize: 100, tint: 50, blur: 50, background: "solid" });
+    expect(selected).toMatchObject({ colors: "latte", font: "geist-mono", uiSize: 110, tint: 50, blur: 50, background: "solid" });
     expect(look.windowSizes).toEqual({ phone: "full", desktop: "comfortable" });
     expect(look.extendedInfo).toBe(false);
     expect(remaining).toEqual([]);

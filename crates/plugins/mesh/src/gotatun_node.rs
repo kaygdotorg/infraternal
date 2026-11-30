@@ -3113,9 +3113,9 @@ mod tests {
             SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
         )
         .expect("TUN stand-in");
+        let health = Arc::new(Health::default());
         let (commands, worker) = runtime.block_on(async {
             let private_key = StaticSecret::from([7; 32]);
-            let health = Arc::new(Health::default());
             let config = many_peer_config(PEERS, endpoint);
             let filter = Arc::new(
                 PacketFilter::new(
@@ -3173,7 +3173,7 @@ mod tests {
                     offloads_enabled: true,
                     probes: None,
                 },
-                health,
+                health: Arc::clone(&health),
                 restart_at: None,
                 walks: crate::candidate_walks::Walks::default(),
                 relayed: BTreeMap::new(),
@@ -3203,6 +3203,11 @@ mod tests {
         // sleep: the idle window under test, longer than the 15 s scan the worker used to run.
         std::thread::sleep(Duration::from_secs(16));
         let woken = wakeups_of(THREADS) - before;
+        let status = health.snapshot();
+        assert!(
+            !status.stopped && status.restarts == 0,
+            "engine stopped or restarted during the offline-peer test: {status:?}"
+        );
         assert_eq!(woken, 0, "an idle node woke {woken} times in 16 s");
         assert_eq!(sink.recv(&mut buffer).ok(), None, "nothing more was sent");
         drop(kernel);
