@@ -9,6 +9,7 @@
 import { hostIconMarkup, type HostPlatform } from "../../../../../packages/ui/src/host-icons";
 import { ICON_ALERT, ICON_CHECK, ICON_X } from "../../../../../packages/ui/src/icons";
 import { createKeyValueList, type KeyValueRow } from "../../../../../packages/ui/src/kv-list";
+import { springCheckbox } from "../../../../../packages/ui/src/tick";
 import type { CoreScreen, PaletteEntry } from "../../core-screen";
 import type { Ctx, WinRec } from "../context";
 import type { Metrics } from "../layout/geometry";
@@ -96,7 +97,7 @@ interface VmRecord {
   diskUsedGib: number;
   diskGib: number;
   address: string;
-  networkProfile: string;
+  meshName?: string;
 }
 
 /** Curated Linux images verified by digest. */
@@ -125,7 +126,7 @@ function initialVms(): VmRecord[] {
   return [
     {
       id: "vm_01j9x4m2k8",
-      name: "agent-sandbox",
+      name: "app-server",
       host: "build-01",
       os: "debian",
       image: "debian-13",
@@ -138,7 +139,7 @@ function initialVms(): VmRecord[] {
       diskUsedGib: 4.2,
       diskGib: 40,
       address: "100.64.12.4",
-      networkProfile: "Outbound only",
+      meshName: "team-mesh",
     },
     {
       id: "vm_01j9x1p9q3",
@@ -155,7 +156,7 @@ function initialVms(): VmRecord[] {
       diskUsedGib: 2.1,
       diskGib: 20,
       address: "100.64.12.9",
-      networkProfile: "Mesh enrolled",
+      meshName: "team-mesh",
     },
     {
       id: "vm_01j9w8t4n1",
@@ -172,7 +173,6 @@ function initialVms(): VmRecord[] {
       diskUsedGib: 1.6,
       diskGib: 20,
       address: "Not assigned",
-      networkProfile: "Outbound only",
     },
   ];
 }
@@ -197,38 +197,38 @@ const GLYPH = {
 
 /** CLI preview transcript in the approved modern style (no bullets, → next actions). */
 export const VM_CLI_TRANSCRIPT = `$ infraternal vm new --image debian-13 --size medium --host build-01
-… Creating agent-sandbox on build-01 (4 vCPU, 8 GiB RAM, 40 GiB disk)
-✓ Started agent-sandbox on build-01 in 0.4 s
+… Creating app-server on build-01 (4 vCPU, 8 GiB RAM, 40 GiB disk)
+✓ Started app-server on build-01 in 0.4 s
 
   ID      vm_01j9x4m2k8
   HOST    build-01
   IMAGE   debian-13 (sha256:8f3a…91c2)
-  NETWORK outbound-only
+  MESH    team-mesh (100.64.12.4)
 
-→ infraternal vm console agent-sandbox
-→ infraternal vm move agent-sandbox --to nix-cache
+→ infraternal vm console app-server
+→ infraternal vm move app-server --to nix-cache
 
 $ infraternal vm list
 ┌───────────────┬───────────┬───────────┬────────────┬──────────────┐
 │ NAME          │ HOST      │ STATE     │ MEMORY     │ DISK         │
 ├───────────────┼───────────┼───────────┼────────────┼──────────────┤
-│ agent-sandbox │ build-01  │ ● Running │ 1.4 / 8 GiB│ 4.2 / 40 GiB │
+│ app-server    │ build-01  │ ● Running │ 1.4 / 8 GiB│ 4.2 / 40 GiB │
 │ api-staging   │ nix-cache │ ● Running │ 0.8 / 2 GiB│ 2.1 / 20 GiB │
 │ scratch-test  │ build-01  │ ● Stopped │ 0 / 2 GiB  │ 1.6 / 20 GiB │
 └───────────────┴───────────┴───────────┴────────────┴──────────────┘
 
-$ infraternal vm move agent-sandbox --to nix-cache
-… Moving agent-sandbox from build-01 to nix-cache (direct mesh, ~18 s)
+$ infraternal vm move app-server --to nix-cache
+… Moving app-server from build-01 to nix-cache (direct mesh, ~18 s)
   Stopping guest… done (0.8 s)
   Copying 4.2 GiB allocated blocks… 100% (2.4 Gbit/s)
   Starting on nix-cache… done (0.4 s)
-✓ Moved agent-sandbox to nix-cache
+✓ Moved app-server to nix-cache
 
-→ infraternal vm console agent-sandbox
+→ infraternal vm console app-server
 
-$ infraternal vm move agent-sandbox --to edge-arm
-… Moving agent-sandbox from nix-cache to edge-arm (relayed mesh, ~95 s)
-✗ Failed to move agent-sandbox. Still running on nix-cache.
+$ infraternal vm move app-server --to edge-arm
+… Moving app-server from nix-cache to edge-arm (relayed mesh, ~95 s)
+✗ Failed to move app-server. Still running on nix-cache.
 
 $ infraternal vm new --image debian-13 --size large --host edge-arm
 ✗ Could not start on edge-arm: needs 16 GiB memory, 8.2 GiB available.
@@ -252,7 +252,7 @@ function renderCliTranscript(pre: HTMLElement, plain: boolean): void {
 
   const patterns = [
     String.raw`(?<good>✓|● Running|\b(?:running|Started|Moved|done)\b)`,
-    String.raw`(?<idle>● Stopped|\b(?:agent-sandbox|api-staging|scratch-test|build-01|nix-cache|edge-arm|debian-13|outbound-only|direct mesh|relayed mesh)\b)`,
+    String.raw`(?<idle>● Stopped|\b(?:app-server|api-staging|scratch-test|build-01|nix-cache|edge-arm|debian-13|team-mesh|direct mesh|relayed mesh)\b)`,
     String.raw`(?<attention>^…|\b(?:Creating|Moving|Stopping|Copying|Starting|small|medium|large|\d+(?:\.\d+)? (?:vCPU|GiB|Gbit/s|s))\b)`,
     String.raw`(?<failure>✗|\b(?:Failed|Could not start)\b)`,
   ];
@@ -400,6 +400,7 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
   let pickedHost = initialState === "no-memory" ? "edge-arm" : initialState === "no-disk" ? "nix-cache" : HOSTS[0]!.name;
   let moveTarget = "nix-cache";
   let keepData = true;
+  let joinMesh = new URLSearchParams(location.search).get("join-mesh") !== "0";
   const mounts = new Map<string, { body: HTMLElement; cleanup: () => void }>();
 
   const selectedVm = (): VmRecord => vms.find((v) => v.id === selectedVmId) ?? vms[0]!;
@@ -472,7 +473,7 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       ic.innerHTML = svg(GLYPH.vm);
       const p = document.createElement("p");
       p.className = "vm-sub";
-      p.textContent = "Run isolated Linux sandboxes for services or AI agents on any enrolled host.";
+      p.textContent = "Run Linux machines for services, development or AI workloads.";
       box.append(ic, p, textBtn("New machine", () => setState("new"), "primary", GLYPH.plus));
       pane.append(box);
       return;
@@ -532,7 +533,7 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       title.textContent = "Start your first machine";
       const sub = document.createElement("p");
       sub.className = "vm-sub";
-      sub.textContent = "Three choices: image, size, and host. Admission checks free memory and disk automatically.";
+      sub.textContent = "Choose an image, a size and a host.";
       text.append(title, sub);
       head.append(text);
       pane.append(head);
@@ -541,7 +542,7 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       card.className = "vm-empty";
       const p = document.createElement("p");
       p.className = "vm-sub";
-      p.textContent = "No fixed VM count limit. Any enrolled Linux host with KVM can start a sandbox while free memory and disk remain above the host reserve.";
+      p.textContent = "The host checks free memory and disk before it starts a machine.";
       card.append(p, textBtn("New machine", () => setState("new"), "primary", GLYPH.plus));
       pane.append(card);
       pane.append(kvGroup("Ready hosts", HOSTS.filter((h) => h.arch === "x86_64").map((h) => ({
@@ -614,7 +615,17 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
         row.addEventListener("click", () => { pickedHost = h.name; rerenderAll(); });
         hostList.append(row);
       }
-      pane.append(cardGroup("Where", hostList));
+      const where = cardGroup("Where", hostList);
+      const meshOption = document.createElement("label");
+      meshOption.className = "check vm-mesh-option";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = joinMesh;
+      checkbox.addEventListener("change", () => { joinMesh = checkbox.checked; });
+      meshOption.append(checkbox, "Join the mesh");
+      springCheckbox(checkbox);
+      where.append(meshOption);
+      pane.append(where);
 
       const host = hostOf(pickedHost);
       const btns = document.createElement("div");
@@ -635,7 +646,7 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       text.className = "vm-head-text";
       const title = document.createElement("h2");
       title.className = "vm-title";
-      title.textContent = "agent-sandbox";
+      title.textContent = "app-server";
       const sub = document.createElement("p");
       sub.className = "vm-sub";
       sub.textContent = `Starting on ${pickedHost} · 0.3 s elapsed`;
@@ -681,7 +692,7 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
         { key: "Host", value: pickedHost },
         { key: "Image", value: pickedImage },
         { key: "Size", value: `${size.vcpu} vCPU · ${size.ramGib} GiB · ${size.diskGib} GiB` },
-        { key: "Network", value: "Outbound only" },
+        { key: "Mesh", value: joinMesh ? "team-mesh" : "Not joined" },
       ], disposers));
       return;
     }
@@ -721,8 +732,8 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       ], disposers));
 
       pane.append(kvGroup("Network and host", [
+        { key: "Mesh", value: vm.meshName ?? "Not joined" },
         { key: "Address", value: vm.address },
-        { key: "Profile", value: vm.networkProfile },
         { key: "Host", value: vm.host },
         { key: "Image", value: `${vm.image} (${vm.digest})` },
       ], disposers));
@@ -862,7 +873,7 @@ export function createVmsMock(core: CoreScreen, getCtx: () => Ctx | undefined, i
       pane.append(head);
 
       pane.append(noticeBox("Could not finish copy to edge-arm: target host went offline at 1.8 GiB.", "danger"));
-      pane.append(noticeBox("agent-sandbox and all of its data are still intact and running on build-01.", "ok"));
+      pane.append(noticeBox("app-server and all of its data are still intact and running on build-01.", "ok"));
 
       pane.append(kvGroup("Current state", [
         { key: "Host", value: "build-01", mark: "ok", statusTone: "ok" },

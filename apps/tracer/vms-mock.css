@@ -459,3 +459,21 @@
   .vm-row { min-height: 2.75rem; }
   .vm-btn { min-height: 2.75rem; }
 }
+
+/* The native checkbox keeps form and keyboard behaviour. Draw the shared tick. */
+.vm-mesh-option {
+  display: flex;
+  min-height: var(--ui-control-h);
+  align-items: center;
+  gap: 0.625rem;
+  margin-block-start: 0.5rem;
+  padding-inline: 0.75rem;
+  cursor: pointer;
+}
+[data-focus-ring="on"] .vm-mesh-option input:focus-visible + .tick {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+@media (pointer: coarse) {
+  .vm-mesh-option { min-height: 2.75rem; }
+}
