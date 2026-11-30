@@ -282,7 +282,7 @@ impl Delivery {
         )
         .fetch_one(&self.store.0)
         .await?;
-        Ok(seconds.map(|seconds| seconds.unsigned_abs()))
+        Ok(seconds.map(i64::unsigned_abs))
     }
 
     /// Deliver one due job. Retain its obligation before attempting any transport.

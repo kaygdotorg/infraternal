@@ -209,7 +209,7 @@ impl CaAdministration {
             copies,
             pending: Mutex::new(HashMap::new()),
             crypto: Arc::new(Semaphore::new(8)),
-            retirements: Default::default(),
+            retirements: std::sync::OnceLock::new(),
             bootstrap: None,
         }
     }
