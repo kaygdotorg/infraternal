@@ -12,7 +12,9 @@ test("People refusals distinguish the server code even on the same HTTP status",
       [409, "people_full", "All six places are taken. Remove someone or cancel an invite to free one."],
       [409, "invite_signed_in", "You're already signed in."],
     ] as const) {
-      globalThis.fetch = (() => Promise.resolve(Response.json({ code }, { status }))) as typeof fetch;
+      globalThis.fetch = Object.assign(() => Promise.resolve(Response.json({ code }, { status })), {
+        preconnect: fetchBefore.preconnect,
+      });
       await expect(previewInvite("example")).rejects.toMatchObject({ code, message, status });
     }
   } finally {
