@@ -1464,6 +1464,8 @@
 .ui-setting-list { display: grid; margin: 0; padding: 0; }
 .ui-setting { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; padding: 0.5rem 0 0.75rem; }
 .ui-setting + .ui-setting { border-top: 1px solid var(--line); }
+.ui-row-card > .ui-setting { padding-inline: 0.75rem; }
+.ui-row-card > .ui-setting + .ui-setting { border-top: 0; }
 .ui-setting-names { display: contents; }
 .ui-setting-title { grid-row: 1; display: flex; align-items: center; min-width: 0; min-height: var(--ui-control-h, 1.875rem); color: var(--fg); font: var(--ui-type-label); font-weight: var(--fw-label, 500); letter-spacing: var(--ui-tracking); line-height: normal; }
 .ui-setting-explain { grid-row: 2; color: var(--ui-text-secondary); font-size: var(--text-secondary); font-weight: var(--fw-secondary, 400); line-height: 1.4; letter-spacing: var(--ui-tracking); text-wrap: pretty; }

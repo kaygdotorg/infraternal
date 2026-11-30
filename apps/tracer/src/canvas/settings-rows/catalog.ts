@@ -50,6 +50,8 @@ export interface GroupDef {
   panel?: PanelId | readonly PanelId[];
   /** Keeps just the blocks of the panels whose heading is listed, so one panel can fill several windows. */
   only?: string[];
+  /** Wraps this window's setting rows in one inset card with full-width row tints. */
+  rowCard?: boolean;
   /** The Appearance Themes window (D322, #323): the strip of theme cards and the controls that edit the selected theme (`canvas/themes/editor.on-demand.ts`). */
   themes?: boolean;
   /** The Machines Updates window (#211, S5): the owner's controls over this server's automatic update (`updates/panel.on-demand.ts`), drawn only when a source is registered (`updates/source.ts`). */
@@ -79,8 +81,8 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
   { id: "terminal", title: "Terminal", icon: "terminal", groups: [
     { id: "typing", title: "Typing", panel: ["shortcuts", "toolbar"] },
     { id: "hosts", title: "Hosts", panel: "hosts" },
-    { id: "scrollback", title: "Scrollback", settings: ["scrollback-lines"] },
-    { id: "multiplexer", title: "Multiplexer", docs: { page: "terminal/multiplexer", heading: "offer-to-switch" }, settings: ["multiplexer-offer"] },
+    { id: "scrollback", title: "Scrollback", settings: ["scrollback-lines"], rowCard: true },
+    { id: "multiplexer", title: "Multiplexer", docs: { page: "terminal/multiplexer", heading: "offer-to-switch" }, settings: ["multiplexer-offer"], rowCard: true },
   ] },
   { id: "you", title: "You", icon: "you", groups: [
     { id: "profile", title: "Profile", panel: "account", only: ["This device"] },

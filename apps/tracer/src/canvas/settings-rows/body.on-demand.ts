@@ -84,12 +84,13 @@ export function renderGroup(cx: Ctx, pane: HTMLElement, windowId: string, { comp
   // Settings with a store get a row; the rest get nothing (no control that saves nowhere).
   const backed = (group.settings ?? []).filter((id) => source.backing?.(id)).map((id) => SETTING_DEFS[id]!);
   if (backed.length) {
-    const list = el("div", "ui-setting-list");
+    const list = el("div", group.rowCard ? "ui-setting-list ui-row-card" : "ui-setting-list");
     // Draws one setting. A failed read (a dropped connection, a store that is down) leaves a note with a Try again button in
     // the row's place; the button draws the row again, so a retry that works gives the person the control back.
     const mount = (def: SettingDef): void => {
       const backing = source.backing!(def.id)!;
       const row = createSettingRow({ id: def.id, title: def.title, explain: def.explain, spec: def.spec, onSave: (v) => backing.write(v) });
+      if (group.rowCard) row.root.classList.add("ui-list-tint");
       mine.set(def.id, row);
       list.append(row.root);
       disposers.push(() => row.dispose());
