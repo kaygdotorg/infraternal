@@ -52,9 +52,11 @@ struct LatestInput {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum LatestPlatform {
+    /// Read ordinary release metadata without checking installer availability.
     #[default]
     #[serde(skip_deserializing)]
     General,
+    /// Require metadata a first-time Mac install can use.
     Macos,
 }
 
