@@ -235,5 +235,6 @@ The key behind it is private to you. It is kept in the Secure Enclave or the TPM
 
 A former administrator who kept an offline CA copy can still open it with
 their wrapping key. Replace the CA root to stop trusting that signing key.
+[CA root replacement plan](https://git.kayg.org/kayg/infraternal/issues/696)
 
 Behind this page: D24 and D25 (passkeys, recovery words), D26 (setup code), D27 (CLI keys), D28 (sessions), D113 (recovery delay), D133 (host certificates), D134 (removal), D166 (mesh keys), D168 (machine CA), D235 (mesh SSH certificates), D311 (CLI sign-in and one-command install). The lifetimes are the owner's decisions of 2026-11-01 on issues #269 (comment 72638), #285, #221 (question 6) and #263. What each key does today was checked against the code in #302.

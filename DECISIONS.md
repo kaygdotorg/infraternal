@@ -1211,6 +1211,7 @@ access (#341 B19).
      - Revocation stops the server from accepting that administrator's copy.
        An offline copy they kept still holds the CA signing key. Replace the
        CA root to stop trusting that key.
+       [CA root replacement plan (#696)](https://git.kayg.org/kayg/infraternal/issues/696)
      - **While locked**, existing connections and infraternal agent
        reconnects keep working (verifying needs only the public CA
        certificate). Only enrolling new hosts and renewing certificates
