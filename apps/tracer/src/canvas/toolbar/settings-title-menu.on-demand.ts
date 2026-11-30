@@ -38,7 +38,7 @@ export function toggleSettingsTitleMenu(cx: Ctx, rec: WinRec, source: PopoverSou
   show(component.title, [
     { id: "settings-parent", label: "All Settings", icon: BACK, run: (event) => show("Settings", parents, event.detail === 0 ? "keyboard" : "pointer") },
     ...component.groups.filter((group) => group.windowId !== rec.model.id).map((group) => ({
-      id: group.id, label: group.title, icon: ICON.chevron, run: (event) => go(event, group.windowId),
+      id: group.id, label: group.title, icon: ICON.chevron, run: (event: MouseEvent) => go(event, group.windowId),
     })),
   ], source);
 }
