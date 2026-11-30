@@ -1471,3 +1471,59 @@ mod default_build_tests {
         }
     }
 }
+
+#[cfg(all(
+    test,
+    feature = "plugin-server",
+    feature = "release",
+    feature = "plugin-mesh",
+    feature = "plugin-proxy"
+))]
+mod publish_command_tests {
+    //! Keep published services and publish node assignments under the same CLI entry point.
+    use super::registry_for;
+    use crate::cli::command_tree;
+    use infraternal_plugin_api::CliHandler;
+
+    /// The existing service command and the new node commands have distinct handlers and arguments.
+    #[test]
+    fn publish_nodes_share_the_publish_command() {
+        let registry = registry_for(Some("publish")).expect("publish command registry");
+        let tree = command_tree::build(&registry);
+        let service = tree
+            .clone()
+            .try_get_matches_from(["infraternal", "publish", "3000"])
+            .expect("publish a service");
+        let selected = command_tree::selected(&service);
+        assert_eq!(selected.path, ["publish"]);
+        assert_eq!(selected.matches.get_one::<i64>("port"), Some(&3000));
+
+        for verb in ["list", "mark", "unmark"] {
+            let path = ["publish", "node", verb];
+            let mut args = vec!["infraternal"];
+            args.extend(path);
+            if verb != "list" {
+                args.push("buildbox");
+            }
+            args.extend(["--data", "server-state", "--json"]);
+            let matches = tree
+                .clone()
+                .try_get_matches_from(args)
+                .expect("publish node command");
+            let selected = command_tree::selected(&matches);
+            assert_eq!(selected.path, path);
+            assert_eq!(
+                selected
+                    .matches
+                    .get_one::<String>("data")
+                    .map(String::as_str),
+                Some("server-state")
+            );
+            assert!(matches.get_flag("json"));
+            assert_eq!(
+                registry.find(&path).unwrap().action.cli_handler,
+                CliHandler::PublishNode
+            );
+        }
+    }
+}

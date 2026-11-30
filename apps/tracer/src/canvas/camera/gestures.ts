@@ -2,20 +2,19 @@
  * Gestures on the canvas: wheel, trackpad, touch and pointer, and what each does in each mode (D118, D159, D177, D377).
  *
  * Canvas lock on (snapped):
- * - a wheel or trackpad gesture moves one column or window (a long flick, two); no zoom; the canvas moves on purpose
- *   (D374, D377): a swipe, vertical or sideways, that starts over scrollable content scrolls that content and never
- *   overflows to the canvas; one that starts over bare canvas or chrome moves it; Option/Alt plus the wheel moves it from
- *   anywhere;
+ * - a wheel or trackpad gesture over a window belongs to that window, including when it reaches an edge or has no scroll
+ *   range; it never moves the canvas. A gesture over the empty canvas moves between windows. Option/Alt+wheel only moves
+ *   the canvas from the empty background (D118 amendment, 2026-11-29; it no longer overrides content or a window);
  * - touch: one finger only ever scrolls the content under it, never the canvas; two fingers move between windows: a horizontal drag
  *   follows the fingers and springs to the nearest column (a flick may pass two), a vertical drag steps to the
  *   window above or below in the column under them;
  * - a tap on a neighbour peeking in at the edge moves there.
- * Canvas lock off (free): wheel and drag pan, pinch and ctrl-wheel zoom, around the pointer; a tap on a view's
+ * Canvas lock off (free): wheel and drag over empty canvas pan, pinch and ctrl-wheel zoom, around the pointer; a tap on a view's
  * region flies in when zoomed out. The input lock freezes all of it.
  *
- * Scroll routing (see `routeWheel`, D275 as amended by D374 and D377): a wheel gesture belongs to the content under the
- * pointer when that content scrolls in any direction; only a gesture that starts elsewhere moves the canvas. Everything goes
- * through `camera.drive` so the springs always agree with what the fingers did.
+ * Scroll routing (see `routeWheel`, D118 as amended by D374 and D377): every wheel event over a window belongs to that
+ * window, even when the window cannot scroll. Elsewhere, scrollable content owns the whole gesture; only a gesture over the
+ * empty canvas moves it. Everything goes through `camera.drive` so the springs always agree with what the fingers did.
  */
 import { columnEls, columnRect, stepWindow } from "../layout/columns";
 import type { Ctx, ViewRec } from "../context";
@@ -27,7 +26,7 @@ import { setActivity } from "../../perf-activity";
 
 /**
  * Installs every canvas gesture on `cx`: the snapped and free wheel, the two-finger touch drag and the taps on a peeking
- * neighbour. It routes each wheel gesture to the content under the pointer or to the canvas (D275, D374, D377). It lives as long
+ * neighbour. It routes each wheel gesture to the content under the pointer or to the empty canvas (D118, D275, D374, D377). It lives as long
  * as `cx.signal`; aborting that removes every listener.
  */
 export function installGestures(cx: Ctx): void {
@@ -171,16 +170,16 @@ export function installGestures(cx: Ctx): void {
     });
     host.dispatchEvent(forwarded);
   }, { passive: false, capture: true, signal });
-  // ---- who a wheel gesture belongs to: the content under the pointer, or the canvas (D275, D374, D377) -------------------
+  // ---- who a wheel gesture belongs to: the content under the pointer, or the canvas (D118, D374, D377) -------------------
   // Scrolling never overflows to the canvas. The rule, per gesture (a run of wheel events less than 150 ms apart; momentum
   // is part of its gesture), decided by the gesture's first event:
   // - it starts over content that scrolls in some direction (a docs page, a list, a log, a wide block, the focused terminal
   //   with scrollback or a running program): the whole gesture is the content's, vertical or sideways. It scrolls natively
   //   where it can; at the content's end the rest of the gesture, momentum included, and every fresh gesture there, is
   //   swallowed. It never carries over to the canvas, and the browser's own back/forward swipe never starts.
-  // - it starts over bare canvas or chrome (a window's pill, a gap, a window with nothing to scroll, an unfocused
-  //   terminal): the canvas has it, and a trackpad or Magic Mouse swipe there moves to the next window or column.
-  // - the canvas modifier (canvas-wheel-modifier.ts) or Ctrl/Cmd (zoom) is held: always the canvas's, from anywhere.
+  // - it starts over the empty canvas background: the canvas has it, and a trackpad or Magic Mouse swipe there moves to the
+  //   next window or column. A window, control, overlay or scrollable page never hands a gesture to the canvas.
+  // - the canvas modifier (canvas-wheel-modifier.ts) is held over the empty background, or Ctrl/Cmd (zoom) is held.
   //   Shift is not a canvas key: Shift+wheel over content scrolls it sideways, the way browsers do.
   // - an open overlay (the palette and its scrim, a popover, the sidebar) takes the canvas modifier's wheel and the canvas
   //   behind it does not move (#444, overlayTakesWheel).
@@ -201,35 +200,19 @@ export function installGestures(cx: Ctx): void {
       }
       // Cheap test first: most elements do not overflow, and the style read is for those that do.
       if (el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(el).overflowY)) return dy < 0 ? el.scrollTop > 0 : el.scrollTop + el.clientHeight < el.scrollHeight - 1;
+      // A free canvas can scroll its columns, but a window must never borrow that parent range to pan under its own input.
+      if (el.classList.contains("ui-window")) return false;
     }
     return false;
   };
-  /** How wide (px) the band along a window's left and right edges is: it counts as the window's chrome for a sideways swipe. */
-  const EDGE_BAND = 16;
   /**
-   * Whether a sideways swipe at (`x`, over `target`) starts on a window's chrome rather than on its content (D377): the
-   * header (pill, buttons), a band along the window's left and right edges, or a neighbour window that is mostly off
-   * screen (peeking in at the edge). Those are as good as bare canvas, so a trackpad or Magic Mouse swipe there moves the
-   * canvas even when a window fills the view and little bare canvas shows. Content scrolling stays inside the body.
+   * Whether non-window content under `target` can scroll in any direction: a docs page, a list, a log, or the focused
+   * terminal with scrollback or a program using the wheel. A gesture that starts there stays with that content, even at its
+   * end. Window input is handled separately because a window with no scroll range still must not move the canvas.
    */
-  const isWindowChrome = (target: Element, x: number): boolean => {
-    const win = target.closest<HTMLElement>(".ui-window");
-    if (!win) return false;
-    if (target.closest(".ui-window-head")) return true;
-    const r = win.getBoundingClientRect(), v = viewport.getBoundingClientRect(), mid = (r.left + r.right) / 2;
-    return x - r.left < EDGE_BAND || r.right - x < EDGE_BAND || mid < v.left || mid > v.right;
-  };
-  /**
-   * Whether `target` sits in content that scrolls in some direction (D374, D377): a docs page, a list, a log, the focused
-   * terminal when it has scrollback or a program using the wheel. Gestures there belong to the content whichever way they
-   * point and wherever the content is scrolled to, so a drift while reading, or a swipe at the content's end, never moves the
-   * canvas. The canvas's own scrollers (column, group) are not content, and neither is a window with nothing to scroll.
-   * A free canvas lets a column scroll vertically, so only a sideways gesture stops at the column there.
-   */
-  const inScrollableContent = (target: Element, sideways: boolean, x: number): boolean => {
-    if (sideways && isWindowChrome(target, x)) return false;
+  const inScrollableContent = (target: Element): boolean => {
     for (let el: Element | null = target; el && el !== viewport; el = el.parentElement) {
-      if (el.matches(".cl-col, .cl-group") && (state.canvasLock || sideways)) return false;
+      if (el.matches(".cl-col, .cl-group") && state.canvasLock) return false;
       if (el.classList.contains("terminal-host")) {
         const w = state.activeWin;
         return !!(w?.card.body.contains(el) && (w.binding?.wheelUse?.(-1) || w.binding?.wheelUse?.(1)));
@@ -247,6 +230,7 @@ export function installGestures(cx: Ctx): void {
       if (el.matches(".cl-col, .cl-group")) return false;
       if (el.classList.contains("terminal-host")) return !!state.activeWin?.card.body.contains(el);
       if (el.scrollWidth > el.clientWidth + 1 && /auto|scroll/.test(getComputedStyle(el).overflowX)) return dx < 0 ? el.scrollLeft > 0 : el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+      if (el.classList.contains("ui-window")) return false;
     }
     return false;
   };
@@ -261,21 +245,31 @@ export function installGestures(cx: Ctx): void {
     document.querySelector(".palette:not([hidden])") !== null;
   /** Which side the current gesture belongs to, decided once by its first event. */
   let owner: "canvas" | "content" = "canvas";
+  /** Whether `target` is empty canvas background rather than a window, control or floating surface. */
+  const isEmptyCanvas = (target: Element): boolean =>
+    viewport.contains(target) && !target.closest(
+      ".ui-window, .ui-overlay-surface, .palette-scrim, .canvas-popover, button, input, select, textarea, [role=button], [role=toolbar], .cl-label, .cl-edge, .cl-port, .cl-empty-add, .cl-arrow-handle, .cl-chip, .cl-toolbar, .canvas-row, #capsule",
+    );
   /**
    * Routes one wheel event (D275, D374, D377). False: it belongs to the content under the pointer and goes on untouched.
    * True: the canvas handled it, or the content could not use it and it was cancelled (nothing is left to carry on).
    */
   const routeWheel = (e: WheelEvent): boolean => {
-    // An Alt+wheel over an open overlay is the overlay's: it is cancelled here and the canvas behind it stays put (#444). The
-    // browser's own Alt action is cancelled with it, as everywhere else. A true return ends the event, as for content.
+    // The modifier is only a canvas gesture over empty background. Elsewhere it is a no-op, and cancelling the event also
+    // prevents the browser's own Alt+wheel history action. Ctrl/Cmd+wheel remains the explicit zoom gesture.
+    const target = e.target as Element;
+    const emptyCanvas = isEmptyCanvas(target);
+    if (canvasModifierHeld(e) && !emptyCanvas) { e.preventDefault(); e.stopPropagation(); return true; }
     if (canvasModifierHeld(e) && overlayTakesWheel(e.target)) { e.preventDefault(); return true; }
     // Shift turns a vertical wheel into a sideways one, for content as the browser does and for bare canvas as the canvas does.
     const swap = e.shiftKey && !e.deltaX, dx = swap ? e.deltaY : e.deltaX, dy = swap ? 0 : e.deltaY;
-    const now = performance.now(), horizontal = Math.abs(dx) > Math.abs(dy), sign = Math.sign(horizontal ? dx : dy);
-    const target = e.target as Element;
+    const now = performance.now(), sign = Math.sign(Math.abs(dx) > Math.abs(dy) ? dx : dy);
     if (now - lastWheel > 150 || sign * lastSign < 0) {
-      owner = canvasModifierHeld(e) || e.ctrlKey || e.metaKey || camera.lod !== "live" ? "canvas" : inScrollableContent(target, horizontal, e.clientX) ? "content" : "canvas";
+      owner = e.ctrlKey || e.metaKey || (emptyCanvas && (camera.lod !== "live" || !inScrollableContent(target))) ? "canvas" : "content";
     }
+    // The pointer can cross onto a window during a canvas gesture or its momentum tail. From that event onward, the window
+    // owns the scroll. This also overrides a gesture that began over empty canvas; it cannot keep panning under a window.
+    if (target.closest(".ui-window") && !e.ctrlKey && !e.metaKey) owner = "content";
     lastWheel = now;
     lastSign = sign || lastSign;
     if (owner === "canvas") { canvasWheel(e); return true; }
@@ -284,9 +278,8 @@ export function installGestures(cx: Ctx): void {
     if (!can) e.preventDefault();
     return !can;
   };
-  // The router above only hears events inside the canvas viewport. Firefox's own action for Alt+wheel is history back/forward,
-  // and it would still fire over the top pill, the toolbars or the screen edge (measured on Firefox 159). So an Alt gesture
-  // anywhere else in the page is cancelled too, and goes to the canvas, as it does inside it (D377).
+  // Firefox's own action for Alt+wheel is history back/forward (measured on Firefox 159). Cancel it anywhere outside the
+  // viewport too; routeWheel pans only when that event began on empty canvas background.
   window.addEventListener("wheel", (e) => {
     if (!canvasModifierHeld(e) || viewport.contains(e.target as Node)) return;
     e.preventDefault();
@@ -320,12 +313,9 @@ export function installGestures(cx: Ctx): void {
   if (!state.canvasLock) loadFree();
   signal.addEventListener("abort", cx.nav.onLockChange(() => { if (!state.canvasLock) loadFree(); }), { once: true });
   viewport.addEventListener("wheel", (e) => { routeWheel(e); }, { passive: false, signal });
-  // The terminal's own wheel handler always consumes the event (scrollback, or the running program) and stops it, so a
-  // swipe that starts over a terminal never reaches the bubble listener above: the canvas moved only when the pointer
-  // happened to be over something else, which looked like swipes that "stop working". So terminals are routed here, in
-  // the capture phase, before the terminal sees the event (input locked to a terminal is handled above). The focused
-  // terminal keeps the gestures it can use (its scrollback, or its program, D275); everything else over a terminal
-  // (unfocused, nothing to scroll, already at its end) is the canvas's and goes no further.
+  // The terminal's own wheel handler consumes the event (scrollback, or the running program) and stops it, so terminals are
+  // routed here in capture, before that handler (input lock is handled above). The focused terminal keeps the gestures it can
+  // use (its scrollback, or its program, D275); every other wheel over the terminal is swallowed and never reaches the canvas.
   viewport.addEventListener("wheel", (e) => {
     if (cx.inputLock.state || !(e.target as Element).closest?.(".terminal-host")) return;
     if (routeWheel(e)) e.stopPropagation();

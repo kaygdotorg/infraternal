@@ -40,6 +40,7 @@ import { ServiceError } from "./service";
 import { CA_GRANT_WAIT, runUnlock } from "./authority-run.on-demand";
 import type { AddHostSink, DiscoveredHost, EnrolledHost, InstallCommand, ProvisioningService, SavedKey, ServerKey } from "./service";
 import { EASE_OUT } from "../../../../../packages/ui/src/motion";
+import { updatesSource } from "../updates/source";
 
 /** Trusted bootstrap boundaries use plain labels in the existing details disclosure. */
 const FAILED_STEP_LABELS: Record<NonNullable<FailureDetail["failed_step"]>, string> = {
@@ -53,7 +54,7 @@ const SOURCE_LABELS: Record<HostSource, string> = { netbird: "NetBird", tailscal
 const reducedMotion = (): boolean => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /** The wizard's pages; `takeover` is the Take over confirmation that names the old install (D359). */
-type Page = "authority" | "discovery" | "root" | "progress" | "choose" | "hostkey" | "failure" | "takeover" | "install";
+type Page = "authority" | "discovery" | "mac" | "root" | "progress" | "choose" | "hostkey" | "failure" | "takeover" | "install";
 type Direction = 1 | -1 | 0;
 
 /** One host the person picked or typed. */
@@ -284,6 +285,7 @@ export class Wizard {
     page.dataset.page = next;
     if (next !== "discovery") this.chips = undefined;
     if (next === "discovery") this.renderDiscovery(page);
+    else if (next === "mac") this.renderMac(page);
     else if (next === "root") this.renderRoot(page);
     else if (next === "authority") this.renderAuthority(page);
     else if (next === "progress") this.renderProgress(page);
@@ -348,6 +350,7 @@ export class Wizard {
     </label>`;
   }
 
+  /** Offer SSH discovery and the local Mac join from the first card. */
   private renderDiscovery(page: HTMLElement): void {
     page.innerHTML = `<h1 class="ah-title">Add hosts</h1>
       <p class="ah-lede">Pick a host, type <span class="ah-code">user@host</span>, or paste your SSH config. We won't sign in to anything until you continue.</p>
@@ -367,8 +370,32 @@ export class Wizard {
     this.chips.input.setAttribute("aria-describedby", "ah-host-hint");
     for (const entry of this.selected) this.chips.add(this.chipFor(entry));
     this.renderList(page);
-    this.setFoot(`<span class="ah-count" aria-live="polite"></span><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="continue"><span>Continue</span></button>`);
+    this.setFoot(`<span class="ah-count" aria-live="polite"></span><button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="mac">Mac</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="continue"><span>Continue</span></button>`);
     this.refreshDiscovery(page);
+  }
+
+  /** Show the local Mac join without starting an SSH setup. */
+  private renderMac(page: HTMLElement): void {
+    page.innerHTML = `${this.hero(ICON.terminal)}<h1 class="ah-title">Add a Mac</h1>
+      <p class="ah-lede">Run this in Terminal on the Mac you want to add.</p>
+      ${this.macJoinBlock()}
+      <p class="ah-text">Allow the mesh helper, then open the link in Terminal to approve the Mac with your passkey.</p>`;
+    this.setMacJoinCommand(page);
+    this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back">Back</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="close"><span>Done</span></button>`);
+  }
+
+  /** Use the same copy control for the Mac card and an SSH attempt that found a Mac. */
+  private macJoinBlock(): string {
+    return `<div class="auth-command ah-local-command" role="group" aria-label="Join command"><code data-join-command></code><button class="icon-action" type="button" data-ah="copy-join-command" aria-label="Copy command">${swapIcon(CLIPBOARD)}</button></div>`;
+  }
+
+  /** Use the server's channel and pass only its public origin as a literal argument. */
+  private setMacJoinCommand(page: HTMLElement): void {
+    const origin = location.origin.replaceAll("'", "'\\''");
+    const channel = updatesSource()?.facts().channel === "edge" ? "edge" : "stable";
+    const command = `curl -qfsSL --proto-redir =https https://infraternal.com/install | sh -s -- --channel ${channel} --join '${origin}'`;
+    page.querySelector<HTMLElement>("[data-join-command]")!.textContent = command;
+    page.querySelector<HTMLButtonElement>("[data-ah='copy-join-command']")!.dataset.command = command;
   }
 
   /** How a target relates to the listed hosts that are not added yet. */
@@ -913,15 +940,10 @@ export class Wizard {
     const retirement = guide.fix === "retire-install" ? job.view.failure?.retirement : undefined;
     page.innerHTML = `${this.hero(icon, guide.tone === "danger" ? "danger" : "")}<h1 class="ah-title">${escapeHtml(guide.title)}</h1>
       <p class="ah-lede">${escapeHtml(guide.happened)}</p>${guide.next ? `
-      <p class="ah-text">${escapeHtml(guide.next)}</p>` : ""}${localJoin ? `
-      <div class="auth-command ah-local-command" role="group" aria-label="Join command"><code data-join-command></code><button class="icon-action" type="button" data-ah="copy-join-command" aria-label="Copy command">${swapIcon(CLIPBOARD)}</button></div>` : ""}${closing.length ? `
+      <p class="ah-text">${escapeHtml(guide.next)}</p>` : ""}${localJoin ? this.macJoinBlock() : ""}${closing.length ? `
       <p class="ah-text" data-terminal-summary>${closing.length === 1 ? "1 open terminal. Start fresh closes it." : `${closing.length} open terminals. Start fresh closes them.`}</p>
       <div class="ah-keyblock" data-kv></div>` : ""}${retirement?.install ? `<div class="ah-keyblock" data-retirement></div>` : ""}${this.detailsBlock(job)}`;
-    if (localJoin) {
-      const command = `infraternal up ${location.origin}`;
-      page.querySelector<HTMLElement>("[data-join-command]")!.textContent = command;
-      page.querySelector<HTMLButtonElement>("[data-ah='copy-join-command']")!.dataset.command = command;
-    }
+    if (localJoin) this.setMacJoinCommand(page);
     if (closing.length) {
       const list = createKeyValueList("The terminals Start fresh closes");
       list.set(closing.map((terminal, index) => ({ key: `Terminal ${index + 1}`, value: takeoverTerminalLabel(terminal) })));
@@ -1279,6 +1301,7 @@ export class Wizard {
     const action = target.dataset.ah;
     const jobOf = (): Job | undefined => this.jobs.find((item) => item.target === target.closest<HTMLElement>("[data-job]")?.dataset.job);
     if (action === "close") this.requestClose();
+    else if (action === "mac") this.go("mac");
     else if (action === "continue") this.proceed();
     else if (action === "unlock-authority") void this.unlockAuthority();
     else if (action === "as-root") this.startBatch(true);

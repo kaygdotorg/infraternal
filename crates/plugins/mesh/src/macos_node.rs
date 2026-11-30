@@ -699,7 +699,11 @@ pub fn forget(state: &Path) -> io::Result<()> {
         Err(error) => return Err(error),
         Ok(_) => {}
     }
-    crate::node_state::Store::open_for_macos(state)?.discard_rotation_state()?;
+    {
+        let store = crate::node_state::Store::open_for_macos(state)?;
+        store.clear_publish_assignment()?;
+        store.discard_rotation_state()?;
+    }
     <crate::node_state::Store as NodeStore>::retire_private(state)?;
     let mut removed = false;
     match fs::remove_file(state.join(PUBLIC_STATE)) {

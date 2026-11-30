@@ -5,7 +5,7 @@ import { paletteSearchDocument, paletteSearchMatches, paletteSearchMatchesExactl
 /** A palette row as far as ranking is concerned: the group it is listed under and, optionally, its own title. */
 export interface Rankable {
   group: string;
-  /** The row's own name when `label` is a longer trail ("Terminal › The Infraternal Multiplexer" has the title "The Infraternal Multiplexer"). */
+  /** The row's own name when `label` is a longer trail ("Console › The Infraternal Multiplexer" has the title "The Infraternal Multiplexer"). */
   title?: string | undefined;
 }
 

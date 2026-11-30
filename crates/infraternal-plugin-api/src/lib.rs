@@ -20,6 +20,8 @@ pub mod channel;
 pub mod elevation_prompt;
 pub mod host_name;
 pub mod login_access;
+/// The standalone Publish role action and its local status marker.
+pub mod mesh_publish;
 pub mod mesh_ssh_files;
 pub mod mesh_view;
 pub mod node_channel;

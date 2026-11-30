@@ -36,9 +36,9 @@ use quinn::rustls::{
 use std::{
     fs::{self, DirBuilder},
     io,
-    net::{Ipv4Addr, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
     os::unix::fs::DirBuilderExt,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
@@ -68,94 +68,139 @@ impl DeviceSigner for PhoneSigner {
     }
 }
 
-/// Make an in-memory deployment CA and a client and server certificate from it.
-fn identities() -> (Arc<Joined>, TlsAcceptor) {
-    /// Issue a CA, relay-free server leaf or TLS client leaf for this fixture.
-    fn certificate(
-        key: &PKey<Private>,
-        issuer: Option<(&X509, &PKey<Private>)>,
-        server: bool,
-    ) -> X509 {
-        let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "localhost").unwrap();
-        let name = name.build();
-        let mut cert = X509::builder().unwrap();
-        cert.set_version(2).unwrap();
-        let mut serial = BigNum::new().unwrap();
-        serial.rand(64, openssl::bn::MsbOption::ONE, false).unwrap();
-        cert.set_serial_number(&serial.to_asn1_integer().unwrap())
-            .unwrap();
-        cert.set_subject_name(&name).unwrap();
-        cert.set_issuer_name(issuer.map_or(name.as_ref(), |(ca, _)| ca.subject_name()))
-            .unwrap();
-        cert.set_pubkey(key).unwrap();
-        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
-            .unwrap();
-        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
-            .unwrap();
-        if let Some((ca, signer)) = issuer {
-            let mut usages = ExtendedKeyUsage::new();
-            if server {
-                usages.server_auth();
-            } else {
-                usages.client_auth();
-            }
-            cert.append_extension(usages.build().unwrap()).unwrap();
-            let san = SubjectAlternativeName::new()
-                .dns("localhost")
-                .build(&cert.x509v3_context(Some(ca), None))
-                .unwrap();
-            cert.append_extension(san).unwrap();
-            cert.sign(signer, MessageDigest::null()).unwrap();
+/// Issue an in-memory CA or TLS leaf. The given URI binds a relay or host id.
+fn certificate(
+    key: &PKey<Private>,
+    issuer: Option<(&X509, &PKey<Private>)>,
+    server: bool,
+    uri: Option<&str>,
+) -> X509 {
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", "localhost").unwrap();
+    let name = name.build();
+    let mut cert = X509::builder().unwrap();
+    cert.set_version(2).unwrap();
+    let mut serial = BigNum::new().unwrap();
+    serial.rand(64, openssl::bn::MsbOption::ONE, false).unwrap();
+    cert.set_serial_number(&serial.to_asn1_integer().unwrap())
+        .unwrap();
+    cert.set_subject_name(&name).unwrap();
+    cert.set_issuer_name(issuer.map_or(name.as_ref(), |(ca, _)| ca.subject_name()))
+        .unwrap();
+    cert.set_pubkey(key).unwrap();
+    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+        .unwrap();
+    if let Some((ca, signer)) = issuer {
+        let mut usages = ExtendedKeyUsage::new();
+        if server {
+            usages.server_auth();
         } else {
-            cert.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
-                .unwrap();
-            cert.append_extension(KeyUsage::new().critical().key_cert_sign().build().unwrap())
-                .unwrap();
-            cert.sign(key, MessageDigest::null()).unwrap();
+            usages.client_auth();
         }
-        cert.build()
+        cert.append_extension(usages.build().unwrap()).unwrap();
+        let mut names = SubjectAlternativeName::new();
+        names.dns("localhost");
+        if let Some(uri) = uri {
+            names.uri(uri);
+        }
+        let san = names.build(&cert.x509v3_context(Some(ca), None)).unwrap();
+        cert.append_extension(san).unwrap();
+        cert.sign(signer, MessageDigest::null()).unwrap();
+    } else {
+        cert.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+            .unwrap();
+        cert.append_extension(KeyUsage::new().critical().key_cert_sign().build().unwrap())
+            .unwrap();
+        cert.sign(key, MessageDigest::null()).unwrap();
+    }
+    cert.build()
+}
+
+/// Make an in-memory deployment CA and one device and control listener.
+fn identities() -> (Arc<Joined>, TlsAcceptor) {
+    FixtureAuthority::new().device()
+}
+
+/// Issue all the authorities that a device pair uses from the same deployment root.
+struct FixtureAuthority {
+    /// Shared deployment root.
+    certificate: X509,
+    /// Signs the fixture's three distinct certificate roles.
+    key: PKey<Private>,
+}
+
+impl FixtureAuthority {
+    /// Create a disposable in-memory deployment root.
+    fn new() -> Self {
+        let key = PKey::generate_ed25519().unwrap();
+        let certificate = certificate(&key, None, false, None);
+        Self { certificate, key }
     }
 
-    let ca_key = PKey::generate_ed25519().unwrap();
-    let ca = certificate(&ca_key, None, false);
-    let issuer = Some((&ca, &ca_key));
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-    let phone_key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
-    let phone = certificate(&phone_key, issuer, false);
-    let server_key = PKey::generate_ed25519().unwrap();
-    let server = certificate(&server_key, issuer, true);
-    let root = CertificateDer::from(ca.to_der().unwrap());
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-        Arc::new(root_store(std::slice::from_ref(&root)).unwrap()),
-        Arc::clone(&provider),
-    )
-    .build()
-    .unwrap();
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(
-            vec![CertificateDer::from(server.to_der().unwrap())],
-            PrivatePkcs8KeyDer::from(server_key.private_key_to_pkcs8().unwrap()).into(),
+    /// Mint a distinct P-256 enrolled device and a listener for its control carrier.
+    fn device(&self) -> (Arc<Joined>, TlsAcceptor) {
+        let issuer = Some((&self.certificate, &self.key));
+        let host_id = Uuid::new_v4();
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let phone_key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let phone = certificate(
+            &phone_key,
+            issuer,
+            false,
+            Some(&format!("urn:infraternal:host:{host_id}")),
+        );
+        let server_key = PKey::generate_ed25519().unwrap();
+        let server = certificate(&server_key, issuer, true, None);
+        let root = CertificateDer::from(self.certificate.to_der().unwrap());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(root_store(std::slice::from_ref(&root)).unwrap()),
+            Arc::clone(&provider),
         )
+        .build()
         .unwrap();
-    config.alpn_protocols = vec![ALPN.to_vec()];
-    let joined = Joined {
-        host_id: Uuid::new_v4(),
-        mode: Mode::Device,
-        identity: ClientIdentity {
-            chain: vec![CertificateDer::from(phone.to_der().unwrap())],
-            signer: Arc::new(ForeignSigner(Arc::new(PhoneSigner(phone_key)))),
-        },
-        ca: root,
-        server_name: "localhost".to_owned(),
-        public_origin: "https://localhost".to_owned(),
-        endpoint: None,
-    };
-    (Arc::new(joined), TlsAcceptor::from(Arc::new(config)))
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![CertificateDer::from(server.to_der().unwrap())],
+                PrivatePkcs8KeyDer::from(server_key.private_key_to_pkcs8().unwrap()).into(),
+            )
+            .unwrap();
+        config.alpn_protocols = vec![ALPN.to_vec()];
+        let joined = Joined {
+            host_id,
+            mode: Mode::Device,
+            identity: ClientIdentity {
+                chain: vec![CertificateDer::from(phone.to_der().unwrap())],
+                signer: Arc::new(ForeignSigner(Arc::new(PhoneSigner(phone_key)))),
+            },
+            ca: root,
+            server_name: "localhost".to_owned(),
+            public_origin: "https://localhost".to_owned(),
+            endpoint: None,
+        };
+        (Arc::new(joined), TlsAcceptor::from(Arc::new(config)))
+    }
+
+    /// Mint the server-purpose relay identity with a relay URI distinct from control TLS.
+    fn relay(&self) -> infraternal_plugin_relay::tls::Credentials {
+        let key = PKey::generate_ed25519().unwrap();
+        let uri = format!(
+            "{}{}",
+            infraternal_plugin_relay::tls::RELAY_URI,
+            Uuid::new_v4()
+        );
+        let leaf = certificate(&key, Some((&self.certificate, &self.key)), true, Some(&uri));
+        infraternal_plugin_relay::tls::Credentials::from_der(
+            leaf.to_der().unwrap(),
+            key.private_key_to_pkcs8().unwrap(),
+            vec![self.certificate.to_der().unwrap()],
+        )
+    }
 }
 
 /// A disposable provider state directory with one reserved loopback UDP port.
@@ -861,4 +906,360 @@ async fn tcp_flow_survives_an_authenticated_carrier_replacement() {
     })
     .await
     .unwrap();
+}
+
+/// A platform stand-in that forwards ordered bytes only over process-local pipes.
+struct LocalRelayWebSocket {
+    /// The relay role that accepts the inner mutual TLS.
+    acceptor: infraternal_plugin_relay::relay::StreamAcceptor,
+    /// Keep the test pumps on the test runtime so they end if the test fails.
+    runtime: tokio::runtime::Handle,
+}
+
+impl DeviceRelayWebSocket for LocalRelayWebSocket {
+    /// Bridge the mobile relay to the real relay role on an in-memory transport.
+    fn open_relay_socket(
+        &self,
+        carrier: Arc<crate::relay_carrier::RelayHttpsCarrier>,
+    ) -> Result<(), TunnelError> {
+        assert_eq!(carrier.websocket_url(), "wss://localhost/remote/mesh-relay");
+        let acceptor = self.acceptor.clone();
+        let (mobile, server) = tokio::io::duplex(16 * 1024);
+        self.runtime.spawn(async move {
+            acceptor.serve(server, Ipv4Addr::LOCALHOST.into()).await;
+        });
+        self.runtime.spawn(async move {
+            let (mut input, mut output) = tokio::io::split(mobile);
+            let incoming = async {
+                let mut bytes = [0; 4_096];
+                while let Ok(count) = input.read(&mut bytes).await {
+                    if count == 0
+                        || carrier
+                            .receive_ciphertext(bytes[..count].to_vec())
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                carrier.end_input().await;
+            };
+            let outgoing = async {
+                while let Ok(bytes) = carrier.take_ciphertext().await {
+                    if bytes.is_empty() || output.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                () = incoming => {}
+                () = outgoing => {}
+            }
+            carrier.close();
+        });
+        Ok(())
+    }
+}
+
+/// A direct path both peers can use. The fixture can cut and restore it without host routes.
+struct DirectProxy {
+    /// Endpoint placed in both peers' policy.
+    address: SocketAddr,
+    /// Pause forwarding while keeping the same endpoint.
+    paused: Arc<AtomicBool>,
+    /// The task that owns the socket.
+    driver: JoinHandle<()>,
+}
+
+impl Drop for DirectProxy {
+    /// Close the fixture socket even if an assertion ends the test.
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+/// Put both direct paths through one disposable loopback socket.
+async fn direct_proxy(a: u16, b: u16) -> DirectProxy {
+    let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = socket.local_addr().unwrap();
+    let paused = Arc::new(AtomicBool::new(false));
+    let filter = paused.clone();
+    let driver = tokio::spawn(async move {
+        let mut packet = [0; 2_048];
+        while let Ok((size, from)) = socket.recv_from(&mut packet).await {
+            if filter.load(Ordering::Acquire) {
+                continue;
+            }
+            let other = if from.port() == a {
+                b
+            } else if from.port() == b {
+                a
+            } else {
+                continue;
+            };
+            let _ = socket
+                .send_to(&packet[..size], (Ipv4Addr::LOCALHOST, other))
+                .await;
+        }
+    });
+    DirectProxy {
+        address,
+        paused,
+        driver,
+    }
+}
+
+/// Build a policy in which the direct link can be cut without host routes.
+fn snapshot_through_proxy(
+    a: &PeerIdentity,
+    b: &PeerIdentity,
+    left: bool,
+    endpoint: SocketAddr,
+) -> Vec<u8> {
+    let mut policy: serde_json::Value = serde_json::from_slice(&snapshot(
+        a,
+        b,
+        left,
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+    ))
+    .unwrap();
+    let peer = if left { "2" } else { "1" };
+    policy["upserted"][peer]["peer"]["endpoint"] = json!(endpoint);
+    serde_json::to_vec(&policy).unwrap()
+}
+
+/// Wait for the mesh handshake that the relay carried to this device.
+async fn wait_for_relay(session: &DeviceMeshSession) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if session.peer_paths().is_some_and(|peers| {
+                peers.iter().any(|peer| {
+                    peer.endpoint.as_deref() == Some("Relay via localhost")
+                        && peer.handshake_age_secs.is_some()
+                })
+            }) {
+                break;
+            }
+            // sleep: wait for the driver and packet worker to publish a real handshake.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// A live flow survives wake, a move to relay, control loss and replacement relay paths.
+#[tokio::test]
+async fn device_packet_flows_keep_their_relay_when_control_disconnects() {
+    use infraternal_plugin_relay::relay::{Limits, Relay};
+
+    let left_dir = FixtureDirectory::new();
+    let right_dir = FixtureDirectory::new();
+    let ca = FixtureAuthority::new();
+    let (left_join, left_control) = ca.device();
+    let (right_join, right_control) = ca.device();
+    let relay = Relay::start(
+        (Ipv4Addr::LOCALHOST, 0).into(),
+        ca.relay(),
+        Limits::default(),
+        Arc::new(|_| true),
+    )
+    .unwrap();
+    let platform = Arc::new(LocalRelayWebSocket {
+        acceptor: relay.stream_acceptor(),
+        runtime: tokio::runtime::Handle::current(),
+    });
+    let left = DeviceMeshSession::new(
+        left_dir.0.clone(),
+        Arc::new(Settings::default()),
+        left_join,
+        Arc::default(),
+    )
+    .unwrap();
+    let right = DeviceMeshSession::new(
+        right_dir.0.clone(),
+        Arc::new(Settings::default()),
+        right_join,
+        Arc::default(),
+    )
+    .unwrap();
+    left.set_relay_underlay(true);
+    right.set_relay_underlay(true);
+    left.start_relay(platform.clone()).unwrap();
+    right.start_relay(platform).unwrap();
+    let (a, a_worker) = Control::open(Arc::clone(&left), &left_control).await;
+    let (b, b_worker) = Control::open(Arc::clone(&right), &right_control).await;
+    let a_identity: PeerIdentity =
+        serde_json::from_value(a.call(DeviceMeshAction::Identity, b"{}").await).unwrap();
+    let b_identity: PeerIdentity =
+        serde_json::from_value(b.call(DeviceMeshAction::Identity, b"{}").await).unwrap();
+    let proxy = direct_proxy(a_identity.port, b_identity.port).await;
+    for (control, local) in [(&a, true), (&b, false)] {
+        assert_eq!(
+            control
+                .call(
+                    DeviceMeshAction::Configure,
+                    &snapshot_through_proxy(&a_identity, &b_identity, local, proxy.address)
+                )
+                .await["applied"],
+            true
+        );
+        assert_eq!(
+            control
+                .call(
+                    DeviceMeshAction::Relays,
+                    br#"{"relays":[{"name":"localhost","port":443,"websocket":true}]}"#
+                )
+                .await["accepted"],
+            true
+        );
+    }
+    let a_flow = left.packet_flow().unwrap();
+    let b_flow = right.packet_flow().unwrap();
+    deliver(&a_flow, &b_flow, tcp(true, 0x02, 100, 0, b"")).await;
+    deliver(&b_flow, &a_flow, tcp(false, 0x12, 200, 101, b"")).await;
+    deliver(&a_flow, &b_flow, tcp(true, 0x10, 101, 201, b"")).await;
+
+    // sleep: let the first one-shot decision keep the now-proven direct path.
+    tokio::time::sleep(infraternal_mesh_node::relay_peers::GRACE + Duration::from_millis(100))
+        .await;
+    assert_eq!(relay.stats().hosts, 0);
+
+    left.set_relay_underlay(false);
+    left.set_relay_underlay(true);
+    // sleep: give an idle but healthy direct path its full post-wake grace window.
+    tokio::time::sleep(infraternal_mesh_node::relay_peers::GRACE + Duration::from_millis(100))
+        .await;
+    assert_eq!(
+        relay.stats().hosts,
+        0,
+        "a healthy direct peer moved to the relay on wake"
+    );
+
+    let began = Instant::now();
+    proxy.paused.store(true, Ordering::Release);
+    left.set_relay_underlay(true);
+    right.set_relay_underlay(true);
+    tokio::join!(wait_for_relay(&left), wait_for_relay(&right));
+    let ready = began.elapsed();
+    deliver(
+        &a_flow,
+        &b_flow,
+        tcp(true, 0x18, 101, 201, b"after path change"),
+    )
+    .await;
+
+    left.set_relay_underlay(false);
+    tokio::time::timeout(WAIT, async {
+        while relay.stats().hosts != 1 {
+            // sleep: wait for relay registration cleanup, with a bounded deadline.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    left.set_relay_underlay(true);
+    tokio::join!(wait_for_relay(&left), wait_for_relay(&right));
+
+    drop(a);
+    a_worker.await.unwrap();
+    deliver(
+        &a_flow,
+        &b_flow,
+        tcp(true, 0x18, 118, 201, b"relayed after control ended"),
+    )
+    .await;
+    let stats = relay.stats();
+    assert_eq!(stats.hosts, 2);
+    assert_eq!(stats.links, 1);
+    assert!(stats.forwarded > 0);
+    eprintln!(
+        "device relay ready in {ready:?}, {} forwarded datagrams",
+        stats.forwarded
+    );
+
+    let (a, a_worker) = Control::open(Arc::clone(&left), &left_control).await;
+    let first_paths = left
+        .relay_report
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .paths
+        .clone();
+    for control in [&a, &b] {
+        assert_eq!(
+            control
+                .call(DeviceMeshAction::Relays, br#"{"relays":[]}"#)
+                .await["accepted"],
+            true
+        );
+    }
+    tokio::time::timeout(WAIT, async {
+        while left.relay_report.lock().unwrap().is_some()
+            || right.relay_report.lock().unwrap().is_some()
+            || relay.stats().hosts != 0
+        {
+            // sleep: wait for both old relay drivers to end.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for control in [&a, &b] {
+        assert_eq!(
+            control
+                .call(
+                    DeviceMeshAction::Relays,
+                    br#"{"relays":[{"name":"localhost","port":443,"websocket":true}]}"#
+                )
+                .await["accepted"],
+            true
+        );
+    }
+    left.set_relay_underlay(true);
+    right.set_relay_underlay(true);
+    tokio::join!(wait_for_relay(&left), wait_for_relay(&right));
+    let replacement = left
+        .relay_report
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .paths
+        .clone();
+    assert!(!Arc::ptr_eq(&first_paths, &replacement));
+
+    // A live answer to the new path needs the engine's original answer queue.
+    proxy.paused.store(false, Ordering::Release);
+    let peer =
+        infraternal_mesh_node::relay_peers::label(infraternal_mesh_node::policy::model::NodeId(2));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            a_flow
+                .submit_packets(vec![tcp(true, 0x18, 143, 201, b"probe return")])
+                .await
+                .unwrap();
+            let _ = tokio::time::timeout(Duration::from_millis(100), b_flow.take_packets()).await;
+            if let Some((round_trip, _)) = replacement.direct(peer)
+                && round_trip < infraternal_mesh_node::direct_probe::PROBE_LOST
+            {
+                eprintln!("direct probe after replacing relay paths: {round_trip:?}");
+                break;
+            }
+            // sleep: traffic starts rounds, with a bound on the next probe.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    })
+    .await
+    .expect("replacement relay paths must receive a fresh direct probe answer");
+
+    tokio::join!(left.shutdown(), right.shutdown());
+    drop(a);
+    drop(b);
+    a_worker.await.unwrap();
+    b_worker.await.unwrap();
+    relay.close().await;
 }

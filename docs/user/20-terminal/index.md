@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- Role: the overview of the "Terminal" section, published at /docs/terminal/ (D317). One screen: what the section is, where its pages are, and a Planned callout for what is not built. The build adds the list of the section's pages under this text. -->
-# Terminal
+<!-- Role: the overview of the "Console" section, published at /docs/terminal/ (D317). One screen: what the section is, where its pages are, and a Planned callout for what is not built. The build adds the list of the section's pages under this text. -->
+# Console
 
 Every terminal is a session that keeps running on its machine, and you arrange sessions as windows on the canvas.
 

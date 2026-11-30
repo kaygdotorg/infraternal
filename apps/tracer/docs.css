@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /* The standalone pages (docs, landing, install): ink and paper, following the system like the sign-in pages, with the sign-in card's colours,
    the app's root size and type roles (D372: sizes in rem, the root 110 % of 16 px on desktop and 16 px on touch) and weights. The frame
-   (top bar, footer) is site.css; the structure every docs page shares is doc.css. This file holds the tokens and the reading type.
+   (top bar, footer) is site.css; the structure every docs page shares is doc.css. Generated docs-theme.css supplies the shared theme
+   and glass colours; this file supplies the reading type and page geometry.
    Browser zoom is never blocked (D159): every length is rem, the viewport tag has no scale limit.
 
    Reading (D388): the text is 1 rem, which is 17.6 px on a desktop and 16 px on a phone, set at a line height of 1.6, in a column of
@@ -15,18 +16,7 @@
 }
 :root {
   color-scheme: dark;
-  --bg: #101113;
-  --fg: #f4f4f5;
-  --fg-2: #a1a1aa;
-  --fg-3: #8a8a93;
-  --line: rgb(255 255 255 / 0.09);
-  --wash: rgb(255 255 255 / 0.05);
-  /* The product's tone colours, for callouts (doc.css); in the canvas window the theme supplies them. */
-  --accent: #7a9cff; --ok: #4ade80; --warn: #e5a93d; --danger: #f87171;
-  --hover: rgb(255 255 255 / 0.06);
-  /* The floating material of the top bar: the app's overlay colours in the default ink and paper. */
-  --overlay: rgb(30 31 35 / 0.72); --overlay-solid: #1b1c20; --overlay-line: rgb(255 255 255 / 0.1); --shadow: 0 0.5rem 1.5rem rgb(0 0 0 / 0.35);
-  --ui-overlay-blur: 1rem; --ui-overlay-saturation: 160%;
+  --ui-overlay-saturation: 160%;
   /* The app's root size and type sizes (packages/ui/styles.css, D372), written again because these pages load no token file. */
   --ui-base: 1.1;
   font-size: calc(16px * var(--ui-base));
@@ -56,15 +46,6 @@
 @media (prefers-color-scheme: light) {
   :root {
     color-scheme: light;
-    --bg: #f6f6f4;
-    --fg: #18181b;
-    --fg-2: #52525b;
-    --fg-3: #71717a;
-    --line: rgb(0 0 0 / 0.1);
-    --wash: rgb(0 0 0 / 0.05);
-    --accent: #3555c9; --ok: #15803d; --warn: #9a5b00; --danger: #b91c1c;
-    --hover: rgb(0 0 0 / 0.05);
-    --overlay: rgb(255 255 255 / 0.74); --overlay-solid: #ffffff; --overlay-line: rgb(0 0 0 / 0.1); --shadow: 0 0.5rem 1.5rem rgb(0 0 0 / 0.1);
   }
 }
 @media (pointer: coarse) { :root { --ui-base: 1; --pill-h: 2.75rem; --row: 2.75rem; } }
@@ -82,8 +63,8 @@ a:hover { text-decoration-color: currentColor; }
    the canvas window; these rules come from the `.docs-col` and outrank it, so the in-app reader is unchanged. */
 .docs-col .doc h1 { margin: 0 0 0.5rem; font-size: 2.05em; font-weight: var(--fw-title); line-height: 1.15; letter-spacing: -0.03em; }
 .docs-col .doc .lede { margin: 0 0 2rem; color: var(--fg-2); font-size: 1.18em; line-height: 1.5; }
-.docs-col .doc h2 { margin: 3rem 0 0.875rem; padding-top: 1.75rem; border-top: 1px solid var(--line); font-size: 1.5em; line-height: 1.25; letter-spacing: -0.02em; }
-.docs-col .doc h3 { margin: 2.25rem 0 0.625rem; font-size: 1.2em; line-height: 1.3; }
+.docs-col .doc h2 { margin: 3.25rem 0 0.875rem; padding-top: 2rem; border-top: 1px solid var(--line); font-size: 1.5em; font-weight: var(--fw-title); line-height: 1.25; letter-spacing: -0.02em; }
+.docs-col .doc h3 { margin: 2.5rem 0 0.625rem; font-size: 1.2em; font-weight: var(--fw-title); line-height: 1.3; }
 .docs-col .doc h4 { margin: 1.75rem 0 0.5rem; font-size: 1em; font-weight: var(--fw-title); }
 .docs-col .doc .doc-body > h2:first-child { padding-top: 0; border-top: 0; }
 .docs-col .doc :target { scroll-margin-top: calc(var(--bar-h) + 1rem); }

@@ -20,6 +20,59 @@ const CHUNK_BYTES: usize = 32 * 1024;
 /// Bound initial provider startup even when the enrolled server sends no policy.
 const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
 
+/// Bounded bytes exchanged by an ordered platform connection and inner TLS.
+pub(crate) struct CiphertextPipe {
+    /// Reads what inner TLS emitted.
+    outgoing: Mutex<ReadHalf<DuplexStream>>,
+    /// Writes the exact binary bytes received from the peer.
+    incoming: Mutex<WriteHalf<DuplexStream>>,
+}
+
+impl CiphertextPipe {
+    /// Return the platform-facing halves and the byte stream owned by Rust TLS.
+    pub(crate) fn pair() -> (Self, DuplexStream) {
+        let (platform, tls) = tokio::io::duplex(PIPE_BYTES);
+        let (outgoing, incoming) = tokio::io::split(platform);
+        (
+            Self {
+                outgoing: Mutex::new(outgoing),
+                incoming: Mutex::new(incoming),
+            },
+            tls,
+        )
+    }
+
+    /// Read at most one platform message. Empty bytes mean TLS has stopped.
+    pub(crate) async fn take(&self) -> Result<Vec<u8>, TunnelError> {
+        let mut outgoing = self.outgoing.lock().await;
+        let mut bytes = vec![0; CHUNK_BYTES];
+        let count = outgoing
+            .read(&mut bytes)
+            .await
+            .map_err(|_| TunnelError::Network)?;
+        bytes.truncate(count);
+        Ok(bytes)
+    }
+
+    /// Backpressure the platform reader while inner TLS has data waiting.
+    pub(crate) async fn receive(&self, bytes: &[u8]) -> Result<(), TunnelError> {
+        if bytes.len() > PIPE_BYTES {
+            return Err(TunnelError::Network);
+        }
+        self.incoming
+            .lock()
+            .await
+            .write_all(bytes)
+            .await
+            .map_err(|_| TunnelError::Network)
+    }
+
+    /// Deliver end of input after any queued TLS bytes.
+    pub(crate) async fn end_input(&self) {
+        let _ = self.incoming.lock().await.shutdown().await;
+    }
+}
+
 /// The first authenticated round trip or a terminal worker outcome.
 #[derive(Clone, Copy)]
 enum Readiness {
@@ -49,10 +102,8 @@ enum Mode {
 pub struct DeviceHttpsCarrier {
     /// Public HTTPS origin converted to WebSocket, with the dedicated route.
     url: String,
-    /// Reads what inner TLS emitted.
-    outgoing: Mutex<ReadHalf<DuplexStream>>,
-    /// Writes the exact binary bytes received from the server.
-    incoming: Mutex<WriteHalf<DuplexStream>>,
+    /// Platform ciphertext is bounded separately in each direction.
+    pipe: CiphertextPipe,
     /// Completion of the first authenticated round trip.
     readiness: watch::Receiver<Readiness>,
     /// Stops inner TLS and releases either blocked byte pump.
@@ -89,8 +140,7 @@ impl DeviceHttpsCarrier {
             .strip_prefix("https://")
             .ok_or(TunnelError::Join)?;
         let url = format!("wss://{}/remote/device", origin.trim_end_matches('/'));
-        let (platform, rust) = tokio::io::duplex(PIPE_BYTES);
-        let (outgoing, incoming) = tokio::io::split(platform);
+        let (pipe, rust) = CiphertextPipe::pair();
         let (ready, readiness) = watch::channel(Readiness::Starting);
         let boot = readiness.clone();
         let (stop, mut stopped) = watch::channel(false);
@@ -129,8 +179,7 @@ impl DeviceHttpsCarrier {
             .map_err(|_| TunnelError::Runtime)?;
         Ok(Arc::new(Self {
             url,
-            outgoing: Mutex::new(outgoing),
-            incoming: Mutex::new(incoming),
+            pipe,
             readiness,
             stop,
         }))
@@ -193,14 +242,7 @@ impl DeviceHttpsCarrier {
     /// # Errors
     /// Reports a failed carrier read.
     pub async fn take_ciphertext(&self) -> Result<Vec<u8>, TunnelError> {
-        let mut outgoing = self.outgoing.lock().await;
-        let mut bytes = vec![0; CHUNK_BYTES];
-        let count = outgoing
-            .read(&mut bytes)
-            .await
-            .map_err(|_| TunnelError::Network)?;
-        bytes.truncate(count);
-        Ok(bytes)
+        self.pipe.take().await
     }
 
     /// Feed binary WebSocket bytes to the inner TLS worker without unbounded buffering.
@@ -208,15 +250,7 @@ impl DeviceHttpsCarrier {
     /// Reports oversized messages or a stopped worker.
     #[allow(clippy::needless_pass_by_value)] // The foreign caller owns this binary message.
     pub async fn receive_ciphertext(&self, bytes: Vec<u8>) -> Result<(), TunnelError> {
-        if bytes.len() > PIPE_BYTES {
-            return Err(TunnelError::Network);
-        }
-        self.incoming
-            .lock()
-            .await
-            .write_all(&bytes)
-            .await
-            .map_err(|_| TunnelError::Network)
+        self.pipe.receive(&bytes).await
     }
 
     /// Wait for the first authenticated round trip before reporting the device link up.
@@ -248,7 +282,7 @@ impl DeviceHttpsCarrier {
 
     /// Finish platform input after queued TLS bytes have been handed to the worker.
     pub async fn end_input(&self) {
-        let _ = self.incoming.lock().await.shutdown().await;
+        self.pipe.end_input().await;
     }
 
     /// End the worker and release its byte pumps.

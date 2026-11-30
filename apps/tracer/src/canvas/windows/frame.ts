@@ -64,7 +64,7 @@ export function makeWindow(cx: Ctx, c: ViewRec, m: WindowModel): WinRec {
   // An app window or a screen is named by what it shows ("Notebook · Today"); the machine it lives on is the quiet part that gives
   // way first in a narrow pill, with its OS mark in front (D208). A terminal is the other way round: the machine, then its session.
   const title = m.kind === "app" || m.kind === "screen" ? { host: m.session ?? m.host, session: m.host } : windowTitle(m);
-  const card = createWindowCard({ id: m.id, title, icon: iconFor(m), status: m.kind === "terminal" && !m.noAccess ? "live" : m.kind === "app" || m.kind === "screen" ? "connecting" : "none", actions, label: `${m.host} ${m.session ?? m.kind}`, onLockChange: (locked) => {
+  const card = createWindowCard({ id: m.id, title, icon: iconFor(m), status: m.kind === "terminal" && !m.noAccess ? "live" : m.kind === "app" || m.kind === "screen" ? "connecting" : "none", actions, lockable: isInteractive({ model: m }), label: `${m.host} ${m.session ?? m.kind}`, onLockChange: (locked) => {
     // The lock icon on the window is the input lock (the padlock): one lock at a time, on this window.
     const held = cx.inputLock.state;
     if (locked) {

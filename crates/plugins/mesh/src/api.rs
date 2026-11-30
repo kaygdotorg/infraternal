@@ -67,6 +67,9 @@ pub struct MeshNode {
     /// runs the infraternal agent, so no screen offers a terminal on it. Absent for every other node.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub device: bool,
+    /// The operator assigned the Publish role to this node. Runtime readiness is reported separately.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub publish_assigned: bool,
 }
 
 /// A tag and its stable node membership.
@@ -319,6 +322,8 @@ pub enum MeshApiError {
     Conflict,
     /// The name belongs to the server's node: `server`, or the server's own name (#236).
     Reserved,
+    /// The selected node does not meet the current Publish role rules.
+    PublishIneligible,
     /// SQLite or serialization failed; details are intentionally not exposed.
     Storage,
 }
@@ -334,6 +339,7 @@ impl MeshApiError {
             Self::NotFound => br#"{"error":"not found"}"#,
             Self::Conflict => br#"{"error":"conflict"}"#,
             Self::Reserved => br#"{"error":"reserved for the server"}"#,
+            Self::PublishIneligible => br#"{"error":"publish node ineligible"}"#,
             Self::Storage => br#"{"error":"mesh unavailable"}"#,
         }
     }
@@ -604,7 +610,6 @@ impl MeshService {
         self.store.clone()
     }
 
-    /// Publish an authenticated binding change after its writer transaction commits.
     /// Run a subnet-route action for root or the server's account on the server machine (D400):
     /// owner authority without a passkey, for `infraternal server mesh routes`. Every other caller
     /// goes through [`Self::execute`] with a signed-in owner and a fresh passkey.
@@ -632,6 +637,24 @@ impl MeshService {
         Ok(value)
     }
 
+    /// Run a Publish role command from the private server control socket and notify readers after commit.
+    ///
+    /// # Errors
+    /// Refuses invalid inputs, unknown nodes, missing owner authority or failed storage.
+    pub async fn execute_local_publish_node(
+        &self,
+        action: &str,
+        input: &[u8],
+        now: i64,
+    ) -> Result<Value, MeshApiError> {
+        let value = crate::publish_node_api::execute_local(&self.pool, action, input, now).await?;
+        if value.get("revision").is_some() {
+            self.invalidate_dataplane().await;
+        }
+        Ok(value)
+    }
+
+    /// Publish a committed configuration change to its live mesh consumers.
     pub async fn invalidate_dataplane(&self) {
         if let Ok(revision) =
             sqlx::query_scalar::<_, i64>("SELECT revision FROM mesh_state WHERE singleton=1")
@@ -2051,7 +2074,7 @@ async fn read_snapshot(
     invalid_hosts: &crate::diagnostics::InvalidHosts,
 ) -> Result<MeshSnapshot, MeshApiError> {
     let node_rows = sqlx::query(
-        "SELECT id,name,name_source,public_key,key_rotation_supported,authority_epoch_supported,last_seen,last_rtt_us,ipv6_supported,ipv4_only,dataplane_host FROM mesh_nodes ORDER BY id",
+        "SELECT id,name,name_source,public_key,key_rotation_supported,authority_epoch_supported,last_seen,last_rtt_us,ipv6_supported,ipv4_only,dataplane_host,publish_assigned FROM mesh_nodes ORDER BY id",
     )
     .fetch_all(&mut **tx)
     .await
@@ -2217,6 +2240,7 @@ fn decode_host(
         path: None,
         ipv4_only: ipv6_supported && ipv4_only,
         device,
+        publish_assigned: row.try_get("publish_assigned").ok()?,
     })
 }
 

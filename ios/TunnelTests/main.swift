@@ -765,6 +765,61 @@ func aHalfOpenSocketIsCutOff() async {
     bridge.close()
 }
 
+/// A silent relay that either takes sends or rejects them immediately.
+final class SilentRelaySocket: RelayPingSocket, @unchecked Sendable {
+    /// Whether the socket was canceled.
+    let isShut = Shared(false)
+    /// Count Pings the remote end deliberately leaves unanswered.
+    let probes = Shared(0)
+    /// Whether writes fail before the socket reports closure.
+    let rejectWrites: Bool
+
+    /// Create a socket that leaves its receive pending until closed.
+    init(rejectWrites: Bool) { self.rejectWrites = rejectWrites }
+
+    /// Await simulated input that never arrives.
+    func receiveData() async throws -> Data? {
+        while !isShut.value && !Task.isCancelled {
+            // sleep: wait for cancellation of the fake socket.
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        return nil
+    }
+
+    /// Accept bytes without delivering them anywhere.
+    func sendData(_ data: Data) async throws {
+        if rejectWrites { throw URLError(.networkConnectionLost) }
+    }
+
+    /// Simulate a WebSocket that never returns a Pong.
+    func probe(_ completion: @escaping @Sendable (Bool) -> Void) {
+        probes.update { $0 += 1 }
+    }
+
+    /// Record cancellation for both byte pumps.
+    func shut() { isShut.update { $0 = true } }
+}
+
+/// A relay can finish immediately on a failed send.
+func aRelayWriteErrorClosesTheSocket() async {
+    let socket = SilentRelaySocket(rejectWrites: true)
+    let worker = FakeWorker()
+    let relay = RelaySocketKeeper(socket: socket, carrier: worker)
+    report.expect(await eventually { socket.isShut.value && worker.stopped.value }, "relay send error kept the socket open")
+    relay.close()
+}
+
+/// A blackholed relay must close when no pong arrives.
+func aRelayThatMissesAPongIsClosed() async {
+    let socket = SilentRelaySocket(rejectWrites: false)
+    let worker = FakeWorker()
+    let relay = RelaySocketKeeper(socket: socket, carrier: worker,
+        pingInterval: .milliseconds(20), pongDeadline: .milliseconds(30))
+    report.expect(await eventually { socket.isShut.value && worker.stopped.value }, "a silent relay stayed open")
+    report.expect(socket.probes.value == 1, "the silent relay did not get exactly one probe")
+    relay.close()
+}
+
 /// The verdicts for a run of statuses.
 func verdicts(_ statuses: [TunnelStart.Status]) -> [TunnelStart.Verdict] {
     var start = TunnelStart()
@@ -1099,7 +1154,8 @@ func onlyAnsweringPeersCountAsConnected() async {
         report.expect(headline(signedIn: true, silent) == "Signed in · no peer path yet", "\(String(describing: silent))")
     }
     report.expect(headline(signedIn: true, [peer(180), peer(nil)]) == "Connected · 1 of 2 peers", "one of two")
-    report.expect(peer(nil).summary == "10.0.0.1:20254 · no handshake yet · sent 148 B, received 0 B", peer(nil).summary)
+    report.expect(peer(nil).pathLabel == "Direct", "the peer has a configured direct path")
+    report.expect(peer(nil).trafficSummary.hasPrefix("no\u{00a0}handshake\u{00a0}yet"), "there is no handshake yet")
 }
 
 /// A VPN profile and extension that record what forgetting did to them.
@@ -1263,8 +1319,88 @@ func forgettingOwnsTheScreen() async {
     report.expect(standing == .forgetting && !standing.mayJoin, "\(standing)")
 }
 
+/// Count only the wakeups during a quiet window and copy no provider identifier.
+func diagnosticsReportsTheIdleInterval() async {
+    let id = UUID()
+    let start = ExtensionDiagnostics(
+        instance: id, clockNanoseconds: 10_000_000_000,
+        footprint: 10_485_760, peakFootprint: 11_534_336,
+        interruptWakeups: 90, platformIdleWakeups: 30
+    )
+    let end = ExtensionDiagnostics(
+        instance: id, clockNanoseconds: 310_500_000_000,
+        footprint: 12_582_912, peakFootprint: 14_680_064,
+        interruptWakeups: 96, platformIdleWakeups: 30
+    )
+    let idle = end.idleSample(since: start)
+    report.expect(idle == ExtensionIdleSample(seconds: 300, interruptWakeups: 6, platformIdleWakeups: 0),
+                  "only count wakeups between the two readings")
+    let text = end.copyableReport(idle: idle)
+    report.expect(text.contains("Current memory: 12.00 MiB") && text.contains("Peak memory: 14.00 MiB")
+                  && text.contains("Platform idle wakeups: 0") && !text.contains(id.uuidString),
+                  "copy the measurements and units without the local instance id")
+}
+
+/// Never subtract counters from a restarted provider or report a missing counter as zero.
+func diagnosticsRejectsStaleCounters() async {
+    let start = ExtensionDiagnostics(
+        instance: UUID(), clockNanoseconds: 20_000_000_000,
+        footprint: nil, peakFootprint: nil, interruptWakeups: 98, platformIdleWakeups: nil
+    )
+    let replacement = ExtensionDiagnostics(
+        instance: UUID(), clockNanoseconds: 30_000_000_000,
+        footprint: nil, peakFootprint: nil, interruptWakeups: 1, platformIdleWakeups: 0
+    )
+    report.expect(replacement.idleSample(since: start) == nil, "a different provider must start a new interval")
+    let end = ExtensionDiagnostics(
+        instance: start.instance, clockNanoseconds: 30_000_000_000,
+        footprint: nil, peakFootprint: nil, interruptWakeups: 1, platformIdleWakeups: 0
+    )
+    let idle = end.idleSample(since: start)
+    report.expect(idle == ExtensionIdleSample(seconds: 10, interruptWakeups: nil, platformIdleWakeups: nil),
+                  "a reset or unavailable kernel counter stays unavailable")
+    report.expect(end.copyableReport(idle: idle).contains("Interrupt wakeups: Unavailable"),
+                  "copy the unavailable state rather than zero")
+}
+
+/// Keep a peer's path separate and each packet count with its unit.
+func peerFactsKeepTheirUnits() async {
+    let relay = PeerLine(
+        address: "10.254.0.9", endpoint: "Relay via test.ssh.kayg.org",
+        handshakeAgeSeconds: 8, receivedBytes: 1_572_864, sentBytes: 1_024
+    )
+    report.expect(relay.pathLabel == "Relay via test.ssh.kayg.org", "show the relay name as the path")
+    report.expect(relay.trafficSummary ==
+                  "handshake\u{00a0}8\u{00a0}s\u{00a0}ago · sent\u{00a0}1.0\u{00a0}KiB · received\u{00a0}1.5\u{00a0}MiB",
+                  "wrap between whole facts and display binary units")
+    let direct = PeerLine(
+        address: "10.254.0.9", endpoint: "10.0.0.1:20254",
+        handshakeAgeSeconds: nil, receivedBytes: 0, sentBytes: 148
+    )
+    report.expect(direct.pathLabel == "Direct", "label a direct route")
+    report.expect(direct.trafficSummary.contains("148\u{00a0}B"), "show small byte counts exactly")
+}
+
+/// A provider stopped in its sleep callback starts with a fresh relay path.
+func aRestartedRelayAcceptsItsFirstPath() async {
+    var relay = RelayUnderlayState()
+    report.expect(relay.observe(wifi) == true, "send the first usable path")
+    report.expect(relay.observe(wifi) == nil, "ignore repeated notifications")
+    relay.suspend()
+    report.expect(relay.observe(cellular) == nil, "keep the relay paused during sleep")
+    relay.reset()
+    report.expect(relay.observe(wifi) == true, "restart without waiting for an old wake callback")
+    relay.suspend()
+    report.expect(relay.resume(on: wifi) == true, "tell the relay to recheck the same path on wake")
+    report.expect(relay.observe(offline) == false, "pause on loss of the physical path")
+}
+
 /// Every test, by the behaviour it protects.
 let tests: [(String, () async -> Void)] = [
+    ("a restarted relay accepts its first path", aRestartedRelayAcceptsItsFirstPath),
+    ("peer facts keep their units", peerFactsKeepTheirUnits),
+    ("diagnostics reports the idle interval", diagnosticsReportsTheIdleInterval),
+    ("diagnostics rejects stale counters", diagnosticsRejectsStaleCounters),
     ("an ended connection is replaced", anEndedConnectionIsReplaced),
     ("packets move both ways", packetsMoveBothWays),
     ("a long read batch is kept whole", aLongReadBatchIsKeptWhole),
@@ -1279,6 +1415,8 @@ let tests: [(String, () async -> Void)] = [
     ("losing the network during open discards the connection", losingTheNetworkDuringOpenDiscardsTheConnection),
     ("a slow call does not lose the final message", aSlowCallDoesNotLoseTheFinalMessage),
     ("a half-open socket is cut off", aHalfOpenSocketIsCutOff),
+    ("a relay write error closes its socket", aRelayWriteErrorClosesTheSocket),
+    ("a relay that misses a pong is closed", aRelayThatMissesAPongIsClosed),
     ("a start not yet begun is not a failure", aStartNotYetBegunIsNotAFailure),
     ("a start that falls back has failed", aStartThatFallsBackHasFailed),
     ("the device suggests its own name", theDeviceSuggestsItsOwnName),

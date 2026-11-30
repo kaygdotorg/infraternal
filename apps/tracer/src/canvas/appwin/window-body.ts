@@ -45,6 +45,10 @@ export interface AppBodyOptions {
   /** The machine's name, for the words a state uses. */
   machine: string;
   app: string;
+  /** The Mac's major macOS version, if it is known yet; asking starts the read. */
+  macos?: () => number | undefined;
+  /** Calls `changed` when something about the machine becomes known; returns the stop function. */
+  watch?: (changed: () => void) => () => void;
   /** The listed app's real icon, once it is fetched (a `blob:` URL); the pill keeps its glyph until then. */
   icon?: Promise<string | undefined>;
   /** The machine's window shape (width / height) as listed: the window takes it before the stream starts. */
@@ -133,6 +137,8 @@ export class AppBinding implements SessionBinding {
     this.card.setAttribute("role", "status");
     this.root.append(this.stage, this.card);
     body.append(this.root);
+    const unwatch = this.o.watch?.(() => this.rewordPermission());
+    if (unwatch) this.removers.push(unwatch);
     this.paintPillIcon();
     this.wireInput();
     // The box the machine's window follows (A2): layout size, not the camera's zoom. The first size starts the stream.
@@ -208,7 +214,23 @@ export class AppBinding implements SessionBinding {
     this.stage.dataset.picture = !v.keepPicture ? "none" : v.dim ? "dim" : "live";
   }
 
-  private words(): { machine: string; app: string; screen: boolean } { return { machine: this.o.machine, app: this.o.app, screen: this.o.target.type === "screen" }; }
+  /** What the state sentences name. The Mac's version is asked for only while permission words are on screen. */
+  private words(): { machine: string; app: string; screen: boolean; macos?: number } {
+    const macos = this.namesAPane() ? this.o.macos?.() : undefined;
+    return { machine: this.o.machine, app: this.o.app, screen: this.o.target.type === "screen", ...(macos === undefined ? {} : { macos }) };
+  }
+
+  /** Whether the window is saying where to turn a permission on. */
+  private namesAPane(): boolean {
+    return this.lastState.kind === "permission" || (this.lastControl.kind === "view-only" && this.lastControl.why === "accessibility");
+  }
+
+  /** Rewrites the permission words once the Mac's version is known. */
+  private rewordPermission(): void {
+    if (this.disposed || !this.namesAPane()) return;
+    this.paintCard(describe(this.lastState, this.words()), this.lastState);
+    this.paintPillMark();
+  }
 
   // ---- state ----------------------------------------------------------------------------------------------------
 
@@ -258,7 +280,7 @@ export class AppBinding implements SessionBinding {
    */
   private paintPillMark(): void {
     const stateMark = describe(this.lastState, this.words()).mark;
-    const line = !stateMark && this.lastState.kind === "live" ? controlLine(this.lastControl, this.o.machine) : undefined;
+    const line = !stateMark && this.lastState.kind === "live" ? controlLine(this.lastControl, this.o.machine, this.words().macos) : undefined;
     const spec = stateMark ? { glyph: PAUSE_ICON, kind: "paused", tip: stateMark.tip }
       : line ? { glyph: line.mark === "view" ? VIEW_ICON : line.mark === "paused" ? PAUSE_ICON : CONTROL_ICON, kind: line.mark, tip: line.text }
       : undefined;
@@ -354,6 +376,7 @@ export class AppBinding implements SessionBinding {
     return release;
   }
 
+  /** Installs the app window's input handlers on its stage and records them so dispose can remove each listener. */
   private wireInput(): void {
     const s = this.stage;
     const on = <E extends keyof HTMLElementEventMap>(type: E, handler: (e: HTMLElementEventMap[E]) => void, options?: AddEventListenerOptions): void => {
@@ -399,7 +422,8 @@ export class AppBinding implements SessionBinding {
     // A right click is the machine's, not the browser's, while the window is in use.
     on("contextmenu", (e) => { if (this.armed()) e.preventDefault(); });
     on("wheel", (e) => {
-      // The wheel reaches the machine only under the input lock; elsewhere it belongs to the canvas (D177).
+      // This adapter sends wheel input only under the input lock. In the unlocked case the canvas router gives active
+      // terminal scrollback or program input to the terminal and swallows unused input over the window (D118, D177).
       if (this.cx.inputLock.state?.win !== this.rec || !this.armed() || e.ctrlKey) return;
       const p = this.point(e);
       if (!p.inside) return;

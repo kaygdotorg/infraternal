@@ -14,7 +14,8 @@ import { paintLink } from "../windows/link";
 export const isTerminal = (rec: WinRec): boolean => rec.model.kind === "terminal" && !rec.model.noAccess;
 
 /** True for windows that take the person's keys and pointer: a terminal, and an app window or a screen (D208). The input lock can hold only these. */
-export const isInteractive = (rec: WinRec): boolean => isTerminal(rec) || rec.model.kind === "app" || rec.model.kind === "screen";
+export const isInteractive = ({ model }: Pick<WinRec, "model">): boolean =>
+  (model.kind === "terminal" && !model.noAccess) || model.kind === "app" || model.kind === "screen";
 /** D357 closes every normal shell exit (0..255); negative statuses name signals and preserve the final screen. Host setup keeps its window until its own result arrives. */
 export function shouldCloseWindowAfterExit(status: number, setupPending: boolean): boolean {
   return status >= 0 && !setupPending;

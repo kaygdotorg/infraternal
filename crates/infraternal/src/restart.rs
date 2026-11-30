@@ -132,11 +132,11 @@ impl Control {
                 record_request("socket", peer.as_ref(), None, "refused");
                 continue;
             };
-            // `infraternal server update` (D400): the action runs in its own task, because an
-            // apply or roll back ends in a warm restart that this loop must stay free to perform.
+            // Local operator actions (D400) share a frame. Run the action in its own
+            // task so this loop stays free to perform an update's warm restart.
             #[cfg(feature = "release")]
             if matches!(request, ControlRequest::Release) {
-                record_request("update", peer.as_ref(), None, "accepted");
+                record_request("operator action", peer.as_ref(), None, "accepted");
                 let service = infraternal_server::release_control::registered(&self.data);
                 let data = self.data.clone();
                 tokio::spawn(async move {

@@ -3,24 +3,24 @@
 pub mod cli;
 
 /// The QUIC engine the relay API speaks (D176), for callers of its types.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "client-runtime")]
 pub use quinn;
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "client-runtime")]
 pub mod client;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "client-runtime")]
 pub mod probe;
 #[cfg(feature = "runtime")]
 pub mod relay;
 /// The same relay protocol carried inside mutual TLS on a byte stream.
-#[cfg(feature = "runtime")]
+#[cfg(feature = "client-runtime")]
 pub mod stream;
 #[cfg(feature = "test-support")]
 pub mod testing;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "client-runtime")]
 pub mod tls;
 /// The opaque pair tokens that name a relayed pair's link (D402 Q8).
-#[cfg(feature = "runtime")]
+#[cfg(feature = "client-runtime")]
 pub mod token;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "client-runtime")]
 pub mod wire;

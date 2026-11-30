@@ -245,6 +245,7 @@ fn state<'a>(status: &'a NodeStatus, name: &str) -> (&'a str, &'a str) {
 
 const MESH: &str = r#"{"enabled":true,"config":{"peers":{"3":{},"4":{}}}}"#;
 
+/// Set up an installed system server and an active mesh link in the test tree.
 fn production_server(fixture: &Fixture) {
     // The unit description is the bare "infraternal server" and the real
     // command line sits in a drop-in that resets ExecStart.
@@ -259,6 +260,29 @@ fn production_server(fixture: &Fixture) {
     fixture.write("var-lib/infraternal.sqlite", "");
     fixture.write("run/mesh-public.json", MESH);
     fixture.write("net/infraternal0/.keep", "");
+}
+
+/// Node status reads only the Publish marker beside the selected mesh snapshot.
+#[test]
+fn publish_node_status_uses_the_selected_mesh_directory() {
+    let fixture = Fixture::new();
+    production_server(&fixture);
+    let role = |fixture: &Fixture| {
+        fixture
+            .status(&[(Scope::System, "infraternal-server.service")])
+            .components
+            .into_iter()
+            .find(|component| component.name == "mesh")
+            .unwrap()
+    };
+    fixture.write("run/mesh-publish.assigned", "assigned\n");
+    let assigned = role(&fixture);
+    assert!(assigned.publish_assigned);
+    assert!(assigned.detail.contains("publish node assigned"));
+
+    fixture.write("run/mesh-publish.assigned", "assigned\nextra");
+    fixture.write("var-lib/infraternal/mesh-publish.assigned", "assigned\n");
+    assert!(!role(&fixture).publish_assigned);
 }
 
 #[test]

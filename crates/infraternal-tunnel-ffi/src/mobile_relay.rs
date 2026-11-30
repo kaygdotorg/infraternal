@@ -1,0 +1,397 @@
+//! Drive the device's one HTTPS relay without tying it to a control connection.
+
+use crate::mobile_mesh::MobileNode;
+use infraternal_link::join::Joined;
+use infraternal_mesh_node::{
+    candidate_walks::active_peer_key,
+    dataplane::Peer,
+    direct_probe::Answer,
+    policy::model::{NodeId, PublicKey},
+    relay_path::{
+        EndpointUpdater, PairSecret, RelayPaths, RouteMtuUpdater, TcpFallback, direct_failed,
+    },
+    relay_peers::{GRACE, Reason, Schedule, label},
+};
+use infraternal_plugin_relay::{stream::OpenCarrier, tls::ClientCredentials};
+use std::{
+    collections::BTreeMap,
+    future::pending,
+    io,
+    sync::{Arc, Mutex, Weak},
+    time::SystemTime,
+};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::Instant,
+};
+
+/// A relay whose path selection can be read in the provider's peer report.
+pub(crate) struct ActiveRelay {
+    /// Name from the authenticated relay list.
+    pub(crate) name: String,
+    /// Relay state owned by the relay worker, with a shared view for reporting.
+    pub(crate) paths: Arc<RelayPaths>,
+}
+
+/// Access the live engine between awaits without keeping the provider alive.
+#[derive(Clone)]
+struct Engine(Weak<Mutex<Option<MobileNode>>>);
+
+impl Engine {
+    /// Run a short engine operation while the active provider owns its node.
+    fn with_node<T>(&self, run: impl FnOnce(&MobileNode) -> io::Result<T>) -> io::Result<T> {
+        let slot = self.0.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+        let node = slot.lock().map_err(|_| io::ErrorKind::NotConnected)?;
+        run(node.as_ref().ok_or(io::ErrorKind::NotConnected)?)
+    }
+}
+
+impl EndpointUpdater for Engine {
+    fn handshake_preparer(
+        &self,
+        peer: &Peer,
+    ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+        self.with_node(|node| node.node.relay_handshake_preparer(peer))
+    }
+
+    fn handshake_starter(&self, peer: &Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        self.with_node(|node| node.node.relay_handshake_starter(peer))
+    }
+
+    fn route_mtu_updater(&self, peer: &Peer) -> RouteMtuUpdater {
+        self.with_node(|node| Ok(node.node.relay_route_mtu_updater(peer)))
+            .unwrap_or_else(|_| Arc::new(|_| Ok(())))
+    }
+
+    fn restorer(&self, peer: &Peer) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+        let engine = self.clone();
+        let key = active_peer_key(peer);
+        Ok(Arc::new(move || {
+            engine.with_node(|node| node.node.restore_relay_endpoint(key))
+        }))
+    }
+}
+
+/// The evidence to check after a peer's grace period.
+enum DirectCheck {
+    /// The handshake counters should advance after the first policy install.
+    Installed,
+    /// A pair already used relay before the relay list changed.
+    RestoreRelay,
+    /// A fresh handshake must answer on the direct path after a network move.
+    Moved(oneshot::Receiver<bool>),
+}
+
+/// Own the peer schedule and the single relay connection for this provider.
+struct Driver {
+    /// Node callbacks run on the device worker, on a different thread.
+    engine: Engine,
+    /// The signer and deployment root pinned at enrollment.
+    joined: Arc<Joined>,
+    /// Changes when the platform replaces its physical path, sleeps, or wakes.
+    underlay: watch::Receiver<bool>,
+    /// Opens the platform's WebSocket on the same enrollment's public origin.
+    open: OpenCarrier,
+    /// Wake once when a peer's direct-path grace period ends.
+    deadlines: BTreeMap<NodeId, (Instant, u64, DirectCheck)>,
+    /// Peer keys and deadlines from the last applied policy.
+    schedule: Schedule,
+    /// Reset paths when the relay name or this node's mesh key changes.
+    desired: Option<(String, PublicKey)>,
+    /// Relay paths and their shims, only after a peer actually needs them.
+    paths: Option<Arc<RelayPaths>>,
+    /// The engine gives out its probe-answer queue once. Keep it across relay replacements.
+    direct_answers: Option<Arc<tokio::sync::Mutex<mpsc::Receiver<Answer>>>>,
+    /// Current paths available to a diagnostic report without an event backlog.
+    report: Arc<Mutex<Option<ActiveRelay>>>,
+}
+
+/// Start a current-thread worker with no polling timer. It outlives refreshed control links.
+/// # Errors
+/// The operating system could not create the worker.
+pub(crate) fn start(
+    node: Weak<Mutex<Option<MobileNode>>>,
+    joined: Arc<Joined>,
+    open: OpenCarrier,
+    updated: watch::Receiver<()>,
+    underlay: watch::Receiver<bool>,
+    stopped: watch::Receiver<bool>,
+    report: Arc<Mutex<Option<ActiveRelay>>>,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    let driver = Driver {
+        engine: Engine(node),
+        joined,
+        open,
+        underlay,
+        deadlines: BTreeMap::new(),
+        schedule: Schedule::default(),
+        desired: None,
+        paths: None,
+        direct_answers: None,
+        report,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    std::thread::Builder::new()
+        .name("infraternal-device-relay".into())
+        .spawn(move || runtime.block_on(driver.run(updated, stopped)))
+}
+
+impl Driver {
+    /// Wait for a policy change, a one-shot peer deadline, or retirement.
+    async fn run(mut self, mut updated: watch::Receiver<()>, mut stopped: watch::Receiver<bool>) {
+        if !*stopped.borrow_and_update() {
+            self.refresh().await;
+        }
+        while !*stopped.borrow_and_update() {
+            let next = if *self.underlay.borrow() {
+                self.deadlines.values().map(|(due, _, _)| *due).min()
+            } else {
+                None
+            };
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => break,
+                changed = updated.changed() => {
+                    if changed.is_err() { break; }
+                    self.refresh().await;
+                }
+                changed = self.underlay.changed() => {
+                    if changed.is_err() { break; }
+                    self.recheck_direct();
+                }
+                () = wake_at(next) => self.judge_due().await,
+            }
+        }
+        self.stop_paths(false).await;
+    }
+
+    /// Send a fresh handshake before asking whether the direct path survived a move.
+    fn recheck_direct(&mut self) {
+        if !*self.underlay.borrow_and_update() || self.desired.is_none() {
+            return;
+        }
+        let due = Instant::now() + GRACE;
+        let engine = self.engine.clone();
+        let _ = engine.with_node(|engine| {
+            for (&node, pair) in &self.schedule.pairs {
+                let direct = self
+                    .paths
+                    .as_ref()
+                    .and_then(|paths| paths.direct(label(node)));
+                if (pair.relayed.is_none() || direct.is_some_and(|(_, used)| used))
+                    && let Ok(answered) = engine.node.recheck_direct(active_peer_key(&pair.peer))
+                {
+                    self.deadlines
+                        .insert(node, (due, pair.generation, DirectCheck::Moved(answered)));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// Reconcile installed peers and preserve working paths across harmless snapshots.
+    async fn refresh(&mut self) {
+        let engine = self.engine.clone();
+        let current = SystemTime::now();
+        let Ok((desired, changes)) = engine.with_node(|node| {
+            let config = node.node.config().ok_or(io::ErrorKind::NotConnected)?;
+            let counters = node.node.counters().ok();
+            let desired = node
+                .relay
+                .as_ref()
+                .zip(node.node.interface_key())
+                .map(|(name, key)| (name.clone(), key));
+            Ok((
+                desired,
+                self.schedule
+                    .apply(config, node.installed, current, counters.as_ref()),
+            ))
+        }) else {
+            return;
+        };
+        let changed = self.desired != desired;
+        if changed {
+            self.stop_paths(true).await;
+            self.desired = desired;
+            self.deadlines.clear();
+        }
+        for node in changes.released {
+            self.deadlines.remove(&node);
+            if let Some(paths) = &self.paths {
+                paths.release(label(node)).await;
+            }
+        }
+        if self.desired.is_none() {
+            for pair in self.schedule.pairs.values_mut() {
+                pair.relayed = None;
+            }
+            return;
+        }
+        let now = Instant::now();
+        if changed {
+            for (&node, pair) in &mut self.schedule.pairs {
+                // A previous relay handshake cannot prove that the direct path works.
+                let relay_again = pair.relayed.take().is_some();
+                let elapsed = current.duration_since(pair.installed).unwrap_or_default();
+                let at = if relay_again {
+                    now
+                } else {
+                    now + GRACE.saturating_sub(elapsed)
+                };
+                let check = if relay_again {
+                    DirectCheck::RestoreRelay
+                } else {
+                    DirectCheck::Installed
+                };
+                self.deadlines.insert(node, (at, pair.generation, check));
+            }
+        } else {
+            for (node, generation) in changes.due {
+                let elapsed = self
+                    .schedule
+                    .pairs
+                    .get(&node)
+                    .and_then(|pair| current.duration_since(pair.installed).ok())
+                    .unwrap_or_default();
+                self.deadlines.insert(
+                    node,
+                    (
+                        now + GRACE.saturating_sub(elapsed),
+                        generation,
+                        DirectCheck::Installed,
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Give each still-current peer one direct-path check. Only a failed peer starts a relay.
+    async fn judge_due(&mut self) {
+        let now = Instant::now();
+        let due: Vec<_> = self
+            .deadlines
+            .iter()
+            .filter_map(|(&node, (at, _, _))| (*at <= now).then_some(node))
+            .collect();
+        for node in due {
+            let Some((_, generation, check)) = self.deadlines.remove(&node) else {
+                continue;
+            };
+            let Some(pair) = self
+                .schedule
+                .pairs
+                .get(&node)
+                .filter(|pair| pair.generation == generation)
+            else {
+                continue;
+            };
+            let peer = pair.peer.clone();
+            let failed = match check {
+                DirectCheck::RestoreRelay => true,
+                DirectCheck::Moved(mut answered) => !matches!(answered.try_recv(), Ok(true)),
+                DirectCheck::Installed => self
+                    .engine
+                    .with_node(|engine| {
+                        let counters = engine.node.counters()?;
+                        Ok(direct_failed(
+                            counters.get(&active_peer_key(&peer)),
+                            pair.installed,
+                        ))
+                    })
+                    .unwrap_or(false),
+            };
+            if !failed {
+                continue;
+            }
+            let Some(paths) = self.paths.clone().or_else(|| self.begin_paths()) else {
+                continue;
+            };
+            if paths
+                .relay_with_endpoint(&mut self.engine, label(node), &peer)
+                .await
+                .is_ok()
+                && let Some(pair) = self.schedule.pairs.get_mut(&node)
+            {
+                pair.relayed = Some(Reason::NoHandshake);
+            }
+        }
+    }
+
+    /// Begin one HTTPS connection, using the same signer as the authenticated device link.
+    fn begin_paths(&mut self) -> Option<Arc<RelayPaths>> {
+        let (name, expected_key) = self.desired.as_ref()?;
+        let joined = Arc::clone(&self.joined);
+        let carrier = TcpFallback {
+            open: Arc::clone(&self.open),
+            credentials: Arc::new(move || {
+                let identity = joined.identity.certified_key().map_err(io::Error::other)?;
+                ClientCredentials::with_signer(identity, vec![joined.ca.clone()])
+            }),
+        };
+        let (secret, port, probes) = self
+            .engine
+            .with_node(|node| {
+                if node.node.interface_key() != Some(*expected_key) {
+                    return Err(io::ErrorKind::NotConnected.into());
+                }
+                let private = node.node.relay_private_key()?;
+                let port = node.node.listen_port().ok_or(io::ErrorKind::NotConnected)?;
+                Ok((
+                    PairSecret::from_private(&private)?,
+                    port,
+                    node.node.direct_probes(),
+                ))
+            })
+            .ok()?;
+        // Reports look at the current paths directly. They need no backlog of path events.
+        let (events, _discard) = mpsc::channel(1);
+        let paths = RelayPaths::start_stream(
+            secret,
+            port,
+            name.clone(),
+            carrier,
+            events,
+            self.underlay.clone(),
+        );
+        let paths = Arc::new(if let Some((probes, answers)) = probes {
+            if let Some(answers) = answers {
+                self.direct_answers = Some(Arc::new(tokio::sync::Mutex::new(answers)));
+            }
+            match &self.direct_answers {
+                Some(answers) => paths.with_retained_direct_probes(probes, Arc::clone(answers)),
+                None => paths,
+            }
+        } else {
+            paths
+        });
+        if let Ok(mut report) = self.report.lock() {
+            *report = Some(ActiveRelay {
+                name: name.clone(),
+                paths: paths.clone(),
+            });
+        }
+        self.paths = Some(paths.clone());
+        Some(paths)
+    }
+
+    /// Remove the reported connection and close its sockets and shims.
+    async fn stop_paths(&mut self, restore: bool) {
+        if let Ok(mut report) = self.report.lock() {
+            *report = None;
+        }
+        if let Some(paths) = self.paths.take() {
+            paths.shutdown(restore).await;
+        }
+    }
+}
+
+/// No relayed pairs waiting to start means no grace timer is armed.
+async fn wake_at(next: Option<Instant>) {
+    if let Some(next) = next {
+        tokio::time::sleep_until(next).await;
+    } else {
+        pending::<()>().await;
+    }
+}

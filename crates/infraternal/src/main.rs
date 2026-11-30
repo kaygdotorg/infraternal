@@ -533,6 +533,7 @@ fn dispatch_action(
         CliHandler::RemoteAgent
         | CliHandler::ServerRestart
         | CliHandler::ServerMeshStatus
+        | CliHandler::PublishNode
         | CliHandler::ServerMeshRoutes
         | CliHandler::RemoveHost
         | CliHandler::SshAskpass => run_operator_action(action, matches, json_output),
@@ -998,7 +999,13 @@ fn status_result(
         .components
         .iter()
         .filter(|c| c.state != "Not available yet")
-        .map(|c| json!({"name": c.name, "state": c.state, "state_detail": c.detail}))
+        .map(|c| {
+            let mut component = json!({"name": c.name, "state": c.state, "state_detail": c.detail});
+            if c.publish_assigned {
+                component["publish_assigned"] = json!(true);
+            }
+            component
+        })
         .collect();
     // People get the components table; the role id is a scripting detail.
     let options = cli::output::RenderOptions::detect(io::stdout().is_terminal());
@@ -3633,7 +3640,10 @@ fn run_operator_action(action: &ActionDefinition, matches: &ArgMatches, json: bo
             };
         }
         #[cfg(feature = "release")]
-        if action.cli_handler == CliHandler::ServerMeshRoutes {
+        if matches!(
+            action.cli_handler,
+            CliHandler::ServerMeshRoutes | CliHandler::PublishNode
+        ) {
             return server_mesh_routes_cli::run(action, matches, json);
         }
         #[cfg(all(feature = "plugin-server", feature = "remote"))]

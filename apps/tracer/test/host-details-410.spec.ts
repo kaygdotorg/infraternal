@@ -78,17 +78,21 @@ async function settle(page: Page): Promise<void> {
 /** The value beside `key` in the open popover. */
 const value = (page: Page, key: string) => page.locator(".canvas-popover .ui-kv-key", { hasText: new RegExp(`^${key}$`) }).locator("xpath=..").locator(".ui-kv-value");
 
-/** Replacement rows keep labels at the left edge and values at the right edge on desktop and phone. */
+/** Each detail row aligns to both edges when it fits, or to the label's edge when the value stacks. */
 async function checkAlignment(page: Page): Promise<void> {
-  const edges = await page.locator(".canvas-popover .ui-kv-value").evaluateAll((cells) => cells
-    .filter((cell) => cell.getBoundingClientRect().width > 0)
-    .map((cell) => cell.getBoundingClientRect().right));
+  const edges = await page.locator(".canvas-popover .ui-kv-row").evaluateAll((rows) => rows.flatMap((row) => {
+    const bounds = row.getBoundingClientRect();
+    const key = row.querySelector(".ui-kv-key")?.getBoundingClientRect();
+    const value = row.querySelector(".ui-kv-value")?.getBoundingClientRect();
+    if (!key || !value || !bounds.width) return [];
+    return [{ key: key.left - bounds.left,
+      value: value.top >= key.bottom ? value.left - key.left : bounds.right - value.right }];
+  }));
   expect(edges.length).toBeGreaterThan(1);
-  expect(Math.max(...edges) - Math.min(...edges)).toBeLessThanOrEqual(0.5);
-  const labels = await page.locator(".canvas-popover .ui-kv-key").evaluateAll((cells) => cells
-    .filter((cell) => cell.getBoundingClientRect().width > 0)
-    .map((cell) => cell.getBoundingClientRect().left));
-  expect(Math.max(...labels) - Math.min(...labels)).toBeLessThanOrEqual(0.5);
+  for (const edge of edges) {
+    expect(Math.abs(edge.key)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(edge.value)).toBeLessThanOrEqual(0.5);
+  }
 }
 
 /** Keeps every value whole within words and keeps short values on one line. */

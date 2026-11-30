@@ -23,7 +23,7 @@ function contentType(key) {
 
 /** Builds public headers from trusted object fields, without inheriting bucket cache policy. */
 function objectHeaders(key, object, immutable) {
-  return new Headers({
+  const headers = new Headers({
     "Accept-Ranges": "bytes",
     "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "no-store",
     "Content-Type": contentType(key),
@@ -31,6 +31,13 @@ function objectHeaders(key, object, immutable) {
     "Last-Modified": object.uploaded.toUTCString(),
     "X-Content-Type-Options": "nosniff",
   });
+  // Keep existing pointer readers on the same JSON grammar.
+  const signature = object.customMetadata?.channelSignature;
+  if (key.startsWith("releases/channels/") && typeof signature === "string" &&
+      signature.length >= 80 && signature.length <= 512 && /^[A-Za-z0-9+\/]+=?=?$/.test(signature)) {
+    headers.set("X-Infraternal-Channel-Signature", signature);
+  }
+  return headers;
 }
 
 /** Tests an entity-tag list, using weak comparison only where HTTP permits it. */

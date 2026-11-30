@@ -3,7 +3,7 @@
  *
  * The canvas moves on purpose, never as an overflow of content that ran out of room to scroll. A trackpad or Magic Mouse
  * has sideways swipes for that; an ordinary mouse has only a vertical wheel, so holding this key while turning it moves the
- * canvas sideways from anywhere, content included.
+ * canvas sideways over the empty canvas background. It does not override a window, a page, or another control (D118 amendment).
  *
  * The owner chose Option/Alt on every OS (D377). Shift is not the modifier: Shift+wheel scrolls content sideways, as the
  * browser does. Alt is safe in every browser because the router cancels every wheel gesture the canvas owns: Firefox's own
@@ -29,7 +29,7 @@ export function canvasModifierHeld(e: WheelEvent): boolean {
 
 /**
  * The sideways and vertical amounts a wheel event asks of the canvas once the canvas has the gesture. With the modifier
- * held, or Shift over bare canvas, the move is sideways only: an ordinary wheel's vertical turn becomes the sideways amount,
+ * held over empty canvas, or Shift over bare canvas, the move is sideways only: an ordinary wheel's vertical turn becomes the sideways amount,
  * so a mouse can reach every window in a row, and a trackpad's stray vertical drift is dropped.
  */
 export function canvasDeltas(e: WheelEvent): { dx: number; dy: number } {

@@ -186,7 +186,7 @@ const SVG = {
 
 /** The markup of the core screen: top bar with the capsule and pills, sidebar, palette with its scrim, key tray and terminal stage. */
 const SCREEN = `
-  <section class="terminal-screen" id="terminal-screen" aria-label="Terminal">
+  <section class="terminal-screen" id="terminal-screen" aria-label="Console">
     <div class="backdrop" aria-hidden="true"></div>
     <div class="panes" id="panes">
       <section class="ui-window pane-card" aria-label="Current terminal pane">
@@ -905,7 +905,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   const sidebarClick = (event: MouseEvent): void => setSidebar(Boolean(sidebar.hidden), event.detail === 0);
   // The `?` view: the capsule morphs into the shortcut list. Sections come from the registry; the
   // canvas registers its own, and a future container or cluster area registers its sections the same way.
-  // The panel lists the area it was opened in first: from a focused terminal the Terminal section leads (D160).
+  // The panel lists the area it was opened in first: from a focused terminal the Console section leads (D160).
   let shortcutsFromTerminal = false;
   const shortcuts = mountShortcutsView({
     pill: capsule,
@@ -913,7 +913,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     areas: () => stage.dataset.canvas !== "on" ? ["terminal"] : shortcutsFromTerminal ? ["terminal", "canvas"] : ["canvas", "terminal"],
   });
   const removeShortcuts = [
-    registerShortcuts({ id: "terminal", title: "Terminal", area: "terminal", shortcuts: [
+    registerShortcuts({ id: "terminal", title: "Console", area: "terminal", shortcuts: [
       { id: "tray", label: "Focus the key tray", keys: "F6" },
       { id: "back", label: "Back to the terminal", keys: "Shift+F6" },
       { id: "focus-resend-actions", label: "Focus saved typing actions", keys: { mac: "⌘⇧Space", other: "Ctrl+Shift+Space" }, combo: platformCombo({ code: "Space", mod: true, shift: true }, { code: "Space", mod: true, shift: true }) },

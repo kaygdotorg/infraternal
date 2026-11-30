@@ -87,10 +87,12 @@ func statusLine(
         + "\"command\":null,\"mesh\":null,\"local_network\":null,\"detail\":null}"
 }
 
-/// A model on a fake Mac, with preferences that touch nothing of the account.
+/// A model on a fake Mac, with preferences of its own that the test runner removes.
 @MainActor
 func model(_ command: FakeCommand, _ mac: FakeMac) -> AppModel {
-    let suite = "infraternal-app-test-\(UUID().uuidString)"
+    // The runner names the run, so it can remove exactly these entries afterwards.
+    let run = ProcessInfo.processInfo.environment["INFRATERNAL_TEST_RUN"] ?? "manual"
+    let suite = "infraternal-app-test-\(run)-\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
     defaults.removePersistentDomain(forName: suite)
     return AppModel(platform: mac, command: command.url, defaults: defaults)

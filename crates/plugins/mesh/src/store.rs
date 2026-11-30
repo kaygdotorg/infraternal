@@ -31,6 +31,8 @@ struct State {
 #[derive(Clone)]
 struct Loaded {
     coordinator: std::sync::Arc<Coordinator>,
+    /// Stable node IDs assigned the Publish role by the server operator.
+    publish_nodes: std::sync::Arc<BTreeSet<NodeId>>,
     /// The one address an older node gets for each peer: reflexive when known, else the guess.
     endpoints: std::sync::Arc<BTreeMap<NodeId, SocketAddr>>,
     /// Every known direct-path candidate per node (#515); [`crate::candidates::order`] picks per pair.
@@ -115,6 +117,11 @@ pub(crate) struct Snapshot {
     control_plane: TrafficPolicy,
 }
 impl Snapshot {
+    /// Read the operator's Publish assignment from the same coordinated view as this node.
+    pub(crate) fn publish_assigned(&self, node: NodeId) -> bool {
+        self.loaded.publish_nodes.contains(&node)
+    }
+
     /// Give a node that walks candidates each peer's full ordered list (#515, D391): `endpoint` is the first to
     /// try and `candidates` the rest. LAN addresses appear only for peers behind this node's own public address
     /// ([`crate::candidates::order`]). An older node keeps the single address the compiler already set.
@@ -740,6 +747,10 @@ pub type ControlPlane = std::sync::Arc<dyn Fn() -> TrafficPolicy + Send + Sync>;
 /// only refusal that clears up by itself once the node's probe answers again, so the coordinator retries it on a
 /// timer (J273 P3-2, J284 P3-a).
 pub(crate) const ROTATION_IN_PROGRESS: &str = "Mesh key rotation is in progress.";
+
+/// An authoritative removal blocks reattachment until the owner enrolls the host again.
+pub(crate) const MEMBERSHIP_REMOVED: &str =
+    "Mesh membership was removed; authorized enrollment is required.";
 
 /// Share one authority across all stores in this server process; a new process gets a fresh UUID.
 static PROCESS_AUTHORITY_EPOCH: std::sync::LazyLock<std::sync::Arc<str>> =
@@ -1692,7 +1703,7 @@ impl Store {
                 .await
                 .map_err(|_| "Mesh storage unavailable.")?;
         if removed {
-            return Err("Mesh membership was removed; authorized enrollment is required.");
+            return Err(MEMBERSHIP_REMOVED);
         }
         let (wanted, records, fallback) = wanted_name(&mut tx, host, server, reported).await?;
         let nodes = named_nodes(&mut tx)
@@ -2154,6 +2165,15 @@ impl Store {
             .ok()??;
         u64::try_from(id).ok().map(NodeId)
     }
+
+    /// Check durable membership removal even if the host has no active mesh identity.
+    pub(crate) async fn membership_removed(&self, host: &str) -> bool {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mesh_dataplane_removed WHERE host=?)")
+            .bind(host)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(false)
+    }
     /// The deployment's IPv4 range, for services that match mesh addresses
     /// (the mesh SSH client configuration, #221). `None` before the first allocation.
     pub async fn ipv4_range(&self) -> Option<crate::policy::model::Ipv4Range> {
@@ -2369,17 +2389,18 @@ impl Store {
         .flatten();
         #[cfg(feature = "mesh-dns")]
         let nodes_query = sqlx::query(
-            "SELECT id,name,name_source,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history FROM mesh_nodes ORDER BY id",
+            "SELECT id,name,name_source,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,publish_assigned FROM mesh_nodes ORDER BY id",
         );
         #[cfg(not(feature = "mesh-dns"))]
         let nodes_query = sqlx::query(
-            "SELECT id,name,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history FROM mesh_nodes ORDER BY id",
+            "SELECT id,name,public_key,dataplane_host,endpoint,reflexive_endpoint,lan_endpoints,candidates_supported,ipv6_supported,ipv4_only,side_port_supported,side_port,routes_supported,reflexive_history,publish_assigned FROM mesh_nodes ORDER BY id",
         );
         let rows = nodes_query
             .fetch_all(&mut *tx)
             .await
             .map_err(|error| storage_sql_error(error))?;
         let mut nodes = Vec::new();
+        let mut publish_nodes = BTreeSet::new();
         let mut endpoints = BTreeMap::new();
         let mut candidates = BTreeMap::new();
         let mut accepts_candidates = BTreeSet::new();
@@ -2423,6 +2444,12 @@ impl Store {
                 == "placeholder"
             {
                 dns_placeholders.insert(id);
+            }
+            if row
+                .try_get::<bool, _>("publish_assigned")
+                .map_err(storage_sql_error)?
+            {
+                publish_nodes.insert(id);
             }
             let tags = tags_by_node.remove(&raw_id).unwrap_or_default();
             let key: Vec<u8> = row
@@ -2816,6 +2843,7 @@ impl Store {
             .map_err(|error| storage_sql_error(error))?;
         Ok(Loaded {
             coordinator: std::sync::Arc::new(coordinator),
+            publish_nodes: std::sync::Arc::new(publish_nodes),
             endpoints: std::sync::Arc::new(endpoints),
             candidates: std::sync::Arc::new(candidates),
             accepts_candidates: std::sync::Arc::new(accepts_candidates),

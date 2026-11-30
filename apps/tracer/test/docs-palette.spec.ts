@@ -75,7 +75,7 @@ for (const size of SIZES) for (const theme of ["ink", "paper"] as const) {
       await expect(row(page, "Reference › Keys and how long they last")).toBeVisible();
       await shot("search-keys");
       await page.locator("#palette-input").fill("multiplexer");
-      await expect(row(page, "Terminal › The Infraternal Multiplexer")).toBeVisible();
+      await expect(row(page, "Console › The Infraternal Multiplexer")).toBeVisible();
       await expect(page.locator(".palette .group-label", { hasText: "Docs" })).toBeVisible();
       await page.locator("#palette-input").fill("go to docs");
       await expect(row(page, "Go to Docs")).toBeVisible();
@@ -192,7 +192,7 @@ for (const size of SIZES) for (const theme of ["ink", "paper"] as const) {
       await page.keyboard.type("infraternal multiplexer");
       // The query also names a Settings row (the "Offer To Switch" setting explains the switch to the Infraternal Multiplexer), but the
       // page's title starts with it, so the palette lists the Docs group first (palette-rank.ts) and Enter opens the page.
-      await expect(page.locator(".palette .result").first()).toContainText("Terminal › The Infraternal Multiplexer");
+      await expect(page.locator(".palette .result").first()).toContainText("Console › The Infraternal Multiplexer");
       await page.keyboard.press("Enter");
       await expect(page.locator('.ui-window[data-window-id="d-terminal/multiplexer"] .dr-page h1')).toHaveText("The Infraternal Multiplexer", { timeout: 10_000 });
       await page.waitForTimeout(900);
