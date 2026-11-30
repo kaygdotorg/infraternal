@@ -1092,19 +1092,30 @@ impl<H: HostNet> RuntimeState<H> {
         }
         let utun = self.utun.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         let interface = H::tunnel_name(utun).to_owned();
-        let staging = self.interface_mtu.max(budgets.interface_mtu);
+        let previous_mtu = self.interface_mtu;
+        let staging = previous_mtu.max(budgets.interface_mtu);
         let changed = route_mtus_to_refresh(
             &self.routes,
             &self.routes,
             &self.route_mtus,
             &budgets.route_mtus,
         );
+        if changed.is_empty() && budgets.interface_mtu == previous_mtu {
+            // A prefix-routed platform has no host routes in this list. It can still
+            // publish a relay limit to the packet adapters while its helper is down.
+            self.route_mtus = budgets.route_mtus;
+            return Ok(());
+        }
         // The watcher accepts both budgets throughout the host update. Outbound packets are
         // still bounded by the kernel's interface and route MTUs until each utility completes.
-        H::set_packet_mtu(utun, staging);
+        if staging != previous_mtu {
+            H::set_packet_mtu(utun, staging);
+        }
         let host_utun = utun.clone();
         let budgets = tokio::task::spawn_blocking(move || {
-            H::set_interface_mtu(&host_utun, staging)?;
+            if staging != previous_mtu {
+                H::set_interface_mtu(&host_utun, staging)?;
+            }
             for address in changed {
                 let mtu = budgets
                     .route_mtus
@@ -1113,12 +1124,16 @@ impl<H: HostNet> RuntimeState<H> {
                     .unwrap_or(crate::mesh_mtu::FALLBACK_MESH_MTU);
                 H::route(&interface, address, "change", Some(mtu))?;
             }
-            H::set_interface_mtu(&host_utun, budgets.interface_mtu)?;
+            if budgets.interface_mtu != staging {
+                H::set_interface_mtu(&host_utun, budgets.interface_mtu)?;
+            }
             Ok::<_, io::Error>(budgets)
         })
         .await
         .map_err(|_| io::Error::other("Mesh MTU update worker could not finish."))??;
-        H::set_packet_mtu(utun, budgets.interface_mtu);
+        if budgets.interface_mtu != staging {
+            H::set_packet_mtu(utun, budgets.interface_mtu);
+        }
         self.route_mtus = budgets.route_mtus;
         self.interface_mtu = budgets.interface_mtu;
         Ok(())
@@ -1859,6 +1874,8 @@ mod relay_tests {
         _peer: Arc<OwnedFd>,
         mtu: Arc<watch::Sender<u16>>,
         filter: Arc<PacketFilter>,
+        /// Simulate the unprivileged adapter's root helper being offline.
+        helper_offline: Arc<AtomicBool>,
     }
 
     /// Mock `HostNet` for testing `RuntimeState` relay bookkeeping without OS utun/route calls.
@@ -1886,6 +1903,7 @@ mod relay_tests {
                 _peer: Arc::new(OwnedFd::from(b)),
                 mtu: Arc::new(mtu),
                 filter,
+                helper_offline: Arc::new(AtomicBool::new(false)),
             })
         }
 
@@ -1978,8 +1996,15 @@ mod relay_tests {
             std::future::ready(Ok(()))
         }
 
-        fn set_interface_mtu(_utun: &Self::Tunnel, _mtu: u16) -> io::Result<()> {
-            Ok(())
+        fn set_interface_mtu(utun: &Self::Tunnel, _mtu: u16) -> io::Result<()> {
+            if utun.helper_offline.load(Ordering::Relaxed) {
+                Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "root helper unavailable",
+                ))
+            } else {
+                Ok(())
+            }
         }
 
         fn route(
@@ -2446,6 +2471,47 @@ mod relay_tests {
             "failed MTU update must roll back self.relay_mtus"
         );
 
+        let _ = state.stop().await;
+    }
+
+    /// User mode needs local PMTU feedback even when its route helper cannot be reached.
+    #[tokio::test]
+    async fn relay_pmtu_works_without_the_macos_route_helper() {
+        let peer_key = key(8);
+        let peer = Peer {
+            key: peer_key,
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 8),
+                ipv6: "fd01::8".parse().unwrap(),
+            },
+            endpoint: None,
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let mut state = start_runtime(test_config(peer, 1, None)).await;
+        // User mode uses a mesh prefix route and the same interface MTU across the switch.
+        state.routes.clear();
+        state.base_budgets.interface_mtu = 1280;
+        state.interface_mtu = 1280;
+        state
+            .utun
+            .as_ref()
+            .unwrap()
+            .helper_offline
+            .store(true, Ordering::Relaxed);
+        state
+            .set_relay_route_mtu(peer_key, Some(1104))
+            .await
+            .expect("a route-only change must not need to set the interface MTU");
+        let mut outgoing = [0_u8; 1260];
+        outgoing[0] = 0x45;
+        outgoing[16..20].copy_from_slice(&[10, 254, 0, 8]);
+        let filter = TestHost::filter(state.utun.as_ref().unwrap());
+        assert_eq!(filter.oversized_relay_packet(&outgoing), Some(1104));
+        assert_eq!(state.interface_mtu, 1280);
         let _ = state.stop().await;
     }
 }
