@@ -9,6 +9,7 @@
  * Review screenshots land in the external job evidence directory.
  */
 import { paletteOpen } from "./settings-palette";
+import { SETTINGS_MAP } from "../src/canvas/settings-rows/catalog";
 import { tracerEvidencePath } from "./evidence-path";
 import { expect, test, type Page } from "playwright/test";
 import { mkdir } from "node:fs/promises";
@@ -148,3 +149,46 @@ for (const theme of ["ink", "paper"]) for (const { w, h, touch, dpr } of SIZES) 
     }
   } finally { await context.close(); }
 });
+
+/** Every pane keeps its own width at phone sizes, including the Version pane with a full build hash. */
+for (const viewport of [{ width: 393, height: 852 }, { width: 375, height: 667 }]) {
+  test(`no Settings pane scrolls sideways at ${viewport.width}px`, async ({ browser }) => {
+    test.setTimeout(240_000);
+    const context = await browser.newContext({ viewport, hasTouch: true, isMobile: true, reducedMotion: "reduce" });
+    try {
+      const page = await context.newPage();
+      await open(page, "ink");
+      const ids = await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>('[data-view="settings"] .ui-window[data-window-id]'), (node) => node.dataset.windowId!));
+      expect(ids).toContain("s-about-version");
+      expect(ids.length).toBeGreaterThanOrEqual(SECTIONS.length);
+      const targets = SETTINGS_MAP.flatMap((component) => component.groups.map((group) => ({
+        id: `s-${component.id}-${group.id}`, label: `${component.title} › ${group.title}`, path: `${component.id}.${group.id}`,
+      })));
+      for (const id of ids) {
+        const target = targets.find((item) => item.id === id);
+        expect(target, id).toBeDefined();
+        await paletteOpen(page, target!.label, target!.path);
+        const window = page.locator(`[data-window-id="${id}"]`);
+        await expect(window).toBeInViewport();
+        const pane = window.locator(".ui-settings-pane");
+        await expect(pane.first()).toBeVisible();
+        await page.evaluate(() => document.fonts.ready);
+        const panes = await pane.evaluateAll((nodes, windowId) => nodes
+          .filter((node) => node.clientWidth > 0 && ["auto", "scroll"].includes(getComputedStyle(node).overflowX))
+          .map((node) => ({ name: node.getAttribute("aria-label") ?? windowId, client: node.clientWidth, scroll: node.scrollWidth })), id);
+        expect(panes.length, id).toBeGreaterThan(0);
+        for (const sizing of panes) expect.soft(sizing.scroll, sizing.name).toBe(sizing.client);
+      }
+
+      await paletteOpen(page, "About › Version", "about.version");
+      const commit = page.locator('[data-window-id="s-about-version"] .ui-kv-row').filter({ has: page.getByRole("button", { name: "Commit", exact: true }) }).locator(".ui-kv-value");
+      const full = await commit.getAttribute("data-copy");
+      expect(full).toMatch(/^[0-9a-f]{40}$/);
+      await page.evaluate(() => {
+        Object.defineProperty(navigator.clipboard, "writeText", { value: async (text: string) => { document.body.dataset.testCopied = text; } });
+      });
+      await commit.press("Enter");
+      await expect(page.locator("body")).toHaveAttribute("data-test-copied", full!);
+    } finally { await context.close(); }
+  });
+}
