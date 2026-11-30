@@ -1121,9 +1121,9 @@ async fn a_superseded_release_stays_staged_until_its_successor_is_ready() {
 /// Serve the private control socket at `<data>/restart/control.sock` the way the server's restart
 /// control does for update actions (D400): admit a peer only when [`caller_allowed`] says so for a
 /// server running as `server_uid`, read the release header, and answer with `service`. A refused
-/// peer is dropped without an answer, as the restart control drops it. (The server finds `service`
-/// through `release_control::registered`, a process-wide slot that other tests in this binary also
-/// fill, so the test hands it over directly; the microVM proof covers the registered path.)
+/// peer is dropped without an answer, as the restart control drops it. (The server finds its
+/// release through `release_control::registered`; this fixture serves a bare service and hands it
+/// over directly. The governed action tests cover the registered path.)
 ///
 /// [`caller_allowed`]: crate::release_control::caller_allowed
 fn serve_control(

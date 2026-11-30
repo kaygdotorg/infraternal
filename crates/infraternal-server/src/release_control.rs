@@ -85,8 +85,33 @@ pub const MESH_ACTIONS: [&str; 6] = [
     infraternal_plugin_mesh::route_api::REVOKE,
 ];
 
-/// The running server's release service and the data folder it serves.
-static REGISTERED: Mutex<Option<(PathBuf, LocalRelease)>> = Mutex::new(None);
+/// What each served data folder registered. A production process serves one folder, so each list
+/// holds one entry; a later registration for the same folder replaces the earlier one.
+type Registry<T> = Mutex<Vec<(PathBuf, T)>>;
+
+/// Make `value` what answers for the data folder `state`.
+fn put<T>(registry: &Registry<T>, state: &Path, value: T) {
+    let state = state.canonicalize().unwrap_or_else(|_| state.to_owned());
+    let mut entries = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    entries.retain(|(folder, _)| *folder != state);
+    entries.push((state, value));
+}
+
+/// What answers for the data folder `data`; never another folder's.
+fn get<T: Clone>(registry: &Registry<T>, data: &Path) -> Option<T> {
+    let data = data.canonicalize().ok()?;
+    registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(folder, _)| *folder == data)
+        .map(|(_, value)| value.clone())
+}
+
+/// The release service of each served data folder.
+static REGISTERED: Registry<LocalRelease> = Mutex::new(Vec::new());
 
 /// What the control socket needs to run an update action: the server database its authority
 /// check reads and the release service that carries the action out.
@@ -163,16 +188,10 @@ impl SocketHost for LocalOperator {
     }
 }
 
-/// The running server's mesh service, its database and the data folder it serves (see
-/// [`register_mesh`]).
+/// The database and mesh service of each served data folder (see [`register_mesh`]).
 #[cfg(feature = "mesh")]
-static REGISTERED_MESH: Mutex<
-    Option<(
-        PathBuf,
-        SqlitePool,
-        infraternal_plugin_mesh::api::MeshService,
-    )>,
-> = Mutex::new(None);
+static REGISTERED_MESH: Registry<(SqlitePool, infraternal_plugin_mesh::api::MeshService)> =
+    Mutex::new(Vec::new());
 
 /// Remember the mesh service of the server whose database is `pool`, for [`MESH_ACTIONS`].
 ///
@@ -197,29 +216,14 @@ pub async fn register_mesh(
     else {
         return;
     };
-    let state = state.canonicalize().unwrap_or_else(|_| state.to_owned());
-    *REGISTERED_MESH
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((state, pool.clone(), service));
-}
-
-/// The database and mesh service registered for the data folder `data`, if any.
-#[cfg(feature = "mesh")]
-fn registered_mesh(data: &Path) -> Option<(SqlitePool, infraternal_plugin_mesh::api::MeshService)> {
-    let data = data.canonicalize().ok()?;
-    REGISTERED_MESH
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .filter(|(state, _, _)| *state == data)
-        .map(|(_, pool, service)| (pool.clone(), service.clone()))
+    put(&REGISTERED_MESH, state, (pool.clone(), service));
 }
 
 /// Run one mesh control action as the local operator (D400) for the server at `data`: the
 /// publish node actions through the authority check, the route actions on their own local path.
 #[cfg(feature = "mesh")]
 async fn mesh_reply(stream: &UnixStream, data: &Path, action: &str, input: &Value) -> Value {
-    let Some((pool, service)) = registered_mesh(data) else {
+    let Some((pool, service)) = get(&REGISTERED_MESH, data) else {
         return json!({"ok":false,"error":"mesh unavailable"});
     };
     let Ok(operator) = LocalOperator::of(stream, pool) else {
@@ -258,26 +262,16 @@ async fn mesh_reply(stream: &UnixStream, data: &Path, action: &str, input: &Valu
 
 /// Remember `release` as what serves the data folder `state`.
 ///
-/// The release plugin calls this when the server builds it. A process runs one server, so the
-/// latest registration wins; [`registered`] still checks the folder, so a service built for
-/// another folder (in tests) never answers for this one.
+/// The release plugin calls this when the server builds it. [`registered`] answers for exactly
+/// this folder.
 pub fn register(state: &Path, release: LocalRelease) {
-    let state = state.canonicalize().unwrap_or_else(|_| state.to_owned());
-    *REGISTERED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((state, release));
+    put(&REGISTERED, state, release);
 }
 
 /// The service registered for the data folder `data`, if any.
 #[must_use]
 pub fn registered(data: &Path) -> Option<LocalRelease> {
-    let data = data.canonicalize().ok()?;
-    REGISTERED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .filter(|(state, _)| *state == data)
-        .map(|(_, release)| release.clone())
+    get(&REGISTERED, data)
 }
 
 /// Whether the control socket reads a request from this peer at all (D400). The authority check
