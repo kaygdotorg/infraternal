@@ -50,12 +50,12 @@ impl Request {
     async fn resolve(self, auth: &Auth, now: i64) -> Result<Command> {
         let username = self.username();
         if !super::setup::valid_username(username) {
-            return Err(Error::Invalid);
+            return Err(Error::PeopleUsernameInvalid);
         }
         let id = match &self {
             Self::Invite { .. } => {
                 if !super::setup::valid_new_username(username) {
-                    return Err(Error::Invalid);
+                    return Err(Error::PeopleUsernameInvalid);
                 }
                 String::new()
             }
@@ -66,14 +66,20 @@ impl Request {
             .bind(now)
             .fetch_optional(&auth.pool)
             .await?
-            .ok_or(Error::Denied)?,
-            Self::Role { .. } | Self::Remove { .. } => sqlx::query_scalar(
-                "SELECT id FROM users WHERE username=? AND owner=0 AND removed_at IS NULL",
-            )
-            .bind(username)
-            .fetch_optional(&auth.pool)
-            .await?
-            .ok_or(Error::Denied)?,
+            .ok_or(Error::PeopleInviteNotFound)?,
+            Self::Role { .. } | Self::Remove { .. } => {
+                let (id, owner): (String, bool) = sqlx::query_as(
+                    "SELECT id,owner FROM users WHERE username=? AND removed_at IS NULL",
+                )
+                .bind(username)
+                .fetch_optional(&auth.pool)
+                .await?
+                .ok_or(Error::PeoplePersonNotFound)?;
+                if owner {
+                    return Err(Error::PeopleOwnerProtected);
+                }
+                id
+            }
         };
         Ok(match self {
             Self::Invite { username, role } => Command::Invite { username, role },

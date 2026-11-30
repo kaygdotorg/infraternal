@@ -797,7 +797,11 @@ async fn post_json_inner(
         .to_bytes();
     drop(task);
     if status == StatusCode::BAD_REQUEST {
-        return Err(bad_request_failure(&bytes));
+        return Err(if path == "/auth/people-command-start" {
+            people_request_failure(&bytes)
+        } else {
+            bad_request_failure(&bytes)
+        });
     }
     serde_json::from_slice(&bytes).map_err(|_| {
         ActionFailure::new(
@@ -805,6 +809,33 @@ async fn post_json_inner(
             "The server returned an invalid action result.",
         )
     })
+}
+
+/// Explain invalid People input using only fixed codes from the request route.
+fn people_request_failure(body: &[u8]) -> ActionFailure {
+    let Ok(body) = serde_json::from_slice::<Value>(body) else {
+        return status_failure(StatusCode::BAD_REQUEST);
+    };
+    let (exit, message) = match body["code"].as_str() {
+        Some("people_person_not_found") => (
+            Exit::NotFound,
+            "No person has that username. Check the name in `infraternal people list`.",
+        ),
+        Some("people_invite_not_found") => (
+            Exit::NotFound,
+            "No open invite has that username. Check the name in `infraternal people list`.",
+        ),
+        Some("people_owner_protected") => (
+            Exit::NotAllowed,
+            "You cannot change the owner's role or remove the owner.",
+        ),
+        Some("people_username_invalid") => (
+            Exit::Failed,
+            "That username is invalid or reserved by the system. Choose another username.",
+        ),
+        _ => return status_failure(StatusCode::BAD_REQUEST),
+    };
+    ActionFailure::new(exit, message)
 }
 
 /// A 400 names a refused review (D28) by a fixed code; any other 400 stays generic.
@@ -1057,6 +1088,14 @@ mod tests {
         assert_eq!(failure.exit, exit);
         assert_eq!(failure.message, message);
         assert_eq!(failure.exit, Exit::NotAllowed);
+    }
+
+    /// A typo in a People command gets a diagnostic about its target.
+    #[test]
+    fn unknown_people_username_has_a_name_diagnostic() {
+        let failure = super::people_request_failure(br#"{"code":"people_person_not_found"}"#);
+        assert_eq!(failure.exit, Exit::NotFound);
+        assert!(failure.message.starts_with("No person has that username."));
     }
 
     /// Cleanup completing between review and commit gives a host-state refusal.

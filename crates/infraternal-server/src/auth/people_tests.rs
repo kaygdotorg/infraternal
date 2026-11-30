@@ -1444,3 +1444,44 @@ async fn people_cli_browser_approval_reports_taken_name() {
         serde_json::from_slice(&refused.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(refused["code"], "people_username_taken");
 }
+
+/// A valid scoped key with a wrong name reaches a typed input error.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn people_cli_wrong_name_is_not_a_key_failure() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let key = random();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'test-cli','[\"people:write\"]',?,?,?)")
+        .bind(hash(&key)).bind(&f.user).bind(NOW).bind(NOW + DAY).bind(NOW + DAY)
+        .execute(&f.auth.pool).await.unwrap();
+    let commands = crate::auth::people_command::PeopleCommands::default();
+    for (request, expected) in [
+        (
+            json!({"kind":"remove","username":"nobody-here"}),
+            Error::PeoplePersonNotFound,
+        ),
+        (
+            json!({"kind":"cancel","username":"nobody-here"}),
+            Error::PeopleInviteNotFound,
+        ),
+        (
+            json!({"kind":"remove","username":"owner"}),
+            Error::PeopleOwnerProtected,
+        ),
+        (
+            json!({"kind":"invite","username":"root"}),
+            Error::PeopleUsernameInvalid,
+        ),
+    ] {
+        let actual = commands
+            .start(&f.auth, &key, serde_json::from_value(request).unwrap(), NOW)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&actual),
+            std::mem::discriminant(&expected),
+            "{actual}"
+        );
+    }
+}

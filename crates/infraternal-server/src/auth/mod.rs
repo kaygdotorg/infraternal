@@ -130,6 +130,15 @@ pub enum Error {
     /// The inviter chose a malformed or reserved username.
     #[error("username is invalid or reserved")]
     PeopleUsernameInvalid,
+    /// No live account has the requested username.
+    #[error("person not found")]
+    PeoplePersonNotFound,
+    /// No open invite holds the requested username.
+    #[error("invite not found")]
+    PeopleInviteNotFound,
+    /// Ownership is permanent and cannot be changed through People.
+    #[error("cannot change the owner")]
+    PeopleOwnerProtected,
     /// Six accounts and live invite reservations fill the Community server.
     #[error("all six places are taken")]
     PeopleFull,

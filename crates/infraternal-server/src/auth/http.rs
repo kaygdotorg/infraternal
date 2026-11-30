@@ -468,6 +468,21 @@ async fn dispatch(
             ),
         )
             .into_response(),
+        Err(Error::PeoplePersonNotFound) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"person not found","code":"people_person_not_found"})),
+        )
+            .into_response(),
+        Err(Error::PeopleInviteNotFound) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invite not found","code":"people_invite_not_found"})),
+        )
+            .into_response(),
+        Err(Error::PeopleOwnerProtected) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"cannot change the owner","code":"people_owner_protected"})),
+        )
+            .into_response(),
         Err(Error::Conflict) => {
             let mut body = json!({"error":"username already exists"});
             if matches!(action.as_str(), "people-invite" | "people-command-approve") {
