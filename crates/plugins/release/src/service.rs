@@ -43,9 +43,11 @@ pub trait ReleaseLookup: Send + Sync {
 /// The normal lookup accepts an empty object. A Mac install explicitly asks for stricter metadata.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LatestInput {
+pub(crate) struct LatestInput {
     #[serde(default)]
     platform: LatestPlatform,
+    /// Optional socket identifier used to cancel this particular Mac check.
+    pub(crate) request: Option<uuid::Uuid>,
 }
 
 /// Which metadata must be authenticated for this call.
@@ -58,6 +60,12 @@ enum LatestPlatform {
     General,
     /// Require metadata a first-time Mac install can use.
     Macos,
+}
+
+/// Recognize a Mac request without repeating the release input grammar in the worker.
+pub(crate) fn mac_request(input: &[u8]) -> Option<LatestInput> {
+    let parsed: LatestInput = serde_json::from_slice(input).ok()?;
+    matches!(parsed.platform, LatestPlatform::Macos).then_some(parsed)
 }
 
 /// Read the release plugin's switch and channel from the server database, with the
@@ -286,7 +294,10 @@ impl ReleaseService {
             return Err("release unavailable");
         }
         match input.platform {
-            LatestPlatform::General => self.lookup.latest(&channel).await,
+            LatestPlatform::General if input.request.is_none() => {
+                self.lookup.latest(&channel).await
+            }
+            LatestPlatform::General => Err("invalid input"),
             LatestPlatform::Macos => {
                 let result = self.lookup.latest_mac(&channel).await?;
                 if settings(&self.pool).await? != (true, channel) {

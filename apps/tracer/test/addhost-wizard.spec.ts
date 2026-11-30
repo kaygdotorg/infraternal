@@ -198,6 +198,17 @@ for (const channel of ["Edge", "Stable"]) {
   });
 }
 
+test("the Mac card explains why release checks are off without offering Retry", async ({ page }) => {
+  await open(page);
+  await page.route("**/__mock/bootstrap/mac-release", (route) => route.fulfill({ json: { state: "disabled" } }));
+  await openWizard(page);
+  await inWizard(page, "Mac").click();
+  const card = onScreen(page, "mac");
+  await expect(card.getByText("Release checks are off on this server.")).toBeVisible();
+  await expect(card.getByRole("button", { name: "Retry" })).toHaveCount(0);
+  await expect(card.locator("code")).toHaveCount(0);
+});
+
 test("network access: detected, shown by name, and the host lands in Console and the sidebar", async ({ page }) => {
   await open(page);
   await openWizard(page);

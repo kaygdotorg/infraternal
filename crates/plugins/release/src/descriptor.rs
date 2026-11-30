@@ -54,10 +54,27 @@ pub const LATEST: ActionDef = ActionDef {
         "If stable has no release yet the command says so; it never falls back to edge.",
     ],
     input: SchemaRef(
-        r#"{"type":"object","properties":{"platform":{"enum":["macos"]}},"additionalProperties":false}"#,
+        r#"{"type":"object","properties":{"platform":{"enum":["macos"]},"request":{"type":"string","format":"uuid"}},"additionalProperties":false}"#,
     ),
     output: SchemaRef("VerifiedRelease"),
     permission: Permission::One("server.configure"),
+    effect: Effect::Read,
+    target: Target::Global,
+    dry_run: DryRun::Unsupported,
+    opens: None,
+    api_scope: None,
+    fresh_passkey: false,
+};
+/// Cancel a Mac availability check owned by this browser connection.
+pub const LATEST_CANCEL: ActionDef = ActionDef {
+    id: "release.latest.cancel",
+    summary: "Cancel an in-flight Mac release check.",
+    instructions: &["Pass the request ID supplied to the Mac release check on this connection."],
+    input: SchemaRef(
+        r#"{"type":"object","properties":{"request":{"type":"string","format":"uuid"}},"required":["request"],"additionalProperties":false}"#,
+    ),
+    output: SchemaRef(r#"{"type":"object","additionalProperties":false}"#),
+    permission: LATEST.permission,
     effect: Effect::Read,
     target: Target::Global,
     dry_run: DryRun::Unsupported,
@@ -222,6 +239,7 @@ pub const DESCRIPTOR: PluginDescriptor = PluginDescriptor {
         CHANNEL_GET,
         CHANNEL_SET,
         LATEST,
+        LATEST_CANCEL,
         UPDATE_STATUS,
         UPDATE_CHECK,
         UPDATE_APPLY,

@@ -26,6 +26,35 @@ test("the live Mac check requests the Mac release verdict on the product connect
   expect(await createRealProvisioning(() => readMacRelease(link)).macRelease()).toEqual({ channel: "edge", state: "empty" });
 });
 
+test("aborting the live Mac check cancels the matching request on the same socket", async () => {
+  const abort = new AbortController();
+  const replies = Promise.withResolvers<Record<string, unknown>>();
+  const calls: Array<[string, Record<string, unknown>]> = [];
+  const link = { isWelcomed: true, call(action: string, input: Record<string, unknown>) {
+    calls.push([action, input]);
+    return action === "release.latest" ? replies.promise : Promise.resolve({});
+  } };
+  const pending = readMacRelease(link, abort.signal);
+  const request = calls[0]?.[1].request;
+  expect(typeof request).toBe("string");
+  abort.abort();
+  expect(calls).toEqual([
+    ["release.latest", { platform: "macos", request }],
+    ["release.latest.cancel", { request }],
+  ]);
+  replies.resolve({ channel: "edge", state: "empty" });
+  await pending;
+});
+
+test("release unavailable only means disabled if the feature list confirms it", async () => {
+  const link = { isWelcomed: true, async call(action: string) {
+    if (action === "release.latest") throw Object.assign(new Error("refused"), { reason: "release unavailable" });
+    expect(action).toBe("plugins.list");
+    return { plugins: [{ descriptor: { id: "release" }, enabled: false }] };
+  } };
+  expect(await createRealProvisioning(() => readMacRelease(link)).macRelease()).toEqual({ state: "disabled" });
+});
+
 describe("parsing the server's data", () => {
   test("a discovery row keeps only known fields and valid ids", () => {
     expect(parseDiscovered({ id: "o2", address: "10.0.0.2", sources: ["netbird", "nonsense"], reach: "ready", already_added: true, root_available: true, user: "kayg", os: "ubuntu" }))
