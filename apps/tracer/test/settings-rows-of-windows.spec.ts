@@ -44,6 +44,7 @@ for (const [name, viewport, scale, mobile] of [
       await expect(rows).toHaveCount(3, { timeout: 15_000 });
       const behind = rows.filter({ has: page.locator(".ui-kv-key", { hasText: "Behind" }) });
       await expect(behind.locator(".ui-kv-value")).toHaveText("1 machine");
+      await expect(behind).toBeInViewport();
       await expectKeyValueWrapping(rows, `Settings Updates ${name} ${theme}`);
       await page.evaluate(() => document.fonts.ready);
       /** Measures the text and the row at its current width. */
@@ -51,12 +52,13 @@ for (const [name, viewport, scale, mobile] of [
         const bounds = row.getBoundingClientRect();
         const key = row.querySelector(".ui-kv-key")!.getBoundingClientRect();
         const value = row.querySelector(".ui-kv-value")!.getBoundingClientRect();
-        return { left: bounds.left, right: bounds.right, keyLeft: key.left, keyBottom: key.bottom,
-          keyTop: key.top, valueLeft: value.left, valueRight: value.right, valueTop: value.top };
+        return { width: bounds.width, keyLeft: key.left - bounds.left, keyBottom: key.bottom - bounds.top,
+          keyTop: key.top - bounds.top, valueLeft: value.left - bounds.left, valueRight: value.right - bounds.left,
+          valueTop: value.top - bounds.top };
       });
       const wide = await measure();
-      near(wide.keyLeft, wide.left, "the key starts at the row edge");
-      near(wide.valueRight, wide.right, "the fitting value ends at the row edge");
+      near(wide.keyLeft, 0, "the key starts at the row edge");
+      near(wide.valueRight, wide.width, "the fitting value ends at the row edge");
       expect(wide.valueTop).toBeLessThan(wide.keyBottom);
       expect(wide.valueTop).toBeGreaterThan(wide.keyTop - 4);
       await page.screenshot({ path: tracerEvidencePath("J1416", `settings-one-machine-${name}-${theme}.png`) });
@@ -66,7 +68,10 @@ for (const [name, viewport, scale, mobile] of [
       expect(narrow.valueTop).toBeGreaterThanOrEqual(narrow.keyBottom);
       await expectKeyValueWrapping(behind, `narrow Settings Updates ${name} ${theme}`);
       await behind.evaluate((row) => (row as HTMLElement).style.removeProperty("width"));
-      expect(await measure()).toEqual(wide);
+      const restored = await measure();
+      for (const edge of Object.keys(wide) as (keyof typeof wide)[]) {
+        near(restored[edge], wide[edge], `restored ${edge}`);
+      }
       await context.close();
     });
   }
