@@ -132,30 +132,36 @@ impl PeopleRemoval {
              SELECT 1 FROM remote_login_cleanup r WHERE r.host_id=remote_hosts.id AND r.confirmed=0) ORDER BY id",
         )
         .bind(&target).fetch_all(&mut *tx).await?;
-        let mut fences = Vec::with_capacity(owned.len());
-        let mut devices = Vec::new();
+        let mut hosts = Vec::with_capacity(owned.len());
         for raw in &owned {
             let host = Uuid::from_slice(raw).map_err(|_| Error::Denied)?;
-            if retire_host(&mut tx, raw, &target, now).await? {
-                devices.push(host);
-            }
-            fences.push(
-                self.0
-                    .store
-                    .1
-                    .quiesce(host)
-                    .await
-                    .map_err(|_| Error::Denied)?,
-            );
+            let retired = retire_host(&mut tx, raw, &target, now).await?;
+            hosts.push((host, retired));
         }
 
         let service = self.clone();
         let wake = auth.revocations.clone();
-        let machines = owned.len();
+        let machines = hosts.len();
         super::committed::run(Box::pin(async move {
+            // Cancellation leaves the finalizer in charge after the first cut.
+            // If fencing or COMMIT fails, the temporary cuts release on drop.
+            let mut fences = Vec::with_capacity(hosts.len());
+            for &(host, _) in &hosts {
+                fences.push(
+                    service
+                        .0
+                        .store
+                        .1
+                        .quiesce_account_removal(host)
+                        .await
+                        .map_err(|_| Error::Denied)?,
+                );
+            }
             tx.commit().await?;
-            for host in devices {
-                service.0.store.1.tombstoned(host);
+            for (host, retired) in hosts {
+                if retired {
+                    service.0.store.1.tombstoned(host);
+                }
             }
             wake.publish(&user.to_string(), None);
             service.0.store.2.publish();

@@ -735,3 +735,83 @@ async fn review_people_http_errors_have_stable_codes() {
         ]
     );
 }
+
+/// Build a removal service on the fixture's ledger and an isolated local socket.
+#[cfg(feature = "remote")]
+fn review_removal(
+    f: &Fixture,
+) -> (
+    crate::auth::people_removal::PeopleRemoval,
+    crate::enrollment::EnrollmentStore,
+) {
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    let removal = crate::auth::people_removal::PeopleRemoval::new(
+        store.clone(),
+        EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::from_source(None),
+    );
+    (removal, store)
+}
+
+/// Seed a Member with one active host and the exact removal tap from the owner.
+#[cfg(feature = "remote")]
+async fn review_owned_host(f: &Fixture, mode: &str, uid: Option<i64>) -> (String, Uuid) {
+    let person = Uuid::new_v4().to_string();
+    let host = Uuid::new_v4();
+    sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES(?,'member','member',0,'test')")
+        .bind(&person).execute(&f.auth.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,?,?,?,1)",
+    )
+    .bind(host.as_bytes().as_slice())
+    .bind(&person)
+    .bind(mode)
+    .bind(uid)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.remove","id":person}),
+        NOW,
+    )
+    .await;
+    (person, host)
+}
+
+/// A commit refusal keeps the account and its machine available for reconnect.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn review_people_failed_commit_keeps_host_admissible() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let (removal, store) = review_removal(&f);
+    let (person, host) = review_owned_host(&f, "rootless", Some(1000)).await;
+    sqlx::raw_sql("CREATE TABLE test_parent(id INTEGER PRIMARY KEY);
+        CREATE TABLE test_child(id INTEGER REFERENCES test_parent(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER test_refuse_commit AFTER UPDATE OF removed_at ON users
+        BEGIN INSERT INTO test_child VALUES (1); END;")
+        .execute(&f.auth.pool).await.unwrap();
+    assert!(
+        removal
+            .remove(&f.auth, &f.session, person.clone(), NOW)
+            .await
+            .is_err()
+    );
+    assert!(
+        !*store
+            .1
+            .register(host, 1000)
+            .unwrap()
+            .cut_receiver()
+            .borrow()
+    );
+    let removed: bool = sqlx::query_scalar("SELECT removed_at IS NOT NULL FROM users WHERE id=?")
+        .bind(person)
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(!removed);
+}
