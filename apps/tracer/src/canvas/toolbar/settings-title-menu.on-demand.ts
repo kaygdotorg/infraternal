@@ -5,7 +5,9 @@ import type { AnchoredPopover, PopoverSource } from "../../../../../packages/ui/
 import type { Ctx, WinRec } from "../context";
 import { ICON } from "../views/icons";
 
+/** Tracks the open menu for each title so a second press closes it. */
 const menus = new WeakMap<HTMLElement, AnchoredPopover>();
+/** Points from a Settings group back to its parent. */
 const BACK = '<path d="m15 6-6 6 6 6"/>';
 
 /** Lists sibling windows on the title. All Settings opens the list of component rows in the same place. */

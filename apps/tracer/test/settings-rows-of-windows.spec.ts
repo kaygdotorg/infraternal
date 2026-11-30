@@ -81,6 +81,7 @@ for (const [name, viewport, scale, mobile] of [
   }
 }
 
+/** Opens the historical breadcrumb reference for the comparison checks in this spec. */
 async function open(page: Page, extra = ""): Promise<void> {
   await page.goto(`${URL}&legacy-crumbs=1${extra.includes("&at=") ? extra : `&at=appearance${extra}`}`);
   await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });

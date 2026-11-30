@@ -2,6 +2,7 @@
 /** Measures the Settings window title and the parent navigation that replaces the top breadcrumb. */
 import { expect, test, type Locator } from "playwright/test";
 
+/** Identifies the Themes window in the shared Settings fixture. */
 const themeWindow = '[data-window-id="s-appearance-themes"]';
 
 /** Reads real baselines and the heading font's capital ink rather than aligning text boxes. */
