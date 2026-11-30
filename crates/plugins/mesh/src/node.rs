@@ -955,6 +955,7 @@ impl Node {
                 store.discard_rotation_state()?;
                 store.remove_private_key()?;
             }
+            store.clear_publish_assignment()?;
             store.reset_enrolment_state(state.enabled)?;
         }
         store.record_enrolment(path, machine, enrolment)
@@ -4350,6 +4351,7 @@ impl Retirement {
         // both after the engine is gone; uninstall must not leave a completed marker that can
         // recreate the key (#260 J143 P3-3, #367).
         if let Some(store) = &self.store {
+            store.clear_publish_assignment()?;
             store.discard_rotation_state()?;
             store.remove_private_key()?;
         }
