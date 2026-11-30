@@ -17,7 +17,8 @@ set -euo pipefail
 
 usage() {
     cat >&2 <<'EOF'
-usage: scripts/release/macos-signed ABSOLUTE_OUTPUT_DIRECTORY --asc-dir ABSOLUTE_ASC_DIR
+usage: scripts/release/macos-signed ABSOLUTE_OUTPUT_DIRECTORY --asc-dir ABSOLUTE_ASC_DIR [--app-dmg]
+  --app-dmg also builds Infraternal.app and its disk image.
   Reads {"p12_b64": "...", "p12_pass": "..."} from stdin into a temporary
   dedicated signing keychain, runs scripts/macos-release, and deletes the
   temporary keychain on exit.
@@ -25,7 +26,9 @@ EOF
     exit 2
 }
 
-[[ $# -eq 3 && "$1" = /* && "$1" != "/" && "$2" = "--asc-dir" && "$3" = /* ]] || usage
+[[ ( $# -eq 3 || ( $# -eq 4 && "${4:-}" = "--app-dmg" ) ) \
+    && "$1" = /* && "$1" != "/" && "$2" = "--asc-dir" && "$3" = /* ]] || usage
+extra=("${@:4}")
 output="${1%/}"
 asc_dir="${3%/}"
 [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 ]] || {
@@ -148,7 +151,8 @@ PY
     --keychain "$kc_path" \
     --keychain-password-file "$kc_pass_file" \
     --delete-keychain \
-    --asc-dir "$asc_dir"
+    --asc-dir "$asc_dir" \
+    ${extra[@]+"${extra[@]}"}
 
 if [[ -e "$kc_path" ]]; then
     printf 'temporary signing keychain was not deleted: %s\n' "$kc_path" >&2

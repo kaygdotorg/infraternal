@@ -1,6 +1,9 @@
 //! Defines the process entry point and dispatches metadata-registered actions.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+/// What the macOS app is told about this Mac's mesh (#580).
+#[cfg(any(test, all(machine_up, target_os = "macos")))]
+mod app_report;
 mod cli;
 #[cfg(all(feature = "plugin-agent", target_os = "linux"))]
 mod component_cli;
@@ -245,6 +248,11 @@ fn run_invocation() -> ExitCode {
     }
     #[cfg(machine_up)]
     if let Some(result) = uninstall::elevated_if_requested() {
+        return result;
+    }
+    // The macOS app's own entries (D238, #580): one JSON event per line, no terminal.
+    #[cfg(all(machine_up, target_os = "macos"))]
+    if let Some(result) = up::macos_user::app::run_if_requested() {
         return result;
     }
     // A person removing their own macOS user-mode install (#146); root mode is handled below.
