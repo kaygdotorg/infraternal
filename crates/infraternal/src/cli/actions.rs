@@ -148,6 +148,8 @@ fn cli_plugin() -> PluginDefinition {
     let mut plugin = plugin;
     #[cfg(all(feature = "remote", feature = "plugin-server"))]
     plugin.actions.extend(hosted_server_actions());
+    #[cfg(all(feature = "remote", feature = "release"))]
+    plugin.actions.push(mcp_action());
     #[cfg(machine_up)]
     {
         plugin.actions.push(up_action());
@@ -175,6 +177,7 @@ fn cli_plugin() -> PluginDefinition {
     plugin
 }
 
+/// `infraternal sign-in`: approve a key for this device with a passkey.
 fn sign_in_action() -> ActionDefinition {
     let data = JsonSchema::object(
         [
@@ -244,6 +247,35 @@ fn sign_in_action() -> ActionDefinition {
     .with_example(
         "sign-in https://infra.example.org",
         "Authorize this CLI device.",
+    )
+}
+
+/// `infraternal mcp`: the MCP server over the action registry (D318, #686).
+#[cfg(all(feature = "remote", feature = "release"))]
+fn mcp_action() -> ActionDefinition {
+    ActionDefinition::new(
+        ["mcp"],
+        "Offer infraternal's actions to an AI tool as an MCP server.",
+        "Use this as the command an AI tool starts to manage a signed-in server.",
+        [
+            "Sign in first: infraternal sign-in <server> --scope settings:write --scope mesh:write; leave out the scopes the tool should not have.",
+            "Set the AI tool to start infraternal mcp as its MCP server over standard input and output. Add --server when this machine is signed in to more than one.",
+            "Each tool is one action: the server's updates and the publish node assignment. The server checks the key and records every call.",
+            "Inside its approved scopes a key needs no passkey tap; a missing scope is named in the tool's answer.",
+        ],
+        JsonSchema::empty_object(),
+        JsonSchema::command_result(),
+        ActionContract::new(
+            ActionTarget::Global,
+            ActionEffect::Write,
+            "cli.mcp",
+            DryRun::Unsupported,
+        ),
+    )
+    .with_cli_handler(CliHandler::Mcp)
+    .with_example(
+        "mcp --server https://infra.example.org",
+        "Serve one signed-in server's actions to an AI tool.",
     )
 }
 

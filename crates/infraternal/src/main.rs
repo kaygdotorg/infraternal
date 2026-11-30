@@ -14,6 +14,9 @@ mod embedded_cli;
 mod governed_channel;
 #[cfg(feature = "remote")]
 mod host_remove;
+/// `infraternal mcp`: the MCP server over the action registry (D318, #686).
+#[cfg(all(feature = "remote", feature = "release"))]
+mod mcp;
 #[cfg(feature = "release")]
 mod release_cli;
 /// `infraternal server update adopt`: move an existing server onto the boot pointer (#211 S6).
@@ -438,6 +441,16 @@ fn dispatch_action(
         }
         CliHandler::Skill => run_skill(registry, matches, json_output),
         CliHandler::SignIn => run_sign_in(action, matches, json_output),
+        CliHandler::Mcp => {
+            #[cfg(all(feature = "remote", feature = "release"))]
+            {
+                mcp::run(matches)
+            }
+            #[cfg(not(all(feature = "remote", feature = "release")))]
+            {
+                run_unavailable(action, json_output)
+            }
+        }
         CliHandler::Uninstall => {
             #[cfg(machine_up)]
             {
