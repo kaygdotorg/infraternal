@@ -6,20 +6,30 @@
 
 These items are decided and no longer open:
 
-1. **Purpose A leads.** MicroVMs are the user's own sandboxes for running
-   services or AI agents on self-hosted machines (keeps [D2](../../DECISIONS.md)).
-2. **Simple UI for the full lifecycle.** The UI makes it simple to create a
-   machine, start it, open its console, move it to another host, stop it, and
-   remove it. The app calls the area **Virtual Machines** in the sidebar,
-   section pill and palette. This refines the name in [D178](../../DECISIONS.md).
-   The CLI stays `infraternal vm`.
-3. **No fixed count limit.** Replace the round-1 "10 running, 2 booting" cap
-   with **resource-based admission**. A host refuses a new start only when it
-   lacks the free memory or disk space the VM asks for (above a host safety
-   reserve), and shows a plain message stating what is short. Owners may also
-   set an optional per-host quota.
-4. **Outbound access by default.** A new VM uses outbound-only networking.
-   The user can request mesh enrollment.
+1. **Purpose.** A Virtual Machine can run a long-lived production service.
+   The same lifecycle supports development and AI workloads on an enrolled
+   host. Hosts and VMs stay self-hosted under D2.
+2. **Name.** The app calls the area **Virtual Machines** in the sidebar,
+   section pill, headings and palette. This refines the name in
+   [D178](../../DECISIONS.md). The CLI stays `infraternal vm`.
+3. **Linux engine.** Use Cloud Hypervisor on Linux hosts. The owner chose it
+   for the low boot time and memory, fast snapshots and upstream migration
+   support. The 96 MiB fixture reached shell in 369 ms and used 99.7 MiB idle
+   PSS for one VM. Capture and restore took 44 and 32 ms. The migration
+   receipt below covers one host only.
+4. **First move.** Stop the machine, copy its disk over the mesh and start it
+   on the destination. Show the path and estimated time. Keep the source disk
+   until the destination passes its start check. After a failed move, the
+   machine runs on the old host.
+5. **Mesh enrollment.** New machine has a checked **Join the mesh** option
+   during installation. Clear it to keep the VM off the mesh. For a joined
+   VM, show its mesh name and address on the Running screen.
+6. **Admission.** Check available memory and disk above the host reserve.
+   Give the person a reason when the host cannot start the VM. There is no
+   fixed VM count cap.
+
+[Owner decisions · D412](../../DECISIONS.md) ·
+[Decision record on #673](https://git.kayg.org/kayg/infraternal/issues/673)
 
 ### Corrections after checking the sources
 
@@ -113,12 +123,11 @@ guest's measured state. Shared I/O memory still needs care.
 [Intel TDX](https://www.intel.com/content/www/us/en/support/articles/000091103/processors.html) ·
 [Arm Realm memory](https://support.arm.com/documentation/den0127/300/Realm-management/Realm-memory-management)
 
-- **What they add for purpose A:** Almost nothing on your own machine. In
-  purpose A, you trust your host and want to stop an untrusted guest (or AI
-  agent) from escaping to the host. Standard KVM + a minimal Rust VMM + seccomp
-  provides that guest-to-host boundary. Confidential VMs protect the opposite
-  direction (guest from a compromised host or cloud provider). They matter later
-  if a user runs secrets on a rented host or if a hosted offer is ever approved.
+- **Why they are outside slice 1.** For the first slice, the operator trusts
+  the host. KVM, a small VMM and process isolation form the guest boundary.
+  A confidential VM addresses a different threat, where the operator also
+  needs to protect guest data from the host. A production VM can still need
+  this later. The platform sources above describe the trust models.
 - **Hardware required**
   - **AMD SEV-SNP.** A supported EPYC platform from 3rd Gen (Milan) onward,
     with SNP firmware and host and guest kernel support.
@@ -217,9 +226,9 @@ They sit at **two different layers**:
   Proxmox node, it discovers Proxmox's VMs and containers automatically and
   opens VM consoles over VNC. We do not replace Proxmox for people who already
   run it.
-- **Managed VMs in infraternal (this grill):** For ordinary Linux hosts that do
+- **Virtual Machines in infraternal.** For ordinary Linux hosts that do
   not run Proxmox, infraternal itself provides the simple management layer (the
-  VMs UI, CLI, admission checks, disk lifecycle and mesh moves) on top of a
+  Virtual Machines UI, CLI, admission checks, disk lifecycle and mesh moves) on top of a
   lightweight VMM like Cloud Hypervisor.
 
 ---
@@ -287,12 +296,12 @@ the run. [Raw migration rows](https://git.kayg.org/attachments/98e96060-bdcb-481
 
 ---
 
-## 4. Recommendation (foundational choice — owner decides)
+## 4. Linux engine decision
 
-The hypervisor is a foundational choice. Here is our recommendation based on
-both rounds of measurements:
+The owner chose Cloud Hypervisor for Linux on 2026-11-30. Both measurement
+rounds informed the choice.
 
-- **Primary Linux VMM (recommended): Cloud Hypervisor.**
+- **Chosen Linux VMM.**
   - Matches Firecracker on boot speed (369 ms vs 348 ms) and idle memory
     (99.7 MiB vs 96.7 MiB at 1 VM; 952 vs 945 MiB at 10 VMs).
   - Lower p50 from the 50-boot ramp (372 vs 1,250 ms) and lower snapshot
@@ -332,41 +341,41 @@ plain ASCII without colour. Review that mode with `vm-state=cli&no-color=1`.
 
 ```text
 $ infraternal vm new --image debian-13 --size medium --host build-01
-… Creating agent-sandbox on build-01 (4 vCPU, 8 GiB RAM, 40 GiB disk)
-✓ Started agent-sandbox on build-01 in 0.4 s
+… Creating app-server on build-01 (4 vCPU, 8 GiB RAM, 40 GiB disk)
+✓ Started app-server on build-01 in 0.4 s
 
   ID      vm_01j9x4m2k8
   HOST    build-01
   IMAGE   debian-13 (sha256:8f3a…91c2)
-  NETWORK outbound-only
+  MESH    team-mesh (100.64.12.4)
 
-→ infraternal vm console agent-sandbox
-→ infraternal vm move agent-sandbox --to nix-cache
+→ infraternal vm console app-server
+→ infraternal vm move app-server --to nix-cache
 
 $ infraternal vm list
 ┌───────────────┬───────────┬───────────┬────────────┬──────────────┐
 │ NAME          │ HOST      │ STATE     │ MEMORY     │ DISK         │
 ├───────────────┼───────────┼───────────┼────────────┼──────────────┤
-│ agent-sandbox │ build-01  │ ● Running │ 1.4 / 8 GiB│ 4.2 / 40 GiB │
+│ app-server    │ build-01  │ ● Running │ 1.4 / 8 GiB│ 4.2 / 40 GiB │
 │ api-staging   │ nix-cache │ ● Running │ 0.8 / 2 GiB│ 2.1 / 20 GiB │
 │ scratch-test  │ build-01  │ ● Stopped │ 0 / 2 GiB  │ 1.6 / 20 GiB │
 └───────────────┴───────────┴───────────┴────────────┴──────────────┘
 
-→ infraternal vm console agent-sandbox
+→ infraternal vm console app-server
 → infraternal vm new
 
-$ infraternal vm move agent-sandbox --to nix-cache
-… Moving agent-sandbox from build-01 to nix-cache (direct mesh, ~18 s)
+$ infraternal vm move app-server --to nix-cache
+… Moving app-server from build-01 to nix-cache (direct mesh, ~18 s)
   Stopping guest… done (0.8 s)
   Copying 4.2 GiB allocated blocks… 100% (2.4 Gbit/s)
   Starting on nix-cache… done (0.4 s)
-✓ Moved agent-sandbox to nix-cache
+✓ Moved app-server to nix-cache
 
-→ infraternal vm console agent-sandbox
+→ infraternal vm console app-server
 
-$ infraternal vm move agent-sandbox --to edge-arm
-… Moving agent-sandbox from nix-cache to edge-arm (relayed mesh, ~95 s)
-✗ Failed to move agent-sandbox. Still running on nix-cache.
+$ infraternal vm move app-server --to edge-arm
+… Moving app-server from nix-cache to edge-arm (relayed mesh, ~95 s)
+✗ Failed to move app-server. Still running on nix-cache.
 
 $ infraternal vm new --image debian-13 --size large --host edge-arm
 ✗ Could not start vm on edge-arm: needs 16 GiB memory, only 8.2 GiB available to VMs (2 GiB reserved for the host).
@@ -379,15 +388,7 @@ $ infraternal vm new --image debian-13 --size large --host edge-arm
 
 ## 6. Open questions for the owner
 
-1. **Hypervisor choice (foundational):** Approve **Cloud Hypervisor** as the
-   Linux VMM? *(Recommended: Cloud Hypervisor; alternative: Firecracker.)*
-2. **macOS hosts in slice 1:** Start with Linux hosts only, or include macOS
-   hosts via Apple Virtualization.framework in slice 1? *(Recommended: Linux
-   hosts in slice 1, Apple Virtualization.framework in slice 2.)*
-3. **Move method in slice 1:** Ship **cold move** (stop, sparse zstd copy over
-   mesh, start — works on every host with local disks) in slice 1, and add
-   Cloud Hypervisor live migration later when shared storage is present?
-   *(Recommended: yes, cold move first.)*
-4. **Mockup approval:** Review the clickable Virtual Machines states (desktop and
-   phone, Ink and Paper) and approve or request changes before any product code
-   starts.
+1. **Mac hosts.** Choose a Mac engine and release slice after the Apple silicon
+   review. Linux can ship independently.
+2. **Mockup approval.** Review the clickable Virtual Machines states on
+   desktop and phone in Ink and Paper. The CLI preview is already approved.

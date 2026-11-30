@@ -5410,3 +5410,27 @@ access (#341 B19).
        knows the process. The user can select a port from the list or
        enter one directly.
        [Publish grill](docs/design/publish-grill.md#e6-where-does-publish-fit)
+
+412. **Virtual Machines use Cloud Hypervisor on Linux and join the mesh by
+     default (owner, 2026-11-30, #673, refines D178 and extends D34):**
+     - **Scope and name.** Use Virtual Machines in the app and docs. Keep
+       `infraternal vm` for the CLI. A machine can run a long-lived
+       production service, a development workload or an AI workload.
+     - **Linux engine.** Use Cloud Hypervisor. In the 96 MiB fixture it reached
+       a shell in 369 ms, used 99.7 MiB idle PSS for one VM and captured and
+       restored state in 44 and 32 ms. At 50 boots the p50 was 372 ms.
+       Its live migration API gives a future option. The 39.51 ms result was
+       plain TCP loopback between two processes on one host with one shared
+       local disk file. Cross-host latency and guest pause remain unmeasured.
+       Version 55.0 removed TDX pending a new implementation.
+     - **Move.** Start with cold moves. Stop the guest, copy the disk over the
+       mesh, then start it on the destination. Show the direct or relayed path
+       and estimated time. Keep the old disk through the destination start
+       check and run the VM on the old host if the move fails.
+     - **Mesh.** In New machine, check Join the mesh by default. A person can
+       clear it during setup. Show the mesh name and address on a joined
+       machine's Running screen.
+     - **Host limits.** Refuse a start by default only if free memory or disk
+       falls short of the request after the host reserve. The Mac engine and
+       slice are open.
+       [Virtual Machines grill](docs/design/microvm-grill.md)
