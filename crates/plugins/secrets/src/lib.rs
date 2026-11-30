@@ -12,6 +12,8 @@
 pub mod auth;
 /// Opaque vault IDs, AES-256-GCM encrypted file envelopes, and client download verification.
 pub mod envelope;
+/// KDBX 4.1 vault encoding, item version history, external-change markers, and one-click restore.
+pub mod kdbx;
 /// Static plugin descriptor, node-role agent implementation, and CLI action metadata.
 pub mod plugin;
 /// Ciphertext-only persistent storage for explicit Secrets nodes, with conditional writes and backup/restore.
