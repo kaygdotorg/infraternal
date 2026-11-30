@@ -126,6 +126,9 @@ impl PeopleRemoval {
             now,
         )
         .await?;
+        let retirement = auth
+            .retire_people_ca(&mut tx, &actor, &target, command.is_some(), now)
+            .await?;
         erase_credentials(&mut tx, &target).await?;
         let owned: Vec<Vec<u8>> = sqlx::query_scalar(
             "SELECT id FROM remote_hosts WHERE owner_id=? AND revoked_at IS NULL AND NOT EXISTS( \
@@ -168,6 +171,9 @@ impl PeopleRemoval {
             service.0.changed.notify_one();
             drop(fences);
             service.0.store.publish_revoked_authority().await;
+            if let Some(retirement) = retirement {
+                retirement.finish(&target).await;
+            }
             Ok(())
         }))
         .await?;
@@ -244,7 +250,6 @@ async fn erase_credentials(
         "DELETE FROM recovery WHERE user_id=?",
         "DELETE FROM approvals WHERE user_id=?",
         "DELETE FROM api_keys WHERE user_id=?",
-        "DELETE FROM ca_administrators WHERE user_id=?",
         "DELETE FROM mesh_user_roles WHERE user_id=?",
         "DELETE FROM login_rules WHERE subject=?",
         "DELETE FROM mesh_ssh_certificates WHERE person=?",

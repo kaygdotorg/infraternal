@@ -679,6 +679,107 @@ async fn role_grant_is_pending_and_revoke_removes_old_copy_without_restoring_old
     assert_eq!(generation, 3);
     assert!(f.source.load().is_ok());
 }
+
+/// Demotion retires the grant without leaving a usable encrypted copy.
+#[tokio::test]
+async fn people_ca_revocation_on_demotion() {
+    assert_people_ca_revocation(false).await;
+}
+
+/// Removal retires the grant and preserves its generation as a tombstone.
+#[tokio::test]
+async fn people_ca_revocation_on_removal() {
+    assert_people_ca_revocation(true).await;
+}
+
+/// Exercise both People actions against the retained issuer and encrypted copy store.
+async fn assert_people_ca_revocation(remove: bool) {
+    let mut f = unlock_fixture().await;
+    let ceremony = f.administration.start(&f.auth.session, NOW).await.unwrap();
+    let proof = f.auth.software.login(&ceremony, ORIGIN, true);
+    f.administration
+        .finish(
+            &f.auth.session,
+            str_field(&ceremony, "ceremony"),
+            proof,
+            Zeroizing::new([7; 32]),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let auth = &f.auth.auth;
+    let config =
+        crate::ca_administration::CaAdministrationConfig::new(f.source.clone(), f.root.clone());
+    let _authority = config.with_auth(auth.clone(), auth.pool.clone()).unwrap();
+    let copies = CaCopies::new(&f.root).unwrap();
+    let material = f.source.load().unwrap();
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let removal = super::super::people_removal::PeopleRemoval::new(
+        crate::enrollment::EnrollmentStore::new(auth.pool.clone()),
+        EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::from_source(None),
+    );
+    let id = Uuid::new_v4().to_string();
+    let name = "recipient";
+    sqlx::query("INSERT INTO users(id,name,owner,admin,recovery_hash,username,display_name) VALUES(?,?,0,1,'fixture',?,?)")
+        .bind(&id).bind(name).bind(name).bind(name).execute(&auth.pool).await.unwrap();
+    sqlx::query("INSERT INTO ca_administrators(user_id,generation,active) VALUES(?,1,1)")
+        .bind(&id)
+        .execute(&auth.pool)
+        .await
+        .unwrap();
+    let wrapped = WrappedCa::seal(&material, &id, 1, &[4; 32], &[8; 32]).unwrap();
+    copies.publish(&id, 1, &wrapped).unwrap();
+
+    if remove {
+        bind_tap(
+            auth,
+            &f.auth.session,
+            json!({"kind":"people.remove","id":id}),
+            NOW,
+        )
+        .await;
+        removal
+            .remove(auth, &f.auth.session, id.clone(), NOW)
+            .await
+            .unwrap();
+    } else {
+        bind_tap(
+            auth,
+            &f.auth.session,
+            json!({"kind":"people.role","id":id,"role":"member"}),
+            NOW,
+        )
+        .await;
+        auth.set_person_role(
+            &f.auth.session,
+            id.clone(),
+            super::super::people::Role::Member,
+            NOW,
+        )
+        .await
+        .unwrap();
+    }
+    let membership: Option<(i64, bool)> =
+        sqlx::query_as("SELECT generation,active FROM ca_administrators WHERE user_id=?")
+            .bind(&id)
+            .fetch_optional(&auth.pool)
+            .await
+            .unwrap();
+    assert_eq!(membership, Some((2, false)));
+    assert!(copies.read(&id, 1).is_err());
+    assert!(copies.read(&f.auth.user, 1).is_ok());
+    let audited: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM mesh_audit WHERE user_id=? AND resource=? AND action='people.ca.revoked')",
+    )
+    .bind(&f.auth.user)
+    .bind(&id)
+    .fetch_one(&auth.pool)
+    .await
+    .unwrap();
+    assert!(audited);
+}
+
 #[tokio::test]
 async fn role_changes_require_fresh_purpose_bound_proofs_and_recheck_owner_permission() {
     let mut f = unlock_fixture().await;

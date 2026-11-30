@@ -23,6 +23,7 @@ pub(crate) use devices::check_join_machine_sample;
 mod http;
 /// Community invitations and administrator actions.
 mod people;
+mod people_ca;
 /// Passkey approval and receipt delivery for CLI People requests.
 #[cfg(feature = "remote")]
 mod people_command;
@@ -242,6 +243,10 @@ pub struct Auth {
     recovery_changes: Arc<account_events::AccountEvents>,
     recovery_clock: Arc<recovery::Clock>,
     revocations: Arc<account_events::AccountEvents>,
+    /// The CA router owns the authority. Auth clones must not keep that router alive.
+    #[cfg(feature = "remote")]
+    pub(crate) ca_administration:
+        Arc<std::sync::OnceLock<std::sync::Weak<crate::ca_administration::CaAdministration>>>,
     setup_consumed: Arc<watch::Sender<()>>,
     #[cfg(test)]
     recovery_pause: Arc<Mutex<Option<Arc<RecoveryPause>>>>,
@@ -344,6 +349,8 @@ impl Auth {
             recovery_changes: Arc::default(),
             recovery_clock,
             revocations: Arc::default(),
+            #[cfg(feature = "remote")]
+            ca_administration: Arc::default(),
             setup_consumed: Arc::new(setup_consumed),
             #[cfg(test)]
             recovery_pause: Arc::default(),

@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, Semaphore};
 use zeroize::Zeroizing;
 
 mod bootstrap;
+mod retirement;
 mod roles;
 
 /// Startup carries public trust and private encrypted-copy storage into runtime
@@ -70,7 +71,9 @@ impl CaAdministrationConfig {
                 self.source.clone(),
             ))
         });
-        Ok(Arc::new(authority))
+        let authority = Arc::new(authority);
+        authority.attach_people_retirement()?;
+        Ok(authority)
     }
     /// Create one runtime authority using its actual migrated auth/database state.
     /// # Errors
@@ -81,12 +84,14 @@ impl CaAdministrationConfig {
         pool: SqlitePool,
     ) -> Result<Arc<CaAdministration>, CaError> {
         let copies = Arc::new(CaCopies::new(&self.directory)?);
-        Ok(Arc::new(CaAdministration::new(
+        let authority = Arc::new(CaAdministration::new(
             auth,
             pool,
             self.source.clone(),
             copies,
-        )))
+        ));
+        authority.attach_people_retirement()?;
+        Ok(authority)
     }
 }
 
@@ -113,6 +118,8 @@ pub struct CaAdministration {
     copies: Arc<CaCopies>,
     pending: Mutex<HashMap<String, PendingUnlock>>,
     crypto: Arc<Semaphore>,
+    /// Wake the retry worker when an encrypted file could not be unlinked.
+    retirements: Arc<tokio::sync::Notify>,
     pub(crate) bootstrap: Option<Arc<crate::ca_bootstrap::BootstrapRuntime>>,
 }
 impl CaAdministration {
@@ -126,6 +133,7 @@ impl CaAdministration {
             copies: self.copies.clone(),
             pending: Mutex::default(),
             crypto: self.crypto.clone(),
+            retirements: self.retirements.clone(),
             bootstrap: self.bootstrap.clone(),
         }
     }
@@ -200,6 +208,7 @@ impl CaAdministration {
             copies,
             pending: Mutex::new(HashMap::new()),
             crypto: Arc::new(Semaphore::new(8)),
+            retirements: Arc::default(),
             bootstrap: None,
         }
     }

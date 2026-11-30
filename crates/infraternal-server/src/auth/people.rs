@@ -170,6 +170,12 @@ impl Auth {
         if updated != 1 {
             return Err(Error::Denied);
         }
+        let retirement = if role.admin() {
+            None
+        } else {
+            self.retire_people_ca(&mut tx, &actor, &id, command.is_some(), now)
+                .await?
+        };
         audit_people(
             &mut tx,
             &actor,
@@ -180,6 +186,17 @@ impl Auth {
             now,
         )
         .await?;
+        #[cfg(feature = "remote")]
+        if let Some(retirement) = retirement {
+            return super::committed::run(Box::pin(async move {
+                tx.commit().await?;
+                retirement.finish(&id).await;
+                Ok(())
+            }))
+            .await;
+        }
+        #[cfg(not(feature = "remote"))]
+        let _ = retirement;
         tx.commit().await?;
         Ok(())
     }
