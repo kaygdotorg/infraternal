@@ -934,3 +934,251 @@ async fn review_people_tombstoned_admin_authority_is_refused() {
     assert!(matches!(list, Err(Error::Denied)));
     assert!(matches!(change, Err(Error::Denied)));
 }
+
+/// A Member cannot spend People authority, and promotion still protects the Owner and self.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn review_people_member_and_protected_account_refusals() {
+    use crate::auth::people_command::{PeopleCommands, Request};
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let (removal, _) = review_removal(&f);
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"asha","role":"member"}),
+        NOW,
+    )
+    .await;
+    let invite = serde_json::to_value(
+        f.auth
+            .create_people_invite(&f.session, "asha", Role::Member, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let join = f
+        .auth
+        .people_invite_start(invite_secret(&invite), None, NOW)
+        .await
+        .unwrap();
+    let member = enroll_member(&f.auth, &join).await.unwrap();
+    let id = str_field(&join, "user_id");
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"ravi","role":"member"}),
+        NOW,
+    )
+    .await;
+    let other = serde_json::to_value(
+        f.auth
+            .create_people_invite(&f.session, "ravi", Role::Member, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let other = str_field(&other, "id");
+
+    bind_tap(
+        &f.auth,
+        &member,
+        json!({"kind":"people.invite","username":"nina","role":"member"}),
+        NOW,
+    )
+    .await;
+    assert!(matches!(
+        f.auth
+            .create_people_invite(&member, "nina", Role::Member, NOW)
+            .await,
+        Err(Error::Denied)
+    ));
+    bind_tap(
+        &f.auth,
+        &member,
+        json!({"kind":"people.role","id":id,"role":"admin"}),
+        NOW,
+    )
+    .await;
+    assert!(matches!(
+        f.auth
+            .set_person_role(&member, id.to_owned(), Role::Admin, NOW)
+            .await,
+        Err(Error::Denied)
+    ));
+    bind_tap(
+        &f.auth,
+        &member,
+        json!({"kind":"people.invite.cancel","id":other}),
+        NOW,
+    )
+    .await;
+    assert!(matches!(
+        f.auth
+            .cancel_people_invite(&member, other.to_owned(), NOW)
+            .await,
+        Err(Error::Denied)
+    ));
+    bind_tap(
+        &f.auth,
+        &member,
+        json!({"kind":"people.remove","id":f.user}),
+        NOW,
+    )
+    .await;
+    assert!(matches!(
+        removal.remove(&f.auth, &member, f.user.clone(), NOW).await,
+        Err(Error::Denied)
+    ));
+
+    let key = random();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'test-cli','[\"people:write\"]',?,?,?)")
+        .bind(hash(&key)).bind(id).bind(NOW).bind(NOW+DAY).bind(NOW+DAY).execute(&f.auth.pool).await.unwrap();
+    assert!(matches!(
+        PeopleCommands::default()
+            .start(
+                &f.auth,
+                &key,
+                Request::Invite {
+                    username: "nina".to_owned(),
+                    role: Role::Member
+                },
+                NOW
+            )
+            .await,
+        Err(Error::Denied)
+    ));
+
+    sqlx::query("UPDATE users SET admin=1 WHERE id=?")
+        .bind(id)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    for protected in [&f.user[..], id] {
+        bind_tap(
+            &f.auth,
+            &member,
+            json!({"kind":"people.remove","id":protected}),
+            NOW,
+        )
+        .await;
+        assert!(matches!(
+            removal
+                .remove(&f.auth, &member, protected.to_owned(), NOW)
+                .await,
+            Err(Error::Denied)
+        ));
+    }
+}
+
+/// Concurrent creation and registration keep the last reserved place exclusive.
+#[tokio::test]
+async fn review_people_last_seat_is_exclusive() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    for username in ["asha", "ravi", "nina", "lea"] {
+        bind_tap(
+            &f.auth,
+            &f.session,
+            json!({"kind":"people.invite","username":username,"role":"member"}),
+            NOW,
+        )
+        .await;
+        f.auth
+            .create_people_invite(&f.session, username, Role::Member, NOW)
+            .await
+            .unwrap();
+    }
+    let second = random();
+    let mut tx = f.auth.pool.begin().await.unwrap();
+    insert_session(&mut tx, &second, &f.user, "Second browser", NOW, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"people.invite","username":"sam","role":"member"}),
+        NOW,
+    )
+    .await;
+    bind_tap(
+        &f.auth,
+        &second,
+        json!({"kind":"people.invite","username":"pat","role":"member"}),
+        NOW,
+    )
+    .await;
+    let (first, second) = tokio::join!(
+        f.auth
+            .create_people_invite(&f.session, "sam", Role::Member, NOW),
+        f.auth
+            .create_people_invite(&second, "pat", Role::Member, NOW),
+    );
+    let invite = match (first, second) {
+        (Ok(invite), Err(Error::PeopleFull)) | (Err(Error::PeopleFull), Ok(invite)) => {
+            serde_json::to_value(invite).unwrap()
+        }
+        _ => panic!("only one new invite can claim the last place"),
+    };
+    let token = invite_secret(&invite);
+    let first = f.auth.people_invite_start(token, None, NOW).await.unwrap();
+    let second = f.auth.people_invite_start(token, None, NOW).await.unwrap();
+    let (first, second) = tokio::join!(
+        enroll_member(&f.auth, &first),
+        enroll_member(&f.auth, &second)
+    );
+    assert!(matches!(
+        (first, second),
+        (Ok(_), Err(Error::Denied)) | (Err(Error::Denied), Ok(_))
+    ));
+    let roster = f.auth.people_list(&f.session, NOW).await.unwrap();
+    assert_eq!(roster["people"].as_array().unwrap().len(), 2);
+    assert_eq!(roster["invites"].as_array().unwrap().len(), 4);
+}
+
+/// Removal retires a phone directly and leaves a durable login cleanup for the person's machine.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn review_people_retire_owned_phone_and_machine() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let (removal, store) = review_removal(&f);
+    let (person, machine) = review_owned_host(&f, "rootless", Some(1000)).await;
+    let phone = Uuid::new_v4();
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,created_at) VALUES(?,?,'device',1)")
+        .bind(phone.as_bytes().as_slice())
+        .bind(&person)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let phone_signal = store
+        .1
+        .register(phone, crate::remote_device_link::DEVICE_EPOCH_UID)
+        .unwrap();
+    let machine_signal = store.1.register(machine, 1000).unwrap();
+    assert_eq!(
+        removal
+            .remove(&f.auth, &f.session, person, NOW)
+            .await
+            .unwrap()["machines"],
+        2
+    );
+    assert!(*phone_signal.cut_receiver().borrow());
+    assert!(*machine_signal.cut_receiver().borrow());
+    let revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM remote_hosts WHERE id=?")
+            .bind(phone.as_bytes().as_slice())
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert!(revoked);
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM remote_login_cleanup WHERE host_id=? AND confirmed=0)",
+    )
+    .bind(machine.as_bytes().as_slice())
+    .fetch_one(&f.auth.pool)
+    .await
+    .unwrap();
+    assert!(pending);
+}
