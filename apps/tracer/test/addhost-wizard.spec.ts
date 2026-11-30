@@ -186,6 +186,10 @@ for (const channel of ["Edge", "Stable"]) {
     await expect(card.getByText("Wait for a signed Mac release on this channel, then retry.")).toBeVisible();
     await expect(card.locator("code")).toHaveCount(0);
     await expect(card.getByRole("button", { name: "Copy command" })).toHaveCount(0);
+    await page.screenshot({ path: tracerEvidencePath("addhost-mac-release", `missing-${channel.toLowerCase()}-desktop.png`) });
+    await page.setViewportSize({ width: 393, height: 852 });
+    await expect(card.getByRole("button", { name: "Retry" })).toBeVisible();
+    await page.screenshot({ path: tracerEvidencePath("addhost-mac-release", `missing-${channel.toLowerCase()}-phone.png`) });
   });
 }
 
@@ -915,8 +919,8 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
     await addTyped(page, "mac-ssh.lab");
     const failure = onScreen(page, "failure");
     await expect(failure.getByRole("heading", { name: "Add mac-ssh.lab from the Mac" })).toBeVisible();
-    await expect(failure.locator(".ah-lede")).toHaveText("Macs join from their own terminal.");
-    await expect(failure.locator(".ah-text")).toHaveText("On mac-ssh.lab, run:");
+    await expect(failure.getByText("Macs join from their own terminal.", { exact: true })).toBeVisible();
+    await expect(failure.getByText("On mac-ssh.lab, run:", { exact: true })).toBeVisible();
     const command = `curl -qfsSL --proto-redir =https https://infraternal.com/install | sh -s -- --channel stable --join '${new URL(page.url()).origin}'`;
     await expect(failure.locator("[data-join-command]")).toHaveText(command);
     const copy = failure.locator("[data-ah='copy-join-command']");
