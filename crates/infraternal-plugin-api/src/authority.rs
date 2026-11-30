@@ -1,0 +1,271 @@
+//! The one authority check every caller of a governed action passes (D318, D333, D400, D410, #686).
+//!
+//! A *governed* action is declared once, in its plugin's descriptor: id, input, target, effect,
+//! the grant on the target and the API-key scope. Every surface (the local command on the server
+//! machine, a remote command, the HTTP API, the web canvas and MCP) reaches the same handler, and
+//! that handler runs only through [`dispatch`]:
+//!
+//! 1. The caller's [`SocketHost`](crate::SocketHost) admits the call. The host knows who the caller
+//!    is because it authenticated them itself: a browser session, an API key, or the local
+//!    operator's kernel peer credentials. The server's single check decides. A host that does not
+//!    implement admission refuses, so a new adapter cannot skip the check by forgetting it.
+//! 2. The handler gets an [`Admission`]. It repeats the check after slow work and inside the
+//!    writer transaction that commits, naming the target it resolved, so a key revoked or a window
+//!    closed meanwhile changes nothing.
+//! 3. The admission records the outcome on the call's single audit entry.
+//!
+//! The proof a call needs follows from the action itself ([`ActionDef::proof`], D333); who may act
+//! on a target is the action's [`Grant`], evaluated by the same check inside the caller's
+//! transaction.
+
+use crate::{ActionDef, Effect};
+#[cfg(feature = "socket-host")]
+use crate::{Operation, SocketHost};
+#[cfg(feature = "socket-host")]
+use std::{future::Future, sync::Arc};
+
+/// The request header with which a bearer client says which surface it is, for the audit record.
+///
+/// It is a label the client reports about itself. It grants nothing: authority comes only from the
+/// key.
+pub const SURFACE_HEADER: &str = "infraternal-surface";
+
+/// Where a call came from, as the audit names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    /// A command on the server machine, over the private control socket (D400).
+    Local,
+    /// The web canvas, over the signed-in browser's socket.
+    Web,
+    /// The HTTP API with an API key, from a client that named no surface of its own.
+    Api,
+    /// The `infraternal` command on another machine, with its API key.
+    Cli,
+    /// The MCP server, with an API key.
+    Mcp,
+}
+
+impl Surface {
+    /// The word stored in the audit record and sent in [`SURFACE_HEADER`].
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Web => "web",
+            Self::Api => "api",
+            Self::Cli => "cli",
+            Self::Mcp => "mcp",
+        }
+    }
+
+    /// The surface of a bearer request from its [`SURFACE_HEADER`] value.
+    ///
+    /// Only the two client names are accepted. Anything else is plain [`Surface::Api`], so a
+    /// bearer request can never be recorded as the local operator or as the web canvas.
+    #[must_use]
+    pub fn reported(header: Option<&str>) -> Self {
+        match header {
+            Some("cli") => Self::Cli,
+            Some("mcp") => Self::Mcp,
+            _ => Self::Api,
+        }
+    }
+}
+
+/// What D333 asks a caller to prove for an action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proof {
+    /// A read: a live session or an in-scope key.
+    Live,
+    /// An ordinary admin change: in the browser a passkey tap in the last 15 minutes; an approved
+    /// key inside its scope needs no further tap.
+    AdminWindow,
+    /// One of D333's tap-each-time changes: its own passkey ceremony every time. No API key can
+    /// start it.
+    EachTime,
+}
+
+impl ActionDef {
+    /// The proof D333 asks for this action, derived from its declaration so it cannot drift:
+    /// `fresh_passkey` marks the tap-each-time list, a read needs no tap, and every other change
+    /// is an ordinary admin action.
+    #[must_use]
+    pub const fn proof(&self) -> Proof {
+        if self.fresh_passkey {
+            Proof::EachTime
+        } else if matches!(self.effect, Effect::Read) {
+            Proof::Live
+        } else {
+            Proof::AdminWindow
+        }
+    }
+}
+
+/// Why the check refused a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The caller is unknown or no longer live, lacks the key scope, or holds no grant on the
+    /// target.
+    NotPermitted,
+    /// The caller may do this but must prove it again: the browser's admin window has closed.
+    ProofRequired,
+    /// The check could not be made, so nothing was allowed.
+    Unavailable,
+}
+
+impl Refusal {
+    /// The fixed sentence a caller sees. A refused grant and a closed admin window read the same,
+    /// as the web canvas has always shown them; the audit tells them apart.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::NotPermitted | Self::ProofRequired => "not permitted",
+            Self::Unavailable => "action unavailable",
+        }
+    }
+
+    /// The word stored as the result of a refused audit entry.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::NotPermitted => "not_permitted",
+            Self::ProofRequired => "proof_required",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl From<Refusal> for &'static str {
+    fn from(refusal: Refusal) -> Self {
+        refusal.message()
+    }
+}
+
+/// The fixed, public reason a handler's failure is recorded with. Never caller text.
+pub trait AuditReason {
+    /// A short sentence chosen by the code, safe to store and show.
+    fn reason(&self) -> &'static str;
+}
+
+impl AuditReason for &'static str {
+    fn reason(&self) -> &'static str {
+        self
+    }
+}
+
+/// Who may act on one target, evaluated for a person inside the check's own transaction.
+///
+/// A plugin describes the grant of the target it owns (the server itself, one mesh node, "any mesh
+/// node"); the check decides whether to ask it. The local operator is never asked (D400).
+#[cfg(feature = "socket-host")]
+pub trait Grant: Send + Sync {
+    /// Whether `person` holds this grant now.
+    fn held<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'static, sqlx::Sqlite>,
+        person: &'a str,
+    ) -> Operation<'a, Result<bool, Refusal>>;
+}
+
+/// The grant on the server itself: only its owner.
+#[cfg(feature = "socket-host")]
+pub struct Owner;
+
+#[cfg(feature = "socket-host")]
+impl Grant for Owner {
+    fn held<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'static, sqlx::Sqlite>,
+        person: &'a str,
+    ) -> Operation<'a, Result<bool, Refusal>> {
+        Box::pin(async move {
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
+                .bind(person)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|_| Refusal::Unavailable)
+        })
+    }
+}
+
+/// One call to a governed action, as its handler describes it to the check.
+#[cfg(feature = "socket-host")]
+pub struct ActionCall<'a> {
+    /// The declared action: its proof, key scope and audit id.
+    pub action: ActionDef,
+    /// The target named by the input, for the audit. Only validated identifiers belong here; the
+    /// handler can replace it with the resolved one ([`Admission::name_target`]).
+    pub target: Option<String>,
+    /// What the caller must hold to be admitted at all. A handler that resolves a narrower target
+    /// checks that target's grant again with [`Admission::check`].
+    pub grant: &'a dyn Grant,
+}
+
+/// A call the check admitted. The handler holds it while it works; it is the only way to ask
+/// the same question again and to record the outcome.
+#[cfg(feature = "socket-host")]
+pub trait Admission: Send + Sync {
+    /// The account the call acts for. `None` only for the local operator of a server that has no
+    /// owner yet.
+    fn person(&self) -> Option<&str>;
+
+    /// Where the call came from.
+    fn surface(&self) -> Surface;
+
+    /// Record the target the handler resolved, replacing what the input named.
+    fn name_target(&self, target: String);
+
+    /// Check the same caller, proof and `grant` again, in a transaction of its own. Use it after
+    /// slow work, right before an effect that is not a database write.
+    ///
+    /// The caller must not hold an open transaction on the same database.
+    fn recheck<'a>(&'a self, grant: &'a dyn Grant) -> Operation<'a, Result<(), Refusal>>;
+
+    /// The same check inside the caller's transaction, so the answer holds until that
+    /// transaction commits.
+    fn check<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'static, sqlx::Sqlite>,
+        grant: &'a dyn Grant,
+    ) -> Operation<'a, Result<(), Refusal>>;
+
+    /// Complete this call's audit entry with what happened.
+    fn finish(&self, outcome: Result<(), &'static str>) -> Operation<'_, ()>;
+}
+
+/// Run a governed action: the only path from a call to its handler.
+///
+/// The host admits the call or nothing runs. `run` does the work with the admission. A read's
+/// answer is released only if the caller still passes the check afterwards. The outcome is recorded
+/// once. A cancelled call leaves its entry open, and retention later closes it as expired.
+///
+/// # Errors
+/// The refusal, or the handler's own error.
+#[cfg(feature = "socket-host")]
+pub async fn dispatch<T, E, F>(
+    host: &dyn SocketHost,
+    call: ActionCall<'_>,
+    run: impl FnOnce(Arc<dyn Admission>) -> F,
+) -> Result<T, E>
+where
+    E: From<Refusal> + AuditReason,
+    F: Future<Output = Result<T, E>>,
+{
+    let admission = host.admit(&call).await?;
+    let mut result = run(Arc::clone(&admission)).await;
+    if call.action.proof() == Proof::Live
+        && result.is_ok()
+        && let Err(refusal) = admission.recheck(call.grant).await
+    {
+        result = Err(refusal.into());
+    }
+    admission
+        .finish(result.as_ref().map(|_| ()).map_err(AuditReason::reason))
+        .await;
+    result
+}
+
+/// The D333 proof of a declaration, the surface a bearer may report and the order of [`dispatch`].
+#[cfg(test)]
+#[path = "authority_tests.rs"]
+mod tests;
