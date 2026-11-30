@@ -221,6 +221,14 @@ async fn retire_host(
     .await?
     .rows_affected()
         == 1;
+    if retired {
+        // The retirement trigger starts ordinary cleanup as pending. This
+        // machine already gave its receipt, so keep it complete in this write.
+        sqlx::query("UPDATE remote_login_cleanup SET confirmed=1 WHERE host_id=?")
+            .bind(host)
+            .execute(&mut **tx)
+            .await?;
+    }
     Ok(retired)
 }
 
