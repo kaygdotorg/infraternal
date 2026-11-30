@@ -88,13 +88,13 @@ export function choiceBlock(title: string, items: ChoiceItem[], kind: string, cu
   const block = document.createElement("section");
   block.append(heading(title));
   const list = document.createElement("div");
-  list.className = "ui-sp-list";
+  list.className = "ui-sp-list ui-row-card";
   list.setAttribute("role", "radiogroup");
   list.setAttribute("aria-label", title);
   for (const item of items) {
     const row = document.createElement("button");
     row.type = "button";
-    row.className = "ui-sp-row";
+    row.className = "ui-sp-row ui-list-tint";
     row.dataset.id = item.id;
     row.setAttribute("role", "radio");
     const lead = item.swatch ? '<span class="ui-sp-swatch" aria-hidden="true"></span>' : reserveSwatch ? '<span class="ui-sp-slot" aria-hidden="true"></span>' : "";

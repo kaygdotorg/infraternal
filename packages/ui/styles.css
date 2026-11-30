@@ -1193,7 +1193,7 @@
 /* Settings windows (settings-panels.ts): choice rows with a tick, device rows, headings; every colour, size and radius is a token. */
 /* One column that is the pane's width, never wider: a window keeps its width when the UI size grows (#283), and a row that cannot wrap (a theme and its "dark") must not widen the whole column and push every section's right edge out of the window. */
 .ui-sp { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.875rem; }
-.ui-sp-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.ui-sp-list { display: flex; flex-direction: column; min-width: 0; }
 .ui-sp-row { display: flex; align-items: center; gap: 0.625rem; width: 100%; min-height: var(--ui-control-h, 2rem); padding: 0 0.5rem; border: 0; border-radius: var(--r-sm); background: none; color: var(--fg); font: var(--ui-type-label); letter-spacing: var(--ui-tracking); text-align: left; cursor: pointer; transition: background-color var(--ui-tint-time) var(--ease-out), transform var(--t-press) var(--ease-out); }
 .ui-sp-row:active { transform: scale(var(--ui-press-scale, 0.97)); }
 @media (hover: hover) and (pointer: fine) { .ui-sp-row:hover { background: var(--hover); } }
