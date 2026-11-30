@@ -139,6 +139,9 @@ pub enum Error {
     /// Ownership is permanent and cannot be changed through People.
     #[error("cannot change the owner")]
     PeopleOwnerProtected,
+    /// A completed CA copy must remain available after a People role change.
+    #[error("last administrator who can unlock the server")]
+    PeopleLastCaAdmin,
     /// Six accounts and live invite reservations fill the Community server.
     #[error("all six places are taken")]
     PeopleFull,

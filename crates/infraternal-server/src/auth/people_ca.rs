@@ -60,23 +60,37 @@ impl Auth {
         via_cli: bool,
         now: i64,
     ) -> Result<Option<CaRetirement>> {
-        let generation: Option<i64> = sqlx::query_scalar(
-            "SELECT generation FROM ca_administrators WHERE user_id=? AND active=1",
+        let membership: Option<(i64, bool)> = sqlx::query_as(
+            "SELECT generation,copy_pending FROM ca_administrators WHERE user_id=? AND active=1",
         )
         .bind(person)
         .fetch_optional(&mut **tx)
         .await?;
-        let Some(generation) = generation else {
+        let Some((generation, copy_pending)) = membership else {
             return Ok(None);
         };
         #[cfg(feature = "remote")]
         let service = self.ca_administration.get().and_then(Weak::upgrade);
-        #[cfg(feature = "remote")]
-        if let Some(service) = &service {
-            service
-                .require_other_retained_copy(tx, person)
-                .await
-                .map_err(|_| Error::Denied)?;
+        if !copy_pending {
+            // The durable membership check also applies with the remote component off.
+            // When it runs, verify that another completed copy actually matches the issuer.
+            let remaining: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM ca_administrators a JOIN users u ON u.id=a.user_id
+                 WHERE a.active=1 AND a.copy_pending=0 AND a.user_id!=? AND u.removed_at IS NULL)",
+            )
+            .bind(person)
+            .fetch_one(&mut **tx)
+            .await?;
+            if !remaining {
+                return Err(Error::PeopleLastCaAdmin);
+            }
+            #[cfg(feature = "remote")]
+            if let Some(service) = &service {
+                service
+                    .require_other_retained_copy(tx, person)
+                    .await
+                    .map_err(|_| Error::PeopleLastCaAdmin)?;
+            }
         }
         let next = generation.checked_add(1).ok_or(Error::Denied)?;
         sqlx::query("UPDATE ca_administrators SET active=0,generation=? WHERE user_id=?")

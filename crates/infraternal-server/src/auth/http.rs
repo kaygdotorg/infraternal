@@ -490,6 +490,10 @@ async fn dispatch(
             }
             (StatusCode::CONFLICT, Json(body)).into_response()
         }
+        Err(Error::PeopleLastCaAdmin) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"last administrator who can unlock the server","code":"people_last_ca_admin"})),
+        ).into_response(),
         Err(Error::PeopleFull) => (
             StatusCode::CONFLICT,
             Json(json!({"error":"all six places are taken","code":"people_full"})),

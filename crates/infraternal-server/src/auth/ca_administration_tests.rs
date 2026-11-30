@@ -1260,3 +1260,96 @@ async fn people_admin_seals_pending_copy_and_unlocks_cold() {
     assert!(cold.load().is_ok());
     let _ = std::fs::remove_dir_all(&f.root);
 }
+
+/// Pending members cannot replace the last ready CA copy, even with remote off.
+#[tokio::test]
+async fn people_refuses_to_revoke_last_ready_ca_copy_with_or_without_remote() {
+    let mut f = bootstrap_fixture().await;
+    let owner = f.auth.session.clone();
+    let first = f.administration.bootstrap_start(&owner, NOW).await.unwrap();
+    let proof = f.auth.software.login(&first, ORIGIN, true);
+    f.administration
+        .bootstrap_finish(
+            &owner,
+            str_field(&first, "ceremony"),
+            proof,
+            Zeroizing::new([7; 32]),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let auth = f.auth.auth.clone();
+    let (user, token, mut software) = registered_recipient(&auth).await;
+    bind_tap(
+        &auth,
+        &owner,
+        json!({"kind":"people.role","id":user,"role":"admin"}),
+        NOW,
+    )
+    .await;
+    auth.set_person_role(&owner, user.clone(), super::super::people::Role::Admin, NOW)
+        .await
+        .unwrap();
+    let setup = f.administration.bootstrap_start(&token, NOW).await.unwrap();
+    let proof = software.login(&setup, ORIGIN, true);
+    f.administration
+        .bootstrap_finish(
+            &token,
+            str_field(&setup, "ceremony"),
+            proof,
+            Zeroizing::new([9; 32]),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let owner_id = f.auth.user.clone();
+    change_role(&mut f, &owner_id, false).await;
+
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let removal = super::super::people_removal::PeopleRemoval::new(
+        crate::enrollment::EnrollmentStore::new(auth.pool.clone()),
+        EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::from_source(None),
+    );
+    let config = crate::ca_administration::CaAdministrationConfig::new(
+        f.source.clone(),
+        f.root.join("fresh-ca/active"),
+    );
+    let mut authority = None;
+    for attached in [false, true] {
+        if attached {
+            authority = Some(config.with_auth(auth.clone(), auth.pool.clone()).unwrap());
+        }
+        bind_tap(
+            &auth,
+            &owner,
+            json!({"kind":"people.role","id":user,"role":"member"}),
+            NOW,
+        )
+        .await;
+        assert!(matches!(
+            auth.set_person_role(
+                &owner,
+                user.clone(),
+                super::super::people::Role::Member,
+                NOW
+            )
+            .await,
+            Err(Error::PeopleLastCaAdmin),
+        ));
+        bind_tap(
+            &auth,
+            &owner,
+            json!({"kind":"people.remove","id":user}),
+            NOW,
+        )
+        .await;
+        assert!(matches!(
+            removal.remove(&auth, &owner, user.clone(), NOW).await,
+            Err(Error::PeopleLastCaAdmin),
+        ));
+        assert!(auth.people_list(&token, NOW).await.is_ok());
+    }
+    assert!(authority.is_some());
+    let _ = std::fs::remove_dir_all(&f.root);
+}

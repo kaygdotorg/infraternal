@@ -286,6 +286,9 @@ impl PeopleCommands {
                 Err(Error::Conflict) => {
                     json!({"state":"refused","message":"That username is already in use."})
                 }
+                Err(Error::PeopleLastCaAdmin) => {
+                    json!({"state":"refused","message":"Another admin must set up server unlock before you can make this change."})
+                }
                 Err(Error::PeopleFull) => {
                     json!({"state":"refused","message":"All six places are taken."})
                 }

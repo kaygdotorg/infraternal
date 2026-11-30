@@ -54,6 +54,7 @@ interface CredentialOutputs extends Record<string, unknown> {
 const PEOPLE_ERROR_MESSAGES = {
   people_username_invalid: "That username is invalid or reserved by the system. Choose another username.",
   people_username_taken: "That username is already in use. Choose another username.",
+  people_last_ca_admin: "Another admin must set up server unlock before you can make this change.",
   people_full: "All six places are taken. Remove someone or cancel an invite to free one.",
   invite_signed_in: "You're already signed in.",
 } as const;

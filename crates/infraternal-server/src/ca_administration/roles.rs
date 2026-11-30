@@ -167,8 +167,8 @@ impl CaAdministration {
                 .await
                 .map_err(|_| CaError)??;
         }
-        sqlx::query("INSERT INTO ca_administrators(user_id,generation,active) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET generation=excluded.generation,active=excluded.active,copy_pending=0")
-            .bind(&change.user_id).bind(generation).bind(change.administrator).execute(&mut *tx).await.map_err(|_|CaError)?;
+        sqlx::query("INSERT INTO ca_administrators(user_id,generation,active,copy_pending) VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET generation=excluded.generation,active=excluded.active,copy_pending=excluded.copy_pending")
+            .bind(&change.user_id).bind(generation).bind(change.administrator).bind(change.administrator).execute(&mut *tx).await.map_err(|_|CaError)?;
         tx.commit().await.map_err(|_| CaError)
     }
     // A pending grant has no cold-start unwrap capability. Check public copy
@@ -188,7 +188,7 @@ impl CaAdministration {
             .map_err(|_| CaError)?
             .to_vec();
         let members = sqlx::query_as::<_, (String, i64)>(
-            "SELECT user_id,generation FROM ca_administrators WHERE active=1 AND copy_pending=0 AND user_id!=?",
+            "SELECT a.user_id,a.generation FROM ca_administrators a JOIN users u ON u.id=a.user_id WHERE a.active=1 AND a.copy_pending=0 AND a.user_id!=? AND u.removed_at IS NULL",
         )
         .bind(excluded)
         .fetch_all(&mut **tx)
