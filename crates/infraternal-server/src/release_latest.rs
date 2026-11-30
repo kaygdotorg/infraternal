@@ -204,10 +204,11 @@ pub(crate) async fn plugin(
             || PathBuf::from("/nonexistent/infraternal-release-state"),
             Path::to_owned,
         );
-    let service = release_service(pool, &state);
+    let service = release_service(pool.clone(), &state);
     // The private control socket runs `infraternal server update` through this same service (D400).
     if !filename.is_empty() {
-        crate::release_control::register(&state, service.clone());
+        let local = crate::release_control::LocalRelease::new(pool, service.clone());
+        crate::release_control::register(&state, local);
     }
     Ok(ReleasePlugin(service))
 }

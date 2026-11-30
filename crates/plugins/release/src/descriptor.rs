@@ -211,6 +211,18 @@ pub const UPDATE_SETTINGS: ActionDef = ActionDef {
     api_scope: None,
     fresh_passkey: false,
 };
+/// The update actions every surface runs through the one authority check (D318, D410, #686):
+/// the local command, the remote command, the HTTP API, the web canvas and MCP are all built from
+/// these entries.
+pub const UPDATE_ACTIONS: [ActionDef; 7] = [
+    UPDATE_STATUS,
+    UPDATE_CHECK,
+    UPDATE_APPLY,
+    UPDATE_ROLLBACK,
+    UPDATE_CANCEL,
+    UPDATE_HISTORY,
+    UPDATE_SETTINGS,
+];
 /// The release plugin's declaration: channel actions, `release.latest`, the update status action and the `release.update` topic.
 pub const DESCRIPTOR: PluginDescriptor = PluginDescriptor {
     id: "release",

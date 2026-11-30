@@ -1,11 +1,14 @@
 //! Persists release opt-in atomically and delegates bounded verified lookups without polling [198,226].
 use crate::applier::{Unavailable, UpdateApplier};
 use crate::descriptor::{
-    CHANNEL_GET, CHANNEL_SET, EDGE_WARNING, LATEST, UPDATE_APPLY, UPDATE_CANCEL, UPDATE_CHECK,
-    UPDATE_HISTORY, UPDATE_ROLLBACK, UPDATE_SETTINGS, UPDATE_STATUS,
+    CHANNEL_GET, CHANNEL_SET, EDGE_WARNING, LATEST, UPDATE_ACTIONS, UPDATE_APPLY, UPDATE_CANCEL,
+    UPDATE_CHECK, UPDATE_HISTORY, UPDATE_ROLLBACK, UPDATE_SETTINGS, UPDATE_STATUS,
 };
 use crate::update::{Admission, Outcome, Updater};
-use infraternal_plugin_api::{Operation, SocketHost};
+use infraternal_plugin_api::{
+    ActionDef, Operation, SocketHost,
+    authority::{self, ActionCall, Owner},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -61,7 +64,8 @@ pub fn settings_reader(pool: SqlitePool) -> crate::update::Settings {
         Box::pin(async move { settings(&pool).await })
     })
 }
-/// One stateless service serves local operator and authenticated socket adapters.
+/// One stateless service serves every adapter. The `release.update.*` actions run only through
+/// the authority check ([`ReleaseService::call`] with a host that admits them).
 #[derive(Clone)]
 pub struct ReleaseService {
     pool: SqlitePool,
@@ -136,7 +140,13 @@ impl ReleaseService {
         self.applier = applier;
         self
     }
-    /// Local operator authority uses the existing private database; socket authority is rechecked at commit.
+    /// Run one release action.
+    ///
+    /// The seven update actions ([`UPDATE_ACTIONS`]) go through the single authority check
+    /// (D318): `host` must admit the call, so a call without a host reaches none of them. The
+    /// channel actions and `release.latest` keep their own rule: without a host they are the
+    /// local `server channel` command on the private database, and a host must be the owner, with
+    /// a fresh session rechecked at commit for a change.
     /// # Errors
     /// Refuses disabled features, invalid input, unconfirmed edge, revoked authority and unverified releases.
     pub async fn call(
@@ -147,6 +157,9 @@ impl ReleaseService {
     ) -> Result<Value, &'static str> {
         if input.len() > 1024 || input.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
             return Err("invalid input");
+        }
+        if let Some(definition) = UPDATE_ACTIONS.iter().find(|update| update.id == action) {
+            return self.update(*definition, input, host).await;
         }
         if let Some(host) = host {
             let owner: bool =
@@ -213,33 +226,7 @@ impl ReleaseService {
             tx.commit().await.map_err(|_| "release unavailable")?;
             return Ok(json!({"channel":setting.channel}));
         }
-        if action == UPDATE_CHECK.id {
-            return self.update_check(input, host).await;
-        }
-        if action == UPDATE_APPLY.id {
-            return self.update_apply(input, host).await;
-        }
-        if action == UPDATE_SETTINGS.id {
-            return self.update_settings(input, host).await;
-        }
         parse_empty(input).map_err(|_| "invalid input")?;
-        if action == UPDATE_ROLLBACK.id {
-            self.require_fresh(host).await?;
-            return self.applier.rollback().await.and_then(to_json);
-        }
-        if action == UPDATE_CANCEL.id {
-            self.require_fresh(host).await?;
-            self.lookup.updater()?.cancel_hold().await?;
-            return self.update_status().await;
-        }
-        if action == UPDATE_HISTORY.id {
-            let mut entries = self.lookup.update_history();
-            entries.reverse();
-            return Ok(json!({"entries":entries}));
-        }
-        if action == UPDATE_STATUS.id {
-            return self.update_status().await;
-        }
         let (enabled, channel) = settings(&self.pool).await?;
         if !enabled {
             return Err("release unavailable");
@@ -253,58 +240,86 @@ impl ReleaseService {
         }
     }
 
-    /// Refuse unless the caller is an owner whose passkey tap is recent (the admin window).
-    ///
-    /// Update, rollback, cancel and an explicit stage change what the server runs, so they
-    /// need the same proof as `release.channel.set`. The local operator (`host` is `None`)
-    /// is the machine's own authority and needs none. Callers check this immediately before
-    /// they act; the action itself is not a database write, so there is no commit to recheck at.
-    async fn require_fresh(&self, host: Option<&dyn SocketHost>) -> Result<(), &'static str> {
-        let Some(host) = host else { return Ok(()) };
-        let mut tx = self.pool.begin().await.map_err(|_| "release unavailable")?;
-        let owner: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
-                .bind(host.user_id())
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|_| "release unavailable")?;
-        let now: i64 = sqlx::query_scalar("SELECT unixepoch()")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|_| "release unavailable")?;
-        let fresh = infraternal_plugin_api::fresh_session_tx(
-            &mut tx,
-            host.token_hash(),
-            host.user_id(),
-            now,
-            infraternal_plugin_api::ADMIN_WINDOW_SECONDS,
-        )
-        .await
-        .map_err(|_| "release unavailable")?;
-        if owner && fresh {
-            Ok(())
-        } else {
-            Err("not permitted")
-        }
-    }
-
-    /// `release.update.check`: a periodic check now (owner), or with `version` an explicit
-    /// stage of exactly that release (owner with a fresh session). The release plugin must be
-    /// on, as for every update action.
-    async fn update_check(
+    /// The one path of an update action: the caller is admitted for the owner grant, the handler
+    /// runs, and the call's single audit entry records the outcome.
+    async fn update(
         &self,
+        definition: ActionDef,
         input: &[u8],
         host: Option<&dyn SocketHost>,
     ) -> Result<Value, &'static str> {
+        // No caller, nobody to admit. The local operator is a host like every other caller.
+        let host = host.ok_or("not permitted")?;
+        authority::dispatch(
+            host,
+            ActionCall {
+                action: definition,
+                target: named_version(input),
+                grant: &Owner,
+            },
+            |admission| self.run_update(definition.id, input, admission),
+        )
+        .await
+    }
+
+    /// The effect of one admitted update action.
+    async fn run_update(
+        &self,
+        action: &str,
+        input: &[u8],
+        admission: Arc<dyn authority::Admission>,
+    ) -> Result<Value, &'static str> {
+        if action == UPDATE_CHECK.id {
+            return self.update_check(input, admission.as_ref()).await;
+        }
+        if action == UPDATE_APPLY.id {
+            return self.update_apply(input, admission.as_ref()).await;
+        }
+        if action == UPDATE_SETTINGS.id {
+            return self.update_settings(input, admission.as_ref()).await;
+        }
+        parse_empty(input).map_err(|_| "invalid input")?;
+        if action == UPDATE_ROLLBACK.id {
+            let started = self.applier.rollback().await?;
+            admission.name_target(started.to.clone());
+            return to_json(started);
+        }
+        if action == UPDATE_CANCEL.id {
+            self.lookup
+                .updater()?
+                .cancel_hold_for(admission.as_ref())
+                .await?;
+            return self.update_status().await;
+        }
+        if action == UPDATE_HISTORY.id {
+            let mut entries = self.lookup.update_history();
+            entries.reverse();
+            return Ok(json!({"entries":entries}));
+        }
+        if action == UPDATE_STATUS.id {
+            return self.update_status().await;
+        }
+        Err("invalid input")
+    }
+
+    /// `release.update.check`: a periodic check now, or with `version` an explicit stage of
+    /// exactly that release. The release plugin must be on, as for every update action. The
+    /// caller is checked again after every wait, right before the release is staged.
+    async fn update_check(
+        &self,
+        input: &[u8],
+        admission: &dyn authority::Admission,
+    ) -> Result<Value, &'static str> {
         let Versioned { version } = parse_versioned(input).map_err(|_| "invalid input")?;
-        let admission = if version.is_some() {
-            self.require_fresh(host).await?;
+        let kind = if version.is_some() {
             Admission::Explicit
         } else {
             Admission::Forward
         };
         let updater = self.lookup.updater()?;
-        let outcome = updater.check(version.as_deref(), admission).await?;
+        let outcome = updater
+            .check_for(version.as_deref(), kind, admission)
+            .await?;
         let (name, version, reason) = match outcome {
             Outcome::Empty => ("empty", None, None),
             Outcome::Current(v) => ("current", Some(v), None),
@@ -318,31 +333,31 @@ impl ReleaseService {
     }
 
     /// `release.update.apply`: re-verify the staged release and hand it to the apply step.
-    /// Needs the owner with a fresh session. `version`, when given, must be the staged release,
-    /// so the owner never applies something other than what they saw.
+    /// `version`, when given, must be the staged release, so nobody applies something other than
+    /// what they saw. The caller is checked again after the slow re-verification.
     async fn update_apply(
         &self,
         input: &[u8],
-        host: Option<&dyn SocketHost>,
+        admission: &dyn authority::Admission,
     ) -> Result<Value, &'static str> {
         let Versioned { version } = parse_versioned(input).map_err(|_| "invalid input")?;
-        self.require_fresh(host).await?;
         let updater = self.lookup.updater()?;
         let confirmed = updater.confirm_staged().await?;
         if version.as_deref().is_some_and(|v| v != confirmed.version()) {
             return Err("a different release is staged");
         }
+        admission.name_target(confirmed.version().to_owned());
         // Authority is checked again right before the switch, after the slow re-verification.
-        self.require_fresh(host).await?;
+        admission.recheck(&Owner).await?;
         self.applier.apply(confirmed).await.and_then(to_json)
     }
 
-    /// `release.update.settings`: save the quiet window next to the channel, in the same
-    /// plugin settings row, as one atomic statement. Needs the owner with a fresh session.
+    /// `release.update.settings`: turn automatic apply on or off, and save the quiet window next
+    /// to the channel in the same plugin settings row.
     async fn update_settings(
         &self,
         input: &[u8],
-        host: Option<&dyn SocketHost>,
+        admission: &dyn authority::Admission,
     ) -> Result<Value, &'static str> {
         let QuietSet {
             quiet_minutes: minutes,
@@ -353,9 +368,11 @@ impl ReleaseService {
         {
             return Err("invalid input");
         }
-        self.require_fresh(host).await?;
         if let Some(automatic) = automatic {
-            self.lookup.updater()?.set_automatic(automatic).await?;
+            self.lookup
+                .updater()?
+                .set_automatic_for(automatic, admission)
+                .await?;
         }
         if let Some(minutes) = minutes {
             let _writer = self
@@ -363,8 +380,14 @@ impl ReleaseService {
                 .acquire()
                 .await
                 .map_err(|_| "release unavailable")?;
+            let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool)
+                .await
+                .map_err(|_| "release unavailable")?;
             sqlx::query("INSERT INTO plugin_settings(role,plugin,enabled,settings) VALUES('server','release',1,json_object('quiet_minutes',?)) ON CONFLICT(role,plugin) DO UPDATE SET settings=json_set(plugin_settings.settings,'$.quiet_minutes',?)")
-                .bind(minutes).bind(minutes).execute(&self.pool).await.map_err(|_| "release unavailable")?;
+                .bind(minutes).bind(minutes).execute(&mut *tx).await.map_err(|_| "release unavailable")?;
+            // Checked after the write, where a refusal still rolls the setting back.
+            admission.check(&mut tx, &Owner).await?;
+            tx.commit().await.map_err(|_| "release unavailable")?;
             crate::update::notify_changed();
         }
         self.update_status().await
@@ -399,6 +422,15 @@ impl ReleaseService {
         }
         Ok(state)
     }
+}
+
+/// The release an update input names, for the audit: only a well-formed release version, never
+/// other caller text. Actions that name none record none.
+fn named_version(input: &[u8]) -> Option<String> {
+    parse_versioned(input)
+        .ok()?
+        .version
+        .filter(|version| infraternal_plugin_api::release_version::channel(version).is_some())
 }
 
 /// Turn an applier's answer into the wire JSON.

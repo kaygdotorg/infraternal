@@ -3,7 +3,10 @@
 #![cfg(feature = "server")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use bytes::Bytes;
-use infraternal_plugin_api::{Operation, Plugin, ReplySender, SocketHost};
+use infraternal_plugin_api::{
+    Operation, Plugin, ReplySender, SocketHost,
+    authority::{ActionCall, Admission as Admitted, Grant, Refusal, Surface},
+};
 use infraternal_plugin_release::{
     ReleasePlugin,
     latest::{DownloadError, ReleaseEngine},
@@ -46,7 +49,33 @@ impl ReleaseEngine for Empty {
         Err("not used")
     }
 }
-/// A socket host that is always live and authorized, signed in as the user it names.
+/// An admitted call that stays permitted.
+struct Allowed;
+impl Admitted for Allowed {
+    fn person(&self) -> Option<&str> {
+        Some("owner")
+    }
+    fn surface(&self) -> Surface {
+        Surface::Web
+    }
+    fn name_target(&self, _: String) {}
+    fn recheck<'a>(&'a self, _: &'a dyn Grant) -> Operation<'a, Result<(), Refusal>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn check<'a>(
+        &'a self,
+        _: &'a mut sqlx::Transaction<'static, sqlx::Sqlite>,
+        _: &'a dyn Grant,
+    ) -> Operation<'a, Result<(), Refusal>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn finish(&self, _: Result<(), &'static str>) -> Operation<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// A socket host that is always live and signed in as the user it names. Its check admits the
+/// owner only, standing in for the server's.
 struct Host(&'static str);
 impl SocketHost for Host {
     fn user_id(&self) -> &str {
@@ -69,6 +98,18 @@ impl SocketHost for Host {
     }
     fn may_configure(&self) -> Operation<'_, bool> {
         Box::pin(async { true })
+    }
+    fn admit<'a>(
+        &'a self,
+        _: &'a ActionCall<'_>,
+    ) -> Operation<'a, Result<Arc<dyn Admitted>, Refusal>> {
+        Box::pin(async move {
+            if self.0 == "owner" {
+                Ok(Arc::new(Allowed) as Arc<dyn Admitted>)
+            } else {
+                Err(Refusal::NotPermitted)
+            }
+        })
     }
 }
 

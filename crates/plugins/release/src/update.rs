@@ -73,6 +73,7 @@
 //! new file, never a torn one. Every write bumps [`changes`], which wakes the plugin's
 //! `release.update` subscribers.
 use crate::latest::ReleaseEngine;
+use infraternal_plugin_api::authority::{Admission as Caller, Owner};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
@@ -442,12 +443,24 @@ enum Stop {
     Fault(&'static str),
     /// The policy said no (the guard, a malformed request): never counts.
     Refusal(&'static str),
+    /// The caller who asked stopped passing the authority check: nothing is recorded as the
+    /// release's fault or refusal.
+    Ended(&'static str),
 }
 
 /// Every plain reason from the I/O and verify helpers is a fault.
 impl From<&'static str> for Stop {
     fn from(reason: &'static str) -> Self {
         Self::Fault(reason)
+    }
+}
+
+/// Ask a caller's authority again, after a wait and before the updater changes anything (#686).
+/// The timer and the startup paths pass no caller: they act on the server's own settings.
+async fn still_permitted(caller: Option<&dyn Caller>) -> Result<(), &'static str> {
+    match caller {
+        Some(caller) => Ok(caller.recheck(&Owner).await?),
+        None => Ok(()),
     }
 }
 
@@ -513,6 +526,30 @@ impl Updater {
         target: Option<&str>,
         admission: Admission,
     ) -> Result<Outcome, &'static str> {
+        self.check_as(target, admission, None).await
+    }
+
+    /// [`Updater::check`] for an admitted caller (`release.update.check`). The caller is asked
+    /// again once the update folder is free and again right before a downloaded release is
+    /// staged, so authority that ends during a long download stages nothing.
+    /// # Errors
+    /// As [`Updater::check`], or the refusal of a caller who no longer passes.
+    pub async fn check_for(
+        &self,
+        target: Option<&str>,
+        admission: Admission,
+        caller: &dyn Caller,
+    ) -> Result<Outcome, &'static str> {
+        self.check_as(target, admission, Some(caller)).await
+    }
+
+    /// The body of [`Updater::check`] and [`Updater::check_for`].
+    async fn check_as(
+        &self,
+        target: Option<&str>,
+        admission: Admission,
+        caller: Option<&dyn Caller>,
+    ) -> Result<Outcome, &'static str> {
         let refuse = |reason| match admission {
             Admission::Forward => Ok(Outcome::Refused(reason)),
             Admission::Explicit => Err(reason),
@@ -525,11 +562,12 @@ impl Updater {
             return refuse(UPDATES_OFF);
         }
         let lock = Locked::wait(&self.directory).await?;
+        still_permitted(caller).await?;
         let mut state = status_of(&self.directory, &self.current);
         channel.clone_into(&mut state.channel);
         let result = tokio::time::timeout(
             CHECK_LIMIT,
-            self.check_locked(&lock, &channel, target, admission, &mut state),
+            self.check_locked(&lock, &channel, target, admission, caller, &mut state),
         )
         .await
         .unwrap_or(Err(Stop::Fault("the update check exceeded its time limit")));
@@ -550,11 +588,12 @@ impl Updater {
                 state.refused = Some(reason.to_owned());
                 state.failures = 0;
             }
+            Err(Stop::Ended(_)) => {}
         }
         lock.write_state(&state)?;
         match result {
             Ok(outcome) => Ok(outcome),
-            Err(Stop::Fault(reason)) => Err(reason),
+            Err(Stop::Fault(reason) | Stop::Ended(reason)) => Err(reason),
             Err(Stop::Refusal(reason)) => refuse(reason),
         }
     }
@@ -566,6 +605,7 @@ impl Updater {
         channel: &str,
         target: Option<&str>,
         admission: Admission,
+        caller: Option<&dyn Caller>,
         state: &mut UpdateState,
     ) -> Result<Outcome, Stop> {
         lock.sweep()?;
@@ -698,6 +738,7 @@ impl Updater {
                 "the signed release version does not match the requested one",
             ));
         }
+        still_permitted(caller).await.map_err(Stop::Ended)?;
         lock.publish(download)?;
         state.staged = Some(version.clone());
         state.removed = None;
@@ -856,7 +897,20 @@ impl Updater {
     /// # Errors
     /// The update folder is unsafe or the staged release could not be removed.
     pub async fn cancel_hold(&self) -> Result<(), &'static str> {
+        self.cancel_hold_as(None).await
+    }
+
+    /// [`Updater::cancel_hold`] for an admitted caller, asked again once the folder is free.
+    /// # Errors
+    /// As [`Updater::cancel_hold`], or the refusal of a caller who no longer passes.
+    pub async fn cancel_hold_for(&self, caller: &dyn Caller) -> Result<(), &'static str> {
+        self.cancel_hold_as(Some(caller)).await
+    }
+
+    /// The body of [`Updater::cancel_hold`] and [`Updater::cancel_hold_for`].
+    async fn cancel_hold_as(&self, caller: Option<&dyn Caller>) -> Result<(), &'static str> {
         let lock = Locked::wait(&self.directory).await?;
+        still_permitted(caller).await?;
         let mut state = status_of(&self.directory, &self.current);
         let Some(held) = state.hold.take() else {
             return Ok(());
@@ -871,7 +925,28 @@ impl Updater {
     /// # Errors
     /// The update folder is unsafe or the state could not be saved.
     pub async fn set_automatic(&self, automatic: bool) -> Result<(), &'static str> {
+        self.set_automatic_as(automatic, None).await
+    }
+
+    /// [`Updater::set_automatic`] for an admitted caller, asked again once the folder is free.
+    /// # Errors
+    /// As [`Updater::set_automatic`], or the refusal of a caller who no longer passes.
+    pub async fn set_automatic_for(
+        &self,
+        automatic: bool,
+        caller: &dyn Caller,
+    ) -> Result<(), &'static str> {
+        self.set_automatic_as(automatic, Some(caller)).await
+    }
+
+    /// The body of [`Updater::set_automatic`] and [`Updater::set_automatic_for`].
+    async fn set_automatic_as(
+        &self,
+        automatic: bool,
+        caller: Option<&dyn Caller>,
+    ) -> Result<(), &'static str> {
         let lock = Locked::wait(&self.directory).await?;
+        still_permitted(caller).await?;
         let mut state = status_of(&self.directory, &self.current);
         state.automatic = automatic;
         lock.write_state(&state)

@@ -1,6 +1,7 @@
 //! Real SQLite tests ensure stable defaults, explicit edge opt-in and commit-time authority [226].
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
+use crate::test_caller::Operator;
 use std::sync::atomic::{AtomicUsize, Ordering};
 struct Lookup(AtomicUsize);
 impl ReleaseLookup for Lookup {
@@ -209,6 +210,27 @@ async fn channel_reads_at_fifty_concurrent_callers() {
     );
 }
 
+/// Every update action needs a caller the check admits: no host, or a host that does not
+/// implement admission, reaches none of them (#686).
+#[tokio::test]
+async fn update_actions_run_only_for_an_admitted_caller() {
+    let (service, _) = fixture().await;
+    sqlx::query("INSERT INTO users VALUES('owner',1)")
+        .execute(&service.pool)
+        .await
+        .unwrap();
+    for definition in UPDATE_ACTIONS {
+        for host in [None, Some(&Host as &dyn SocketHost)] {
+            assert_eq!(
+                service.call(definition.id, b"{}", host).await,
+                Err("not permitted"),
+                "{}",
+                definition.id
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn authority_is_rechecked_after_the_setting_write_before_commit() {
     let (service, _) = fixture().await;
@@ -248,7 +270,10 @@ impl ReleaseLookup for Updating {
 async fn update_status_names_why_updates_are_off() {
     let (base, _) = fixture().await;
     let service = ReleaseService::new(base.pool.clone(), Arc::new(Updating));
-    let shown = service.call(UPDATE_STATUS.id, b"{}", None).await.unwrap();
+    let shown = service
+        .call(UPDATE_STATUS.id, b"{}", Some(&Operator))
+        .await
+        .unwrap();
     assert_eq!(
         (&shown["mode"], &shown["channel"]),
         (&json!("auto"), &json!("stable"))
@@ -260,19 +285,25 @@ async fn update_status_names_why_updates_are_off() {
     .execute(&base.pool)
     .await
     .unwrap();
-    let shown = service.call(UPDATE_STATUS.id, b"{}", None).await.unwrap();
+    let shown = service
+        .call(UPDATE_STATUS.id, b"{}", Some(&Operator))
+        .await
+        .unwrap();
     assert_eq!(shown["mode"], "off");
     assert_eq!(shown["reason"], NO_CHANNEL);
     sqlx::query("UPDATE plugin_settings SET enabled=0")
         .execute(&base.pool)
         .await
         .unwrap();
-    let shown = service.call(UPDATE_STATUS.id, b"{}", None).await.unwrap();
+    let shown = service
+        .call(UPDATE_STATUS.id, b"{}", Some(&Operator))
+        .await
+        .unwrap();
     assert_eq!(shown["mode"], "off");
     assert_eq!(shown["reason"], crate::update::UPDATES_OFF);
     // A lookup without server state still answers with its own fixed refusal.
     assert_eq!(
-        base.call(UPDATE_STATUS.id, b"{}", None).await,
+        base.call(UPDATE_STATUS.id, b"{}", Some(&Operator)).await,
         Err("updates unavailable")
     );
     // A host-level reason wins over the switch: turning the plugin on would not help.
@@ -283,7 +314,10 @@ async fn update_status_names_why_updates_are_off() {
     )
     .with_updates(Err(crate::update::OFF_NOT_ROOT));
     let host_off = ReleaseService::new(base.pool.clone(), Arc::new(lookup));
-    let shown = host_off.call(UPDATE_STATUS.id, b"{}", None).await.unwrap();
+    let shown = host_off
+        .call(UPDATE_STATUS.id, b"{}", Some(&Operator))
+        .await
+        .unwrap();
     assert_eq!(shown["mode"], "off");
     assert_eq!(shown["reason"], crate::update::OFF_NOT_ROOT);
 }
