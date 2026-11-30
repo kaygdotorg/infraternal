@@ -47,13 +47,15 @@ struct FontLicence: View {
         .canvasTitle("Font licence")
     }
 
-    /// Read the unmodified copyright and licence from the release archive.
+    /// Read the original font licence and the included glyph notices.
     private var licence: String {
-        guard let url = Bundle.main.url(forResource: "MapleMono-NF-OFL", withExtension: "txt"),
-              let text = try? String(contentsOf: url, encoding: .utf8) else {
-            return "The font licence could not be read."
-        }
-        return text
+        ["MapleMono-NF-OFL", "MapleMono-NF-Glyphs"].map { name in
+            guard let url = Bundle.main.url(forResource: name, withExtension: "txt"),
+                  let text = try? String(contentsOf: url, encoding: .utf8) else {
+                return "The font licence could not be read."
+            }
+            return text
+        }.joined(separator: "\n\n")
     }
 }
 

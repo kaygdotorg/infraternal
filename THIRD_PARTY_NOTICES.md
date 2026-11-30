@@ -98,11 +98,12 @@ and copied into the app bundle. Settings shows this notice under Font licence.
 The faces keep their original names and ligatures. They remain under the OFL
 alongside the AGPL-3.0-only app.
 
-The release includes the Nerd Fonts v3.4.0 symbol set. See the
-[Nerd Fonts glyph licence audit](https://github.com/ryanoasis/nerd-fonts/blob/v3.4.0/license-audit.md#glyphicon-sources)
-for the attribution and terms of the individual symbol sets in the font. The
-glyph terms listed below also apply where those symbols are included in the
-iPhone faces.
+The release includes the Nerd Fonts v3.4.0 symbol set. Its sources and terms
+are listed in the
+[Nerd Fonts glyph licence audit](https://github.com/ryanoasis/nerd-fonts/blob/v3.4.0/license-audit.md#glyphicon-sources).
+The iPhone bundle carries the source notices in
+[`ios/App/Fonts/MapleMono-NF-Glyphs.txt`](ios/App/Fonts/MapleMono-NF-Glyphs.txt).
+The Font licence screen shows that file after the original OFL notice.
 
 ## Nerd Symbols glyph sources
 
