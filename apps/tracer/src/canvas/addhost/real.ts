@@ -9,7 +9,7 @@ import { onDemand } from "../../on-demand";
 import type { HostSource } from "../../../../../packages/ui/src/source-icons";
 import type { HostPlatform } from "../../../../../packages/ui/src/host-icons";
 import { ProvisioningRun, type ProvisioningHandlers, type ProvisioningOptions, type OneUseAuth } from "../../provisioning-client";
-import { ServiceError, type DiscoveredHost, type InstallCommand, type OneTimeSecret, type ProvisioningService, type SavedKey, type ServerKey } from "./service";
+import { ServiceError, type DiscoveredHost, type InstallCommand, type MacRelease, type OneTimeSecret, type ProvisioningService, type SavedKey, type ServerKey } from "./service";
 
 /** True for a plain object (not null, not an array); narrows an unknown server value. */
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -90,7 +90,7 @@ function refusal(response: Response, what: string): ServiceError {
  * run takes the secret once (`takeAuth` deletes it before use). Host-key challenges seen during a run are remembered so that
  * `trustHostKey` can only trust a fingerprint the server really showed. `dispose` forgets every secret and challenge.
  */
-export function createRealProvisioning(): ProvisioningService {
+export function createRealProvisioning(readMacRelease?: () => Promise<unknown>): ProvisioningService {
   const secrets = new Map<string, { target: string; address: string; auth: OneUseAuth; expires: number }>();
   const observations = new Map<string, { run: ProvisioningRun; target: string; challenge: string; fingerprints: string[] }>();
   /** Trusts in flight, by the challenge they confirm; a repeated call for the same one joins the promise already running. */
@@ -99,6 +99,12 @@ export function createRealProvisioning(): ProvisioningService {
   const trusted = new Set<string>();
   const prune = (): void => { for (const [key, value] of secrets) if (value.expires <= Date.now()) secrets.delete(key); };
   return {
+    async macRelease(): Promise<MacRelease> {
+      const reply = await readMacRelease?.();
+      if (!isRecord(reply) || (reply.channel !== "edge" && reply.channel !== "stable")
+        || (reply.state !== "verified" && reply.state !== "empty")) throw new ServiceError("Couldn't check for a signed Mac release.");
+      return { channel: reply.channel, state: reply.state };
+    },
     authorityStatus: () => onDemand(() => import("./authority.on-demand")).then((module) => module.authorityStatus()),
     unlockAuthority: () => onDemand(() => import("./authority.on-demand")).then((module) => module.unlockAuthority()),
     async discover() {

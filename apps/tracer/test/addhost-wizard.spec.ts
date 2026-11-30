@@ -149,20 +149,45 @@ test("the Mac card shows one copyable command and Back returns to SSH", async ({
   }
 });
 
-test("the Mac command follows the server release channel", async ({ page }) => {
-  await open(page, "&updates=1");
+test("the Mac card waits for the channel, and retries a failed check", async ({ page }) => {
+  await open(page);
+  let releaseAnswer!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseAnswer = resolve; });
+  let checks = 0;
+  await page.route("**/__mock/bootstrap/mac-release", async (route) => {
+    checks += 1;
+    if (checks === 1) {
+      await gate;
+      await route.fulfill({ status: 503 });
+    } else await route.fulfill({ json: { channel: "edge", state: "verified" } });
+  });
   await openWizard(page);
   await inWizard(page, "Mac").click();
-  const command = onScreen(page, "mac").locator("code");
-  await expect(command).toContainText("--channel stable");
-  await inWizard(page, "Back").click();
-  await page.evaluate(() => {
-    const fixture = window as unknown as { __updatesDouble: { setScenario(id: string): void } };
-    fixture.__updatesDouble.setScenario("edge");
-  });
-  await inWizard(page, "Mac").click();
-  await expect(command).toContainText("--channel edge");
+  const card = onScreen(page, "mac");
+  await expect(card.getByText("Checking for a signed Mac release…")).toBeVisible();
+  await expect(card.locator("code")).toHaveCount(0);
+  releaseAnswer();
+  await expect(card.getByText("Couldn't check for a signed Mac release.")).toBeVisible();
+  await expect(card.locator("code")).toHaveCount(0);
+  await card.getByRole("button", { name: "Retry" }).click();
+  await expect(card.locator("code")).toContainText("--channel edge");
+  expect(checks).toBe(2);
 });
+
+for (const channel of ["Edge", "Stable"]) {
+  test(`the Mac card hides Copy when ${channel} has no signed Mac release`, async ({ page }) => {
+    await open(page);
+    await page.route("**/__mock/bootstrap/mac-release", (route) =>
+      route.fulfill({ json: { channel: channel.toLowerCase(), state: "empty" } }));
+    await openWizard(page);
+    await inWizard(page, "Mac").click();
+    const card = onScreen(page, "mac");
+    await expect(card.getByText(`No signed Mac release for ${channel}`)).toBeVisible();
+    await expect(card.getByText("Wait for a signed Mac release on this channel, then retry.")).toBeVisible();
+    await expect(card.locator("code")).toHaveCount(0);
+    await expect(card.getByRole("button", { name: "Copy command" })).toHaveCount(0);
+  });
+}
 
 test("network access: detected, shown by name, and the host lands in Console and the sidebar", async ({ page }) => {
   await open(page);
@@ -892,7 +917,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
     await expect(failure.getByRole("heading", { name: "Add mac-ssh.lab from the Mac" })).toBeVisible();
     await expect(failure.locator(".ah-lede")).toHaveText("Macs join from their own terminal.");
     await expect(failure.locator(".ah-text")).toHaveText("On mac-ssh.lab, run:");
-    const command = `infraternal up ${new URL(page.url()).origin}`;
+    const command = `curl -qfsSL --proto-redir =https https://infraternal.com/install | sh -s -- --channel stable --join '${new URL(page.url()).origin}'`;
     await expect(failure.locator("[data-join-command]")).toHaveText(command);
     const copy = failure.locator("[data-ah='copy-join-command']");
     await expect(copy).toBeVisible();

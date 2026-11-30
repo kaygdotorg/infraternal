@@ -11,7 +11,11 @@ import type { ProvisioningService } from "../addhost/service";
 
 /** A scripted provisioning service for the mock canvas, with an optional scripted CA state. */
 export function createMockProvisioning(options: { savedKey: boolean; authority?: string }): ProvisioningService {
-  const real = createRealProvisioning();
+  const real = createRealProvisioning(async () => {
+    const response = await fetch("/__mock/bootstrap/mac-release", { cache: "no-store" });
+    if (!response.ok) throw new Error("The release check failed.");
+    return response.json();
+  });
   // A scripted lock stays unlocked for the rest of the tab's life, as a real server's does until it restarts, so a
   // reload after unlocking (a new sign-in) finds it open. Session storage is per tab and gone with it.
   const UNLOCKED_KEY = "mock-ca-unlocked";
