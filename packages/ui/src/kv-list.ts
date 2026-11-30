@@ -30,12 +30,15 @@
 import { copyTextInPlace } from "./copy-feedback";
 import { ICONS } from "./icons";
 
+/** One fact in a shared list, with optional copy text, action, or detail panel. */
 export interface KeyValueRow {
   key: string;
   value: string;
   meter?: number; // 0..100
   /** Copied instead of `value` when the value is an abbreviation (a short commit id). */
   copy?: string;
+  /** Keeps both ends of a separator-free identifier visible when it is wider than the row. */
+  middleEllipsis?: boolean;
   /** A technical subtitle under the key, for a plainly named row ("Connection delay": "Round-trip time to the server"). */
   hint?: string;
   /** A short title for the group this row starts or continues. Rows with the same consecutive group share one titled section. */
@@ -185,7 +188,15 @@ export function createKeyValueList(label: string): KeyValueList {
     const breakAfter = isUrl ? /(?<=[/\\.])/u : /(?<=[/\\])/u;
     const separator = isUrl ? /[/\\.]$/u : /[/\\]$/u;
     const content: Node[] = mark ? [mark] : [];
-    for (const part of row.value.split(/(\s+)/u)) {
+    run.toggleAttribute("data-middle-ellipsis", Boolean(row.middleEllipsis));
+    if (row.middleEllipsis) {
+      const characters = [...row.value], middle = Math.ceil(characters.length / 2);
+      for (const part of [characters.slice(0, middle), characters.slice(middle)]) {
+        const half = document.createElement("span");
+        half.textContent = part.join("");
+        content.push(half);
+      }
+    } else for (const part of row.value.split(/(\s+)/u)) {
       if (!part) continue;
       if (/^\s+$/u.test(part)) {
         content.push(document.createTextNode(part));
@@ -258,7 +269,7 @@ export function createKeyValueList(label: string): KeyValueList {
   /** What decides the structure: rows that differ only in value, mark, press and meter level patch in place. */
   const shapeOf = (rows: KeyValueRow[]): string => rows.map((r) => `${r.group ?? ""}\u0001${r.key}\u0001${r.hint ?? ""}\u0001${r.meter === undefined ? "-" : "m"}${r.wide ? "w" : ""}${r.wide && r.press ? "p" : ""}${r.panel ? "n" : ""}`).join("\u0002");
   let shape: string | undefined;
-  const sameFace = (a: KeyValueRow, b: KeyValueRow): boolean => a.value === b.value && a.mark === b.mark && a.press?.tip === b.press?.tip && Boolean(a.press) === Boolean(b.press);
+  const sameFace = (a: KeyValueRow, b: KeyValueRow): boolean => a.value === b.value && a.middleEllipsis === b.middleEllipsis && a.mark === b.mark && a.press?.tip === b.press?.tip && Boolean(a.press) === Boolean(b.press);
 
   const patch = (rows: KeyValueRow[]): void => {
     rows.forEach((row, i) => {
