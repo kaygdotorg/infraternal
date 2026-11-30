@@ -1,0 +1,203 @@
+//! What the node tells a writer when a directory flush fails, tested with
+//! injected failures (#609).
+
+use super::*;
+use crate::{
+    envelope::{VaultKey, seal_vault_envelope},
+    stream::VaultWriteStream,
+};
+
+/// Records the directories the store flushes and fails the chosen ones.
+#[derive(Default)]
+pub(super) struct FlushProbe {
+    flushed: Vec<PathBuf>,
+    failing: Vec<PathBuf>,
+}
+
+impl FlushProbe {
+    /// Notes a flush of `path`, failing it when the test asked for that.
+    pub(super) fn observe(&mut self, path: &Path) -> io::Result<()> {
+        if self.failing.iter().any(|failing| failing == path) {
+            return Err(io::Error::other("injected flush failure"));
+        }
+        self.flushed.push(path.to_path_buf());
+        Ok(())
+    }
+}
+
+/// Fixed current timestamp in Unix seconds.
+const NOW: i64 = 1_800_000_000;
+
+/// One enabled node whose vault directory does not exist yet.
+struct Fixture {
+    dir: tempfile::TempDir,
+    authority: TransferAuthority,
+    store: SecretsNodeStore,
+    vault_id: VaultId,
+}
+
+impl Fixture {
+    /// Creates a node storing under `<temp>/data/vaults`.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let authority = TransferAuthority::from_bytes([0x44u8; 32]);
+        let store = SecretsNodeStore::new(
+            "node-crash",
+            dir.path().join("data").join("vaults"),
+            authority.clone(),
+        );
+        store.set_role_enabled(true);
+        Self {
+            dir,
+            authority,
+            store,
+            vault_id: VaultId::generate(),
+        }
+    }
+
+    /// Returns the envelope for generation `generation`.
+    fn envelope(&self, generation: u64) -> VaultEnvelope {
+        let key = VaultKey::from_bytes([0x45u8; 32]);
+        let request = format!("req-{generation}");
+        seal_vault_envelope(&self.vault_id, generation, &key, &request, b"payload").expect("seal")
+    }
+
+    /// Returns a write grant for the step to `generation`.
+    fn grant(&self, generation: u64) -> TransferGrant {
+        self.authority
+            .issue(
+                "node-crash",
+                &self.vault_id,
+                TransferAction::Write,
+                Some(generation - 1),
+                "actor",
+                &format!("req-{generation}"),
+                NOW + 60,
+            )
+            .expect("grant")
+    }
+
+    /// Writes `envelope` as the step to its generation.
+    fn put(&self, envelope: &VaultEnvelope) -> Result<WriteReceipt, StorageError> {
+        let generation = envelope.generation;
+        self.store
+            .put_conditional(&self.grant(generation), generation - 1, envelope, NOW)
+    }
+
+    /// Makes flushes of `paths` fail from now on.
+    fn fail_flushes_of(&self, paths: &[&Path]) {
+        let mut probe = self.store.inner.flush_probe.lock().expect("probe");
+        probe.failing = paths.iter().map(|path| path.to_path_buf()).collect();
+        probe.flushed.clear();
+    }
+
+    /// Returns the directories flushed since the failures were last set.
+    fn flushed(&self) -> Vec<PathBuf> {
+        self.store
+            .inner
+            .flush_probe
+            .lock()
+            .expect("probe")
+            .flushed
+            .clone()
+    }
+
+    /// Returns the generation the node stores.
+    fn stored_generation(&self) -> u64 {
+        self.store
+            .read_stored_envelope(&self.vault_id)
+            .expect("read")
+            .map_or(0, |envelope| envelope.generation)
+    }
+}
+
+/// A failed flush after the rename reports the new file as stored but not
+/// confirmed, and sending the same envelope again confirms it.
+#[test]
+fn failed_flush_after_rename_reports_stored_but_unconfirmed() {
+    let node = Fixture::new();
+    let root = node.store.root_dir().to_path_buf();
+    node.put(&node.envelope(1)).expect("first write");
+
+    node.fail_flushes_of(&[&root]);
+    let second = node.envelope(2);
+    let receipt = node.put(&second).expect("the file is in place");
+    assert!(!receipt.durable);
+    assert_eq!(receipt.generation, 2);
+    assert_eq!(node.stored_generation(), 2);
+
+    let retry = node.put(&second).expect("retry");
+    assert!(retry.idempotent_retry);
+    assert!(!retry.durable);
+
+    node.fail_flushes_of(&[]);
+    let confirmed = node.put(&second).expect("retry");
+    assert!(confirmed.idempotent_retry && confirmed.durable);
+    assert_eq!(node.flushed(), vec![root]);
+}
+
+/// The first write flushes the parents of the directories it created; a failed
+/// parent flush is reported and retried by the next write.
+#[test]
+fn first_write_flushes_new_parent_directories_until_it_succeeds() {
+    let node = Fixture::new();
+    let root = node.store.root_dir().to_path_buf();
+    let data = node.dir.path().join("data");
+    let base = node.dir.path().to_path_buf();
+
+    node.fail_flushes_of(&[&base]);
+    assert!(!node.put(&node.envelope(1)).expect("first write").durable);
+    assert_eq!(node.flushed(), vec![root.clone(), data]);
+
+    node.fail_flushes_of(&[]);
+    assert!(node.put(&node.envelope(2)).expect("second write").durable);
+    assert_eq!(node.flushed(), vec![root.clone(), base]);
+
+    node.fail_flushes_of(&[]);
+    assert!(node.put(&node.envelope(3)).expect("third write").durable);
+    assert_eq!(node.flushed(), vec![root]);
+}
+
+/// A stream commit reports a failed flush the same way.
+#[test]
+fn failed_flush_after_a_stream_commit_reports_unconfirmed() {
+    let node = Fixture::new();
+    let bytes = serde_json::to_vec(&node.envelope(1)).expect("serialize");
+    let mut stream = VaultWriteStream::open(
+        &node.store,
+        &node.grant(1),
+        &node.vault_id,
+        0,
+        "req-1",
+        bytes.len(),
+        NOW,
+    )
+    .expect("open");
+    stream.write_frame(&bytes, NOW).expect("frame");
+    node.fail_flushes_of(&[node.store.root_dir()]);
+    let receipt = stream.finish(NOW).expect("the file is in place");
+    assert!(!receipt.durable);
+    assert_eq!(node.stored_generation(), 1);
+}
+
+/// A restore counts the vaults it could not confirm, and confirms them when run again.
+#[test]
+fn restore_counts_unconfirmed_vaults() {
+    let node = Fixture::new();
+    let bundle = BackupBundle {
+        version: 1,
+        envelopes: vec![node.envelope(1)],
+    };
+    node.fail_flushes_of(&[node.store.root_dir()]);
+    let report = node
+        .store
+        .restore_encrypted_backup(&bundle)
+        .expect("restore");
+    assert_eq!((report.restored_vaults, report.unconfirmed_vaults), (1, 1));
+    node.fail_flushes_of(&[]);
+    let again = node
+        .store
+        .restore_encrypted_backup(&bundle)
+        .expect("restore");
+    assert_eq!((again.unchanged_vaults, again.unconfirmed_vaults), (1, 0));
+}

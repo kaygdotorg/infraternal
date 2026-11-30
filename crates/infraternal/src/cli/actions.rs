@@ -50,6 +50,7 @@ struct PluginFactory {
     build: fn() -> PluginDefinition,
 }
 
+/// Compiled-in plugin factories registered into the static CLI action registry.
 fn factories() -> &'static [PluginFactory] {
     static FACTORIES: &[PluginFactory] = &[
         #[cfg(feature = "release")]
@@ -91,6 +92,11 @@ fn factories() -> &'static [PluginFactory] {
         PluginFactory {
             id: infraternal_plugin_backup::cli::ID,
             build: infraternal_plugin_backup::cli::plugin,
+        },
+        #[cfg(feature = "plugin-secrets")]
+        PluginFactory {
+            id: infraternal_plugin_secrets::ID,
+            build: infraternal_plugin_secrets::cli_plugin,
         },
         #[cfg(feature = "plugin-ssh")]
         PluginFactory {
@@ -1004,15 +1010,18 @@ mod tests {
         not(feature = "plugin-mesh"),
         not(feature = "plugin-proxy"),
         not(feature = "plugin-relay"),
+        not(feature = "plugin-secrets"),
         not(feature = "plugin-server"),
         not(feature = "plugin-ssh")
     ))]
+    /// Verifies that building with `--no-default-features` compiles out every optional plugin command.
     #[test]
     fn no_default_plugins_register_no_component_commands() {
         let registry = registry().expect("core CLI metadata is valid");
         for command in [
             ["agent", "up"],
             ["backup", "up"],
+            ["secrets", "status"],
             ["mesh", "up"],
             ["relay", "up"],
             ["server", "init"],

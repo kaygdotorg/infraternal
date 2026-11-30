@@ -2189,6 +2189,7 @@ dependencies = [
  "infraternal-plugin-relay",
  "infraternal-plugin-release",
  "infraternal-plugin-remote",
+ "infraternal-plugin-secrets",
  "infraternal-plugin-ssh",
  "infraternal-server",
  "infraternal-shim",
@@ -2555,6 +2556,26 @@ dependencies = [
  "tokio",
  "tokio-openssl",
  "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "infraternal-plugin-secrets"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "base16ct",
+ "base64 0.23.1",
+ "bip39",
+ "hkdf",
+ "infraternal-plugin-api",
+ "rand 0.10.4",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
  "zeroize",
 ]
 
