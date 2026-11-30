@@ -162,6 +162,8 @@ access (#341 B19).
     competitive free tier: [Tailscale Personal](https://tailscale.com/pricing)
     allows up to 6 users and [NetBird Free](https://netbird.io/pricing) up to
     5.
+    *Amended 2026-11-30 by the owner (#643):* the Community limit is six
+    active people. D411 sets the transition after a paid licence ends.
 33. **No paid feature work before there are users.** Build only the seams: the
     `ee/` directory, the license check and the role model.
 
@@ -3140,6 +3142,8 @@ access (#341 B19).
      else cannot sign in until a valid key is entered, and their data,
      sessions and settings are kept, not deleted. The warning starts
      before the end date and names how many people will lose access.
+     *Superseded on 2026-11-30 by the owner (#643):* use D411's six-person
+     limit, grace period and owner-controlled swaps.
 288. **`infraternal mux`: sessions are automatable from inside a session
      (owner, 2026-10-15; extends D241):**
      - **A deliberate command, never an escape sequence (Q1):** `infraternal
@@ -5332,3 +5336,25 @@ access (#341 B19).
        is measured against an in-process hand-off on the perf VM; the data
        path goes in-process only if the hop costs something noticeable.
        `relay_path` must build on macOS in slice 1.
+
+411. **Community keeps six active people after a 14-day grace period
+     (owner, 2026-11-30, #643; refines D32 and supersedes D287):**
+     - Community provides six active places. Licence validation and the code
+       that lifts that limit live in the Enterprise repository (D277).
+       The Community server provides an interface for Enterprise to report
+       the end time of a valid licence.
+     - If the server has more than six active people and no valid licence,
+       it starts a 14-day grace period. This also applies when a Community
+       server first opens a database with more than six active people.
+       The server uses its clock, keeps the deadline across restarts, and
+       audits the transition. The owner sees a banner each day with the
+       deadline date.
+     - At the deadline, the owner and the first five people to join keep
+       access by default. The server suspends the rest. It refuses sign-in,
+       ends sessions, and refuses device and mesh access for those people.
+       It keeps their data and credentials.
+     - The owner can choose who keeps access by swapping people in
+       Settings → People or with `infraternal people`, including during
+       the grace period.
+     - If the total number of people drops to six or less, or a valid
+       licence returns, the server restores suspended accounts at once.
