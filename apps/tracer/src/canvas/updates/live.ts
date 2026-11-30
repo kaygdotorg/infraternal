@@ -2,7 +2,7 @@
 /**
  * The live Updates source (#211, S5): the owner's Updates window and the Inbox item read this server's real update state through the
  * `release.update.*` actions (status, check, apply, rollback, history, settings) and the `release.channel.set` action, over the canvas
- * connection. It is the same `UpdatesSource` the test double plays, so nothing in the window knows which one it has.
+ * connection. These are the same actions a scoped API key, the `infraternal` command and an AI tool run (#686). It is the same `UpdatesSource` the test double plays, so nothing in the window knows which one it has.
  *
  * What the server says and what this file makes of it:
  *  - `status` (and the `release.update` topic, which streams the same state) gives the running version, channel, quiet window, what is
@@ -32,7 +32,7 @@ export interface UpdatesLink {
 interface ServerState {
   current?: string; channel?: string; available?: string | null; staged?: string | null; last_check?: number | null; last_error?: string | null;
   applied?: { version?: string; outcome?: string; reason?: string | null; at?: number } | null;
-  mode?: string; reason?: string | null; quiet_minutes?: number; rollback?: { to?: string; copy_taken_at?: number } | null;
+  mode?: string; reason?: string | null; automatic?: boolean; quiet_minutes?: number; rollback?: { to?: string; copy_taken_at?: number } | null;
 }
 
 /** The sentence for a refusal that carried none of its own. */
@@ -115,6 +115,8 @@ export async function connectUpdates(link: UpdatesLink): Promise<UpdatesSource &
         state: stateOf(server, local),
         running,
         channel: server.channel === "edge" ? "edge" : "stable",
+        // On by default (D251); only an explicit false turns it off.
+        automatic: server.automatic !== false,
         quietMinutes: server.quiet_minutes ?? 5,
         checkedAt: server.last_check ? server.last_check * 1000 : undefined,
         history,
@@ -137,6 +139,7 @@ export async function connectUpdates(link: UpdatesLink): Promise<UpdatesSource &
       try { await write("release.update.rollback", {}); } catch (error) { local = undefined; emit(); throw error; }
     },
     async setChannel(channel: Channel) { await write("release.channel.set", channel === "edge" ? { channel, confirmed: true } : { channel }); await refresh(); },
+    async setAutomatic(on) { await write("release.update.settings", { automatic: on }); await refresh(); },
     async setQuietMinutes(minutes) { await write("release.update.settings", { quiet_minutes: Math.round(minutes) }); await refresh(); },
     onChange(run) { listeners.add(run); return () => { listeners.delete(run); }; },
     dispose() { stop(); listeners.clear(); setUpdatesSource(undefined); },

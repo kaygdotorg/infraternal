@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * Where the owner's Updates controls get their facts (#211, S5): the state of this server's own automatic update, the two
- * settings that steer it (channel, quiet window), the history of past updates, and the four things the owner can ask for
- * (check now, update now, roll back, pick a channel).
+ * Where the owner's Updates controls get their facts (#211, S5): the state of this server's own update, the three settings
+ * that steer it (channel, automatic updates, quiet window), the history of past updates, and the things the owner can ask for
+ * (check now, update now, roll back, change a setting).
  *
  * The Settings window (`panel.on-demand.ts`) and the Inbox item (`notices.ts`; no toasts, owner 2026-11-22) read only this interface, so the
  * test double (canvas/mock/updates/double.ts) and the live source (the `release.update.*` RPCs) differ in where the facts come
@@ -61,6 +61,8 @@ export interface UpdateFacts {
   /** The version this server runs now. */
   running: string;
   channel: Channel;
+  /** Whether a downloaded update installs by itself after the quiet window; off, it waits for "Update now". */
+  automatic: boolean;
   /** Minutes without typing or attaching before an update may apply (D295 quiet window). */
   quietMinutes: number;
   /** When the last check finished, milliseconds since the epoch; undefined before the first. */
@@ -85,6 +87,8 @@ export interface UpdatesSource {
   /** Puts the previous version back, with the database copy taken before the update. */
   rollback(): Promise<void>;
   setChannel(channel: Channel): Promise<void>;
+  /** Turns automatic updates on or off (`release.update.settings`). */
+  setAutomatic(on: boolean): Promise<void>;
   setQuietMinutes(minutes: number): Promise<void>;
   /** Calls `run` when `facts()` would answer differently. Returns the remover. */
   onChange(run: () => void): () => void;

@@ -89,6 +89,25 @@ describe("the live source", () => {
     expect(source.facts().state).toEqual({ kind: "ready", version: "0.5.0" });
   });
 
+  test("automatic updates are on unless the server says off; the switch sends the settings action and reads the state again", async () => {
+    let state = status()();
+    const l = link({ "release.update.status": () => state, "release.update.history": () => ({ entries: [] }), "release.update.settings": () => { state = { ...state, automatic: false }; return state; } });
+    const source = await connectUpdates(l.l);
+    expect(source.facts().automatic).toBe(true);
+    await source.setAutomatic(false);
+    expect(source.facts().automatic).toBe(false);
+    expect(l.calls.filter(([id]) => id === "release.update.settings")).toEqual([["release.update.settings", { automatic: false }]]);
+    expect(l.confirmed()).toBe(0);
+  });
+
+  test("a check outside the admin window asks for the passkey once and checks again (D410)", async () => {
+    const l = link({ "release.update.status": status(), "release.update.history": () => ({ entries: [] }), "release.update.check": () => ({}) }, ["release.update.check"]);
+    const source = await connectUpdates(l.l);
+    await source.check();
+    expect(l.confirmed()).toBe(1);
+    expect(l.calls.filter(([id]) => id === "release.update.check").length).toBe(2);
+  });
+
   test("Edge is sent confirmed (the person confirmed it in the window); Stable is not", async () => {
     const l = link({ "release.update.status": status(), "release.update.history": () => ({ entries: [] }), "release.channel.set": () => ({}) });
     const source = await connectUpdates(l.l);

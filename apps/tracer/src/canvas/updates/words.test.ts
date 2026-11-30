@@ -17,7 +17,7 @@ describe("Updates words", () => {
   test("every scenario of the double has a status sentence, and no status leaks an enum name", () => {
     for (const scenario of UPDATE_SCENARIOS) {
       const facts = scenario.facts(NOW);
-      const line = statusLine(facts.state, facts.quietMinutes);
+      const line = statusLine(facts.state, facts.quietMinutes, facts.automatic);
       expect(line.value.length).toBeGreaterThan(0);
       expect(`${line.value} ${line.detail ?? ""}`).not.toMatch(/rolled-back|downloading|applying|switching|undefined/);
     }
@@ -28,6 +28,11 @@ describe("Updates words", () => {
     expect(line.value).toBe("0.5.0 is ready");
     expect(line.detail).toContain("5 min");
     expect(inboxTitle("0.5.0")).toBe("Update ready · 0.5.0");
+  });
+
+  test("with automatic updates off the waiting state promises no install by itself", () => {
+    expect(statusLine({ kind: "ready", version: "0.5.0" }, 5, false).detail).toBe("It installs when you choose Update now.");
+    expect(statusLine({ kind: "off", reason: "Not root." }, 5).value).toBe("Updates are not available");
   });
 
   test("download progress is the meter and the percentage", () => {
