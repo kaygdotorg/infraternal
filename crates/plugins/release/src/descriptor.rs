@@ -44,6 +44,7 @@ pub const CHANNEL_SET: ActionDef = ActionDef {
     api_scope: None,
     fresh_passkey: false,
 };
+/// Look up the selected channel and, on request, check whether it supports a Mac install.
 pub const LATEST: ActionDef = ActionDef {
     id: "release.latest",
     summary: "Show the newest verified release on the server's channel.",
@@ -51,8 +52,11 @@ pub const LATEST: ActionDef = ActionDef {
         "Read the newest release the server has published for its channel.",
         "Check its signature before trusting it.",
         "If stable has no release yet the command says so; it never falls back to edge.",
+        "Pass platform macos to require a signed channel pointer and a Mac bundle that meets the installer's minimum version.",
     ],
-    input: CHANNEL_GET.input,
+    input: SchemaRef(
+        r#"{"type":"object","properties":{"platform":{"enum":["macos"]}},"additionalProperties":false}"#,
+    ),
     output: SchemaRef("VerifiedRelease"),
     permission: Permission::One("server.configure"),
     effect: Effect::Read,

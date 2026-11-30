@@ -15,6 +15,10 @@ use tokio::sync::Semaphore;
 /// The server supplies its existing download/signature engines; a disabled plugin owns no work.
 pub trait ReleaseLookup: Send + Sync {
     fn latest<'a>(&'a self, channel: &'a str) -> Operation<'a, Result<Value, &'static str>>;
+    /// Check whether a first-time Mac install can use the selected channel.
+    fn latest_mac<'a>(&'a self, _channel: &'a str) -> Operation<'a, Result<Value, &'static str>> {
+        Box::pin(async { Err("Mac release checks are unavailable") })
+    }
     /// The persisted update state (#211 S3) as JSON; see [`crate::update::UpdateState`].
     /// Lookups without server state report that updates are unavailable.
     /// # Errors
@@ -34,6 +38,24 @@ pub trait ReleaseLookup: Send + Sync {
     fn update_history(&self) -> Vec<crate::history::Entry> {
         Vec::new()
     }
+}
+
+/// The normal lookup accepts an empty object. A Mac install explicitly asks for stricter metadata.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LatestInput {
+    #[serde(default)]
+    platform: LatestPlatform,
+}
+
+/// Which metadata must be authenticated for this call.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LatestPlatform {
+    #[default]
+    #[serde(skip_deserializing)]
+    General,
+    Macos,
 }
 
 /// Read the release plugin's switch and channel from the server database, with the
@@ -222,6 +244,9 @@ impl ReleaseService {
         if action == UPDATE_SETTINGS.id {
             return self.update_settings(input, host).await;
         }
+        if action == LATEST.id {
+            return self.latest(input).await;
+        }
         parse_empty(input).map_err(|_| "invalid input")?;
         if action == UPDATE_ROLLBACK.id {
             self.require_fresh(host).await?;
@@ -246,10 +271,27 @@ impl ReleaseService {
         }
         if action == CHANNEL_GET.id {
             Ok(json!({"channel":channel}))
-        } else if action == LATEST.id {
-            self.lookup.latest(&channel).await
         } else {
             Err("invalid input")
+        }
+    }
+
+    /// Resolve the channel inside the same call that checks its metadata.
+    async fn latest(&self, input: &[u8]) -> Result<Value, &'static str> {
+        let input: LatestInput = serde_json::from_slice(input).map_err(|_| "invalid input")?;
+        let (enabled, channel) = settings(&self.pool).await?;
+        if !enabled {
+            return Err("release unavailable");
+        }
+        match input.platform {
+            LatestPlatform::General => self.lookup.latest(&channel).await,
+            LatestPlatform::Macos => {
+                let result = self.lookup.latest_mac(&channel).await?;
+                if settings(&self.pool).await? != (true, channel) {
+                    return Err("the release channel changed during the check");
+                }
+                Ok(result)
+            }
         }
     }
 

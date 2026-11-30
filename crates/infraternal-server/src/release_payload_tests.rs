@@ -97,14 +97,39 @@ impl Bucket {
     /// Starts a bucket serving `files` on the fixed loopback `address`, for a proof whose
     /// server must find the same origin again after a reboot (#211 S4).
     pub(crate) fn at(address: SocketAddr, files: HashMap<String, Vec<u8>>) -> Self {
-        Self::on(TcpListener::bind(address).unwrap(), files, false)
+        Self::on(
+            TcpListener::bind(address).unwrap(),
+            files,
+            false,
+            String::new(),
+        )
+    }
+    /// Send the supplied header lines with successful channel pointer responses.
+    #[cfg(feature = "release")]
+    pub(crate) fn with_pointer_headers(files: HashMap<String, Vec<u8>>, headers: String) -> Self {
+        Self::on(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            files,
+            false,
+            headers,
+        )
     }
     /// Starts a bucket serving `files`; with `refused` it answers every request with an error status.
     fn with_response(files: HashMap<String, Vec<u8>>, refused: bool) -> Self {
-        Self::on(TcpListener::bind("127.0.0.1:0").unwrap(), files, refused)
+        Self::on(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            files,
+            refused,
+            String::new(),
+        )
     }
     /// Serve `files` (or refusals) on `listener` until dropped.
-    fn on(listener: TcpListener, files: HashMap<String, Vec<u8>>, refused: bool) -> Self {
+    fn on(
+        listener: TcpListener,
+        files: HashMap<String, Vec<u8>>,
+        refused: bool,
+        headers: String,
+    ) -> Self {
         listener.set_nonblocking(true).unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let files = Arc::new(StdMutex::new(files));
@@ -132,9 +157,15 @@ impl Bucket {
                             "404 Not Found"
                         };
                         let body = body.map_or(&[][..], Vec::as_slice);
+                        let headers =
+                            if status == "200 OK" && path.starts_with("/releases/channels/") {
+                                headers.as_str()
+                            } else {
+                                ""
+                            };
                         write!(
                             socket,
-                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
                             body.len()
                         )
                         .unwrap();

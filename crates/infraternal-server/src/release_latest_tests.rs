@@ -6,6 +6,201 @@ use infraternal_plugin_release::descriptor::{EDGE_OPT_IN, STABLE_EMPTY};
 use infraternal_plugin_release::service::ReleaseLookup;
 use std::sync::atomic::Ordering;
 
+/// Sign test data exactly as the installer expects, using the fixture's disposable key.
+fn sign_fixture(path: &Path, key: &Path, namespace: &str, data: &[u8]) -> Vec<u8> {
+    std::fs::write(path, data).unwrap();
+    let signature = path.with_extension("sig");
+    if signature.exists() {
+        std::fs::remove_file(&signature).unwrap();
+    }
+    let signed = std::process::Command::new("ssh-keygen")
+        .args(["-Y", "sign", "-f"])
+        .arg(key)
+        .args(["-n", namespace])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(signed.status.success());
+    std::fs::read(signature).unwrap()
+}
+
+/// A first-time Mac install must agree with the installer about the pointer, floor and signed bundle.
+#[tokio::test]
+async fn mac_install_uses_the_signed_pointer_floor_and_manifest() {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let fixture = Release::new(16);
+    let key = fixture.root.join("mac-fixture-key");
+    assert!(
+        std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+    let trust = format!(
+        "release@infraternal.com namespaces=\"infraternal-release\" ssh-ed25519 {} fixture\n",
+        public.split_whitespace().nth(1).unwrap()
+    );
+    for (channel, version, mac, pointer, listed_channel, expected, count) in [
+        (
+            "edge",
+            "edge-20261129T000000Z",
+            true,
+            "valid",
+            "edge",
+            "verified",
+            4,
+        ),
+        (
+            "stable",
+            "000.001.000",
+            true,
+            "valid",
+            "stable",
+            "verified",
+            4,
+        ),
+        (
+            "stable",
+            "9999999999999999999999.0.0",
+            true,
+            "valid",
+            "stable",
+            "verified",
+            4,
+        ),
+        (
+            "edge",
+            "edge-20261130T110544Z",
+            false,
+            "valid",
+            "edge",
+            "empty",
+            4,
+        ),
+        (
+            "edge",
+            "edge-20261128T235959Z",
+            true,
+            "valid",
+            "edge",
+            "empty",
+            1,
+        ),
+        (
+            "stable",
+            "0.0.9999999999999999999999",
+            true,
+            "valid",
+            "stable",
+            "empty",
+            1,
+        ),
+        (
+            "edge",
+            "edge-20261129T000000Z",
+            true,
+            "missing",
+            "edge",
+            "empty",
+            1,
+        ),
+        (
+            "edge",
+            "edge-20261129T000000Z",
+            true,
+            "duplicate",
+            "edge",
+            "empty",
+            1,
+        ),
+        (
+            "edge",
+            "edge-20261129T000000Z",
+            true,
+            "wrong",
+            "edge",
+            "empty",
+            1,
+        ),
+        (
+            "edge",
+            "edge-20261129T000000Z",
+            true,
+            "valid",
+            "stable",
+            "empty",
+            1,
+        ),
+    ] {
+        let path = format!("/releases/{version}");
+        let version_file = format!("{version}\n");
+        let mut manifest = format!(
+            "{:x}  VERSION\n",
+            base16ct::HexDisplay(&Sha256::digest(&version_file))
+        );
+        if mac {
+            writeln!(
+                manifest,
+                "{:x}  infraternal-macos-arm64.zip",
+                base16ct::HexDisplay(&Sha256::digest(b"fixture"))
+            )
+            .unwrap();
+        }
+        let signature = sign_fixture(
+            &fixture.root.join("new-sums"),
+            &key,
+            "infraternal-release",
+            manifest.as_bytes(),
+        );
+        let transcript = if pointer == "wrong" {
+            "edge\nedge-20261129T000001Z\n".to_owned()
+        } else {
+            format!("{channel}\n{version}\n")
+        };
+        let signed_pointer = sign_fixture(
+            &fixture.root.join("new-pointer"),
+            &key,
+            "infraternal-channel",
+            transcript.as_bytes(),
+        );
+        let encoded: String = String::from_utf8(signed_pointer)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('-'))
+            .collect();
+        let header = format!("X-Infraternal-Channel-Signature: {encoded}\r\n");
+        let headers = match pointer {
+            "missing" => String::new(),
+            "duplicate" => header.repeat(2),
+            _ => header,
+        };
+        let bucket = Bucket::with_pointer_headers(
+            [
+                (format!("/releases/channels/{channel}.json"), serde_json::json!({"version": version, "channel": listed_channel, "files": ["infraternal-macos-arm64.zip"]}).to_string().into_bytes()),
+                (format!("{path}/VERSION"), version_file.into_bytes()),
+                (format!("{path}/SHA256SUMS"), manifest.into_bytes()),
+                (format!("{path}/SHA256SUMS.sig"), signature),
+            ].into(),
+            headers,
+        );
+        let lookup = VerifiedLookup::new(
+            fixture.root.clone(),
+            bucket.origin.clone(),
+            Arc::new(Engine {
+                trust: Some(trust.clone()),
+            }),
+        );
+        let result = lookup.latest_mac(channel).await.unwrap();
+        assert_eq!(result["channel"], channel);
+        assert_eq!(result["state"], expected, "{channel} {version} {pointer}");
+        assert_eq!(bucket.requests.load(Ordering::Relaxed), count);
+    }
+}
+
 #[tokio::test]
 async fn stable_empty_reports_opt_in_without_edge_request() {
     let release = Release::new(16);

@@ -26,10 +26,10 @@
  */
 import { createSpinner, hostIconMarkup, hostSourceIconMarkup, installFocusRing, mountChipInput, mountStepStatus, PaneStepper, Spring, springCheckbox, createKeyValueList } from "../../../../../packages/ui/src/index";
 import { triggeredByKeyboard } from "../../../../../packages/ui/src/input-source";
-import { copyFeedback, CLIPBOARD, swapIcon } from "../../../../../packages/ui/src/copy-feedback";
 import type { Chip, ChipInputController, HostPlatform, HostSource, StepStatusController, Tick, ToastController } from "../../../../../packages/ui/src/index";
 import { awaitingFresh, awaitingKey, foldEvent, pendingTarget, ProvisioningRun, targetIdFor } from "../../provisioning-client";
 import type { BootstrapEvent, FailureDetail, StartTarget, TargetView } from "../../provisioning-client";
+import { onDemand } from "../../on-demand";
 import type { FlowHost, FlowSurface } from "./flow-host";
 import { hostKeyPresentation } from "./host-key";
 import { ICON, escapeHtml, svg } from "./icons";
@@ -40,7 +40,6 @@ import { ServiceError } from "./service";
 import { runUnlock } from "./authority-run.on-demand";
 import type { AddHostSink, DiscoveredHost, EnrolledHost, InstallCommand, ProvisioningService, SavedKey, ServerKey } from "./service";
 import { EASE_OUT } from "../../../../../packages/ui/src/motion";
-import { updatesSource } from "../updates/source";
 
 /** Trusted bootstrap boundaries use plain labels in the existing details disclosure. */
 const FAILED_STEP_LABELS: Record<NonNullable<FailureDetail["failed_step"]>, string> = {
@@ -377,25 +376,37 @@ export class Wizard {
   /** Show the local Mac join without starting an SSH setup. */
   private renderMac(page: HTMLElement): void {
     page.innerHTML = `${this.hero(ICON.terminal)}<h1 class="ah-title">Add a Mac</h1>
-      <p class="ah-lede">Run this in Terminal on the Mac you want to add.</p>
-      ${this.macJoinBlock()}
-      <p class="ah-text">Allow the mesh helper, then open the link in Terminal to approve the Mac with your passkey.</p>`;
-    this.setMacJoinCommand(page);
+      ${this.macReleaseBlock("Run this in Terminal on the Mac you want to add.")}`;
+    void this.checkMacRelease(page);
     this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back">Back</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="close"><span>Done</span></button>`);
   }
 
-  /** Use the same copy control for the Mac card and an SSH attempt that found a Mac. */
-  private macJoinBlock(): string {
-    return `<div class="auth-command ah-local-command" role="group" aria-label="Join command"><code data-join-command></code><button class="icon-action" type="button" data-ah="copy-join-command" aria-label="Copy command">${swapIcon(CLIPBOARD)}</button></div>`;
+  /** Both entry points keep the instruction hidden until the server can offer it. */
+  private macReleaseBlock(instruction: string): string {
+    return `<div data-mac-release data-instruction="${escapeHtml(instruction)}"><div aria-live="polite" data-mac-status></div><div data-mac-command></div></div>`;
   }
 
-  /** Use the server's channel and pass only its public origin as a literal argument. */
-  private setMacJoinCommand(page: HTMLElement): void {
-    const origin = location.origin.replaceAll("'", "'\\''");
-    const channel = updatesSource()?.facts().channel === "edge" ? "edge" : "stable";
-    const command = `curl -qfsSL --proto-redir =https https://infraternal.com/install | sh -s -- --channel ${channel} --join '${origin}'`;
-    page.querySelector<HTMLElement>("[data-join-command]")!.textContent = command;
-    page.querySelector<HTMLButtonElement>("[data-ah='copy-join-command']")!.dataset.command = command;
+  /** Load the selected channel and Mac availability together. Leaving the page discards its answer. */
+  private async checkMacRelease(page: HTMLElement): Promise<void> {
+    const section = page.querySelector<HTMLElement>("[data-mac-release]")!;
+    const status = section.querySelector<HTMLElement>("[data-mac-status]")!;
+    const content = section.querySelector<HTMLElement>("[data-mac-command]")!;
+    const stillHere = (): boolean => this.alive && !this.closing && this.current === page;
+    status.innerHTML = `<p class="ah-lede">Checking for a signed Mac release…</p>`;
+    content.replaceChildren();
+    try {
+      const [{ renderMacRelease }, release] = await Promise.all([
+        onDemand(() => import("./mac-release.on-demand")),
+        this.deps.service.macRelease(),
+      ]);
+      if (!stillHere()) return;
+      renderMacRelease(section, release, page.dataset.page === "mac");
+      if (release.state === "verified") return;
+    } catch {
+      if (!stillHere()) return;
+      status.innerHTML = `<p class="ah-lede">Couldn't check for a signed Mac release.</p>`;
+    }
+    content.innerHTML = `<button class="ui-button ah-secondary" type="button" data-ah="retry-mac-release">Retry</button>`;
   }
 
   /** How a target relates to the listed hosts that are not added yet. */
@@ -938,11 +949,11 @@ export class Wizard {
     const closing = guide.fix === "start-fresh" && !replaceStuck ? job.view.failure?.closes?.terminals ?? [] : [];
     const retirement = guide.fix === "retire-install" ? job.view.failure?.retirement : undefined;
     page.innerHTML = `${this.hero(icon, guide.tone === "danger" ? "danger" : "")}<h1 class="ah-title">${escapeHtml(guide.title)}</h1>
-      <p class="ah-lede">${escapeHtml(guide.happened)}</p>${guide.next ? `
-      <p class="ah-text">${escapeHtml(guide.next)}</p>` : ""}${localJoin ? this.macJoinBlock() : ""}${closing.length ? `
+      <p class="ah-lede">${escapeHtml(guide.happened)}</p>${localJoin ? this.macReleaseBlock(guide.next) : guide.next ? `
+      <p class="ah-text">${escapeHtml(guide.next)}</p>` : ""}${closing.length ? `
       <p class="ah-text" data-terminal-summary>${closing.length === 1 ? "1 open terminal. Start fresh closes it." : `${closing.length} open terminals. Start fresh closes them.`}</p>
       <div class="ah-keyblock" data-kv></div>` : ""}${retirement?.install ? `<div class="ah-keyblock" data-retirement></div>` : ""}${this.detailsBlock(job)}`;
-    if (localJoin) this.setMacJoinCommand(page);
+    if (localJoin) void this.checkMacRelease(page);
     if (closing.length) {
       const list = createKeyValueList("The terminals Start fresh closes");
       list.set(closing.map((terminal, index) => ({ key: `Terminal ${index + 1}`, value: takeoverTerminalLabel(terminal) })));
@@ -1324,7 +1335,11 @@ export class Wizard {
     else if (action === "take-over") { if (this.fixing) this.takeOver(this.fixing); }
     else if (action === "back-failure") this.go("failure", -1);
     else if (action === "install") { this.installFrom = this.page === "choose" ? "choose" : "failure"; this.go("install"); }
-    else if (action === "copy-join-command") { const command = target.dataset.command; if (command) void copyFeedback(target, command, event.detail === 0); }
+    else if (action === "retry-mac-release" && this.current?.contains(target)) {
+      this.current.tabIndex = -1;
+      this.current.focus({ preventScroll: true });
+      void this.checkMacRelease(this.current);
+    }
     else if (action === "back-install") this.go(this.installFrom, -1);
     else if (action === "trust-key") void this.trustKey();
     else if (action === "submit-method") void this.submitMethod();

@@ -42,7 +42,23 @@ pub(crate) async fn download_progress(
     max: u64,
     progress: Option<&tokio::sync::watch::Sender<u64>>,
 ) -> Result<(), DownloadError> {
-    fetch(address, destination, max, progress).await
+    fetch(address, destination, max, progress).await.map(drop)
+}
+
+/// Save a channel pointer and return its one signature header from the same response.
+#[cfg(feature = "release")]
+pub(crate) async fn download_channel(
+    address: &str,
+    destination: &Path,
+    max: u64,
+) -> Result<Option<String>, DownloadError> {
+    let headers = fetch(address, destination, max, None).await?;
+    let all = headers.get_all("x-infraternal-channel-signature");
+    let mut values = all.iter();
+    let signature = values.next().and_then(|value| value.to_str().ok());
+    Ok(signature
+        .filter(|value| (80..=512).contains(&value.len()) && values.next().is_none())
+        .map(str::to_owned))
 }
 
 /// Give each connection/handshake exchange a short bound, independent of body length.
@@ -51,7 +67,7 @@ async fn fetch(
     destination: &Path,
     max: u64,
     progress: Option<&tokio::sync::watch::Sender<u64>>,
-) -> Result<(), DownloadError> {
+) -> Result<hyper::HeaderMap, DownloadError> {
     let url = url::Url::parse(address).map_err(|_| DownloadError::Network)?;
     let name = url.host_str().ok_or(DownloadError::Network)?;
     let port = url.port_or_known_default().ok_or(DownloadError::Network)?;
@@ -108,7 +124,7 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     destination: &Path,
     max: u64,
     progress: Option<&tokio::sync::watch::Sender<u64>>,
-) -> Result<(), DownloadError> {
+) -> Result<hyper::HeaderMap, DownloadError> {
     let (mut sender, connection) = tokio::time::timeout(
         DOWNLOAD_IDLE,
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)),
@@ -137,7 +153,7 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         hyper::StatusCode::OK => (),
         _ => return Err(DownloadError::Http),
     }
-    let mut body = response.into_body();
+    let (parts, mut body) = response.into_parts();
     let mut file = tokio::time::timeout(
         DOWNLOAD_IDLE,
         tokio::fs::OpenOptions::new()
@@ -180,7 +196,7 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .await
         .map_err(|_| DownloadError::Storage)?
         .map_err(|_| DownloadError::Storage)?;
-    Ok(())
+    Ok(parts.headers)
 }
 struct Connection(tokio::task::JoinHandle<()>);
 impl Drop for Connection {
