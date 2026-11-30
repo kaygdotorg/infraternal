@@ -17,6 +17,21 @@ These items are decided and no longer open:
    lacks the free memory or disk space the VM asks for (above a host safety
    reserve), and shows a plain message stating what is short. Owners may also
    set an optional per-host quota.
+4. **Outbound access by default.** A new VM uses outbound-only networking.
+   The user can request mesh enrollment.
+
+### Corrections after checking the sources
+
+- **39.51 ms** is the median time for two API calls to finish on one host.
+  The VMMs used TCP loopback and opened the same local disk file. This tells us
+  how fast that fixture migrated VM state. A live move between two hosts and
+  the length of the guest pause remain unmeasured.
+  [Run log](https://git.kayg.org/attachments/98e96060-bdcb-4818-97bc-dcaf75a17870) ·
+  [Harness excerpt](https://git.kayg.org/kayg/infraternal/issues/673#issuecomment-111124)
+- **Cloud Hypervisor v55.0 removed Intel TDX support** while the project works
+  on a new implementation. [Release notes](https://github.com/cloud-hypervisor/cloud-hypervisor/releases/tag/v55.0)
+- **CVE-2026-137974 applies to TuneD.** The survey had listed it under
+  libkrun. [CVE from its assigning authority](https://bugzilla.redhat.com/show_bug.cgi?id=CVE-2026-137974)
 
 Related prior decisions: [D2, D34, D178, D261, D277 and D282](../../DECISIONS.md).
 D2 keeps infraternal self-hosted. D34 places Proxmox LXC in S5 and VMs in S6.
@@ -364,9 +379,6 @@ $ infraternal vm new --image debian-13 --size large --host edge-arm
    mesh, start — works on every host with local disks) in slice 1, and add
    Cloud Hypervisor live migration later when shared storage is present?
    *(Recommended: yes, cold move first.)*
-4. **Default guest network:** Keep **outbound-only** (or no network) by default,
-   with opt-in mesh enrollment for persistent VMs? *(Recommended: outbound-only
-   default for sandboxes, opt-in mesh address.)*
-5. **Mockup approval:** Review the clickable VMs mockup states (desktop and
+4. **Mockup approval:** Review the clickable VMs mockup states (desktop and
    phone, Ink and Paper) and approve or request changes before any product code
    starts.
