@@ -486,7 +486,7 @@ struct Peer {
     /// peer whose last endpoint was the loopback shim.
     restore: Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
     /// Connected loopback socket for receiving engine traffic and injecting relay traffic.
-    socket: ShimSocket,
+    socket: Arc<ShimSocket>,
     /// A delayed session start is pending (see `settle`).
     starting: std::sync::atomic::AtomicBool,
     state: Mutex<PeerState>,
@@ -1032,6 +1032,27 @@ async fn stale(
     pending::<()>().await;
 }
 
+/// Window in which consecutive `stale()` relay replacements count as flapping and back off.
+const STALE_WINDOW: Duration = Duration::from_secs(10);
+/// Starting backoff for repeated rapid `stale()` relay replacements (J1551 P1).
+const STALE_BACKOFF: Duration = Duration::from_millis(500);
+/// Maximum backoff for repeated rapid `stale()` relay replacements (J1551 P1).
+const STALE_BACKOFF_MAX: Duration = Duration::from_secs(8);
+
+/// How long to wait before redialing after `replaces` consecutive `stale()` replacements
+/// within [`STALE_WINDOW`]. The first replacement reconnects immediately (zero delay) so a
+/// single wake or source change recovers within 1 s; repeated flaps back off exponentially.
+fn stale_backoff(replaces: u32) -> Duration {
+    if replaces <= 1 {
+        Duration::ZERO
+    } else {
+        let shift = (replaces - 2).min(4);
+        STALE_BACKOFF
+            .saturating_mul(1_u32 << shift)
+            .min(STALE_BACKOFF_MAX)
+    }
+}
+
 /// What every task of one node's relay paths shares: identity, relay connections, peers,
 /// counters and the clock the path rule reads.
 struct Shared {
@@ -1047,6 +1068,8 @@ struct Shared {
     underlay: Option<watch::Receiver<bool>>,
     /// Network changes this node was told about ([`RelayPaths::network_changed`]).
     network: watch::Sender<NetworkChange>,
+    /// Shared per-relay-slot budget for post-change fresh rehandshakes ([`carry`]).
+    carry: carry::Budget,
     fallback: Option<TcpFallback>,
     relays: Vec<RelaySpec>,
     /// For an extra TCP slot, the index of its QUIC sibling among the listed relays.
@@ -1366,6 +1389,7 @@ impl RelayPaths {
             quic,
             underlay,
             network: watch::channel(NetworkChange::default()).0,
+            carry: carry::Budget::new(relays.len()),
             fallback,
             standby_for: standby_for.into(),
             live: relays.iter().map(|_| RwLock::new(None)).collect(),
@@ -1467,7 +1491,7 @@ impl RelayPaths {
         // Connected: only the selected engine's UDP socket can feed this shim. Do not
         // update the peer endpoint until settle confirms an active relay; updating both
         // endpoints while the direct path is still pending starts crossed handshakes.
-        let socket = ShimSocket::bind(self.shared.wg_port)?;
+        let socket = Arc::new(ShimSocket::bind(self.shared.wg_port)?);
         let local = socket.local_addr()?;
         let relayed_peer = dataplane::Peer {
             endpoint: Some(local),
@@ -2560,7 +2584,6 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
         let peer = peer.clone();
         let prepare_handshake = peer.prepare_handshake.clone();
         let handshake_starter = peer.handshake_starter.clone();
-        let rehandshake = peer.rehandshake.clone();
         let initiates = peer.both_start || shared.local < peer.key;
         let fresh = carry::recently_changed(&shared);
         tokio::spawn(async move {
@@ -2573,12 +2596,15 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
             }
             tokio::time::sleep(SETTLE).await;
             peer.starting.store(false, Ordering::Release);
-            if initiates && read(&peer.active).is_some() {
+            let active_slot = read(&peer.active).as_ref().map(|(live, _)| live.index);
+            if initiates && let Some(slot) = active_slot {
                 // A link formed within 30 s of a network change (including on a replaced
-                // relay connection) must send a fresh handshake even over a live session
-                // (J1487-3, W1).
+                // relay connection) sends a fresh handshake even over a live session
+                // (J1487-3, W1), bounded through the shared per-slot carry budget
+                // (1/s, 128 pairs per turn, cursor rotation) so flapping with many peers
+                // cannot burst (J1551 P1).
                 if fresh || carry::recently_changed(&shared) {
-                    let _ = tokio::task::spawn_blocking(move || rehandshake()).await;
+                    carry::request_link_rehandshake(&shared, slot, peer.host);
                 } else {
                     let _ = tokio::task::spawn_blocking(move || handshake_starter()).await;
                 }
@@ -2650,6 +2676,8 @@ async fn watch_relay_mtu(shared: Arc<Shared>, live: Arc<Live>) {
 /// Keep one relay connected, apply its notices, and repair pairs when it goes.
 async fn drive(shared: Arc<Shared>, index: usize) {
     let mut failures = 0_u32;
+    let mut stale_replaces = 0_u32;
+    let mut last_stale: Option<Instant> = None;
     let mut last_healthy = None;
     let mut udp_unreachable_until = None;
     let mut underlay = shared.underlay.clone();
@@ -2675,13 +2703,32 @@ async fn drive(shared: Arc<Shared>, index: usize) {
             biased;
             () = underlay_changed(&mut underlay) => {
                 failures = 0;
+                stale_replaces = 0;
+                last_stale = None;
                 continue;
             }
             () = stale(&shared, index, &mut changes, dialed) => {
-                // The new path may carry UDP again; retry soon while it comes up.
+                // The new path may carry UDP again; retry soon while it comes up,
+                // backing off if stale replacements repeat rapidly (J1551 P1).
                 failures = 0;
                 udp_unreachable_until = None;
                 last_healthy = Some(Instant::now());
+                stale_replaces = if last_stale.is_some_and(|at| at.elapsed() < STALE_WINDOW) {
+                    stale_replaces.saturating_add(1)
+                } else {
+                    1
+                };
+                last_stale = Some(Instant::now());
+                let wait = stale_backoff(stale_replaces);
+                if !wait.is_zero() {
+                    tokio::select! {
+                        () = underlay_changed(&mut underlay) => {
+                            stale_replaces = 0;
+                            last_stale = None;
+                        }
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                }
                 continue;
             }
             connection = connect(&shared, spec, connect_deadline, try_udp) => connection,
@@ -2693,6 +2740,25 @@ async fn drive(shared: Arc<Shared>, index: usize) {
             let replaced = stale(&shared, index, &mut changes, dialed);
             if serve(&shared, index, client, notices, &mut underlay, replaced).await {
                 udp_unreachable_until = None;
+                stale_replaces = if last_stale.is_some_and(|at| at.elapsed() < STALE_WINDOW) {
+                    stale_replaces.saturating_add(1)
+                } else {
+                    1
+                };
+                last_stale = Some(Instant::now());
+                let wait = stale_backoff(stale_replaces);
+                if !wait.is_zero() {
+                    tokio::select! {
+                        () = underlay_changed(&mut underlay) => {
+                            stale_replaces = 0;
+                            last_stale = None;
+                        }
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                }
+            } else {
+                stale_replaces = 0;
+                last_stale = None;
             }
             last_healthy = Some(Instant::now());
             failures = 0;
@@ -3852,7 +3918,7 @@ mod review_j375_tests {
             route_mtu_updater: callback,
             use_direct: None,
             restore: Arc::new(|| Ok(())),
-            socket: ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap(),
+            socket: Arc::new(ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap()),
             starting: AtomicBool::new(false),
             route_mtu_generation: Mutex::new(0),
             state: Mutex::new(PeerState {
@@ -3877,6 +3943,7 @@ mod review_j375_tests {
             }),
             underlay: None,
             network: watch::channel(NetworkChange::default()).0,
+            carry: carry::Budget::new(0),
             fallback: None,
             standby_for: Arc::from([]),
             relays: vec![],

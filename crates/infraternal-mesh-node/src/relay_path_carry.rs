@@ -1,5 +1,5 @@
-//! Starts the relayed pairs' handshakes once a relay carries again after a network
-//! change (#704).
+//! Starts the relayed pairs' handshakes once a relay carries again or forms a link
+//! shortly after a network change (#704, J1487-3, J1487-7, J1551).
 //!
 //! A recovery round's handshake leaves as soon as the node hears of the change, which
 //! can be before a relay connection that outlived the outage carries anything again; it
@@ -7,14 +7,22 @@
 //! acknowledgement that arrives on a connection after a change shows that it carries
 //! now, and the pairs on it get a fresh handshake at that moment, whatever the timing
 //! of the change's notices.
+//!
+//! Both surviving connections that carry again and newly formed links within [`WATCH`]
+//! of a network change share one per-relay-slot [`Budget`] (`EVERY = 1 s`,
+//! `PAIRS = 128`, round-robin cursor), so a flapping network with thousands of peers
+//! cannot trigger an unbounded rehandshake storm (J1551 P1).
 
-use super::{HostId, Live, Peer, Session, Shared, live, read};
+use super::{HostId, Live, Peer, Session, Shared, live, lock, read};
 use std::{
-    sync::{Arc, atomic::Ordering},
+    collections::HashSet,
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::Notify;
 
-/// How often a connection watched after a change is looked at.
+/// How often a connection watched after a change (or with queued link handshakes) is
+/// polled.
 const POLL: Duration = Duration::from_millis(20);
 /// How long after a change an arrival or a newly formed link still starts fresh
 /// handshakes (J1487-3).
@@ -24,7 +32,44 @@ pub(super) const WATCH: Duration = Duration::from_secs(30);
 const EVERY: Duration = Duration::from_secs(1);
 /// The most pairs one start asks, taking turns: with [`EVERY`], at most this many
 /// handshakes a second per connection.
-const PAIRS: usize = 128;
+pub(super) const PAIRS: usize = 128;
+
+/// Per-relay-slot fresh-rehandshake rate limit, round-robin cursor, and pending link
+/// queue shared between [`watch`] and `publish()`.
+#[derive(Default)]
+struct SlotBudget {
+    /// When this relay slot last fired a fresh-rehandshake turn.
+    last: Option<Instant>,
+    /// Last peer asked on this relay slot, for round-robin rotation.
+    cursor: Option<HostId>,
+    /// Peers whose relay link formed on this slot within [`WATCH`] of a network change
+    /// and are waiting for a fresh handshake turn.
+    pending_links: HashSet<HostId>,
+}
+
+/// Shared per-relay-slot budget for all fresh post-change rehandshakes.
+pub(super) struct Budget {
+    slots: Mutex<Vec<SlotBudget>>,
+    notify: Notify,
+}
+
+impl Budget {
+    /// Create a budget covering `relays` relay slots.
+    pub(super) fn new(relays: usize) -> Self {
+        Self {
+            slots: Mutex::new((0..relays).map(|_| SlotBudget::default()).collect()),
+            notify: Notify::new(),
+        }
+    }
+
+    /// Whether any relay slot currently holds peers waiting for a post-change link
+    /// rehandshake.
+    fn has_pending_links(&self) -> bool {
+        lock(&self.slots)
+            .iter()
+            .any(|slot| !slot.pending_links.is_empty())
+    }
+}
 
 /// A connection waiting for its first arrival after a change.
 struct Watched {
@@ -49,6 +94,20 @@ pub(super) fn recently_changed(shared: &Shared) -> bool {
         .is_some_and(|at| at.elapsed() < WATCH)
 }
 
+/// Queue `host` on relay slot `index` for a fresh rehandshake under that slot's
+/// [`Budget`] (1/s, [`PAIRS`] per turn, round-robin cursor) (J1487-3, J1551 P1).
+pub(super) fn request_link_rehandshake(shared: &Shared, index: usize, host: HostId) {
+    {
+        let mut slots = lock(&shared.carry.slots);
+        if let Some(slot) = slots.get_mut(index) {
+            slot.pending_links.insert(host);
+        } else {
+            return;
+        }
+    }
+    shared.carry.notify.notify_one();
+}
+
 /// What has arrived on `live` so far: every datagram of a QUIC connection,
 /// acknowledgements included; the relayed datagrams and notices of a TCP one.
 fn arrivals(live: &Live) -> u64 {
@@ -58,15 +117,13 @@ fn arrivals(live: &Live) -> u64 {
     }
 }
 
-/// Watch every relay connection after each network change, for as long as the relay
-/// paths run.
+/// Watch every relay connection after each network change, and drain newly formed
+/// post-change link handshakes through the same per-slot [`Budget`].
 pub(super) async fn watch(shared: Arc<Shared>) {
     let mut changes = shared.network.subscribe();
     let mut watched: Vec<Watched> = Vec::new();
-    // Per relay slot: when its pairs were last started, and the last pair then.
-    let mut started: Vec<(Option<Instant>, Option<HostId>)> =
-        vec![(None, None); shared.relays.len()];
     loop {
+        let pending = shared.carry.has_pending_links();
         tokio::select! {
             news = changes.changed() => {
                 if news.is_err() {
@@ -87,15 +144,18 @@ pub(super) async fn watch(shared: Arc<Shared>) {
                     }
                 }
             }
-            // sleep: the pace of the watch while a connection owes its first arrival.
-            () = tokio::time::sleep(POLL), if !watched.is_empty() => {
+            () = shared.carry.notify.notified() => {
+                flush_pending_links(&shared, Instant::now());
+            }
+            // sleep: pace while a connection owes its first arrival or queued link handshakes.
+            () = tokio::time::sleep(POLL), if !watched.is_empty() || pending => {
                 let now = Instant::now();
                 watched.retain_mut(|known| {
                     let index = known.live.index;
                     let current = live(&shared, index)
                         .is_some_and(|live| Arc::ptr_eq(&live, &known.live));
                     // A connection that was replaced links its pairs again in `publish`,
-                    // which starts fresh handshakes while `recently_changed` holds.
+                    // which queues them in `Budget::pending_links`.
                     if now >= known.until || !current {
                         return false;
                     }
@@ -103,19 +163,96 @@ pub(super) async fn watch(shared: Arc<Shared>) {
                     if seen == known.seen {
                         return true;
                     }
-                    let (last, cursor) = &mut started[index];
-                    if last.is_some_and(|last| now.duration_since(last) < EVERY) {
-                        // Keep `known.seen` unchanged while rate-limited so this arrival
-                        // still fires once `EVERY` has elapsed (J1487-7).
-                        return true;
-                    }
+                    let cursor = {
+                        let mut slots = lock(&shared.carry.slots);
+                        let Some(slot) = slots.get_mut(index) else {
+                            return false;
+                        };
+                        if slot.last.is_some_and(|last| now.duration_since(last) < EVERY) {
+                            // Keep `known.seen` unchanged while rate-limited so this arrival
+                            // still fires once `EVERY` has elapsed (J1487-7).
+                            return true;
+                        }
+                        slot.last = Some(now);
+                        slot.cursor
+                    };
                     known.seen = seen;
-                    *last = Some(now);
-                    let asked = start(&shared, &known.live, cursor);
+                    let (asked, next_cursor) = start(&shared, &known.live, cursor, None);
+                    {
+                        let mut slots = lock(&shared.carry.slots);
+                        if let Some(slot) = slots.get_mut(index) {
+                            slot.cursor = next_cursor;
+                        }
+                    }
                     report(index, now.duration_since(known.noticed), asked);
                     false
                 });
+                flush_pending_links(&shared, now);
             }
+        }
+    }
+}
+
+/// Drain at most [`PAIRS`] queued post-change link rehandshakes per relay slot whose
+/// [`EVERY`] cooldown has elapsed, sharing the same cursor and rate limit as [`watch`].
+fn flush_pending_links(shared: &Shared, now: Instant) {
+    let noticed = shared.network.borrow().at;
+    let active_window = noticed.is_some_and(|at| now.saturating_duration_since(at) < WATCH);
+    if !active_window {
+        let mut slots = lock(&shared.carry.slots);
+        for slot in slots.iter_mut() {
+            slot.pending_links.clear();
+        }
+        return;
+    }
+    let after = noticed.map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+    for index in 0..shared.relays.len() {
+        let turn = {
+            let mut slots = lock(&shared.carry.slots);
+            let Some(slot) = slots.get_mut(index) else {
+                continue;
+            };
+            if slot.pending_links.is_empty() {
+                continue;
+            }
+            let Some(live) = live(shared, index) else {
+                slot.pending_links.clear();
+                continue;
+            };
+            if slot.last.is_some_and(|last| now.duration_since(last) < EVERY) {
+                continue;
+            }
+            let filter: HashSet<HostId> = slot.pending_links.iter().copied().collect();
+            let cursor = slot.cursor;
+            slot.last = Some(now);
+            Some((live, filter, cursor))
+        };
+        let Some((live, filter, cursor)) = turn else {
+            continue;
+        };
+        let (asked, next_cursor, fired) = select_and_fire(shared, &live, cursor, Some(&filter));
+        let active_hosts: HashSet<HostId> = read(&shared.peers)
+            .values()
+            .filter(|peer| {
+                read(&peer.active)
+                    .as_ref()
+                    .is_some_and(|(on, _)| Arc::ptr_eq(on, &live))
+            })
+            .map(|peer| peer.host)
+            .collect();
+        {
+            let mut slots = lock(&shared.carry.slots);
+            if let Some(slot) = slots.get_mut(index) {
+                slot.cursor = next_cursor;
+                for host in &fired {
+                    slot.pending_links.remove(host);
+                }
+                slot.pending_links
+                    .retain(|host| active_hosts.contains(host));
+            }
+        }
+        if asked > 0 {
+            report(index, after, asked);
         }
     }
 }
@@ -136,11 +273,35 @@ fn report(index: usize, after: Duration, asked: usize) {
 }
 
 /// Send a fresh handshake to the pairs whose packets go over `live` and whose sessions
-/// this end starts, at most [`PAIRS`] of them, starting after `cursor`; return how many.
-fn start(shared: &Shared, live: &Arc<Live>, cursor: &mut Option<HostId>) -> usize {
+/// this end starts, at most [`PAIRS`] of them, starting after `cursor`; return how many
+/// and the updated cursor.
+pub(super) fn start(
+    shared: &Shared,
+    live: &Arc<Live>,
+    cursor: Option<HostId>,
+    only: Option<&HashSet<HostId>>,
+) -> (usize, Option<HostId>) {
+    let (asked, next_cursor, _) = select_and_fire(shared, live, cursor, only);
+    (asked, next_cursor)
+}
+
+/// Select up to [`PAIRS`] eligible peers on `live` (optionally restricted to `only`),
+/// rotate past `cursor`, spawn their `rehandshake` callbacks, and return `(count,
+/// next_cursor, asked_hosts)`.
+fn select_and_fire(
+    shared: &Shared,
+    live: &Arc<Live>,
+    mut cursor: Option<HostId>,
+    only: Option<&HashSet<HostId>>,
+) -> (usize, Option<HostId>, Vec<HostId>) {
     let mut pairs: Vec<Arc<Peer>> = read(&shared.peers)
         .values()
         .filter(|peer| {
+            if let Some(only) = only
+                && !only.contains(&peer.host)
+            {
+                return false;
+            }
             let carried = read(&peer.active)
                 .as_ref()
                 .is_some_and(|(on, _)| Arc::ptr_eq(on, live));
@@ -156,12 +317,13 @@ fn start(shared: &Shared, live: &Arc<Live>, cursor: &mut Option<HostId>) -> usiz
         let turn = next % pairs.len();
         pairs.rotate_left(turn);
         pairs.truncate(PAIRS);
-        *cursor = pairs.last().map(|peer| peer.host);
+        cursor = pairs.last().map(|peer| peer.host);
     }
     let asked = pairs.len();
+    let hosts: Vec<HostId> = pairs.iter().map(|peer| peer.host).collect();
     for peer in pairs {
         let rehandshake = peer.rehandshake.clone();
         tokio::task::spawn_blocking(move || rehandshake());
     }
-    asked
+    (asked, cursor, hosts)
 }

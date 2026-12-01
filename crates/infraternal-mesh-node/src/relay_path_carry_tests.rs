@@ -554,3 +554,177 @@ async fn a_tcp_relay_that_carries_again_starts_the_handshake() {
     drop(underlay_txs);
     pair.close().await;
 }
+
+/// Build a `Shared` with one real `Live` QUIC relay connection and `count` synthetic peers
+/// active on it (sharing one loopback `ShimSocket` so 4,096 peers stay well under `ulimit -n`).
+/// Returns `(shared, live, relay, endpoint, total_rehandshakes, per_peer_asked)`.
+async fn many_peers_fixture(
+    count: usize,
+) -> (
+    Arc<Shared>,
+    Arc<Live>,
+    Relay,
+    quinn::Endpoint,
+    Arc<AtomicUsize>,
+    Arc<Mutex<Vec<HostId>>>,
+) {
+    let mut authority = Authority::new();
+    let relay = Relay::start(
+        "127.0.0.1:0".parse().unwrap(),
+        authority.issue(Purpose::Relay("r.example.org")),
+        Limits::default(),
+        Arc::new(|_| true),
+    )
+    .unwrap();
+    let client_cfg = infraternal_plugin_relay::tls::client_config(
+        authority.issue(Purpose::Host(HostId([1; 16]))),
+    )
+    .unwrap();
+    let endpoint = quinn::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let (client, _notices) = infraternal_plugin_relay::client::Client::connect(
+        &endpoint,
+        client_cfg.clone(),
+        relay.local_addr().unwrap(),
+        "r.example.org",
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let live = Arc::new(Live {
+        index: 0,
+        client: Session::Quic(Box::new(client)),
+        links: RwLock::new(HashMap::new()),
+        arrived: AtomicU64::new(0),
+    });
+    let engine = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let shared_socket = Arc::new(ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap());
+    let total = Arc::new(AtomicUsize::new(0));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let secret = PairSecret::from_private(&[9; 32]).unwrap();
+    let mut peers = HashMap::with_capacity(count);
+    for i in 0..count {
+        let mut id = [0_u8; 16];
+        id[14..16].copy_from_slice(&u16::try_from(i).unwrap().to_be_bytes());
+        let host = HostId(id);
+        let total = total.clone();
+        let asked = asked.clone();
+        let mut state = PeerState::new(1);
+        state.active = Some((0, LinkId(u32::try_from(i + 1).unwrap())));
+        let peer = Arc::new(Peer {
+            host,
+            key: PairSecret::from_private(&[10; 32]).unwrap().public(),
+            both_start: true,
+            tokens: vec![],
+            prepare_handshake: Arc::new(|| Ok(())),
+            handshake_starter: Arc::new(|| {}),
+            rehandshake: Arc::new(move || {
+                total.fetch_add(1, Ordering::SeqCst);
+                lock(&asked).push(host);
+            }),
+            route_mtu_updater: Arc::new(|_| Ok(())),
+            use_direct: None,
+            restore: Arc::new(|| Ok(())),
+            socket: shared_socket.clone(),
+            starting: AtomicBool::new(false),
+            route_mtu_generation: Mutex::new(0),
+            state: Mutex::new(state),
+            active: RwLock::new(None),
+            refreshing_route_mtu: AtomicBool::new(false),
+            next_round_ms: AtomicU64::new(0),
+            received_us: Box::new([AtomicU64::new(0)]),
+            publishing: tokio::sync::Mutex::new(()),
+        });
+        peers.insert(host, peer);
+    }
+    let (events, _rx) = mpsc::channel(16);
+    let shared = Arc::new(Shared {
+        local: secret.public(),
+        secret,
+        by_token: RwLock::default(),
+        wg_port: 0,
+        quic: Some(QuicDial {
+            endpoint: endpoint.clone(),
+            config: Arc::new(move || Ok(client_cfg.clone())),
+        }),
+        underlay: None,
+        network: watch::channel(NetworkChange::default()).0,
+        carry: carry::Budget::new(1),
+        fallback: None,
+        standby_for: Arc::from([None]),
+        relays: vec![RelaySpec {
+            address: Some(relay.local_addr().unwrap()),
+            websocket: false,
+            name: "r.example.org".into(),
+        }],
+        live: vec![RwLock::new(Some(live.clone()))],
+        peers: RwLock::new(peers),
+        events,
+        counters: Counters::default(),
+        epoch: Instant::now(),
+        tokens: AtomicU64::new(1),
+        probes: OnceLock::new(),
+    });
+    (shared, live, relay, endpoint, total, asked)
+}
+
+/// With 4,096 peers linking after repeated network flaps within 30 s, `publish()` routes
+/// fresh rehandshakes through the shared per-slot carry budget (1/s, 128 pairs per turn)
+/// instead of firing 4,096 handshakes at once (J1551 P1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flapping_4096_peers_in_publish_stays_within_carry_budget() {
+    let (shared, _live, relay, endpoint, total, _asked) = many_peers_fixture(4_096).await;
+    let watcher = tokio::spawn(carry::watch(shared.clone()));
+
+    // Simulate three rapid network flaps within 30 s and every peer linking via publish().
+    for flap in 0..3 {
+        shared.network.send_modify(|n| {
+            n.changes += 1;
+            n.wakes += 1;
+            n.at = Some(Instant::now());
+        });
+        let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
+        for peer in &peers {
+            if flap > 0 {
+                // Force publish() to see a new link transition on each flap.
+                *write(&peer.active) = None;
+            }
+            publish(&shared, peer, true).await;
+        }
+    }
+
+    // sleep: allow publish() SETTLE (10 ms) + first carry turn, staying inside the 1 s window.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let in_first_second = total.load(Ordering::SeqCst);
+    assert!(
+        in_first_second > 0 && in_first_second <= carry::PAIRS,
+        "4,096 flapping peers must be capped at {} fresh handshakes in the first second, got {in_first_second}",
+        carry::PAIRS
+    );
+
+    // sleep: allow a second 1 s turn to fire and verify the cumulative total stays bounded.
+    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    let after_second_turn = total.load(Ordering::SeqCst);
+    assert!(
+        after_second_turn > in_first_second && after_second_turn <= 2 * carry::PAIRS,
+        "second turn must advance bounded by 2 * {}: first={in_first_second}, second={after_second_turn}",
+        carry::PAIRS
+    );
+
+    watcher.abort();
+    endpoint.close(0_u32.into(), b"done");
+    relay.close().await;
+}
+
+/// First stale replacement reconnects immediately (0 ms); repeated rapid flaps back off
+/// exponentially up to 8 s (J1551 P1).
+#[test]
+fn stale_replacement_backoff_starts_immediate_then_bounds_flaps() {
+    assert_eq!(stale_backoff(0), Duration::ZERO);
+    assert_eq!(stale_backoff(1), Duration::ZERO);
+    assert_eq!(stale_backoff(2), Duration::from_millis(500));
+    assert_eq!(stale_backoff(3), Duration::from_secs(1));
+    assert_eq!(stale_backoff(4), Duration::from_secs(2));
+    assert_eq!(stale_backoff(5), Duration::from_secs(4));
+    assert_eq!(stale_backoff(6), Duration::from_secs(8));
+    assert_eq!(stale_backoff(20), Duration::from_secs(8));
+}
