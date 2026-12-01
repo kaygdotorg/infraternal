@@ -117,8 +117,38 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
 /// Non-release entries are left untouched. Errors are logged and recorded in
 /// [`PruneReport::failed`] so a removal failure never fails an update.
 pub fn prune_directory(releases_dir: &Path, keep: usize, protected: &Protected) -> PruneReport {
+    let uid = nix::unistd::geteuid().as_raw();
+    prune_directory_with(
+        releases_dir,
+        keep,
+        protected,
+        &mut PruneOps {
+            dir_uid: uid,
+            entry_uid: uid,
+            sync: &mut sync_dir,
+        },
+    )
+}
+
+/// Internal filesystem seams for deterministic owner-check and flush tests without root.
+struct PruneOps<'a> {
+    /// Expected owner UID of `releases_dir` itself.
+    dir_uid: u32,
+    /// Expected owner UID of each entry deleted inside `releases_dir`.
+    entry_uid: u32,
+    /// Directory flush function called between rename and delete.
+    sync: &'a mut dyn FnMut(&Path) -> std::io::Result<()>,
+}
+
+/// Core implementation of [`prune_directory`], parameterized by [`PruneOps`] for testing.
+fn prune_directory_with(
+    releases_dir: &Path,
+    keep: usize,
+    protected: &Protected,
+    ops: &mut PruneOps<'_>,
+) -> PruneReport {
     let mut report = PruneReport::default();
-    match verify_private_dir(releases_dir) {
+    match verify_private_dir(releases_dir, ops.dir_uid) {
         DirCheck::Missing => return report,
         DirCheck::Unsafe(reason) => {
             tracing::warn!(
@@ -176,7 +206,7 @@ pub fn prune_directory(releases_dir: &Path, keep: usize, protected: &Protected) 
 
     // Sweep hidden `.pruning-<uuid>` folders left by an earlier crash or failed delete.
     for (name, path) in leftovers {
-        match delete_owned_entry(&path) {
+        match delete_owned_entry(&path, ops.entry_uid) {
             Ok(()) => report.swept += 1,
             Err(error) => {
                 tracing::warn!(
@@ -224,7 +254,7 @@ pub fn prune_directory(releases_dir: &Path, keep: usize, protected: &Protected) 
         }
         // Flush the directory before unlinking files inside the hidden folder so a power
         // loss never exposes a half-deleted directory under a valid release name.
-        if let Err(error) = sync_dir(releases_dir) {
+        if let Err(error) = (ops.sync)(releases_dir) {
             tracing::warn!(
                 directory = %releases_dir.display(),
                 version,
@@ -232,7 +262,7 @@ pub fn prune_directory(releases_dir: &Path, keep: usize, protected: &Protected) 
                 "release_retention_sync_failed"
             );
         }
-        match delete_owned_entry(&hidden) {
+        match delete_owned_entry(&hidden, ops.entry_uid) {
             Ok(()) => report.removed.push(version),
             Err(error) => {
                 tracing::warn!(
@@ -248,7 +278,7 @@ pub fn prune_directory(releases_dir: &Path, keep: usize, protected: &Protected) 
     }
 
     if report.swept > 0 || !report.removed.is_empty() {
-        let _ = sync_dir(releases_dir);
+        let _ = (ops.sync)(releases_dir);
         tracing::info!(
             directory = %releases_dir.display(),
             kept = report.kept.len(),
@@ -364,8 +394,8 @@ enum DirCheck {
     Ok,
 }
 
-/// Check without following symlinks that `path` is a private (0700) directory owned by this user.
-fn verify_private_dir(path: &Path) -> DirCheck {
+/// Check without following symlinks that `path` is a private (0700) directory owned by `expected_uid`.
+fn verify_private_dir(path: &Path, expected_uid: u32) -> DirCheck {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return DirCheck::Missing,
@@ -374,7 +404,7 @@ fn verify_private_dir(path: &Path) -> DirCheck {
     if !metadata.is_dir() {
         return DirCheck::Unsafe("releases path is not a real directory");
     }
-    if metadata.uid() != nix::unistd::geteuid().as_raw() {
+    if metadata.uid() != expected_uid {
         return DirCheck::Unsafe("releases directory is not owned by the server user");
     }
     if metadata.mode() & 0o077 != 0 {
@@ -384,14 +414,14 @@ fn verify_private_dir(path: &Path) -> DirCheck {
 }
 
 /// Delete a hidden `.pruning-<uuid>` entry without following symlinks, refusing entries
-/// owned by another user.
-fn delete_owned_entry(path: &Path) -> std::io::Result<()> {
+/// not owned by `expected_uid`.
+fn delete_owned_entry(path: &Path, expected_uid: u32) -> std::io::Result<()> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    if metadata.uid() != nix::unistd::geteuid().as_raw() {
+    if metadata.uid() != expected_uid {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "entry is not owned by the server user",

@@ -4,7 +4,7 @@
     reason = "unit tests panic on unexpected fixture errors"
 )]
 use super::*;
-use crate::apply::{FROM, PENDING, Pending, Phase, commit};
+use crate::apply::{DATABASE, FROM, PENDING, Pending, Phase, begin_manual_rollback, commit};
 use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -146,4 +146,296 @@ fn finding_commit_returns_before_old_releases_are_unlinked() {
                 .any(|name| name.starts_with(PRUNING_PREFIX)),
         "commit deleted the old release before returning ({elapsed:?})"
     );
+}
+
+// ---------------------------------------------------------------- safety & mutation tests (P2-2)
+
+/// Every state file corrupt: the running release and the trial's source both stay,
+/// even when they are the two oldest.
+#[test]
+fn corrupt_state_files_keep_running_and_switch_source() {
+    let data = Data::new();
+    let v = edges(8);
+    for version in &v {
+        release(&data.payloads(), version);
+        release(&data.installed(), version);
+    }
+    mkdir(&data.updates().join("previous"));
+    mkdir(&data.updates().join("staged"));
+    private(&data.updates().join("state.json"), b"{not json");
+    private(&data.updates().join("previous").join(FROM), b"\0\0\0");
+    private(&data.updates().join("staged").join("VERSION"), b"../../etc");
+    let (installed, payloads) = prune_server(&data.0, &v[0], Some(&v[1]));
+    assert_eq!(installed.failed, Vec::<String>::new());
+    assert_eq!(payloads.failed, Vec::<String>::new());
+    for dir in [data.payloads(), data.installed()] {
+        assert_eq!(
+            names(&dir),
+            vec![
+                v[0].clone(),
+                v[1].clone(),
+                v[5].clone(),
+                v[6].clone(),
+                v[7].clone()
+            ]
+        );
+    }
+    assert!(data.updates().join("staged").join("VERSION").exists());
+}
+
+/// No state files and no hint: an old running release still survives `prune_server` (P2-2).
+#[test]
+fn missing_state_files_keep_an_old_running_release() {
+    let data = Data::new();
+    let v = edges(8);
+    for version in &v {
+        release(&data.installed(), version);
+    }
+    let _ = prune_server(&data.0, &v[0], None);
+    assert_eq!(
+        names(&data.installed()),
+        vec![v[0].clone(), v[5].clone(), v[6].clone(), v[7].clone()]
+    );
+}
+
+/// When `from.json` is absent, the trial undo hint alone still protects the old release (P2-2).
+#[test]
+fn undo_hint_alone_protects_old_release_when_from_json_is_absent() {
+    let data = Data::new();
+    let v = edges(8);
+    for version in &v {
+        release(&data.payloads(), version);
+    }
+    let _ = prune_server(&data.0, &v[7], Some(&v[0]));
+    assert_eq!(
+        names(&data.payloads()),
+        vec![v[0].clone(), v[5].clone(), v[6].clone(), v[7].clone()]
+    );
+}
+
+/// When the trial undo hint is `None`, `previous/from.json` alone still protects the undo target (P2-2).
+#[test]
+fn from_json_alone_protects_old_release_when_hint_is_none() {
+    let data = Data::new();
+    let v = edges(8);
+    for version in &v {
+        release(&data.payloads(), version);
+    }
+    from_record(&data, &v[0]);
+    let _ = prune_server(&data.0, &v[7], None);
+    assert_eq!(
+        names(&data.payloads()),
+        vec![v[0].clone(), v[5].clone(), v[6].clone(), v[7].clone()]
+    );
+}
+
+/// Links named like a release, links named like a pruning folder and links inside a
+/// removed release are all unlinked without touching what they point at.
+#[test]
+fn links_never_lead_deletion_outside_the_releases_folder() {
+    let data = Data::new();
+    let outside = data.0.join("outside");
+    mkdir(&outside);
+    private(&outside.join("keep"), b"keep");
+    let v = edges(5);
+    for version in &v[1..] {
+        release(&data.payloads(), version);
+    }
+    std::os::unix::fs::symlink(&outside, data.payloads().join(&v[0])).unwrap();
+    std::os::unix::fs::symlink(&outside, data.payloads().join(&v[1]).join("inner")).unwrap();
+    std::os::unix::fs::symlink(
+        &outside,
+        data.payloads().join(format!(
+            "{PRUNING_PREFIX}{}",
+            uuid::Uuid::new_v4().hyphenated()
+        )),
+    )
+    .unwrap();
+    let report = prune_directory(&data.payloads(), KEEP_RELEASES, &Protected::default());
+    assert_eq!(report.swept, 1);
+    assert_eq!(report.removed.len(), 2);
+    assert!(outside.join("keep").exists());
+    assert_eq!(names(&data.payloads()), v[2..].to_vec());
+}
+
+/// Only the exact `.pruning-<lower-case hyphenated uuid>` shape is swept (P2-2).
+#[test]
+fn only_canonical_pruning_names_are_swept() {
+    let data = Data::new();
+    mkdir(&data.payloads());
+    let id = uuid::Uuid::new_v4();
+    let others = [
+        ".pruning-".to_owned(),
+        ".pruning-foo".to_owned(),
+        format!(".pruning-{}", id.hyphenated().to_string().to_uppercase()),
+        format!(".pruning-{}", id.simple()),
+        format!(".pruning-{}.bak", id.hyphenated()),
+        format!("pruning-{}", id.hyphenated()),
+        format!("download-{}", id.hyphenated()),
+    ];
+    for name in &others {
+        mkdir(&data.payloads().join(name));
+    }
+    let report = prune_directory(&data.payloads(), KEEP_RELEASES, &Protected::default());
+    assert_eq!(report.swept, 0);
+    assert_eq!(names(&data.payloads()).len(), others.len());
+}
+
+/// Both owner checks (releases directory owner and entry owner) refuse foreign-owned paths (P2-2).
+#[test]
+fn owner_checks_refuse_foreign_directory_and_foreign_entries() {
+    let data = Data::new();
+    let v = edges(5);
+    for version in &v {
+        release(&data.payloads(), version);
+    }
+    let leftover = format!("{PRUNING_PREFIX}{}", uuid::Uuid::new_v4().hyphenated());
+    mkdir(&data.payloads().join(&leftover));
+
+    let own_uid = nix::unistd::geteuid().as_raw();
+    let foreign_uid = own_uid.wrapping_add(1);
+
+    // 1. Directory owner mismatch: nothing is swept or removed.
+    let dir_report = prune_directory_with(
+        &data.payloads(),
+        KEEP_RELEASES,
+        &Protected::default(),
+        &mut PruneOps {
+            dir_uid: foreign_uid,
+            entry_uid: own_uid,
+            sync: &mut sync_dir,
+        },
+    );
+    assert_ne!(dir_report.failed, Vec::<String>::new());
+    assert_eq!(dir_report.swept, 0);
+    assert_eq!(dir_report.removed, Vec::<String>::new());
+    assert!(data.payloads().join(&leftover).is_dir());
+    assert_eq!(names(&data.payloads()).len(), 6);
+
+    // 2. Entry owner mismatch: leftover sweep and release deletion both fail safely.
+    let entry_report = prune_directory_with(
+        &data.payloads(),
+        KEEP_RELEASES,
+        &Protected::default(),
+        &mut PruneOps {
+            dir_uid: own_uid,
+            entry_uid: foreign_uid,
+            sync: &mut sync_dir,
+        },
+    );
+    assert_eq!(entry_report.swept, 0);
+    assert_eq!(entry_report.removed, Vec::<String>::new());
+    assert!(entry_report.failed.contains(&leftover));
+    assert!(entry_report.failed.contains(&v[0]));
+    assert!(entry_report.failed.contains(&v[1]));
+    assert!(data.payloads().join(&leftover).is_dir());
+}
+
+/// The parent folder is flushed after renaming to `.pruning-<uuid>` and before deleting (P2-2).
+#[test]
+fn folder_flush_runs_between_rename_and_delete() {
+    let data = Data::new();
+    let v = edges(4);
+    for version in &v {
+        release(&data.payloads(), version);
+    }
+    let dir = data.payloads();
+    let mut sync_calls = 0usize;
+    let mut saw_hidden_before_delete = false;
+    let report = prune_directory_with(
+        &dir,
+        KEEP_RELEASES,
+        &Protected::default(),
+        &mut PruneOps {
+            dir_uid: nix::unistd::geteuid().as_raw(),
+            entry_uid: nix::unistd::geteuid().as_raw(),
+            sync: &mut |path| {
+                sync_calls += 1;
+                if sync_calls == 1 {
+                    // On the first flush (between rename and delete), v[0] must already
+                    // be hidden under `.pruning-<uuid>` and not yet deleted.
+                    assert!(!path.join(&v[0]).exists());
+                    saw_hidden_before_delete = names(path)
+                        .iter()
+                        .any(|name| name.starts_with(PRUNING_PREFIX));
+                }
+                sync_dir(path)
+            },
+        },
+    );
+    assert_eq!(report.removed, vec![v[0].clone()]);
+    assert!(saw_hidden_before_delete);
+    assert!(sync_calls >= 2);
+}
+
+/// After a commit keeps the previous release folder, the owner's manual roll back still
+/// works and points the boot pointer at it.
+#[test]
+fn manual_roll_back_works_over_a_retained_previous_folder() {
+    let data = Data::new();
+    let v = edges(4);
+    for version in &v {
+        release(&data.installed(), version);
+    }
+    private(&data.installed().join(&v[2]).join("infraternal"), b"old image");
+    mkdir(&data.updates().join("previous"));
+    private(&data.updates().join("previous").join("infraternal"), b"old image");
+    private(&data.updates().join("previous").join(DATABASE), b"sqlite");
+    from_record(&data, &v[2]);
+    let pending = trial(&data, &v[2], &v[3]);
+    commit(&data.0, &pending).unwrap();
+    let _ = prune_server_locked(&data.0, &v[3], Some(&v[2])).unwrap();
+    let undo = begin_manual_rollback(&data.0, "infraternal", &v[3], &"bb".repeat(32)).unwrap();
+    assert_eq!(undo.path, PathBuf::from("/opt/i"));
+    assert_eq!(
+        std::fs::read_link(data.updates().join("current")).unwrap(),
+        Path::new("releases").join(&v[2])
+    );
+    assert_eq!(
+        std::fs::read(data.installed().join(&v[2]).join("infraternal")).unwrap(),
+        b"old image"
+    );
+}
+
+/// Time `commit` (the step that holds terminal admission) with real 100 MiB folders:
+/// the usual case (one old folder to remove) and production's first run (27).
+#[test]
+#[ignore = "manual measurement; run with --release -- --ignored --nocapture"]
+fn measure_commit_with_and_without_old_releases() {
+    use std::io::Write;
+    let chunk = vec![0x5Au8; 1 << 20];
+    for (label, old) in [("none", 0usize), ("steady", 1), ("first_run", 27)] {
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let data = Data::new();
+            let v: Vec<String> = edges(30);
+            let total = 3 + old;
+            let used = &v[..total];
+            for version in used {
+                release(&data.payloads(), version);
+                let mut file =
+                    std::fs::File::create(data.payloads().join(version).join("payload")).unwrap();
+                for _ in 0..100 {
+                    file.write_all(&chunk).unwrap();
+                }
+            }
+            assert!(
+                std::process::Command::new("sync")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let from = &used[total - 2];
+            from_record(&data, from);
+            let pending = trial(&data, from, &used[total - 1]);
+            let started = std::time::Instant::now();
+            commit(&data.0, &pending).unwrap();
+            samples.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "COMMIT_BENCH case={label} removed={old} runs=5 min_ms={:.1} median_ms={:.1} max_ms={:.1}",
+            samples[0], samples[2], samples[4]
+        );
+    }
 }
