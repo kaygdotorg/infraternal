@@ -93,7 +93,8 @@ pub const MAX_HISTORY_BYTES_PER_ENTRY_HARD_CAP: usize = 2 * 1024 * 1024;
 /// counted as about 1.2 KiB, so one vault holds roughly 7,000 of them.
 pub const VAULT_HISTORY_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 
-/// Largest value one edit may store, in bytes of text; `None` means no limit.
+/// Largest value one edit or new item may store, in bytes of text; `None` means
+/// no limit.
 ///
 /// Waiting for the owner (#609, J1478). The review recommends `Some(512 * 1024)`.
 pub const MAX_EDITED_VALUE_BYTES: Option<usize> = None;
@@ -257,8 +258,8 @@ pub enum KdbxError {
          the stored copy is unchanged"
     )]
     SaveWouldNotOpen,
-    /// The edited value is larger than [`MAX_EDITED_VALUE_BYTES`] allows.
-    #[error("value is larger than the {limit} byte limit for one edit; nothing was changed")]
+    /// A value is larger than [`MAX_EDITED_VALUE_BYTES`] allows.
+    #[error("value is larger than the {limit} byte limit; nothing was changed")]
     ValueTooLarge {
         /// The limit in bytes.
         limit: usize,
@@ -345,21 +346,46 @@ pub fn open_kdbx_bytes(bytes: &[u8], vault_key: &VaultKey) -> Result<Database, K
 }
 
 /// Adds a login entry to the vault root group and returns its [`EntryId`].
-#[must_use]
+///
+/// # Errors
+/// Returns [`KdbxError::ValueTooLarge`] if a value is over
+/// [`MAX_EDITED_VALUE_BYTES`].
 pub fn add_login_entry(
     db: &mut Database,
     title: &str,
     url: &str,
     username: &str,
     password: &str,
-) -> EntryId {
+) -> Result<EntryId, KdbxError> {
+    add_limited_login_entry(db, [title, url, username, password], MAX_EDITED_VALUE_BYTES)
+}
+
+/// [`add_login_entry`] with an explicit value size limit; the values are the
+/// title, URL, username and password.
+fn add_limited_login_entry(
+    db: &mut Database,
+    values: [&str; 4],
+    max_value_bytes: Option<usize>,
+) -> Result<EntryId, KdbxError> {
+    for value in values {
+        check_value_size(value, max_value_bytes)?;
+    }
+    let [title, url, username, password] = values;
     let mut root = db.root_mut();
     let mut entry = root.add_entry();
     entry.set_unprotected(fields::TITLE, title);
     entry.set_unprotected(fields::URL, url);
     entry.set_unprotected(fields::USERNAME, username);
     entry.set_protected(fields::PASSWORD, password);
-    entry.id()
+    Ok(entry.id())
+}
+
+/// Refuses a value larger than `limit` bytes.
+fn check_value_size(value: &str, limit: Option<usize>) -> Result<(), KdbxError> {
+    match limit {
+        Some(limit) if value.len() > limit => Err(KdbxError::ValueTooLarge { limit }),
+        _ => Ok(()),
+    }
 }
 
 /// Applies a live edit (for example from an active edit link) directly to an entry without a review queue.
@@ -406,11 +432,7 @@ fn apply_limited_field_edit(
     max_value_bytes: Option<usize>,
 ) -> Result<(), KdbxError> {
     validate_attribution(actor, changed_at_utc)?;
-    if let Some(limit) = max_value_bytes
-        && new_value.len() > limit
-    {
-        return Err(KdbxError::ValueTooLarge { limit });
-    }
+    check_value_size(new_value, max_value_bytes)?;
     let mut entry = db.entry_mut(entry_id).ok_or(KdbxError::EntryNotFound)?;
     snapshot_entry_into_history(&mut entry);
 
@@ -666,14 +688,17 @@ fn trim_and_serialize(
     drop_newest_when_full: bool,
 ) -> Result<(Option<Database>, Vec<u8>), KdbxError> {
     let mut plan = trim::SavePlan::new(db);
-    plan.apply_history_budget();
+    plan.drop_to_history_budget(false);
     let mut copy = plan.sealed_copy();
     let mut bytes = save_reopenable_kdbx_bytes(copy.as_ref().unwrap_or(db), vault_key);
-    // Protected versions go only when the file does not open without that.
-    if matches!(bytes, Err(KdbxError::SaveWouldNotOpen))
-        && drop_newest_when_full
-        && plan.drop_protected_to_target()
-    {
+    let refused =
+        |bytes: &Result<Vec<u8>, KdbxError>| matches!(bytes, Err(KdbxError::SaveWouldNotOpen));
+    // A file that does not open costs more history, and only then.
+    if refused(&bytes) && plan.drop_to_history_budget(true) {
+        copy = plan.sealed_copy();
+        bytes = save_reopenable_kdbx_bytes(copy.as_ref().unwrap_or(db), vault_key);
+    }
+    if refused(&bytes) && drop_newest_when_full && plan.drop_protected_to_target() {
         copy = plan.sealed_copy();
         bytes = save_reopenable_kdbx_bytes(copy.as_ref().unwrap_or(db), vault_key);
     }
@@ -824,7 +849,7 @@ mod tests {
     #[test]
     fn an_edit_over_the_value_limit_changes_nothing() {
         let mut db = new_kdbx_database();
-        let id = add_login_entry(&mut db, "t", "u", "u", "p");
+        let id = add_login_entry(&mut db, "t", "u", "u", "p").unwrap();
         let edit = |db: &mut Database, value: &str| {
             apply_limited_field_edit(
                 db,
@@ -845,6 +870,24 @@ mod tests {
         let entry = db.entry(id).unwrap();
         assert_eq!(history_len(&entry), 1);
         assert_eq!(entry.get(fields::NOTES), Some("a".repeat(1024).as_str()));
+    }
+
+    /// With a limit set, a new item with an oversized value is not added.
+    #[test]
+    fn a_new_item_over_the_value_limit_is_not_added() {
+        let mut db = new_kdbx_database();
+        let long = "p".repeat(1025);
+        for position in 0..4 {
+            let mut values = ["t", "u", "n", "p"];
+            values[position] = &long;
+            assert!(matches!(
+                add_limited_login_entry(&mut db, values, Some(1024)),
+                Err(KdbxError::ValueTooLarge { limit: 1024 })
+            ));
+        }
+        assert_eq!(db.num_entries(), 0);
+        add_limited_login_entry(&mut db, ["t", "u", "n", "p"], Some(1024)).unwrap();
+        assert_eq!(db.num_entries(), 1);
     }
 
     /// Applies one link edit.
@@ -870,7 +913,7 @@ mod tests {
 
     /// Adds an item whose note was edited once and then saved, in `year`.
     fn saved_item(db: &mut Database, title: &str, note_bytes: usize, year: i32) -> EntryId {
-        let id = add_login_entry(db, title, "u", "u", "p");
+        let id = add_login_entry(db, title, "u", "u", "p").unwrap();
         db.entry_mut(id)
             .unwrap()
             .set_unprotected(fields::NOTES, "n".repeat(note_bytes));
@@ -909,8 +952,8 @@ mod tests {
     #[test]
     fn choice_on_counts_the_files_a_drop_frees() {
         let mut db = new_kdbx_database();
-        let holder = add_login_entry(&mut db, "holder", "u", "u", "p");
-        let donor = add_login_entry(&mut db, "donor", "u", "u", "p");
+        let holder = add_login_entry(&mut db, "holder", "u", "u", "p").unwrap();
+        let donor = add_login_entry(&mut db, "donor", "u", "u", "p").unwrap();
         let _ = db.entry_mut(donor).unwrap().add_attachment(
             "f",
             keepass::db::Value::unprotected(vec![1; 4 * 1024 * 1024]),
@@ -939,7 +982,7 @@ mod tests {
         let edited: Vec<_> = ["first", "second"]
             .into_iter()
             .map(|title| {
-                let id = add_login_entry(&mut db, title, "u", "u", "old-secret");
+                let id = add_login_entry(&mut db, title, "u", "u", "old-secret").unwrap();
                 db.entry_mut(id).unwrap().times.last_modification =
                     Some(keepass::db::Times::epoch());
                 edit(&mut db, id, EditableField::Password, "new");

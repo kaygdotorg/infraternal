@@ -110,6 +110,17 @@ impl Item {
     }
 }
 
+/// An old version the history budget may drop.
+struct Candidate {
+    modified: Option<i64>,
+    /// Position in its item's history, 0 being the newest.
+    index: usize,
+    /// Position of its item in the plan.
+    item: usize,
+    /// Its estimated XML plus the files charged to it.
+    cost: usize,
+}
+
 /// What one save would drop, planned on the caller's database without changing it.
 pub(super) struct SavePlan<'db> {
     db: &'db Database,
@@ -165,13 +176,53 @@ impl<'db> SavePlan<'db> {
         }
     }
 
-    /// Drops unprotected versions, oldest first, until they fit the history budget:
-    /// [`VAULT_HISTORY_BUDGET_BYTES`], or less when current items and protected
-    /// versions leave less room under the vault target.
-    pub(super) fn apply_history_budget(&mut self) {
+    /// Drops unprotected versions until they fit the history budget: first any
+    /// that could not fit it alone, so one large version never costs older ones,
+    /// then the oldest. Returns whether anything was dropped.
+    ///
+    /// The budget is [`VAULT_HISTORY_BUDGET_BYTES`]. With `leave_room`, for a file
+    /// that did not open with that, it is also no more than what current items and
+    /// protected versions leave under the vault target.
+    pub(super) fn drop_to_history_budget(&mut self, leave_room: bool) -> bool {
+        let mut dropped = false;
+        loop {
+            let (droppable, fixed_bytes) = self.droppable_versions();
+            let budget = if leave_room {
+                VAULT_HISTORY_BUDGET_BYTES.min(VAULT_XML_TARGET_BYTES.saturating_sub(fixed_bytes))
+            } else {
+                VAULT_HISTORY_BUDGET_BYTES
+            };
+            let oversized: Vec<_> = droppable
+                .iter()
+                .filter(|candidate| candidate.cost > budget)
+                .collect();
+            if !oversized.is_empty() {
+                // Dropping them can move a shared file's cost to another version,
+                // so the costs are worked out again.
+                for candidate in oversized {
+                    self.items[candidate.item].versions[candidate.index].kept = false;
+                }
+                dropped = true;
+                continue;
+            }
+            let mut history_bytes: usize = droppable.iter().map(|candidate| candidate.cost).sum();
+            for candidate in droppable {
+                if history_bytes <= budget {
+                    break;
+                }
+                self.items[candidate.item].versions[candidate.index].kept = false;
+                history_bytes = history_bytes.saturating_sub(candidate.cost);
+                dropped = true;
+            }
+            return dropped;
+        }
+    }
+
+    /// Returns the kept unprotected versions, oldest first with their cost, and the
+    /// bytes of everything else.
+    fn droppable_versions(&self) -> (Vec<Candidate>, usize) {
         let mut fixed_bytes = self.current_bytes;
         let mut fixed_files = self.current_files.clone();
-        // (time, position from newest, item) of every version the budget may drop.
         let mut droppable = Vec::new();
         for (item_index, item) in self.items.iter().enumerate() {
             let protected = item.protected();
@@ -183,38 +234,35 @@ impl<'db> SavePlan<'db> {
                     fixed_bytes = fixed_bytes.saturating_add(version.xml_bytes);
                     fixed_files.extend(version.files.iter().copied());
                 } else {
-                    droppable.push((version.modified, index, item_index));
+                    droppable.push(Candidate {
+                        modified: version.modified,
+                        index,
+                        item: item_index,
+                        cost: version.xml_bytes,
+                    });
                 }
             }
         }
         // Oldest time first; among equal times, the version furthest from the newest.
-        droppable.sort_by(|left, right| left.0.cmp(&right.0).then(right.1.cmp(&left.1)));
+        droppable.sort_by(|left, right| {
+            left.modified
+                .cmp(&right.modified)
+                .then(right.index.cmp(&left.index))
+        });
         for file in &fixed_files {
             fixed_bytes = fixed_bytes.saturating_add(self.size_of(*file));
         }
         // A file only old versions use is charged to the newest of them: it is freed
         // exactly when that one, dropped last, goes.
         let mut charged = fixed_files;
-        let mut costs = vec![0usize; droppable.len()];
-        for (cost, &(_, index, item_index)) in costs.iter_mut().zip(&droppable).rev() {
-            let version = &self.items[item_index].versions[index];
-            *cost = version.xml_bytes;
-            for file in &version.files {
+        for candidate in droppable.iter_mut().rev() {
+            for file in &self.items[candidate.item].versions[candidate.index].files {
                 if charged.insert(*file) {
-                    *cost = cost.saturating_add(self.size_of(*file));
+                    candidate.cost = candidate.cost.saturating_add(self.size_of(*file));
                 }
             }
         }
-        let mut history_bytes: usize = costs.iter().sum();
-        let budget =
-            VAULT_HISTORY_BUDGET_BYTES.min(VAULT_XML_TARGET_BYTES.saturating_sub(fixed_bytes));
-        for ((_, index, item_index), cost) in droppable.into_iter().zip(costs) {
-            if history_bytes <= budget {
-                break;
-            }
-            self.items[item_index].versions[index].kept = false;
-            history_bytes = history_bytes.saturating_sub(cost);
-        }
+        (droppable, fixed_bytes)
     }
 
     /// Drops protected versions, oldest first, until the estimate fits the vault

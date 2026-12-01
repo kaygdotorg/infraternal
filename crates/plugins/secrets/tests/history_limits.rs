@@ -112,7 +112,7 @@ fn edit(db: &mut Database, id: EntryId, field: EditableField, value: &str) {
 
 /// Adds a login whose password is `original`.
 fn login(db: &mut Database, title: &str) -> EntryId {
-    add_login_entry(db, title, "https://x.example", "u", "original")
+    add_login_entry(db, title, "https://x.example", "u", "original").unwrap()
 }
 
 /// Other people's items: 20 logins with 10 old versions each, one login whose
@@ -190,9 +190,8 @@ fn nine_mib_value_over_two_edits_costs_other_items_no_history() {
     others.assert_history_intact(&node.stored(2));
 }
 
-/// One 14.7 MB value costs other items no history: the edit limit refuses it.
+/// One 14.7 MB value costs other items no history, with or without a value limit.
 #[test]
-#[ignore = "passes once the owner sets MAX_EDITED_VALUE_BYTES (#609)"]
 fn one_14_mb_value_costs_other_items_no_history() {
     let node = Node::new();
     let mut db = new_kdbx_database();
@@ -438,4 +437,33 @@ fn sealing_for_a_remote_node_applies_the_same_checks() {
         seal_kdbx_update(&mut db, &vault_id, 1, &key, "req-remote-2"),
         Err(KdbxError::SaveWouldNotOpen)
     ));
+}
+
+/// A large value that was shortened again costs other items nothing, in that save
+/// or any later one.
+#[test]
+fn a_shortened_large_value_has_no_lasting_cost() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    let others = bystanders(&mut db);
+    node.save(&mut db, 0).unwrap();
+    let large = "x".repeat(14_700_000);
+    let _ = apply_field_edit(
+        &mut db,
+        others.spare,
+        EditableField::Notes,
+        &large,
+        "link 1",
+        "2026-11-30T02:00:00Z",
+        ChangeKind::Link,
+    );
+    node.save(&mut db, 1).unwrap();
+    others.assert_history_intact(&node.stored(2));
+    edit(&mut db, others.spare, EditableField::Notes, "short");
+    node.save(&mut db, 2).unwrap();
+    others.assert_history_intact(&node.stored(3));
+    // A second edit makes the large version droppable: it goes, not the others.
+    edit(&mut db, others.spare, EditableField::Notes, "short again");
+    node.save(&mut db, 3).unwrap();
+    others.assert_history_intact(&node.stored(4));
 }
