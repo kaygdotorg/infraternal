@@ -181,6 +181,13 @@ pub(crate) fn registry_at_with_mesh_state(
             registry.register(Box::new(plugin))?;
         }
     }
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    if mode == ExecutionMode::Remote
+        && installation.is_none()
+        && let Some(plugin) = INSTALL_REMOVAL.get().and_then(|factory| factory())
+    {
+        registry.register(plugin)?;
+    }
     #[cfg(all(feature = "remote", feature = "mesh", target_os = "macos"))]
     if mode == ExecutionMode::Remote
         && state
@@ -409,6 +416,22 @@ pub async fn stop_components(bound: std::time::Duration) {
         }
     })
     .await;
+}
+
+/// Builds the handler that removes this process's own installation, when the binary that
+/// made the installation recognises it (#715). SSH installs and Macs register theirs here
+/// in the registry itself; an `infraternal up` install is known only to the binary.
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub type InstallRemovalFactory = fn() -> Option<Box<dyn infraternal_plugin_api::AgentPlugin>>;
+
+/// The factory the binary installed for this process, if any.
+#[cfg(all(feature = "remote", target_os = "linux"))]
+static INSTALL_REMOVAL: std::sync::OnceLock<InstallRemovalFactory> = std::sync::OnceLock::new();
+
+/// Install the removal handler factory. Only the first call takes effect.
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub fn set_install_removal(factory: InstallRemovalFactory) {
+    let _ = INSTALL_REMOVAL.set(factory);
 }
 
 /// Install the mesh service factory. Only the first call takes effect.

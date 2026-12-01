@@ -48,6 +48,10 @@ mod journal;
 #[path = "up_uninstall.rs"]
 pub(crate) mod uninstall;
 
+/// The same removal, asked for by the server (#715).
+#[path = "up_remote_uninstall.rs"]
+pub(crate) mod remote_uninstall;
+
 /// Proof that the read-only [`preflight`] accepted a namespace.
 ///
 /// [`Install::begin_accepted`] takes it instead of running that pass a second

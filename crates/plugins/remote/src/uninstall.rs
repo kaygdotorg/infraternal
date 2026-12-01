@@ -460,23 +460,9 @@ impl AgentPlugin for UninstallPlugin {
         }
         let plan = serde_json::to_vec(&self.context).map_err(|_| PluginError::Rejected)?;
         let armed = plan_path(&self.home, self.uid);
-        let staged = armed.with_file_name(STAGED);
-        // A plan left by an earlier attempt is replaced, never followed.
-        for path in [&staged, &armed] {
-            match std::fs::remove_file(path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    return Err(PluginError::Rejected);
-                }
-                _ => {}
-            }
-        }
-        write_plan(&staged, &plan).map_err(|_| PluginError::Rejected)?;
-        // Disarm on every exit below that does not hand the reply over.
-        let handoff = Handoff {
-            staged,
-            armed,
-            pending: true,
-        };
+        // Disarmed on every exit below that does not hand the reply over.
+        let handoff = Handoff::stage(armed.with_file_name(STAGED), armed, &plan)
+            .map_err(|_| PluginError::Rejected)?;
         // The helper runs as a separate transient service so it survives this
         // daemon's stop. It starts before the reply so a launch failure is
         // reported instead of "accepted" (#235), but waits until the reply is
@@ -514,7 +500,8 @@ impl AgentPlugin for UninstallPlugin {
 ///
 /// The names are fixed identifiers from the kernel hooks (no quotes or
 /// escapes), so they are written directly rather than through a JSON value.
-fn reply(head: &str, left: &[&str]) -> Vec<u8> {
+#[must_use]
+pub fn reply(head: &str, left: &[&str]) -> Vec<u8> {
     let mut json = head.as_bytes().to_vec();
     for (index, name) in left.iter().enumerate() {
         if index > 0 {
@@ -531,7 +518,7 @@ fn reply(head: &str, left: &[&str]) -> Vec<u8> {
 ///
 /// It returns once the manager has queued the unit, normally in milliseconds;
 /// a launcher still running after the bound is killed and counts as failed.
-fn launched(command: &mut std::process::Command) -> bool {
+pub fn launched(command: &mut std::process::Command) -> bool {
     let Ok(mut child) = command.spawn() else {
         return false;
     };
@@ -599,13 +586,33 @@ pub fn take_plan(home: &Path, uid: u32) -> io::Result<Context> {
 /// Arming renames it to the name the helper waits for. Dropping it unarmed
 /// (the launch failed, or the reply write failed) removes it, so nothing can
 /// act on a request the server never saw accepted.
-struct Handoff {
+pub struct Handoff {
     staged: PathBuf,
     armed: PathBuf,
     pending: bool,
 }
 impl Handoff {
-    fn arm(&mut self) {
+    /// Write `plan` at `staged`, ready to be renamed to `armed`. A plan left by an
+    /// earlier attempt at either name is replaced, never followed.
+    ///
+    /// # Errors
+    /// Returns filesystem errors; nothing stays armed then.
+    pub fn stage(staged: PathBuf, armed: PathBuf, plan: &[u8]) -> io::Result<Self> {
+        for path in [&staged, &armed] {
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        write_plan(&staged, plan)?;
+        Ok(Self {
+            staged,
+            armed,
+            pending: true,
+        })
+    }
+    /// Hand the staged plan to the waiting helper, once the reply is written.
+    pub fn arm(&mut self) {
         if std::fs::rename(&self.staged, &self.armed).is_ok() {
             self.pending = false;
         }

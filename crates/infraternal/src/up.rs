@@ -9,6 +9,10 @@ mod install;
 /// Find and remove Linux installations published by `up`.
 pub(crate) use install::uninstall as linux_uninstall;
 
+#[cfg(target_os = "linux")]
+/// Answer the server's request to remove such an installation.
+pub(crate) use install::remote_uninstall as linux_remote_uninstall;
+
 /// Install the Mac system service after device approval.
 #[cfg(target_os = "macos")]
 #[path = "up_macos.rs"]

@@ -38,6 +38,8 @@ pub(crate) struct Review {
     pub paths: Vec<PathBuf>,
     /// Existing paths whose exact inode the privileged step needs to check.
     pub conditional: Vec<PathBuf>,
+    /// The journal already records this removal, so it continues where it stopped.
+    pub resuming: bool,
 }
 
 /// Select a committed Linux join or an unfinished removal of that join.
@@ -46,7 +48,7 @@ pub(crate) fn review(caller: u32) -> io::Result<Review> {
 }
 
 /// Keep fixture discovery on the same path as the production review.
-fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Review> {
+pub(super) fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Review> {
     let state = journal::inspect(root, owner)?;
     let anchor = root.join(journal::NAME);
     let mut paths = vec![anchor.clone()];
@@ -86,6 +88,7 @@ fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Review> {
             anchor,
             paths,
             conditional,
+            resuming: false,
         });
     }
     let host = host(root, owner, &state)?;
@@ -106,6 +109,7 @@ fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Review> {
         anchor,
         paths,
         conditional: Vec::new(),
+        resuming: state.uninstalling.is_some(),
     })
 }
 
@@ -188,7 +192,7 @@ pub(crate) fn remove(expected: Uuid, keep: bool, anchor: &str) -> io::Result<Vec
 }
 
 /// Remove the reviewed join in restartable order. Callbacks keep fixtures off the real systemd and kernel.
-fn remove_at(
+pub(super) fn remove_at(
     root: &Path,
     owner: u32,
     expected: Uuid,
@@ -347,7 +351,7 @@ fn journaled_policy(root: &Path, state: &Snapshot, owner: u32) -> io::Result<Opt
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! Exercise actual journal and filesystem transitions with an isolated service manager.
     #![allow(clippy::unwrap_used)]
     use super::*;
@@ -357,7 +361,7 @@ mod tests {
     };
 
     /// Seed the same committed journal and public layout that a Linux join leaves.
-    fn installed(root: &Path, owner: u32, host: Uuid) {
+    pub(in super::super) fn installed(root: &Path, owner: u32, host: Uuid) {
         let (mut journal, _) = Journal::open(root, owner).unwrap();
         journal.begin().unwrap();
         for (name, dir, enrollment) in [
