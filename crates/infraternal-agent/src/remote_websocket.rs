@@ -525,6 +525,51 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::protocol::Role;
 
+    /// J1481: the dial remembers an address that completed the outer TLS handshake, and
+    /// forgets it when something there answers and fails it.
+    #[tokio::test]
+    async fn the_dial_keeps_and_forgets_addresses() {
+        use crate::remote_tls::tests::{leaf, root};
+        let ca = root();
+        let server = leaf(&ca, true);
+        let mut acceptor =
+            openssl::ssl::SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+        acceptor.set_private_key(&server.key).unwrap();
+        acceptor.set_certificate(&server.certificate).unwrap();
+        let acceptor = acceptor.build();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = format!("https://localhost:{port}/");
+        // The first connection completes TLS and then ends; the second is not TLS at all.
+        let serve = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let ssl = openssl::ssl::Ssl::new(acceptor.context()).unwrap();
+            let mut tls = SslStream::new(ssl, socket).unwrap();
+            Pin::new(&mut tls).accept().await.unwrap();
+            drop(tls);
+            let (socket, _) = listener.accept().await.unwrap();
+            drop(socket);
+        });
+        let remembered = || {
+            let failing = std::future::ready(Err::<std::vec::IntoIter<_>, _>(io::Error::from(
+                io::ErrorKind::NotFound,
+            )));
+            LAST_ADDRESSES.resolve("localhost", port, failing, HANDSHAKE)
+        };
+        let trusted = Some(&ca.certificate);
+
+        let first = upgraded(&origin, "/remote/agent", trusted, false).await;
+        assert!(matches!(first, Err(PreflightFailure::Upgrade)), "{first:?}");
+        // The address that connected, not every address the name has.
+        let connected = SocketAddr::from(([127, 0, 0, 1], port));
+        assert_eq!(remembered().await, Some(vec![connected]));
+
+        let second = upgraded(&origin, "/remote/agent", trusted, false).await;
+        assert!(matches!(second, Err(PreflightFailure::Tls)), "{second:?}");
+        assert_eq!(remembered().await, None);
+        serve.await.unwrap();
+    }
+
     /// J1495-7: the dial asks each address family on its own, and when no address that
     /// came in time accepts, it connects over the family that came late.
     #[tokio::test]

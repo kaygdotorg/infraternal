@@ -1680,6 +1680,22 @@ async fn component_down_proves_tcp_fallback_when_enrolled_udp_is_unavailable() {
     let _ = tcp.await;
 }
 
+/// J1481: an HTTPS session that ends takes what it could do with it, and the link is
+/// reported down again.
+#[test]
+fn an_ended_https_session_withdraws_what_it_offered() {
+    let registry = registry();
+    let (connected, seen) = tokio::sync::watch::channel(true);
+    registry.capabilities(7);
+    drop(Carrying {
+        registry: &registry,
+        connected: &connected,
+        disconnected: ServerLink::default(),
+    });
+    assert_eq!(registry.offered_capabilities(), 0);
+    assert!(!*seen.borrow());
+}
+
 /// A direct dial slower than the HTTPS head start opens the HTTPS link beside it, and the
 /// direct link takes over once it answers (#580).
 #[tokio::test]
