@@ -66,8 +66,15 @@ struct State {
 impl State {
     /// Open only a root-owned role directory under trusted installer state.
     fn open(node: &Path) -> io::Result<Self> {
-        if !Uid::effective().is_root() {
+        if !Uid::effective().is_root() || !node.is_absolute() {
             return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let node = fs::canonicalize(node)?;
+        for parent in node.ancestors() {
+            let metadata = fs::symlink_metadata(parent)?;
+            if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
         }
         let directory = node.join(DIRECTORY);
         match fs::DirBuilder::new().mode(0o700).create(&directory) {
@@ -449,20 +456,12 @@ async fn dispatch(
     source: IpAddr,
     request: Request<Incoming>,
 ) -> Option<Response<Full<Bytes>>> {
-    let id = Uuid::parse_str(
-        request
-            .headers()
-            .get("x-infraternal-grant")?
-            .to_str()
-            .ok()?,
-    )
-    .ok()?;
+    if request.uri().query().is_some() {
+        return None;
+    }
+    let id = Uuid::parse_str(one_header(request.headers(), "x-infraternal-grant")?).ok()?;
     let (peer, grant) = active.read().ok()?.get(source, id)?;
-    let auth = request
-        .headers()
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?;
+    let auth = one_header(request.headers(), "authorization")?;
     if request.method() == Method::POST && request.uri().path() == "/renew" {
         let encoded = auth
             .strip_prefix("Renewal ")
@@ -485,12 +484,7 @@ async fn dispatch(
     }
     let destination = Destination {
         method: request.method().as_str().to_owned(),
-        url: request
-            .headers()
-            .get("x-infraternal-target")?
-            .to_str()
-            .ok()?
-            .to_owned(),
+        url: one_header(request.headers(), "x-infraternal-target")?.to_owned(),
     };
     let credential = Credential::decode(auth.strip_prefix("Bearer ")?).ok()?;
     let body = Limited::new(request.into_body(), MAX_REQUEST_BYTES)
@@ -510,6 +504,14 @@ async fn dispatch(
         )
         .await;
     Some(reply.map(|_| Full::new(Bytes::new())))
+}
+
+/// Reject duplicate identity headers instead of letting adapters pick different values.
+fn one_header<'a>(headers: &'a hyper::HeaderMap, name: &'static str) -> Option<&'a str> {
+    let values = headers.get_all(name);
+    let mut iter = values.iter();
+    let first = iter.next()?.to_str().ok()?;
+    iter.next().is_none().then_some(first)
 }
 
 /// Send a local response with no cacheable program credential.

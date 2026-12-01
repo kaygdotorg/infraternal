@@ -221,13 +221,24 @@ impl Auth {
         .bind(&id)
         .fetch_optional(&mut *tx)
         .await?;
-        let receipt = if let Some(node) = node {
+        let applied_target = if let Some(node) = node {
             let version = bump_generation(&mut tx, node).await?;
             write_audit(&mut tx, &actor, "secrets.proxy.revoke", &id, now).await?;
-            json!({"revoked": true, "node": node, "generation": version})
+            Some((node, version))
         } else {
-            json!({"revoked": false})
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT g.proxy_node,n.generation FROM credential_proxy_grants g
+                 JOIN credential_proxy_nodes n ON n.node_id=g.proxy_node
+                 WHERE g.id=? AND g.revoked_at IS NOT NULL",
+            )
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await?
         };
+        let receipt = applied_target.map_or_else(
+            || json!({"revoked": false}),
+            |(node, version)| json!({"revoked": true, "node": node, "generation": version}),
+        );
         tx.commit().await?;
         if node.is_some() {
             infraternal_plugin_secrets::proxy_policy::coordinator_changed();
