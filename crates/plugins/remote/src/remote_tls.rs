@@ -469,27 +469,37 @@ async fn dial_socket(address: SocketAddr) -> io::Result<tokio::net::TcpStream> {
     let socket = connected(tokio::net::TcpStream::connect(address)).await?;
     socket.set_nodelay(true)?;
     #[cfg(feature = "agent")]
-    {
-        use nix::sys::socket::{setsockopt, sockopt};
-        // A silent server outage otherwise leaves an idle fallback established
-        // indefinitely. Kernel probes need no daemon heartbeat or idle wakeups.
-        setsockopt(&socket, sockopt::KeepAlive, &true)?;
-        #[cfg(target_os = "linux")]
-        {
-            setsockopt(&socket, sockopt::TcpKeepIdle, &30)?;
-            // Also bound outstanding writes: keepalive alone only covers idle
-            // sockets, and a queued write can otherwise use the long TCP retry limit.
-            setsockopt(&socket, sockopt::TcpUserTimeout, &60_000)?;
-        }
-        #[cfg(target_os = "macos")]
-        setsockopt(&socket, sockopt::TcpKeepAlive, &30)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            setsockopt(&socket, sockopt::TcpKeepInterval, &10)?;
-            setsockopt(&socket, sockopt::TcpKeepCount, &3)?;
-        }
-    }
+    bound_silence(&socket)?;
     Ok(socket)
+}
+
+/// Bound how long an outgoing TCP link may stay silent, for every link to the server.
+///
+/// Kernel keepalive probes end an idle one whose peer vanished, without a daemon
+/// heartbeat or idle wakeups. On Linux a write may also stay unacknowledged for 60 s at
+/// most. That ends a link whose own address went away, as after a network change: the
+/// kernel then sends nothing and reports no error, and without a limit the link lasts
+/// until its retry limit, about a quarter of an hour (#580).
+/// # Errors
+/// Reports a socket that refuses an option.
+#[cfg(feature = "agent")]
+pub fn bound_silence(socket: &tokio::net::TcpStream) -> io::Result<()> {
+    use nix::sys::socket::{setsockopt, sockopt};
+    setsockopt(socket, sockopt::KeepAlive, &true)?;
+    #[cfg(target_os = "linux")]
+    {
+        setsockopt(socket, sockopt::TcpKeepIdle, &30)?;
+        // Keepalive alone only covers idle sockets: a queued write needs its own bound.
+        setsockopt(socket, sockopt::TcpUserTimeout, &60_000)?;
+    }
+    #[cfg(target_os = "macos")]
+    setsockopt(socket, sockopt::TcpKeepAlive, &30)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        setsockopt(socket, sockopt::TcpKeepInterval, &10)?;
+        setsockopt(socket, sockopt::TcpKeepCount, &3)?;
+    }
+    Ok(())
 }
 
 /// Authenticate a server-side accepted socket before handing it to host admission.
