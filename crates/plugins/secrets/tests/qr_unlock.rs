@@ -622,3 +622,193 @@ fn approve_checks_the_account_and_the_device_again() {
     }
     assert!(phone().approve(reviewed(), &key, NOW + 2).is_ok());
 }
+
+/// The numbers of the contract, written out: a request lives 60 seconds, clocks
+/// may differ by 10, and neither side accepts more.
+#[test]
+fn the_contract_numbers_are_sixty_and_ten_seconds() {
+    for (at, opens) in [(NOW + 70, true), (NOW + 71, false)] {
+        let (laptop, record, text) = started();
+        assert_eq!(laptop.deadline(), NOW + 60);
+        let answer = answer_of(&approve(&text, &record, DEK), &record);
+        assert_eq!(laptop.open(&answer, at).is_ok(), opens, "open at {at}");
+    }
+    let (_, record, text) = started();
+    assert_eq!(record.expires_at, NOW + 60);
+    for (at, reviews) in [
+        (NOW + 70, true),
+        (NOW + 71, false),
+        (NOW - 10, true),
+        (NOW - 11, false),
+    ] {
+        let scan = QrScan::parse(&text, ORIGIN).unwrap();
+        let reviewed = phone().review(scan, &record, at);
+        assert_eq!(reviewed.is_ok(), reviews, "review at {at}");
+    }
+    let lasting = |seconds| QrRequest {
+        expires_at: record.created_at + seconds,
+        ..record.clone()
+    };
+    assert!(lasting(60).validate().is_ok());
+    assert!(lasting(61).validate().is_err());
+}
+
+/// A phone remembers an approved code for two minutes, longer than any request
+/// can be accepted.
+#[test]
+fn a_phone_remembers_a_used_code_for_two_minutes() {
+    let (_, record, text) = started();
+    let scan = || QrScan::parse(&text, ORIGIN).unwrap();
+    let mut approver = phone();
+    let review = approver.review(scan(), &record, NOW).unwrap();
+    approver
+        .approve(review, &AccountDek::from_bytes(DEK), NOW)
+        .unwrap();
+    assert!(matches!(
+        approver.review(scan(), &record, NOW + 120),
+        Err(UnlockError::AlreadyUsed)
+    ));
+    // Forgotten afterwards, when the request has long ended.
+    assert!(matches!(
+        approver.review(scan(), &record, NOW + 121),
+        Err(UnlockError::Expired)
+    ));
+}
+
+/// Approving a second code does not make the phone forget the first.
+#[test]
+fn approving_another_code_keeps_the_earlier_one_used() {
+    let (_, first, first_text) = started();
+    let (_, second, second_text) = started();
+    let mut approver = phone();
+    for (record, text) in [(&first, &first_text), (&second, &second_text)] {
+        let scan = QrScan::parse(text, ORIGIN).unwrap();
+        let review = approver.review(scan, record, NOW).unwrap();
+        approver
+            .approve(review, &AccountDek::from_bytes(DEK), NOW + 1)
+            .unwrap();
+    }
+    let scan = QrScan::parse(&first_text, ORIGIN).unwrap();
+    assert!(matches!(
+        approver.review(scan, &first, NOW + 2),
+        Err(UnlockError::AlreadyUsed)
+    ));
+}
+
+/// One damaging edit of a relayed message.
+type MessageChange<T> = fn(&mut T);
+
+/// Every field of every message is checked: the server relies on these checks
+/// before it keeps anything.
+#[test]
+fn every_field_of_a_message_is_checked() {
+    let (_, record, text) = started();
+    let approval = approve(&text, &record, DEK);
+    let start = QrStart {
+        purpose: record.purpose,
+        request_id: record.request_id.clone(),
+        device_name: record.device_name.clone(),
+        public_key: record.public_key.clone(),
+    };
+    assert!(start.validate().is_ok() && approval.validate().is_ok());
+    // A compressed or otherwise prefixed point is refused by its form.
+    let mut compressed = B64.decode(&record.public_key).unwrap();
+    compressed[0] = 3;
+    let compressed = B64.encode(compressed);
+
+    let starts: [MessageChange<QrStart>; 4] = [
+        |m| m.request_id = "short".to_owned(),
+        |m| m.device_name = String::new(),
+        |m| m.device_name = "n".repeat(129),
+        |m| m.public_key = "short".to_owned(),
+    ];
+    for change in starts {
+        let mut bad = start.clone();
+        change(&mut bad);
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    let approvals: [MessageChange<QrApproval>; 4] = [
+        |m| m.request_id = "short".to_owned(),
+        |m| m.public_key = "short".to_owned(),
+        |m| m.nonce = "short".to_owned(),
+        |m| m.ciphertext = "short".to_owned(),
+    ];
+    for change in approvals {
+        let mut bad = approval.clone();
+        change(&mut bad);
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    let bad_start = QrStart {
+        public_key: compressed.clone(),
+        ..start
+    };
+    assert_eq!(bad_start.validate(), Err(UnlockError::InvalidPublicKey));
+    let bad_approval = QrApproval {
+        public_key: compressed.clone(),
+        ..approval
+    };
+    assert_eq!(bad_approval.validate(), Err(UnlockError::InvalidPublicKey));
+    let records: [MessageChange<QrRequest>; 4] = [
+        |m| m.request_id = "short".to_owned(),
+        |m| m.account_id = "a|b".to_owned(),
+        |m| m.device_id = String::new(),
+        |m| m.expires_at = m.created_at - 1,
+    ];
+    for change in records {
+        let mut bad = record.clone();
+        change(&mut bad);
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    let bad_record = QrRequest {
+        public_key: compressed,
+        ..record
+    };
+    assert_eq!(bad_record.validate(), Err(UnlockError::InvalidPublicKey));
+}
+
+/// None of the four messages accepts a field it does not know.
+#[test]
+fn no_message_takes_an_unknown_field() {
+    let (_, record, text) = started();
+    let approval = approve(&text, &record, DEK);
+    let answer = answer_of(&approval, &record);
+    let start = QrStart {
+        purpose: record.purpose,
+        request_id: record.request_id.clone(),
+        device_name: record.device_name.clone(),
+        public_key: record.public_key.clone(),
+    };
+    let extra = |json: String| json.replacen('{', "{\"extra\":1,", 1);
+    let start = extra(serde_json::to_string(&start).unwrap());
+    assert!(serde_json::from_str::<QrStart>(&start).is_err());
+    let record = extra(serde_json::to_string(&record).unwrap());
+    assert!(serde_json::from_str::<QrRequest>(&record).is_err());
+    let approval = extra(serde_json::to_string(&approval).unwrap());
+    assert!(serde_json::from_str::<QrApproval>(&approval).is_err());
+    let answer = extra(serde_json::to_string(&answer).unwrap());
+    assert!(serde_json::from_str::<QrAnswer>(&answer).is_err());
+}
+
+/// A text longer than any code is refused for its length, before its parts are
+/// looked at.
+#[test]
+fn an_oversized_code_is_refused_before_it_is_read() {
+    let long = format!("https://other.example/unlock#{}", "r".repeat(5000));
+    assert!(matches!(
+        QrScan::parse(&long, ORIGIN),
+        Err(UnlockError::InvalidQrCode)
+    ));
+}
+
+/// An answer naming a malformed approving device is refused for that, not only
+/// because it fails to decrypt.
+#[test]
+fn the_new_device_checks_the_approving_device_name() {
+    let (laptop, record, text) = started();
+    let mut answer = answer_of(&approve(&text, &record, DEK), &record);
+    answer.approver_device_id = "device|phone".to_owned();
+    assert!(matches!(
+        laptop.open(&answer, NOW + 3),
+        Err(UnlockError::InvalidIdentifier)
+    ));
+}

@@ -875,6 +875,46 @@ mod tests {
         ));
     }
 
+    /// Every request and every approval draws fresh random values: request ID,
+    /// QR secret, key pairs and nonce.
+    #[test]
+    fn every_request_and_approval_is_fresh() {
+        let start = || QrNewDevice::start("account", "laptop", "Laptop", 0).unwrap();
+        let (a, b) = (start(), start());
+        assert_ne!(a.message.request_id, b.message.request_id);
+        assert_ne!(a.message.request_id, B64.encode([0; REQUEST_ID_BYTES]));
+        assert_ne!(a.message.public_key, b.message.public_key);
+        assert_ne!(*a.secret, *b.secret);
+        assert_ne!(*a.secret, [0; QR_SECRET_BYTES]);
+        let approve = || {
+            let mut laptop = start();
+            let message = laptop.message().clone();
+            let record = QrRequest {
+                purpose: message.purpose,
+                request_id: message.request_id,
+                account_id: "account".to_owned(),
+                device_id: "laptop".to_owned(),
+                device_name: message.device_name,
+                public_key: message.public_key,
+                source_address: "192.0.2.1".to_owned(),
+                created_at: 0,
+                expires_at: QR_LIFETIME_SECS,
+            };
+            laptop.accept_record(&record).unwrap();
+            let text = laptop.qr_text("https://a.example").unwrap();
+            let mut phone = QrApprover::new("account", "phone").unwrap();
+            let scan = QrScan::parse(&text, "https://a.example").unwrap();
+            let review = phone.review(scan, &record, 1).unwrap();
+            phone
+                .approve(review, &AccountDek::from_bytes([1; KEY_BYTES]), 2)
+                .unwrap()
+        };
+        let (x, y) = (approve(), approve());
+        assert_ne!(x.nonce, y.nonce);
+        assert_ne!(x.nonce, B64.encode([0; WRAP_NONCE_BYTES]));
+        assert_ne!(x.public_key, y.public_key);
+    }
+
     /// Every derived value matches the vector that Node's own crypto produced.
     #[test]
     fn the_core_agrees_with_the_contract_vector() {
