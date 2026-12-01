@@ -2614,7 +2614,7 @@ async fn settle(shared: &Arc<Shared>, peer: &Arc<Peer>) {
 /// change to a linked path (link changes, as before); a measured move passes `false` and
 /// prepares only if the pair had no published link.
 async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
-    let _turn = peer.publishing.lock().await;
+    let turn = peer.publishing.lock().await;
     let (active, route_mtu_generation, proof_token) = {
         let state = lock(&peer.state);
         (
@@ -2744,7 +2744,7 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
             relay: active.map(|(index, _)| index),
         },
     );
-    drop(_turn);
+    drop(turn);
     if fallback_to_relay {
         Box::pin(settle(shared, peer)).await;
     }

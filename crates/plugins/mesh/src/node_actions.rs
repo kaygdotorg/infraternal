@@ -299,13 +299,13 @@ impl MeshNodePlugin {
     #[must_use]
     pub fn with_network_changes(
         self,
-        changes: infraternal_plugin_api::network_change::NetworkChanges,
+        changes: &infraternal_plugin_api::network_change::NetworkChanges,
     ) -> Self {
         #[cfg(target_os = "macos")]
         crate::macos_node::underlay::set_network_changes(changes.clone());
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         if let Some(relays) = &self.relays {
-            relays.set_network_changes(changes);
+            relays.set_network_changes(changes.clone());
         }
         #[cfg(not(any(
             target_os = "macos",

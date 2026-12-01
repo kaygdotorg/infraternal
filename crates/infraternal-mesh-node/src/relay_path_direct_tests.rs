@@ -602,12 +602,9 @@ async fn redirect_to_empty_addresses_leaves_direct_and_settles_back_to_relay() {
     end.paths
         .redirect(&mut end.moves, host, &empty_peer)
         .await
-        .expect("redirect with empty direct addresses");
+        .unwrap();
 
-    let shim = read(&end.paths.shared.peers)
-        .get(&host)
-        .cloned()
-        .expect("peer shim");
+    let shim = read(&end.paths.shared.peers).get(&host).cloned().unwrap();
     assert!(
         lock(&shim.state).direct.is_none(),
         "stale PairDirectState must be cleared on empty redirect"
@@ -632,19 +629,17 @@ async fn redirect_to_empty_addresses_clears_stale_direct_state_while_relayed() {
     end.paths
         .redirect(&mut end.moves, host, &empty_peer)
         .await
-        .expect("redirect with empty direct addresses");
+        .unwrap();
 
-    let shim = read(&end.paths.shared.peers)
-        .get(&host)
-        .cloned()
-        .expect("peer shim");
-    let state = lock(&shim.state);
-    assert!(state.direct.is_none());
-    assert_eq!(
-        state.probe_targets(end.paths.shared.now()),
-        Vec::<SocketAddr>::new()
-    );
-    drop(state);
+    {
+        let shim = read(&end.paths.shared.peers).get(&host).cloned().unwrap();
+        let state = lock(&shim.state);
+        assert!(state.direct.is_none());
+        assert_eq!(
+            state.probe_targets(end.paths.shared.now()),
+            Vec::<SocketAddr>::new()
+        );
+    }
     pair.close().await;
 }
 

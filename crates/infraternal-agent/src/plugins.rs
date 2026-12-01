@@ -161,7 +161,7 @@ pub(crate) fn registry_at_with_mesh_state(
         );
         #[cfg(feature = "remote")]
         let plugin = match network_changes {
-            Some(changes) => plugin.with_network_changes(changes.clone()),
+            Some(changes) => plugin.with_network_changes(changes),
             None => plugin,
         };
         plugin
@@ -366,7 +366,7 @@ fn darwin_mesh_plugin(
     };
     #[cfg(feature = "remote")]
     let plugin = match network_changes {
-        Some(changes) => plugin.with_network_changes(changes.clone()),
+        Some(changes) => plugin.with_network_changes(changes),
         None => plugin,
     };
     Ok(plugin)

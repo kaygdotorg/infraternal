@@ -770,6 +770,8 @@ impl Service {
             crate::plugins::ExecutionMode::Remote,
             None,
             None,
+            #[cfg(feature = "remote")]
+            None,
             #[cfg(all(feature = "remote", target_os = "linux"))]
             None,
             #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]

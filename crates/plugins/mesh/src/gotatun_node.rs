@@ -3764,54 +3764,43 @@ mod tests {
     /// A freshly started Linux `GotaTun` device (first `apply` from `device = None`) installs
     /// candidate addresses into `PeerAdmission::answers_probe` immediately without waiting for a
     /// second config update (#580, P1-2).
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn first_apply_installs_candidate_probe_sources() {
+        use super::{
+            Health, LinuxPacketIo, PacketFilter, PendingDevice, RuntimeInfo, RuntimeState, bind_udp,
+        };
+        use gotatun::x25519::StaticSecret;
+        use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
+        use std::sync::Arc;
+
         let private_key = StaticSecret::from([41_u8; 32]);
-        let peer_key = PublicKey(*gotatun::x25519::PublicKey::from(&StaticSecret::from([42_u8; 32])).as_bytes());
+        let (_kernel, device_fd) = socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+        )
+        .expect("TUN stand-in");
+        let health = Arc::new(Health::default());
         let primary: SocketAddr = "198.51.100.10:51820".parse().expect("primary endpoint");
         let candidate: SocketAddr = "203.0.113.10:51820".parse().expect("candidate address");
-        let mut config = Config {
-            self_id: NodeId(1),
-            self_addresses: Addresses {
-                ipv4: Ipv4Addr::new(10, 254, 0, 1),
-                ipv6: Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 0, 1),
-            },
-            default_policy: DefaultPolicy::Allow,
-            peers: BTreeMap::new(),
-            #[cfg(feature = "mesh-dns")]
-            dns: None,
-        };
-        config.peers.insert(
-            NodeId(2),
-            PeerPolicy {
-                peer: Peer {
-                    key: peer_key,
-                    previous_key: None,
-                    previous_active: false,
-                    addresses: Addresses {
-                        ipv4: Ipv4Addr::new(10, 254, 0, 2),
-                        ipv6: Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 0, 2),
-                    },
-                    endpoint: Some(primary),
-                    candidates: vec![candidate],
-                    ipv4_only: false,
-                    side_port: false,
-                },
-                policy: TrafficPolicy::AllowAll,
-                networks: PeerNetworks::default(),
-            },
-        );
+        let mut config = one_peer_config(Some(primary));
+        config
+            .peers
+            .get_mut(&NodeId(1))
+            .expect("configured peer")
+            .peer
+            .candidates = vec![candidate];
         let filter = Arc::new(
             PacketFilter::new(
                 &config,
                 infraternal_mesh::proxy_ports::MeshProxyIngress::default(),
             )
-            .expect("filter"),
+            .expect("compile filter"),
         );
-        let (tun_fd, _peer_fd) = std::os::unix::net::UnixDatagram::pair().expect("socket pair");
-        tun_fd.set_nonblocking(true).expect("nonblocking");
         let tun = LinuxPacketIo::new(
-            crate::gotatun_tun::LinuxTun::from_raw_for_test(tun_fd.into()),
+            crate::gotatun_tun::LinuxTun::from_fd(device_fd, true, Arc::clone(&health.refused))
+                .expect("TUN stand-in registers"),
             filter,
         );
         let (factory, port) = bind_udp(
@@ -3841,7 +3830,7 @@ mod tests {
                 offloads_enabled: true,
                 probes: None,
             },
-            health: Arc::new(EngineHealth::default()),
+            health,
             restart_at: None,
             walks: crate::candidate_walks::Walks::default(),
             relayed: BTreeMap::new(),

@@ -652,9 +652,7 @@ mod tests {
         assert_eq!(len, super::MAX_OUTSTANDING);
         // The oldest `extra` tokens were evicted: answering one does not match.
         let evicted = oldest_kept.saturating_sub(1);
-        node.probes
-            .handle(&frame(PONG, evicted), to, false)
-            .await;
+        node.probes.handle(&frame(PONG, evicted), to, false).await;
         assert_eq!(node.probes.counts().matched, 0);
         // Answering the oldest retained token still matches.
         node.probes

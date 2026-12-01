@@ -1399,7 +1399,7 @@ mod stale_relay_path_review_tests {
         let node = crate::node::Node::with_identity_and_store_for_test(identity, store);
         let bus = NetworkChanges::new();
         let plugin = crate::node_actions::MeshNodePlugin::from_node_at(node, &dir)
-            .with_network_changes(bus.clone());
+            .with_network_changes(&bus);
         let manager = plugin.relays.as_ref().expect("relay manager");
 
         let mut authority = Authority::new();
