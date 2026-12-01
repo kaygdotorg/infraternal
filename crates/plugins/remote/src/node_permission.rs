@@ -1,0 +1,385 @@
+//! The node permission: a coordinator's signed statement that one subject (a
+//! person, or another node) may use one service on one node [D416, D235], #580.
+//!
+//! The contract is contracts/node-service.md. This module is its one
+//! definition, used by the coordinator (which signs), the node (which checks)
+//! and the client (which proves it holds the permitted key). Terminals are the
+//! first service; another service adds a [`Grant`] variant and the node handler
+//! that serves it, never a second permission format or signing key.
+//!
+//! Security invariants (strict review):
+//! - A node accepts a signature only from a certificate that chains to its
+//!   pinned CA, is valid now and names itself [`GRANT_KEY_URI`] and nothing
+//!   else. The CA never puts that name on a host, server or relay certificate,
+//!   so no other key it certified can sign a permission.
+//! - The signature is checked before the payload is parsed, and the payload
+//!   refuses unknown fields.
+//! - A permission names one node, one grant and one client key. A copy of it is
+//!   useless without that key's private half, and a recorded proof is useless on
+//!   another TLS connection.
+//! - A node that does not know a grant kind refuses the permission.
+//! - Expiry limits admission only (D416): this module never ends a connection.
+
+use infraternal_plugin_api::login_access::LoginGrant;
+use openssl::{
+    pkey::{Id, PKey, Private},
+    sha::Sha256,
+    sign::{Signer, Verifier},
+    stack::Stack,
+    x509::{
+        GeneralNameRef, X509, X509StoreContext, store::X509StoreBuilder, verify::X509VerifyParam,
+    },
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// The one name a grant key certificate carries (a URI subject alternative name).
+pub const GRANT_KEY_URI: &str = "urn:infraternal:grant-key";
+/// The grant key certificate's only extended key usage: document signing
+/// (RFC 9336), so no TLS verifier ever accepts it.
+pub const GRANT_KEY_USAGE_OID: &str = "1.3.6.1.5.5.7.3.36";
+/// The longest time between a permission's issue and its expiry, in seconds.
+pub const MAX_LIFETIME: u64 = 900;
+/// How far the node's clock may differ from the coordinator's, in seconds.
+pub const CLOCK_SKEW: u64 = 60;
+/// The payload version this build signs and accepts.
+const VERSION: u8 = 1;
+/// The largest grant key certificate, DER bytes.
+const MAX_CERTIFICATE: usize = 2048;
+/// The largest payload, bytes.
+const MAX_PAYLOAD: usize = 8192;
+/// The largest encoded permission, bytes.
+pub const MAX_PERMISSION: usize = 2 + MAX_CERTIFICATE + SIGNATURE + MAX_PAYLOAD;
+/// An Ed25519 signature.
+const SIGNATURE: usize = 64;
+/// Domain separation for the grant key's signature.
+const PERMISSION_DOMAIN: &[u8] = b"infraternal.node-permission.v1\0";
+/// Domain separation for the client's proof of possession.
+const PROOF_DOMAIN: &[u8] = b"infraternal.node-proof.v1\0";
+
+/// Who the permission was issued to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Subject {
+    /// A signed-in person.
+    Person(Uuid),
+    /// Another node, for node-to-node services such as log delivery.
+    Node(Uuid),
+}
+
+/// How much the client may do with what the grant names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    /// Receive: a terminal's output, stored records, file contents.
+    Read,
+    /// Change: type into a terminal, deliver records, write files.
+    Write,
+}
+
+/// What the permission admits: one service and its target. The node hands an
+/// admitted connection to the handler that serves this kind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Grant {
+    /// A new shell with exactly this session id, and later attachments to it.
+    TerminalOpen {
+        /// The id the coordinator chose and recorded.
+        session: Uuid,
+        /// The account to open; `None` is the infraternal agent's own account,
+        /// as on the server path.
+        account: Option<String>,
+        /// The person's login access on the node; the node refuses an account
+        /// it does not allow (D235 Q14).
+        login: LoginGrant,
+    },
+    /// An existing terminal session the coordinator checked the person owns.
+    TerminalAttach {
+        /// The session to join.
+        session: Uuid,
+    },
+}
+
+/// The signed statement: who, which node, what, with which key, and until when.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Permission {
+    /// The payload version, 1.
+    pub v: u8,
+    /// Unique to this permission; names it in logs.
+    pub id: Uuid,
+    /// Who it was issued to.
+    pub subject: Subject,
+    /// The one node that may accept it.
+    pub host: Uuid,
+    /// The service and target it admits.
+    pub grant: Grant,
+    /// What the client may do; never empty. Each service says what it needs.
+    pub scopes: Vec<Scope>,
+    /// The client's Ed25519 public key, 64 lowercase hexadecimal characters.
+    #[serde(with = "hex_key")]
+    pub client_key: [u8; 32],
+    /// Unix seconds when the coordinator signed it.
+    pub issued_at: u64,
+    /// Unix seconds after which a node admits nothing with it.
+    pub expires_at: u64,
+}
+
+impl Permission {
+    /// Make a version 1 permission with a fresh id.
+    #[must_use]
+    pub fn new(
+        subject: Subject,
+        host: Uuid,
+        grant: Grant,
+        scopes: Vec<Scope>,
+        client_key: [u8; 32],
+        issued_at: u64,
+        expires_at: u64,
+    ) -> Self {
+        Self {
+            v: VERSION,
+            id: Uuid::new_v4(),
+            subject,
+            host,
+            grant,
+            scopes,
+            client_key,
+            issued_at,
+            expires_at,
+        }
+    }
+
+    /// Whether the permission includes `scope`.
+    #[must_use]
+    pub fn allows(&self, scope: Scope) -> bool {
+        self.scopes.contains(&scope)
+    }
+}
+
+/// Why a node refused a permission. The client is never told which: the node
+/// closes the connection, and only its own log names the reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The bytes are not a permission.
+    Malformed,
+    /// The signing certificate is not a current grant key of this CA.
+    GrantKey,
+    /// The signature does not match.
+    Signature,
+    /// The permission is for another node.
+    Node,
+    /// Not yet valid, expired, or longer lived than the contract allows.
+    Time,
+    /// The permission has no scope.
+    Scope,
+    /// The client does not hold the permitted key.
+    Proof,
+}
+
+impl Refused {
+    /// A fixed text for the node's log; it carries nothing the client sent.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed permission",
+            Self::GrantKey => "signer is not a current grant key",
+            Self::Signature => "bad signature",
+            Self::Node => "permission for another node",
+            Self::Time => "permission outside its time",
+            Self::Scope => "permission without a scope",
+            Self::Proof => "client key not proven",
+        }
+    }
+}
+
+/// Sign `permission` with the grant key whose certificate is `certificate`.
+///
+/// # Errors
+/// Refuses a payload or certificate over its bound, a key that cannot sign, or
+/// a serialization failure.
+pub fn sign(
+    permission: &Permission,
+    certificate: &X509,
+    key: &PKey<Private>,
+) -> Result<Vec<u8>, Refused> {
+    let payload = serde_json::to_vec(permission).map_err(|_| Refused::Malformed)?;
+    let certificate = certificate.to_der().map_err(|_| Refused::GrantKey)?;
+    if payload.len() > MAX_PAYLOAD || certificate.len() > MAX_CERTIFICATE {
+        return Err(Refused::Malformed);
+    }
+    let signature = Signer::new_without_digest(key)
+        .and_then(|mut signer| signer.sign_oneshot_to_vec(&signed_message(&payload)))
+        .map_err(|_| Refused::Signature)?;
+    if signature.len() != SIGNATURE {
+        return Err(Refused::Signature);
+    }
+    let length = u16::try_from(certificate.len()).map_err(|_| Refused::Malformed)?;
+    let mut bytes = length.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&certificate);
+    bytes.extend_from_slice(&signature);
+    bytes.extend_from_slice(&payload);
+    Ok(bytes)
+}
+
+/// The bytes the grant key signs for `payload`.
+fn signed_message(payload: &[u8]) -> Vec<u8> {
+    [PERMISSION_DOMAIN, payload].concat()
+}
+
+/// Check a permission as the node `host` does at Unix second `now`, against its
+/// pinned CA certificates `roots`: signer, signature, version, node, times and
+/// scopes, in that order. The client's proof is checked separately
+/// ([`verify_proof`]).
+///
+/// # Errors
+/// The first check that fails.
+pub fn verify(bytes: &[u8], roots: &[X509], host: Uuid, now: u64) -> Result<Permission, Refused> {
+    if bytes.len() > MAX_PERMISSION {
+        return Err(Refused::Malformed);
+    }
+    let (length, rest) = bytes.split_first_chunk::<2>().ok_or(Refused::Malformed)?;
+    let length = usize::from(u16::from_le_bytes(*length));
+    if length == 0 || length > MAX_CERTIFICATE || rest.len() < length + SIGNATURE {
+        return Err(Refused::Malformed);
+    }
+    let (certificate, rest) = rest.split_at(length);
+    let (signature, payload) = rest.split_at(SIGNATURE);
+    if payload.len() > MAX_PAYLOAD {
+        return Err(Refused::Malformed);
+    }
+    let certificate = X509::from_der(certificate).map_err(|_| Refused::Malformed)?;
+    verify_grant_key(&certificate, roots, now)?;
+    let key = certificate.public_key().map_err(|_| Refused::GrantKey)?;
+    let signed = Verifier::new_without_digest(&key)
+        .and_then(|mut verifier| verifier.verify_oneshot(signature, &signed_message(payload)))
+        .map_err(|_| Refused::Signature)?;
+    if !signed {
+        return Err(Refused::Signature);
+    }
+    let permission: Permission = serde_json::from_slice(payload).map_err(|_| Refused::Malformed)?;
+    if permission.v != VERSION {
+        return Err(Refused::Malformed);
+    }
+    if permission.host != host {
+        return Err(Refused::Node);
+    }
+    let lifetime = permission.expires_at.checked_sub(permission.issued_at);
+    if lifetime.is_none_or(|lifetime| lifetime > MAX_LIFETIME)
+        || permission.issued_at > now.saturating_add(CLOCK_SKEW)
+        || permission.expires_at.saturating_add(CLOCK_SKEW) <= now
+    {
+        return Err(Refused::Time);
+    }
+    if permission.scopes.is_empty() {
+        return Err(Refused::Scope);
+    }
+    Ok(permission)
+}
+
+/// Whether `certificate` is a grant key of one of `roots`, valid at `now`:
+/// an Ed25519 leaf with exactly one subject alternative name, [`GRANT_KEY_URI`].
+///
+/// # Errors
+/// [`Refused::GrantKey`] for anything else, including every other certificate
+/// the same CA signs.
+pub fn verify_grant_key(certificate: &X509, roots: &[X509], now: u64) -> Result<(), Refused> {
+    let refused = |_| Refused::GrantKey;
+    let names = certificate.subject_alt_names().ok_or(Refused::GrantKey)?;
+    if names.len() != 1 || names.get(0).and_then(GeneralNameRef::uri) != Some(GRANT_KEY_URI) {
+        return Err(Refused::GrantKey);
+    }
+    if certificate.public_key().map_err(refused)?.id() != Id::ED25519 || roots.is_empty() {
+        return Err(Refused::GrantKey);
+    }
+    let mut trust = X509StoreBuilder::new().map_err(refused)?;
+    for root in roots {
+        trust.add_cert(root.clone()).map_err(refused)?;
+    }
+    let mut parameters = X509VerifyParam::new().map_err(refused)?;
+    parameters.set_time(i64::try_from(now).map_err(|_| Refused::GrantKey)?);
+    trust.set_param(&parameters).map_err(refused)?;
+    let chain = Stack::new().map_err(refused)?;
+    let valid = X509StoreContext::new()
+        .map_err(refused)?
+        .init(&trust.build(), certificate, &chain, |context| {
+            context.verify_cert()
+        })
+        .map_err(refused)?;
+    if valid {
+        Ok(())
+    } else {
+        Err(Refused::GrantKey)
+    }
+}
+
+/// The bytes a client signs to show it holds the permitted key, bound to one
+/// TLS connection by its exported keying material and to one permission.
+fn proof_message(exporter: &[u8; 32], permission: &[u8]) -> Vec<u8> {
+    let mut digest = Sha256::new();
+    digest.update(permission);
+    [PROOF_DOMAIN, exporter, &digest.finish()].concat()
+}
+
+/// Make the client's proof for `permission` on the connection that exported
+/// `exporter`.
+///
+/// # Errors
+/// [`Refused::Proof`] if the key cannot sign.
+pub fn prove(
+    key: &PKey<Private>,
+    exporter: &[u8; 32],
+    permission: &[u8],
+) -> Result<Vec<u8>, Refused> {
+    Signer::new_without_digest(key)
+        .and_then(|mut signer| signer.sign_oneshot_to_vec(&proof_message(exporter, permission)))
+        .map_err(|_| Refused::Proof)
+}
+
+/// Check the client's proof against the permitted `client_key`.
+///
+/// # Errors
+/// [`Refused::Proof`] unless the signature matches this connection, this
+/// permission and this key.
+pub fn verify_proof(
+    client_key: &[u8; 32],
+    exporter: &[u8; 32],
+    permission: &[u8],
+    proof: &[u8],
+) -> Result<(), Refused> {
+    let refused = |_| Refused::Proof;
+    let key = PKey::public_key_from_raw_bytes(client_key, Id::ED25519).map_err(refused)?;
+    let valid = Verifier::new_without_digest(&key)
+        .and_then(|mut verifier| {
+            verifier.verify_oneshot(proof, &proof_message(exporter, permission))
+        })
+        .map_err(refused)?;
+    if valid { Ok(()) } else { Err(Refused::Proof) }
+}
+
+/// The permitted client key travels as hexadecimal text.
+mod hex_key {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    /// Write the key as 64 lowercase hexadecimal characters.
+    pub fn serialize<S: Serializer>(key: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("{:x}", base16ct::HexDisplay(key)))
+    }
+
+    /// Read exactly 32 bytes of hexadecimal text.
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let mut key = [0; 32];
+        match base16ct::mixed::decode(text.as_bytes(), &mut key) {
+            Ok(decoded) if decoded.len() == 32 => Ok(key),
+            _ => Err(D::Error::custom(
+                "client key must be 32 bytes in hexadecimal",
+            )),
+        }
+    }
+}
+
+/// Tests of the permission and its node-side checks.
+#[cfg(test)]
+#[path = "node_permission_tests.rs"]
+mod tests;

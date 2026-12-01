@@ -45,6 +45,13 @@ pub mod remote_tls;
 /// (#559); it lives in `infraternal-link` and reads the leaf's DER (#580).
 #[cfg(feature = "transport")]
 pub use infraternal_link::server_leaf_floor;
+/// Disposable certificates for node service tests (#580).
+#[cfg(all(feature = "transport", any(test, feature = "test-support")))]
+pub mod node_fixtures;
+/// The coordinator's signed permission to use one service on one node, and the
+/// grant key that signs it (contracts/node-service.md, #580).
+#[cfg(feature = "transport")]
+pub mod node_permission;
 /// The floor's tests with real OpenSSL-built certificates.
 #[cfg(all(test, feature = "transport"))]
 #[path = "server_leaf_floor_tests.rs"]
