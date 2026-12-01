@@ -1268,6 +1268,8 @@ access (#341 B19).
        restart leaves every certificate at least 3.5 days. While locked,
        administrators are notified, and again before any certificate gets
        close to expiry.
+     - *Later (owner, 2026-12-01, #580):* after a coordinator takeover, the CA
+       stays locked until one passkey tap (see D416).
 169. **WireGuard engines (#81, research/mesh-engines):**
      - Linux kernel WireGuard is driven by **our own small typed netlink
        client** (on MIT/Apache crates, chunked peer updates; measured 66 ms
@@ -5701,6 +5703,8 @@ access (#341 B19).
      - **Recordings.** The node keeps sessions; a recorder role stores
        recordings (owner, 2026-12-01, agreed; amends the server-in-path parts
        of D128 and D186 for recording).
+     - **CA after takeover.** After a takeover the CA stays locked until one
+       passkey tap (owner, 2026-12-01, agreed; consistent with D168).
 
 417. **Design foundations for the new app shell (owner, 2026-12-01, #691;
      amends D372):** owner replied "agreed" to all 8 recommendations in
