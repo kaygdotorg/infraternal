@@ -1,11 +1,12 @@
 //! Reproduce a scoped tag editor claiming a hidden host and granting it connectivity [D154 G3, D164, D187].
 use super::*;
 
+/// A scoped role cannot pull a hidden node into its own tag.
 #[tokio::test]
 async fn review_scoped_membership_cannot_claim_hidden_node() {
     let fixture = Fixture::new().await;
     let service = &fixture.service;
-    let hidden = enroll(service, "hidden-host", 1).await;
+    let hidden = enroll(service, &fixture.pool, "hidden-host", 1).await;
     for tag in ["prod", "private"] {
         call(service, OWNER, "mesh.tag.create", json!({"name":tag}), NOW)
             .await
@@ -86,12 +87,13 @@ async fn review_scoped_membership_cannot_claim_hidden_node() {
     );
 }
 
+/// Membership edits are authorized against the host's tags as they were before the edit.
 #[tokio::test]
 async fn scoped_membership_checks_pre_edit_host_scope() {
     let fixture = Fixture::new().await;
     let service = &fixture.service;
-    let node = enroll(service, "local-host", 2).await;
-    let untagged = enroll(service, "untagged-host", 3).await;
+    let node = enroll(service, &fixture.pool, "local-host", 2).await;
+    let untagged = enroll(service, &fixture.pool, "untagged-host", 3).await;
     for tag in ["prod", "other", "private"] {
         call(service, OWNER, "mesh.tag.create", json!({"name":tag}), NOW)
             .await

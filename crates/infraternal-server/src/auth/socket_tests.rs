@@ -586,6 +586,7 @@ async fn recovery_subscription_updates_every_signed_in_socket() {
     server.abort();
 }
 
+/// One socket subscribes to the Mesh, enrols a host's key and receives the scoped change.
 #[cfg(feature = "mesh")]
 #[tokio::test(start_paused = true)]
 async fn mesh_calls_and_subscriptions_deliver_scoped_live_inventory() {
@@ -632,9 +633,17 @@ async fn mesh_calls_and_subscriptions_deliver_scoped_live_inventory() {
     assert_eq!(snapshot["snapshot"]["revision"], 0);
     assert_eq!(snapshot["snapshot"]["nodes"], json!([]));
 
+    // An enrolled key names the live host it belongs to (#722).
+    let host = uuid::Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001);
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) SELECT ?,id,'rootful',0,1 FROM users WHERE owner=1 LIMIT 1")
+        .bind(host.as_bytes().as_slice())
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     let node_input = serde_json::to_vec(&json!({
         "name":"db-1",
         "public_key":vec![1_u8; 32],
+        "host_id":host.to_string(),
     }))
     .unwrap();
     client_ws_send(
