@@ -4,7 +4,7 @@
  *
  * This is the hook for the Publish nodes list, which is not built yet; nothing in the product imports it. It runs the same
  * `mesh.publish.assignment.*` actions as the `infraternal publish node` commands, an API key and the MCP server, over the
- * canvas connection. The server decides everything: who may act (the owner, or a Mesh role with `mesh.manage_nodes` that
+ * canvas connection. The server decides everything: who may act (the owner, an administrator, or a Mesh role with `mesh.manage_nodes` that
  * covers the node), which nodes the list names, and which node is eligible (a Linux node installed as root).
  *
  * A change needs a passkey tap in the last 15 minutes (D333). The server refuses a missing tap and a missing grant with the

@@ -58,14 +58,17 @@ export interface GroupDef {
   updates?: boolean;
   /** The Mesh Networks window (D197 M3, #580): the networks machines advertise and the owner's approvals (`mesh/networks-panel.on-demand.ts`), drawn only when a source is registered (`mesh/networks.ts`). */
   networks?: boolean;
+  /** The window for owners and administrators with the live People API. */
+  people?: boolean;
   docs?: DocsLink;
 }
 
+/** A Settings component with one horizontal group of windows. */
 export interface ComponentDef {
   id: string;
   title: string;
   /** Key into `ICON_OF` (settings-rows/model.ts). */
-  icon: "appearance" | "terminal" | "you" | "machines" | "mesh" | "sharing" | "about";
+  icon: "appearance" | "terminal" | "you" | "people" | "machines" | "mesh" | "sharing" | "about";
   admin?: boolean;
   groups: GroupDef[];
 }
@@ -90,6 +93,9 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
     { id: "recovery", title: "Recovery", docs: { page: "reference/keys", heading: "recovery-words" }, panel: "account", only: ["Recovery key"] },
     { id: "apps", title: "Apps", docs: { page: "reference/keys", heading: "keys-last" }, settings: ["app-key"], rowCard: true },
     { id: "devices", title: "Devices", docs: { page: "reference/keys", heading: "browser-session-length" }, panel: "devices", settings: ["browser-session"], rowCard: true },
+  ] },
+  { id: "people", title: "People", icon: "people", admin: true, groups: [
+    { id: "everyone", title: "Everyone", people: true },
   ] },
   { id: "machines", title: "Machines", icon: "machines", admin: true, groups: [
     { id: "new-machines", title: "New Machines", docs: { page: "reference/keys", heading: "add-link-lasts" }, settings: ["add-link", "join-code", "install-mode", "sign-in-account", "join-mesh"], rowCard: true },

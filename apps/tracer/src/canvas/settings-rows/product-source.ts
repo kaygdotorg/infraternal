@@ -42,8 +42,38 @@ const data: NonNullable<SettingsSource["data"]> = (component, group) => componen
  * The rows of Settings with what the product can store. `admin` is whether the viewer sees the administrator rows; `features`
  * reaches the server's feature switches (App Windows) over the canvas connection, and without it those rows show no control.
  */
-export const createProductRows = (admin: () => boolean, features?: FeatureLink) => {
+export const createProductRows = (admin: () => boolean, features?: FeatureLink, people = false) => {
   const appWindows = features ? appWindowsBacking(features) : undefined;
   const backing: NonNullable<SettingsSource["backing"]> = (id) => id === "app-key" ? keyLifetime : id === "app-windows" ? appWindows : undefined;
-  return createRowsSource({ admin, backing, data });
+  return createRowsSource({ admin, backing, data, ...(people ? { people: renderPeople } : {}) });
+};
+
+/** Load the roster and its panel only when the administrator opens People. */
+const renderPeople: SettingsSource["render"] = (_section, pane, cx) => {
+  let disposed = false;
+  let stop: (() => void) | undefined;
+  let invite: (() => void) | undefined;
+  let inviteWhenReady = false;
+  const openInvite = (): void => { if (invite) invite(); else inviteWhenReady = true; };
+  window.addEventListener("tracer:people-invite", openInvite);
+  const loading = document.createElement("p");
+  loading.setAttribute("role", "status");
+  loading.textContent = "Loading people";
+  pane.append(loading);
+  void onDemand(() => import("../people/mount.on-demand")).then(async ({ mountPeople }) => {
+    const panel = await mountPeople(pane, cx.core, () => disposed);
+    loading.remove();
+    if (!panel) return;
+    stop = () => panel.dispose();
+    invite = () => panel.invite();
+    if (inviteWhenReady) invite();
+  }).catch(() => {
+    loading.textContent = "Couldn't load People. Reopen this window to try again.";
+  });
+  return () => {
+    disposed = true;
+    stop?.();
+    loading.remove();
+    window.removeEventListener("tracer:people-invite", openInvite);
+  };
 };

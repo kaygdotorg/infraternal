@@ -4040,7 +4040,7 @@ impl SocketHost for PluginHost {
                 return false;
             };
             let owner = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)",
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
             )
             .bind(&self.user)
             .fetch_one(&mut *tx)

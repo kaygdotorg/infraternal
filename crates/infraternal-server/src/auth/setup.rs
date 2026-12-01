@@ -73,7 +73,7 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
-        if !valid_username(username) {
+        if !valid_new_username(username) {
             return Err(Error::Invalid);
         }
         let display_name = display_name
@@ -110,4 +110,44 @@ pub(super) fn valid_username(username: &str) -> bool {
         && username.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
         })
+}
+
+/// Refuse service and shared account names at enrollment (D235).
+/// Existing accounts keep their names when they add or recover a passkey.
+pub(super) fn valid_new_username(username: &str) -> bool {
+    valid_username(username)
+        && !username.starts_with('_')
+        && !matches!(
+            username,
+            "root"
+                | "admin"
+                | "daemon"
+                | "system"
+                | "nobody"
+                | "nogroup"
+                | "sshd"
+                | "bin"
+                | "sys"
+                | "sync"
+                | "mail"
+                | "operator"
+                | "www-data"
+                | "messagebus"
+                | "deploy"
+                | "ci"
+        )
+}
+
+/// Verify that legacy names still pass credential enrollment's syntax check.
+#[cfg(test)]
+#[test]
+fn signup_rejects_reserved_names() {
+    for name in [
+        "root", "admin", "daemon", "nobody", "sshd", "system", "_www", "deploy", "ci",
+    ] {
+        assert!(valid_username(name));
+        assert!(!valid_new_username(name));
+    }
+    assert!(valid_new_username("asha-42"));
+    assert!(!valid_new_username("Asha"));
 }

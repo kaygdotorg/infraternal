@@ -115,7 +115,7 @@ fn publish_node_actions() -> [ActionDefinition; 3] {
             WHERE,
             [
                 "Give the mesh name or node number.",
-                "With --server the key needs mesh:write, and your account must be the owner or hold a Mesh role that covers the node.",
+                "With --server the key needs mesh:write, and your account must be the owner or an administrator, or hold a Mesh role that covers the node.",
             ],
             JsonSchema::object(
                 [

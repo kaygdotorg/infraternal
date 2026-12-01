@@ -679,6 +679,107 @@ async fn role_grant_is_pending_and_revoke_removes_old_copy_without_restoring_old
     assert_eq!(generation, 3);
     assert!(f.source.load().is_ok());
 }
+
+/// Demotion retires the grant without leaving a usable encrypted copy.
+#[tokio::test]
+async fn people_ca_revocation_on_demotion() {
+    assert_people_ca_revocation(false).await;
+}
+
+/// Removal retires the grant and preserves its generation as a tombstone.
+#[tokio::test]
+async fn people_ca_revocation_on_removal() {
+    assert_people_ca_revocation(true).await;
+}
+
+/// Exercise both People actions against the retained issuer and encrypted copy store.
+async fn assert_people_ca_revocation(remove: bool) {
+    let mut f = unlock_fixture().await;
+    let ceremony = f.administration.start(&f.auth.session, NOW).await.unwrap();
+    let proof = f.auth.software.login(&ceremony, ORIGIN, true);
+    f.administration
+        .finish(
+            &f.auth.session,
+            str_field(&ceremony, "ceremony"),
+            proof,
+            Zeroizing::new([7; 32]),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let auth = &f.auth.auth;
+    let config =
+        crate::ca_administration::CaAdministrationConfig::new(f.source.clone(), f.root.clone());
+    let _authority = config.with_auth(auth.clone(), auth.pool.clone()).unwrap();
+    let copies = CaCopies::new(&f.root).unwrap();
+    let material = f.source.load().unwrap();
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let removal = super::super::people_removal::PeopleRemoval::new(
+        crate::enrollment::EnrollmentStore::new(auth.pool.clone()),
+        EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::from_source(None),
+    );
+    let id = Uuid::new_v4().to_string();
+    let name = "recipient";
+    sqlx::query("INSERT INTO users(id,name,owner,admin,recovery_hash,username,display_name) VALUES(?,?,0,1,'fixture',?,?)")
+        .bind(&id).bind(name).bind(name).bind(name).execute(&auth.pool).await.unwrap();
+    sqlx::query("INSERT INTO ca_administrators(user_id,generation,active) VALUES(?,1,1)")
+        .bind(&id)
+        .execute(&auth.pool)
+        .await
+        .unwrap();
+    let wrapped = WrappedCa::seal(&material, &id, 1, &[4; 32], &[8; 32]).unwrap();
+    copies.publish(&id, 1, &wrapped).unwrap();
+
+    if remove {
+        bind_tap(
+            auth,
+            &f.auth.session,
+            json!({"kind":"people.remove","id":id}),
+            NOW,
+        )
+        .await;
+        removal
+            .remove(auth, &f.auth.session, id.clone(), NOW)
+            .await
+            .unwrap();
+    } else {
+        bind_tap(
+            auth,
+            &f.auth.session,
+            json!({"kind":"people.role","id":id,"role":"member"}),
+            NOW,
+        )
+        .await;
+        auth.set_person_role(
+            &f.auth.session,
+            id.clone(),
+            super::super::people::Role::Member,
+            NOW,
+        )
+        .await
+        .unwrap();
+    }
+    let membership: Option<(i64, bool)> =
+        sqlx::query_as("SELECT generation,active FROM ca_administrators WHERE user_id=?")
+            .bind(&id)
+            .fetch_optional(&auth.pool)
+            .await
+            .unwrap();
+    assert_eq!(membership, Some((2, false)));
+    assert!(copies.read(&id, 1).is_err());
+    assert!(copies.read(&f.auth.user, 1).is_ok());
+    let audited: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM mesh_audit WHERE user_id=? AND resource=? AND action='people.ca.revoked')",
+    )
+    .bind(&f.auth.user)
+    .bind(&id)
+    .fetch_one(&auth.pool)
+    .await
+    .unwrap();
+    assert!(audited);
+}
+
 #[tokio::test]
 async fn role_changes_require_fresh_purpose_bound_proofs_and_recheck_owner_permission() {
     let mut f = unlock_fixture().await;
@@ -1066,4 +1167,292 @@ async fn ca_role_ceremonies_are_bound_to_their_change_once_and_expire() {
             .is_err(),
         "a role tap was replayed"
     );
+}
+
+/// People promotion permits only the recipient to complete the pending copy,
+/// then that same passkey can unlock the current issuer on a cold start.
+#[tokio::test]
+async fn people_admin_seals_pending_copy_and_unlocks_cold() {
+    let mut f = bootstrap_fixture().await;
+    let owner = f.auth.session.clone();
+    let first = f.administration.bootstrap_start(&owner, NOW).await.unwrap();
+    let proof = f.auth.software.login(&first, ORIGIN, true);
+    f.administration
+        .bootstrap_finish(
+            &owner,
+            str_field(&first, "ceremony"),
+            proof,
+            Zeroizing::new([7; 32]),
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    let auth = &f.auth.auth;
+    let (user, token, mut software) = registered_recipient(auth).await;
+    bind_tap(
+        auth,
+        &owner,
+        json!({"kind":"people.role","id":user,"role":"admin"}),
+        NOW,
+    )
+    .await;
+    auth.set_person_role(&owner, user.clone(), super::super::people::Role::Admin, NOW)
+        .await
+        .unwrap();
+    assert!(
+        f.administration
+            .administrator(&token, NOW)
+            .await
+            .unwrap()
+            .copy_pending
+    );
+
+    let cold = Arc::new(MemoryCaSource::cold_start(f.source.issuer().unwrap()));
+    let copies = Arc::new(CaCopies::new(&f.root.join("fresh-ca/active")).unwrap());
+    let cold_admin = CaAdministration::new(auth.clone(), auth.pool.clone(), cold.clone(), copies);
+    assert!(cold_admin.bootstrap_start(&token, NOW).await.is_err());
+
+    let pending = f.administration.bootstrap_start(&token, NOW).await.unwrap();
+    let proof = software.login(&pending, ORIGIN, true);
+    assert!(
+        f.administration
+            .bootstrap_finish(
+                &owner,
+                str_field(&pending, "ceremony"),
+                proof.clone(),
+                Zeroizing::new([9; 32]),
+                NOW,
+            )
+            .await
+            .is_err()
+    );
+    f.administration
+        .bootstrap_finish(
+            &token,
+            str_field(&pending, "ceremony"),
+            proof,
+            Zeroizing::new([9; 32]),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !f.administration
+            .administrator(&token, NOW)
+            .await
+            .unwrap()
+            .copy_pending
+    );
+
+    let unlock = cold_admin.start(&token, NOW).await.unwrap();
+    let proof = software.login(&unlock, ORIGIN, true);
+    cold_admin
+        .finish(
+            &token,
+            str_field(&unlock, "ceremony"),
+            proof,
+            Zeroizing::new([9; 32]),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert!(cold.load().is_ok());
+    let _ = std::fs::remove_dir_all(&f.root);
+}
+
+/// Pending members cannot replace the last ready CA copy, even with remote off.
+#[tokio::test]
+async fn people_refuses_to_revoke_last_ready_ca_copy_with_or_without_remote() {
+    use tower::ServiceExt;
+
+    let mut f = bootstrap_fixture().await;
+    let owner = f.auth.session.clone();
+    let first = f.administration.bootstrap_start(&owner, NOW).await.unwrap();
+    let proof = f.auth.software.login(&first, ORIGIN, true);
+    f.administration
+        .bootstrap_finish(
+            &owner,
+            str_field(&first, "ceremony"),
+            proof,
+            Zeroizing::new([7; 32]),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let auth = f.auth.auth.clone();
+    let (user, token, mut software) = registered_recipient(&auth).await;
+    bind_tap(
+        &auth,
+        &owner,
+        json!({"kind":"people.role","id":user,"role":"admin"}),
+        NOW,
+    )
+    .await;
+    auth.set_person_role(&owner, user.clone(), super::super::people::Role::Admin, NOW)
+        .await
+        .unwrap();
+    let setup = f.administration.bootstrap_start(&token, NOW).await.unwrap();
+    let proof = software.login(&setup, ORIGIN, true);
+    f.administration
+        .bootstrap_finish(
+            &token,
+            str_field(&setup, "ceremony"),
+            proof,
+            Zeroizing::new([9; 32]),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let owner_id = f.auth.user.clone();
+    change_role(&mut f, &owner_id, false).await;
+
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let removal = super::super::people_removal::PeopleRemoval::new(
+        crate::enrollment::EnrollmentStore::new(auth.pool.clone()),
+        EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::from_source(None),
+    );
+    let config = crate::ca_administration::CaAdministrationConfig::new(
+        f.source.clone(),
+        f.root.join("fresh-ca/active"),
+    );
+    let mut authority = None;
+    for attached in [false, true] {
+        if attached {
+            // A ready row without a matching encrypted file cannot substitute for this copy.
+            sqlx::query("UPDATE ca_administrators SET active=1 WHERE user_id=?")
+                .bind(&owner_id)
+                .execute(&auth.pool)
+                .await
+                .unwrap();
+            authority = Some(config.with_auth(auth.clone(), auth.pool.clone()).unwrap());
+        }
+        bind_tap(
+            &auth,
+            &owner,
+            json!({"kind":"people.role","id":user,"role":"member"}),
+            NOW,
+        )
+        .await;
+        assert!(matches!(
+            auth.set_person_role(
+                &owner,
+                user.clone(),
+                super::super::people::Role::Member,
+                NOW
+            )
+            .await,
+            Err(Error::PeopleLastCaAdmin),
+        ));
+        bind_tap(
+            &auth,
+            &owner,
+            json!({"kind":"people.remove","id":user}),
+            NOW,
+        )
+        .await;
+        assert!(matches!(
+            removal.remove(&auth, &owner, user.clone(), NOW).await,
+            Err(Error::PeopleLastCaAdmin),
+        ));
+        assert!(auth.people_list(&token, NOW).await.is_ok());
+    }
+    assert!(authority.is_some());
+
+    // With the CA attached and the other encrypted copy missing, preserve the typed refusal.
+    auth.set_test_http_time(NOW);
+    bind_tap(
+        &auth,
+        &owner,
+        json!({"kind":"people.role","id":user,"role":"member"}),
+        NOW,
+    )
+    .await;
+    let response = super::super::http::router(auth.clone())
+        .oneshot(
+            axum::http::Request::post("/auth/people-role")
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .header("cookie", format!("__Host-infraternal={owner}"))
+                .body(axum::body::Body::from(
+                    json!({"id":user,"role":"member"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 409);
+    let error: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(error["code"], "people_last_ca_admin");
+    let _ = std::fs::remove_dir_all(&f.root);
+}
+
+/// J1479: a pending grant must not count as the other copy when remote is off.
+#[tokio::test]
+async fn people_j1479_pending_admin_is_not_a_spare_copy() {
+    let mut f = bootstrap_fixture().await;
+    let owner = f.auth.session.clone();
+    let first = f.administration.bootstrap_start(&owner, NOW).await.unwrap();
+    let proof = f.auth.software.login(&first, ORIGIN, true);
+    f.administration
+        .bootstrap_finish(
+            &owner,
+            str_field(&first, "ceremony"),
+            proof,
+            Zeroizing::new([7; 32]),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let auth = f.auth.auth.clone();
+    let (user, token, mut software) = registered_recipient(&auth).await;
+    bind_tap(
+        &auth,
+        &owner,
+        json!({"kind":"people.role","id":user,"role":"admin"}),
+        NOW,
+    )
+    .await;
+    auth.set_person_role(&owner, user.clone(), super::super::people::Role::Admin, NOW)
+        .await
+        .unwrap();
+    let setup = f.administration.bootstrap_start(&token, NOW).await.unwrap();
+    let proof = software.login(&setup, ORIGIN, true);
+    f.administration
+        .bootstrap_finish(
+            &token,
+            str_field(&setup, "ceremony"),
+            proof,
+            Zeroizing::new([9; 32]),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let owner_id = f.auth.user.clone();
+    change_role(&mut f, &owner_id, false).await;
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name,admin) VALUES('pending-person','P',0,'x','pending','P',1)").execute(&auth.pool).await.unwrap();
+    sqlx::query("INSERT INTO ca_administrators(user_id,generation,active,copy_pending) VALUES('pending-person',1,1,1)").execute(&auth.pool).await.unwrap();
+    bind_tap(
+        &auth,
+        &owner,
+        json!({"kind":"people.role","id":user,"role":"member"}),
+        NOW,
+    )
+    .await;
+    let result = auth
+        .set_person_role(
+            &owner,
+            user.clone(),
+            super::super::people::Role::Member,
+            NOW,
+        )
+        .await;
+    println!(
+        "J1479 only a pending spare, remote off: refused={}",
+        matches!(result, Err(Error::PeopleLastCaAdmin))
+    );
+    assert!(matches!(result, Err(Error::PeopleLastCaAdmin)));
+    let _ = std::fs::remove_dir_all(&f.root);
 }

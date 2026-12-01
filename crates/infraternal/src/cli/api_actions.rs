@@ -138,8 +138,16 @@ pub fn run(
         ),
     );
     match result {
-        Ok(data) => emit(
-            CommandResult::new(
+        Ok(data) => {
+            let data = scrub_value(data, credential.api_key.as_str());
+            let body = if definition.id == "people.invite.request" && !json_output {
+                let link = data["link"].as_str().unwrap_or_default();
+                let qr = sign_in::terminal_qr(link).unwrap_or_default();
+                Some(format!("{link}\n\n{qr}"))
+            } else {
+                None
+            };
+            let result = CommandResult::new(
                 &command,
                 CommandState::Ready,
                 if data["dry_run"] == true {
@@ -147,11 +155,15 @@ pub fn run(
                 } else {
                     success_message(definition.id)
                 },
-                scrub_value(data, credential.api_key.as_str()),
-            ),
-            json_output,
-            Exit::Ok,
-        ),
+                data,
+            );
+            let result = if let Some(body) = body {
+                result.with_body(body)
+            } else {
+                result
+            };
+            emit(result, json_output, Exit::Ok)
+        }
         Err(failure) => emit_failure(
             &command,
             scrub_failure(failure, credential.api_key.as_str()),
@@ -187,7 +199,11 @@ fn command_input(
     matches: &ArgMatches,
 ) -> Result<Value, ActionFailure> {
     match action.id {
-        "server.status" | "sessions.list" => Ok(json!({})),
+        "server.status" | "sessions.list" | "people.list" => Ok(json!({})),
+        "people.invite.request"
+        | "people.role.request"
+        | "people.cancel.request"
+        | "people.remove.request" => people_input(action.id, matches),
         "remote.host.list" => Ok(json!({
             "after": matches.get_one::<String>("after").cloned(),
         })),
@@ -247,6 +263,32 @@ fn command_input(
     }
 }
 
+/// Decode exactly one named People change into the server's approval request.
+fn people_input(action: &str, matches: &ArgMatches) -> Result<Value, ActionFailure> {
+    let username = matches
+        .get_one::<String>("username")
+        .ok_or_else(|| ActionFailure::new(Exit::Usage, "Provide the person's username."))?;
+    let value = match action {
+        "people.invite.request" => {
+            json!({"kind":"invite","username":username,"role":if matches.get_flag("admin") { "admin" } else { "member" }})
+        }
+        "people.role.request" => {
+            let role = matches
+                .get_one::<String>("role")
+                .map(String::as_str)
+                .filter(|role| matches!(*role, "admin" | "member"))
+                .ok_or_else(|| {
+                    ActionFailure::new(Exit::Usage, "Use admin or member for the new role.")
+                })?;
+            json!({"kind":"role","username":username,"role":role})
+        }
+        "people.cancel.request" => json!({"kind":"cancel","username":username}),
+        "people.remove.request" => json!({"kind":"remove","username":username}),
+        _ => return Err(ActionFailure::new(Exit::Usage, "Choose a People command.")),
+    };
+    Ok(value)
+}
+
 /// Send hosted actions through their existing review or progress adapter.
 async fn dispatch(
     command: &str,
@@ -262,8 +304,105 @@ async fn dispatch(
         "remote.host.remove" | "remote.host.forget" => {
             review_host_change(server, api_key, action.id, input, json_output).await
         }
+        "people.invite.request"
+        | "people.role.request"
+        | "people.cancel.request"
+        | "people.remove.request" => approve_people_command(server, api_key, input).await,
         _ => post_action(server, api_key, action.id, &input).await,
     }
+}
+
+/// Show the exact server's approval link and redeem the receipt with the same key.
+async fn approve_people_command(
+    server: &Url,
+    api_key: &str,
+    input: Value,
+) -> Result<Value, ActionFailure> {
+    let start = post_json(server, api_key, "/auth/people-command-start", &input).await?;
+    let invalid = || {
+        ActionFailure::new(
+            Exit::Failed,
+            "The server returned an invalid People request.",
+        )
+    };
+    let request = start["request"]
+        .as_str()
+        .filter(|text| {
+            text.len() == 43
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .ok_or_else(invalid)?;
+    let request = Zeroizing::new(request.to_owned());
+    let mut link = server.clone();
+    link.set_fragment(Some(&format!("people-request={}", request.as_str())));
+    eprintln!("Open this link and confirm with your passkey:\n{link}");
+    let end = tokio::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        let reply = post_json(
+            server,
+            api_key,
+            "/auth/people-command-result",
+            &json!({"token":request.as_str()}),
+        )
+        .await?;
+        match reply["state"].as_str() {
+            Some("pending") => {}
+            Some("done") => return people_receipt(server, &input, reply["value"].clone()),
+            Some("refused") => {
+                let message = reply["message"].as_str().map_or_else(
+                    || "The server refused the People change.".to_owned(),
+                    terminal_safe,
+                );
+                return Err(ActionFailure::new(Exit::NotAllowed, message));
+            }
+            _ => return Err(invalid()),
+        }
+        if tokio::time::Instant::now() >= end {
+            return Err(ActionFailure::new(
+                Exit::Failed,
+                "Passkey approval timed out. Run the command again.",
+            ));
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+/// Only print a server-local HTTPS invite with the expected fragment shape.
+fn people_receipt(server: &Url, input: &Value, mut receipt: Value) -> Result<Value, ActionFailure> {
+    if input["kind"] != "invite" {
+        return Ok(receipt);
+    }
+    let valid = receipt["link"]
+        .as_str()
+        .and_then(|link| Url::parse(link).ok())
+        .is_some_and(|link| {
+            link.origin() == server.origin()
+                && link.path() == "/"
+                && link.query().is_none()
+                && link.username().is_empty()
+                && link.password().is_none()
+                && link
+                    .fragment()
+                    .and_then(|fragment| fragment.strip_prefix("invite="))
+                    .is_some_and(|secret| {
+                        secret.len() == 43
+                            && secret
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    })
+        });
+    if !valid {
+        return Err(ActionFailure::new(
+            Exit::Failed,
+            "The server returned an invalid invite link.",
+        ));
+    }
+    if let Some(fields) = receipt.as_object_mut() {
+        fields.remove("qr");
+    }
+    Ok(receipt)
 }
 
 async fn post_action(
@@ -627,7 +766,11 @@ async fn post_json_inner(
             ),
         })?;
     if status == StatusCode::BAD_REQUEST {
-        return Err(bad_request_failure(&bytes));
+        return Err(if path == "/auth/people-command-start" {
+            people_request_failure(&bytes)
+        } else {
+            bad_request_failure(&bytes)
+        });
     }
     if !status.is_success() {
         return Err(action_status_failure(path, status));
@@ -811,6 +954,33 @@ impl Remote {
     }
 }
 
+/// Explain invalid People input using only fixed codes from the request route.
+fn people_request_failure(body: &[u8]) -> ActionFailure {
+    let Ok(body) = serde_json::from_slice::<Value>(body) else {
+        return status_failure(StatusCode::BAD_REQUEST);
+    };
+    let (exit, message) = match body["code"].as_str() {
+        Some("people_person_not_found") => (
+            Exit::NotFound,
+            "No person has that username. Check the name in `infraternal people list`.",
+        ),
+        Some("people_invite_not_found") => (
+            Exit::NotFound,
+            "No open invite has that username. Check the name in `infraternal people list`.",
+        ),
+        Some("people_owner_protected") => (
+            Exit::NotAllowed,
+            "You cannot change the owner's role or remove the owner.",
+        ),
+        Some("people_username_invalid") => (
+            Exit::Failed,
+            "That username is invalid or reserved by the system. Choose another username.",
+        ),
+        _ => return status_failure(StatusCode::BAD_REQUEST),
+    };
+    ActionFailure::new(exit, message)
+}
+
 /// A 400 names a refused review (D28) by a fixed code; any other 400 stays generic.
 fn bad_request_failure(body: &[u8]) -> ActionFailure {
     let code = serde_json::from_slice::<Value>(body)
@@ -916,6 +1086,11 @@ fn success_message(action_id: &str) -> &'static str {
         "server.status" => "The server status was read.",
         "remote.host.list" => "The server host list was read.",
         "sessions.list" => "The server session list was read.",
+        "people.list" => "People and open invites.",
+        "people.invite.request" => "Invite ready.",
+        "people.role.request" => "Role changed.",
+        "people.cancel.request" => "Invite cancelled.",
+        "people.remove.request" => "Person removed.",
         "remote.host.remove" => "The host was removed.",
         "remote.host.forget" => "The host was forgotten here.",
         "ssh.start" => "Host setup completed.",
@@ -1056,6 +1231,14 @@ mod tests {
         assert_eq!(failure.exit, exit);
         assert_eq!(failure.message, message);
         assert_eq!(failure.exit, Exit::NotAllowed);
+    }
+
+    /// A typo in a People command gets a diagnostic about its target.
+    #[test]
+    fn unknown_people_username_has_a_name_diagnostic() {
+        let failure = super::people_request_failure(br#"{"code":"people_person_not_found"}"#);
+        assert_eq!(failure.exit, Exit::NotFound);
+        assert!(failure.message.starts_with("No person has that username."));
     }
 
     /// Cleanup completing between review and commit gives a host-state refusal.

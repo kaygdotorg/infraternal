@@ -3,7 +3,7 @@
 //! The three actions are declared once in the Mesh descriptor and reach this module from the web
 //! canvas, an API key (the remote command, the HTTP API and MCP) and the server machine's control
 //! socket. Each call passes the single authority check (D318). Who may act is the rule for other
-//! node edits (D29, applied under D410): the server owner, or a Mesh role with
+//! node edits (D29, applied under D410): the owner, an administrator, or a Mesh role with
 //! `mesh.manage_nodes` that covers every tag of the node; an untagged node needs a role that is
 //! not scoped to a tag. A list names only covered nodes. The local operator needs no grant (D400).
 //!
@@ -90,7 +90,8 @@ pub fn valid_selector(node: &str) -> bool {
     !node.is_empty() && node.len() <= 253 && node.trim() == node
 }
 
-/// The grant to be admitted at all: the owner, or any Mesh role with `mesh.manage_nodes`. The
+/// The grant to be admitted at all: the owner, an administrator, or any Mesh role with
+/// `mesh.manage_nodes`. The
 /// handler then asks [`NodeManager`] about the node it resolved.
 struct AnyNodeManager;
 

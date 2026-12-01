@@ -12,6 +12,7 @@ use infraternal_plugin_secrets::{
         open_kdbx_bytes, seal_kdbx_update,
     },
     store::{SecretsNodeStore, WriteReceipt},
+    test_support::open_kdbx_bytes_as_written,
 };
 use keepass::{
     Database,
@@ -76,6 +77,12 @@ impl Node {
 
     /// Reads and opens the node's copy at `generation`.
     fn stored(&self, generation: u64) -> Database {
+        open_kdbx_bytes(&self.stored_bytes(generation), &self.vault_key)
+            .expect("the stored vault opens")
+    }
+
+    /// Reads the node's copy at `generation` and returns the vault file in it.
+    fn stored_bytes(&self, generation: u64) -> impl std::ops::Deref<Target = Vec<u8>> {
         let grant = self
             .authority
             .issue(
@@ -89,10 +96,8 @@ impl Node {
             )
             .unwrap();
         let envelope = self.store.get(&grant, &self.vault_id, NOW).unwrap();
-        let bytes =
-            verify_and_open_vault_envelope(&envelope, &self.vault_id, generation, &self.vault_key)
-                .unwrap();
-        open_kdbx_bytes(&bytes, &self.vault_key).expect("the stored vault opens")
+        verify_and_open_vault_envelope(&envelope, &self.vault_id, generation, &self.vault_key)
+            .unwrap()
     }
 }
 
@@ -648,7 +653,9 @@ fn a_sealed_vault_carries_no_unsaved_edit_mark() {
     edit(&mut db, id, EditableField::Notes, "one");
     edit(&mut db, id, EditableField::Notes, "two");
     node.save(&mut db, 0).unwrap();
-    for (label, vault) in [("stored", node.stored(1)), ("caller", db)] {
+    // Read as written: the product's open removes marks itself.
+    let stored = open_kdbx_bytes_as_written(&node.stored_bytes(1), &node.vault_key).unwrap();
+    for (label, vault) in [("stored", stored), ("caller", db)] {
         let entry = vault.entry(id).unwrap();
         let versions = entry.history.as_ref().unwrap().get_entries();
         for version in std::iter::once(&*entry).chain(versions) {

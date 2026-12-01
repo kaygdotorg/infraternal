@@ -38,8 +38,10 @@ export interface Showing {
   devices: boolean;
   /** Whether the server lists subnet routes to this person (its owner): the Mesh Networks window is shown only then (D197 M3). */
   networks?: boolean;
-  /** Whether the server gives this person (its owner) the update controls: the Machines Updates window is shown for them (#211). */
+  /** Whether the server gives this person (its owner or an administrator) the update controls: the Machines Updates window is shown for them (#211). */
   updates?: boolean;
+  /** Live Community People settings. */
+  people?: boolean;
 }
 
 /** True when the window has a themes editor, a panel the source offers, a backed setting, or data to list. */
@@ -48,6 +50,7 @@ export function hasContent(comp: ComponentDef, group: GroupDef, showing: Showing
   if (group.networks) return showing.networks === true;
   // Without the controls the window can still list facts the source holds, so this only adds a reason to show it.
   if (group.updates && showing.updates === true) return true;
+  if (group.people) return showing.people === true;
   const panels = group.panel === undefined ? [] : typeof group.panel === "string" ? [group.panel] : group.panel;
   if (panels.some((id) => id !== "devices" || showing.devices)) return true;
   if ((group.settings ?? []).some((id) => showing.backed(id))) return true;
@@ -71,8 +74,9 @@ export const spotByWindow = (map: readonly ComponentDef[], id: string): Spot | u
 export const spotBySection = (map: readonly ComponentDef[], section: string): Spot | undefined => spots(map).find((s) => `${s.comp.id}-${s.group.id}` === section);
 
 const section = (id: string): string => SECTION_ICON[id] ?? ICON.host;
+/** Icons used by the sidebar and command palette. */
 export const ICON_OF: Record<ComponentDef["icon"], string> = {
-  appearance: section("appearance"), terminal: ICON.terminal, you: section("account"), machines: ICON.host, mesh: ICON.node, sharing: ICON.port, about: section("about"),
+  appearance: section("appearance"), terminal: ICON.terminal, you: section("account"), people: '<circle cx="9" cy="8.5" r="3"/><path d="M3.5 19c0-3 2.5-5 5.5-5s5.5 2 5.5 5M16 5.8a3 3 0 0 1 0 5.4M18 14.4c1.8.6 3 2.3 3 4.6"/>', machines: ICON.host, mesh: ICON.node, sharing: ICON.port, about: section("about"),
 };
 
 export function rowsOf(map: readonly ComponentDef[]): OutlineRow[] {

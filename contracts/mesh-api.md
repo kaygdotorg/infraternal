@@ -183,8 +183,8 @@ the returned revision identifies the committed edit.
 | `mesh.publish.assignment.mark` | `{"node": name or number}` | `{"publish_node", "assigned": true, "changed", "revision"?}` |
 | `mesh.publish.assignment.unmark` | `{"node": name or number}` | the same with `assigned: false` |
 
-The grant is the rule of other node edits (D29): the owner, or
-`mesh.manage_nodes` covering every current tag of the node; an untagged node
+The grant is the rule of other node edits (D29): the owner or an
+administrator, or `mesh.manage_nodes` covering every current tag of the node; an untagged node
 needs an unscoped role. A list names only covered nodes, and a caller whose
 role is scoped to tags is refused an unknown name exactly like an uncovered
 node. Only a Linux node

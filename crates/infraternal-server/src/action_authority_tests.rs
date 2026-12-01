@@ -5,7 +5,7 @@
 use super::*;
 use infraternal_plugin_api::{
     DryRun, Effect, Permission, SchemaRef, Target,
-    authority::{Owner, dispatch},
+    authority::{ServerAdmin, dispatch},
 };
 
 /// An ordinary admin change inside the `settings:write` scope.
@@ -124,7 +124,7 @@ async fn admit(gate: &Gate, action: ActionDef) -> Result<Arc<dyn Admission>, Ref
     gate.admit(&ActionCall {
         action,
         target: None,
-        grant: &Owner,
+        grant: &ServerAdmin,
     })
     .await
 }
@@ -291,10 +291,10 @@ async fn a_later_check_refuses_ended_authority_and_the_entry_says_denied() {
         ),
     ] {
         let admitted = admit(&gate, CHANGE).await.unwrap();
-        assert_eq!(admitted.recheck(&Owner).await, Ok(()));
+        assert_eq!(admitted.recheck(&ServerAdmin).await, Ok(()));
         sqlx::query(end).execute(&pool).await.unwrap();
         let mut tx = begin_immediate(&pool).await.unwrap();
-        assert!(admitted.check(&mut tx, &Owner).await.is_err());
+        assert!(admitted.check(&mut tx, &ServerAdmin).await.is_err());
         drop(tx);
         admitted.finish(Err("not permitted")).await;
     }
@@ -330,7 +330,7 @@ async fn changes_have_their_own_entry_and_repeats_of_reads_and_refusals_are_coun
             ActionCall {
                 action: READ,
                 target: None,
-                grant: &Owner,
+                grant: &ServerAdmin,
             },
             |_| async { Ok::<_, &'static str>(()) },
         )
@@ -394,7 +394,7 @@ async fn an_unwritable_audit_stops_remote_callers_and_not_the_local_operator() {
     let operator = local(&pool, nix::unistd::geteuid().as_raw());
     for action in [CHANGE, READ] {
         let admitted = admit(&operator, action).await.unwrap();
-        assert_eq!(admitted.recheck(&Owner).await, Ok(()));
+        assert_eq!(admitted.recheck(&ServerAdmin).await, Ok(()));
         admitted.finish(Ok(())).await;
     }
 }
@@ -429,7 +429,7 @@ async fn measure_the_check_on_a_file_database() {
                 ActionCall {
                     action,
                     target: None,
-                    grant: &Owner,
+                    grant: &ServerAdmin,
                 },
                 |_| async { Ok::<_, &'static str>(()) },
             )
@@ -542,7 +542,7 @@ async fn refused_attempts_on_different_targets_are_counted_apart_and_bounded() {
             .admit(&ActionCall {
                 action: CHANGE,
                 target: Some(target.to_string()),
-                grant: &Owner,
+                grant: &ServerAdmin,
             })
             .await;
         assert_eq!(refused.err(), Some(Refusal::NotPermitted));
@@ -626,7 +626,7 @@ async fn the_log_names_who_acted_and_on_what_before_and_after_a_change() {
     let call = |target: &str| ActionCall {
         action: CHANGE,
         target: Some(target.to_owned()),
-        grant: &Owner,
+        grant: &ServerAdmin,
     };
     let owner = session(&pool, "owner", "acting", 0).await;
     let admitted = owner.admit(&call("target-before")).await.unwrap();

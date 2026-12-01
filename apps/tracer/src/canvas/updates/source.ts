@@ -77,7 +77,7 @@ export interface UpdateFacts {
   rollback: { available: false } | { available: true; to: string; lost: string; since: number };
 }
 
-/** What the window asks of the server. Each call needs the owner and a fresh sign-in; a refusal rejects with a plain sentence. */
+/** What the window asks of the server. Each call needs the owner or an administrator, and a change needs a fresh sign-in; a refusal rejects with a plain sentence. */
 export interface UpdatesSource {
   facts(): UpdateFacts;
   /** Looks for a newer release now. Resolves when the check has started; the state follows through `onChange`. */

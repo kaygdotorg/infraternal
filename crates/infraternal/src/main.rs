@@ -1177,6 +1177,7 @@ mod ca_status_tests {
     /// A CA status with one root and the given lock state, time left and warning level.
     fn status(locked: Option<bool>, remaining_seconds: Option<i64>, warning: &str) -> CaStatus {
         CaStatus {
+            pending_copy: None,
             available: true,
             initialized: true,
             locked,

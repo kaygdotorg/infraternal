@@ -361,7 +361,7 @@ impl EnrollmentStore {
              AND NOT EXISTS (SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=remote_hosts.id AND q.confirmed=0) \
              AND (? IS NULL OR EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
              WHERE s.token_hash=? AND s.user_id=remote_hosts.owner_id AND s.unlocked=1 \
-             AND s.expires>unixepoch() AND u.owner=1)) \
+             AND s.expires>unixepoch() AND u.removed_at IS NULL)) \
              ON CONFLICT(host_id) DO UPDATE SET digest=excluded.digest, \
              issued_at=excluded.issued_at, expires_at=excluded.expires_at, consumed_at=NULL, \
              expected_key_digest=excluded.expected_key_digest, key_algorithm=excluded.key_algorithm",
@@ -427,7 +427,7 @@ impl EnrollmentStore {
              WHERE h.id = ? AND h.owner_id = ? AND h.mode = ? AND h.revoked_at IS NULL \
              AND EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
                  WHERE s.token_hash=? AND s.user_id=h.owner_id AND s.unlocked=1 \
-                 AND s.expires>? AND u.owner=1) \
+                 AND s.expires>? AND u.removed_at IS NULL) \
              ON CONFLICT(host_id) DO UPDATE SET digest=excluded.digest \
                  WHERE remote_join_tokens.digest=excluded.digest \
                  AND remote_join_tokens.issued_at=excluded.issued_at \

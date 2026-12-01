@@ -73,7 +73,7 @@
 //! new file, never a torn one. Every write bumps [`changes`], which wakes the plugin's
 //! `release.update` subscribers.
 use crate::latest::ReleaseEngine;
-use infraternal_plugin_api::authority::{Admission as Caller, Owner};
+use infraternal_plugin_api::authority::{Admission as Caller, ServerAdmin};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
@@ -459,7 +459,7 @@ impl From<&'static str> for Stop {
 /// The timer and the startup paths pass no caller: they act on the server's own settings.
 async fn still_permitted(caller: Option<&dyn Caller>) -> Result<(), &'static str> {
     match caller {
-        Some(caller) => Ok(caller.recheck(&Owner).await?),
+        Some(caller) => Ok(caller.recheck(&ServerAdmin).await?),
         None => Ok(()),
     }
 }

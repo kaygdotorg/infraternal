@@ -53,7 +53,7 @@ async fn the_release_worker_can_serve_status_and_cancel_a_pending_mac_lookup() {
     use infraternal_protocol::{Frame, decode_muxed_frame, encode_muxed_frame_into};
     use std::time::Duration;
     let (service, _) = fixture().await;
-    sqlx::query("INSERT INTO users VALUES('owner',1)")
+    sqlx::query("INSERT INTO users(id,owner) VALUES('owner',1)")
         .execute(&service.pool)
         .await
         .unwrap();
@@ -161,13 +161,15 @@ async fn changing_channel_invalidates_the_mac_lookup() {
     );
     assert_eq!(result, Err("the release channel changed during the check"));
 }
+
+/// Open the minimal database used by these release settings tests.
 async fn fixture() -> (ReleaseService, Arc<Lookup>) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::raw_sql("CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER); CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,fresh INTEGER);").execute(&pool).await.unwrap();
+    sqlx::raw_sql("CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER,admin INTEGER NOT NULL DEFAULT 0); CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,fresh INTEGER);").execute(&pool).await.unwrap();
     let lookup = Arc::new(Lookup(AtomicUsize::new(0)));
     (ReleaseService::new(pool, lookup.clone()), lookup)
 }
@@ -276,6 +278,7 @@ impl SocketHost for Host {
     }
 }
 #[tokio::test]
+/// Require administrator authority and a current passkey window.
 async fn api_setting_requires_owner_and_current_fresh_session() {
     let (service, _lookup) = fixture().await;
     let input = br#"{"channel":"edge","confirmed":true}"#;
@@ -283,7 +286,7 @@ async fn api_setting_requires_owner_and_current_fresh_session() {
         service.call(CHANNEL_SET.id, input, Some(&Host)).await,
         Err("not permitted")
     );
-    sqlx::query("INSERT INTO users VALUES('owner',1)")
+    sqlx::query("INSERT INTO users(id,owner) VALUES('owner',1)")
         .execute(&service.pool)
         .await
         .unwrap();
@@ -397,9 +400,10 @@ async fn update_actions_run_only_for_an_admitted_caller() {
 }
 
 #[tokio::test]
+/// Roll back when the setting write also invalidates authority.
 async fn authority_is_rechecked_after_the_setting_write_before_commit() {
     let (service, _) = fixture().await;
-    sqlx::raw_sql("INSERT INTO users VALUES('owner',1); INSERT INTO sessions VALUES('fixture-session-hash','owner',1,unixepoch()+600,unixepoch()); CREATE TRIGGER release_write_retires_freshness AFTER INSERT ON plugin_settings BEGIN UPDATE sessions SET fresh=0; END;")
+    sqlx::raw_sql("INSERT INTO users(id,owner) VALUES('owner',1); INSERT INTO sessions VALUES('fixture-session-hash','owner',1,unixepoch()+600,unixepoch()); CREATE TRIGGER release_write_retires_freshness AFTER INSERT ON plugin_settings BEGIN UPDATE sessions SET fresh=0; END;")
         .execute(&service.pool).await.unwrap();
     assert_eq!(
         service

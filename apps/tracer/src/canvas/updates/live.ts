@@ -10,11 +10,11 @@
  *    an update restarts the server, so the socket drops and events sent meanwhile are not replayed.
  *  - Work in progress (`checking`, `applying`) is this page's own: the server answers a check when it finishes (up to minutes) and an apply
  *    when the switch has started, so the page shows the work from its own flag and lets the next status end it.
- *  - Calls that change something need the owner with a passkey tap in the last 15 minutes. A refusal asks for the passkey once, reconnects so
+ *  - Calls that change something need the owner or an administrator with a passkey tap in the last 15 minutes. A refusal asks for the passkey once, reconnects so
  *    the socket carries it, and tries again; a second refusal is said in a sentence, and the window shows it (never a toast).
  *
- * The source is registered only once the first `status` was answered: a person who is not the owner is refused it, and then the window
- * keeps its "Not available yet" line.
+ * The source is registered only once the first `status` was answered: a person who is neither the owner nor an administrator is refused
+ * it, and then the window keeps its "Not available yet" line.
  */
 import { setUpdatesSource, ROLLBACK_HOURS, type Channel, type UpdateFacts, type UpdateHistoryEntry, type UpdateState, type UpdatesSource } from "./source";
 import { lostSince } from "./words";
@@ -36,7 +36,7 @@ interface ServerState {
 }
 
 /** The sentence for a refusal that carried none of its own. */
-const SAID_NO = "Only the owner can do this, with a recent passkey sign-in.";
+const SAID_NO = "Only the owner or an administrator can do this, with a recent passkey sign-in.";
 
 /** The text of a refusal: the server's own sentence when it sent one, else the plain fallback. */
 function sentence(error: unknown): string {
@@ -73,7 +73,7 @@ export function historyOf(entries: unknown): UpdateHistoryEntry[] {
   return out;
 }
 
-/** A live source over `link`, already holding the server's first answer. Rejects when that answer is refused (not the owner). */
+/** A live source over `link`, already holding the server's first answer. Rejects when that answer is refused (neither the owner nor an administrator). */
 export async function connectUpdates(link: UpdatesLink): Promise<UpdatesSource & { dispose(): void }> {
   let server: ServerState = await link.call("release.update.status", {}) as ServerState;
   let history: UpdateHistoryEntry[] = [];

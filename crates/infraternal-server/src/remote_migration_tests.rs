@@ -1104,6 +1104,10 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
         "trigger".into(),
         "remote_certificates_key_matches_host_mode".into(),
     ));
+    expected.push(("index".into(), "people_cleanup_due".into()));
+    expected.push(("table".into(), "people_invites".into()));
+    expected.push(("table".into(), "people_login_cleanup".into()));
+    expected.push(("table".into(), "ca_copy_retirements".into()));
     expected.push(("index".into(), "terminal_sessions_remote_host_seen".into()));
     // The action audit table with its lookup and retention indexes (#686).
     expected.push(("table".into(), "action_audit".into()));

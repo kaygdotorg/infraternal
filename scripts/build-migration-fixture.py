@@ -685,6 +685,22 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
                 (3, "local", "local", "uid:0", "u-owner", "release.update.check", None, "pending", "", T0 + 100, None, 1, None),
             ],
         )
+    if "people_invites" in table_names(conn):
+        conn.execute(
+            "INSERT INTO people_invites(id, username, token_hash, inviter, admin, expires) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (uuid_str(900), "fixture-invite", "synthetic-invite-digest", "u-owner", 0, T0 + 86_400),
+        )
+        conn.execute(
+            "INSERT INTO people_login_cleanup(person, host, retry_at) VALUES (?, ?, ?)",
+            ("u-bob", b"", T0 + 600),
+        )
+    if "ca_copy_retirements" in table_names(conn):
+        # Alice has since received generation 2, while the old wrap awaits deletion.
+        conn.execute(
+            "INSERT INTO ca_copy_retirements(user_id, generation) VALUES (?, ?)",
+            ("u-alice", 1),
+        )
     conn.commit()
 
 

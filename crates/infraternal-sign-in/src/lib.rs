@@ -40,12 +40,14 @@ pub const SCOPES: [&str; 3] = ["hosts:read", "sessions:read", "status:read"];
 /// Scopes a caller may add on top of [`SCOPES`] when it asks explicitly.
 ///
 /// `settings:*` covers the server's update actions and `mesh:*` the publish node actions (D371,
-/// #686). A passkey tap approves the exact list, and a key's person still needs the grant: a
-/// scope never gives anyone more than they hold.
-pub const ADDITIONAL_SCOPES: [&str; 7] = [
+/// #686); `people:*` covers the People commands (#643). A passkey tap approves the exact list, and
+/// a key's person still needs the grant: a scope never gives anyone more than they hold.
+pub const ADDITIONAL_SCOPES: [&str; 9] = [
     "hosts:write",
     "terminal:connect",
     "actions:dry-run",
+    "people:read",
+    "people:write",
     "settings:read",
     "settings:write",
     "mesh:read",

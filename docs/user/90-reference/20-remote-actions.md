@@ -10,10 +10,12 @@ You can work on the server machine or from another computer. Each way runs the s
 
 | Actions | You need | A key needs |
 |---|---|---|
-| Read the update state and history | The server owner | `settings:read` |
-| Check, apply, roll back, cancel, change update settings | The server owner | `settings:write` |
-| List publish nodes | The owner, or a Mesh role with `mesh.manage_nodes` | `mesh:read` |
-| Mark or unmark a publish node | The owner, or a Mesh role with `mesh.manage_nodes` that covers every tag of the node | `mesh:write` |
+| Read the update state and history | The owner or an administrator | `settings:read` |
+| Check, apply, roll back, cancel, change update settings | The owner or an administrator | `settings:write` |
+| List publish nodes | The owner, an administrator, or a Mesh role with `mesh.manage_nodes` | `mesh:read` |
+| Mark or unmark a publish node | The owner, an administrator, or a Mesh role with `mesh.manage_nodes` that covers every tag of the node | `mesh:write` |
+
+A key acts for the person who approved it and holds no more than that person does. A person who is removed loses both at once.
 
 A node with no tag needs a role that is not limited to a tag. A list shows only the nodes your role covers. Only a Linux node installed as root can become a publish node.
 

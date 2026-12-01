@@ -950,7 +950,7 @@ async fn build_router_core(
                 ip: observed_server_ip,
                 server: true,
                 server_paths: true,
-                actor: local_node,
+                actor: local_node.clone(),
                 #[cfg(feature = "remote")]
                 authority: None,
                 #[cfg(feature = "remote")]
@@ -967,7 +967,13 @@ async fn build_router_core(
             .map_err(ServerError::Listener)?;
     }
     #[cfg(feature = "remote")]
-    let auth_api = auth::router_with_invitation_issuer(auth.clone(), auth_api_issuer);
+    let auth_api = auth::runtime_router(
+        auth.clone(),
+        auth_api_issuer,
+        enrollment_store.clone(),
+        local_node,
+        hosts.clone(),
+    );
     #[cfg(not(feature = "remote"))]
     let auth_api = auth::router(auth.clone());
     let app = Router::new()

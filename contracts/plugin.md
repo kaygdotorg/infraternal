@@ -249,7 +249,7 @@ The server's update actions (`release.update.status`, `check`, `apply`,
 (`mesh.publish.assignment.list`, `mark`, `unmark`) have one handler each and
 run only through one authority check (D318, D333, D400, D410). So do the
 signed-in browser's `release.latest` and `release.latest.cancel`, the Mac
-release check (#685): owner only, a read with no tap, one check at a time per
+release check (#685): the owner or an administrator, a read with no tap, one check at a time per
 connection, and no API scope. The `server release latest` command reads the
 private database itself and asks for no Mac check.
 
@@ -265,6 +265,11 @@ since the database copy (D295) and a key needs no tap, so a call from the
 remote command, the HTTP API or MCP must send `version`, equal to the plan's
 `rollback.to`. The web canvas and the local operator may send it; it must then
 match. The MCP tool carries `destructiveHint: true`.
+
+**Who may act.** The update actions and the Mac release check need the owner
+or a People administrator (D410, #643): the `ServerAdmin` grant. The publish
+node actions also admit a Mesh role, as other node edits do
+([mesh-api.md](mesh-api.md)). A removed account holds neither.
 
 **Dispatch.** The handler calls `authority::dispatch`. The caller's
 `SocketHost::admit` asks the server's check; the default refuses. The handler

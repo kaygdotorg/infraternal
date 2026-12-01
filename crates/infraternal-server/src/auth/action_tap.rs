@@ -44,6 +44,30 @@ pub(crate) enum TapAction {
     /// Set the server-wide API key inactivity lifetime to this many days.
     #[serde(rename = "security.settings")]
     SecuritySettings { api_key_lifetime_days: i64 },
+    /// Reserve a Community place for this username and role.
+    #[serde(rename = "people.invite")]
+    InvitePerson {
+        username: String,
+        role: super::people::Role,
+    },
+    /// Invalidate one link and issue its replacement.
+    #[serde(rename = "people.invite.rotate")]
+    RotatePeopleInvite { id: String },
+    /// Cancel one link and release its reservation.
+    #[serde(rename = "people.invite.cancel")]
+    CancelPeopleInvite { id: String },
+    /// Change the role of this exact account.
+    #[serde(rename = "people.role")]
+    SetPersonRole {
+        id: String,
+        role: super::people::Role,
+    },
+    /// Permanently retire this exact account.
+    #[serde(rename = "people.remove")]
+    RemovePerson { id: String },
+    /// Approve an immutable command submitted by a scoped CLI key.
+    #[serde(rename = "people.command")]
+    PeopleCommand { request: String },
 }
 
 impl TapAction {
@@ -53,6 +77,18 @@ impl TapAction {
             Self::SecuritySettings {
                 api_key_lifetime_days,
             } if !(1..=365).contains(api_key_lifetime_days) => Err(Error::Invalid),
+            Self::InvitePerson { username, .. } if !super::setup::valid_new_username(username) => {
+                Err(Error::PeopleUsernameInvalid)
+            }
+            Self::PeopleCommand { request } => super::crypto::valid_secret(request),
+            Self::RotatePeopleInvite { id }
+            | Self::CancelPeopleInvite { id }
+            | Self::SetPersonRole { id, .. }
+            | Self::RemovePerson { id }
+                if super::Uuid::parse_str(id).is_err() =>
+            {
+                Err(Error::Invalid)
+            }
             _ => Ok(()),
         }
     }
@@ -67,6 +103,25 @@ pub(crate) fn digest(action: &TapAction) -> String {
         TapAction::SecuritySettings {
             api_key_lifetime_days,
         } => format!("infraternal/tap/v1|security.settings|{api_key_lifetime_days}"),
+        TapAction::InvitePerson { username, role } => {
+            format!(
+                "infraternal/tap/v1|people.invite|{username}|{}",
+                role.name()
+            )
+        }
+        TapAction::RotatePeopleInvite { id } => {
+            format!("infraternal/tap/v1|people.invite.rotate|{id}")
+        }
+        TapAction::CancelPeopleInvite { id } => {
+            format!("infraternal/tap/v1|people.invite.cancel|{id}")
+        }
+        TapAction::SetPersonRole { id, role } => {
+            format!("infraternal/tap/v1|people.role|{id}|{}", role.name())
+        }
+        TapAction::RemovePerson { id } => format!("infraternal/tap/v1|people.remove|{id}"),
+        TapAction::PeopleCommand { request } => {
+            format!("infraternal/tap/v1|people.command|{request}")
+        }
     })
 }
 

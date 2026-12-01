@@ -23,7 +23,7 @@ pub(crate) enum ServerChannel {
 
 /// The next step after a remote refusal that more authority could change.
 #[cfg(feature = "remote")]
-const REMOTE_AUTHORITY: &str = "Check that your account holds the grant (updates: the server owner; publish nodes: the owner or a Mesh role covering the node), then sign in with the scope the command names.";
+const REMOTE_AUTHORITY: &str = "Check that your account holds the grant (updates: the owner or an administrator; publish nodes: also a Mesh role covering the node), then sign in with the scope the command names.";
 
 impl ServerChannel {
     /// Choose the channel from `--server` (the shared option) and `--data`.

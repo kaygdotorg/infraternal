@@ -69,6 +69,8 @@ export interface ProductCanvasOptions {
   host: { name: string; user?: string };
   /** Layouts are kept per account. */
   accountId: string;
+  /** Administrator permission reported by the server for this browser session. */
+  peopleAdmin?: boolean;
   sessionIncarnation?: string;
   predictiveEcho?: boolean;
   /** Terminal hooks for the first window (the latency probe). */
@@ -345,10 +347,10 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   };
   // App Windows is the server's `desktop` feature switch (#146): a refusal asks for the passkey once, then reconnects so
   // the socket carries the fresh sign-in the server wants for an owner switch.
-  const productRows = createProductRows(() => true, {
+  const productRows = createProductRows(() => options.peopleAdmin !== false, {
     call: (actionId, input) => connection.call(actionId, input),
     confirmAndReconnect: () => confirmAndReconnect(),
-  });
+  }, options.peopleAdmin === true);
   // Desktop streams and their icon calls have their own lazy socket. A video
   // frame already queued in TCP cannot hold a terminal reply behind it.
   const appWindows = createAppWindowsAdapter(connection, () => new MuxConnection({
@@ -394,7 +396,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   const offMeshView = offerMeshView(canvas.cx, mesh, { keep: Boolean(savedMesh) });
   // Settings › Mesh › Networks appears once the server lists subnet routes to this person (its owner), and goes with them (D197 M3).
   const offRoutes = onRoutesSource(() => rebuildSettingsView(canvas.cx, productRows.map()));
-  // Settings › Machines › Updates likewise appears once the server answers this person (the owner) with its update state (#211).
+  // Settings › Machines › Updates likewise appears once the server answers this person (the owner or an administrator) with its update state (#211).
   const offUpdates = onUpdatesSource(() => rebuildSettingsView(canvas.cx, productRows.map()));
   if (savedMesh) {
     const view = canvas.cx.views.get("mesh");

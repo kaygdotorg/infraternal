@@ -167,19 +167,20 @@ pub trait Grant: Send + Sync {
     ) -> Operation<'a, Result<bool, Refusal>>;
 }
 
-/// The grant on the server itself: only its owner.
+/// The grant on the server itself: its owner or an administrator (D410, #643). A removed account
+/// holds nothing, whatever its role columns still say.
 #[cfg(feature = "socket-host")]
-pub struct Owner;
+pub struct ServerAdmin;
 
 #[cfg(feature = "socket-host")]
-impl Grant for Owner {
+impl Grant for ServerAdmin {
     fn held<'a>(
         &'a self,
         tx: &'a mut sqlx::Transaction<'static, sqlx::Sqlite>,
         person: &'a str,
     ) -> Operation<'a, Result<bool, Refusal>> {
         Box::pin(async move {
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1) AND removed_at IS NULL)")
                 .bind(person)
                 .fetch_one(&mut **tx)
                 .await

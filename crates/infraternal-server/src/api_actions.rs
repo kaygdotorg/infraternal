@@ -1137,6 +1137,19 @@ async fn run_action(
         "sessions.list" if !action.fresh_passkey => session_list(api, &identity.person_id)
             .await
             .map(|value| (value, true)),
+        "people.list" => api
+            .guard
+            .auth
+            .people_list_for_key(&identity.person_id, now)
+            .await
+            .map(|value| (Json(value), true))
+            .map_err(|error| {
+                if matches!(error, crate::auth::Error::Denied) {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
         "remote.host.remove" if !action.fresh_passkey => {
             remove_host(api, &identity, &input, now, audit_id).await
         }
@@ -1297,6 +1310,7 @@ mod tests {
         assert_eq!(forget.dry_run, infraternal_plugin_api::DryRun::Required);
     }
 
+    /// Keep serialized scope and tap rules in sync with the shared action registry.
     #[test]
     fn shared_descriptors_carry_api_scope_and_fresh_tap_metadata() {
         let actions = [
@@ -1330,7 +1344,11 @@ mod tests {
                 .iter()
                 .map(|action| action.api_scope)
                 .collect::<Vec<_>>(),
-            [Some("status:read"), Some("sessions:read")]
+            [
+                Some("status:read"),
+                Some("sessions:read"),
+                Some("people:read")
+            ]
         );
     }
 

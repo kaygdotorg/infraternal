@@ -180,7 +180,7 @@ mod dispatch_order {
             ActionCall {
                 action: action(effect, false),
                 target: None,
-                grant: &Owner,
+                grant: &ServerAdmin,
             },
             |_| async move {
                 ran.lock().unwrap().push("run".into());

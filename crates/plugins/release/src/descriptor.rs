@@ -83,7 +83,7 @@ pub const LATEST_CANCEL: ActionDef = ActionDef {
     fresh_passkey: false,
 };
 /// Who may change the server's updates, said the same way on every surface (D333, D400, D410).
-pub const UPDATE_WHO: &str = "Only the owner may do this: in the web app with a passkey tap in the last 15 minutes, with an approved key that has settings:write and no further tap, or on the server machine as root or the server's account.";
+pub const UPDATE_WHO: &str = "Only the owner or an administrator may do this: in the web app with a passkey tap in the last 15 minutes, with an approved key that has settings:write and no further tap, or on the server machine as root or the server's account.";
 /// The topic that streams [`UPDATE_STATUS`]'s state whenever it changes (#211 S3).
 pub const UPDATE_TOPIC: &str = "release.update";
 /// Read the server's update state (#211 S3): running version, channel, newest verified release, staged release, last and next check, last error.
@@ -107,9 +107,9 @@ pub const UPDATE_STATUS: ActionDef = ActionDef {
     fresh_passkey: false,
 };
 /// Ask for an update check now, or stage one exact release (#211 S5). Without `version` it is the
-/// periodic check run on demand (owner). With `version` it is an explicit request: an older version
+/// periodic check run on demand (owner or administrator). With `version` it is an explicit request: an older version
 /// (a rollback target) or another channel's release may be staged, held until applied or cancelled,
-/// and it needs the owner with a fresh passkey session.
+/// and it needs the proof every change needs (D333).
 pub const UPDATE_CHECK: ActionDef = ActionDef {
     id: "release.update.check",
     summary: "Check for an update now, or stage one exact release.",

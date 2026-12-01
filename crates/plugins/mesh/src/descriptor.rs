@@ -423,7 +423,7 @@ pub const ACTIONS: &[ActionDef] = &[
 ];
 
 /// Who may use the publish node actions, said the same way on every surface.
-const PUBLISH_WHO: &str = "You need the server owner's account or a Mesh role with mesh.manage_nodes that covers every tag of the node; an untagged node needs a role that is not scoped to a tag. In the web app this needs a passkey tap in the last 15 minutes; an approved key with mesh:write needs no further tap; on the server machine, root or the server's account runs it directly.";
+const PUBLISH_WHO: &str = "You need to be the owner or an administrator, or hold a Mesh role with mesh.manage_nodes that covers every tag of the node; an untagged node needs a role that is not scoped to a tag. In the web app this needs a passkey tap in the last 15 minutes; an approved key with mesh:write needs no further tap; on the server machine, root or the server's account runs it directly.";
 /// The input that names one node for a publish assignment.
 const PUBLISH_NODE_INPUT: infraternal_plugin_api::SchemaRef = infraternal_plugin_api::SchemaRef(
     r#"{"type":"object","properties":{"node":{"type":"string","minLength":1,"maxLength":253,"description":"Mesh name or node number."}},"required":["node"],"additionalProperties":false}"#,

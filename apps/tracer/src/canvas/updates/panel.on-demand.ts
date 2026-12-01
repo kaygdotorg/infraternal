@@ -14,7 +14,7 @@
  *   History      0.5.0 installed · from 0.4.2 · 2 hours ago
  *
  * Roll back is offered for 24 hours after an install, asks first and says what is lost (D295). Switching to Edge asks first too and
- * names the risk. Every call needs the owner and a fresh sign-in; the server says no in a sentence and the window shows it under the
+ * names the risk. Every call needs the owner or an administrator, and a change needs a fresh sign-in; the server says no in a sentence and the window shows it under the
  * buttons: an update never raises a toast (owner, 2026-11-22). On demand (D188): Settings loads this with the window.
  */
 import { createKeyValueList, type KeyValueRow } from "../../../../../packages/ui/src/kv-list";
@@ -105,7 +105,7 @@ export function renderUpdates(cx: Ctx, pane: HTMLElement, source: UpdatesSource)
   root.append(status.root, detail, actions, refusal, settings, settingsNote, historyHead, history.root, older);
   pane.append(root);
 
-  /** Runs one owner action; a refusal (not the owner, no fresh sign-in, nothing to do) is said under the buttons, in the server's sentence. */
+  /** Runs one update action; a refusal (not permitted, no fresh sign-in, nothing to do) is said under the buttons, in the server's sentence. */
   const run = (work: () => Promise<void>): void => {
     refusal.hidden = true;
     void work().catch((error: unknown) => { refusal.textContent = refuse(error); refusal.hidden = false; });

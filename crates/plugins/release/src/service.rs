@@ -7,7 +7,7 @@ use crate::descriptor::{
 use crate::update::{Admission, Outcome, Updater};
 use infraternal_plugin_api::{
     ActionDef, Operation, SocketHost,
-    authority::{self, ActionCall, Owner},
+    authority::{self, ActionCall, ServerAdmin},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -73,8 +73,8 @@ struct CancelMacCheck {
     request: uuid::Uuid,
 }
 
-/// `release.latest.cancel`: the caller is admitted by the authority check as the owner, like the
-/// check it ends (D318). Only then `stop` gets the request identifier, and ends that check if it
+/// `release.latest.cancel`: the caller is admitted by the authority check as the owner or an
+/// administrator, like the check it ends (D318). Only then `stop` gets the request identifier, and ends that check if it
 /// belongs to the caller's connection.
 ///
 /// # Errors
@@ -89,7 +89,7 @@ pub(crate) async fn cancel_latest(
         ActionCall {
             action: LATEST_CANCEL,
             target: None,
-            grant: &Owner,
+            grant: &ServerAdmin,
         },
         |_| async move {
             let CancelMacCheck { request } =
@@ -216,7 +216,7 @@ impl ReleaseService {
     /// reaches no update action and no Mac check. The channel actions and the plain
     /// `release.latest` keep their own rule without a host: they are the local `server release`
     /// and `server channel` commands on the private database. A host that changes the channel
-    /// must be the owner, with a fresh session rechecked at commit.
+    /// must be the owner or an administrator, with a fresh session rechecked at commit.
     /// # Errors
     /// Refuses disabled features, invalid input, unconfirmed edge, revoked authority and unverified releases.
     pub async fn call(
@@ -235,12 +235,13 @@ impl ReleaseService {
             return self.latest_for(input, host).await;
         }
         if let Some(host) = host {
-            let owner: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
-                    .bind(host.user_id())
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(|_| "release unavailable")?;
+            let owner: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+            )
+            .bind(host.user_id())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| "release unavailable")?;
             if !owner {
                 return Err("not permitted");
             }
@@ -272,12 +273,13 @@ impl ReleaseService {
                 .bind(&setting.channel).bind(&setting.channel).execute(&mut *tx).await.map_err(|_| "release unavailable")?;
             // Writes may trigger authority changes. Recheck owner/freshness after the write, where rollback still protects the setting.
             if let Some(host) = host {
-                let owner: bool =
-                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
-                        .bind(host.user_id())
-                        .fetch_one(&mut *tx)
-                        .await
-                        .map_err(|_| "release unavailable")?;
+                let owner: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+                )
+                .bind(host.user_id())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| "release unavailable")?;
                 let now: i64 = sqlx::query_scalar("SELECT unixepoch()")
                     .fetch_one(&mut *tx)
                     .await
@@ -313,7 +315,7 @@ impl ReleaseService {
 
     /// `release.latest` for its caller: the newest verified release, or whether a Mac can install
     /// from the channel (#685). A caller with a host is admitted by the authority check as the
-    /// owner and checked again before the answer is released (D318); it reads, so it needs no
+    /// owner or an administrator and checked again before the answer is released (D318); it reads, so it needs no
     /// tap. A call without a host is the local `server release latest` command, which asks for
     /// no Mac check.
     async fn latest_for(
@@ -332,7 +334,7 @@ impl ReleaseService {
             ActionCall {
                 action: LATEST,
                 target: None,
-                grant: &Owner,
+                grant: &ServerAdmin,
             },
             |_| self.latest(input),
         )
@@ -361,7 +363,7 @@ impl ReleaseService {
         }
     }
 
-    /// The one path of an update action: the caller is admitted for the owner grant, the handler
+    /// The one path of an update action: the caller is admitted for the [`ServerAdmin`] grant, the handler
     /// runs, and the call's single audit entry records the outcome.
     async fn update(
         &self,
@@ -377,7 +379,7 @@ impl ReleaseService {
             ActionCall {
                 action: definition,
                 target,
-                grant: &Owner,
+                grant: &ServerAdmin,
             },
             |admission| self.run_update(definition.id, input, admission),
         )
@@ -533,7 +535,7 @@ impl ReleaseService {
         }
         admission.name_target(confirmed.version().to_owned());
         // Authority is checked again right before the switch, after the slow re-verification.
-        admission.recheck(&Owner).await?;
+        admission.recheck(&ServerAdmin).await?;
         self.applier.apply(confirmed).await.and_then(to_json)
     }
 
@@ -584,7 +586,7 @@ impl ReleaseService {
         }
         // The one check, after every wait. The writer lock keeps the authority from ending
         // before the commit, and a refusal here rolls the quiet window back.
-        admission.check(&mut tx, &Owner).await?;
+        admission.check(&mut tx, &ServerAdmin).await?;
         let before = switch.as_ref().map(crate::update::AutomaticSwitch::on);
         if let (Some(switch), Some(automatic)) = (switch.as_mut(), automatic) {
             switch.set(automatic)?;
