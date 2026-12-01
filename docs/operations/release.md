@@ -353,6 +353,42 @@ No stable release has been published yet. A missing stable pointer reports
 “no stable release yet” and the explicit opt-in command, without requesting
 edge. Network, invalid pointer and signature failures remain failures.
 
+## Gate records and unattended releases (D23, #580)
+
+`scripts/gate` runs `scripts/verify fast` and writes one record per commit to
+`${INFRATERNAL_GATE_RESULTS:-${XDG_STATE_HOME:-$HOME/.local/state}/infraternal/gates}/<commit>.json`
+on the machine that ran it:
+
+```json
+{"commit":"<40 hex>","tree":"<40 hex>","exit":0,"finished":"2026-12-01T09:00:00Z"}
+```
+
+It writes nothing for uncommitted or untracked source, a moved HEAD, a tracked
+file changed by the run, or an interrupted run. The newest run of a commit wins.
+
+An unattended release runner may release a commit of `origin/dev` only when it
+is on the first-parent line after the current release, and a record with `exit`
+0 names that commit, or names the identical source tree (a merge that added
+nothing to the gated branch head). The runner is operator-owned and holds the
+host names, so it is not in this repository. It follows the same steps as a
+manual release:
+
+1. notarized macOS handoff with `scripts/release/macos-signed`;
+2. Linux bundle with `scripts/release/build` in a build slot;
+3. `scripts/release/publish` and `scripts/release/verify`;
+4. deploy of those exact bytes to the test server and its health check. If this
+   fails, the runner moves the channel pointer back through the signer's
+   rollback route and restores the test server.
+
+It holds one lock, resumes an unfinished attempt, publishes at most one release
+in six hours, and stops at the first failure. It may use only the stored release
+credentials named in D23. Only the owner deploys the signer Worker (D224).
+
+A server with automatic apply on can take a published release before step 4
+ends. The pointer rollback stops servers that have not switched yet. A server
+that already switched keeps that release unless its own health check undoes it
+(D295).
+
 ## Update check and staging (#211 S3)
 
 A root server running a pipeline release build (`INFRATERNAL_RELEASE_BUILD=1`)

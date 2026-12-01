@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Runs the full merge gate (`scripts/verify fast`) and records the result for the exact commit,
+# so that unattended releases can tell which commits passed [D23, #580].
+#
+#   scripts/gate
+#
+# Run it wherever you would run `scripts/verify fast`, with the same environment. It prints the
+# gate's own output, then `VERIFY_EXIT=<status>`, and exits with that status.
+#
+# The record is one JSON line in
+#   ${INFRATERNAL_GATE_RESULTS:-${XDG_STATE_HOME:-$HOME/.local/state}/infraternal/gates}/<commit>.json
+# with the commit, its tree, the exit status and the finish time. A release runner reads these
+# records; `exit` 0 is the only value that makes a commit releasable. A later run for the same
+# commit replaces the record, so the newest result counts.
+#
+# A record is a claim about one exact source tree, so none is written when that claim could be
+# false: uncommitted or untracked files before the run, or a changed HEAD or tracked file after it.
+# An interrupted run writes nothing. The gate still runs in each of these cases.
+set -euo pipefail
+
+if [[ $# != 0 ]]; then
+    printf 'usage: scripts/gate\n' >&2
+    exit 2
+fi
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+results="${INFRATERNAL_GATE_RESULTS:-${XDG_STATE_HOME:-$HOME/.local/state}/infraternal/gates}"
+if [[ "$results" != /* ]]; then
+    printf 'the gate results folder must be an absolute path\n' >&2
+    exit 2
+fi
+
+# Print what differs from HEAD. `$1` is git's untracked-files mode: `normal` also lists new
+# files, which can change a build; `no` lists tracked changes only, because a gate may leave
+# build output behind. `target` is skipped: it is build output, often a link to scratch disk.
+changes() {
+    git -C "$root" status --porcelain --untracked-files="$1" -- . ':(exclude)target'
+}
+
+commit="$(git -C "$root" rev-parse --verify HEAD)"
+tree="$(git -C "$root" rev-parse --verify 'HEAD^{tree}')"
+refused=""
+before="$(changes normal)"
+[[ -z "$before" ]] || refused="the checkout had uncommitted or untracked files before the run"
+
+status=0
+"$root/scripts/verify" fast || status=$?
+
+if [[ -z "$refused" ]]; then
+    after="$(changes no)"
+    if [[ "$(git -C "$root" rev-parse --verify HEAD)" != "$commit" ]]; then
+        refused="HEAD moved during the run"
+    elif [[ -n "$after" ]]; then
+        refused="tracked files changed during the run"
+    fi
+fi
+
+if [[ -n "$refused" ]]; then
+    printf 'gate result not recorded: %s\n' "$refused" >&2
+else
+    # The subshell keeps the private umask away from the gate, which needs the caller's. A
+    # failed write must not turn a finished gate into another result, so it only warns.
+    (
+        umask 077
+        mkdir -p -- "$results"
+        partial="$(mktemp "$results/.$commit.XXXXXX")"
+        printf '{"commit":"%s","tree":"%s","exit":%d,"finished":"%s"}\n' \
+            "$commit" "$tree" "$status" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$partial"
+        mv -f -- "$partial" "$results/$commit.json"
+    ) && printf 'gate result recorded: %s/%s.json\n' "$results" "$commit" ||
+        printf 'gate result not recorded: could not write to %s\n' "$results" >&2
+fi
+printf 'VERIFY_EXIT=%d\n' "$status"
+exit "$status"
