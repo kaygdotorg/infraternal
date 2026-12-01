@@ -12,7 +12,8 @@
 //!
 //! The tools are the governed actions: the server's update actions and the publish node
 //! assignment. The `sessions` tools of D314 join this server later. None of these actions is on
-//! D333's tap-each-time list or destructive, so none needs an approval link or a dry run here.
+//! D333's tap-each-time list, so none needs an approval link here. A roll back is marked
+//! destructive for the AI tool, because it discards what was written since the database copy.
 //!
 //! Messages are handled one at a time, in order, and a line is bounded to [`MAX_MESSAGE`]. The key
 //! is read for each call, so signing in again with another scope takes effect without restarting
@@ -51,6 +52,16 @@ fn tool_name(action: &ActionDef) -> String {
     action.id.replace('.', "_")
 }
 
+/// Whether an AI tool should treat the action as destroying data, and ask before it runs it.
+///
+/// The update roll back is declared as an ordinary change, because a destructive action must offer
+/// a dry run and it has a plan in the status instead; it restores an older database copy, so
+/// everything written since is lost.
+fn discards(action: &ActionDef) -> bool {
+    action.effect == Effect::Destructive
+        || action.id == infraternal_plugin_release::descriptor::UPDATE_ROLLBACK.id
+}
+
 /// The `tools/list` entry of one action.
 fn tool(action: &ActionDef) -> Value {
     let mut description = action.summary.to_owned();
@@ -67,7 +78,7 @@ fn tool(action: &ActionDef) -> Value {
         "inputSchema": schema,
         "annotations": {
             "readOnlyHint": action.effect == Effect::Read,
-            "destructiveHint": action.effect == Effect::Destructive,
+            "destructiveHint": discards(action),
         },
     })
 }

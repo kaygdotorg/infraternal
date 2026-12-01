@@ -111,7 +111,7 @@ async fn the_stateless_revision_is_discovered_and_answered_in_its_shapes() {
 }
 
 /// The tools are exactly the governed registry entries, each with its object input schema, an
-/// accepted name and the read hint.
+/// accepted name, the read hint, and the destructive hint on the one that discards data.
 #[tokio::test]
 async fn the_tools_are_the_governed_registry_entries() {
     let server = Fake::answering(Ok(json!({})));
@@ -156,6 +156,15 @@ async fn the_tools_are_the_governed_registry_entries() {
     };
     assert!(read("release_update_status"));
     assert!(!read("release_update_apply"));
+    // A roll back discards what was written since the database copy (J1494 S5).
+    for tool in tools {
+        assert_eq!(
+            tool["annotations"]["destructiveHint"],
+            tool["name"] == "release_update_rollback",
+            "{}",
+            tool["name"]
+        );
+    }
 }
 
 /// A call sends the action's own id and arguments; a refusal is a tool error the model can read,
