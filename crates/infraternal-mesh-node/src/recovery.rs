@@ -272,7 +272,7 @@ fn unix_secs(time: SystemTime) -> u64 {
 ///
 /// The first repeat waits [`ASK_AGAIN`] (300 ms) so a lost first question recovers
 /// quickly. Subsequent repeats double (600 ms, 1.2 s, 2.4 s, capped at 5 s) so
-/// peers with RTT > 500 ms keep their two newest WireGuard handshake slots during
+/// peers with RTT > 500 ms keep their two newest `WireGuard` handshake slots during
 /// a burst of notices.
 #[must_use]
 fn repeat_wait(asks_in_episode: u32) -> Duration {
@@ -818,7 +818,7 @@ mod tests {
     }
 
     /// J1487-8: during a burst of notices every 250 ms, a peer with a 700 ms round trip is
-    /// asked at most twice before its first answer arrives, so neither of its two WireGuard
+    /// asked at most twice before its first answer arrives, so neither of its two `WireGuard`
     /// handshake slots is evicted.
     #[test]
     fn slow_rtt_peer_keeps_in_flight_handshake_during_burst() {
