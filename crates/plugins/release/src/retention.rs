@@ -248,9 +248,32 @@ fn prune_directory_with(
         }
     }
 
-    // Remove each older release atomically: rename to a hidden name in the same
-    // directory, flush the directory entry, then delete the hidden folder.
+    // Remove each older release atomically: check ownership first, then rename to a
+    // hidden name in the same directory, flush the directory entry, and delete it.
     for (version, path) in to_remove {
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.uid() != ops.entry_uid => {
+                tracing::warn!(
+                    directory = %releases_dir.display(),
+                    version,
+                    "release_retention_foreign_owner_skipped"
+                );
+                report.failed.push(version);
+                continue;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                tracing::warn!(
+                    directory = %releases_dir.display(),
+                    version,
+                    %error,
+                    "release_retention_stat_failed"
+                );
+                report.failed.push(version);
+                continue;
+            }
+        }
         let hidden = releases_dir.join(format!(
             "{PRUNING_PREFIX}{}",
             uuid::Uuid::new_v4().hyphenated()

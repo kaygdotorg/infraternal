@@ -369,6 +369,10 @@ fn owner_checks_refuse_foreign_directory_and_foreign_entries() {
     assert!(entry_report.failed.contains(&v[0]));
     assert!(entry_report.failed.contains(&v[1]));
     assert!(data.payloads().join(&leftover).is_dir());
+    // Owner check runs before the rename, so foreign-owned folders keep their original
+    // names and are never left hidden under `.pruning-*` (P3-5).
+    assert!(data.payloads().join(&v[0]).is_dir());
+    assert!(data.payloads().join(&v[1]).is_dir());
 }
 
 /// The parent folder is flushed after renaming to `.pruning-<uuid>` and before deleting (P2-2).
