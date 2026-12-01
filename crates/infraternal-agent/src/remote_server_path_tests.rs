@@ -2393,7 +2393,11 @@ async fn watch_https_after_changes_drops_silent_link_at_1s_deadline() {
     let changes = infraternal_plugin_api::network_change::NetworkChanges::new();
     let mut net_rx = changes.subscribe();
     let probe = crate::remote_websocket::WebSocketProbe::default();
-    changes.publish(infraternal_plugin_api::network_change::NetworkChangeKind::Address);
+    changes.publish(
+        infraternal_plugin_api::network_change::NetworkChangeKind::NetworkChange {
+            source_changed: true,
+        },
+    );
     let started = tokio::time::Instant::now();
     super::watch_https_after_changes(&probe, &mut net_rx).await;
     let elapsed = started.elapsed();
@@ -2424,7 +2428,11 @@ async fn watch_link_after_changes_drops_silent_quic_link_at_1s_deadline() {
     link.path.as_ref().unwrap().use_mesh(silent_addr);
     let changes = infraternal_plugin_api::network_change::NetworkChanges::new();
     let mut net_rx = changes.subscribe();
-    changes.publish(infraternal_plugin_api::network_change::NetworkChangeKind::Address);
+    changes.publish(
+        infraternal_plugin_api::network_change::NetworkChangeKind::NetworkChange {
+            source_changed: true,
+        },
+    );
     tokio::time::pause();
     let started = tokio::time::Instant::now();
     super::watch_link_after_changes(&link, &mut net_rx).await;
@@ -2434,4 +2442,70 @@ async fn watch_link_after_changes_drops_silent_quic_link_at_1s_deadline() {
         "expected silent QUIC link to drop at 1 s deadline, took {elapsed:?}"
     );
     drop(server);
+}
+
+/// J1552 P1-3: a burst of flaps queued during a live HTTPS ping is drained once
+/// the ping succeeds so no stale back-to-back pings replay after the network settles.
+#[tokio::test]
+async fn flap_burst_during_https_ping_does_not_replay_stale_pings() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{Message, protocol::Role};
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let client_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        client_io,
+        Role::Client,
+        None,
+    )
+    .await;
+    let mut server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        server_io,
+        Role::Server,
+        None,
+    )
+    .await;
+    let probe = crate::remote_websocket::WebSocketProbe::default();
+    let mut carrier = crate::remote_websocket::WebSocketCarrier::without_keepalive(client_ws)
+        .with_probe(probe.clone());
+    let reader = tokio::spawn(async move {
+        let mut buf = [0u8; 16];
+        let _ = tokio::io::AsyncReadExt::read(&mut carrier, &mut buf).await;
+    });
+
+    let changes = infraternal_plugin_api::network_change::NetworkChanges::new();
+    let mut net_rx = changes.subscribe();
+    let watcher = tokio::spawn(async move {
+        super::watch_https_after_changes(&probe, &mut net_rx).await;
+    });
+
+    // Trigger one flap, then queue 10 more flaps before the server answers the first ping.
+    changes.publish(
+        infraternal_plugin_api::network_change::NetworkChangeKind::NetworkChange {
+            source_changed: true,
+        },
+    );
+    let Some(Ok(Message::Ping(payload))) =
+        tokio::time::timeout(Duration::from_secs(1), server_ws.next())
+            .await
+            .expect("first ping must arrive")
+    else {
+        panic!("expected first WebSocket Ping");
+    };
+    for _ in 0..10 {
+        changes.publish(
+            infraternal_plugin_api::network_change::NetworkChangeKind::NetworkChange {
+                source_changed: false,
+            },
+        );
+    }
+    server_ws.send(Message::Pong(payload)).await.unwrap();
+
+    // After the Pong, all 10 queued flaps must be drained: no second ping should arrive.
+    let second = tokio::time::timeout(Duration::from_millis(120), server_ws.next()).await;
+    assert!(
+        second.is_err(),
+        "stale flaps must be drained without replaying another ping, got {second:?}"
+    );
+    watcher.abort();
+    reader.abort();
 }

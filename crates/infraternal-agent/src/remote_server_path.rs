@@ -66,6 +66,15 @@ async fn quic_ping_within(connection: &quinn::Connection, deadline: Duration) ->
     .is_ok()
 }
 
+/// Discard any already-buffered network-change events so a fresh dial or a
+/// newly verified live link is not immediately interrupted by stale flaps
+/// (J1552 P1-3, #580).
+fn drain_network_changes(
+    net_rx: &mut infraternal_plugin_api::network_change::NetworkChangeReceiver,
+) {
+    while net_rx.try_recv().is_some() {}
+}
+
 /// Watch for host network-change events while a direct link is live (#580).
 ///
 /// On each recovery-triggering event, sends one ping on the link with a
@@ -83,6 +92,7 @@ async fn watch_link_after_changes(
                 if !quic_ping_within(connection, NETWORK_CHANGE_PING_DEADLINE).await {
                     return;
                 }
+                drain_network_changes(net_rx);
             }
             Connected::Tcp(_) => return,
         }
@@ -101,6 +111,7 @@ async fn watch_https_after_changes(
         if !probe.ping_within(NETWORK_CHANGE_PING_DEADLINE).await {
             return;
         }
+        drain_network_changes(net_rx);
     }
 }
 
@@ -1345,6 +1356,9 @@ async fn https_once(
         server_name: &identity.server_name,
         floor: &identity.server_leaf,
     };
+    // Drop any stale flaps queued before this dial attempt so they cannot
+    // immediately abort a fresh dial in a zero-delay spin (J1552 P1-3).
+    drain_network_changes(net_rx);
     let dial = tokio::select! {
         biased;
         res = crate::remote_websocket::connect_probed(
