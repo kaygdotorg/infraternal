@@ -115,12 +115,18 @@ access (#341 B19).
     the user's passkeys (WebAuthn PRF). Each key is wrapped once for each
     passkey and once for the recovery key. Unattended work never uses stored
     keys. It uses the identity of the agent.
+    - *Amended (owner, 2026-12-01, #609):* the credential proxy may use a
+      stored key for an AI agent's HTTP request when a grant made in the app
+      allows it ("i mean yes that's the entire point"). The AI agent never
+      reads the key. A terminal reads a value only after a fresh human
+      confirmation for that terminal session.
 
 ## Identity and access
 
 24. **Passkeys only.** Each user has one passkey and a recovery key
     (mandatory) and can add one more passkey (optional). No passwords.
     - *Later (owner, 2026-11-21, #557):* D375 A2 (2026-11-09) adds sign-in through an identity provider ("Continue with: Passkey, OIDC"), so passkeys are no longer the only way in.
+    - Exception (owner, 2026-12-01): a personal vault may add its own password on top of the passkey. It never replaces the passkey, it cannot be reset, and it needs 12 or more characters. Key derivation uses Argon2id (19 MiB, 2 passes, per the Secrets grill, #609).
 25. **Recovery key.** 24 words. Recovery waits 24 h. Signed-in devices can
     cancel it.
     *Pointer (2026-11-08, #341 B3):* D113 settles the delay: recovery is
@@ -894,6 +900,12 @@ access (#341 B19).
        default.
      - Passwords are asked each time unless "remember (encrypted)" is
        chosen.
+     - *Amended (owner, 2026-12-01, #609):* the credential proxy may use a
+       stored key for an AI agent's HTTP request when a grant made in the app
+       allows it ("i mean yes that's the entire point"). The AI agent never
+       reads the key. A terminal reads a value only after a fresh human
+       confirmation for that terminal session. Stored SSH secrets for
+       installing infraternal agents stay owner-present only.
 149. **The sidebar is rearrangeable by direct drag and drop:** long-press on
      touch, or press and hold with a mouse, then drag. No drag handles.
 150. **Shared credentials (K6–K7):**
@@ -3826,6 +3838,9 @@ access (#341 B19).
      signing material) and offers people a simple interface for their
      infrastructure secrets. OpenBao is MPL-2.0 and runs as a separate
      process, not linked.
+     - Obsolete (owner, 2026-12-01, #609): "openbao is no longer a thing".
+       Program keys live in KeePass vaults like any other secret; AI agents
+       use them through the credential proxy and never read them.
 321. **macOS releases are signed and notarized (owner, 2026-11-03):** an
      arm64 macOS infraternal CLI/agent and the capture helper ship signed
      with the owner's Apple Developer ID and notarized. Signing material
@@ -5580,3 +5595,23 @@ access (#341 B19).
      - Recorded 2026-12-01 from the owner answers in
        `docs/design/secrets-access-grill-v5.md`, commit `99362cfba` on
        `j1375-secrets-one-product`.
+
+414. **A server keeps the newest 3 downloaded releases and removes older
+     ones (owner, 2026-12-01, #580):**
+     - Keep the newest 3 downloaded release directories on a server and
+       remove older ones.
+     - **Reason:** undo needs the previous release, and keeping 3 gives
+       margin. Without retention, prod accumulated 28 releases at about
+       100 MB each.
+
+415. **Credential proxy slice 1 is HTTP only, CLI-first, backed by a
+     KeePass vault on a separate proxy node, with app-only grants (owner,
+     2026-12-01, #609; follows D23, D148, D410):**
+     - **Scope and order.** Slice 1 supports HTTP only and is tested from
+       the CLI first ("test it with the CLI, the GUI has a long way to go").
+     - **Key storage.** Proxy keys come from a small KeePass vault on the
+       proxy node. The AI agent uses keys through the proxy and never reads
+       them.
+     - **Node separation.** The AI agent's own machine may never hold the
+       proxy role.
+     - **Grants.** Grants come from the app only (D410, no exception).
