@@ -20,6 +20,8 @@ uniffi::setup_scaffolding!();
 
 /// Person sign-in, session persistence and authenticated transport requests.
 mod person;
+/// The shared terminal connection and resume state machine.
+mod terminal;
 
 /// An error reported by the iOS sign-in surface without echoing response data.
 #[derive(Debug, thiserror::Error, uniffi::Error)]

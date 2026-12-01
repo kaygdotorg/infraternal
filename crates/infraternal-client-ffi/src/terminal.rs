@@ -1,0 +1,842 @@
+//! The native leg-A client for one selected terminal. Swift supplies WebSocket
+//! I/O and applies ordered updates to the terminal view before returning credit.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use infraternal_protocol::{Frame, MuxStreamDecoder, encode_muxed_frame_into};
+use serde::Deserialize;
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+/// Match the web client's initial replay credit, including the snapshot allowance.
+const REPLAY_CREDIT: u32 = 1024 * 1024 + 64 * 1024;
+/// Maximum retained input while its writer is awaiting acknowledgement.
+const MAX_PENDING_INPUT: usize = 1024 * 1024;
+/// The wire limit on the payload of a single Input frame.
+const MAX_INPUT_FRAME: usize = 16 * 1024;
+/// Requests a resumable connection on the next wire frame.
+const RESUME_NEXT: u64 = 1;
+
+/// An operation the client could not safely apply.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum TerminalError {
+    /// The returned message violated the terminal protocol.
+    #[error("invalid terminal message")]
+    InvalidFrame,
+    /// The action requires a live connection or a selected terminal.
+    #[error("the terminal is still connecting")]
+    Unavailable,
+    /// This input would exceed the client's bounded retry buffer.
+    #[error("the terminal input buffer is full")]
+    InputLimit,
+}
+
+/// A server update in the order it must be applied to the terminal.
+#[derive(uniffi::Enum)]
+pub enum TerminalEvent {
+    /// The server accepted the connection and can receive actions.
+    Connected,
+    /// Replace the local-server session picker with the current census.
+    Sessions {
+        /// Open session identifiers visible to this account.
+        ids: Vec<String>,
+    },
+    /// Successful open or selection of an existing terminal.
+    Selected {
+        /// Session ID to remember within this account and origin.
+        id: String,
+    },
+    /// Feed these bytes to the terminal state.
+    Output {
+        /// Raw PTY output including control sequences.
+        data: Vec<u8>,
+    },
+    /// Replace the visible screen with a repair supplied by the host.
+    Snapshot {
+        /// VT repaint from the host, followed by later Output events.
+        data: Vec<u8>,
+    },
+    /// The ordered replay fence arrived. Input can now reach the shell.
+    Ready,
+    /// The host is reattaching the selected terminal.
+    CatchingUp,
+    /// A fresh writer replaced one whose last input was unconfirmed.
+    InputUnconfirmed,
+    /// The terminal ended. The view can still show its retained scrollback.
+    Ended,
+    /// The new-terminal action was refused by the server.
+    OpenRefused,
+    /// The socket must be reopened, possibly after checking session authority.
+    Disconnected,
+}
+
+/// Frames to send and state changes to apply after one core operation.
+#[derive(Default, uniffi::Record)]
+pub struct TerminalUpdate {
+    /// Apply events before sending any returned replay credit.
+    pub events: Vec<TerminalEvent>,
+    /// Complete binary WebSocket messages in order.
+    pub messages: Vec<Vec<u8>>,
+}
+
+/// The currently advertised identity and proof for resuming one writer.
+struct Resume {
+    /// Public connection identity.
+    id: [u8; 16],
+    /// Private resume proof, held only in memory.
+    token: Zeroizing<[u8; 32]>,
+}
+
+/// Remember the grid so every fresh attachment reports the latest dimensions.
+#[derive(Clone, Copy)]
+struct Grid {
+    /// Character dimensions.
+    cols: u16,
+    rows: u16,
+    /// Pixel dimensions from the backing layer.
+    width: u16,
+    height: u16,
+}
+
+/// The input writer and output cursor belong to this one attachment.
+struct Attachment {
+    /// Remote shell identity, durable across connections.
+    id: Uuid,
+    /// Odd stream ID, never reused for a different session on this connection.
+    stream: u32,
+    /// Next expected output byte.
+    output: u64,
+    /// Confirmed byte cursor of this connection's writer.
+    ack: u64,
+    /// Retained unacknowledged input starting at `ack`.
+    pending: Zeroizing<Vec<u8>>,
+    /// Index of the first live byte in `pending`.
+    head: usize,
+    /// Whether the host confirmed replay and can now receive input.
+    ready: bool,
+}
+
+/// One session cursor and the state needed to rebuild its stream on reconnect.
+#[derive(Default)]
+struct State {
+    /// Handles frames split over multiple WebSocket messages.
+    decoder: MuxStreamDecoder,
+    /// Set by a compatible server Welcome and cleared on transport loss.
+    welcomed: bool,
+    /// Proof of the previous connection, for reattaching the same writer.
+    resume: Option<Resume>,
+    /// Current selected terminal, retained across socket loss.
+    attachment: Option<Attachment>,
+    /// Highest stream ID allocated to a terminal.
+    stream: u32,
+    /// Unique ID of the next terminal-open action.
+    call: u32,
+    /// At most one open can be outstanding. Never reissue it after a disconnect.
+    opening: bool,
+    /// Most recently fitted terminal grid.
+    grid: Option<Grid>,
+}
+
+/// Shared protocol state used by both Apple apps.
+#[derive(Default, uniffi::Object)]
+pub struct TerminalClient {
+    /// Serialize each complete state transition across the binding.
+    state: Mutex<State>,
+}
+
+#[uniffi::export]
+#[allow(clippy::needless_pass_by_value)] // UniFFI takes owned values across the binding.
+impl TerminalClient {
+    /// Start with no selected terminal. A saved session can be selected before connecting.
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Greet the authenticated socket and offer to resume the previous connection.
+    ///
+    /// # Errors
+    /// Returns an error if the connection state or greeting is unusable.
+    pub fn connect(&self) -> Result<TerminalUpdate, TerminalError> {
+        let mut state = self.state()?;
+        state.disconnect();
+        let mut output = TerminalUpdate::default();
+        output.push(
+            0,
+            &Frame::Hello {
+                version: 1,
+                caps: if state.resume.is_some() {
+                    RESUME_NEXT
+                } else {
+                    0
+                },
+                client_info: "infraternal-native",
+            },
+        )?;
+        // Hello and Resume share the first binary message, as on the web client.
+        if let Some(resume) = &state.resume {
+            let mut message = Vec::new();
+            encode_muxed_frame_into(
+                0,
+                &Frame::Resume {
+                    connection_id: &resume.id,
+                    resume_token: &resume.token,
+                },
+                &mut message,
+            )
+            .map_err(|_| TerminalError::InvalidFrame)?;
+            if let Some(hello) = output.messages.first_mut() {
+                hello.extend_from_slice(&message);
+            }
+        }
+        Ok(output)
+    }
+
+    /// Stop sending input as soon as the socket is lost. Cursors survive.
+    ///
+    /// # Errors
+    /// Returns an error if the connection state cannot be accessed.
+    pub fn disconnect(&self) -> Result<(), TerminalError> {
+        self.state()?.disconnect();
+        Ok(())
+    }
+
+    /// Decode a server message, preserving mux order across all its frames.
+    ///
+    /// # Errors
+    /// Returns an error if the connection state cannot be accessed.
+    pub fn receive(&self, message: Vec<u8>) -> Result<TerminalUpdate, TerminalError> {
+        let mut output = TerminalUpdate::default();
+        let mut state = self.state()?;
+        let mut decoder = std::mem::take(&mut state.decoder);
+        let mut result = Ok(());
+        let framing = decoder.feed(&message, |stream, frame| {
+            if result.is_ok() {
+                result = state.receive(stream, frame, &mut output);
+            }
+        });
+        if result.is_err() || framing.is_err() {
+            // Deliver the accepted prefix before reconnecting from its cursor.
+            state.disconnect();
+            output.messages.clear();
+            output.events.push(TerminalEvent::Disconnected);
+        } else {
+            state.decoder = decoder;
+        }
+        Ok(output)
+    }
+
+    /// Open a shell using the server's default host or a chosen host ID.
+    ///
+    /// # Errors
+    /// Returns an error if the connection cannot accept an open or the host ID is invalid.
+    pub fn open(&self, host: Option<String>) -> Result<TerminalUpdate, TerminalError> {
+        let mut state = self.state()?;
+        if !state.welcomed || state.opening {
+            return Err(TerminalError::Unavailable);
+        }
+        let input = host.map_or_else(
+            || Ok("{}".to_owned()),
+            |host| uuid(&host).map(|id| serde_json::json!({"host_id":id}).to_string()),
+        )?;
+        state.call = state
+            .call
+            .checked_add(1)
+            .ok_or(TerminalError::Unavailable)?;
+        let mut output = TerminalUpdate::default();
+        output.push(
+            0,
+            &Frame::Call {
+                call_id: state.call,
+                action_id: "ssh.session.open",
+                input_json: input.as_bytes(),
+            },
+        )?;
+        state.opening = true;
+        Ok(output)
+    }
+
+    /// Select a listed or remembered terminal, then attach when a socket is available.
+    ///
+    /// # Errors
+    /// Returns an error if the session ID or stream state is invalid.
+    pub fn select(&self, session: String) -> Result<TerminalUpdate, TerminalError> {
+        let mut output = TerminalUpdate::default();
+        self.state()?.select(uuid(&session)?, &mut output)?;
+        Ok(output)
+    }
+
+    /// Send typing or paste once the ordered replay fence makes the writer ready.
+    ///
+    /// # Errors
+    /// Returns an error when the writer cannot accept the input.
+    pub fn input(&self, bytes: Vec<u8>) -> Result<TerminalUpdate, TerminalError> {
+        let bytes = Zeroizing::new(bytes);
+        let mut state = self.state()?;
+        let mut output = TerminalUpdate::default();
+        let attachment = state
+            .attachment
+            .as_mut()
+            .filter(|a| a.ready)
+            .ok_or(TerminalError::Unavailable)?;
+        let retained = attachment.pending.len() - attachment.head;
+        if bytes.len() > MAX_PENDING_INPUT - retained {
+            return Err(TerminalError::InputLimit);
+        }
+        let seq = attachment
+            .ack
+            .checked_add(retained as u64)
+            .ok_or(TerminalError::InvalidFrame)?;
+        attachment.send_input(&bytes, seq, &mut output)?;
+        if attachment.pending.len() + bytes.len() > MAX_PENDING_INPUT {
+            attachment.pending.copy_within(attachment.head.., 0);
+            attachment.pending[retained..].zeroize();
+            attachment.pending.truncate(retained);
+            attachment.head = 0;
+        }
+        attachment.pending.extend_from_slice(&bytes);
+        Ok(output)
+    }
+
+    /// Update both the stored fit and the attached terminal, when ready.
+    pub fn resize(
+        &self,
+        cols: u16,
+        rows: u16,
+        width: u16,
+        height: u16,
+    ) -> Result<TerminalUpdate, TerminalError> {
+        if cols == 0 || rows == 0 {
+            return Err(TerminalError::InvalidFrame);
+        }
+        let mut state = self.state()?;
+        let grid = Grid {
+            cols,
+            rows,
+            width,
+            height,
+        };
+        state.grid = Some(grid);
+        let mut output = TerminalUpdate::default();
+        if let Some(attachment) = state.attachment.as_ref().filter(|a| a.ready) {
+            grid.report(attachment.stream, &mut output)?;
+        }
+        Ok(output)
+    }
+}
+
+impl TerminalClient {
+    /// Get exclusive state access for the duration of one binding call.
+    fn state(&self) -> Result<MutexGuard<'_, State>, TerminalError> {
+        self.state.lock().map_err(|_| TerminalError::Unavailable)
+    }
+}
+
+impl TerminalUpdate {
+    /// Append one encoded outbound frame.
+    fn push(&mut self, stream: u32, frame: &Frame<'_>) -> Result<(), TerminalError> {
+        let mut message = Vec::new();
+        encode_muxed_frame_into(stream, frame, &mut message)
+            .map_err(|_| TerminalError::InvalidFrame)?;
+        self.messages.push(message);
+        Ok(())
+    }
+}
+
+impl Grid {
+    /// Send the fitted geometry on its own terminal stream.
+    fn report(self, stream: u32, update: &mut TerminalUpdate) -> Result<(), TerminalError> {
+        update.push(
+            stream,
+            &Frame::Resize {
+                cols: self.cols,
+                rows: self.rows,
+                px_w: self.width,
+                px_h: self.height,
+            },
+        )
+    }
+}
+
+impl State {
+    /// Shut down liveness without forgetting output or the resumable writer.
+    fn disconnect(&mut self) {
+        self.decoder = MuxStreamDecoder::new();
+        self.welcomed = false;
+        self.opening = false;
+        if let Some(attachment) = &mut self.attachment {
+            attachment.ready = false;
+        }
+    }
+
+    /// Change selections while leaving the previous shell running on its host.
+    fn select(&mut self, id: Uuid, update: &mut TerminalUpdate) -> Result<(), TerminalError> {
+        if let Some(previous) = &self.attachment {
+            if previous.id == id {
+                return Ok(());
+            }
+            if self.welcomed {
+                update.push(
+                    previous.stream,
+                    &Frame::Close {
+                        code: 1000,
+                        reason: "detached",
+                    },
+                )?;
+            }
+        }
+        self.stream = if self.stream == 0 {
+            1
+        } else {
+            self.stream
+                .checked_add(2)
+                .ok_or(TerminalError::Unavailable)?
+        };
+        self.attachment = Some(Attachment {
+            id,
+            stream: self.stream,
+            output: 0,
+            ack: 0,
+            pending: Zeroizing::new(Vec::new()),
+            head: 0,
+            ready: false,
+        });
+        update
+            .events
+            .push(TerminalEvent::Selected { id: id.to_string() });
+        if self.welcomed {
+            self.attach(update)?;
+        }
+        Ok(())
+    }
+
+    /// Send the acknowledged output and input positions followed by initial credit.
+    fn attach(&self, update: &mut TerminalUpdate) -> Result<(), TerminalError> {
+        if let Some(attachment) = &self.attachment {
+            update.push(
+                attachment.stream,
+                &Frame::AttachTerm {
+                    session_id: attachment.id.as_bytes(),
+                    last_out_seq: attachment.output,
+                    last_in_seq: attachment.ack,
+                },
+            )?;
+            update.push(
+                attachment.stream,
+                &Frame::Credit {
+                    bytes: REPLAY_CREDIT,
+                },
+            )?;
+            update.events.push(TerminalEvent::CatchingUp);
+        }
+        Ok(())
+    }
+
+    /// Dispatch one frame to the control stream or the current attachment.
+    fn receive(
+        &mut self,
+        stream: u32,
+        frame: Frame<'_>,
+        update: &mut TerminalUpdate,
+    ) -> Result<(), TerminalError> {
+        if let Frame::Ping { nonce, sent_us } = frame {
+            return update.push(stream, &Frame::Pong { nonce, sent_us });
+        }
+        if stream == 0 {
+            return self.control(frame, update);
+        }
+        let Some(attachment) = self.attachment.as_mut().filter(|a| a.stream == stream) else {
+            // The previous terminal may have in-flight output when detached.
+            return Ok(());
+        };
+        if let Frame::Close {
+            code: infraternal_protocol::CLOSE_SESSION_GONE,
+            ..
+        } = frame
+        {
+            self.attachment = None;
+            update.events.push(TerminalEvent::Ended);
+            return Ok(());
+        }
+        if attachment.receive(frame, self.grid, update)? {
+            self.attachment = None;
+        }
+        Ok(())
+    }
+
+    /// Apply handshake, action replies and inventory events.
+    fn control(
+        &mut self,
+        frame: Frame<'_>,
+        update: &mut TerminalUpdate,
+    ) -> Result<(), TerminalError> {
+        match frame {
+            Frame::Hello { version: 1, .. } if !self.welcomed => {}
+            Frame::Welcome {
+                connection_id,
+                resume_token,
+                ..
+            } if !self.welcomed => {
+                let resumed = self.resume.as_ref().is_some_and(|r| r.id == *connection_id);
+                if let Some(attachment) = &mut self.attachment
+                    && !resumed
+                {
+                    if attachment.head < attachment.pending.len() {
+                        update.events.push(TerminalEvent::InputUnconfirmed);
+                    }
+                    attachment.reset_input();
+                }
+                self.resume = Some(Resume {
+                    id: *connection_id,
+                    token: Zeroizing::new(*resume_token),
+                });
+                self.welcomed = true;
+                update.events.push(TerminalEvent::Connected);
+                update.push(
+                    0,
+                    &Frame::Subscribe {
+                        sub_id: 1,
+                        filter_json: br#"{"topic":"terminal.sessions"}"#,
+                    },
+                )?;
+                self.attach(update)?;
+            }
+            Frame::Result { call_id, ok, json } if self.opening && call_id == self.call => {
+                self.opening = false;
+                if ok {
+                    let result: Open = parse(json)?;
+                    self.select(uuid(&result.session_id)?, update)?;
+                } else {
+                    update.events.push(TerminalEvent::OpenRefused);
+                }
+            }
+            Frame::Event {
+                sub_id: 1,
+                event_json,
+            } => {
+                let result: Inventory = parse(event_json)?;
+                let mut ids = Vec::new();
+                if result.kind == "terminal.sessions.snapshot" {
+                    for id in result.session_ids {
+                        ids.push(uuid(&id)?.to_string());
+                    }
+                }
+                update.events.push(TerminalEvent::Sessions { ids });
+            }
+            Frame::Close { .. } => {
+                self.disconnect();
+                update.events.push(TerminalEvent::Disconnected);
+            }
+            _ => return Err(TerminalError::InvalidFrame),
+        }
+        Ok(())
+    }
+}
+
+impl Attachment {
+    /// A fresh writer starts at zero. Unconfirmed old bytes must never be sent to it.
+    fn reset_input(&mut self) {
+        self.ack = 0;
+        self.pending.zeroize();
+        self.head = 0;
+    }
+
+    /// Package input in protocol-sized chunks without confusing a resend with new typing.
+    fn send_input(
+        &self,
+        bytes: &[u8],
+        mut seq: u64,
+        update: &mut TerminalUpdate,
+    ) -> Result<(), TerminalError> {
+        for chunk in bytes.chunks(MAX_INPUT_FRAME) {
+            update.push(
+                self.stream,
+                &Frame::Input {
+                    in_seq: seq,
+                    bytes: chunk,
+                },
+            )?;
+            seq = seq
+                .checked_add(chunk.len() as u64)
+                .ok_or(TerminalError::InvalidFrame)?;
+        }
+        Ok(())
+    }
+
+    /// Deliver output, release confirmed input and handle the replay fence.
+    fn receive(
+        &mut self,
+        frame: Frame<'_>,
+        grid: Option<Grid>,
+        update: &mut TerminalUpdate,
+    ) -> Result<bool, TerminalError> {
+        match frame {
+            Frame::Ack { in_seq_acked } => {
+                let count = in_seq_acked
+                    .checked_sub(self.ack)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n <= self.pending.len() - self.head)
+                    .ok_or(TerminalError::InvalidFrame)?;
+                self.pending[self.head..self.head + count].zeroize();
+                self.head += count;
+                self.ack = in_seq_acked;
+                if self.head == self.pending.len() {
+                    self.pending.clear();
+                    self.head = 0;
+                }
+            }
+            Frame::Output { out_seq, bytes } if out_seq == self.output => {
+                self.output = out_seq
+                    .checked_add(bytes.len() as u64)
+                    .ok_or(TerminalError::InvalidFrame)?;
+                update.events.push(TerminalEvent::Output {
+                    data: bytes.to_vec(),
+                });
+                self.credit(bytes.len(), update)?;
+            }
+            Frame::Snapshot { out_seq, bytes } if out_seq >= self.output => {
+                self.output = out_seq;
+                update.events.push(TerminalEvent::Snapshot {
+                    data: bytes.to_vec(),
+                });
+                self.credit(bytes.len(), update)?;
+            }
+            Frame::Event {
+                sub_id: 0,
+                event_json,
+            } if event_json.len() <= 1024 => {
+                return self.notice(parse(event_json)?, grid, update);
+            }
+            Frame::Close { .. } => {
+                self.ready = false;
+                update.events.push(TerminalEvent::Disconnected);
+            }
+            _ => return Err(TerminalError::InvalidFrame),
+        }
+        Ok(false)
+    }
+
+    /// Credit output and snapshots only after the view has taken responsibility for them.
+    fn credit(&self, length: usize, update: &mut TerminalUpdate) -> Result<(), TerminalError> {
+        let bytes = u32::try_from(length).map_err(|_| TerminalError::InvalidFrame)?;
+        if bytes != 0 {
+            update.push(self.stream, &Frame::Credit { bytes })?;
+        }
+        Ok(())
+    }
+
+    /// Only the matching replay fence enables terminal input.
+    fn notice(
+        &mut self,
+        notice: Notice,
+        grid: Option<Grid>,
+        update: &mut TerminalUpdate,
+    ) -> Result<bool, TerminalError> {
+        if uuid(&notice.session_id)? != self.id {
+            return Err(TerminalError::InvalidFrame);
+        }
+        match notice.kind.as_str() {
+            "terminal.replay_complete" => {
+                if notice.out_seq.as_deref().and_then(|n| n.parse().ok()) != Some(self.output) {
+                    return Err(TerminalError::InvalidFrame);
+                }
+                if !self.ready {
+                    self.send_input(&self.pending[self.head..], self.ack, update)?;
+                    if let Some(grid) = grid {
+                        grid.report(self.stream, update)?;
+                    }
+                    self.ready = true;
+                    update.events.push(TerminalEvent::Ready);
+                }
+            }
+            "terminal.reconnecting" => {
+                self.ready = false;
+                update.events.push(TerminalEvent::CatchingUp);
+            }
+            "terminal.exited" => {
+                update.events.push(TerminalEvent::Ended);
+                return Ok(true);
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+}
+
+/// An opened shell's stable ID.
+#[derive(Deserialize)]
+struct Open {
+    /// ID assigned by the host and returned by the server.
+    session_id: String,
+}
+
+/// Account-filtered sessions published by the local host census.
+#[derive(Deserialize)]
+struct Inventory {
+    /// Snapshot or temporarily unavailable.
+    #[serde(rename = "type")]
+    kind: String,
+    /// IDs in the snapshot.
+    #[serde(default)]
+    session_ids: Vec<String>,
+}
+
+/// An ordered terminal event attached to a particular session ID.
+#[derive(Deserialize)]
+struct Notice {
+    /// The notice's wire tag.
+    #[serde(rename = "type")]
+    kind: String,
+    /// Verify against the selected terminal before acting on a notice.
+    session_id: String,
+    /// Byte cursor recorded in the replay fence.
+    out_seq: Option<String>,
+}
+
+/// Decode one JSON record without exposing an untrusted value in the error.
+fn parse<T: serde::de::DeserializeOwned>(json: &[u8]) -> Result<T, TerminalError> {
+    serde_json::from_slice(json).map_err(|_| TerminalError::InvalidFrame)
+}
+
+/// Validate session and host IDs with the UUID codec used by the Rust server.
+fn uuid(value: &str) -> Result<Uuid, TerminalError> {
+    Uuid::parse_str(value).map_err(|_| TerminalError::InvalidFrame)
+}
+
+/// Checks the wire cursors at the same boundary used by Apple.
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use infraternal_protocol::decode_muxed_frame;
+
+    use super::*;
+
+    /// A stable shell selected before the first connection.
+    const SHELL: &str = "f3f4dc5a-343a-48ed-aa1e-f7e0d841dea8";
+
+    /// Encode one server frame and feed it as a WebSocket message.
+    fn receive(client: &TerminalClient, stream: u32, frame: &Frame<'_>) -> TerminalUpdate {
+        let mut message = Vec::new();
+        encode_muxed_frame_into(stream, frame, &mut message).unwrap();
+        client.receive(message).unwrap()
+    }
+
+    /// Welcome the client, with the same ID only if the writer survived.
+    fn welcome(client: &TerminalClient, id: u8) -> TerminalUpdate {
+        receive(
+            client,
+            0,
+            &Frame::Welcome {
+                connection_id: &[id; 16],
+                resume_token: &[7; 32],
+                resume_window_seconds: 120,
+                session_incarnation: None,
+            },
+        )
+    }
+
+    /// Send the replay fence that allows new input or resends.
+    fn fence(client: &TerminalClient, cursor: u64) -> TerminalUpdate {
+        let json = serde_json::json!({
+            "type": "terminal.replay_complete", "session_id": SHELL, "out_seq": cursor.to_string()
+        })
+        .to_string();
+        receive(
+            client,
+            1,
+            &Frame::Event {
+                sub_id: 0,
+                event_json: json.as_bytes(),
+            },
+        )
+    }
+
+    /// Resume one writer and replay only the unacknowledged tail.
+    #[test]
+    fn reconnect_resumes_output_and_only_unacknowledged_input() {
+        let client = TerminalClient::new();
+        client.select(SHELL.into()).unwrap();
+        client.connect().unwrap();
+        welcome(&client, 1);
+        assert!(client.input(vec![b'x']).is_err());
+        receive(
+            &client,
+            1,
+            &Frame::Output {
+                out_seq: 0,
+                bytes: b"hello",
+            },
+        );
+        fence(&client, 5);
+        client.input(b"xy".to_vec()).unwrap();
+        receive(&client, 1, &Frame::Ack { in_seq_acked: 1 });
+        let request = client.connect().unwrap();
+        let hello = decode_muxed_frame(&request.messages[0]).unwrap();
+        assert!(matches!(
+            hello.frame,
+            Frame::Hello {
+                caps: RESUME_NEXT,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decode_muxed_frame(&request.messages[0][hello.wire_len..])
+                .unwrap()
+                .frame,
+            Frame::Resume { .. }
+        ));
+        let next = welcome(&client, 1);
+        assert!(matches!(
+            decode_muxed_frame(&next.messages[1]).unwrap().frame,
+            Frame::AttachTerm {
+                last_out_seq: 5,
+                last_in_seq: 1,
+                ..
+            }
+        ));
+        let ready = fence(&client, 5);
+        assert_eq!(
+            decode_muxed_frame(&ready.messages[0]).unwrap().frame,
+            Frame::Input {
+                in_seq: 1,
+                bytes: b"y"
+            }
+        );
+    }
+
+    /// A new writer keeps the output cursor but must never send uncertain input.
+    #[test]
+    fn fresh_connection_keeps_scrollback_cursor_without_resending_input() {
+        let client = TerminalClient::new();
+        client.select(SHELL.into()).unwrap();
+        client.connect().unwrap();
+        welcome(&client, 1);
+        receive(
+            &client,
+            1,
+            &Frame::Output {
+                out_seq: 0,
+                bytes: b"hello",
+            },
+        );
+        fence(&client, 5);
+        client.input(b"xy".to_vec()).unwrap();
+        client.connect().unwrap();
+        let next = welcome(&client, 2);
+        assert!(
+            next.events
+                .iter()
+                .any(|e| matches!(e, TerminalEvent::InputUnconfirmed))
+        );
+        assert!(matches!(
+            decode_muxed_frame(&next.messages[1]).unwrap().frame,
+            Frame::AttachTerm {
+                last_out_seq: 5,
+                last_in_seq: 0,
+                ..
+            }
+        ));
+        assert!(fence(&client, 5).messages.is_empty());
+    }
+}
