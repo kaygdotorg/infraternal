@@ -1513,9 +1513,15 @@ impl VaultUnlockSession {
         pending.confirm_match_words(confirmed_words)
     }
 
-    /// Cancels or handles denial of a waiting approval or QR request, staying locked.
+    /// Cancels or handles denial of a waiting approval or QR request, staying
+    /// locked. A session that waits for nothing is left as it is.
     pub fn cancel_or_deny_approval(&mut self) {
-        self.state = VaultSessionState::LockedNoPrf;
+        if matches!(
+            self.state,
+            VaultSessionState::WaitingForApproval(_) | VaultSessionState::WaitingForQr(_)
+        ) {
+            self.state = VaultSessionState::LockedNoPrf;
+        }
     }
 
     /// Completes an in-flight approval after explicit user match-word confirmation,

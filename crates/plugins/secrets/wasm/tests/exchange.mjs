@@ -115,6 +115,19 @@ function approved() {
     expect(laptop.lockState() === "no-passkey-key", "a changed answer leaves it locked");
 }
 {
+    const fresh = new Session(ACCOUNT, "laptop");
+    fresh.cancel();
+    expect(fresh.lockState() === "awaiting-passkey", "cancel changes nothing when nothing waits");
+    fresh.free();
+}
+for (const reply of ["acceptQrRecord", "finishQrUnlock"]) {
+    const { laptop, answer } = approved();
+    refused(() => laptop[reply]("not json", now()), `a malformed ${reply}`);
+    expect(laptop.lockState() === "no-passkey-key", `a malformed ${reply} ends the request`);
+    refused(() => laptop.finishQrUnlock(JSON.stringify(answer), now()), "an answer after the request ended");
+    laptop.free();
+}
+{
     const { code, record } = approved();
     const stranger = new Session(ACCOUNT, "tablet");
     refused(() => stranger.scanQr(code, "https://other.example"), "a code of another server");

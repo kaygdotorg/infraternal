@@ -113,11 +113,9 @@ impl Session {
         });
     }
 
-    /// Ends a waiting request, or drops a scanned code.
+    /// Ends a waiting request, or drops a scanned code. Nothing else changes.
     pub fn cancel(&mut self) {
-        if self.inner.lock_state() != VaultLockState::Unlocked {
-            self.inner.cancel_or_deny_approval();
-        }
+        self.inner.cancel_or_deny_approval();
         self.scan = None;
         self.review = None;
     }
@@ -167,20 +165,21 @@ impl Session {
     /// Takes the server's record of the waiting request.
     ///
     /// # Errors
-    /// Fails, ending the request, if the record is not this request.
+    /// Fails, ending the request, if the record is malformed or not this request.
     #[wasm_bindgen(js_name = acceptQrRecord)]
     pub fn accept_qr_record(&mut self, record: &str) -> Result<(), JsError> {
-        let record: QrRequest = message(record)?;
+        let record: QrRequest = self.ending_the_request(record)?;
         self.inner.accept_qr_record(&record).map_err(JsError::from)
     }
 
     /// Unlocks with the server's answer.
     ///
     /// # Errors
-    /// Fails, staying locked, if the answer does not open.
+    /// Fails, staying locked and ending the request, if the answer is malformed or
+    /// does not open.
     #[wasm_bindgen(js_name = finishQrUnlock)]
     pub fn finish_qr_unlock(&mut self, answer: &str, now: u32) -> Result<(), JsError> {
-        let answer: QrAnswer = message(answer)?;
+        let answer: QrAnswer = self.ending_the_request(answer)?;
         scrubbed(|| self.inner.finish_qr_unlock(&answer, i64::from(now))).map_err(JsError::from)
     }
 
@@ -238,6 +237,14 @@ impl Session {
         let approval = scrubbed(|| self.inner.approve_qr_unlock(review, i64::from(now)))
             .map_err(JsError::from)?;
         text(&approval)
+    }
+}
+
+impl Session {
+    /// Reads the server's reply to this device's request. A reply that cannot be
+    /// read ends the request, as one wrong reply does.
+    fn ending_the_request<T: DeserializeOwned>(&mut self, json: &str) -> Result<T, JsError> {
+        message(json).inspect_err(|_| self.inner.cancel_or_deny_approval())
     }
 }
 

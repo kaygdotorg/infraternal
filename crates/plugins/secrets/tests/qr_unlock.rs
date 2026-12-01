@@ -827,3 +827,15 @@ fn a_time_before_the_start_opens_nothing() {
         }
     }
 }
+
+/// Cancelling ends only a waiting request: a session waiting for nothing keeps
+/// its state, unlocked or locked.
+#[test]
+fn cancel_changes_nothing_when_no_request_waits() {
+    let mut fresh = VaultUnlockSession::new(ACCOUNT, LAPTOP).unwrap();
+    fresh.cancel_or_deny_approval();
+    assert_eq!(fresh.lock_state(), VaultLockState::LockedAwaitingPasskey);
+    let mut open = unlocked(PHONE);
+    open.cancel_or_deny_approval();
+    assert_eq!(open.lock_state(), VaultLockState::Unlocked);
+}
