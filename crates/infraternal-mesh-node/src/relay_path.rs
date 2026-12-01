@@ -71,6 +71,7 @@ use super::relay_socket::ShimSocket;
 use crate::{
     dataplane,
     direct_probe::{self, Answer, DirectProbes},
+    pair_path::{PairDirectState, ProofOutcome, ProofToken},
     relay_list::RelayEntry,
 };
 use bytes::{BufMut, BytesMut};
@@ -465,9 +466,10 @@ struct Peer {
     handshake_starter: Arc<dyn Fn() + Send + Sync>,
     /// Updates this peer's route from the live relay MTU, or re-derives its direct-path budget.
     route_mtu_updater: RouteMtuUpdater,
-    /// Moves the engine's endpoint for this peer back to its direct endpoint, keeping the
-    /// session; `None` when the pair has no direct endpoint.
-    use_direct: Option<Arc<dyn Fn() -> io::Result<()> + Send + Sync>>,
+    /// For each direct address of the peer, what moves the engine's endpoint there, keeping
+    /// the session; empty when the pair has no direct address. Replaced when the peer's
+    /// addresses change (see [`RelayPaths::redirect`]).
+    use_direct: Mutex<Vec<(SocketAddr, UseDirect)>>,
     /// Reinstalls the configured peer after these relay paths stop, including an endpoint-less
     /// peer whose last endpoint was the loopback shim.
     restore: Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
@@ -555,25 +557,12 @@ struct PeerState {
     /// Whether the first measured choice was made since the pair last had nothing measured
     /// (see [`PeerState::first_measured`]).
     decided: bool,
-    /// The pair's direct path, when its peer's direct endpoint is known.
-    direct: Option<DirectPath>,
+    /// Direct-path state owned by [`PairDirectState`], or `None` when the pair has no
+    /// direct addresses.
+    direct: Option<PairDirectState>,
     /// Whether a pair on the direct path asked its relays for standby links (see
     /// [`consider_relays`]). Until then it requests none.
     want_relay: bool,
-}
-
-/// The direct path of one pair: the endpoint probed from the `WireGuard` port and what the
-/// probes showed.
-struct DirectPath {
-    /// The peer's direct endpoint, as the engine would send to it.
-    endpoint: SocketAddr,
-    /// Round trips of probes sent to `endpoint`, lost ones included once the peer has answered.
-    samples: Samples,
-    /// Whether the peer ever answered a probe. A peer that never did (an older node, or a
-    /// path that never opened) is not judged slow: it has no samples at all.
-    answered: bool,
-    /// Whether the direct path carries the pair now (the relay links, if any, are standby).
-    on: bool,
 }
 
 impl PeerState {
@@ -599,34 +588,102 @@ impl PeerState {
     /// The same state for a pair with a known direct endpoint. `on` says whether the direct
     /// path carries the pair now (a pair that has not been relayed) or a relay does.
     fn with_direct(mut self, endpoint: SocketAddr, on: bool) -> Self {
-        self.direct = Some(DirectPath {
-            endpoint,
-            samples: Samples::default(),
-            answered: false,
-            on,
-        });
+        self.direct = Some(PairDirectState::new(endpoint, on));
         if on {
             self.selector.start(Some(Path::Direct));
         }
         self
     }
 
+    /// Set the peer's other direct candidate addresses.
+    fn with_candidates(mut self, others: Vec<SocketAddr>) -> Self {
+        if let Some(direct) = self.direct.as_mut() {
+            direct.set_candidates(others);
+        }
+        self
+    }
+
     /// Whether the direct path carries the pair.
     fn on_direct(&self) -> bool {
-        self.direct.as_ref().is_some_and(|direct| direct.on)
+        self.direct.as_ref().is_some_and(PairDirectState::on_direct)
+    }
+
+    /// The direct addresses one probe round should ping at `now`.
+    fn probe_targets(&self, now: Duration) -> Vec<SocketAddr> {
+        self.direct
+            .as_ref()
+            .map(|direct| direct.probe_targets(now))
+            .unwrap_or_default()
+    }
+
+    /// Whether a probe answer from canonical address `from` belongs to this pair's direct
+    /// path at `now`, adopting another candidate when the active endpoint has been silent
+    /// or is backed off.
+    fn heard_from(&mut self, now: Duration, from: SocketAddr, lost: bool) -> bool {
+        self.direct
+            .as_mut()
+            .is_some_and(|direct| direct.heard_from(now, from, lost))
     }
 
     /// Record one direct probe result at `now`. A loss counts only once the peer has answered
-    /// before, so a peer without a responder is never judged slow (see [`DirectPath::answered`]).
+    /// before, so a peer without a responder is never judged slow.
     fn record_direct(&mut self, now: Duration, rtt: Duration, lost: bool) {
-        let Some(direct) = self.direct.as_mut() else {
-            return;
-        };
-        if lost && !direct.answered {
-            return;
+        if let Some(direct) = self.direct.as_mut() {
+            direct.record_sample(now, rtt, lost);
         }
-        direct.answered |= !lost;
-        direct.samples.record(now, rtt);
+    }
+
+    /// Leave the direct path and reset the path selector so `settle` moves the pair onto a
+    /// relay. Returns `true` when the pair was on direct.
+    fn leave_direct(&mut self) -> bool {
+        let Some(direct) = self.direct.as_mut() else {
+            return false;
+        };
+        if !direct.leave_direct() {
+            return false;
+        }
+        self.selector.start(None);
+        self.decided = false;
+        true
+    }
+
+    /// Apply a completed direct-move handshake proof to this pair's direct state.
+    fn finish_direct_proof(
+        &mut self,
+        token: ProofToken,
+        succeeded: bool,
+        now: Duration,
+    ) -> ProofOutcome {
+        let Some(direct) = self.direct.as_mut() else {
+            return ProofOutcome::Stale;
+        };
+        let outcome = direct.finish_proof(token, succeeded, now);
+        if matches!(outcome, ProofOutcome::Rejected { left_direct: true }) {
+            self.selector.start(None);
+            self.decided = false;
+        }
+        outcome
+    }
+
+    /// Replace the peer's direct addresses without restarting its relay. Returns `true`
+    /// if the pair left the direct path and needs `settle`.
+    fn readdress(&mut self, addresses: &[SocketAddr]) -> bool {
+        let Some((first, others)) = addresses.split_first() else {
+            return false;
+        };
+        if let Some(direct) = self.direct.as_mut() {
+            let left = direct.readdress(addresses);
+            if left {
+                self.selector.start(None);
+                self.decided = false;
+            }
+            left
+        } else {
+            let mut direct = PairDirectState::new(*first, false);
+            direct.set_candidates(others.to_vec());
+            self.direct = Some(direct);
+            false
+        }
     }
 
     /// How long until the pair's next probe round: one [`PROBE_INTERVAL`] while a decision is
@@ -636,7 +693,7 @@ impl PeerState {
     fn round_interval(&self, now: Duration) -> Duration {
         // A peer that has never answered costs one ping per steady interval, not per second: it
         // may be an older node, or a path that has not opened. The first answer speeds it up.
-        let Some(direct) = self.direct.as_ref().filter(|direct| direct.answered) else {
+        let Some(direct) = self.direct.as_ref().filter(|direct| direct.answered()) else {
             return STEADY_INTERVAL;
         };
         let linked = self
@@ -645,12 +702,12 @@ impl PeerState {
             .zip(&self.rtt)
             .filter(|(link, _)| link.is_some())
             .map(|(_, samples)| samples);
-        let settled = std::iter::once(&direct.samples)
+        let settled = std::iter::once(direct.samples())
             .chain(linked)
             .all(|samples| samples.sustained(now));
-        let steady = direct.samples.median().is_some_and(|median| {
+        let steady = direct.samples().median().is_some_and(|median| {
             direct
-                .samples
+                .samples()
                 .newest()
                 .is_some_and(|newest| newest.abs_diff(median) <= band(median))
         });
@@ -863,11 +920,11 @@ impl PeerState {
         let direct_wins = self
             .direct
             .as_ref()
-            .filter(|direct| direct.answered)
+            .filter(|direct| direct.can_choose(now))
             .is_some_and(|direct| {
                 beats(
                     Path::Direct,
-                    &direct.samples,
+                    direct.samples(),
                     Path::Relay(standby),
                     &self.rtt[standby],
                     now,
@@ -910,8 +967,8 @@ impl PeerState {
             direct,
             ..
         } = self;
-        if let Some(direct) = direct.as_ref().filter(|direct| direct.answered) {
-            candidates.push((Path::Direct, &direct.samples));
+        if let Some(direct) = direct.as_ref().filter(|direct| direct.can_choose(now)) {
+            candidates.push((Path::Direct, direct.samples()));
         }
         match selector.choose(now, candidates) {
             Some(Path::Relay(index)) => {
@@ -924,7 +981,7 @@ impl PeerState {
                 self.failed_quic = None;
                 *active = Some((index, id));
                 if let Some(direct) = direct.as_mut() {
-                    direct.on = false;
+                    let _ = direct.leave_direct();
                 }
                 true
             }
@@ -933,7 +990,7 @@ impl PeerState {
                 self.failed_quic = None;
                 *active = None;
                 if let Some(direct) = direct.as_mut() {
-                    direct.on = true;
+                    let _ = direct.enter_direct();
                 }
                 true
             }
@@ -1071,12 +1128,81 @@ pub struct RelayPaths {
     stopped: AtomicBool,
 }
 
+/// Moves the engine's endpoint for one peer to one of its direct addresses, and returns
+/// the proof of the move where the data plane can give one.
+type UseDirect = Arc<dyn Fn() -> io::Result<Option<DirectProof>> + Send + Sync>;
+
 /// Waits, blocking, for the handshake started over a new direct path; `false` when none
 /// completed within [`crate::pair_path::DIRECT_PROOF_WAIT`].
 pub type DirectProof = Box<dyn FnOnce() -> bool + Send>;
 
 /// Moves a peer to the direct address it was made for and starts a handshake there.
 pub type DirectMove = Arc<dyn Fn() -> io::Result<DirectProof> + Send + Sync>;
+
+/// The local address the operating system picks for packets to `target`, found by
+/// connecting a UDP socket, which sends nothing.
+#[must_use]
+pub fn source_toward(target: SocketAddr) -> Option<IpAddr> {
+    let local: SocketAddr = if target.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let socket = std::net::UdpSocket::bind(local).ok()?;
+    socket.connect(target).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// Whether packets to `address` would come back to this node's own engine, which listens
+/// on `port`: a peer may list an address this node has too, as two private networks often
+/// do (#580). Connecting a socket to one of its own addresses sends from that address.
+fn is_own_address(address: SocketAddr, port: u16) -> bool {
+    address.port() == port && source_toward(address) == Some(address.ip())
+}
+
+/// Every address `kernel`'s peer may answer at directly, its configured endpoint first,
+/// then its other candidates, each with what moves the engine there. All are probed
+/// while a relay carries the pair, so a direct path that works only through a candidate,
+/// such as a LAN address, is found again. A data plane with a direct move proves it
+/// with a handshake; otherwise moving back to the configured endpoint restores the peer,
+/// and moving to a candidate starts a handshake there.
+fn direct_moves(
+    endpoint_updater: &mut impl EndpointUpdater,
+    kernel: &dataplane::Peer,
+    restore: &Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
+) -> io::Result<(Vec<SocketAddr>, Vec<(SocketAddr, UseDirect)>)> {
+    let mut addresses = Vec::new();
+    for address in kernel
+        .endpoint
+        .into_iter()
+        .chain(kernel.candidates.iter().copied())
+    {
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    let mut use_direct = Vec::with_capacity(addresses.len());
+    for &address in &addresses {
+        let there = dataplane::Peer {
+            endpoint: Some(address),
+            ..kernel.clone()
+        };
+        let move_there: UseDirect = if let Some(moved) = endpoint_updater.direct_move(&there)? {
+            Arc::new(move || moved().map(Some))
+        } else if Some(address) == kernel.endpoint {
+            let restore = restore.clone();
+            Arc::new(move || restore().map(|()| None))
+        } else {
+            let start = endpoint_updater.handshake_starter(&there)?;
+            Arc::new(move || {
+                start();
+                Ok(None)
+            })
+        };
+        use_direct.push((address, move_there));
+    }
+    Ok((addresses, use_direct))
+}
 
 /// The selected data plane's relay callbacks for one configured peer (see `settle`).
 pub trait EndpointUpdater {
@@ -1349,17 +1475,31 @@ impl RelayPaths {
             .collect::<Option<Vec<_>>>()
             .ok_or(io::ErrorKind::InvalidInput)?;
         let existing = { read(&self.shared.peers).get(&peer).cloned() };
+        let mut expected_addresses = Vec::new();
+        for address in kernel
+            .endpoint
+            .into_iter()
+            .chain(kernel.candidates.iter().copied())
+        {
+            if !expected_addresses.contains(&address) {
+                expected_addresses.push(address);
+            }
+        }
         if let Some(existing) = existing {
-            let (existing_endpoint, on_direct) = {
+            let (existing_addresses, on_direct) = {
                 let state = lock(&existing.state);
                 (
-                    state.direct.as_ref().map(|direct| direct.endpoint),
+                    state
+                        .direct
+                        .as_ref()
+                        .map(PairDirectState::all_addresses)
+                        .unwrap_or_default(),
                     state.on_direct(),
                 )
             };
             if existing.key == key
                 && existing.tokens == tokens
-                && existing_endpoint == kernel.endpoint
+                && existing_addresses == expected_addresses
                 && on_direct == standby
             {
                 return existing.socket.local_addr();
@@ -1379,13 +1519,14 @@ impl RelayPaths {
         let handshake_starter = endpoint_updater.handshake_starter(&relayed_peer)?;
         let route_mtu_updater = endpoint_updater.route_mtu_updater(kernel);
         let restore = endpoint_updater.restorer(kernel)?;
-        // Moving back to the direct path restores the peer's own endpoint and clears relay state.
-        let use_direct = kernel.endpoint.map(|_| restore.clone());
+        let (addresses, use_direct) = direct_moves(endpoint_updater, kernel, &restore)?;
         let relays = self.shared.relays.len();
         let mut state = PeerState::new(relays);
         state.standby_for = self.shared.standby_for.clone();
-        if let Some(endpoint) = kernel.endpoint {
-            state = state.with_direct(endpoint, standby);
+        if let Some((&first, others)) = addresses.split_first() {
+            state = state
+                .with_direct(first, standby)
+                .with_candidates(others.to_vec());
         }
         let shim = Arc::new(Peer {
             host: peer,
@@ -1394,7 +1535,7 @@ impl RelayPaths {
             prepare_handshake,
             handshake_starter,
             route_mtu_updater,
-            use_direct,
+            use_direct: Mutex::new(use_direct),
             restore,
             socket,
             starting: std::sync::atomic::AtomicBool::new(false),
@@ -1458,7 +1599,63 @@ impl RelayPaths {
         let shim = read(&self.shared.peers).get(&peer).cloned()?;
         let state = lock(&shim.state);
         let direct = state.direct.as_ref()?;
-        Some((direct.samples.median()?, direct.on))
+        Some((direct.samples().median()?, direct.on_direct()))
+    }
+
+    /// Update the direct addresses probed for `peer` without restarting its relay links
+    /// (#580, J1481 finding 10). A pair currently on direct stays there while its active
+    /// endpoint is still listed; otherwise it leaves direct and probes the new addresses.
+    /// # Errors
+    /// Reports a stopped or unavailable data plane when building direct-move callbacks.
+    pub async fn redirect(
+        &self,
+        endpoint_updater: &mut impl EndpointUpdater,
+        peer: HostId,
+        kernel: &dataplane::Peer,
+    ) -> io::Result<()> {
+        let _serial = self.add_peer_lock.lock().await;
+        let Some(shim) = read(&self.shared.peers).get(&peer).cloned() else {
+            return Ok(());
+        };
+        let (addresses, use_direct) = direct_moves(endpoint_updater, kernel, &shim.restore)?;
+        *lock(&shim.use_direct) = use_direct;
+        let left_direct = lock(&shim.state).readdress(&addresses);
+        shim.next_round_ms.store(0, Ordering::Relaxed);
+        if let Some(probes) = self.shared.probes.get() {
+            probes.want_round_in(Duration::ZERO);
+        }
+        if left_direct {
+            settle(&self.shared, &shim).await;
+        }
+        Ok(())
+    }
+
+    /// Move `peer` off its direct path onto a relay without waiting for direct probes to
+    /// time out, advancing the proof epoch so any in-flight proof is ignored (#580).
+    pub async fn leave_direct(&self, peer: HostId) {
+        let Some(shim) = read(&self.shared.peers).get(&peer).cloned() else {
+            return;
+        };
+        let left = lock(&shim.state).leave_direct();
+        if left {
+            settle(&self.shared, &shim).await;
+        }
+    }
+
+    /// Handle a host network change or wake (#580, J1487-1): advance every pair's direct
+    /// proof epoch so in-flight proofs from the old network are ignored, and clear
+    /// direct-address back-offs so every direct address is probed again on the new network.
+    pub fn network_changed(&self, _woke: bool) {
+        let peers: Vec<Arc<Peer>> = read(&self.shared.peers).values().cloned().collect();
+        for peer in &peers {
+            if let Some(direct) = lock(&peer.state).direct.as_mut() {
+                direct.network_changed();
+            }
+            peer.next_round_ms.store(0, Ordering::Relaxed);
+        }
+        if let Some(probes) = self.shared.probes.get() {
+            probes.want_round_in(Duration::ZERO);
+        }
     }
 
     /// Stop relaying `peer`: withdraw its requests and close its shim socket.
@@ -1670,7 +1867,7 @@ impl RelayPaths {
                     let mut state = lock(&peer.state);
                     state.active = None;
                     if let Some(direct) = state.direct.as_mut() {
-                        direct.on = true;
+                        let _ = direct.enter_direct();
                     }
                     advance_generation(&peer);
                     *lock(&peer.route_mtu_generation)
@@ -1984,15 +2181,18 @@ fn probe_round(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         if moved {
             advance_generation(peer);
         }
-        let direct_ping = state.direct.as_ref().map(|direct| direct.endpoint);
-        (probes, direct_ping, moved)
+        let mut targets = state.probe_targets(now);
+        targets.retain(|target| !is_own_address(*target, shared.wg_port));
+        (probes, targets, moved)
     };
-    if let (Some(endpoint), Some(direct_probes)) = (direct_ping, shared.probes.get()) {
-        let direct_probes = direct_probes.clone();
-        tokio::spawn(async move {
-            // A refused send is a lost sample in due course; nothing to do here.
-            let _ = direct_probes.ping(endpoint).await;
-        });
+    if let Some(direct_probes) = shared.probes.get() {
+        for endpoint in direct_ping {
+            let direct_probes = direct_probes.clone();
+            tokio::spawn(async move {
+                // A refused send is a lost sample in due course; nothing to do here.
+                let _ = direct_probes.ping(endpoint).await;
+            });
+        }
     }
     for (index, id, token, fast) in probes {
         let sent = live(shared, index).is_some_and(|live| {
@@ -2196,11 +2396,7 @@ fn apply_direct(shared: &Arc<Shared>, answer: &Answer) {
     for peer in peers {
         let moved = {
             let mut state = lock(&peer.state);
-            let ours = state
-                .direct
-                .as_ref()
-                .is_some_and(|direct| direct_probe::canonical(direct.endpoint) == answer.endpoint);
-            if !ours {
+            if !state.heard_from(now, answer.endpoint, answer.lost) {
                 continue;
             }
             state.record_direct(now, answer.rtt, answer.lost);
@@ -2244,7 +2440,7 @@ fn consider_relays(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         let Some(newest) = state
             .direct
             .as_ref()
-            .and_then(|direct| direct.samples.newest())
+            .and_then(|direct| direct.samples().newest())
         else {
             return;
         };
@@ -2361,12 +2557,15 @@ async fn settle(shared: &Arc<Shared>, peer: &Arc<Peer>) {
 /// prepares only if the pair had no published link.
 async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
     let _turn = peer.publishing.lock().await;
-    let (active, route_mtu_generation, on_direct) = {
+    let (active, route_mtu_generation, proof_token) = {
         let state = lock(&peer.state);
         (
             state.active,
             *lock(&peer.route_mtu_generation),
-            state.on_direct(),
+            state
+                .direct
+                .as_ref()
+                .and_then(PairDirectState::current_proof_token),
         )
     };
     let installed = active.and_then(|(index, id)| live(shared, index).map(|live| (live, id)));
@@ -2423,14 +2622,23 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
             if !update_peer_route_mtu(peer, route_mtu_generation, None).await {
                 tracing::warn!("Could not refresh peer route for direct-path fallback");
             }
-            // A pair the rule moved to the direct path sends to the peer's own endpoint again
-            // (the session is kept: only the endpoint moves).
-            if on_direct && let Some(use_direct) = peer.use_direct.clone() {
-                let moved = tokio::task::spawn_blocking(move || use_direct())
-                    .await
-                    .is_ok_and(|result| result.is_ok());
-                if !moved {
-                    tracing::warn!("Could not move the engine endpoint back to the direct path");
+            // A pair the rule moved to the direct path sends to the chosen direct address
+            // again and proves the move with a handshake where the data plane supports it.
+            if let Some(token) = proof_token {
+                let use_direct = lock(&peer.use_direct)
+                    .iter()
+                    .find(|(address, _)| *address == token.address)
+                    .map(|(_, use_direct)| use_direct.clone());
+                if let Some(use_direct) = use_direct {
+                    match tokio::task::spawn_blocking(move || use_direct()).await {
+                        Ok(Ok(Some(proof))) => await_proof(shared, peer, token, proof),
+                        Ok(Ok(None)) => {}
+                        _ => {
+                            tracing::warn!(
+                                "Could not move the engine endpoint back to the direct path"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2465,6 +2673,22 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
             relay: active.map(|(index, _)| index),
         },
     );
+}
+
+/// Wait for the handshake over the direct path `peer` just moved to, and apply its
+/// outcome through [`PairDirectState::finish_proof`] (#580, J1487-1). A stale proof
+/// (older than a network change, return to relay, or newer move) is ignored; a failed
+/// current proof backs off the address and settles the pair back onto a relay.
+fn await_proof(shared: &Arc<Shared>, peer: &Arc<Peer>, token: ProofToken, proof: DirectProof) {
+    let (shared, peer) = (shared.clone(), peer.clone());
+    tokio::spawn(async move {
+        let succeeded = tokio::task::spawn_blocking(proof).await.unwrap_or(false);
+        let outcome = lock(&peer.state).finish_direct_proof(token, succeeded, shared.now());
+        if matches!(outcome, ProofOutcome::Rejected { left_direct: true }) {
+            tracing::warn!("A direct path answered probes but no handshake; back to the relay");
+            settle(&shared, &peer).await;
+        }
+    });
 }
 
 /// Install one peer's newly derived direct or relayed route budget on a blocking netlink worker.
@@ -3697,7 +3921,7 @@ mod review_j375_tests {
             prepare_handshake: Arc::new(|| Ok(())),
             handshake_starter: Arc::new(|| {}),
             route_mtu_updater: callback,
-            use_direct: None,
+            use_direct: Mutex::new(Vec::new()),
             restore: Arc::new(|| Ok(())),
             socket: ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap(),
             starting: AtomicBool::new(false),
@@ -3904,8 +4128,11 @@ mod relay_identity_refresh_tests {
         let shim = read(&paths.shared.peers).get(&host).cloned().unwrap();
 
         // Calling use_direct must invoke restorer, never handshake_preparer.
-        let use_direct = shim.use_direct.as_ref().expect("direct endpoint present");
-        use_direct().unwrap();
+        let use_direct = lock(&shim.use_direct)
+            .first()
+            .map(|(_, use_direct)| use_direct.clone())
+            .expect("direct endpoint present");
+        let _ = use_direct().unwrap();
         assert_eq!(restorer_calls.load(Ordering::SeqCst), 1);
         assert_eq!(preparer_calls.load(Ordering::SeqCst), 0);
 

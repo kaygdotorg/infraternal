@@ -548,12 +548,35 @@ impl RelayManager {
                 let paths = paths.clone();
                 self.spawn(async move { paths.release(label(node)).await });
             }
+            for (node, peer) in changes.redirected {
+                let (paths, owner) = (paths.clone(), self.owner.clone());
+                // On the relay runtime, as the caller still holds the node's lock.
+                self.spawn(async move {
+                    let mut updater = OwnerUpdater(owner);
+                    if let Err(error) = paths.redirect(&mut updater, label(node), &peer).await {
+                        tracing::warn!(peer = node.0, %error, "relay: could not take new addresses");
+                    }
+                });
+            }
         }
         if !relays_listed {
             return;
         }
         for (node, generation) in changes.due {
             self.deadline(node, generation, GRACE);
+        }
+    }
+
+    /// Tell the running relay paths that the host network changed or woke (#580, Slice D).
+    /// Clears direct-address back-offs and invalidates in-flight direct handshake proofs.
+    #[allow(dead_code)] // Called by Slice B's host network-change events once merged.
+    pub(super) fn network_changed(&self, woke: bool) {
+        if let Some(paths) = lock(&self.state)
+            .paths
+            .as_ref()
+            .map(|paths| paths.running.clone())
+        {
+            paths.network_changed(woke);
         }
     }
 
