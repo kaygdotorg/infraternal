@@ -976,7 +976,10 @@ impl Node {
         requested_engine: Option<EngineKind>,
         engine_source: EngineSource,
     ) -> io::Result<Self> {
-        let (store, state) = crate::node_state::Store::open(path)?;
+        let (store, mut state) = crate::node_state::Store::open(path)?;
+        if let Some(config) = state.config.as_mut() {
+            crate::subnet_routes::keep_advertised_served(config, Some(&store));
+        }
         let engine_kind = requested_engine.unwrap_or_default();
         // A rootless installation without mesh ownership has nothing to restore.
         // Reading peers/status must not probe the host firewall or implicitly start
@@ -3380,7 +3383,9 @@ impl Node {
         }
         let pending = self.pending.take().ok_or(io::ErrorKind::InvalidData)?;
         let full_snapshot = pending.from_version.is_none();
-        let config = pending.config;
+        let mut config = pending.config;
+        // Only advertised networks are served (#724).
+        crate::subnet_routes::keep_advertised_served(&mut config, self.store.as_ref());
         let authority_changed = self
             .config
             .as_ref()
@@ -3469,6 +3474,10 @@ impl Node {
             {
                 self.save(Some(&config), true)?;
                 self.config = Some(config);
+                return Ok(true);
+            }
+            // A repeat that now filters differently (#724).
+            if crate::subnet_routes::replays_filtered(self.config.as_ref(), &config) {
                 return Ok(true);
             }
             return self.upgrade_legacy_binding(config);

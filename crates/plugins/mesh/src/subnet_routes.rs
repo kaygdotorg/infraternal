@@ -11,7 +11,9 @@
 //!   may start. A network that overlaps a route this machine already has (it sits on that LAN, or
 //!   reaches it another way) is *not* installed: taking it over would cut the machine off from its
 //!   own network. `mesh routes` says so instead.
-//! - **Router.** For the networks it serves (`PeerNetworks::served`), it forwards only while the
+//! - **Router.** It serves only networks that this machine advertises itself ([`keep_advertised_served`]):
+//!   any other served network in a snapshot is dropped before it takes effect (#724). For the
+//!   networks it serves (`PeerNetworks::served`), it forwards only while the
 //!   kernel guard holds the forward and masquerade rules ([`crate::firewall::Firewall::forwards_served`])
 //!   and IPv4 forwarding is on. If forwarding was off, the node turns it on and records that it did
 //!   (`mesh-ip-forward.json`), so it turns it off again when it stops serving, goes down, or finds
@@ -351,6 +353,112 @@ pub(crate) fn split_by_underlay(
     (routable, left_out)
 }
 
+/// Keep in `config` only the served networks that `store` records as advertised by this
+/// machine (#724). Without a store, or when its list cannot be read, it serves none. The list
+/// is read only when the snapshot asks this machine to serve something, so ordinary nodes pay
+/// one pass over their peers. A snapshot from before this rule, or from before a withdrawal,
+/// goes through here too, so a restart cannot bring such forwarding back.
+#[cfg(target_os = "linux")]
+pub(crate) fn keep_advertised_served(
+    config: &mut crate::dataplane::Config,
+    store: Option<&crate::node_state::Store>,
+) {
+    if config
+        .peers
+        .values()
+        .all(|policy| policy.networks.served.is_empty())
+    {
+        return;
+    }
+    let advertised = match store.map(crate::node_state::Store::advertised_routes) {
+        Some(Ok(advertised)) => advertised,
+        Some(Err(error)) => {
+            tracing::warn!("mesh advertised networks could not be read; serving none: {error}");
+            BTreeSet::new()
+        }
+        None => BTreeSet::new(),
+    };
+    let dropped = keep_advertised(config, &advertised);
+    if !dropped.is_empty() {
+        tracing::warn!(
+            networks = dropped.len(),
+            "mesh snapshot asks this machine to route networks it does not advertise; ignored"
+        );
+    }
+}
+
+/// Whether `replay`, a repeat of the revision already `accepted`, differs from it only because
+/// the advertised list changed since, so it now filters differently (#724). The node keeps the
+/// accepted view: the coordinator answers a changed list with a new revision.
+#[cfg(target_os = "linux")]
+pub(crate) fn replays_filtered(
+    accepted: Option<&crate::dataplane::Config>,
+    replay: &crate::dataplane::Config,
+) -> bool {
+    accepted.is_some_and(|accepted| same_apart_from_served(accepted, replay))
+}
+
+/// Drop from `config` every served network that this machine does not advertise itself, and
+/// return what was dropped (#724, D197 M3).
+///
+/// A machine routes into its own LAN only for networks a person typed on it
+/// (`mesh routes advertise`). The coordinator approves from that list, so a served network
+/// outside it is a coordinator fault, and forwarding for it would open a network nobody here
+/// offered. The match is exact: neither a wider nor a narrower network stands in.
+#[cfg(target_os = "linux")]
+pub(crate) fn keep_advertised(
+    config: &mut crate::dataplane::Config,
+    advertised: &BTreeSet<Network>,
+) -> BTreeSet<Network> {
+    let mut dropped = BTreeSet::new();
+    for policy in config.peers.values_mut() {
+        policy.networks.served.retain(|served| {
+            let kept = advertised.contains(&served.network);
+            if !kept {
+                dropped.insert(served.network);
+            }
+            kept
+        });
+    }
+    dropped
+}
+
+/// Whether `next` is `old` with nothing changed but some served networks removed. The mesh
+/// store lets one revision be saved again in this narrower form, which grants nothing new.
+#[cfg(target_os = "linux")]
+pub(crate) fn only_stops_serving(
+    old: &crate::dataplane::Config,
+    next: &crate::dataplane::Config,
+) -> bool {
+    same_apart_from_served(old, next)
+        && next.peers.iter().all(|(node, policy)| {
+            old.peers.get(node).is_some_and(|before| {
+                policy
+                    .networks
+                    .served
+                    .iter()
+                    .all(|served| before.networks.served.contains(served))
+            })
+        })
+}
+
+/// Whether `left` and `right` differ at most in which networks this machine serves.
+#[cfg(target_os = "linux")]
+fn same_apart_from_served(
+    left: &crate::dataplane::Config,
+    right: &crate::dataplane::Config,
+) -> bool {
+    /// `config` with every served list emptied.
+    fn unserved(config: &crate::dataplane::Config) -> crate::dataplane::Config {
+        let mut config = config.clone();
+        for policy in config.peers.values_mut() {
+            policy.networks.served.clear();
+        }
+        config
+    }
+    unserved(left) == unserved(right)
+}
+
 /// The networks to route through router peers, and the networks to forward, from one snapshot.
 ///
 /// Only IPv4 networks with a non-empty grant count, the same set the packet filter compiles.
@@ -511,6 +619,57 @@ mod tests {
             #[cfg(feature = "mesh-dns")]
             peer_names: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// `config_with_peer`, asking this machine to serve `networks` for its one peer.
+    #[cfg(target_os = "linux")]
+    fn config_serving(networks: &[&str]) -> crate::dataplane::Config {
+        let mut config = config_with_peer(None, &[]);
+        for policy in config.peers.values_mut() {
+            policy.networks.served = networks
+                .iter()
+                .map(|network| crate::dataplane::ServedNetwork {
+                    network: network.parse().unwrap(),
+                    inbound: crate::policy::rules::TrafficPolicy::All,
+                    keep_source: false,
+                })
+                .collect();
+        }
+        config
+    }
+
+    /// A router serves only what it advertises: another network, a wider one and a narrower
+    /// one are all dropped (#724).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_served_network_outside_the_advertised_list_is_dropped() {
+        let advertised: BTreeSet<Network> = ["192.168.1.0/24".parse().unwrap()].into();
+        let mut config = config_serving(&[
+            "192.168.1.0/24",
+            "192.168.1.0/25",
+            "192.168.0.0/16",
+            "10.9.0.0/24",
+        ]);
+        let before = config.clone();
+        let dropped = keep_advertised(&mut config, &advertised);
+        assert_eq!(config, config_serving(&["192.168.1.0/24"]));
+        assert_eq!(dropped.len(), 3);
+        assert!(only_stops_serving(&before, &config));
+        assert!(
+            !only_stops_serving(&config, &before),
+            "adding is not narrowing"
+        );
+        assert!(same_apart_from_served(&before, &config));
+
+        let mut nothing = before.clone();
+        keep_advertised(&mut nothing, &BTreeSet::new());
+        assert_eq!(nothing, config_serving(&[]));
+
+        // Any other difference is not a narrowing.
+        let mut changed = config.clone();
+        changed.version += 1;
+        assert!(!only_stops_serving(&before, &changed));
+        assert!(!same_apart_from_served(&before, &changed));
     }
 
     /// A network holding a peer's endpoint, a walk candidate or a learned endpoint is left out
