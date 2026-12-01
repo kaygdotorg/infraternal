@@ -1,0 +1,318 @@
+//! Runs one credential proxy request after live program, vault and endpoint checks (D415).
+
+use crate::{
+    proxy_http::{Client, Outcome, ReviewedEndpoint},
+    proxy_policy::{Authority, Credential, Destination, Grant, MeshPeer, Refusal, RenewalKey},
+    proxy_vault::ProxyVault,
+};
+use bytes::Bytes;
+use http_body_util::Empty;
+use hyper::{Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::VecDeque,
+    fs::{File, OpenOptions},
+    io::{self, BufRead as _, BufReader, Write as _},
+    path::PathBuf,
+    sync::Mutex,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+/// Limit the size of one body accepted by this HTTP slice.
+const MAX_BODY: usize = 1024 * 1024;
+/// Default list size for the local audit command.
+const RECENT_USES: usize = 100;
+
+/// Input from the authenticated mesh HTTP listener.
+pub struct Use<'a> {
+    /// Peer and current role from trusted transport metadata.
+    pub caller: MeshPeer,
+    /// Short program credential presented over the authenticated channel.
+    pub credential: &'a Credential,
+    /// The requested method and endpoint, which must also be granted and reviewed.
+    pub destination: &'a Destination,
+    /// Only the body crosses to the reviewed HTTP service.
+    pub body: Bytes,
+}
+
+/// Fixed outcomes stored in the local audit log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UseResult {
+    /// The request was refused before outreach.
+    Refused,
+    /// Admission was committed to disk before the key was used.
+    Started,
+    /// Acknowledged by the reviewed service.
+    Acknowledged,
+    /// The local vault or the upstream failed, or the grant was cancelled.
+    Failed,
+}
+
+impl From<Outcome> for UseResult {
+    /// Keep the upstream's fixed result category, leaving all HTTP data at the sender.
+    fn from(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Acknowledged => Self::Acknowledged,
+            Outcome::UpstreamFailure => Self::Failed,
+        }
+    }
+}
+
+/// A local diagnostic record with no credential, request bytes or reply data.
+#[derive(Serialize, Deserialize)]
+pub struct AuditRow {
+    /// Joins the admission and result rows of one use.
+    pub request: [u8; 16],
+    /// The program named by the selected grant.
+    pub program: [u8; 16],
+    /// Authenticated requesting mesh node.
+    pub node: u64,
+    /// The key name approved in the app.
+    pub key_name: String,
+    /// Host name from the local review list, when the endpoint matched one.
+    pub host: Option<String>,
+    /// Recording time in UTC seconds.
+    pub time: i64,
+    /// Local result, independent of upstream status text and data.
+    pub result: UseResult,
+}
+
+/// Private append-only audit log held on the proxy node.
+struct Audit {
+    /// Reopened read-only to list rows without moving the writer.
+    path: PathBuf,
+    /// Serializes writes and hides an uncommitted tail from readers.
+    file: Mutex<File>,
+}
+
+impl Audit {
+    /// Open a new or previous log in the operator's private state directory.
+    fn open(path: PathBuf) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let mut options = OpenOptions::new();
+        options.append(true).create(true);
+        #[cfg(unix)]
+        options
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+        let file = options.open(&path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::other("proxy audit path is not a file"));
+        }
+        #[cfg(unix)]
+        if metadata.mode() & 0o077 != 0
+            || metadata.nlink() != 1
+            || metadata.uid() != nix::unistd::Uid::effective().as_raw()
+        {
+            return Err(io::Error::other("proxy audit file is not private"));
+        }
+        let directory = path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing audit directory"))?;
+        File::open(directory)?.sync_all()?;
+        Ok(Self {
+            path,
+            file: Mutex::new(file),
+        })
+    }
+
+    /// Flush admission before delivery so a crash still leaves evidence.
+    fn record(&self, row: &AuditRow) -> io::Result<()> {
+        let mut data = serde_json::to_vec(row)?;
+        data.push(b'\n');
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("proxy audit unavailable"))?;
+        let old_length = file.metadata()?.len();
+        if let Err(error) = file.write_all(&data).and_then(|()| file.sync_data()) {
+            file.set_len(old_length)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Read a bounded page of recent audit records.
+    fn recent(&self) -> io::Result<Vec<AuditRow>> {
+        let _file = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("proxy audit unavailable"))?;
+        let mut rows = VecDeque::with_capacity(RECENT_USES);
+        for line in BufReader::new(File::open(&self.path)?).lines() {
+            let line = line?;
+            if rows.len() == RECENT_USES {
+                rows.pop_front();
+            }
+            rows.push_back(serde_json::from_str(&line)?);
+        }
+        Ok(rows.into())
+    }
+}
+
+/// HTTP credential proxy running on the assigned node.
+pub struct CredentialProxy {
+    /// The current mesh node, supplied by the trusted local runtime.
+    node: u64,
+    /// Signs short program credentials for this process.
+    authority: Authority,
+    /// Private key store and key-specific destination policies.
+    vault: ProxyVault,
+    /// Locally reviewed HTTPS destinations, independent of the app's grants.
+    reviewed: Vec<ReviewedEndpoint>,
+    /// HTTP transport with public certificate verification.
+    client: Client,
+    /// Durable use records.
+    audit: Audit,
+}
+
+impl CredentialProxy {
+    /// Open a proxy using the node's private state and reviewed endpoint list.
+    ///
+    /// # Errors
+    /// Returns an I/O error if public TLS or the private audit log cannot open.
+    pub fn new(
+        node: u64,
+        vault: ProxyVault,
+        reviewed: Vec<ReviewedEndpoint>,
+        audit_path: PathBuf,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            node,
+            authority: Authority::new(),
+            vault,
+            reviewed,
+            client: Client::new().map_err(|_| io::Error::other("proxy TLS unavailable"))?,
+            audit: Audit::open(audit_path)?,
+        })
+    }
+
+    /// Renew a short program credential without prompting for a second passkey.
+    ///
+    /// # Errors
+    /// Refuses a wrong peer or program proof, closed grant, or unusable local clock.
+    pub fn renew(
+        &self,
+        grant: &Grant,
+        peer: MeshPeer,
+        proof: &RenewalKey,
+    ) -> Result<Credential, Refusal> {
+        self.check_grant(grant)?;
+        let credential = self.authority.renew(grant, peer, proof, now()?)?;
+        if *grant.revocations().borrow() {
+            return Err(Refusal::Revoked);
+        }
+        Ok(credential)
+    }
+
+    /// Deliver one allowed request, returning only a locally generated status.
+    pub async fn execute(&self, grant: &Grant, request: Use<'_>) -> Response<Empty<Bytes>> {
+        let Ok(time) = now() else {
+            return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let reviewed = self
+            .reviewed
+            .iter()
+            .find(|entry| &entry.destination == request.destination);
+        let mut audit = AuditRow {
+            request: rand::random(),
+            program: grant.program().uid,
+            node: request.caller.node,
+            key_name: grant.key_name().to_owned(),
+            host: reviewed.map(|entry| entry.host().to_owned()),
+            time,
+            result: UseResult::Refused,
+        };
+        let mut revoked = grant.revocations();
+        let key_name = self.check_grant(grant).and_then(|()| {
+            self.authority.authorize(
+                grant,
+                request.caller,
+                request.credential,
+                reviewed.map_or(&[], |entry| std::slice::from_ref(&entry.destination)),
+                request.destination,
+                time,
+            )
+        });
+        let (Some(endpoint), Ok(key_name)) = (reviewed, key_name) else {
+            return self.record(&audit, StatusCode::FORBIDDEN);
+        };
+        if request.body.len() > MAX_BODY {
+            return self.record(&audit, StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        audit.result = UseResult::Started;
+        if self.audit.record(&audit).is_err() {
+            return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let key = self
+            .vault
+            .for_destination(key_name, request.destination, time);
+        let current = now();
+        let outcome = match (key, current) {
+            (Ok(key), Ok(current)) if current < request.credential.expires_at() => {
+                let remaining = request.credential.expires_at().saturating_sub(current);
+                let timeout = Duration::from_secs(remaining.unsigned_abs());
+                tokio::select! {
+                    biased;
+                    _ = revoked.wait_for(|closed| *closed) => Outcome::UpstreamFailure,
+                    _ = tokio::time::sleep(timeout) => Outcome::UpstreamFailure,
+                    outcome = self.client.send(endpoint, key, request.body) => outcome,
+                }
+            }
+            _ => Outcome::UpstreamFailure,
+        };
+        audit.result = outcome.into();
+        audit.time = now().unwrap_or(time);
+        if self.audit.record(&audit).is_err() {
+            return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        outcome.response()
+    }
+
+    /// Read the latest use rows for the local operator.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the private audit log could not be read.
+    pub fn recent_uses(&self) -> io::Result<Vec<AuditRow>> {
+        self.audit.recent()
+    }
+
+    /// Refuse grants intended for a different proxy even if they are otherwise valid.
+    fn check_grant(&self, grant: &Grant) -> Result<(), Refusal> {
+        if grant.proxy_node() != self.node {
+            return Err(Refusal::Identity);
+        }
+        Ok(())
+    }
+
+    /// Refusals use a fixed status and record only the audit metadata.
+    fn record(&self, row: &AuditRow, status: StatusCode) -> Response<Empty<Bytes>> {
+        if self.audit.record(row).is_err() {
+            return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        fixed_reply(status)
+    }
+}
+
+/// Send a proxy-generated status with an empty body and no upstream headers.
+fn fixed_reply(status: StatusCode) -> Response<Empty<Bytes>> {
+    let mut response = Response::new(Empty::new());
+    *response.status_mut() = status;
+    response
+}
+
+/// Convert the local clock to Unix seconds for credential expiry and audit records.
+fn now() -> Result<i64, Refusal> {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Refusal::Expired)?
+        .as_secs();
+    i64::try_from(seconds).map_err(|_| Refusal::Expired)
+}
+
+#[cfg(test)]
+#[path = "proxy_service_tests.rs"]
+mod tests;

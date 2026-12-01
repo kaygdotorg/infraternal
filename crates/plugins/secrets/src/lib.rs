@@ -16,6 +16,14 @@ pub mod envelope;
 pub mod kdbx;
 /// Static plugin descriptor, node-role agent implementation, and CLI action metadata.
 pub mod plugin;
+/// Reviewed HTTPS delivery and local acknowledgements for the credential proxy.
+pub mod proxy_http;
+/// Live grant and short-lived program credential checks for the credential proxy.
+pub mod proxy_policy;
+/// Runs approved credential proxy requests and records their use.
+pub mod proxy_service;
+/// Private, local KDBX vault for keys used by the credential proxy.
+pub mod proxy_vault;
 /// Ciphertext-only persistent storage for explicit Secrets nodes, with conditional writes and backup/restore.
 pub mod store;
 /// Snapshot-isolated 64 KiB binary stream transfers for Secrets vaults.
