@@ -1,9 +1,27 @@
-//! Verify destructive Mesh authority at the write boundary after a real WAL writer wait [D28, #108].
+//! Verify admin-window authority at the write boundary after a real WAL writer wait [D28, #108],
+//! for a destructive edit and for changes that widen access (#733).
 use super::*;
 
 /// A held SQLite writer cannot preserve expired authority for a destructive edit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn review_mesh_delete_refused_when_freshness_expires_during_writer_wait() {
+    refused_when_freshness_expires_during_writer_wait("mesh.node.delete", br#"{"node_id":1}"#)
+        .await;
+}
+
+/// Neither can it for a new network access rule (#733).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mesh_grant_create_refused_when_freshness_expires_during_writer_wait() {
+    refused_when_freshness_expires_during_writer_wait(
+        "mesh.grant.create",
+        br#"{"name":"late","from":{"Node":1},"to":{"Node":2},"both_ways":false}"#,
+    )
+    .await;
+}
+
+/// Send `action` while another writer holds the database, let the 15-minute window close during
+/// the wait, and require a refusal that leaves no node, revision, rule or audit change.
+async fn refused_when_freshness_expires_during_writer_wait(action: &str, input_json: &[u8]) {
     let _guard = SERIAL.lock().await;
     // Live SQLite data must not contend with compiler artifacts on the build disk.
     let root = std::env::temp_dir();
@@ -25,6 +43,11 @@ async fn review_mesh_delete_refused_when_freshness_expires_during_writer_wait() 
     let (f, address, server) = socket_fixture_from_fixture(f, Some(Duration::from_secs(2))).await;
     sqlx::query("INSERT INTO mesh_nodes(id,name,public_key) VALUES (1,'protected-host',?)")
         .bind([1_u8; 32].as_slice())
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO mesh_nodes(id,name,public_key) VALUES (2,'peer',?)")
+        .bind([2_u8; 32].as_slice())
         .execute(&f.auth.pool)
         .await
         .unwrap();
@@ -64,8 +87,8 @@ async fn review_mesh_delete_refused_when_freshness_expires_during_writer_wait() 
         0,
         &Frame::Call {
             call_id: 901,
-            action_id: "mesh.node.delete",
-            input_json: br#"{"node_id":1}"#,
+            action_id: action,
+            input_json,
         },
     )
     .await;
@@ -82,7 +105,7 @@ async fn review_mesh_delete_refused_when_freshness_expires_during_writer_wait() 
         json,
     } = decode_muxed_frame(&wire).unwrap().frame
     else {
-        panic!("missing destructive call result");
+        panic!("missing result for {action}");
     };
     let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM mesh_nodes")
         .fetch_one(&f.auth.pool)
@@ -96,10 +119,16 @@ async fn review_mesh_delete_refused_when_freshness_expires_during_writer_wait() 
         .fetch_one(&f.auth.pool)
         .await
         .unwrap();
+    let rules: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM mesh_grants)+(SELECT count(*) FROM login_rules WHERE account='root')",
+    )
+    .fetch_one(&f.auth.pool)
+    .await
+    .unwrap();
     let completed = crate::websocket::now_seconds().unwrap();
     assert!(f.auth.fresh_session(&f.session, completed).await.is_err());
     println!(
-        "fresh_age_at_admission_s={age} fresh_age_at_completion_s={} ok={ok} result={} remaining={remaining} revision={revision} audits={audits}",
+        "fresh_age_at_admission_s={age} fresh_age_at_completion_s={} ok={ok} result={} remaining={remaining} revision={revision} audits={audits} rules={rules}",
         completed - (now - age),
         String::from_utf8_lossy(json)
     );
@@ -108,13 +137,10 @@ async fn review_mesh_delete_refused_when_freshness_expires_during_writer_wait() 
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
-    assert!(
-        !ok,
-        "fresh authority expired before the destructive edit committed"
-    );
+    assert!(!ok, "fresh authority expired before {action} committed");
     assert_eq!(
         serde_json::from_slice::<Value>(json).unwrap()["error"],
         "confirm with your passkey again"
     );
-    assert_eq!((remaining, revision, audits), (1, 0, 0));
+    assert_eq!((remaining, revision, audits, rules), (2, 0, 0, 0));
 }
