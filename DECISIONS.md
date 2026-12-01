@@ -39,6 +39,10 @@ access (#341 B19).
    (`infraternal agent --fd 3`) that speaks the same protocol as a remote agent.
 10. **Always relay.** Traffic goes browser → server → agent. The browser is only
     a viewer.
+    - *Amended (owner, 2026-12-01, #580):* terminal and window traffic goes
+      directly between the client and the node by default ("yes ofc!"); the
+      route through the server stays until every client has a direct path,
+      then it is removed.
 11. **Transport legs.**
     - Browser ↔ server: WebSocket only (changed on 2026-10-06, decision 63).
       One multiplexed binary protocol with sequence numbers, so streams resume
