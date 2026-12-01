@@ -5378,6 +5378,12 @@ access (#341 B19).
        zero and the anti-flap rule (D313 Q5) stays. Until anything is
        measured, the pair uses the lower host id's home relay, so both ends
        agree.
+     - **Q6/Q7 amendment (owner, 2026-12-01, #676):** On restart, wake, or a
+       network change, start the direct path and the relay path at once. Use
+       the first path that passes its checks. Later changes follow the existing
+       path choice and anti-flap rules. This replaces the direct-first rule and
+       its 5.5 s relay backstop for these three events. The owner wants recovery
+       to be “extremely fast and reliable.”
      - **Q8 privacy:** link requests carry opaque session tokens instead of
        host ids. No padding, cover traffic or second hop. Relays keep
        counters only, never per-pair logs.
