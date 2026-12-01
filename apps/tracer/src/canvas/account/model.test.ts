@@ -10,7 +10,7 @@ test("setup facts are fetched only on demand and do not imply recovery verificat
     return Response.json({ user_id: "one", session_incarnation: "current", passkeys: 1, recovery_set_up: true });
   }) as unknown as typeof fetch;
   try {
-    const model = identityModel({ name: "Person", username: "person" }, "one", "current");
+    const model = identityModel({ name: "Person", username: "person" }, "one", () => "current");
     const off = model.onChange(() => { changes++; });
     expect(requests).toBe(0);
     expect(model.person().passkeys).toBeUndefined();
@@ -36,7 +36,7 @@ for (const state of ["unavailable", "other-user", "other-lifetime", "invalid-cou
       passkeys: !retry && state === "invalid-count" ? -1 : 2, recovery_set_up: true,
     }, { status: !retry && state === "unavailable" ? 503 : 200 })) as unknown as typeof fetch;
     try {
-      const model = identityModel({ name: "Person", username: "person" }, "one", "current");
+      const model = identityModel({ name: "Person", username: "person" }, "one", () => "current");
       model.onChange(() => { changes++; });
       await model.refresh!();
       expect(model.person().passkeys).toBeUndefined();
@@ -49,3 +49,17 @@ for (const state of ["unavailable", "other-user", "other-lifetime", "invalid-cou
     } finally { globalThis.fetch = originalFetch; }
   });
 }
+
+test("facts of the lifetime this page confirmed into are applied, and no other (#706)", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => Response.json({ user_id: "one", session_incarnation: "confirmed", passkeys: 3, recovery_set_up: true })) as unknown as typeof fetch;
+  try {
+    let lifetime = "current";
+    const model = identityModel({ name: "Person", username: "person" }, "one", () => lifetime);
+    await model.refresh!();
+    expect(model.person().passkeys).toBeUndefined();
+    lifetime = "confirmed";
+    await model.refresh!();
+    expect(model.person().passkeys).toBe(3);
+  } finally { globalThis.fetch = originalFetch; }
+});

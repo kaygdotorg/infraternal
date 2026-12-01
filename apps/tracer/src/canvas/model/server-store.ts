@@ -52,6 +52,8 @@ export class ServerCanvasStore implements CanvasStore {
   readonly #legacyKey: string;
   #imported = false;
   #incarnation: string | undefined;
+  /** The lifetime this page's own passkey confirmation created for the same account (#706), until a welcome brings it. */
+  #successor: string | undefined;
   #revoked = false;
 
   /** Opens the account subscription and starts its bounded local journal.
@@ -80,6 +82,7 @@ export class ServerCanvasStore implements CanvasStore {
     this.#off = transport.subscribe({ topic: "canvas.layout" }, (event) => this.#event(event), () => {
       if (this.#disposed) return;
       const incarnation = this.transport.sessionIncarnation;
+      if (incarnation !== undefined && incarnation === this.#successor) { this.#incarnation = incarnation; this.#successor = undefined; }
       if (incarnation !== this.#incarnation && (this.#incarnation !== undefined || this.pending)) {
         const work = this.#revokedWork();
         this.#journal.clear(); this.#revoked = true;
@@ -92,6 +95,14 @@ export class ServerCanvasStore implements CanvasStore {
       clearTimeout(this.#retry); this.#retry = undefined;
       this.#watch();
     });
+  }
+  /** Continues on the lifetime this page's own passkey confirmation created for the same account (#706): the caller has
+   * checked the account. Only exactly that lifetime is accepted, and only by a canvas that already belongs to one; any other
+   * change still ends it (R250-02). Unconfirmed edits are then sent under the new lifetime.
+   * @param incarnation The lifetime the confirmation announced.
+   */
+  continueAs(incarnation: string): void {
+    if (this.#incarnation !== undefined && !this.#revoked) this.#successor = incarnation;
   }
   #revokedWork(): RevokedWork {
     const { pending, migration } = this.#journal;

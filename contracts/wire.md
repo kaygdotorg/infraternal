@@ -959,3 +959,10 @@ This refusal does not reveal another account or session. On Welcome, a tab drops
 old queue without sending if the incarnation changed; it reports lost edits with the
 existing not-saved notice. Account-only binding is insufficient because signing out
 and signing back into the same account revokes the original lifetime too.
+
+One change is expected (#706). A Settings change that needs a fresh passkey tap makes
+the page sign in again, which creates a new session. When that sign-in, started by the
+same page, signs in the same account, the tab accepts exactly the label its own
+`unlock-session` response named: it keeps its screen and sends unconfirmed edits under
+that label. Any other label, a sign-in from another tab, another account, or a tab that
+had no label still ends the screen as above.

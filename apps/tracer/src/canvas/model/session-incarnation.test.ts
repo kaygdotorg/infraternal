@@ -78,6 +78,47 @@ test("a revoked store does not adopt a replacement account snapshot", () => {
   } finally { store.dispose(); }
 });
 
+for (const welcomed of ["confirmed", "replacement"]) test(`after this page's own confirmation a welcome as ${welcomed} ${welcomed === "confirmed" ? "continues the canvas" : "still ends it"} (#706)`, async () => {
+  const transport = new Transport(); const lost: string[] = [];
+  const store = new ServerCanvasStore(transport, "session-test", () => {}, (work) => { lost.push(work); });
+  try {
+    transport.snapshot(); transport.isWelcomed = false;
+    const next = document(); next.views[0]!.name = "Unconfirmed"; await store.save(next);
+    store.continueAs("confirmed");
+    transport.sessionIncarnation = welcomed; transport.isWelcomed = true; transport.open(); transport.snapshot();
+    if (welcomed === "confirmed") {
+      expect(lost).toEqual([]); expect(transport.calls).toHaveLength(1); expect(transport.calls[0]!.session_incarnation).toBe("confirmed"); expect(store.pending).toBe(true);
+    } else {
+      expect(lost).toEqual(["unsent"]); expect(transport.calls).toHaveLength(0); expect(store.current()).toEqual(emptyDocument());
+    }
+  } finally { store.dispose(); }
+});
+
+test("a reconnect before the confirmed session is used keeps the old lifetime, and the confirmed one is still accepted (#706)", async () => {
+  const transport = new Transport(); const lost: string[] = [];
+  const store = new ServerCanvasStore(transport, "session-test", () => {}, (work) => { lost.push(work); });
+  try {
+    transport.snapshot();
+    store.continueAs("confirmed");
+    transport.open(); transport.snapshot();
+    transport.sessionIncarnation = "confirmed"; transport.open(); transport.snapshot();
+    expect(lost).toEqual([]); expect(store.current()).toEqual(document());
+  } finally { store.dispose(); }
+});
+
+test("a canvas with no lifetime of its own adopts none from a confirmation (#706)", async () => {
+  const transport = new Transport(); transport.sessionIncarnation = undefined;
+  const lost: string[] = [];
+  const store = new ServerCanvasStore(transport, "session-test", () => {}, (work) => { lost.push(work); });
+  try {
+    transport.snapshot(); transport.isWelcomed = false;
+    const next = document(); next.views[0]!.name = "Unbound edit"; await store.save(next);
+    store.continueAs("confirmed");
+    transport.sessionIncarnation = "confirmed"; transport.isWelcomed = true; transport.open();
+    expect(lost).toEqual(["unsent"]); expect(transport.calls).toHaveLength(0);
+  } finally { store.dispose(); }
+});
+
 class ReceiptTransport extends Transport {
   receipts: Array<(result: Record<string, unknown>) => void> = [];
   override call(_action: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
