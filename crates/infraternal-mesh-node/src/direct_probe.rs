@@ -33,7 +33,7 @@ use gotatun::{
     udp::{UdpSend, socket::UdpSocket as GotaUdpSocket},
 };
 use std::{
-    collections::VecDeque,
+    collections::BTreeMap,
     io,
     net::{IpAddr, SocketAddr},
     sync::{
@@ -75,8 +75,10 @@ pub fn is_traffic(payload: &[u8]) -> bool {
 }
 /// Pongs this node sends per second at most, however many pings arrive.
 pub const PONGS_PER_SECOND: u32 = 64;
-/// Probes in flight at once, across all peers; the oldest is forgotten past this.
-const MAX_OUTSTANDING: usize = 64;
+/// Probes in flight at once, across all peers; the oldest is forgotten past this. A
+/// round pings every address of every relayed pair together, so the bound allows 512
+/// such pairs with eight addresses each (about 200 KiB when full).
+const MAX_OUTSTANDING: usize = 4_096;
 /// A probe unanswered for this long counts as a sample of this round trip, so a direct path that
 /// silently stopped forwarding loses the comparison instead of keeping its old samples.
 pub const PROBE_LOST: Duration = Duration::from_secs(2);
@@ -134,9 +136,8 @@ pub fn canonical(address: SocketAddr) -> SocketAddr {
     }
 }
 
-/// A probe on its way: its token, where it went, and when.
+/// A probe on its way: where it went and when.
 struct InFlight {
-    token: u64,
     endpoint: SocketAddr,
     sent: Instant,
 }
@@ -149,8 +150,9 @@ struct Inner {
     epoch: Instant,
     /// Source of tokens. They only match answers to probes; they are not secret.
     tokens: AtomicU64,
-    /// Probes sent and not yet answered or timed out, oldest first.
-    in_flight: Mutex<VecDeque<InFlight>>,
+    /// Probes sent and not yet answered or timed out, keyed by token.
+    /// Tokens count upwards, so the first entry is the oldest.
+    in_flight: Mutex<BTreeMap<u64, InFlight>>,
     /// Where finished probes go. A full channel drops the answer, as a busy path owner would.
     answers: mpsc::Sender<Answer>,
     /// Milliseconds on the `epoch` clock at which the owner wants its next round; `u64::MAX` when
@@ -194,12 +196,13 @@ impl DirectProbes {
     /// Finished probes arrive on the returned receiver.
     #[must_use]
     pub fn new(socket: GotaUdpSocket, seed: u64) -> (Self, mpsc::Receiver<Answer>) {
-        let (answers, receiver) = mpsc::channel(64);
+        // Room for a whole round's answers, should their reader be busy.
+        let (answers, receiver) = mpsc::channel(MAX_OUTSTANDING);
         let inner = Inner {
             socket,
             epoch: Instant::now(),
             tokens: AtomicU64::new(seed),
-            in_flight: Mutex::new(VecDeque::new()),
+            in_flight: Mutex::new(BTreeMap::new()),
             answers,
             due_ms: AtomicU64::new(u64::MAX),
             wake: Notify::new(),
@@ -287,13 +290,13 @@ impl DirectProbes {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if flight.len() >= MAX_OUTSTANDING {
-                flight.pop_front();
+                flight.pop_first();
             }
-            flight.push_back(InFlight {
-                token,
+            let probe = InFlight {
                 endpoint: canonical(endpoint),
                 sent: Instant::now(),
-            });
+            };
+            flight.insert(token, probe);
         }
         inner.pinged.notify_one();
         let sent = inner
@@ -313,7 +316,7 @@ impl DirectProbes {
                     .in_flight
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                flight.retain(|probe| probe.token != token);
+                flight.remove(&token);
                 Err(error)
             }
         }
@@ -327,7 +330,15 @@ impl DirectProbes {
             return;
         };
         if kind == PING {
-            if known && self.pong_allowed() {
+            // A ping this node sent has come back to it: answering would make the node's
+            // own address look like a path to a peer (#580).
+            let own = self
+                .inner
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&token);
+            if known && !own && self.pong_allowed() {
                 let reply = Packet::from_bytes(BytesMut::from(&frame(PONG, token)[..]));
                 if self.inner.socket.send_to(reply, source).await.is_ok() {
                     self.inner.ponged.fetch_add(1, Ordering::Relaxed);
@@ -345,10 +356,10 @@ impl DirectProbes {
                 .unwrap_or_else(PoisonError::into_inner);
             // An answer must come from the endpoint the ping went to, so a stranger cannot make
             // up a round trip for a peer by guessing a token.
-            flight
-                .iter()
-                .position(|probe| probe.token == token && probe.endpoint == source)
-                .and_then(|index| flight.remove(index))
+            let expected = flight
+                .get(&token)
+                .is_some_and(|probe| probe.endpoint == source);
+            expected.then(|| flight.remove(&token)).flatten()
         };
         if let Some(probe) = matched {
             self.inner.matched.fetch_add(1, Ordering::Relaxed);
@@ -388,12 +399,12 @@ impl DirectProbes {
             .in_flight
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        while let Some(front) = flight.front() {
-            let age = now.saturating_duration_since(front.sent);
+        while let Some((_, oldest)) = flight.first_key_value() {
+            let age = now.saturating_duration_since(oldest.sent);
             if age < PROBE_LOST {
                 return Some(PROBE_LOST.saturating_sub(age));
             }
-            let probe = flight.pop_front()?;
+            let (_, probe) = flight.pop_first()?;
             self.inner.lost.fetch_add(1, Ordering::Relaxed);
             let _ = self.inner.answers.try_send(Answer {
                 endpoint: probe.endpoint,
@@ -507,7 +518,8 @@ mod tests {
             let admission = Arc::new(RwLock::new(PeerAdmission::new(StaticSecret::from(
                 [identity; 32],
             ))));
-            let (probes, answers) = DirectProbes::new(send, 1);
+            // Far apart, as the random seeds of real nodes are.
+            let (probes, answers) = DirectProbes::new(send, u64::from(identity) << 32);
             admission.write().await.set_probes(probes.clone());
             let forwarded = Arc::new(AtomicU64::new(0));
             let mut receiver = PeerAdmissionUdpReceiver::new(receive, Arc::clone(&admission));
@@ -573,6 +585,67 @@ mod tests {
         assert_eq!(b.forwarded.load(Ordering::Relaxed), 0);
     }
 
+    /// J1481: a ping this node sent that comes back to it gets no answer, even from an
+    /// endpoint it knows: its own address must not look like a path to a peer.
+    #[tokio::test]
+    async fn a_nodes_own_ping_gets_no_answer() {
+        let mut a = Node::start(0x11).await;
+        a.admission
+            .write()
+            .await
+            .set_configured_endpoints([a.address]);
+        a.probes.ping(a.address).await.expect("ping");
+        let answer = timeout(Duration::from_millis(300), a.answers.recv()).await;
+        assert!(answer.is_err(), "a node answered itself");
+        assert_eq!(a.probes.counts().ponged, 0);
+    }
+
+    /// J1481: every ping of a round of 30 relayed pairs with four addresses each is
+    /// still open when the answers come, however many left before the first one.
+    #[tokio::test]
+    async fn a_round_of_many_pings_is_matched_whole() {
+        let node = Node::start(0x11).await;
+        let far = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        far.set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("timeout");
+        let to = far.local_addr().expect("address");
+        for _ in 0..120 {
+            node.probes.ping(to).await.expect("ping");
+        }
+        let mut buffer = [0_u8; 64];
+        let mut pings = Vec::new();
+        while pings.len() < 120 {
+            let Ok(length) = far.recv(&mut buffer) else {
+                break;
+            };
+            pings.push(buffer[..length].to_vec());
+        }
+        for mut ping in pings {
+            ping[0] = PONG;
+            node.probes.handle(&ping, to, false).await;
+        }
+        assert_eq!(node.probes.counts().matched, 120);
+    }
+
+    /// Slice D probe-load check: even when a burst of pings from known peers arrives in
+    /// one second, the responder caps its replies at `PONGS_PER_SECOND` (64/s).
+    #[tokio::test]
+    async fn responder_caps_pongs_at_sixty_four_per_second() {
+        let responder = Node::start(0x33).await;
+        let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        for index in 0..200_u64 {
+            responder
+                .probes
+                .handle(&frame(PING, 1_000 + index), source, true)
+                .await;
+        }
+        assert!(
+            responder.probes.counts().ponged <= u64::from(super::PONGS_PER_SECOND),
+            "pongs exceeded PONGS_PER_SECOND: {}",
+            responder.probes.counts().ponged
+        );
+    }
+
     /// A ping from an endpoint the node does not know gets no answer: the port stays silent.
     #[tokio::test]
     async fn a_stranger_gets_no_answer() {
@@ -595,7 +668,7 @@ mod tests {
         let _ = a.probes.ping(target).await;
         let token = {
             let flight = a.probes.inner.in_flight.lock().expect("lock");
-            flight.front().map(|probe| probe.token)
+            flight.first_key_value().map(|(token, _)| *token)
         };
         let Some(token) = token else { return };
         a.probes.handle(&frame(PONG, token), other, true).await;

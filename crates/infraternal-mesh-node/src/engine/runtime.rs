@@ -283,6 +283,14 @@ pub fn installed_peers(config: &Config) -> impl Iterator<Item = &crate::dataplan
         .filter(|policy| policy.has_network_access())
 }
 
+/// The other listed addresses of the installed peers, which may probe this node (#580).
+fn probe_sources(config: Option<&Config>) -> impl Iterator<Item = SocketAddr> + '_ {
+    config
+        .into_iter()
+        .flat_map(installed_peers)
+        .flat_map(|policy| policy.peer.candidates.iter().copied())
+}
+
 /// Convert every installed identity into `GotaTun` peers, keeping both rotation keys installed.
 ///
 /// Only the active overlap key gets routes and an endpoint, so the inactive key can accept an
@@ -586,7 +594,11 @@ impl<H: HostNet> PendingWorker<H> {
                         .unwrap_or_default();
                     // The guard knows the first peers before the device receives anything.
                     let keys = installed_keys(&peers);
-                    admission.write().await.install(keys, &peers);
+                    {
+                        let mut admission = admission.write().await;
+                        admission.install(keys, &peers);
+                        admission.set_probe_sources(probe_sources(config.as_ref()));
+                    }
                     let (tx, rx) = H::packet_pair(&utun)?;
                     let device = DeviceBuilder::new()
                         .with_udp(factory)
@@ -1356,6 +1368,7 @@ impl<H: HostNet> RuntimeState<H> {
         let mut admission = self.admission.write().await;
         admission.set_peers(admitted);
         admission.set_configured_endpoints(admitted_endpoints);
+        admission.set_probe_sources(probe_sources(Some(&config)));
         drop(admission);
         H::filter(utun).publish_policy(policy);
         #[cfg(feature = "relay")]

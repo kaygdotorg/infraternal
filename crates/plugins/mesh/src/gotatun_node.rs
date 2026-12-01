@@ -1825,6 +1825,14 @@ impl RuntimeState {
         let mut guard = admission.write().await;
         guard.set_peers(admitted_peers);
         guard.set_configured_endpoints(configured_endpoints);
+        // A peer that reaches this node from another listed address may probe it (#580).
+        guard.set_probe_sources(
+            config
+                .peers
+                .values()
+                .filter(|policy| policy.has_network_access())
+                .flat_map(|policy| policy.peer.candidates.iter().copied()),
+        );
         drop(guard);
         for key in retired {
             self.installed_keys.remove(&key);

@@ -667,6 +667,9 @@ pub struct PeerAdmission {
     /// Checks MAC1 only; its own load limit is unused (see [`Self::check`]).
     mac1: RateLimiter,
     peers: BTreeSet<PublicKey>,
+    /// Other addresses the coordinator lists for installed peers, sorted. A direct-path
+    /// probe from one is answered; they earn no share of the handshake budget.
+    probe_sources: Vec<EndpointKey>,
     /// The endpoints the coordinator configured for installed peers, sorted. With
     /// `confirmed_endpoints` these are the known endpoints that may spend the reserved part of
     /// the node budget (see [`UNKNOWN_SOURCE_BUDGET`]).
@@ -704,6 +707,7 @@ impl PeerAdmission {
             public_key,
             mac1,
             peers: BTreeSet::new(),
+            probe_sources: Vec::new(),
             configured_endpoints: Vec::new(),
             confirmed_endpoints: Vec::new(),
             sources: Arc::default(),
@@ -730,6 +734,22 @@ impl PeerAdmission {
     ) {
         self.set_peers(keys);
         self.set_configured_endpoints(peers.iter().filter_map(|peer| peer.endpoint));
+    }
+
+    /// Replace the peers' other listed addresses (their candidates), so a node answers the
+    /// direct-path probes of a peer that reaches it from one of them (#580).
+    pub fn set_probe_sources(&mut self, addresses: impl IntoIterator<Item = SocketAddr>) {
+        self.probe_sources = endpoint_list(addresses);
+    }
+
+    /// Whether a direct-path probe from `source` gets an answer.
+    #[must_use]
+    pub fn answers_probe(&self, source: SocketAddr) -> bool {
+        self.is_known_endpoint(source)
+            || self
+                .probe_sources
+                .binary_search(&endpoint_key(source))
+                .is_ok()
     }
 
     /// Replace the endpoints the coordinator configured for the installed peers.
@@ -996,7 +1016,7 @@ impl PeerAdmissionUdpReceiver {
         if let Some(probes) = &self.probes
             && direct_probe::is_probe(packet.as_ref())
         {
-            let known = self.admission.read().await.is_known_endpoint(source);
+            let known = self.admission.read().await.answers_probe(source);
             probes.handle(packet.as_ref(), source, known).await;
             return false;
         }
