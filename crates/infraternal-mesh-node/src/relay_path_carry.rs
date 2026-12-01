@@ -219,7 +219,10 @@ fn flush_pending_links(shared: &Shared, now: Instant) {
                 slot.pending_links.clear();
                 continue;
             };
-            if slot.last.is_some_and(|last| now.duration_since(last) < EVERY) {
+            if slot
+                .last
+                .is_some_and(|last| now.duration_since(last) < EVERY)
+            {
                 continue;
             }
             let filter: HashSet<HostId> = slot.pending_links.iter().copied().collect();
