@@ -1,6 +1,8 @@
 //! Same-origin HTTP adapter. Cookies are capabilities; mutation requests require the pinned Origin.
 #[cfg(feature = "remote")]
 use super::people_command::PeopleCommands;
+#[cfg(feature = "secrets")]
+use super::secrets_unlock::{self, SecretsUnlock};
 use super::{Auth, Error, Wrap, device_approval::ApprovalTarget};
 use axum::{
     Json, Router,
@@ -43,6 +45,8 @@ pub(crate) fn router_with_invitation_issuer(
         invitation_issuer,
         people_removal: None,
         people_commands: PeopleCommands::default(),
+        #[cfg(feature = "secrets")]
+        unlock: SecretsUnlock::default(),
     })
 }
 
@@ -62,6 +66,8 @@ pub(crate) fn runtime_router(
             store, agent, hosts,
         )),
         people_commands: PeopleCommands::default(),
+        #[cfg(feature = "secrets")]
+        unlock: SecretsUnlock::default(),
     })
 }
 
@@ -75,6 +81,9 @@ struct HttpState {
     people_removal: Option<super::people_removal::PeopleRemoval>,
     #[cfg(feature = "remote")]
     people_commands: PeopleCommands,
+    /// Open QR unlock requests (#609).
+    #[cfg(feature = "secrets")]
+    unlock: SecretsUnlock,
 }
 
 impl HttpState {
@@ -88,6 +97,8 @@ impl HttpState {
             people_removal: None,
             #[cfg(feature = "remote")]
             people_commands: PeopleCommands::default(),
+            #[cfg(feature = "secrets")]
+            unlock: SecretsUnlock::default(),
         }
     }
 }
@@ -152,11 +163,19 @@ struct Recovery {
     username: Option<String>,
     verifier: String,
 }
+/// A new recovery wrap and its verifier, replacing the old recovery key.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecoveryRotation {
     recovery_wrap: Wrap,
     recovery_verifier: String,
+}
+/// Names one open QR unlock request.
+#[cfg(feature = "secrets")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnlockRequest {
+    request_id: String,
 }
 /// A request bearing one opaque capability.
 #[derive(Deserialize)]
@@ -437,6 +456,8 @@ async fn dispatch(
     }
     let response = match result {
         Ok(response) => response,
+        #[cfg(feature = "secrets")]
+        Err(Error::SecretsUnlock(error)) => secrets_unlock::refusal(&error),
         Err(Error::Throttled) => (
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, "60")],
@@ -620,6 +641,38 @@ async fn execute(
                 .approve(auth, removal, cookie(headers)?, &b.token, now)
                 .await?;
             json!({"ok":true})
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-start" => {
+            let b: infraternal_plugin_secrets::unlock::qr::QrStart = body(value)?;
+            state
+                .unlock
+                .start(auth, cookie(headers)?, &b, source, now)
+                .await?
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-read" => {
+            let b: UnlockRequest = body(value)?;
+            state
+                .unlock
+                .read(auth, cookie(headers)?, &b.request_id, now)
+                .await?
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-refuse" => {
+            let b: UnlockRequest = body(value)?;
+            state
+                .unlock
+                .refuse(auth, cookie(headers)?, &b.request_id, now)
+                .await?
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-wait" => {
+            let b: UnlockRequest = body(value)?;
+            state
+                .unlock
+                .wait(auth, cookie(headers)?, &b.request_id)
+                .await?
         }
         "people-invite" => {
             let b: PeopleInvite = body(value)?;

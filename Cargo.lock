@@ -2675,6 +2675,7 @@ dependencies = [
  "infraternal-plugin-relay",
  "infraternal-plugin-release",
  "infraternal-plugin-remote",
+ "infraternal-plugin-secrets",
  "infraternal-plugin-ssh",
  "infraternal-protocol",
  "infraternal-shim",
