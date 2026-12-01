@@ -183,6 +183,7 @@ async fn log_refusal(
     address: IpAddr,
     certificate: Option<&PresentedCertificate>,
     refused: Refused,
+    error: io::ErrorKind,
 ) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -191,7 +192,7 @@ async fn log_refusal(
         .unwrap_or(i64::MAX);
     if let Some(line) = api
         .refusals
-        .describe(&api.store, address, certificate, refused, now)
+        .describe(&api.store, address, certificate, refused, error, now)
         .await
     {
         eprintln!("{line}");
@@ -377,7 +378,8 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         Ok(accepted) => accepted,
         Err((error, refusal)) => {
             let refused = Refused::Handshake(refusal.reason);
-            log_refusal(&api, address, refusal.certificate.as_ref(), refused).await;
+            let certificate = refusal.certificate.as_ref();
+            log_refusal(&api, address, certificate, refused, error.kind()).await;
             return Err(error);
         }
     };
@@ -429,7 +431,8 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
             if crate::remote_accept::retired(&api.store, &connection.peer_fingerprint).await {
                 return crate::remote_link::send_retirement(&connection.channel).await;
             }
-            log_refusal(&api, address, Some(&certificate), Refused::Ledger).await;
+            let certificate = Some(&certificate);
+            log_refusal(&api, address, certificate, Refused::Ledger, error.kind()).await;
             return Err(error);
         }
     };

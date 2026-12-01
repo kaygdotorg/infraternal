@@ -110,13 +110,16 @@ impl LinkRefusals {
     }
 
     /// The line to write for one refusal, or `None` while the peer's window is open.
-    /// `wall` is the current Unix time, for judging the record's validity.
+    /// `error` is the kind the admission failed with: a ledger that could not be read is
+    /// not `PermissionDenied`. `wall` is the current Unix time, for judging the record's
+    /// validity.
     pub(crate) async fn describe(
         &self,
         store: &EnrollmentStore,
         address: IpAddr,
         certificate: Option<&PresentedCertificate>,
         refused: Refused,
+        error: std::io::ErrorKind,
         wall: i64,
     ) -> Option<String> {
         let fingerprint = certificate.map(|certificate| certificate.fingerprint);
@@ -145,6 +148,9 @@ impl LinkRefusals {
             }
             Refused::Handshake(RefusalReason::Incomplete) => {
                 "handshake did not complete".to_owned()
+            }
+            Refused::Ledger if error != std::io::ErrorKind::PermissionDenied => {
+                "the ledger lookup failed".to_owned()
             }
             Refused::Ledger => match &record {
                 Ok(Some(record)) if record.host_revoked || record.revoked => "revoked".to_owned(),
@@ -193,7 +199,7 @@ impl LinkRefusals {
             format!("; {held} more refusals since the previous line")
         };
         Some(format!(
-            "Infraternal agent HTTPS link refused during {phase} (PermissionDenied): {reason}; {from}; {presented}; {host}{held}"
+            "Infraternal agent HTTPS link refused during {phase} ({error:?}): {reason}; {from}; {presented}; {host}{held}"
         ))
     }
 }
@@ -202,6 +208,7 @@ impl LinkRefusals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::ErrorKind::PermissionDenied as DENIED;
 
     /// One line a minute for each peer, with the held count; the table stays bounded.
     #[tokio::test(start_paused = true)]
@@ -252,6 +259,31 @@ mod tests {
         }
     }
 
+    /// #719: a ledger that could not be read is not reported as a refusal of the host.
+    #[tokio::test]
+    async fn a_failed_ledger_lookup_is_named_as_such() {
+        let (store, _pool, _host) = crate::enrollment::authority::tests::enrolled().await;
+        let known = PresentedCertificate {
+            fingerprint: [1; 32],
+            serial: "0A".to_owned(),
+        };
+        let line = LinkRefusals::default()
+            .describe(
+                &store,
+                "198.51.100.4".parse().unwrap(),
+                Some(&known),
+                Refused::Ledger,
+                std::io::ErrorKind::Other,
+                150,
+            )
+            .await
+            .unwrap();
+        assert!(
+            line.contains("(Other): the ledger lookup failed;"),
+            "{line}"
+        );
+    }
+
     /// The line names the address, the certificate, the host record and the reason.
     #[tokio::test]
     async fn the_line_names_the_peer_certificate_host_and_reason() {
@@ -271,7 +303,14 @@ mod tests {
         let refusals = LinkRefusals::default();
         let address: IpAddr = "198.51.100.4".parse().unwrap();
         let line = refusals
-            .describe(&store, address, Some(&known), Refused::Ledger, 700_000)
+            .describe(
+                &store,
+                address,
+                Some(&known),
+                Refused::Ledger,
+                DENIED,
+                700_000,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -284,7 +323,14 @@ mod tests {
         );
         assert!(
             refusals
-                .describe(&store, address, Some(&known), Refused::Ledger, 700_000)
+                .describe(
+                    &store,
+                    address,
+                    Some(&known),
+                    Refused::Ledger,
+                    DENIED,
+                    700_000
+                )
                 .await
                 .is_none()
         );
@@ -293,7 +339,7 @@ mod tests {
             .await
             .unwrap();
         let removed = LinkRefusals::default()
-            .describe(&store, address, Some(&known), Refused::Ledger, 150)
+            .describe(&store, address, Some(&known), Refused::Ledger, DENIED, 150)
             .await
             .unwrap();
         assert!(
@@ -306,6 +352,7 @@ mod tests {
                 address,
                 Some(&stranger),
                 Refused::Handshake(RefusalReason::UnknownAuthority),
+                DENIED,
                 150,
             )
             .await

@@ -442,6 +442,14 @@ impl AuthorityGuard {
         if let Ok(authority) = Self::admit(store.clone(), fingerprint).await {
             return Ok(authority);
         }
+        // A refusal is `PermissionDenied`; a ledger that could not be read keeps its own
+        // kind, so the refusal log can tell them apart (#719).
+        let unread = |error| match error {
+            crate::enrollment::EnrollmentError::Storage(_) => {
+                io::Error::other("the enrollment ledger could not be read")
+            }
+            crate::enrollment::EnrollmentError::Denied => denied(),
+        };
         let elapsed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
@@ -452,7 +460,7 @@ impl AuthorityGuard {
         let (identity, person) = store
             .admit_cleanup(&fingerprint, now)
             .await
-            .map_err(|_| denied())?;
+            .map_err(unread)?;
         let signal = store.1.register_cleanup(identity.host)?;
         let live = store
             .admit_cleanup(&fingerprint, now)
