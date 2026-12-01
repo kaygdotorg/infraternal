@@ -9,8 +9,9 @@
 //! (the version the latest edit here replaced) and the one with the latest
 //! modification time (a file written elsewhere may list the oldest first).
 //! Protected versions count with the current items, not against the history
-//! budget, so one item can never cost another item its older versions merely by
-//! having a large one.
+//! budget. A large value therefore costs other items nothing while the file still
+//! opens; in a vault near the reader limit it can, because the budget then
+//! shrinks to what is left.
 
 use super::{
     HistoryPolicy, MAX_OPEN_DECOMPRESSED_BYTES, UNSAVED_EDIT_KEY, VAULT_HISTORY_BUDGET_BYTES,
