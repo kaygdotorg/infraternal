@@ -3,7 +3,7 @@
 use crate::{
     auth::{ApprovedMachineJoin, Auth},
     ca::CaKeySource,
-    enrollment::{EnrollmentStore, IssueConstraints, Mode},
+    enrollment::{EnrollmentStore, IssueConstraints, Mode, Retirement},
     remote_enrollment::RemoteEnrollment,
 };
 use axum::{
@@ -454,20 +454,29 @@ async fn revoke(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Accept the exact installed host's signature and wait for the existing login cleanup receipt.
+/// Accept the exact installed host's signature and say how far its removal is.
+///
+/// `204`: retired. `202`: recorded, and the linked host's cleanup receipt is on its way, so
+/// ask again. `200`: recorded, but the host is not linked, so waiting will not help. A
+/// client from before #717 reads anything but `204` as "the server may still list this host".
 async fn retire_local(
     State(api): State<Api>,
     Json(request): Json<local_retirement::Request>,
 ) -> Result<StatusCode, StatusCode> {
     let now = now()?;
-    api.store
+    let retirement = api
+        .store
         .retire_from_installation(&request, now)
         .await
         .map_err(|error| match error {
             crate::enrollment::EnrollmentError::Denied => StatusCode::FORBIDDEN,
             crate::enrollment::EnrollmentError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
         })?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(match retirement {
+        Retirement::Complete => StatusCode::NO_CONTENT,
+        Retirement::Waiting => StatusCode::ACCEPTED,
+        Retirement::Unlinked => StatusCode::OK,
+    })
 }
 
 /// Bound the total time a remote enrollment HTTP request may occupy a slot.

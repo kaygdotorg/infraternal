@@ -109,6 +109,8 @@ impl Revocation {
 }
 
 impl Revocations {
+    /// Test hook: hold a publication between its commit and its announcement, so a test
+    /// can act in between.
     #[cfg(test)]
     pub(crate) async fn after_commit(&self) {
         let pause = self.publication_pause.lock().unwrap().take();
@@ -116,6 +118,11 @@ impl Revocations {
             pause.committed.notify_one();
             pause.release.notified().await;
         }
+    }
+
+    /// Whether `host` holds a live ordinary or device link registration right now (#717).
+    pub(crate) fn linked(&self, host: Uuid) -> bool {
+        !self.live_of(host).is_empty()
     }
 
     /// Every live signal of `host`, host epochs and device links alike.

@@ -302,7 +302,15 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
     {
         return discovery_error(&error, json_output);
     }
-    let server = !plan.retired && crate::remote::retire_for_local_uninstall(&plan.data, host);
+    let retirement = if plan.retired {
+        crate::remote::LocalRetirement::Unconfirmed
+    } else {
+        if !json_output {
+            eprintln!("Asking the server to remove this machine. This can take up to 30 seconds.");
+        }
+        crate::remote::retire_for_local_uninstall(&plan.data, host)
+    };
+    let server = retirement == crate::remote::LocalRetirement::Complete;
     let left = match remove(plan, host, keep) {
         Ok(left) => left,
         Err(error) => {
@@ -339,10 +347,25 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
     if !body.is_empty() {
         result = result.with_body(body);
     }
-    if !server {
-        result = result.with_next_step("The server may still list this host. In the machine list, select Remove, then Forget if cleanup is pending.");
+    if let Some(step) = server_next_step(retirement) {
+        result = result.with_next_step(step);
     }
     emit(result, json_output, Exit::Ok)
+}
+
+/// What the person still has to do on the server, naming only actions the web app offers
+/// (#717): a pending record offers Forget, a listed machine offers Remove host first.
+fn server_next_step(retirement: crate::remote::LocalRetirement) -> Option<&'static str> {
+    use crate::remote::LocalRetirement;
+    match retirement {
+        LocalRetirement::Complete => None,
+        LocalRetirement::Pending => Some(
+            "The server still lists this machine as removal pending. In the web app, open the command palette and choose Forget for it.",
+        ),
+        LocalRetirement::Unconfirmed => Some(
+            "The server may still list this machine. In the web app, open the command palette and choose Remove host for it, then Forget.",
+        ),
+    }
 }
 
 /// The machine-readable facts of a finished removal. `notes` are the review's own
@@ -795,6 +818,19 @@ mod tests {
         let data = removal_data("host", true, &[], &notes);
         assert_eq!(data["notes"], json!(notes));
         assert_eq!(data["server_retired"], true);
+    }
+
+    /// #717: the next step names an action the web app offers for that record, and a
+    /// completed removal asks for nothing.
+    #[test]
+    fn the_next_step_names_an_action_the_record_offers() {
+        use crate::remote::LocalRetirement;
+        assert_eq!(server_next_step(LocalRetirement::Complete), None);
+        let pending = server_next_step(LocalRetirement::Pending).unwrap();
+        assert!(pending.contains("command palette") && pending.contains("Forget"));
+        assert!(!pending.contains("Remove"), "{pending}");
+        let unknown = server_next_step(LocalRetirement::Unconfirmed).unwrap();
+        assert!(unknown.contains("Remove host") && unknown.contains("Forget"));
     }
 
     /// Uninstall tells which macOS permissions stay and how to remove them (#615, owner decision

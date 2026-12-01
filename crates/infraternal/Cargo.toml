@@ -102,5 +102,5 @@ workspace = true
 [dev-dependencies]
 infraternal-test-support.workspace = true
 nix.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 vt100.workspace = true
