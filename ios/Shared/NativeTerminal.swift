@@ -5,6 +5,7 @@ import MetalKit
 import QuartzCore
 import SwiftUI
 import infraternal_client_ffiFFI
+import os
 
 /// Owns one terminal engine and preserves its visible state across a reconnect.
 @MainActor
@@ -18,6 +19,14 @@ final class NativeTerminalScreen {
     private(set) var rows: UInt16 = 24
     /// One code point per visible cell, reused on every draw.
     private var cells = [UInt32](repeating: 0, count: 80 * 24)
+    /// Skip the scroll-to-bottom operation for ordinary typing.
+    private var scrolled = false
+    /// Timing is opt-in for paced single-key echo trials.
+    private let measureEcho = ProcessInfo.processInfo.arguments.contains("--measure-native-terminal")
+    /// Track an isolated printable key in memory until its echo reaches the renderer.
+    private var key: (byte: UInt8, time: CFTimeInterval)?
+    /// Arrival time of the echoed key, waiting for a Metal submission.
+    private var echo: (key: CFTimeInterval, arrived: CFTimeInterval)?
 
     /// Begin with the default terminal state before the first fit.
     init() { reset() }
@@ -28,6 +37,9 @@ final class NativeTerminalScreen {
     func reset() {
         if let terminal { ghostty_terminal_free(terminal) }
         terminal = nil
+        scrolled = false
+        key = nil
+        echo = nil
         guard ghostty_terminal_new(nil, &terminal, cols, rows) == 0, let terminal else { return }
         // Bound retained scrollback per viewer, as on the host.
         var historyBytes = 4 * 1024 * 1024
@@ -43,6 +55,25 @@ final class NativeTerminalScreen {
                 ghostty_terminal_vt_write(terminal, base, bytes.count)
             }
         }
+        if let key, data.contains(key.byte) {
+            let arrived = CACurrentMediaTime()
+            if arrived - key.time < 2 { echo = (key.time, arrived) }
+            self.key = nil
+        }
+    }
+
+    /// Sample the responder time immediately before typing goes to the Rust client.
+    func markInput(_ bytes: Data) {
+        guard measureEcho, bytes.count == 1, let byte = bytes.first, (32...126).contains(byte) else { return }
+        let now = CACurrentMediaTime()
+        guard key == nil || now - (key?.time ?? now) >= 2 else { return }
+        key = (byte, now)
+    }
+
+    /// Pass one sample to the draw containing that output.
+    func takeEchoTiming() -> (key: CFTimeInterval, arrived: CFTimeInterval)? {
+        defer { echo = nil }
+        return echo
     }
 
     /// Fit the engine and its backing storage to the visible viewport.
@@ -67,6 +98,8 @@ final class NativeTerminalScreen {
     /// Move through scrollback by rows. Zero returns to the active screen.
     func scroll(_ lines: Int) {
         guard let terminal else { return }
+        if lines == 0 && !scrolled { return }
+        scrolled = lines != 0
         infraternal_terminal_scroll(terminal, lines)
         present?()
     }
@@ -81,9 +114,11 @@ private final class TerminalAtlas {
     let cell: SIMD2<UInt32>
     /// Retain the font and baseline for lazily populated glyph slots.
     private let font: CTFont
+    /// Ascent and descent are rounded to whole pixels.
     private let baseline: CGFloat
     /// Cache up to 1,024 scalars. Slots stay immutable after their first upload.
     private var indices: [UInt32: Int] = [:]
+    /// Atlas width in tiles. The height uses the same dimension.
     private static let columns = 32
 
     /// Build an empty atlas at the view's backing scale.
@@ -138,22 +173,35 @@ private final class TerminalAtlas {
 final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
     /// Per-cell quad in pixels and its atlas slot, packed as the shader expects.
     private struct Glyph {
+        /// Pixel coordinates of the quad.
         let position: SIMD2<Float>
+        /// Atlas slot, or the sentinel for a blank cursor cell.
         let index: UInt32
+        /// Draw the cursor underline over this cell.
         let cursor: UInt32
     }
 
     /// Cached render state for the life of the view.
     private let device: MTLDevice
+    /// Serializes the terminal's draw commands.
     private let queue: MTLCommandQueue
+    /// Glyph blending over the cleared background.
     private let pipeline: MTLRenderPipelineState
+    /// One instance per visible glyph or cursor cell.
     private let glyphs: MTLBuffer
+    /// VT state shared with the Console model.
     private let screen: NativeTerminalScreen
+    /// Reports the fitted cell and pixel dimensions to Rust.
     private let resize: (UInt16, UInt16, UInt16, UInt16) -> Void
+    /// Rebuilt only when the display's pixel density changes.
     private var atlas: TerminalAtlas?
+    /// Backing scale used to rasterize the current atlas.
     private var scale: CGFloat = 0
+    /// Avoid overwriting the shared buffer while the GPU reads it.
     private var drawing = false
+    /// The engine or view changed since the last submission.
     private var dirty = true
+    /// The last backing size reported to the host.
     private var geometry: SIMD2<UInt16> = .zero
 
     /// Compile the small glyph pipeline once and reserve one reusable instance buffer.
@@ -254,6 +302,15 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
                 if self.dirty { view?.draw() }
             }
         }
+        if let sample = screen.takeEchoTiming() {
+            drawable.addPresentedHandler { presented in
+                guard presented.presentedTime >= sample.arrived else { return }
+                let wire = 1000 * (sample.arrived - sample.key)
+                let total = 1000 * (presented.presentedTime - sample.key)
+                Logger(subsystem: "org.infraternal", category: "terminal-latency")
+                    .notice("key_to_pty_output_ms=\(wire, privacy: .public) key_to_present_ms=\(total, privacy: .public)")
+            }
+        }
         command.present(drawable)
         command.commit()
     }
@@ -288,7 +345,9 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
 final class TerminalInputView: MTKView {
     /// User input and scroll are forwarded without terminal state in AppKit.
     var input: ((Data) -> Void)?
+    /// Moves within the renderer's scrollback.
     var scroll: ((Int) -> Void)?
+    /// Let the terminal receive hardware typing directly.
     override var acceptsFirstResponder: Bool { true }
 
     /// Clicking puts keyboard focus on the same terminal the pointer touched.
@@ -328,13 +387,20 @@ final class TerminalInputView: MTKView {
 final class TerminalInputView: MTKView, UIKeyInput {
     /// User input and scroll are forwarded without terminal state in UIKit.
     var input: ((Data) -> Void)?
+    /// Moves within the renderer's scrollback.
     var scroll: ((Int) -> Void)?
+    /// Let a tap bring up the system keyboard.
     override var canBecomeFirstResponder: Bool { true }
+    /// The terminal keeps its own editable text and accepts backspace.
     var hasText: Bool { true }
-    var autocorrectionType: UITextAutocorrectionType { .no }
-    var autocapitalizationType: UITextAutocapitalizationType { .none }
-    var smartQuotesType: UITextSmartQuotesType { .no }
-    var smartDashesType: UITextSmartDashesType { .no }
+    /// Send program input without spelling correction.
+    var autocorrectionType: UITextAutocorrectionType = .no
+    /// Preserve the case a person types.
+    var autocapitalizationType: UITextAutocapitalizationType = .none
+    /// Leave shell quotes unchanged.
+    var smartQuotesType: UITextSmartQuotesType = .no
+    /// Leave shell option prefixes unchanged.
+    var smartDashesType: UITextSmartDashesType = .no
 
     /// Install one tap for the keyboard and one pan for scrollback.
     func installInput() {
@@ -379,15 +445,18 @@ final class TerminalInputView: MTKView, UIKeyInput {
 /// Owns the draw resources independently of SwiftUI view updates.
 @MainActor
 struct NativeTerminalSurface {
+    /// VT state owned by the Console model.
     let screen: NativeTerminalScreen
+    /// Forwards typed bytes to the shell.
     let input: (Data) -> Void
+    /// Sends an updated fit to the server.
     let resize: (UInt16, UInt16, UInt16, UInt16) -> Void
 
     /// Create a view and wire its one renderer and responder callbacks.
     func make(_ renderer: TerminalMetalRenderer?) -> TerminalInputView {
         let view = TerminalInputView(frame: .zero, device: nil)
         renderer?.install(view)
-        view.input = { bytes in screen.scroll(0); input(bytes) }
+        view.input = { bytes in input(bytes); screen.scroll(0) }
         view.scroll = screen.scroll
         #if os(iOS)
         view.installInput()
@@ -398,14 +467,20 @@ struct NativeTerminalSurface {
 
 #if os(macOS)
 extension NativeTerminalSurface: NSViewRepresentable {
+    /// Keep one renderer for the lifetime of the AppKit view.
     func makeCoordinator() -> TerminalMetalRenderer? { TerminalMetalRenderer(screen: screen, resize: resize) }
+    /// Attach the shared screen to an AppKit responder.
     func makeNSView(context: Context) -> TerminalInputView { make(context.coordinator) }
+    /// Output callbacks already refresh the underlying view.
     func updateNSView(_ view: TerminalInputView, context: Context) {}
 }
 #else
 extension NativeTerminalSurface: UIViewRepresentable {
+    /// Keep one renderer for the lifetime of the UIKit view.
     func makeCoordinator() -> TerminalMetalRenderer? { TerminalMetalRenderer(screen: screen, resize: resize) }
+    /// Attach the shared screen to a UIKit responder.
     func makeUIView(context: Context) -> TerminalInputView { make(context.coordinator) }
+    /// Output callbacks already refresh the underlying view.
     func updateUIView(_ view: TerminalInputView, context: Context) {}
 }
 #endif

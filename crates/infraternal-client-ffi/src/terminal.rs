@@ -1,7 +1,10 @@
 //! The native leg-A client for one selected terminal. Swift supplies WebSocket
 //! I/O and applies ordered updates to the terminal view before returning credit.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use infraternal_protocol::{Frame, MuxStreamDecoder, encode_muxed_frame_into};
 use serde::Deserialize;
@@ -16,6 +19,8 @@ const MAX_PENDING_INPUT: usize = 1024 * 1024;
 const MAX_INPUT_FRAME: usize = 16 * 1024;
 /// Requests a resumable connection on the next wire frame.
 const RESUME_NEXT: u64 = 1;
+/// Keep host inventory replies separate from open actions.
+const HOST_LIST_CALL: u32 = u32::MAX;
 
 /// An operation the client could not safely apply.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -40,6 +45,11 @@ pub enum TerminalEvent {
     Sessions {
         /// Open session identifiers visible to this account.
         ids: Vec<String>,
+    },
+    /// Replace the available terminal hosts after all pages arrive.
+    Hosts {
+        /// Server-admitted hosts that can run a shell.
+        hosts: Vec<TerminalHost>,
     },
     /// Successful open or selection of an existing terminal.
     Selected {
@@ -77,6 +87,20 @@ pub struct TerminalUpdate {
     pub events: Vec<TerminalEvent>,
     /// Complete binary WebSocket messages in order.
     pub messages: Vec<Vec<u8>>,
+}
+
+/// Online, executable host shown in the launch menu.
+#[derive(Deserialize, uniffi::Record)]
+pub struct TerminalHost {
+    /// The server-assigned identity used for Open.
+    pub id: String,
+    /// The person's label for the host.
+    pub name: String,
+    /// Whether this host is currently reachable.
+    pub online: bool,
+    /// Device-only enrolments never run terminals.
+    #[serde(default)]
+    pub device: bool,
 }
 
 /// The currently advertised identity and proof for resuming one writer.
@@ -133,6 +157,10 @@ struct State {
     call: u32,
     /// At most one open can be outstanding. Never reissue it after a disconnect.
     opening: bool,
+    /// A rebuilt host inventory, published only after the last page.
+    hosts: Vec<TerminalHost>,
+    /// Detect repeated host IDs and cursors while reading pages.
+    host_ids: HashSet<Uuid>,
     /// Most recently fitted terminal grid.
     grid: Option<Grid>,
 }
@@ -242,6 +270,7 @@ impl TerminalClient {
         state.call = state
             .call
             .checked_add(1)
+            .filter(|id| *id != HOST_LIST_CALL)
             .ok_or(TerminalError::Unavailable)?;
         let mut output = TerminalUpdate::default();
         output.push(
@@ -364,6 +393,8 @@ impl State {
         self.decoder = MuxStreamDecoder::new();
         self.welcomed = false;
         self.opening = false;
+        self.hosts.clear();
+        self.host_ids.clear();
         if let Some(attachment) = &mut self.attachment {
             attachment.ready = false;
         }
@@ -499,7 +530,15 @@ impl State {
                         filter_json: br#"{"topic":"terminal.sessions"}"#,
                     },
                 )?;
+                host_page(None, update)?;
                 self.attach(update)?;
+            }
+            Frame::Result {
+                call_id: HOST_LIST_CALL,
+                ok,
+                json,
+            } if self.welcomed => {
+                self.host_page_reply(ok, json, update)?;
             }
             Frame::Result { call_id, ok, json } if self.opening && call_id == self.call => {
                 self.opening = false;
@@ -528,6 +567,56 @@ impl State {
                 update.events.push(TerminalEvent::Disconnected);
             }
             _ => return Err(TerminalError::InvalidFrame),
+        }
+        Ok(())
+    }
+
+    /// Read a bounded page. Publish only once every cursor has been checked.
+    fn host_page_reply(
+        &mut self,
+        ok: bool,
+        json: &[u8],
+        update: &mut TerminalUpdate,
+    ) -> Result<(), TerminalError> {
+        if !ok {
+            self.hosts.clear();
+            self.host_ids.clear();
+            update
+                .events
+                .push(TerminalEvent::Hosts { hosts: Vec::new() });
+            return Ok(());
+        }
+        let page: HostPage = parse(json)?;
+        if page.hosts.len() > 128 {
+            return Err(TerminalError::InvalidFrame);
+        }
+        let next = page.next.as_deref().map(uuid).transpose()?;
+        if let Some(next) = next
+            && (!page
+                .hosts
+                .iter()
+                .any(|host| uuid(&host.id).is_ok_and(|id| id == next))
+                || self.host_ids.contains(&next))
+        {
+            return Err(TerminalError::InvalidFrame);
+        }
+        for mut host in page.hosts {
+            let id = uuid(&host.id)?;
+            if !self.host_ids.insert(id) || host.name.is_empty() || host.name.len() > 1024 {
+                return Err(TerminalError::InvalidFrame);
+            }
+            if host.online && !host.device {
+                host.id = id.to_string();
+                self.hosts.push(host);
+            }
+        }
+        if let Some(next) = next {
+            host_page(Some(next), update)?;
+        } else {
+            self.host_ids.clear();
+            update.events.push(TerminalEvent::Hosts {
+                hosts: std::mem::take(&mut self.hosts),
+            });
         }
         Ok(())
     }
@@ -681,6 +770,31 @@ struct Inventory {
     session_ids: Vec<String>,
 }
 
+/// One page from the existing authenticated host list action.
+#[derive(Deserialize)]
+struct HostPage {
+    /// Admitted hosts, including non-execution devices that the client filters.
+    hosts: Vec<TerminalHost>,
+    /// Last host ID to pass to the next page, when more remain.
+    next: Option<String>,
+}
+
+/// Fetch one page from the same account-scoped action as the web client.
+fn host_page(after: Option<Uuid>, update: &mut TerminalUpdate) -> Result<(), TerminalError> {
+    let body = after.map_or_else(
+        || "{}".to_owned(),
+        |after| serde_json::json!({ "after": after }).to_string(),
+    );
+    update.push(
+        0,
+        &Frame::Call {
+            call_id: HOST_LIST_CALL,
+            action_id: "remote.host.list",
+            input_json: body.as_bytes(),
+        },
+    )
+}
+
 /// An ordered terminal event attached to a particular session ID.
 #[derive(Deserialize)]
 struct Notice {
@@ -788,7 +902,7 @@ mod tests {
         ));
         let next = welcome(&client, 1);
         assert!(matches!(
-            decode_muxed_frame(&next.messages[1]).unwrap().frame,
+            decode_muxed_frame(&next.messages[2]).unwrap().frame,
             Frame::AttachTerm {
                 last_out_seq: 5,
                 last_in_seq: 1,
@@ -830,7 +944,7 @@ mod tests {
                 .any(|e| matches!(e, TerminalEvent::InputUnconfirmed))
         );
         assert!(matches!(
-            decode_muxed_frame(&next.messages[1]).unwrap().frame,
+            decode_muxed_frame(&next.messages[2]).unwrap().frame,
             Frame::AttachTerm {
                 last_out_seq: 5,
                 last_in_seq: 0,

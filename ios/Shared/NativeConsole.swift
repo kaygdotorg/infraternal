@@ -131,9 +131,22 @@ private final class ConsoleNetwork: NSObject, URLSessionWebSocketDelegate, @unch
     func close() { session.invalidateAndCancel() }
 }
 
+/// Retains the window that started the system authentication sheet.
+@MainActor
+private final class ConsoleAnchor: NSObject, ASWebAuthenticationPresentationContextProviding {
+    /// The window returned until the system sheet completes.
+    private let window: ASPresentationAnchor
+
+    /// Only create a provider once there is a visible app window.
+    init(window: ASPresentationAnchor) { self.window = window }
+
+    /// Leave presentation to the system using the initiating window.
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor { window }
+}
+
 /// Controls platform presentation and delegates session state and wire rules to Rust.
 @MainActor
-final class NativeConsoleModel: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
+final class NativeConsoleModel: NSObject, ObservableObject {
     /// The origin to sign into when there is no saved session.
     @Published var origin: String
     /// Identity shown only after the server confirms the current credential.
@@ -142,6 +155,8 @@ final class NativeConsoleModel: NSObject, ObservableObject, ASWebAuthenticationP
     @Published private(set) var hasCredential = false
     /// The account's live local-server sessions.
     @Published private(set) var sessions: [String] = []
+    /// Online hosts authorized to run a terminal.
+    @Published private(set) var hosts: [TerminalHost] = []
     /// The selected shell, including a terminal that ended while visible.
     @Published private(set) var selected: String?
     /// Whether the link can accept terminal actions.
@@ -163,6 +178,8 @@ final class NativeConsoleModel: NSObject, ObservableObject, ASWebAuthenticationP
     private let network = ConsoleNetwork()
     /// The system authentication sheet lives through its callback.
     private var sheet: ASWebAuthenticationSession?
+    /// The system auth session keeps a weak reference to its provider.
+    private var sheetAnchor: ConsoleAnchor?
     /// Complete the sheet exactly once, including a synchronous start refusal.
     private var sheetResult: CheckedContinuation<String, any Error>?
     /// Only the visible Console runs a socket pump.
@@ -283,7 +300,7 @@ final class NativeConsoleModel: NSObject, ObservableObject, ASWebAuthenticationP
     @Published private(set) var revision = 0
 
     /// Start or resume a terminal through the core, leaving any detached shell running.
-    func open() { run { try terminal.open(host: nil) } }
+    func open(host: String?) { run { try terminal.open(host: host) } }
 
     /// Attach to the person's selected terminal.
     func select(_ id: String) { run { try terminal.select(session: id) } }
@@ -291,6 +308,7 @@ final class NativeConsoleModel: NSObject, ObservableObject, ASWebAuthenticationP
     /// Send terminal bytes through the core. No local echo is manufactured.
     func input(_ bytes: Data) {
         guard ready else { return }
+        screen.markInput(bytes)
         run { try terminal.input(bytes: bytes) }
     }
 
@@ -301,13 +319,17 @@ final class NativeConsoleModel: NSObject, ObservableObject, ASWebAuthenticationP
 
     /// Present the pinned origin in a private system sheet.
     private func authenticate(_ attempt: PersonSignIn) async throws -> String {
-        guard let url = URL(string: attempt.authorizationUrl()) else { throw ConsoleFailure.systemSheet }
+        guard let url = URL(string: attempt.authorizationUrl()), let window = activeWindow() else {
+            throw ConsoleFailure.systemSheet
+        }
         return try await withCheckedThrowingContinuation { continuation in
             sheetResult = continuation
-            let auth = ASWebAuthenticationSession(url: url, callback: .customScheme(attempt.callbackScheme())) { url, error in
+            let auth = ASWebAuthenticationSession(url: url, callback: .customScheme(personCallbackScheme())) { url, error in
                 Task { @MainActor in self.finishSheet(url: url, error: error) }
             }
-            auth.presentationContextProvider = self
+            let provider = ConsoleAnchor(window: window)
+            sheetAnchor = provider
+            auth.presentationContextProvider = provider
             auth.prefersEphemeralWebBrowserSession = true
             sheet = auth
             if !auth.start() { finishSheet(url: nil, error: ConsoleFailure.systemSheet) }
@@ -319,17 +341,18 @@ final class NativeConsoleModel: NSObject, ObservableObject, ASWebAuthenticationP
         guard let result = sheetResult else { return }
         sheetResult = nil
         sheet = nil
+        sheetAnchor = nil
         if let url { result.resume(returning: url.absoluteString) }
         else { result.resume(throwing: error ?? ConsoleFailure.systemSheet) }
     }
 
     /// The system sheet attaches to this app's active window.
-    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+    private func activeWindow() -> ASPresentationAnchor? {
         #if os(macOS)
-        return NSApp.keyWindow ?? ASPresentationAnchor()
+        return NSApp.keyWindow
         #else
         return UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows).first(where: \.isKeyWindow) ?? ASPresentationAnchor()
+            .flatMap(\.windows).first(where: \.isKeyWindow)
         #endif
     }
 
@@ -349,6 +372,7 @@ final class NativeConsoleModel: NSObject, ObservableObject, ASWebAuthenticationP
         terminal = TerminalClient()
         selected = nil
         sessions = []
+        hosts = []
         connected = false
         ready = false
         inputUnconfirmed = false
@@ -425,6 +449,7 @@ final class NativeConsoleModel: NSObject, ObservableObject, ASWebAuthenticationP
                 connected = true
                 status = ""
             case let .sessions(ids): sessions = ids
+            case let .hosts(hosts): self.hosts = hosts
             case let .selected(id):
                 selected = id
                 ready = false
@@ -439,6 +464,7 @@ final class NativeConsoleModel: NSObject, ObservableObject, ASWebAuthenticationP
                 changed = true
             case .ready:
                 ready = true
+                changed = true
                 status = inputUnconfirmed ? "Check your last input. The server didn’t confirm it." : ""
                 inputUnconfirmed = false
             case .catchingUp:
@@ -487,7 +513,12 @@ struct NativeConsole: View {
                     Button("Sign out") { Task { await model.signOut() } }.disabled(model.busy)
                 }
                 HStack {
-                    Button("New terminal", action: model.open).disabled(!model.connected)
+                    Menu("New terminal") {
+                        Button("Server") { model.open(host: nil) }
+                        ForEach(model.hosts, id: \.id) { host in
+                            Button(host.name) { model.open(host: host.id) }
+                        }
+                    }.disabled(!model.connected)
                     Menu("Sessions") {
                         ForEach(model.sessions, id: \.self) { id in
                             Button(String(id.prefix(8))) { model.select(id) }
