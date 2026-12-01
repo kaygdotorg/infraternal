@@ -104,7 +104,8 @@ access (#341 B19).
     Proxmox. The server ships as a static binary with a systemd unit, and also
     as a container image.
     - *Later (owner, 2026-12-01, #580):* the owner has opened HA work for
-      coordinators (see D416).
+      coordinators (see D416). All HA is Enterprise, including the manual
+      standby; D19 stays for Community.
 20. **Platforms.** Agents first for linux x86_64 and aarch64. armv7 comes when
     CI is cheap, then macOS (host stats for Macs). FreeBSD only on demand. The
     server runs on linux x86_64 and aarch64.
@@ -721,6 +722,9 @@ access (#341 B19).
        (signed, uploaded to the server), which works on every path; the
        server-relay recording remains available where an independent copy is
        required;
+       - *Amended (owner, 2026-12-01, #580):* the server-in-path parts for
+         recording are amended by D416 — the node keeps sessions and a
+         recorder role stores recordings.
      - order: predictive local echo first (client-only), then the WebRTC
        direct path, then a KCP vs QUIC benchmark on India↔Germany, after the
        remote-agent transport (D114).
@@ -787,8 +791,9 @@ access (#341 B19).
      the open product.
      - *Later (owner, 2026-11-21, #557):* commercial code is not an ee/ directory: it lives in kayg/infraternal-enterprise (D277).
      - *Later (owner, 2026-12-01, #580):* the owner has opened HA work for
-       coordinators (see D416). Who gets HA (open vs. Enterprise) is unchanged
-       here; question 8 in `docs/design/coordination-role.md` is still open.
+       coordinators (see D416). All HA is Enterprise, including the manual
+       standby ("all ha in ent"), consistent with this decision; D19 stays
+       for Community.
 137. **Transport proof before UI (T7):** the orchestrator enrolls o1, o2 and
      minipc01 with the operator join command and runs chaos tests
      (NetBird/Tailscale restarts, agent restarts, network loss, a 300 ms+
@@ -1263,6 +1268,8 @@ access (#341 B19).
        restart leaves every certificate at least 3.5 days. While locked,
        administrators are notified, and again before any certificate gets
        close to expiry.
+     - *Later (owner, 2026-12-01, #580):* after a coordinator takeover, the CA
+       stays locked until one passkey tap (see D416).
 169. **WireGuard engines (#81, research/mesh-engines):**
      - Linux kernel WireGuard is driven by **our own small typed netlink
        client** (on MIT/Apache crates, chunked peer updates; measured 66 ms
@@ -1537,6 +1544,9 @@ access (#341 B19).
        group or role; recorded by the infraternal agent, signed and uploaded;
        a compact binary format with timing, replayed with the same terminal
        renderer; kept 90 days; an enterprise feature.
+       - *Amended (owner, 2026-12-01, #580):* the server-in-path parts for
+         recording are amended by D416 — the node keeps sessions and a
+         recorder role stores recordings.
 187. **Several people on one instance (owner, 2026-10-08, backend grill round 5; refines D154):**
      - **Visibility:** owners and admins see every session; everyone else sees
        only their own. Joining a colleague's session goes through explicit
@@ -2774,6 +2784,8 @@ access (#341 B19).
        stays on the machine and is fetched on demand. Results state their
        coverage ("searched 12 of 14 machines"). A machine can be pinned to
        send everything when outage-time completeness matters.
+       - *Amended (owner, 2026-12-01, #580):* the log summary moves to a logs
+         node; without one, the coordinator's machine has that role (see D416).
      - **Engine:** SQLite FTS5 (SQLite already ships) goes to a production
        spike first; our own small index stays a challenger for hot recent
        data. Tantivy is not used (+3.6 MB, new lines searchable too slowly).
@@ -5662,7 +5674,7 @@ access (#341 B19).
      - **Grants.** Grants come from the app only (D410, no exception).
 
 416. **The server becomes the coordinator role (owner, 2026-12-01, #580;
-     extends D163, D197, D402; amends D10, D128; opens HA work under D19, D136):**
+     extends D163, D197, D402; amends D10, D128, D186, D260; opens HA work under D19, D136):**
      - **Coordinator role only.** The server becomes the coordinator role. It
        only coordinates; other duties are node roles (logs, canvas/UI,
        publish, relay, Secrets, credential proxy, backup): "the server should
@@ -5677,7 +5689,9 @@ access (#341 B19).
      - **HA.** Active/active coordinators with an odd number (3) later; the
        first slice is one active and one standby that the owner promotes. The
        replication library is a foundation choice brought to the owner with
-       measurements.
+       measurements. All HA is Enterprise, including the manual standby
+       (owner, 2026-12-01: "all ha in ent"; consistent with D136; D19 stays
+       for Community).
      - **Grant key.** Session permissions are signed by a separate
        short-lived grant key that the CA certifies (owner, 2026-12-01,
        agreed).
@@ -5688,6 +5702,23 @@ access (#341 B19).
      - **Host setup over SSH.** SSH for setting up a new host runs on the
        person's own device (app or CLI) by default; a jump node they pick
        when the device cannot reach the host (owner, 2026-12-01: "correct!").
+     - **Recordings.** The node keeps sessions; a recorder role stores
+       recordings (owner, 2026-12-01, agreed; amends the server-in-path parts
+       of D128 and D186 for recording).
+     - **CA after takeover.** After a takeover the CA stays locked until one
+       passkey tap (owner, 2026-12-01, agreed; consistent with D168).
+     - **Log summary.** The log summary (D260) moves to a logs node; without
+       one, the coordinator's machine has that role (owner, 2026-12-01,
+       agreed).
+     - **Command and role names.** The command name stays `infraternal server`
+       (owner, 2026-12-01: "let's keep using the name server"); "coordinator"
+       is the role name in docs.
+     - **Relay role on server nodes.** Every server node is marked as a relay
+       node and runs relays the same way as any other relay node (owner,
+       2026-12-01): "every server node should just be marked as a relay node
+       and it should run relays in the same fashion as any other relay node".
+     - **Schedule.** The backend work starts now, independent of the new UI
+       (owner, 2026-12-01).
 
 417. **Design foundations for the new app shell (owner, 2026-12-01, #691;
      amends D372):** owner replied "agreed" to all 8 recommendations in
