@@ -193,6 +193,7 @@ fn prune_directory_with(
 
     let mut leftovers: Vec<(String, PathBuf)> = Vec::new();
     let mut releases: Vec<(String, PathBuf)> = Vec::new();
+    let mut stray_releases: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries {
         let Ok(entry) = entry else {
             continue;
@@ -204,7 +205,14 @@ fn prune_directory_with(
         if is_pruning_name(name) {
             leftovers.push((name.to_owned(), entry.path()));
         } else if infraternal_plugin_api::release_version::channel(name).is_some() {
-            releases.push((name.to_owned(), entry.path()));
+            let path = entry.path();
+            if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                releases.push((name.to_owned(), path));
+            } else {
+                // Plain files or symlinks with a release name are not downloaded
+                // releases and must never consume one of the `keep` slots (P3-4).
+                stray_releases.push((name.to_owned(), path));
+            }
         }
     }
 
@@ -224,13 +232,18 @@ fn prune_directory_with(
         }
     }
 
-    // Order valid releases newest first so the newest `keep` entries stay.
+    // Order valid release folders newest first so the newest `keep` real folders stay.
     releases.sort_by(|(a, _), (b, _)| compare_versions(b, a));
     let mut to_remove: Vec<(String, PathBuf)> = Vec::new();
     for (index, (version, path)) in releases.into_iter().enumerate() {
         if index < keep || protected.contains(&version) {
             report.kept.push(version);
         } else {
+            to_remove.push((version, path));
+        }
+    }
+    for (version, path) in stray_releases {
+        if !protected.contains(&version) {
             to_remove.push((version, path));
         }
     }

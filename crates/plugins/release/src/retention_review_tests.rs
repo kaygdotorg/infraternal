@@ -132,6 +132,30 @@ fn finding_a_disagreeing_undo_record_still_protects_the_switch_source() {
     assert!(left.contains(&v[1]), "switch source removed: {left:?}");
 }
 
+/// A plain file or a link that happens to carry a release name is not a downloaded
+/// release, so it must not push a real release out of the newest three (J1523 P3-4).
+#[test]
+fn finding_a_stray_file_or_link_takes_no_keep_slot() {
+    let data = Data::new();
+    let v = edges(4);
+    for version in &v {
+        release(&data.payloads(), version);
+    }
+    private(&data.payloads().join("edge-20261220T000000Z"), b"stray");
+    std::os::unix::fs::symlink(
+        "/nonexistent",
+        data.payloads().join("edge-20261221T000000Z"),
+    )
+    .unwrap();
+    let report = prune_directory(&data.payloads(), KEEP_RELEASES, &Protected::default());
+    for kept in &v[1..] {
+        assert!(
+            data.payloads().join(kept).is_dir(),
+            "real release {kept} removed; report={report:?}"
+        );
+    }
+}
+
 /// A trial must not wait for old releases to be deleted: `commit` is what opens the
 /// server to terminals, so `commit` must return before old releases are unlinked (J1523 P2-1).
 #[test]
