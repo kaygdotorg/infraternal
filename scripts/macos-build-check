@@ -79,6 +79,8 @@ portable=(
 for crate in "${portable[@]}"; do
     cargo test --locked -p "$crate"
 done
+# The name lookups and dials are a feature of the plugin API (#580).
+cargo test --locked -p infraternal-plugin-api --features name-lookup --lib -- name_lookup
 # The SSH plugin's integration tests drive the Linux installer and its
 # runtime guard; its library tests (including the unreaped child-exit check)
 # are portable.
