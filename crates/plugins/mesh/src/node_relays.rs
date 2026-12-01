@@ -358,6 +358,7 @@ impl RelayManager {
     }
 
     /// Forward a host wake or network-change event to the active relay paths, if running.
+    #[allow(dead_code)] // Wired to Slice B's network-change bus once B lands on dev (#580).
     pub(crate) fn network_changed(&self, woke: bool) {
         let paths = lock(&self.state)
             .paths
