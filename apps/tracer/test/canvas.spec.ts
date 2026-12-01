@@ -823,7 +823,8 @@ test("copyable values: the highlight hugs the text with even padding, on keys an
     const row = [...document.querySelectorAll(".canvas-popover .ui-kv-row")].find((node) => node.textContent!.includes("Virtualization"))!;
     const span = row.querySelector(`.ui-kv-${which} .ui-kv-text`)!;
     const text = document.createRange();
-    text.selectNodeContents([...span.childNodes].find((node) => node.nodeType === 3)!);
+    // Include wrap tokens in the glyph bounds. Values draw those spans to keep each word intact.
+    text.selectNodeContents(span);
     const box = span.getBoundingClientRect(), glyphs = text.getBoundingClientRect();
     return { left: glyphs.left - box.left, right: box.right - glyphs.right };
   }, kind);
@@ -834,6 +835,160 @@ test("copyable values: the highlight hugs the text with even padding, on keys an
   }
   // Wrapped values keep a highlight per line: the decoration is cloned across the lines.
   expect(await page.evaluate(() => getComputedStyle(document.querySelector(".ui-kv-text")!).getPropertyValue("box-decoration-break"))).toBe("clone");
+});
+
+// Compare the first glyph line and the whole row while the copy confirmation is on screen.
+for (const stacked of [false, true]) test(`copy feedback keeps the ${stacked ? "stacked" : "inline"} value on its original line`, async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openCanvas(page);
+  await page.locator(".ui-window").first().locator(".ui-window-pill").click();
+  await page.evaluate(() => Object.defineProperty(navigator.clipboard, "writeText", { value: async () => {} }));
+  const value = page.locator(".canvas-popover .ui-kv-value").first();
+  if (stacked) await value.evaluate((node) => {
+    const text = node.querySelector(".ui-kv-text")!;
+    text.removeAttribute("data-short");
+    text.textContent = "/a/long/path/ with separators / for a copy layout check / more text to force multiple lines";
+  });
+  const measure = () => value.evaluate((node) => {
+    const line = (element?: Element | null) => {
+      if (!element) return null;
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      const ranges: DOMRect[] = [];
+      while (walker.nextNode()) {
+        const range = document.createRange();
+        range.selectNodeContents(walker.currentNode);
+        ranges.push(...Array.from(range.getClientRects()));
+      }
+      const first = ranges[0];
+      if (!first) return null;
+      const sameLine = ranges.filter((r) => Math.abs(r.top - first.top) <= 1);
+      return { top: first.top, bottom: first.bottom, left: first.left, right: Math.max(...sameLine.map((r) => r.right)) };
+    };
+    const { offsetLeft, offsetTop, offsetWidth, offsetHeight } = node.parentElement!;
+    return { value: line(node.querySelector(".ui-kv-text"))!, key: line(node.parentElement!.querySelector(".ui-kv-key .ui-kv-text"))!, copied: line(node.querySelector(".ui-copied")), row: { offsetLeft, offsetTop, offsetWidth, offsetHeight } };
+  });
+  await expect(value).toBeVisible();
+  await value.evaluate(async () => { await document.fonts.ready; });
+  const before = await measure();
+  expect(before.value.top > before.key.bottom).toBe(stacked);
+  await value.focus();
+  await value.press("Enter");
+  await expect(value.locator(".ui-copied")).toHaveText("Copied");
+  const during = await measure();
+  const edge = stacked ? "left" : "right";
+  for (const coordinate of [edge, "top", "bottom"] as const) {
+    expect(Math.abs(during.copied![coordinate] - during.value[coordinate]), coordinate).toBeLessThanOrEqual(1);
+  }
+  expect(during.row).toEqual(before.row);
+  await expect(value.locator(".ui-kv-text")).toHaveCSS("opacity", "1");
+  expect((await measure()).row).toEqual(before.row);
+});
+
+/** A grouped list uses the shipped shared CSS to paint flush edges and keep keyboard travel instant. */
+test("shared row tint reaches the card edges and follows the input's motion", async ({ page }) => {
+  await openCanvas(page);
+  await page.evaluate(() => {
+    const card = document.createElement("div");
+    card.className = "ui-row-card";
+    card.style.cssText = "position:fixed;top:20px;left:20px;width:320px;z-index:9999";
+    for (const label of ["First", "Middle", "Last"]) {
+      const row = document.createElement("button");
+      row.className = "ui-list-tint";
+      row.textContent = label;
+      card.append(row);
+    }
+    document.body.append(card);
+  });
+  const card = page.locator(".ui-row-card").last();
+  const rows = card.locator("button");
+  const geometry = await card.evaluate((node) => {
+    const box = node.getBoundingClientRect(), css = getComputedStyle(node);
+    return [...node.children].map((row) => {
+      const r = row.getBoundingClientRect(), style = getComputedStyle(row);
+      return {
+        left: r.left - box.left, right: box.right - r.right,
+        top: r.top - box.top, bottom: box.bottom - r.bottom,
+        outer: parseFloat(css.borderTopLeftRadius) - parseFloat(css.borderLeftWidth),
+        border: parseFloat(css.borderLeftWidth),
+        tl: parseFloat(style.borderTopLeftRadius), tr: parseFloat(style.borderTopRightRadius),
+        bl: parseFloat(style.borderBottomLeftRadius), br: parseFloat(style.borderBottomRightRadius),
+      };
+    });
+  });
+  for (const r of geometry) {
+    expect(r.left).toBeCloseTo(r.border, 1);
+    expect(r.right).toBeCloseTo(r.border, 1);
+  }
+  expect(geometry[0]).toMatchObject({ top: geometry[0]!.border, tl: geometry[0]!.outer, tr: geometry[0]!.outer, bl: 0, br: 0 });
+  expect(geometry[1]).toMatchObject({ tl: 0, tr: 0, bl: 0, br: 0 });
+  expect(geometry[2]).toMatchObject({ bottom: geometry[2]!.border, tl: 0, tr: 0, bl: geometry[2]!.outer, br: geometry[2]!.outer });
+  const middle = rows.nth(1);
+  const nextTint = () => middle.evaluate((node) => new Promise<{ property: string; duration: number; easing: string } | null>((resolve) => {
+    node.addEventListener("transitionrun", (event) => {
+      const timing = node.getAnimations()[0]?.effect?.getTiming();
+      resolve({ property: (event as TransitionEvent).propertyName, duration: Number(timing?.duration), easing: timing?.easing ?? "" });
+    }, { once: true });
+    setTimeout(() => resolve(null), 500);
+  }));
+  await middle.scrollIntoViewIfNeeded();
+  await page.mouse.move(1000, 10);
+  await expect.poll(() => middle.evaluate((node) => node.getAnimations().length)).toBe(0);
+  const enter = nextTint();
+  await middle.hover();
+  expect(await enter).toMatchObject({ property: "background-color" });
+  await expect(middle).toHaveCSS("transition-timing-function", "cubic-bezier(0.23, 1, 0.32, 1), cubic-bezier(0.23, 1, 0.32, 1)");
+  expect((await enter)!.duration).toBeCloseTo(120);
+  await expect.poll(() => middle.evaluate((node) => node.getAnimations().length)).toBe(0);
+  const leave = nextTint();
+  await page.mouse.move(1000, 10);
+  expect(await leave).toMatchObject({ property: "background-color", duration: 120 });
+  await expect.poll(() => middle.evaluate((node) => node.getAnimations().length)).toBe(0);
+  const select = nextTint();
+  await middle.evaluate((node) => node.setAttribute("aria-pressed", "true"));
+  expect(await select).toMatchObject({ property: "background-color", duration: 120 });
+  await expect.poll(() => middle.evaluate((node) => node.getAnimations().length)).toBe(0);
+  const deselect = nextTint();
+  await middle.evaluate((node) => node.setAttribute("aria-pressed", "false"));
+  expect(await deselect).toMatchObject({ property: "background-color", duration: 120 });
+  await rows.first().focus();
+  await page.keyboard.press("Tab");
+  await expect(middle).toBeFocused();
+  await expect(middle).toHaveCSS("transition-duration", "0s, 0s");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await rows.last().hover();
+  await expect(rows.last()).toHaveCSS("transition-duration", "0s, 0s");
+});
+
+/** A scroller inside any window has the same quiet thumb as Settings. Its width never shifts. */
+test("window scrollers have no visible native track at rest", async ({ page }) => {
+  await openCanvas(page);
+  const surface = page.locator(".ui-window-body").first();
+  await surface.evaluate((body) => {
+    const pane = document.createElement("div");
+    pane.id = "window-scroll-test";
+    pane.style.cssText = "position:absolute;inset:0;overflow:auto";
+    const content = document.createElement("div");
+    content.style.height = "300vh";
+    pane.append(content);
+    body.append(pane);
+  });
+  const pane = page.locator("#window-scroll-test");
+  const read = () => pane.evaluate((node) => {
+    const style = getComputedStyle(node);
+    const paint = document.createElement("canvas").getContext("2d")!;
+    const thumb = style.scrollbarColor.match(/^(?:rgba?|color)\([^)]*\)/)?.[0];
+    if (thumb) { paint.fillStyle = thumb; paint.fillRect(0, 0, 1, 1); }
+    return { colour: style.scrollbarColor, thumbAlpha: paint.getImageData(0, 0, 1, 1).data[3]! / 255,
+      width: style.scrollbarWidth, client: node.clientWidth };
+  });
+  const rest = await read();
+  expect(rest.colour).toBe("rgba(0, 0, 0, 0) rgba(0, 0, 0, 0)");
+  expect(rest.width).toBe("thin");
+  await pane.evaluate((node) => { node.scrollTop = 100; });
+  await expect(pane).toHaveAttribute("data-scrolling", "");
+  await expect.poll(async () => (await read()).thumbAlpha).toBeGreaterThan(0.35);
+  expect((await read()).client).toBe(rest.client);
+  await expect.poll(read).toEqual(rest);
 });
 
 // ---- nothing in the bottom-left corner -------------------------------------------------------

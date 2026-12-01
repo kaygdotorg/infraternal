@@ -206,6 +206,7 @@ rust_check_cli_plugin_compile_out() {
         infraternal-plugin-host-facts
         infraternal-plugin-mesh
         infraternal-plugin-relay
+        infraternal-plugin-secrets
         infraternal-plugin-ssh
         infraternal-server
         sqlx
@@ -563,6 +564,7 @@ rust_verify_fast() {
     rust_run_gate "head-to-head kit tests" python3 -m unittest discover -s research/head-to-head/kit -p "test_*.py"
     rust_run_gate "Traefik component manifest" python3 -m unittest discover -s scripts/release -p traefik_component_test.py
     rust_run_gate "release component publication" python3 scripts/release/test.py
+    rust_run_gate "release signer" bun test scripts/release/worker.test.ts
     rust_run_gate "test" rust_test_workspace
     rust_run_gate "tracer unit suite" ts_verify_units
     rust_run_gate "SSH inode reuse fixture" scripts/test-ssh-inode-reuse

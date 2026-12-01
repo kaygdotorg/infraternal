@@ -206,9 +206,9 @@ export async function buildSite(options: SiteOptions): Promise<void> {
   if (!installScript.success) throw new Error(`install script: ${installScript.logs.map(String).join("; ")}`);
   await cp(resolve(root, "scripts/release/install.sh"), resolve(out, "install.sh"));
   await cp(resolve(root, "release/allowed_signers"), resolve(out, "allowed_signers"));
-  // Invoke the release Function only for object URLs, preserving the static /releases/ landing page.
+  // Route release objects and script requests through Pages Functions.
   await writeFile(resolve(out, "_routes.json"), JSON.stringify({
-    version: 1, include: ["/releases/*"], exclude: ["/releases/"],
+    version: 1, include: ["/releases/*", "/install"], exclude: ["/releases/"],
   }) + "\n");
 
   const chrome = (title: string, body: string, area: "home" | "docs" | "install" | "releases" | "changelog", main: "docs" | "site" = "site", here?: string): string => sitePage({ title, body, area, main, ...(here ? { here } : {}) });

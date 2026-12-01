@@ -26,8 +26,9 @@ const CASES = [
   { name: "desktop at the largest UI size", width: 1440, height: 900, size: "150" },
 ] as const;
 
+/** Opens the mock Console scene at the requested viewport and optional saved UI size. */
 async function open(page: Page, width: number, height: number, size: string | undefined): Promise<void> {
-  if (size) await page.addInitScript((value) => localStorage.setItem("tracer.ui-size.v2", value), size);
+  if (size) await page.addInitScript((value) => localStorage.setItem("tracer.ui-size.v3", value), size);
   await page.setViewportSize({ width, height });
   await page.goto("/?mock=1&proto=clusters&scene=1&theme=ink&bg=none");
   await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });

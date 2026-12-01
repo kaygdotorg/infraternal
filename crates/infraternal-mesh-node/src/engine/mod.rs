@@ -10,6 +10,9 @@ pub mod packet_flow_host;
 /// Keep the provider's WireGuard identity and snapshot in its private container.
 #[cfg(target_vendor = "apple")]
 mod provider_store;
+/// Generate local PMTU feedback for the relay path.
+#[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+mod relay_mtu;
 /// Bind the Apple userspace device socket.
 #[cfg(target_vendor = "apple")]
 pub mod udp;

@@ -517,9 +517,19 @@ class Binary:
 
     def until(self, marker, credit=True):
         """Process frames until `marker` appears in recent output; HANG only detects a hang."""
+        # Reset the hang guard whenever output bytes advance so slow, steady
+        # streaming under heavy CPU load (such as 12 MiB ring-wrap tests) does
+        # not trip a fixed wall-clock cap while still failing on a real stall.
+        last_out = self.out
         deadline = time.monotonic() + HANG
         while marker not in self.data[max(0, len(self.data) - 32768):]:
-            assert time.monotonic() < deadline
+            if self.out > last_out:
+                last_out = self.out
+                deadline = time.monotonic() + HANG
+            assert time.monotonic() < deadline, (
+                f'timed out after {HANG}s without output progress waiting for {marker!r} '
+                f'(out={self.out}, tail={bytes(self.data[-128:])!r})'
+            )
             self.process(credit)
 
     def wait_for_shell(self):

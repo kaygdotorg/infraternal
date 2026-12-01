@@ -66,6 +66,7 @@ function paint(core: CoreScreen, theme: AppearanceTheme): void {
   const mine = ++latest;
   if (theme.background === "solid" && theme.grain === 0) {
     // Nothing to draw: no image behind the windows and no grain, so the properties are cleared without loading anything.
+    document.documentElement.removeAttribute("data-look-gradient");
     core.setBackdrop("");
     document.documentElement.style.setProperty("--look-grain-url", "none");
     return;

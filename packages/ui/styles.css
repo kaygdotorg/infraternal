@@ -3,10 +3,10 @@
 /* One type system (D372, TASTE section 2): the sizes of the sign-in-derived roles (--ui-size-*, further down), the same on every
    platform except body, which is set once for phones. --row is the list row height (macOS sidebar 28 px, iOS 44 px). --text-input is the one
    size that is not a role: it stays 16 px on touch so iOS never zooms. */
-:root { --ui-base: 1.1; font-size: calc(16px * var(--ui-base) * var(--ui-scale, 1)); --ui-press-scale: 0.97; --ui-press-scale-small: 0.94; --ui-press-scale-soft: 0.98; --row: 1.75rem; }
-/* The UI's base size (owner, 2026-11-01: "110% should be the new 100%"): a desktop's UI is drawn at 1.1 times the 16 px root and
-   the UI size slider (--ui-scale, 50-150 %) is relative to it. A touch screen keeps 1: it already has its own larger sizes below
-   (16 px text, 44 px rows) and its width is the screen's. Phones taking the 1.1 as well is this one number. */
+:root { --ui-base: 1; font-size: calc(16px * var(--ui-base) * var(--ui-scale, 1)); --ui-press-scale: 0.97; --ui-press-scale-small: 0.94; --ui-press-scale-soft: 0.98; --row: 1.75rem; }
+/* The UI's base size (owner, 2026-11-30: the old 90% is the new 100%): the desktop starts at 16 px, and the UI size slider
+   (--ui-scale, 50-150 %) is relative to it. A touch screen also keeps 1: it already has its own larger sizes below (16 px text,
+   44 px rows) and its width is the screen's. */
 @media (pointer: coarse) { :root { --ui-base: 1; } }
 @media (pointer: coarse) { :root { --row: 2.75rem; } }
 
@@ -95,6 +95,39 @@
 .tip-pos[data-tip-lines="2"] :is(.tip, .tip-sizer) { max-width: calc(var(--tip-content-max) + 1.25rem + 2px); }
 .tip-pos[data-tip-lines="2"] :is(.tip-label:not(.is-leaving), .tip-measure-label) { display: -webkit-box; max-height: 2.4em; overflow: hidden; overflow-wrap: anywhere;
   -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; text-overflow: ellipsis; white-space: normal; }
+/* Pointer tints use one short ease-out. Keyboard focus and reduced motion apply their state immediately. */
+:root { --ui-tint-time: var(--t-press); }
+[data-focus-ring="on"] :focus-visible, [data-keyboard-tint] { --ui-tint-time: 0s; }
+@media (prefers-reduced-motion: reduce) { :root { --ui-tint-time: 0s; } }
+
+/* A grouped card owns its edge. Rows carry the padding so the paint reaches that edge and
+   the first and last rows take the card's inner corners. */
+.ui-row-card {
+  --ui-row-border: 1px;
+  --ui-row-corner: calc(var(--r-md) - var(--ui-row-border));
+  display: flex; flex-direction: column; min-width: 0;
+  padding: 0; border: var(--ui-row-border) solid var(--line); border-radius: var(--r-md);
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.ui-row-card > .ui-list-tint {
+  box-sizing: border-box; inline-size: 100%; margin-inline: 0; border-radius: 0;
+}
+.ui-row-card > .ui-list-tint:first-child { border-start-start-radius: var(--ui-row-corner); border-start-end-radius: var(--ui-row-corner); }
+.ui-row-card > .ui-list-tint:last-child { border-end-start-radius: var(--ui-row-corner); border-end-end-radius: var(--ui-row-corner); }
+[data-focus-ring="on"] .ui-row-card > .ui-list-tint:focus-visible { outline-offset: -2px; }
+
+:is(.ui-list-tint, .bm-head, .bm-leaf, .cl-row, .ui-window-menu-item),
+.result::before, .ui-sp .ui-sp-row::before {
+  transition: background-color var(--ui-tint-time) var(--ease-out), var(--ui-tint-other, color var(--ui-tint-time) var(--ease-out));
+}
+.ui-list-tint:is([data-selected="true"], [aria-selected="true"], [aria-pressed="true"], :has(> [data-selected="true"])),
+.result[aria-selected="true"]::before { background-color: var(--ui-row-selected, var(--accent-soft)); }
+@media (hover: hover) and (pointer: fine) {
+  :is(.ui-list-tint, .bm-head, .bm-leaf, .cl-row):hover:not(:disabled) { background-color: var(--hover); }
+  .ui-list-tint:is([data-selected="true"], [aria-selected="true"], [aria-pressed="true"], :has(> [data-selected="true"])):hover { background-color: var(--ui-row-selected, var(--accent-soft)); }
+  .result:hover:not(:disabled):not([aria-selected="true"], [data-keyboard-tint] *)::before { background-color: var(--hover); }
+}
+
 .ui-button {
   min-height: var(--ui-button-height, 2.75rem);
   padding: var(--ui-button-padding, 0 0.75rem);
@@ -116,7 +149,7 @@
   border: 0;
   font: var(--ui-button-font, inherit);
   letter-spacing: var(--ui-button-letter-spacing, normal);
-  transition: var(--ui-button-transition, transform var(--t-press) var(--ease-out, ease), background-color var(--t-pop) ease, color var(--t-press) ease);
+  transition: var(--ui-button-transition, transform var(--t-press) var(--ease-out), background-color var(--ui-tint-time) var(--ease-out), color var(--ui-tint-time) var(--ease-out));
 }
 /* A pair sizes to each label, then wraps a whole button when the row runs out of room. Text stays on one line. The secondary
    action gets the shared visible outline and a quiet fill, so it reads as a button beside a filled primary action. */
@@ -436,7 +469,7 @@
   --ui-size-label: 0.8125rem;
   --ui-size-button: 0.84375rem;
   --ui-size-eyebrow: 0.75rem;
-  /* The one title size (D372) for every large title (sign-in, add host, access): 22 px at the default 110 % desktop root (1.25 rem x 17.6 px),
+  /* The one title size (D372) for every large title (sign-in, add host, access): 20 px at the default 100 % desktop root (1.25 rem x 16 px),
      22 px on a phone too (1.375 rem x its 16 px root, set in the touch block). Titles of a window or a section are the name role, not this. */
   --ui-size-title: 1.25rem;
   /* The older names, kept as aliases of the sizes above so a reader never has two scales: on desktop body text in a row is a label,
@@ -526,6 +559,16 @@
   transition: background-color var(--t-press) ease, transform var(--t-press) var(--ease-out, ease-out);
 }
 .ui-window-pill:active { transform: scale(var(--ui-press-scale)); }
+/* A card without a frame lock can use all the header space left by its actions. */
+.ui-window:not(:has(> .ui-window-lock)) .ui-window-pill { max-width: 100%; }
+/* The caption shares a baseline even with separate heading and interface fonts. The mark's
+   baseline is the bottom of a cap-height slot, so its glyph centres on the heading's capital ink. */
+.ui-window-caption {
+  display: inline-flex; align-items: baseline; min-width: 0; gap: 0.5rem;
+  font-family: var(--font-heading, inherit);
+}
+.ui-window-mark-slot { display: block; position: relative; flex: none; width: var(--ui-icon); height: 1cap; }
+.ui-window-mark-slot[hidden] { display: none; }
 .ui-window-mark { display: grid; flex: none; place-items: center; width: var(--ui-icon); height: var(--ui-icon); color: var(--fg-2); }
 .ui-window-mark svg { width: 100%; height: 100%; fill: currentColor; stroke: none; }
 /* Line glyphs (a flow's mark, not a host platform) draw as the 1.5 stroke icons everywhere else. */
@@ -534,6 +577,7 @@
    width. Opacity and transform only; `data-setup` on the mark says which of ring, tick, hidden (a flight carries a copy)
    or rest the slot is in, and hides the icon underneath until the ring is done. */
 .ui-window-mark { position: relative; }
+.ui-window-mark-slot > .ui-window-mark { position: absolute; inset-inline-start: 0; top: 50%; transform: translateY(-50%); }
 .ui-window-mark[data-setup] > svg { transition: opacity var(--t-panel) var(--ease-out); }
 .ui-window-mark[data-setup="ring"] > svg, .ui-window-mark[data-setup="tick"] > svg, .ui-window-mark[data-setup="hidden"] > svg { opacity: 0; }
 .ui-setup-ring { position: absolute; inset: 0; display: block; color: var(--fg-2); pointer-events: none; transition: opacity var(--t-panel) var(--ease-out); }
@@ -562,14 +606,14 @@
   .ui-setup-check path { transition: none; }
   .ui-setup-fill, .ui-setup-ring, .ui-window-mark[data-setup] > svg { transition-duration: var(--t-press); }
 }
-.ui-window-title { display: inline-flex; min-width: 0; overflow: hidden; }
-.ui-window-user { color: var(--ui-text-secondary); font-weight: var(--fw-secondary); }
+.ui-window-title { display: inline-flex; align-items: baseline; min-width: 0; }
+.ui-window-user { color: var(--ui-text-secondary); font-family: var(--font-ui, inherit); font-weight: var(--fw-secondary); }
 .ui-window-host { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* The title gives way before the actions do, and the session name before the host: flex-shrink 100000 keeps
    .ui-window-title from losing even a fraction of a pixel (which triggers ellipsis on monospace text) while
    the session still has width to yield (TASTE §4). */
 .ui-window-title { flex: 0 1 auto; }
-.ui-window-session { flex: 0 100000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--fg-3); font-weight: var(--fw-secondary); }
+.ui-window-session { flex: 0 100000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--fg-3); font-family: var(--font-ui, inherit); font-weight: var(--fw-secondary); }
 /* In a narrow header the login goes first (it is the quietest part of the name). */
 .ui-window-head { container-type: inline-size; }
 @container (max-width: 35rem) { .ui-window-user { display: none; } }
@@ -591,13 +635,13 @@
 .ui-window-actions:empty { display: none; }
 .ui-window-action {
   position: relative; display: grid; place-items: center; width: calc(var(--ui-control-h) - 0.375rem); height: calc(var(--ui-control-h) - 0.375rem); padding: 0; border: 0; border-radius: 50%;
-  background: none; color: var(--fg-3); cursor: pointer; transition: background-color var(--t-press) ease, color var(--t-press) ease, transform var(--t-press) var(--ease-out, ease-out);
+  background: none; color: var(--fg-3); cursor: pointer; transition: background-color var(--ui-tint-time) var(--ease-out), color var(--ui-tint-time) var(--ease-out), transform var(--t-press) var(--ease-out);
 }
 /* On touch there is no frame lock to leave room for, so the pill may use the whole header less the actions: the host's name is
    never cut while there is room. The session name is secondary and goes whole (never as a lone "· …") in a phone-width card. */
 @media (pointer: coarse) {
   .ui-window-pill { max-width: 100%; }
-  @container (max-width: 25rem) { .ui-window-session { display: none; } }
+  @container (max-width: 25rem) { .ui-window:not([data-kind="settings"]) .ui-window-session { display: none; } }
   /* One visible size for every header pill (TASTE: window header pills are one size): the title pill and the actions pill are
      36 px tall, and the 44 px touch target comes from invisible padding around each (::after), never from a bigger pill. */
   .ui-window-pill, .ui-window-actions { height: 2.25rem; }
@@ -626,9 +670,9 @@
   .ui-window-actions[data-collapsible] > .ui-window-action.ui-window-more { display: grid; }
   /* The title's room is the pill's half of the header: the window's mark and session name give way first, at any narrow
      width (a half on a phone too), so the title is never squeezed out. */
-  .ui-window-session { display: none; }
+  .ui-window:not([data-kind="settings"]) .ui-window-session { display: none; }
   /* The mark names the machine's system and leads the pill on a phone, whatever the width (TASTE: the window pill names the machine by its system). */
-  @media (pointer: fine) { .ui-window-mark { display: none; } }
+  @media (pointer: fine) { .ui-window-mark-slot { display: none; } }
 }
 /* The anchored popover (anchored-popover.ts) floats inside its stage at the coordinates the placement computes. */
 .ui-anchored-popover { position: absolute; z-index: var(--z-overlay); overflow: hidden; border-radius: var(--r-md); }
@@ -668,7 +712,7 @@
    keeps its box and its marker (the status dot); only its words fade, and the question fades in over them, starting where the
    label started (row-confirm.ts sets the padding from the label's own offset). */
 .bm-row[data-asking] { position: relative; }
-.bm-row > .bm-leaf { transition: transform var(--t-press) var(--ease-out, ease-out), opacity var(--t-press) var(--ease-out, ease-out); }
+.bm-row > .bm-leaf { --ui-tint-other: transform var(--t-press) var(--ease-out), opacity var(--t-press) var(--ease-out); }
 .bm-row > .bm-leaf > * { transition: opacity var(--t-press) var(--ease-out, ease-out); }
 .bm-row[data-asking] > .bm-leaf { pointer-events: none; }
 .bm-row[data-asking] > .bm-leaf > :not(.glyph) { opacity: 0; }
@@ -679,7 +723,7 @@
 .ui-row-ask-q { flex: none; margin-right: 0.25rem; color: var(--fg); font-weight: var(--fw-body, 500); } /* the label's own weight: same text, turned into a question */
 .ui-row-ask-effect { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .ui-row-ask-dot { color: var(--fg-3); }
-.ui-row-ask button { position: relative; flex: none; height: calc(100% - 0.375rem); padding: 0 0.25rem; border: 0; border-radius: var(--r-xs); background: none; color: var(--fg-2); font: inherit; font-weight: var(--fw-label, 500); letter-spacing: inherit; cursor: pointer; transition: background-color var(--t-press) ease, color var(--t-press) ease, transform var(--t-press) var(--ease-out, ease-out); }
+.ui-row-ask button { position: relative; flex: none; height: calc(100% - 0.375rem); padding: 0 0.25rem; border: 0; border-radius: var(--r-xs); background: none; color: var(--fg-2); font: inherit; font-weight: var(--fw-label, 500); letter-spacing: inherit; cursor: pointer; transition: background-color var(--ui-tint-time) var(--ease-out), color var(--ui-tint-time) var(--ease-out), transform var(--t-press) var(--ease-out); }
 .ui-row-ask button::after { content: ""; position: absolute; inset: -0.1875rem -0.25rem; } /* the hit area keeps to the row's own height */
 .ui-row-ask button:active { transform: scale(var(--ui-press-scale)); }
 .ui-row-ask .ui-row-ask-yes { color: var(--danger); }
@@ -712,15 +756,17 @@
 .ui-tabs[data-compact] .ui-tab[aria-selected="false"] { padding: 0 0.625rem; }
 .ui-tab svg { width: var(--ui-icon); height: var(--ui-icon); flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 
-/* Key/value list (kv-list.ts): keys left, values right, every cell copies. */
+/* Key/value list (kv-list.ts): space-between puts a fitting value at the right edge. On its own flex line
+   a value starts at the left edge. The browser uses the actual text and pane widths, including font changes. */
 .ui-kv { display: flex; flex-direction: column; }
 .ui-kv-row {
-  display: grid; grid-template-columns: minmax(0, fit-content(55%)) minmax(min-content, 1fr); column-gap: 1rem; align-items: baseline;
+  position: relative; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.125rem 1rem;
+  align-items: baseline; align-content: center;
   min-height: var(--ui-control-h); padding: 0.25rem 0; border-bottom: 1px solid var(--line);
 }
 .ui-kv-row:last-child { border-bottom: 0; }
 /* A row's pane (`panel` in kv-list.ts) takes the whole row under the key and the value. */
-.ui-kv-row > .ui-kv-panel { grid-column: 1 / -1; min-width: 0; }
+.ui-kv-row > .ui-kv-panel { flex: 0 0 100%; min-width: 0; }
 /* Titled sections inside one list: the quiet eyebrow of the settings headings, no box or rule of its own. */
 .ui-kv-section + .ui-kv-section { margin-top: 0.75rem; }
 .ui-kv-rows { display: flex; flex-direction: column; }
@@ -730,12 +776,11 @@
   transition: transform var(--t-press) var(--ease-out, ease-out);
   -webkit-user-select: text; user-select: text; -webkit-tap-highlight-color: transparent; touch-action: manipulation;
 }
-.ui-kv-key { justify-self: start; min-width: 0; color: var(--ui-text-secondary); font: var(--ui-type-label); letter-spacing: var(--ui-tracking); white-space: normal; }
+.ui-kv-key { color: var(--ui-text-secondary); font: var(--ui-type-label); letter-spacing: var(--ui-tracking); white-space: normal; }
 .ui-kv-key { display: grid; justify-items: start; }
-/* Hints under a key (such as an update failure reason or a setting's technical subtitle) wrap inside their column
-   instead of widening the grid and forcing horizontal scroll in narrow Settings panes (TASTE §4). */
-.ui-kv-hint { color: var(--fg-3); font: var(--ui-type-label); font-size: var(--ui-size-eyebrow); letter-spacing: var(--ui-tracking); white-space: normal; overflow-wrap: anywhere; }
-.ui-kv-value { justify-self: stretch; min-width: 0; color: var(--fg); font: var(--ui-type-body); letter-spacing: var(--ui-tracking); text-align: right; }
+/* Fit the main text first. A subtitle wraps within the key's width and does not force the value onto another line. */
+.ui-kv-hint { width: min-content; min-width: 100%; color: var(--fg-3); font: var(--ui-type-label); font-size: var(--ui-size-eyebrow); letter-spacing: var(--ui-tracking); white-space: normal; overflow-wrap: anywhere; }
+.ui-kv-value { color: var(--fg); font: var(--ui-type-body); letter-spacing: var(--ui-tracking); }
 .ui-kv-cell:active { transform: scale(var(--ui-press-scale-soft)); }
 /* The highlighted run: 6 px of even padding either side (cancelled by a -6 px margin so the text
    still lines up with the row's edges), cloned across wrapped lines. */
@@ -745,22 +790,31 @@
 }
 /* Short facts such as "1 machine" stay on one line; longer sentences may wrap at their spaces. */
 .ui-kv-text[data-short] { white-space: nowrap; }
-/* Values keep words intact; kv-list adds a wrap point after each slash or backslash in a path. */
+/* Values keep words intact; kv-list adds wrap points at path and URL separators. */
 .ui-kv-token { white-space: nowrap; }
-/* A value that changes (kv-list `patch`) fades out, says its new thing while it is gone, and fades back in. */
-.ui-kv-text { transition: background-color var(--t-press) ease, opacity var(--t-pop) ease-out; }
-.ui-kv-cell[data-swapping] > .ui-kv-text { opacity: 0; transition: background-color var(--t-press) ease, opacity var(--t-press) ease-out; }
-/* The copy confirmation (copy-feedback.ts `confirmInPlace`): the text fades out and a clipboard icon with "Copied" fades in
-   over the same spot, at the cell's own edge (right for a value, left for a key). The cell keeps its box. Opacity only;
-   the icon also grows a little, and with reduced motion it does not. */
-.ui-kv-cell { position: relative; }
-.ui-kv-cell[data-copied] > .ui-kv-text { opacity: 0; transition: background-color var(--t-press) ease, opacity var(--t-press) ease-out; }
-.ui-copied {
-  position: absolute; top: 0; display: inline-flex; align-items: center; gap: 0.375rem; padding: 0.25rem 0; white-space: nowrap; pointer-events: none;
-  color: var(--fg); opacity: 0; transition: opacity var(--t-press) ease-out;
+/* An identifier without separators keeps both ends. The text stays whole in the DOM and on copy. */
+.ui-kv-text[data-middle-ellipsis] {
+  display: inline-flex; vertical-align: baseline; box-sizing: border-box;
+  max-inline-size: calc(100% + 0.75rem); white-space: nowrap;
 }
-.ui-kv-value > .ui-copied { right: 0; }
-.ui-kv-key > .ui-copied { left: 0; }
+.ui-kv-text[data-middle-ellipsis] > span { flex: 0 1 auto; min-inline-size: 0; overflow: hidden; }
+.ui-kv-text[data-middle-ellipsis] > span:first-child { text-overflow: ellipsis; }
+.ui-kv-text[data-middle-ellipsis] > span:last-child { display: flex; justify-content: flex-end; }
+/* A value that changes (kv-list `patch`) fades out, says its new thing while it is gone, and fades back in. */
+.ui-kv-text { transition: background-color var(--ui-tint-time) var(--ease-out), opacity var(--t-pop) var(--ease-out); }
+.ui-kv-cell[data-swapping] > .ui-kv-text { opacity: 0; transition: background-color var(--ui-tint-time) var(--ease-out), opacity var(--t-press) var(--ease-out); }
+/* The confirmation inherits the value's first line box. Its inline edge follows the value's line,
+   and the original text stays in flow to reserve its width and any wrapped lines. */
+.ui-kv-cell { position: relative; }
+.ui-kv-cell[data-copied] > .ui-kv-text { opacity: 0; transition: background-color var(--t-press) var(--ease-out), opacity var(--t-press) var(--ease-out); }
+.ui-copied {
+  position: absolute; inset-block-start: 0; display: inline-flex; align-items: center; gap: 0.375rem; white-space: nowrap; pointer-events: none;
+  color: var(--fg); opacity: 0; transition: opacity var(--t-press) var(--ease-out);
+}
+.ui-kv-cell > .ui-copied { inset-inline-start: 0; inline-size: max-content; }
+.ui-kv-value > .ui-copied[data-inline] { inset-inline: auto 0; }
+/* A stacked value's first letter keeps its left edge as well as its baseline. */
+.ui-kv-value > .ui-copied:not([data-inline]) { flex-direction: row-reverse; }
 .ui-kv-cell[data-copied] > .ui-copied { opacity: 1; transition: opacity var(--t-pop) ease-out 40ms; }
 .ui-copied-icon { display: inline-grid; place-items: center; width: var(--ui-icon-sm); height: var(--ui-icon-sm); transform: scale(0.7); transition: transform var(--t-pop) var(--ease-out); }
 .ui-kv-cell[data-copied] .ui-copied-icon { transform: none; }
@@ -780,11 +834,10 @@
 @keyframes ui-mark-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .ui-mark[data-mark="busy"] { animation: none; } }
 /* A wide row (kv-list `wide`): no key, the value runs the whole row; a link ends in a quiet chevron. */
-.ui-kv-wide > .ui-kv-value { grid-column: 1 / -1; justify-self: stretch; padding-right: 1.25rem; text-align: left; }
+.ui-kv-wide > .ui-kv-value { flex: 0 0 100%; padding-right: 1.25rem; }
 .ui-kv-wide:not(:has(.ui-kv-press)) > .ui-kv-value { color: var(--ui-text-secondary); padding-right: 0; }
-.ui-kv-wide > .ui-kv-value > .ui-copied { right: auto; left: 0; }
 .ui-kv-chevron { position: absolute; right: 0; top: calc(50% - 0.5rem); width: var(--ui-icon-sm); height: var(--ui-icon-sm); fill: none; stroke: var(--ui-text-secondary); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.ui-kv-meter { grid-column: 1 / -1; position: relative; height: 0.1875rem; margin: 0.25rem 0 2px; overflow: hidden; border-radius: 2px; background: var(--line); }
+.ui-kv-meter { flex: 0 0 100%; position: relative; height: 0.1875rem; margin: 0.25rem 0 2px; overflow: hidden; border-radius: 2px; background: var(--line); }
 .ui-kv-meter::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: var(--accent); transform: scaleX(var(--meter, 0)); transform-origin: left; }
 @media (hover: hover) and (pointer: fine) {
   .ui-kv-cell:hover .ui-kv-text { background: var(--hover); }
@@ -992,7 +1045,7 @@
 @media (hover: hover) and (pointer: fine) { .ui-settings-nav-row:hover { background: var(--hover); } }
 .ui-settings-main { display: flex; min-height: 0; flex: 1; border-top: 1px solid var(--line); }
 .ui-settings-nav { display: flex; flex: none; flex-direction: column; gap: 2px; width: 9.375rem; padding: 0.5rem; border-right: 1px solid var(--line); }
-.ui-settings-nav-row { display: flex; align-items: center; gap: 0.5rem; height: var(--ui-control-h, 2rem); padding: 0 0.5rem; border: 0; border-radius: var(--r-sm); background: none; color: var(--fg-2); font: var(--ui-type-label); letter-spacing: var(--ui-tracking); text-align: left; cursor: pointer; transition: background-color var(--t-press) ease, transform var(--t-press) var(--ease-out, ease-out); }
+.ui-settings-nav-row { display: flex; align-items: center; gap: 0.5rem; height: var(--ui-control-h, 2rem); padding: 0 0.5rem; border: 0; border-radius: var(--r-sm); background: none; color: var(--fg-2); font: var(--ui-type-label); letter-spacing: var(--ui-tracking); text-align: left; cursor: pointer; transition: background-color var(--ui-tint-time) var(--ease-out), transform var(--t-press) var(--ease-out); }
 .ui-settings-nav-row[aria-current="true"] { background: var(--hover); color: var(--fg); }
 .ui-settings-nav-row svg { width: var(--ui-icon); height: var(--ui-icon); flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .ui-settings-pane { min-width: 0; flex: 1; overflow: auto; padding: 0.375rem 1.125rem 0.875rem; overscroll-behavior: contain; }
@@ -1084,7 +1137,7 @@
 .ui-ts-icon { display: grid; flex: none; color: var(--fg-2); }
 .ui-ts-icon svg { width: var(--ui-icon, 1rem); height: var(--ui-icon, 1rem); fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .ui-ts-label { flex: 1; min-width: 0; color: var(--fg); font: var(--ui-type-label); line-height: normal; letter-spacing: var(--ui-tracking); } /* the label's line box is the font's own height, so it shares the icon's centre line (#282) */
-.ui-ts-reset { justify-self: start; min-height: var(--ui-control-h, 1.875rem); padding: 0 0.75rem; border: 1px solid var(--overlay-line); border-radius: var(--r-pill); background: none; color: var(--fg); font: var(--ui-type-button); letter-spacing: var(--ui-tracking); cursor: pointer; transition: background-color var(--t-press) ease, transform var(--t-press) var(--ease-out, ease-out); }
+.ui-ts-reset { justify-self: start; min-height: var(--ui-control-h, 1.875rem); padding: 0 0.75rem; border: 1px solid var(--overlay-line); border-radius: var(--r-pill); background: none; color: var(--fg); font: var(--ui-type-button); letter-spacing: var(--ui-tracking); cursor: pointer; transition: background-color var(--ui-tint-time) var(--ease-out), transform var(--t-press) var(--ease-out); }
 .ui-ts-reset:active { transform: scale(var(--ui-press-scale, 0.97)); }
 @media (hover: hover) and (pointer: fine) { .ui-ts-reset:hover, .ui-ts-grip:hover { background: var(--hover); } }
 
@@ -1138,7 +1191,7 @@
 /* One column that is the pane's width, never wider: a window keeps its width when the UI size grows (#283), and a row that cannot wrap (a theme and its "dark") must not widen the whole column and push every section's right edge out of the window. */
 .ui-sp { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.875rem; }
 .ui-sp-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
-.ui-sp-row { display: flex; align-items: center; gap: 0.625rem; width: 100%; min-height: var(--ui-control-h, 2rem); padding: 0 0.5rem; border: 0; border-radius: var(--r-sm); background: none; color: var(--fg); font: var(--ui-type-label); letter-spacing: var(--ui-tracking); text-align: left; cursor: pointer; transition: background-color var(--t-press) ease, transform var(--t-press) var(--ease-out, ease-out); }
+.ui-sp-row { display: flex; align-items: center; gap: 0.625rem; width: 100%; min-height: var(--ui-control-h, 2rem); padding: 0 0.5rem; border: 0; border-radius: var(--r-sm); background: none; color: var(--fg); font: var(--ui-type-label); letter-spacing: var(--ui-tracking); text-align: left; cursor: pointer; transition: background-color var(--ui-tint-time) var(--ease-out), transform var(--t-press) var(--ease-out); }
 .ui-sp-row:active { transform: scale(var(--ui-press-scale, 0.97)); }
 @media (hover: hover) and (pointer: fine) { .ui-sp-row:hover { background: var(--hover); } }
 .ui-sp-swatch, .ui-sp-slot { flex: none; width: 1.125rem; height: 1.125rem; }
@@ -1167,7 +1220,7 @@
 .ui-sp .ui-sp-row:is(.ui-sp-switch, .ui-sp-status) { padding-right: var(--ui-sp-end); }
 /* A switch ends on the row's right edge. settings-edges.spec.ts measures that to 0.5 px and it was 0.8 px off when this 1 px margin was removed, so it stays (an optical hairline, not a grid step). */
 .ui-sp .ui-switch, .ui-ts-item .ui-switch { margin-right: 0.0625rem; }
-.ui-sp .ui-sp-row::before { content: ""; position: absolute; inset: 0 -0.5rem; z-index: -1; border-radius: var(--r-sm); pointer-events: none; transition: background-color var(--t-press) ease; }
+.ui-sp .ui-sp-row::before { content: ""; position: absolute; inset: 0 -0.5rem; z-index: -1; border-radius: var(--r-sm); pointer-events: none; }
 @media (hover: hover) and (pointer: fine) {
   .ui-sp .ui-sp-row:hover { background: none; }
   .ui-sp .ui-sp-row:hover::before { background: var(--hover); }
@@ -1281,6 +1334,17 @@
   *:not(.terminal-host)::-webkit-scrollbar-thumb { background: transparent; border-radius: var(--r-xs); transition: background-color var(--t-panel) var(--ease-out); }
   *:not(.terminal-host)[data-scrolling]::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--fg-2) 45%, transparent); }
 }
+}
+/* Window scrollers use the standard thumb in both Chromium and Firefox. Setting the colour
+   explicitly suppresses a classic track and arrows, including in nested scrollports. The terminal
+   owns its scrollback, and controls such as the theme strip can still hide their thumb. */
+:where(.ui-settings-pane, .ui-window-body, .ui-window-body :not(.terminal-host, .terminal-host *)) {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+  transition: scrollbar-color var(--t-panel) var(--ease-out);
+}
+:where(.ui-settings-pane, .ui-window-body, .ui-window-body :not(.terminal-host, .terminal-host *))[data-scrolling] {
+  scrollbar-color: color-mix(in srgb, var(--fg-2) 45%, transparent) transparent;
 }
 @media (prefers-reduced-motion: reduce) {
   :where(*:not(.terminal-host)), *:not(.terminal-host)::-webkit-scrollbar-thumb { transition: none; }
@@ -1466,8 +1530,10 @@
   position: relative; /* the cards' offsetLeft is measured from the strip (theme-strip.ts reveal) */
   display: flex; gap: 0.75rem; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain;
   margin-inline: calc(-1 * var(--ui-theme-pad)); padding: 1.125rem var(--ui-theme-pad) 0.5rem; /* the top gutter holds the selection tick; sides leave room for corner buttons and the focus ring */
-  scroll-padding-inline: var(--ui-theme-pad); scroll-snap-type: x proximity;
+  scroll-padding-inline: var(--ui-theme-pad); scroll-snap-type: x proximity; scrollbar-width: none;
 }
+/* The next card peeks at the edge. Keep trackpad, touch and keyboard scrolling without drawing a horizontal bar. */
+.ui-theme-strip::-webkit-scrollbar { display: none; }
 @media (pointer: coarse) { .ui-theme-strip { --ui-theme-w: 14rem; } }
 .ui-theme, .ui-theme-add { position: relative; flex: none; width: var(--ui-theme-w); height: var(--ui-theme-h); border-radius: 0.875rem; scroll-snap-align: start; }
 .ui-theme-pick { position: absolute; inset: 0; display: block; padding: 0; border: 0; border-radius: inherit; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; overflow: hidden; isolation: isolate; transition: transform 140ms var(--ease-out, ease-out); }

@@ -40,7 +40,7 @@ export interface AnchoredPopoverOptions {
   /** Extra classes on the root, next to `ui-overlay-surface`. */
   className?: string;
   /** Which anchor edge the popover lines up with. Default `start`. */
-  align?: "start" | "end";
+  align?: "start" | "centre" | "end";
   /**
    * Which side of the anchor it opens on. Default `below`. `above` is for an anchor at the bottom of its screen (the
    * sidebar's profile pill): the popover grows upward from the anchor and keeps the same gap.
@@ -150,7 +150,8 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
       const room = Math.min((options.maxWidth ?? 400) * currentUiScale(), innerW - INSET * 2);
       if (options.hug) { root.style.width = ""; root.style.maxWidth = `${Math.round(room)}px`; }
       const width = options.hug ? Math.min(room, root.offsetWidth) : room;
-      const wanted = options.align === "end" ? aRight - width : aLeft;
+      const wanted = options.align === "end" ? aRight - width
+        : options.align === "centre" ? (aLeft + aRight - width) / 2 : aLeft;
       const left = Math.round(Math.max(INSET, Math.min(wanted, innerW - INSET - width)));
       const top = Math.round(aBottom + INSET);
       // The visible area only ever shrinks it (a window taller than the screen, a key tray).
@@ -170,7 +171,8 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
     const room = Math.min((options.maxWidth ?? 400) * currentUiScale(), win.width - inset * 2);
     if (options.hug) { root.style.width = ""; root.style.maxWidth = `${Math.round(room)}px`; }
     const width = options.hug ? Math.min(room, root.offsetWidth) : room;
-    const wanted = options.align === "end" ? box.right - width : box.left;
+    const wanted = options.align === "end" ? box.right - width
+      : options.align === "centre" ? box.left + (box.width - width) / 2 : box.left;
     const left = Math.round(Math.max(win.left + inset, Math.min(wanted, win.right - inset - width)));
     root.style.left = `${left - screen.left}px`;
     if (!options.hug) root.style.width = `${Math.round(room)}px`;

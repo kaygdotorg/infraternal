@@ -13,12 +13,14 @@
 #
 # Run inside the repository's Nix dev shell on the arm64 Mac build host:
 #   nix develop -c scripts/release/macos-signed /absolute/output/dir --asc-dir "$HOME/.config/asc" < cert-payload.json
+set +x
 set -euo pipefail
 
 usage() {
     cat >&2 <<'EOF'
 usage: scripts/release/macos-signed ABSOLUTE_OUTPUT_DIRECTORY --asc-dir ABSOLUTE_ASC_DIR [--app-dmg]
   --app-dmg also builds Infraternal.app and its disk image.
+  Set INFRATERNAL_RELEASE_VERSION to build a stamped publication handoff.
   Reads {"p12_b64": "...", "p12_pass": "..."} from stdin into a temporary
   dedicated signing keychain, runs scripts/macos-release, and deletes the
   temporary keychain on exit.
@@ -41,6 +43,11 @@ asc_dir="${3%/}"
 }
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+# Serialize the temporary keychain lifetime with other Mac builds.
+if [[ -z "${INFRATERNAL_MAC_LOCK_HELD:-}" ]]; then
+    exec /usr/bin/env INFRATERNAL_MAC_LOCK_HELD=1 \
+        /usr/bin/lockf -k -t 1800 /tmp/mac-bench.lock "$root/scripts/release/macos-signed" "$@"
+fi
 umask 077
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-macos-signed.XXXXXX")"
 kc_path="$HOME/Library/Keychains/infraternal-signing-$$.keychain-db"
@@ -57,6 +64,9 @@ cleanup() {
     exit "$result"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Import the Developer ID .p12 from stdin into the temporary keychain without
 # passing any password through argv. Delete and zero the 0600 temp file at once.

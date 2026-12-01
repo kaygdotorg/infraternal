@@ -29,6 +29,30 @@ impl ReleaseEngine for Engine {
                 })
         })
     }
+    fn download_channel<'a>(
+        &'a self,
+        address: &'a str,
+        destination: &'a Path,
+        max: u64,
+    ) -> Operation<'a, Result<Option<String>, DownloadError>> {
+        Box::pin(async move {
+            crate::release_http::download_channel(address, destination, max)
+                .await
+                .map_err(|error| match error {
+                    crate::release_http::DownloadError::Missing => DownloadError::Missing,
+                    error => DownloadError::Refused(error.reason()),
+                })
+        })
+    }
+    fn authentic_channel(&self, channel: &str, version: &str, signature: &str) -> bool {
+        let trust = crate::release_verify::TRUST;
+        #[cfg(test)]
+        let trust = self.trust.as_deref().unwrap_or(trust);
+        crate::release_verify::verify_channel(channel, version, signature, trust).is_ok()
+    }
+    fn manifest_lists(&self, name: &str, sums: &[u8]) -> bool {
+        crate::release_verify::checksum(name, sums).is_ok()
+    }
     fn verify_version(
         &self,
         file: &std::fs::File,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Shared atomic marker publisher embedded in desktop test fixtures."""
+"""Shared atomic marker publisher for desktop test fixtures."""
 
 import os
 import tempfile

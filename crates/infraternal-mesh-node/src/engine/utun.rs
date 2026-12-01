@@ -112,6 +112,25 @@ impl IpRecv for UtunRx {
                     if answer_resolver_query(self, packet.as_ref()) {
                         continue;
                     }
+                    #[cfg(feature = "relay")]
+                    if self
+                        .filter
+                        .oversized_relay_packet(packet.as_ref())
+                        .is_some()
+                    {
+                        if let Some(mtu) = self.filter.admit_relay_feedback(packet.buf_mut())
+                            && let Some(reply) =
+                                super::relay_mtu::packet_too_big(packet.as_ref(), mtu)
+                        {
+                            let family = utun_family(&reply)?;
+                            let mut frame = Vec::with_capacity(reply.len() + 4);
+                            frame.extend_from_slice(&family.to_be_bytes());
+                            frame.extend_from_slice(&reply);
+                            // The host will retry its traffic if the utun is congested.
+                            let _ = write(self.fd.get_ref(), &frame);
+                        }
+                        continue;
+                    }
                     if !self.filter.check(packet.buf_mut(), Direction::HostToMesh) {
                         continue;
                     }

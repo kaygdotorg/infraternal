@@ -2,7 +2,7 @@
 # GotaTun fork: following upstream
 
 infraternal's mesh engine is GotaTun (D169), built from our fork and pinned by
-commit in `crates/plugins/mesh/Cargo.toml`. The owner wants the fork to stay
+commit in `Cargo.toml`. The owner wants the fork to stay
 current with upstream, and our patches to keep working as upstream changes are
 pulled in periodically (2026-11-15, #260). This page describes how that works.
 
@@ -138,7 +138,7 @@ checkout's `.git/rr-cache` and replays them on the next run.
    orchestrator. Never relax cargo-deny source policy to bypass the mirror.
 4. **Bump the pin** on a scratch infraternal branch. These four places move
    together:
-   - `crates/plugins/mesh/Cargo.toml`: `rev`, and `version` when upstream
+   - `Cargo.toml`: `rev`, and `version` when upstream
      released;
    - `Cargo.lock`: run `cargo update -p gotatun`, then revert hunks it makes
      to unrelated packages (it tends to rewrite `windows-sys` versions);

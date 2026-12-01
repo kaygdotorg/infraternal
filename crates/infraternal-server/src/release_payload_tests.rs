@@ -91,20 +91,55 @@ pub(crate) struct Bucket {
     task: Option<thread::JoinHandle<()>>,
 }
 impl Bucket {
+    /// Serve HTTP 500 for every request, including the channel pointer.
+    #[cfg(feature = "release")]
+    pub(crate) fn failing() -> Self {
+        Self::on(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            HashMap::new(),
+            Some("500 Internal Server Error"),
+            String::new(),
+        )
+    }
     pub(crate) fn new(files: HashMap<String, Vec<u8>>) -> Self {
         Self::with_response(files, false)
     }
     /// Starts a bucket serving `files` on the fixed loopback `address`, for a proof whose
     /// server must find the same origin again after a reboot (#211 S4).
     pub(crate) fn at(address: SocketAddr, files: HashMap<String, Vec<u8>>) -> Self {
-        Self::on(TcpListener::bind(address).unwrap(), files, false)
+        Self::on(
+            TcpListener::bind(address).unwrap(),
+            files,
+            None,
+            String::new(),
+        )
+    }
+    /// Send the supplied header lines with successful channel pointer responses.
+    #[cfg(feature = "release")]
+    pub(crate) fn with_pointer_headers(files: HashMap<String, Vec<u8>>, headers: String) -> Self {
+        Self::on(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            files,
+            None,
+            headers,
+        )
     }
     /// Starts a bucket serving `files`; with `refused` it answers every request with an error status.
     fn with_response(files: HashMap<String, Vec<u8>>, refused: bool) -> Self {
-        Self::on(TcpListener::bind("127.0.0.1:0").unwrap(), files, refused)
+        Self::on(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            files,
+            refused.then_some("403 Forbidden"),
+            String::new(),
+        )
     }
     /// Serve `files` (or refusals) on `listener` until dropped.
-    fn on(listener: TcpListener, files: HashMap<String, Vec<u8>>, refused: bool) -> Self {
+    fn on(
+        listener: TcpListener,
+        files: HashMap<String, Vec<u8>>,
+        refusal: Option<&'static str>,
+        headers: String,
+    ) -> Self {
         listener.set_nonblocking(true).unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let files = Arc::new(StdMutex::new(files));
@@ -123,18 +158,28 @@ impl Bucket {
                         let path = request.split_whitespace().nth(1).unwrap();
                         count.fetch_add(1, Ordering::Relaxed);
                         let files = data.lock().unwrap();
-                        let body = if refused { None } else { files.get(path) };
-                        let status = if refused {
-                            "403 Forbidden"
+                        let body = if refusal.is_some() {
+                            None
+                        } else {
+                            files.get(path)
+                        };
+                        let status = if let Some(refusal) = refusal {
+                            refusal
                         } else if body.is_some() {
                             "200 OK"
                         } else {
                             "404 Not Found"
                         };
                         let body = body.map_or(&[][..], Vec::as_slice);
+                        let headers =
+                            if status == "200 OK" && path.starts_with("/releases/channels/") {
+                                headers.as_str()
+                            } else {
+                                ""
+                            };
                         write!(
                             socket,
-                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
                             body.len()
                         )
                         .unwrap();

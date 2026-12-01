@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /* The standalone pages (docs, landing, install): ink and paper, following the system like the sign-in pages, with the sign-in card's colours,
-   the app's root size and type roles (D372: sizes in rem, the root 110 % of 16 px on desktop and 16 px on touch) and weights. The frame
+   the app's root size and type roles (D372: sizes in rem, the root 100 % of 16 px on desktop and touch) and weights. The frame
    (top bar, footer) is site.css; the structure every docs page shares is doc.css. Generated docs-theme.css supplies the shared theme
    and glass colours; this file supplies the reading type and page geometry.
    Browser zoom is never blocked (D159): every length is rem, the viewport tag has no scale limit.
 
-   Reading (D388): the text is 1 rem, which is 17.6 px on a desktop and 16 px on a phone, set at a line height of 1.6, in a column of
+   Reading (D388): the text is 1 rem, which is 16 px on a desktop and on a phone, set at a line height of 1.6, in a column of
    about 68 characters. The longest line of a page is therefore about 720 px on a desktop and the screen's width on a phone. */
 @font-face {
   font-family: "Maple Mono NF";
@@ -18,7 +18,7 @@
   color-scheme: dark;
   --ui-overlay-saturation: 160%;
   /* The app's root size and type sizes (packages/ui/styles.css, D372), written again because these pages load no token file. */
-  --ui-base: 1.1;
+  --ui-base: 1;
   font-size: calc(16px * var(--ui-base));
   --ui-size-body: 0.875rem; --ui-size-label: 0.8125rem; --ui-size-eyebrow: 0.75rem;
   /* The reading size and the secondary size: the long text is read at 1 rem, a caption or a footnote at the eyebrow role. */
