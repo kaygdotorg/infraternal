@@ -98,6 +98,11 @@ ring.workspace = true
 name = "privilege-elevate-proof"
 required-features = ["remote"]
 
+# Times key echo on the direct path against the server path (#580); never shipped.
+[[example]]
+name = "direct-echo"
+required-features = ["remote"]
+
 # Opt-in probe driver; never linked into the product binary.
 [[example]]
 name = "runtime-responsiveness"
