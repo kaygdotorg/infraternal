@@ -38,6 +38,26 @@ Every run also checked that the exchange unlocks, that no relayed message holds
 the QR secret, and that a changed answer, another server's code, a locked phone
 and a short passkey output are refused.
 
+## Time in Safari 26.5.2 on macOS 26.5.2 (mean of 500 exchanges, ms)
+
+The real Safari through `safaridriver`, on the macOS build VM (4 cores, load
+average 3 to 4), module built with `s`.
+
+| Step | Device | Time |
+| --- | --- | --- |
+| load and compile the module (once, from this machine) | both | 35.4 |
+| unlock with passkey output | phone | 0.008 |
+| start request (new key pair and secret) | new | 0.080 |
+| accept record | new | 0.004 |
+| QR text | new | 0.002 |
+| scan | phone | 0.003 |
+| review | phone | 0.004 |
+| approve (key pair, ECDH, seal) | phone | 0.280 |
+| open answer (ECDH, open) | new | 0.206 |
+
+The steps cost what they do in Chromium. The first load is about ten times
+longer, in one measurement.
+
 ## Not measured
 
 - An iPhone, and any real phone.
