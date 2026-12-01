@@ -369,6 +369,87 @@ async fn read_hostname(channel: &dyn NodeChannel) -> Option<String> {
     facts["hostname"].as_str().map(str::to_owned)
 }
 
+/// Deliver the proxy snapshot through the same admitted node channel as Mesh.
+#[cfg(feature = "credential-proxy")]
+async fn push_credential_proxy(
+    store: &Store,
+    channel: &dyn NodeChannel,
+    binding: Option<infraternal_mesh::model::NodeId>,
+    installed: Option<&Snapshot>,
+    sent: &mut Option<(infraternal_mesh::model::NodeId, u64, Vec<u8>)>,
+) -> bool {
+    use infraternal_plugin_secrets::proxy_policy::{ASSIGNMENT_ACTION, Assignment};
+    if channel.is_server() {
+        return true;
+    }
+    let target = match binding {
+        Some(node) => {
+            let Some(version) = installed
+                .and_then(|snapshot| snapshot.config(node).ok())
+                .map(|c| c.version)
+            else {
+                return true;
+            };
+            let Some(assignment) = store.credential_proxy_assignment(node).await else {
+                return false;
+            };
+            (node, version, assignment)
+        }
+        None => {
+            let Some((node, _, _)) = sent else {
+                return true;
+            };
+            (
+                *node,
+                0,
+                Assignment {
+                    node: node.0,
+                    generation: 0,
+                    assigned: false,
+                    grants: Vec::new(),
+                },
+            )
+        }
+    };
+    let (node, version, assignment) = target;
+    let Ok(mut input) = serde_json::to_vec(&assignment) else {
+        return false;
+    };
+    if input.len() > infraternal_plugin_api::MAX_ACTION_BYTES {
+        let disabled = Assignment {
+            node: node.0,
+            generation: 0,
+            assigned: false,
+            grants: Vec::new(),
+        };
+        let Ok(safe) = serde_json::to_vec(&disabled) else {
+            return false;
+        };
+        input = safe;
+    }
+    if sent.as_ref().is_some_and(|(id, applied, previous)| {
+        *id == node && *applied == version && previous == &input
+    }) {
+        return true;
+    }
+    match channel.call(ASSIGNMENT_ACTION, input.clone()).await {
+        Ok(reply)
+            if parse_coordination_reply::<serde_json::Value>(&reply)
+                .is_some_and(|reply| reply["accepted"] == true) =>
+        {
+            infraternal_plugin_secrets::proxy_policy::applied(node.0, assignment.generation);
+            *sent = Some((node, version, input));
+            true
+        }
+        // Nodes built before D415 have no role to withdraw.
+        Err(infraternal_plugin_api::node_channel::CALL_REFUSED) if !assignment.assigned => {
+            *sent = Some((node, version, input));
+            true
+        }
+        _ => false,
+    }
+}
+
 /// One event-driven worker belongs to the generic plugin lifecycle; disabling
 /// aborts and joins it. A disconnect never deletes durable mesh membership.
 // Keep acknowledged-version recovery and source invalidation in one event loop.
@@ -378,6 +459,13 @@ pub async fn run(
     channel: Arc<dyn NodeChannel>,
     work: Arc<tokio::sync::Semaphore>,
 ) {
+    #[cfg(feature = "credential-proxy")]
+    let mut proxy_updates = Some(infraternal_plugin_secrets::proxy_policy::coordinator_updates());
+    #[cfg(not(feature = "credential-proxy"))]
+    let mut proxy_updates: Option<tokio::sync::watch::Receiver<()>> = None;
+    #[cfg(feature = "credential-proxy")]
+    let mut proxy_sent = None;
+    let mut proxy_retry: Option<tokio::time::Instant> = None;
     let mut revisions = service.subscribe();
     let mut notices = channel.changes();
     let mut binding = None;
@@ -764,6 +852,19 @@ pub async fn run(
                 _ => publish_retry = Some(tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY),
             }
         }
+        #[cfg(feature = "credential-proxy")]
+        if proxy_retry.is_none()
+            && !push_credential_proxy(
+                &store,
+                channel.as_ref(),
+                binding,
+                installed.as_ref(),
+                &mut proxy_sent,
+            )
+            .await
+        {
+            proxy_retry = Some(tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY);
+        }
         if binding.is_none() {
             // Local off and membership removal own listener teardown too.
             listener = None;
@@ -833,11 +934,18 @@ pub async fn run(
             result=rotation_updates.changed()=>if result.is_err() {return;},
             result=relay_updates.changed()=>if result.is_err() {return;},
             () = watch_optional(serve_updates.as_mut()) => {},
+            () = watch_optional(proxy_updates.as_mut()) => { proxy_retry = None; },
+            () = sleep_until_optional(proxy_retry) => { proxy_retry = None; },
             () = watch_optional(agent_restarts.as_mut()) => {
                 relays.reset();
                 publish_sent = None;
                 publish_unsupported = false;
                 publish_retry = None;
+                #[cfg(feature = "credential-proxy")]
+                {
+                    proxy_sent = None;
+                    proxy_retry = None;
+                }
             },
             () = sleep_until_optional(publish_retry) => { publish_retry = None; }
             () = tokio::time::sleep(std::time::Duration::from_secs(5)), if ack_retry.is_some() => {

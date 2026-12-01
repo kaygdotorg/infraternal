@@ -18,6 +18,9 @@ pub mod kdbx;
 pub mod plugin;
 /// Reviewed HTTPS delivery and local acknowledgements for the credential proxy.
 pub mod proxy_http;
+/// Keeps the credential proxy bound to its assigned Linux mesh node.
+#[cfg(target_os = "linux")]
+pub mod proxy_node;
 /// Live grant and short-lived program credential checks for the credential proxy.
 pub mod proxy_policy;
 /// Runs approved credential proxy requests and records their use.

@@ -56,7 +56,9 @@ pub enum Outcome {
 impl Outcome {
     /// Consume an upstream reply without forwarding any header, body or status text.
     fn from_upstream<B>(response: Response<B>) -> Self {
-        if response.status().is_success() {
+        let delivered = response.status().is_success();
+        drop(response);
+        if delivered {
             Self::Acknowledged
         } else {
             Self::UpstreamFailure

@@ -13,6 +13,65 @@ use zeroize::Zeroizing;
 /// A program credential is valid for at most five minutes.
 pub const CREDENTIAL_TTL_SECS: i64 = 300;
 
+/// Private mesh control action that applies a coordinator's proxy snapshot.
+pub const ASSIGNMENT_ACTION: &str = "mesh.credential_proxy.assign";
+
+/// Role and complete current grants delivered by the authenticated coordinator.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assignment {
+    /// Mesh identity selected by the coordinator for this proxy.
+    pub node: u64,
+    /// Monotonic coordinator version of this role and its grants.
+    pub generation: i64,
+    /// The role assignment, independent of active grant count.
+    pub assigned: bool,
+    /// Approved and currently unrevoked scopes for this node only.
+    pub grants: Vec<GrantScope>,
+}
+
+/// One process-local signal for committed coordinator mutations.
+static CHANGES: std::sync::LazyLock<watch::Sender<()>> =
+    std::sync::LazyLock::new(|| watch::channel(()).0);
+
+/// Wake installed mesh workers after a durable grant or role change.
+pub fn coordinator_changed() {
+    CHANGES.send_replace(());
+}
+
+/// Watch the coordinator's durable grant and role change notifications.
+#[must_use]
+pub fn coordinator_updates() -> watch::Receiver<()> {
+    CHANGES.subscribe()
+}
+
+/// Most recent acknowledged role version for each proxy in this process.
+static ACKS: std::sync::LazyLock<watch::Sender<std::collections::BTreeMap<u64, i64>>> =
+    std::sync::LazyLock::new(|| watch::channel(std::collections::BTreeMap::new()).0);
+
+/// Record a positive acknowledgment from a node's authenticated control channel.
+pub fn applied(node: u64, generation: i64) {
+    if generation > 0 {
+        ACKS.send_modify(|acks| {
+            acks.insert(node, generation);
+        });
+    }
+}
+
+/// Wait a short time for a durable revocation to reach the proxy listener.
+pub async fn await_applied(node: u64, generation: i64) -> bool {
+    let mut acks = ACKS.subscribe();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        acks.wait_for(|acks| {
+            acks.get(&node)
+                .is_some_and(|version| *version >= generation)
+        }),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok())
+}
+
 /// One program registered on a mesh node.
 #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Program {
@@ -54,6 +113,12 @@ impl RenewalKey {
     #[must_use]
     pub fn from_bytes(proof: [u8; 32]) -> Self {
         Self(Zeroizing::new(proof))
+    }
+
+    /// Borrow the private proof for owner-only files and the authenticated renewal lane.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
     }
 
     /// The verifier is safe to store with an app-approved grant.
@@ -112,7 +177,7 @@ impl Destination {
 }
 
 /// Immutable request fields covered by the app approval.
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantScope {
     /// Unique grant ID assigned by the approval store.
@@ -161,6 +226,12 @@ impl Grant {
         }
         let (revoked, _) = watch::channel(false);
         Ok(Self { scope, revoked })
+    }
+
+    /// A repeated coordinator snapshot must keep the grant's entire scope fixed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn same_scope(&self, other: &Self) -> bool {
+        self.scope == other.scope
     }
 
     /// The assigned node that may use this scope with its own vault.
@@ -273,18 +344,19 @@ impl Credential {
         if encoded.len() != 54 {
             return Err(Refusal::Credential);
         }
-        let mut wire = Zeroizing::new([0; 40]);
+        // A base64 decoder may ask for space for the final incomplete quartet.
+        let mut wire = Zeroizing::new([0; 42]);
         if URL_SAFE_NO_PAD
             .decode_slice(encoded, wire.as_mut())
             .map_err(|_| Refusal::Credential)?
-            != wire.len()
+            != 40
         {
             return Err(Refusal::Credential);
         }
         let mut expiry = [0; 8];
         expiry.copy_from_slice(&wire[..8]);
         let mut tag = Zeroizing::new([0; 32]);
-        tag.copy_from_slice(&wire[8..]);
+        tag.copy_from_slice(&wire[8..40]);
         Ok(Self {
             expires_at: i64::from_be_bytes(expiry),
             tag,

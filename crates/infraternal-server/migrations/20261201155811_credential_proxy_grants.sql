@@ -2,7 +2,9 @@
 
 -- Coordinator intent for the independently assigned proxy role.
 CREATE TABLE credential_proxy_nodes (
-    node_id INTEGER PRIMARY KEY REFERENCES mesh_nodes(id) ON DELETE CASCADE
+    node_id INTEGER PRIMARY KEY REFERENCES mesh_nodes(id) ON DELETE CASCADE,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    generation INTEGER NOT NULL DEFAULT 1 CHECK (generation > 0)
 ) STRICT;
 
 -- The CLI may stage a scope. Only the app's passkey ceremony promotes it.

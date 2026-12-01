@@ -658,8 +658,17 @@ async fn execute(
         #[cfg(feature = "credential-proxy")]
         "proxy-grant-revoke" => {
             let request: PeopleId = body(value)?;
-            auth.proxy_grant_revoke(command_bearer(headers)?, &request.id, now)
-                .await?
+            let mut receipt = auth
+                .proxy_grant_revoke(command_bearer(headers)?, &request.id, now)
+                .await?;
+            if let (Some(node), Some(generation)) =
+                (receipt["node"].as_u64(), receipt["generation"].as_i64())
+            {
+                receipt["applied"] = json!(
+                    infraternal_plugin_secrets::proxy_policy::await_applied(node, generation).await
+                );
+            }
+            receipt
         }
         #[cfg(feature = "credential-proxy")]
         "proxy-set-role" => {

@@ -34,6 +34,9 @@ impl Auth {
         let program_node = checked_node(scope.program.node)?;
         let expires_at = scope.expires_at;
         let scope_json = serde_json::to_string(&scope)?;
+        if scope_json.len() > infraternal_plugin_api::MAX_ACTION_BYTES - 256 {
+            return Err(Error::Invalid);
+        }
         Grant::from_approval(scope).map_err(|_| Error::Invalid)?;
         if expires_at.is_some_and(|expiry| expiry <= now) {
             return Err(Error::Invalid);
@@ -113,7 +116,7 @@ impl Auth {
         let request = hash(code);
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
         let row = sqlx::query(
-            "SELECT id,requester_key_hash,proxy_node,program_node FROM credential_proxy_grants
+            "SELECT id,requester_key_hash,proxy_node,program_node,length(CAST(scope_json AS BLOB)) AS scope_bytes FROM credential_proxy_grants
              WHERE request_hash=? AND requester=? AND approved_at IS NULL
                AND request_deadline>MAX(?,unixepoch())
                AND (expires_at IS NULL OR expires_at>MAX(?,unixepoch()))",
@@ -133,6 +136,21 @@ impl Auth {
             return Err(Error::Denied);
         }
         require_separate_nodes(&mut tx, row.get("proxy_node"), row.get("program_node")).await?;
+        let active_bytes: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(length(CAST(scope_json AS BLOB)) + 1),0)
+             FROM credential_proxy_grants WHERE proxy_node=? AND approved_at IS NOT NULL
+               AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>MAX(?,unixepoch()))",
+        )
+        .bind(row.get::<i64, _>("proxy_node"))
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        let draft_bytes: i64 = row.get("scope_bytes");
+        if usize::try_from(active_bytes.saturating_add(draft_bytes)).map_or(true, |bytes| {
+            bytes > infraternal_plugin_api::MAX_ACTION_BYTES - 256
+        }) {
+            return Err(Error::Conflict);
+        }
         require_tap_tx(
             &mut tx,
             &hash(cookie),
@@ -147,8 +165,10 @@ impl Auth {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        bump_generation(&mut tx, row.get("proxy_node")).await?;
         write_audit(&mut tx, &session.user_id, "secrets.proxy.approve", id, now).await?;
         tx.commit().await?;
+        infraternal_plugin_secrets::proxy_policy::coordinator_changed();
         Ok(json!({"grant": id}))
     }
 
@@ -193,20 +213,26 @@ impl Auth {
         let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?.to_string();
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
         let actor = self.proxy_operator(&mut tx, &hash(bearer)).await?;
-        let updated = sqlx::query(
+        let node: Option<i64> = sqlx::query_scalar(
             "UPDATE credential_proxy_grants SET revoked_at=MAX(?,unixepoch())
-             WHERE id=? AND approved_at IS NOT NULL AND revoked_at IS NULL",
+             WHERE id=? AND approved_at IS NOT NULL AND revoked_at IS NULL RETURNING proxy_node",
         )
         .bind(now)
         .bind(&id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if updated != 0 {
+        .fetch_optional(&mut *tx)
+        .await?;
+        let receipt = if let Some(node) = node {
+            let version = bump_generation(&mut tx, node).await?;
             write_audit(&mut tx, &actor, "secrets.proxy.revoke", &id, now).await?;
-        }
+            json!({"revoked": true, "node": node, "generation": version})
+        } else {
+            json!({"revoked": false})
+        };
         tx.commit().await?;
-        Ok(json!({"revoked":updated != 0}))
+        if node.is_some() {
+            infraternal_plugin_secrets::proxy_policy::coordinator_changed();
+        }
+        Ok(receipt)
     }
 
     /// Assign or unassign the role with a scoped operator key (D410).
@@ -224,23 +250,24 @@ impl Auth {
             let eligible: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM mesh_nodes n
                  WHERE n.id=? AND NOT EXISTS (SELECT 1 FROM credential_proxy_grants g
-                   WHERE g.program_node=n.id AND g.approved_at IS NOT NULL AND g.revoked_at IS NULL
-                     AND (g.expires_at IS NULL OR g.expires_at>MAX(?,unixepoch()))))",
+                   WHERE g.program_node=n.id AND g.approved_at IS NOT NULL))",
             )
             .bind(node)
-            .bind(now)
             .fetch_one(&mut *tx)
             .await?;
             if !eligible {
                 return Err(Error::Denied);
             }
-            sqlx::query("INSERT OR IGNORE INTO credential_proxy_nodes (node_id) VALUES (?)")
-                .bind(node)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected()
+            sqlx::query(
+                "INSERT INTO credential_proxy_nodes (node_id) VALUES (?) ON CONFLICT(node_id)
+                 DO UPDATE SET active=1,generation=generation+1 WHERE active=0",
+            )
+            .bind(node)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
         } else {
-            sqlx::query("DELETE FROM credential_proxy_nodes WHERE node_id=?")
+            sqlx::query("UPDATE credential_proxy_nodes SET active=0,generation=generation+1 WHERE node_id=? AND active=1")
                 .bind(node)
                 .execute(&mut *tx)
                 .await?
@@ -268,6 +295,9 @@ impl Auth {
             write_audit(&mut tx, &actor, action, &node.to_string(), now).await?;
         }
         tx.commit().await?;
+        if changed != 0 {
+            infraternal_plugin_secrets::proxy_policy::coordinator_changed();
+        }
         Ok(json!({"assigned":assigned,"changed":changed != 0}))
     }
 
@@ -306,7 +336,7 @@ async fn require_separate_nodes(
     program: i64,
 ) -> Result<()> {
     let allowed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM credential_proxy_nodes WHERE node_id=?)
+        "SELECT EXISTS(SELECT 1 FROM credential_proxy_nodes WHERE node_id=? AND active=1)
            AND EXISTS(SELECT 1 FROM mesh_nodes n WHERE n.id=? AND
              NOT EXISTS(SELECT 1 FROM credential_proxy_nodes r WHERE r.node_id=n.id))",
     )
@@ -318,6 +348,13 @@ async fn require_separate_nodes(
         return Err(Error::Denied);
     }
     Ok(())
+}
+
+/// Keep role and grant updates ordered for the proxy's applied acknowledgment.
+async fn bump_generation(tx: &mut Transaction<'_, Sqlite>, node: i64) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "UPDATE credential_proxy_nodes SET generation=generation+1 WHERE node_id=? RETURNING generation",
+    ).bind(node).fetch_one(&mut **tx).await?)
 }
 
 /// Record the authority change alongside the state change, with no proof or credentials.

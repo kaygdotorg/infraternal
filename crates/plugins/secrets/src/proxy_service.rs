@@ -14,7 +14,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, BufRead as _, BufReader, Write as _},
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -60,7 +60,7 @@ impl From<Outcome> for UseResult {
 }
 
 /// A local diagnostic record with no credential, request bytes or reply data.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AuditRow {
     /// Joins the admission and result rows of one use.
     pub request: [u8; 16],
@@ -160,13 +160,13 @@ pub struct CredentialProxy {
     /// Signs short program credentials for this process.
     authority: Authority,
     /// Private key store and key-specific destination policies.
-    vault: ProxyVault,
+    vault: Arc<ProxyVault>,
     /// Locally reviewed HTTPS destinations, independent of the app's grants.
     reviewed: Vec<ReviewedEndpoint>,
     /// HTTP transport with public certificate verification.
     client: Client,
     /// Durable use records.
-    audit: Audit,
+    audit: Arc<Audit>,
 }
 
 impl CredentialProxy {
@@ -183,10 +183,10 @@ impl CredentialProxy {
         Ok(Self {
             node,
             authority: Authority::new(),
-            vault,
+            vault: Arc::new(vault),
             reviewed,
             client: Client::new().map_err(|_| io::Error::other("proxy TLS unavailable"))?,
-            audit: Audit::open(audit_path)?,
+            audit: Arc::new(Audit::open(audit_path)?),
         })
     }
 
@@ -238,21 +238,26 @@ impl CredentialProxy {
             )
         });
         let (Some(endpoint), Ok(key_name)) = (reviewed, key_name) else {
-            return self.record(&audit, StatusCode::FORBIDDEN);
+            return self.record(&audit, StatusCode::FORBIDDEN).await;
         };
         if request.body.len() > MAX_BODY {
-            return self.record(&audit, StatusCode::PAYLOAD_TOO_LARGE);
+            return self.record(&audit, StatusCode::PAYLOAD_TOO_LARGE).await;
         }
         audit.result = UseResult::Started;
-        if self.audit.record(&audit).is_err() {
+        if self.append(&audit).await.is_err() {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let key = self
-            .vault
-            .for_destination(key_name, request.destination, time);
+        let vault = Arc::clone(&self.vault);
+        let key_name = key_name.to_owned();
+        let destination = request.destination.clone();
+        let key = tokio::task::spawn_blocking(move || {
+            vault.for_destination(&key_name, &destination, time)
+        })
+        .await;
+
         let current = now();
         let outcome = match (key, current) {
-            (Ok(key), Ok(current)) if current < request.credential.expires_at() => {
+            (Ok(Ok(key)), Ok(current)) if current < request.credential.expires_at() => {
                 let remaining = request.credential.expires_at().saturating_sub(current);
                 let timeout = Duration::from_secs(remaining.unsigned_abs());
                 tokio::select! {
@@ -266,7 +271,7 @@ impl CredentialProxy {
         };
         audit.result = outcome.into();
         audit.time = now().unwrap_or(time);
-        if self.audit.record(&audit).is_err() {
+        if self.append(&audit).await.is_err() {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         }
         outcome.response()
@@ -288,9 +293,18 @@ impl CredentialProxy {
         Ok(())
     }
 
+    /// Keep durable local writes off the daemon's async reactor.
+    async fn append(&self, row: &AuditRow) -> io::Result<()> {
+        let audit = Arc::clone(&self.audit);
+        let row = row.clone();
+        tokio::task::spawn_blocking(move || audit.record(&row))
+            .await
+            .map_err(io::Error::other)?
+    }
+
     /// Refusals use a fixed status and record only the audit metadata.
-    fn record(&self, row: &AuditRow, status: StatusCode) -> Response<Empty<Bytes>> {
-        if self.audit.record(row).is_err() {
+    async fn record(&self, row: &AuditRow, status: StatusCode) -> Response<Empty<Bytes>> {
+        if self.append(row).await.is_err() {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         }
         fixed_reply(status)
@@ -304,8 +318,18 @@ fn fixed_reply(status: StatusCode) -> Response<Empty<Bytes>> {
     response
 }
 
+/// List the private audit log for the local proxy operator.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_audit(path: PathBuf) -> io::Result<Vec<AuditRow>> {
+    match path.try_exists() {
+        Ok(false) => Ok(Vec::new()),
+        Ok(true) => Audit::open(path)?.recent(),
+        Err(error) => Err(error),
+    }
+}
+
 /// Convert the local clock to Unix seconds for credential expiry and audit records.
-fn now() -> Result<i64, Refusal> {
+pub(crate) fn now() -> Result<i64, Refusal> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Refusal::Expired)?

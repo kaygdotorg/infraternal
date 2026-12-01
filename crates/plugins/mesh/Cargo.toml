@@ -9,6 +9,7 @@ license.workspace = true
 default = ["server", "mesh-dns"]
 server = ["dep:uuid", "dep:tracing", "dep:url", "dep:nix", "dep:libc"]
 ee = ["infraternal-mesh-node/ee"]
+credential-proxy = ["dep:infraternal-plugin-secrets"]
 # Diagnostic stage logging is removable and never enabled by a shipping role.
 cutoff-measure = ["nix?/time"]
 agent = [
@@ -36,6 +37,7 @@ infraternal-plugin-api = { workspace = true, features = ["socket-host"] }
 infraternal-protocol.workspace = true
 infraternal-mesh = { version = "0.1.0", path = "../../infraternal-mesh" }
 infraternal-linux-tun = { version = "0.1.0", path = "../../infraternal-linux-tun", optional = true }
+infraternal-plugin-secrets = { version = "0.1.0", path = "../secrets", optional = true }
 infraternal-plugin-relay = { version = "0.1.0", path = "../relay", optional = true }
 bytes.workspace = true
 futures-util.workspace = true

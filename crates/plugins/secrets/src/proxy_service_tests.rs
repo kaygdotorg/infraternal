@@ -241,3 +241,130 @@ fn tls_fixture() -> (openssl::ssl::SslAcceptor, Client) {
     client.cert_store_mut().add_cert(certificate).unwrap();
     (server.build(), Client(client.build()))
 }
+
+/// Measure paired direct and proxied HTTPS calls against one loopback TLS origin.
+#[tokio::test]
+#[ignore = "latency measurement, run explicitly on the performance host"]
+async fn request_latency_fixture() {
+    use crate::proxy_vault::{Injection, KeyPolicy, StoredKey};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use hyper_util::rt::TokioIo;
+    use std::{convert::Infallible, pin::Pin, time::Instant};
+    use tokio::net::TcpListener;
+    use zeroize::Zeroizing;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let destination = Destination {
+        method: "POST".into(),
+        url: format!("https://localhost:{}/request", address.port()),
+    };
+    let (acceptor, client) = tls_fixture();
+    let server = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let ssl = openssl::ssl::Ssl::new(acceptor.context()).unwrap();
+            let mut stream = tokio_openssl::SslStream::new(ssl, socket).unwrap();
+            Pin::new(&mut stream).accept().await.unwrap();
+            let service = hyper::service::service_fn(|_request| async {
+                let mut response = Response::new(Empty::<Bytes>::new());
+                *response.status_mut() = StatusCode::NO_CONTENT;
+                Ok::<_, Infallible>(response)
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        }
+    });
+    let key = VaultKey::generate();
+    let value = Zeroizing::new(URL_SAFE_NO_PAD.encode(key.as_bytes()));
+    let vault = ProxyVault::new(
+        scratch.path().join("vaults"),
+        VaultId::generate(),
+        VaultKey::generate(),
+    );
+    vault
+        .add(
+            "latency",
+            &KeyPolicy {
+                destinations: vec![destination.clone()],
+                injection: Injection::Bearer,
+            },
+            &value,
+            now().unwrap(),
+        )
+        .unwrap();
+    let enrollment = RenewalKey::generate();
+    let grant = Grant::from_approval(GrantScope {
+        id: [3; 16],
+        proxy_node: 7,
+        program: Program {
+            node: 1,
+            uid: [4; 16],
+        },
+        key_name: "latency".into(),
+        destinations: vec![destination.clone()],
+        expires_at: None,
+        renewal_verifier: enrollment.verifier(),
+    })
+    .unwrap();
+    let mut proxy = CredentialProxy::new(
+        7,
+        vault,
+        vec![ReviewedEndpoint::new(destination.clone()).unwrap()],
+        scratch.path().join("audit.jsonl"),
+    )
+    .unwrap();
+    proxy.client = client;
+    let peer = MeshPeer {
+        node: 1,
+        credential_proxy: false,
+    };
+    let credential = proxy.renew(&grant, peer, &enrollment).unwrap();
+    let mut direct = Vec::new();
+    let mut proxied = Vec::new();
+    let mut added = Vec::new();
+    for sample in 0..45 {
+        let start = Instant::now();
+        let key = StoredKey {
+            value: value.clone(),
+            injection: Injection::Bearer,
+        };
+        let outcome = proxy
+            .client
+            .send(&proxy.reviewed[0], key, Bytes::new())
+            .await;
+        let base = start.elapsed().as_micros();
+        assert_eq!(outcome, Outcome::Acknowledged);
+        let start = Instant::now();
+        let reply = proxy
+            .execute(
+                &grant,
+                Use {
+                    caller: peer,
+                    credential: &credential,
+                    destination: &destination,
+                    body: Bytes::new(),
+                },
+            )
+            .await;
+        let with_proxy = start.elapsed().as_micros();
+        assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+        if sample >= 5 {
+            direct.push(i128::try_from(base).unwrap());
+            proxied.push(i128::try_from(with_proxy).unwrap());
+            added.push(i128::try_from(with_proxy).unwrap() - i128::try_from(base).unwrap());
+        }
+    }
+    server.abort();
+    let _ = server.await;
+    for (name, mut samples) in [("direct", direct), ("proxy", proxied), ("added", added)] {
+        samples.sort_unstable();
+        println!(
+            "J1531_LATENCY {name} samples=40 p50_us={} p95_us={}",
+            samples[19], samples[37]
+        );
+    }
+}

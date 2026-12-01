@@ -353,7 +353,14 @@ async fn dispatch(
         }
         #[cfg(feature = "plugin-secrets")]
         "secrets.proxy.grant.revoke" => {
-            post_json(server, api_key, "/auth/proxy-grant-revoke", &input).await
+            let receipt = post_json(server, api_key, "/auth/proxy-grant-revoke", &input).await?;
+            if receipt["revoked"] == true && receipt["applied"] != true {
+                return Err(ActionFailure::new(
+                    Exit::Unreachable,
+                    "Revocation is saved. The proxy has not acknowledged it.",
+                ));
+            }
+            Ok(receipt)
         }
         #[cfg(feature = "plugin-secrets")]
         "secrets.proxy.mark" | "secrets.proxy.unmark" => {

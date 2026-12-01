@@ -762,6 +762,47 @@ fn process_authority_epoch() -> std::sync::Arc<str> {
 }
 
 impl Store {
+    /// Read one node's role and live approved grants from one database snapshot.
+    #[cfg(feature = "credential-proxy")]
+    pub(crate) async fn credential_proxy_assignment(
+        &self,
+        node: NodeId,
+    ) -> Option<infraternal_plugin_secrets::proxy_policy::Assignment> {
+        use infraternal_plugin_secrets::proxy_policy::Assignment;
+        let mut tx = self.pool.begin().await.ok()?;
+        let id = i64::try_from(node.0).ok()?;
+        let (assigned, generation) = sqlx::query_as::<_, (bool, i64)>(
+            "SELECT active,generation FROM credential_proxy_nodes WHERE node_id=?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .ok()?
+        .unwrap_or((false, 0));
+        let scopes: Vec<String> = if assigned {
+            sqlx::query_scalar(
+                "SELECT g.scope_json FROM credential_proxy_grants g
+                 WHERE g.proxy_node=? AND g.approved_at IS NOT NULL AND g.revoked_at IS NULL
+                   AND (g.expires_at IS NULL OR g.expires_at>unixepoch())
+                   AND NOT EXISTS (SELECT 1 FROM credential_proxy_nodes r WHERE r.node_id=g.program_node)
+                 ORDER BY g.id",
+            ).bind(id).fetch_all(&mut *tx).await.ok()?
+        } else {
+            Vec::new()
+        };
+        let grants = scopes
+            .iter()
+            .map(|scope| serde_json::from_str(scope))
+            .collect::<Result<_, _>>()
+            .ok()?;
+        Some(Assignment {
+            node: node.0,
+            generation,
+            assigned,
+            grants,
+        })
+    }
+
     #[must_use]
     pub fn new(pool: SqlitePool) -> Self {
         Self::with_public_origin(pool, "")

@@ -406,12 +406,105 @@ fn hosted_server_actions() -> Vec<ActionDefinition> {
 fn secrets_plugin() -> PluginDefinition {
     let plugin = infraternal_plugin_secrets::cli_plugin();
     #[cfg(all(feature = "remote", feature = "plugin-server"))]
-    let plugin = PluginDefinition::new(
-        plugin.id,
-        "Manage encrypted vaults and credential proxy access.",
-        plugin.actions.into_iter().chain(proxy_commands()).collect(),
-    );
+    let plugin = extend_secrets_plugin(plugin, proxy_commands());
+    #[cfg(target_os = "linux")]
+    let plugin = extend_secrets_plugin(plugin, proxy_local_commands());
     plugin
+}
+
+/// Extend the existing Secrets command group without changing its storage actions.
+#[cfg(all(
+    feature = "plugin-secrets",
+    any(
+        target_os = "linux",
+        all(feature = "remote", feature = "plugin-server")
+    )
+))]
+fn extend_secrets_plugin(
+    mut plugin: PluginDefinition,
+    actions: impl IntoIterator<Item = ActionDefinition>,
+) -> PluginDefinition {
+    plugin.description = "Manage encrypted vaults and credential proxy access.".to_owned();
+    plugin.actions.extend(actions);
+    plugin
+}
+
+/// CLI actions that use the local root-owned vault and audit log.
+#[cfg(all(feature = "plugin-secrets", target_os = "linux"))]
+fn proxy_local_commands() -> Vec<ActionDefinition> {
+    let mut actions = vec![
+        ActionDefinition::new(
+            ["secrets", "key", "add"],
+            "Add a key to this node's credential proxy vault.",
+            "Run as root on an assigned proxy node.",
+            ["Pipe the key on standard input. The policy file contains only reviewed destination and header settings."],
+            JsonSchema::object(
+                vec![
+                    ("name".to_owned(), JsonSchema::string("A unique local key name.")),
+                    ("policy_file".to_owned(), JsonSchema::string("JSON file with the key's approved use policy.")),
+                ],
+                vec!["name".to_owned(), "policy_file".to_owned()],
+            ),
+            JsonSchema::command_result(),
+            ActionContract::new(ActionTarget::Global, ActionEffect::Write, "secrets.proxy.local", DryRun::Unsupported),
+        )
+        .with_cli_positionals(["name", "policy_file"])
+        .with_cli_handler(CliHandler::CredentialProxyLocal),
+        ActionDefinition::new(
+            ["secrets", "log"],
+            "List recent credential proxy uses on this node.",
+            "Run as root on an assigned proxy node.",
+            ["Use --json to read the use rows in a script."],
+            JsonSchema::empty_object(),
+            JsonSchema::command_result(),
+            ActionContract::new(ActionTarget::Global, ActionEffect::Read, "secrets.proxy.local", DryRun::Unsupported),
+        )
+        .with_cli_handler(CliHandler::CredentialProxyLocal),
+    ];
+    actions.push(
+        ActionDefinition::new(
+            ["secrets", "program", "init"],
+            "Create a private renewal identity for an AI program.",
+            "Run as the account that will make proxy requests.",
+            ["Keep the proof file private. Use the public verifier in a grant request."],
+            JsonSchema::object(
+                vec![(
+                    "proof_file".to_owned(),
+                    JsonSchema::string("New owner-only identity file."),
+                )],
+                vec!["proof_file".to_owned()],
+            ),
+            JsonSchema::command_result(),
+            ActionContract::new(
+                ActionTarget::Global,
+                ActionEffect::Write,
+                "secrets.proxy.program",
+                DryRun::Unsupported,
+            ),
+        )
+        .with_cli_positionals(["proof_file"])
+        .with_cli_handler(CliHandler::CredentialProxyLocal),
+    );
+    #[cfg(feature = "remote")]
+    actions.push(ActionDefinition::new(
+        ["secrets", "use"],
+        "Make one HTTPS request through the credential proxy.",
+        "Run on the program node named by a live grant.",
+        ["Pass only the proxy mesh address. Pipe a request body on standard input when needed."],
+        JsonSchema::object(
+            [
+                ("proxy", "Assigned proxy node's mesh address."),
+                ("grant", "Approved grant ID."),
+                ("proof_file", "Private program identity file."),
+                ("method", "HTTP method saved in the grant."),
+                ("url", "Exact reviewed HTTPS destination."),
+            ].into_iter().map(|(name, description)| (name.to_owned(), JsonSchema::string(description))).collect(),
+            ["proxy", "grant", "proof_file", "method", "url"].into_iter().map(str::to_owned).collect(),
+        ),
+        JsonSchema::command_result(),
+        ActionContract::new(ActionTarget::Global, ActionEffect::Write, "secrets.proxy.program", DryRun::Unsupported),
+    ).with_cli_positionals(["proxy", "grant", "proof_file", "method", "url"]).with_cli_handler(CliHandler::CredentialProxyLocal));
+    actions
 }
 
 /// Stage and revoke proxy grants through the existing hosted CLI entry point.

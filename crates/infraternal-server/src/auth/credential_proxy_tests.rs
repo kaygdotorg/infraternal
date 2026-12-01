@@ -82,5 +82,8 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
         .proxy_grant_revoke(&key, str_field(&approval, "grant"), NOW)
         .await
         .unwrap();
-    assert!(f.auth.proxy_set_role(&key, 101, true, NOW).await.is_ok());
+    assert!(matches!(
+        f.auth.proxy_set_role(&key, 101, true, NOW).await,
+        Err(Error::Denied)
+    ));
 }
