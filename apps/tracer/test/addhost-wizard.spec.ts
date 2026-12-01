@@ -113,7 +113,7 @@ test("the Mac card shows one copyable command and Back returns to SSH", async ({
     await inWizard(page, "Mac").click();
     const card = onScreen(page, "mac");
     await expect(card.getByRole("heading", { name: "Add a Mac" })).toBeVisible();
-    const command = `curl -qfsSL --proto-redir =https https://infraternal.com/install | sh -s -- --channel stable --join '${new URL(page.url()).origin}'`;
+    const command = `curl -qfsSL --proto-redir '=https' https://infraternal.com/install | sh -s -- --channel stable --join '${new URL(page.url()).origin}'`;
     await expect(card.locator("code")).toHaveText(command);
     await card.getByRole("button", { name: "Copy command" }).click();
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
@@ -937,7 +937,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
     await expect(failure.getByRole("heading", { name: "Add mac-ssh.lab from the Mac" })).toBeVisible();
     await expect(failure.getByText("Macs join from their own terminal.", { exact: true })).toBeVisible();
     await expect(failure.getByText("On mac-ssh.lab, run:", { exact: true })).toBeVisible();
-    const command = `curl -qfsSL --proto-redir =https https://infraternal.com/install | sh -s -- --channel stable --join '${new URL(page.url()).origin}'`;
+    const command = `curl -qfsSL --proto-redir '=https' https://infraternal.com/install | sh -s -- --channel stable --join '${new URL(page.url()).origin}'`;
     await expect(failure.locator("[data-join-command]")).toHaveText(command);
     const copy = failure.locator("[data-ah='copy-join-command']");
     await expect(copy).toBeVisible();

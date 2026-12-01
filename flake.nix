@@ -75,6 +75,7 @@
               pkgs.curl pkgs.xz pkgs.gnutar pkgs.gzip  # auth-toolchain's download fallback
               pkgs.git pkgs.cacert
               pkgs.ripgrep              # release bundle ELF validation
+              pkgs.zsh                  # check printed install commands under macOS's default shell (#580)
               pkgs.sccache             # opt-in shared compiler cache, see shellHook
             ] ++ extraPackages ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.file pkgs.binutils  # static-binary linkage checks (file, readelf)

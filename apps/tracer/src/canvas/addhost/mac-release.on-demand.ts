@@ -6,6 +6,18 @@ import { createCopyCommand } from "../../../../../packages/ui/src/copy-command";
 import { escapeHtml } from "./icons";
 import type { MacRelease } from "./service";
 
+/**
+ * Builds the one-line shell command that installs infraternal on a Mac and joins it to `origin`.
+ *
+ * Quotes `'=https'` because zsh (the default macOS shell) expands an unquoted leading `=` word
+ * as command-path substitution (`EQUALS`), which fails with `zsh: https not found` (#580).
+ */
+export function macJoinCommand(origin: string, channel: "stable" | "edge"): string {
+  // The public origin is one literal shell argument, even if it contains an apostrophe.
+  const quotedOrigin = origin.replaceAll("'", "'\\''");
+  return `curl -qfsSL --proto-redir '=https' https://infraternal.com/install | sh -s -- --channel ${channel} --join '${quotedOrigin}'`;
+}
+
 /** Use the server's verdict and its selected channel. Only a verified result creates Copy. */
 export function renderMacRelease(section: HTMLElement, release: MacRelease, direct: boolean): void {
   const status = section.querySelector<HTMLElement>("[data-mac-status]")!;
@@ -25,9 +37,7 @@ export function renderMacRelease(section: HTMLElement, release: MacRelease, dire
   content.innerHTML = `<p class="${direct ? "ah-lede" : "ah-text"}">${escapeHtml(section.dataset.instruction ?? "")}</p>
     <div data-mac-command-row></div>
     ${direct ? '<p class="ah-text">Allow the mesh helper, then open the link in Terminal to approve the Mac with your passkey.</p>' : ""}`;
-  // The public origin is one literal shell argument, even if it contains an apostrophe.
-  const origin = location.origin.replaceAll("'", "'\\''");
-  const command = `curl -qfsSL --proto-redir =https https://infraternal.com/install | sh -s -- --channel ${release.channel} --join '${origin}'`;
+  const command = macJoinCommand(location.origin, release.channel);
   const { root, code, button } = createCopyCommand(command, { label: "Copy command" });
   root.classList.add("ah-local-command");
   root.setAttribute("role", "group");
