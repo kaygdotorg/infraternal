@@ -182,6 +182,17 @@ struct PeopleRegistration {
     display_name: Option<String>,
 }
 
+/// Optional new key-host decision from the same app passkey review.
+#[cfg(feature = "credential-proxy")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProxyGrantApproval {
+    /// Pending grant code from the CLI.
+    token: String,
+    /// Exact choice shown when the tap started.
+    host_approval: Option<infraternal_plugin_secrets::proxy_policy::HostApproval>,
+}
+
 /// Set a coordinator-owned proxy role assignment by stable mesh ID.
 #[cfg(feature = "credential-proxy")]
 #[derive(Deserialize)]
@@ -645,8 +656,8 @@ async fn execute(
         }
         #[cfg(feature = "credential-proxy")]
         "proxy-grant-approve" => {
-            let request: Token = body(value)?;
-            auth.proxy_grant_approve(cookie(headers)?, &request.token, now)
+            let request: ProxyGrantApproval = body(value)?;
+            auth.proxy_grant_approve(cookie(headers)?, &request.token, request.host_approval, now)
                 .await?
         }
         #[cfg(feature = "credential-proxy")]

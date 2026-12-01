@@ -25,12 +25,31 @@ pub(super) fn run(command: &str, matches: &ArgMatches, json_output: bool) -> Exi
         _ => Err(io::ErrorKind::InvalidInput.into()),
     };
     let (state, exit, message, data) = match result {
-        Ok(result) => (
-            CommandState::Ready,
-            Exit::Ok,
-            "Credential proxy command completed.",
-            result,
-        ),
+        Ok(result) => {
+            let status = result["status"].as_u64();
+            if status == Some(428) {
+                (
+                    CommandState::Refused,
+                    Exit::NotAllowed,
+                    "This key needs a host decision in the app.",
+                    result,
+                )
+            } else if status.is_some_and(|status| status >= 400) {
+                (
+                    CommandState::Failed,
+                    Exit::Failed,
+                    "The credential proxy request failed.",
+                    result,
+                )
+            } else {
+                (
+                    CommandState::Ready,
+                    Exit::Ok,
+                    "Credential proxy command completed.",
+                    result,
+                )
+            }
+        }
         Err(error) => {
             let (exit, message) = match error.kind() {
                 io::ErrorKind::AlreadyExists => {
@@ -55,11 +74,19 @@ pub(super) fn run(command: &str, matches: &ArgMatches, json_output: bool) -> Exi
             (CommandState::Failed, exit, message, json!({}))
         }
     };
-    emit(
-        CommandResult::new(command, state, message, data),
-        json_output,
-        exit,
-    )
+    let body = data["body"]
+        .as_str()
+        .filter(|body| !body.is_empty())
+        .map(|text| {
+            text.chars()
+                .filter(|char| !char.is_control() || matches!(char, '\n' | '\t'))
+                .collect::<String>()
+        });
+    let mut reply = CommandResult::new(command, state, message, data);
+    if !json_output && let Some(body) = body {
+        reply = reply.with_body(body);
+    }
+    emit(reply, json_output, exit)
 }
 
 /// Create one private local renewal identity and print only its public grant fields.
@@ -167,7 +194,7 @@ fn request(matches: &ArgMatches) -> io::Result<Value> {
         let credential = std::str::from_utf8(&renewed.1).map_err(|_| io::ErrorKind::InvalidData)?;
         infraternal_plugin_secrets::proxy_policy::Credential::decode(credential)
             .map_err(|_| io::ErrorKind::InvalidData)?;
-        let (status, _) = send(
+        let (status, body) = send(
             address,
             grant,
             "/use",
@@ -178,11 +205,13 @@ fn request(matches: &ArgMatches) -> io::Result<Value> {
             body.into(),
         )
         .await?;
-        match status {
-            hyper::StatusCode::NO_CONTENT => Ok(json!({"status":"acknowledged"})),
-            hyper::StatusCode::FORBIDDEN => Err(io::ErrorKind::PermissionDenied.into()),
-            _ => Err(io::ErrorKind::Other.into()),
-        }
+        let status = status.as_u16();
+        Ok(match std::str::from_utf8(&body) {
+            Ok(text) => json!({"status":status,"body":text}),
+            Err(_) => json!({
+                "status":status,"body_base64":base64::engine::general_purpose::STANDARD.encode(&*body),
+            }),
+        })
     })
 }
 
@@ -209,6 +238,11 @@ async fn send(
         let driver = tokio::spawn(async move {
             let _ = driver.await;
         });
+        let max_body = if path == "/renew" {
+            128
+        } else {
+            infraternal_plugin_secrets::proxy_reply::MAX_REPLY_BYTES
+        };
         let result = async {
             let mut authorization = Zeroizing::new(String::from(scheme));
             authorization.push_str(proof);
@@ -233,7 +267,7 @@ async fn send(
                 .await
                 .map_err(|_| io::ErrorKind::Other)?;
             let status = reply.status();
-            let body = Limited::new(reply.into_body(), 128)
+            let body = Limited::new(reply.into_body(), max_body)
                 .collect()
                 .await
                 .map_err(|_| io::ErrorKind::InvalidData)?

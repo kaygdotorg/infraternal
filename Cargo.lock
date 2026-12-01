@@ -2608,6 +2608,7 @@ dependencies = [
  "infraternal-plugin-api",
  "infraternal-plugin-secrets",
  "keepass",
+ "memchr",
  "nix 0.32.0",
  "openssl",
  "rand 0.10.4",

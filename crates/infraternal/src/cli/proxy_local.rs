@@ -6,8 +6,8 @@
 use crate::cli::output::{CommandResult, CommandState, Exit, emit};
 use clap::ArgMatches;
 use infraternal_plugin_secrets::{
-    proxy_node::{add_local_key, local_uses},
-    proxy_vault::KeyPolicy,
+    proxy_node::{add_local_key, local_uses, set_local_mode},
+    proxy_vault::{HostMode, KeyPolicy},
 };
 use serde_json::json;
 use std::{
@@ -38,6 +38,9 @@ pub fn run(command: &str, matches: &ArgMatches, json_output: bool) -> ExitCode {
     };
     let result = match command {
         "secrets key add" => key_add(&state, matches).map(|()| ("Key saved.", json!({}))),
+        "secrets key mode" => {
+            key_mode(&state, matches).map(|()| ("Key host policy saved.", json!({})))
+        }
         "secrets log" => {
             local_uses(&state).map(|rows| ("Recent credential proxy uses.", json!({"uses":rows})))
         }
@@ -99,6 +102,20 @@ fn key_add(state: &Path, matches: &ArgMatches) -> io::Result<()> {
     add_local_key(state, name, &policy, value)
 }
 
+/// Apply the local global switch without using any key bytes.
+fn key_mode(state: &Path, matches: &ArgMatches) -> io::Result<()> {
+    let name = matches
+        .get_one::<String>("name")
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let mode = match matches.get_one::<String>("mode").map(String::as_str) {
+        Some("listed") => HostMode::Listed,
+        Some("any") => HostMode::Any,
+        Some("deny-all") => HostMode::DenyAll,
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    set_local_mode(state, name, mode)
+}
+
 /// Emit the ordinary command envelope with public data only.
 fn answer(
     command: &str,
@@ -127,7 +144,9 @@ fn answer(
                 program,
                 row["key_name"].as_str().unwrap_or("-"),
                 row["host"].as_str().unwrap_or("-"),
-                row["result"].as_str().unwrap_or("-"),
+                row["result"]
+                    .as_str()
+                    .map_or_else(|| row["result"].to_string(), str::to_owned),
             );
         }
         lines

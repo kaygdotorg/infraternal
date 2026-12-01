@@ -74,6 +74,9 @@ pub(crate) enum TapAction {
     ProxyGrant {
         /// Digest of the one draft reviewed in the app.
         request: String,
+        /// The specific host decision displayed beside the draft, when offered.
+        #[serde(default)]
+        host_approval: Option<infraternal_plugin_secrets::proxy_policy::HostApproval>,
     },
 }
 
@@ -89,7 +92,19 @@ impl TapAction {
             }
             Self::PeopleCommand { request } => super::crypto::valid_secret(request),
             #[cfg(feature = "credential-proxy")]
-            Self::ProxyGrant { request } => super::crypto::valid_secret(request),
+            Self::ProxyGrant {
+                request,
+                host_approval,
+            } => {
+                super::crypto::valid_secret(request)?;
+                if host_approval
+                    .as_ref()
+                    .is_some_and(|approval| !approval.valid())
+                {
+                    return Err(Error::Invalid);
+                }
+                Ok(())
+            }
             Self::RotatePeopleInvite { id }
             | Self::CancelPeopleInvite { id }
             | Self::SetPersonRole { id, .. }
@@ -132,9 +147,19 @@ pub(crate) fn digest(action: &TapAction) -> String {
             format!("infraternal/tap/v1|people.command|{request}")
         }
         #[cfg(feature = "credential-proxy")]
-        TapAction::ProxyGrant { request } => {
-            format!("infraternal/tap/v1|secrets.proxy.grant|{request}")
-        }
+        TapAction::ProxyGrant {
+            request,
+            host_approval,
+        } => host_approval.as_ref().map_or_else(
+            || format!("infraternal/tap/v1|secrets.proxy.grant|{request}"),
+            |approval| {
+                format!(
+                    "infraternal/tap/v1|secrets.proxy.grant|{request}|{}|{}",
+                    approval.host,
+                    approval.choice.name(),
+                )
+            },
+        ),
     })
 }
 

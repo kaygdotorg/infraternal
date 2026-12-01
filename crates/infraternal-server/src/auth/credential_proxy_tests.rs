@@ -1,7 +1,9 @@
 //! App proof and node separation tests for durable credential proxy grants.
 
 use super::*;
-use infraternal_plugin_secrets::proxy_policy::{Destination, GrantScope, Program, RenewalKey};
+use infraternal_plugin_secrets::proxy_policy::{
+    Destination, GrantScope, HostApproval, HostChoice, Program, RenewalKey,
+};
 
 /// A scoped CLI key can stage, but only the app's exact tap can approve a standing grant.
 #[tokio::test]
@@ -42,6 +44,7 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
                 }],
                 expires_at: None,
                 renewal_verifier: RenewalKey::generate().verifier(),
+                host_approval: None,
             },
             NOW,
         )
@@ -51,7 +54,9 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
     let pending = f.auth.proxy_grant_result(&key, code, NOW).await.unwrap();
     assert_eq!(pending["state"], "pending");
     assert!(matches!(
-        f.auth.proxy_grant_approve(&f.session, code, NOW).await,
+        f.auth
+            .proxy_grant_approve(&f.session, code, None, NOW)
+            .await,
         Err(Error::Denied)
     ));
     let shown = f
@@ -60,8 +65,13 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
         .await
         .unwrap();
     assert!(shown["scope"]["expires_at"].is_null());
+    let host_approval = HostApproval {
+        host: "api.example.com".into(),
+        choice: HostChoice::Once,
+    };
     let action = TapAction::ProxyGrant {
         request: str_field(&shown, "request").to_owned(),
+        host_approval: Some(host_approval.clone()),
     };
     let start = f
         .auth
@@ -74,9 +84,15 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
         .login_finish(str_field(&start, "ceremony"), proof, "browser", NOW)
         .await
         .unwrap();
+    assert!(matches!(
+        f.auth
+            .proxy_grant_approve(&tapped_session, code, None, NOW)
+            .await,
+        Err(Error::Denied)
+    ));
     let approval = f
         .auth
-        .proxy_grant_approve(&tapped_session, code, NOW)
+        .proxy_grant_approve(&tapped_session, code, Some(host_approval), NOW)
         .await
         .unwrap();
     let approved = f.auth.proxy_grant_result(&key, code, NOW).await.unwrap();

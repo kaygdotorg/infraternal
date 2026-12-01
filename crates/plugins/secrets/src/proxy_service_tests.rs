@@ -22,13 +22,15 @@ async fn admission_audits_refusals_with_only_configured_metadata() {
         destinations: vec![destination.clone()],
         expires_at: None,
         renewal_verifier: RenewalKey::from_bytes([3; 32]).verifier(),
+        host_approval: None,
     })
     .unwrap();
     let vault = ProxyVault::new(
         scratch.path().join("vaults"),
         VaultId::generate(),
         VaultKey::generate(),
-    );
+    )
+    .unwrap();
     let proxy = CredentialProxy::new(7, vault, vec![], scratch.path().join("audit.jsonl")).unwrap();
     let caller = MeshPeer {
         node: 1,
@@ -121,13 +123,15 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
         scratch.path().join("vaults"),
         VaultId::generate(),
         VaultKey::generate(),
-    );
+    )
+    .unwrap();
     vault
         .add(
             "release",
             &KeyPolicy {
                 destinations: vec![destination.clone()],
                 injection: Injection::Bearer,
+                host_policy: Default::default(),
             },
             &value,
             now().unwrap(),
@@ -145,6 +149,7 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
         destinations: vec![destination.clone()],
         expires_at: None,
         renewal_verifier: program_key.verifier(),
+        host_approval: None,
     })
     .unwrap();
     let mut proxy = CredentialProxy::new(
@@ -268,7 +273,7 @@ async fn request_latency_fixture() {
             let mut stream = tokio_openssl::SslStream::new(ssl, socket).unwrap();
             Pin::new(&mut stream).accept().await.unwrap();
             let service = hyper::service::service_fn(|_request| async {
-                let mut response = Response::new(Empty::<Bytes>::new());
+                let mut response = Response::new(Full::new(Bytes::new()));
                 *response.status_mut() = StatusCode::NO_CONTENT;
                 Ok::<_, Infallible>(response)
             });
@@ -284,13 +289,15 @@ async fn request_latency_fixture() {
         scratch.path().join("vaults"),
         VaultId::generate(),
         VaultKey::generate(),
-    );
+    )
+    .unwrap();
     vault
         .add(
             "latency",
             &KeyPolicy {
                 destinations: vec![destination.clone()],
                 injection: Injection::Bearer,
+                host_policy: Default::default(),
             },
             &value,
             now().unwrap(),
@@ -308,6 +315,7 @@ async fn request_latency_fixture() {
         destinations: vec![destination.clone()],
         expires_at: None,
         renewal_verifier: enrollment.verifier(),
+        host_approval: None,
     })
     .unwrap();
     let mut proxy = CredentialProxy::new(
@@ -331,13 +339,15 @@ async fn request_latency_fixture() {
         let key = StoredKey {
             value: value.clone(),
             injection: Injection::Bearer,
+            pass_response: true,
+            applied: None,
         };
         let outcome = proxy
             .client
             .send(&proxy.reviewed[0], key, Bytes::new())
             .await;
         let base = start.elapsed().as_micros();
-        assert_eq!(outcome, Outcome::Acknowledged);
+        assert_eq!(outcome.outcome, Outcome::Acknowledged);
         let start = Instant::now();
         let reply = proxy
             .execute(

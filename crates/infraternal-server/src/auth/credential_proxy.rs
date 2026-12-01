@@ -5,7 +5,7 @@
 //! the credential that the proxy will use upstream.
 
 use super::{Auth, Error, Result, TapAction, crypto, hash, random, require_tap_tx};
-use infraternal_plugin_secrets::proxy_policy::{Grant, GrantScope};
+use infraternal_plugin_secrets::proxy_policy::{Grant, GrantScope, HostApproval};
 use serde_json::{Value, json};
 use sqlx::{Row as _, Sqlite, Transaction};
 use uuid::Uuid;
@@ -28,6 +28,9 @@ impl Auth {
         now: i64,
     ) -> Result<Value> {
         let key = hash(bearer);
+        if scope.host_approval.is_some() {
+            return Err(Error::Denied);
+        }
         let id = Uuid::new_v4();
         scope.id = *id.as_bytes();
         let proxy_node = checked_node(scope.proxy_node)?;
@@ -106,6 +109,7 @@ impl Auth {
         &self,
         cookie: &str,
         code: &str,
+        host_approval: Option<HostApproval>,
         now: i64,
     ) -> Result<Value> {
         crypto::valid_secret(code)?;
@@ -116,7 +120,7 @@ impl Auth {
         let request = hash(code);
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
         let row = sqlx::query(
-            "SELECT id,requester_key_hash,proxy_node,program_node,length(CAST(scope_json AS BLOB)) AS scope_bytes FROM credential_proxy_grants
+            "SELECT id,requester_key_hash,proxy_node,program_node,scope_json FROM credential_proxy_grants
              WHERE request_hash=? AND requester=? AND approved_at IS NULL
                AND request_deadline>MAX(?,unixepoch())
                AND (expires_at IS NULL OR expires_at>MAX(?,unixepoch()))",
@@ -136,6 +140,10 @@ impl Auth {
             return Err(Error::Denied);
         }
         require_separate_nodes(&mut tx, row.get("proxy_node"), row.get("program_node")).await?;
+        let mut scope: GrantScope = serde_json::from_str(row.get("scope_json"))?;
+        scope.host_approval = host_approval.clone();
+        let serialized_scope = serde_json::to_string(&scope)?;
+        Grant::from_approval(scope).map_err(|_| Error::Invalid)?;
         let active_bytes: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(length(CAST(scope_json AS BLOB)) + 1),0)
              FROM credential_proxy_grants WHERE proxy_node=? AND approved_at IS NOT NULL
@@ -145,9 +153,9 @@ impl Auth {
         .bind(now)
         .fetch_one(&mut *tx)
         .await?;
-        let draft_bytes: i64 = row.get("scope_bytes");
-        if usize::try_from(active_bytes.saturating_add(draft_bytes)).map_or(true, |bytes| {
-            bytes > infraternal_plugin_api::MAX_ACTION_BYTES - 256
+        if usize::try_from(active_bytes).map_or(true, |bytes| {
+            bytes.saturating_add(serialized_scope.len())
+                > infraternal_plugin_api::MAX_ACTION_BYTES - 256
         }) {
             return Err(Error::Conflict);
         }
@@ -155,13 +163,17 @@ impl Auth {
             &mut tx,
             &hash(cookie),
             &session.user_id,
-            &TapAction::ProxyGrant { request },
+            &TapAction::ProxyGrant {
+                request,
+                host_approval,
+            },
             now,
         )
         .await?;
         let id: &str = row.get("id");
-        sqlx::query("UPDATE credential_proxy_grants SET approved_at=MAX(?,unixepoch()) WHERE id=?")
+        sqlx::query("UPDATE credential_proxy_grants SET approved_at=MAX(?,unixepoch()),scope_json=? WHERE id=?")
             .bind(now)
+            .bind(serialized_scope)
             .bind(id)
             .execute(&mut *tx)
             .await?;

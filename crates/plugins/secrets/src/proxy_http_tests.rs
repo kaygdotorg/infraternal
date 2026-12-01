@@ -1,6 +1,8 @@
 //! Exercises the HTTP request and response boundaries before opening a mesh listener.
 
 use super::*;
+use http_body_util::BodyExt as _;
+use hyper::{Response, StatusCode};
 
 /// A bearer key is sent in one sensitive header to the exact reviewed path.
 #[test]
@@ -49,11 +51,11 @@ fn custom_key_header_cannot_change_host_or_request_framing() {
 }
 
 /// Response data can contain the upstream secret even on ordinary success.
-#[test]
-fn ignores_echoes_in_success_errors_and_redirects() {
+#[tokio::test]
+async fn ignores_echoes_in_success_errors_and_redirects() {
     let key = test_key();
     for (upstream_status, proxy_status) in [
-        (StatusCode::OK, StatusCode::NO_CONTENT),
+        (StatusCode::OK, StatusCode::BAD_GATEWAY),
         (StatusCode::FOUND, StatusCode::BAD_GATEWAY),
         (StatusCode::UNAUTHORIZED, StatusCode::BAD_GATEWAY),
         (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::BAD_GATEWAY),
@@ -62,9 +64,9 @@ fn ignores_echoes_in_success_errors_and_redirects() {
             .status(upstream_status)
             .header(header::LOCATION, key.value.as_str())
             .header("x-response-part", key.value.as_str())
-            .body(key.value.clone())
+            .body(Full::new(Bytes::copy_from_slice(key.value.as_bytes())))
             .unwrap();
-        let downstream = Outcome::from_upstream(upstream).response();
+        let downstream = Reply::from_upstream(upstream, &key).await.into_response();
         assert_eq!(downstream.status(), proxy_status);
         assert!(downstream.headers().is_empty());
         assert!(hyper::body::Body::is_end_stream(downstream.body()));
@@ -107,5 +109,81 @@ fn test_key() -> StoredKey {
     StoredKey {
         injection: Injection::Bearer,
         value: Zeroizing::new(STANDARD.encode(key.as_bytes())),
+        pass_response: true,
+        applied: None,
     }
+}
+
+/// A reviewed stored host can return a normal status, content type and bytes.
+#[tokio::test]
+async fn stored_hosts_return_the_original_status_and_payload() {
+    let key = test_key();
+    let upstream = Response::builder()
+        .status(StatusCode::CREATED)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-request-id", "synthetic")
+        .body(Full::new(Bytes::from_static(br#"{"created":true}"#)))
+        .unwrap();
+    let reply = Reply::from_upstream(upstream, &key).await;
+    let response = reply.into_response();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(response.headers()["x-request-id"], "synthetic");
+    assert_eq!(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        br#"{"created":true}"#
+    );
+}
+
+/// An encoded Basic authentication header remains private in a trusted host's error.
+#[tokio::test]
+async fn stored_host_replies_block_an_encoded_basic_echo() {
+    let mut key = test_key();
+    key.injection = Injection::Basic {
+        username: "release".into(),
+    };
+    let (_, injected) = authorization_header(&key).unwrap();
+    let upstream = Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .body(Full::new(Bytes::copy_from_slice(injected.as_bytes())))
+        .unwrap();
+    let response = Reply::from_upstream(upstream, &key).await.into_response();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+}
+
+/// A newly allowed or globally allowed host does not gain raw response visibility automatically.
+#[tokio::test]
+async fn an_unstored_host_still_receives_only_an_acknowledgment() {
+    let mut key = test_key();
+    key.pass_response = false;
+    let upstream = Response::builder()
+        .status(StatusCode::OK)
+        .body(Full::new(Bytes::from_static(b"ordinary body")))
+        .unwrap();
+    let response = Reply::from_upstream(upstream, &key).await.into_response();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
 }

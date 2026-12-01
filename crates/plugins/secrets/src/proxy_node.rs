@@ -9,7 +9,7 @@ use crate::{
     proxy_http::ReviewedEndpoint,
     proxy_policy::{Assignment, Credential, Destination, Grant, GrantScope, MeshPeer, RenewalKey},
     proxy_service::{AuditRow, CredentialProxy, Use},
-    proxy_vault::{KeyPolicy, ProxyVault, VaultFailure},
+    proxy_vault::{HostMode, KeyPolicy, ProxyVault, VaultFailure},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
@@ -90,15 +90,18 @@ impl State {
     }
 
     /// Apply the coordinator's role under the same lock as local vault changes.
-    fn set_assigned(&self, assigned: bool) -> io::Result<()> {
+    fn set_assigned(&self, node: u64, assigned: bool) -> io::Result<()> {
         let _guard = self.guard()?;
         let marker = self.directory.join(ROLE_MARKER);
         if assigned {
-            let file = private_options()
+            let mut file = private_options()
                 .write(true)
                 .create(true)
                 .truncate(false)
                 .open(marker)?;
+            checked_file(&file)?;
+            file.set_len(0)?;
+            file.write_all(&node.to_be_bytes())?;
             file.sync_all()?;
         } else if let Err(error) = fs::remove_file(marker)
             && error.kind() != io::ErrorKind::NotFound
@@ -121,11 +124,18 @@ impl State {
     }
 
     /// Check current local role before a CLI command can touch the vault.
-    fn require_assignment(&self) -> io::Result<()> {
-        let marker = private_options()
+    fn require_assignment(&self) -> io::Result<u64> {
+        let mut marker = private_options()
             .read(true)
             .open(self.directory.join(ROLE_MARKER))?;
-        checked_file(&marker)
+        checked_file(&marker)?;
+        let mut node = [0; 8];
+        marker.read_exact(&mut node)?;
+        let node = u64::from_be_bytes(node);
+        if node == 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(node)
     }
 
     /// Load or initialize the one private vault. The caller holds the state lock.
@@ -158,11 +168,8 @@ impl State {
             .ok_or(io::ErrorKind::InvalidData)?;
         let mut key = [0; 32];
         key.copy_from_slice(&data[38..]);
-        Ok(ProxyVault::new(
-            self.directory.join("vaults"),
-            id,
-            VaultKey::from_bytes(key),
-        ))
+        ProxyVault::new(self.directory.join("vaults"), id, VaultKey::from_bytes(key))
+            .map_err(vault_error)
     }
 
     /// Read the independent endpoint review before serving a key.
@@ -190,7 +197,7 @@ impl State {
 pub fn add_local_key(node: &Path, name: &str, policy: &KeyPolicy, secret: &str) -> io::Result<()> {
     let state = State::open(node)?;
     let _guard = state.guard()?;
-    state.require_assignment()?;
+    let node_id = state.require_assignment()?;
     let reviewed = state.reviewed()?;
     if policy
         .destinations
@@ -199,22 +206,57 @@ pub fn add_local_key(node: &Path, name: &str, policy: &KeyPolicy, secret: &str) 
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    state
-        .vault()?
-        .add(
+    let vault = state.vault()?;
+    let now = crate::proxy_service::now().map_err(|_| io::ErrorKind::Other)?;
+    let add = || vault.add(name, policy, secret, now).map_err(vault_error);
+    if policy.host_policy.mode == HostMode::Listed {
+        add()
+    } else if crate::auth::is_safe_identifier(name) {
+        crate::proxy_service::audit_mode_change(
+            state.directory.join(AUDIT),
+            node_id,
             name,
-            policy,
-            secret,
-            crate::proxy_service::now().map_err(|_| io::ErrorKind::Other)?,
+            policy.host_policy.mode,
+            add,
         )
-        .map_err(|error| {
-            match error {
-                VaultFailure::Duplicate => io::ErrorKind::AlreadyExists,
-                VaultFailure::Invalid => io::ErrorKind::InvalidInput,
-                VaultFailure::Unavailable | VaultFailure::Write => io::ErrorKind::Other,
-            }
-            .into()
-        })
+    } else {
+        Err(io::ErrorKind::InvalidInput.into())
+    }
+}
+
+/// Set and audit the global host policy for a key already on this node.
+///
+/// # Errors
+/// Refuses unsafe state, a missing key or an unconfirmed log or vault write.
+pub fn set_local_mode(node: &Path, name: &str, mode: HostMode) -> io::Result<()> {
+    if !crate::auth::is_safe_identifier(name) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let state = State::open(node)?;
+    let _guard = state.guard()?;
+    let node_id = state.require_assignment()?;
+    let vault = state.vault()?;
+    let now = crate::proxy_service::now().map_err(|_| io::ErrorKind::Other)?;
+    crate::proxy_service::audit_mode_change(
+        state.directory.join(AUDIT),
+        node_id,
+        name,
+        mode,
+        || vault.set_mode(name, mode, now).map_err(vault_error),
+    )
+}
+
+/// Map vault errors to fixed local CLI messages without exposing values.
+fn vault_error(error: VaultFailure) -> io::Error {
+    match error {
+        VaultFailure::Duplicate => io::ErrorKind::AlreadyExists,
+        VaultFailure::Invalid => io::ErrorKind::InvalidInput,
+        VaultFailure::HostApprovalRequired
+        | VaultFailure::HostApprovalPending
+        | VaultFailure::HostDenied => io::ErrorKind::PermissionDenied,
+        VaultFailure::Unavailable | VaultFailure::Write => io::ErrorKind::Other,
+    }
+    .into()
 }
 
 /// Read recent uses from the assigned node's private audit log.
@@ -274,7 +316,7 @@ impl NodeProxy {
         if !assignment.assigned {
             *current = None;
             if node_state.join(DIRECTORY).try_exists()? {
-                State::open(node_state)?.set_assigned(false)?;
+                State::open(node_state)?.set_assigned(assignment.node, false)?;
             }
             return Ok(());
         }
@@ -304,7 +346,7 @@ impl NodeProxy {
             return Ok(());
         }
         *current = None;
-        state.set_assigned(true)?;
+        state.set_assigned(assignment.node, true)?;
         let guard = state.guard()?;
         let vault = state.vault()?;
         let reviewed = state.reviewed()?;
@@ -503,7 +545,7 @@ async fn dispatch(
             },
         )
         .await;
-    Some(reply.map(|_| Full::new(Bytes::new())))
+    Some(reply)
 }
 
 /// Reject duplicate identity headers instead of letting adapters pick different values.
@@ -563,6 +605,7 @@ mod tests {
             }],
             expires_at: None,
             renewal_verifier: RenewalKey::generate().verifier(),
+            host_approval: None,
         };
         let mut state = Active::from_mesh(&mesh, vec![scope]).unwrap();
         let id = Uuid::from_bytes([5; 16]);

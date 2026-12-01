@@ -1,16 +1,17 @@
 //! Sends one authenticated HTTP request to a reviewed HTTPS endpoint.
 //!
-//! Upstream headers and bodies remain on the proxy. Until the reply contract
-//! is approved, callers receive only a locally generated success or failure.
+//! The response goes through the key's trusted-host policy before any upstream
+//! bytes reach the caller.
 
 use super::{
     proxy_policy::Destination,
+    proxy_reply::Reply,
     proxy_vault::{Injection, StoredKey},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use http_body_util::{Empty, Full};
-use hyper::{Request, Response, StatusCode, header};
+use http_body_util::Full;
+use hyper::{Request, header};
 use hyper_util::rt::TokioIo;
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
 use std::{pin::Pin, time::Duration};
@@ -53,30 +54,6 @@ pub enum Outcome {
     UpstreamFailure,
 }
 
-impl Outcome {
-    /// Consume an upstream reply without forwarding any header, body or status text.
-    fn from_upstream<B>(response: Response<B>) -> Self {
-        let delivered = response.status().is_success();
-        drop(response);
-        if delivered {
-            Self::Acknowledged
-        } else {
-            Self::UpstreamFailure
-        }
-    }
-
-    /// The caller receives a fresh response that contains no service data.
-    #[must_use]
-    pub fn response(self) -> Response<Empty<Bytes>> {
-        let mut response = Response::new(Empty::new());
-        *response.status_mut() = match self {
-            Self::Acknowledged => StatusCode::NO_CONTENT,
-            Self::UpstreamFailure => StatusCode::BAD_GATEWAY,
-        };
-        response
-    }
-}
-
 /// HTTPS client using the same protected operating system root store as release downloads.
 pub(crate) struct Client(
     /// TLS policy shared for requests to reviewed public HTTPS endpoints.
@@ -104,12 +81,12 @@ impl Client {
         endpoint: &ReviewedEndpoint,
         key: StoredKey,
         body: Bytes,
-    ) -> Outcome {
+    ) -> Reply {
         tokio::time::timeout(OUTBOUND_TIMEOUT, self.exchange(endpoint, key, body))
             .await
             .ok()
             .flatten()
-            .unwrap_or(Outcome::UpstreamFailure)
+            .unwrap_or_else(|| Reply::fixed(Outcome::UpstreamFailure))
     }
 
     /// The request credential reaches the wire only after TLS has verified the reviewed host.
@@ -118,7 +95,7 @@ impl Client {
         endpoint: &ReviewedEndpoint,
         key: StoredKey,
         body: Bytes,
-    ) -> Option<Outcome> {
+    ) -> Option<Reply> {
         let host = endpoint.host();
         let port = endpoint.url.port_or_known_default()?;
         let connector = self.0.configure().ok()?.into_ssl(host).ok()?;
@@ -132,9 +109,8 @@ impl Client {
             let _ = connection.await;
         }));
         let request = request(&endpoint.url, &endpoint.destination.method, &key, body)?;
-        drop(key);
         let response = sender.send_request(request).await.ok()?;
-        Some(Outcome::from_upstream(response))
+        Some(Reply::from_upstream(response, &key).await)
     }
 }
 
@@ -158,13 +134,16 @@ fn request(url: &Url, method: &str, key: &StoredKey, body: Bytes) -> Option<Requ
             header::HOST,
             &url[Position::BeforeHost..Position::AfterPort],
         )
+        .header(header::ACCEPT_ENCODING, "identity")
         .header(name, value)
         .body(Full::new(body))
         .ok()
 }
 
 /// Build the one sensitive header from the vault, independent of the caller's HTTP headers.
-fn authorization_header(key: &StoredKey) -> Option<(header::HeaderName, header::HeaderValue)> {
+pub(crate) fn authorization_header(
+    key: &StoredKey,
+) -> Option<(header::HeaderName, header::HeaderValue)> {
     if !key.injection.valid() {
         return None;
     }

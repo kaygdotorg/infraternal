@@ -15,13 +15,14 @@ fn reopens_a_node_key_and_keeps_its_destination_binding() {
         provider_key.as_bytes(),
     ));
     let allowed = endpoint("GET", "https://api.example.com/status");
-    let vault = ProxyVault::new(location.clone(), id.clone(), key.clone());
+    let vault = ProxyVault::new(location.clone(), id.clone(), key.clone()).unwrap();
     vault
         .add(
             "release",
             &KeyPolicy {
                 destinations: vec![allowed.clone()],
                 injection: Injection::Bearer,
+                host_policy: Default::default(),
             },
             &value,
             100,
@@ -29,20 +30,17 @@ fn reopens_a_node_key_and_keeps_its_destination_binding() {
         .unwrap();
     drop(vault);
 
-    let vault = ProxyVault::new(location, id, key);
-    let stored = vault.for_destination("release", &allowed, 101).unwrap();
+    let vault = ProxyVault::new(location, id, key).unwrap();
+    let stored = vault
+        .for_destination("release", &allowed, None, 101)
+        .unwrap();
     assert!(stored.value.as_str() == value.as_str());
     assert_eq!(stored.injection, Injection::Bearer);
-    for denied in [
-        endpoint("GET", "https://other.example.com/status"),
-        endpoint("POST", "https://api.example.com/status"),
-        endpoint("GET", "https://api.example.com/debug"),
-    ] {
-        assert!(matches!(
-            vault.for_destination("release", &denied, 101),
-            Err(VaultFailure::Unavailable)
-        ));
-    }
+    let denied = endpoint("GET", "https://other.example.com/status");
+    assert!(matches!(
+        vault.for_destination("release", &denied, None, 101),
+        Err(VaultFailure::HostApprovalRequired)
+    ));
 }
 
 /// A key name is write-once so a standing grant cannot pick up a replacement value.
@@ -53,7 +51,8 @@ fn an_existing_name_cannot_be_reassigned() {
         scratch.path().join("vaults"),
         VaultId::generate(),
         VaultKey::generate(),
-    );
+    )
+    .unwrap();
     let key = VaultKey::generate();
     let value = Zeroizing::new(base64::Engine::encode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
@@ -62,6 +61,7 @@ fn an_existing_name_cannot_be_reassigned() {
     let policy = KeyPolicy {
         destinations: vec![endpoint("GET", "https://api.example.com/status")],
         injection: Injection::Bearer,
+        host_policy: Default::default(),
     };
     vault.add("release", &policy, &value, 100).unwrap();
     assert_eq!(
@@ -75,5 +75,122 @@ fn endpoint(method: &str, url: &str) -> Destination {
     Destination {
         method: method.to_owned(),
         url: url.to_owned(),
+    }
+}
+
+/// A passkey-approved once choice is spent once and never makes its host a reply source.
+#[test]
+fn once_is_durable_without_trusting_the_hosts_replies() {
+    let scratch = tempfile::tempdir().unwrap();
+    let location = scratch.path().join("vaults");
+    let id = VaultId::generate();
+    let key = VaultKey::generate();
+    let vault = ProxyVault::new(location.clone(), id.clone(), key.clone()).unwrap();
+    let key_value = VaultKey::generate();
+    let value = Zeroizing::new(base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        key_value.as_bytes(),
+    ));
+    let stored = endpoint("GET", "https://api.example.com/status");
+    let fresh = endpoint("GET", "https://new.example.com/status");
+    vault
+        .add(
+            "release",
+            &KeyPolicy {
+                destinations: vec![stored],
+                injection: Injection::Bearer,
+                host_policy: HostPolicy::default(),
+            },
+            &value,
+            100,
+        )
+        .unwrap();
+    assert!(matches!(
+        vault.for_destination("release", &fresh, None, 101),
+        Err(VaultFailure::HostApprovalRequired)
+    ));
+    assert!(matches!(
+        vault.for_destination("release", &fresh, None, 101),
+        Err(VaultFailure::HostApprovalPending)
+    ));
+    let once = Some(([9; 16], HostChoice::Once));
+    assert!(
+        !vault
+            .for_destination("release", &fresh, once, 102)
+            .unwrap()
+            .pass_response
+    );
+    let vault = ProxyVault::new(location, id, key).unwrap();
+    assert!(matches!(
+        vault.for_destination("release", &fresh, once, 103),
+        Err(VaultFailure::HostApprovalRequired)
+    ));
+    assert!(
+        vault
+            .for_destination("release", &fresh, Some(([10; 16], HostChoice::Always)), 104)
+            .unwrap()
+            .pass_response
+    );
+    assert!(
+        vault
+            .for_destination("release", &fresh, None, 105)
+            .unwrap()
+            .pass_response
+    );
+}
+
+/// The global mode applies to the key after the independent grant and endpoint checks.
+#[test]
+fn any_and_deny_all_are_per_key_even_for_stored_hosts() {
+    let scratch = tempfile::tempdir().unwrap();
+    let vault = ProxyVault::new(
+        scratch.path().join("vaults"),
+        VaultId::generate(),
+        VaultKey::generate(),
+    )
+    .unwrap();
+    let key = VaultKey::generate();
+    let value = Zeroizing::new(base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        key.as_bytes(),
+    ));
+    let stored = endpoint("GET", "https://api.example.com/status");
+    let other = endpoint("GET", "https://other.example.com/status");
+    vault
+        .add(
+            "release",
+            &KeyPolicy {
+                destinations: vec![stored.clone()],
+                injection: Injection::Bearer,
+                host_policy: HostPolicy::default(),
+            },
+            &value,
+            100,
+        )
+        .unwrap();
+    vault.set_mode("release", HostMode::Any, 101).unwrap();
+    assert!(
+        !vault
+            .for_destination("release", &other, None, 102)
+            .unwrap()
+            .pass_response
+    );
+    assert!(
+        vault
+            .for_destination("release", &stored, None, 102)
+            .unwrap()
+            .pass_response
+    );
+    vault.set_mode("release", HostMode::DenyAll, 103).unwrap();
+    for endpoint in [&stored, &other] {
+        assert!(matches!(
+            vault.for_destination(
+                "release",
+                endpoint,
+                Some(([1; 16], HostChoice::Always)),
+                104
+            ),
+            Err(VaultFailure::HostDenied)
+        ));
     }
 }

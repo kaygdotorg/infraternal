@@ -1,0 +1,159 @@
+//! Passes bounded replies from stored hosts while blocking accidental credential echoes.
+//!
+//! Only reviewed, app-approved hosts may supply response data. An upstream
+//! that deliberately encodes a key in arbitrary data is outside that trust
+//! boundary. This filter blocks direct values and common wire encodings.
+
+use crate::{
+    proxy_http::{Outcome, authorization_header},
+    proxy_vault::StoredKey,
+};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use bytes::Bytes;
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::{HeaderMap, Response, StatusCode, body::Body, header};
+use zeroize::Zeroizing;
+
+/// Largest trusted upstream response the proxy buffers before checking it.
+pub const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Locally checked response and credential-use result.
+pub(crate) struct Reply {
+    /// Response assembled after checking the complete bounded body.
+    response: Response<Full<Bytes>>,
+    /// The audit writer needs only this result category.
+    pub(crate) outcome: Outcome,
+}
+
+impl Reply {
+    /// Convert an upstream reply under the current key's response policy.
+    pub(crate) async fn from_upstream<B>(upstream: Response<B>, key: &StoredKey) -> Self
+    where
+        B: Body<Data = Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let (parts, body) = upstream.into_parts();
+        let outcome = if parts.status.is_success() {
+            Outcome::Acknowledged
+        } else {
+            Outcome::UpstreamFailure
+        };
+        if !key.pass_response {
+            return Self::fixed(outcome);
+        }
+        if parts.status.is_informational()
+            || parts
+                .headers
+                .get_all(header::CONTENT_ENCODING)
+                .iter()
+                .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+        {
+            return Self::fixed(Outcome::UpstreamFailure);
+        }
+        let markers = protected_markers(key);
+        if parts.headers.iter().any(|(name, value)| {
+            contains_marker(name.as_str().as_bytes(), &markers)
+                || contains_marker(value.as_bytes(), &markers)
+        }) {
+            return Self::fixed(Outcome::UpstreamFailure);
+        }
+        let Ok(collected) = Limited::new(body, MAX_REPLY_BYTES).collect().await else {
+            return Self::fixed(Outcome::UpstreamFailure);
+        };
+        let bytes = collected.to_bytes();
+        if contains_marker(&bytes, &markers) {
+            return Self::fixed(Outcome::UpstreamFailure);
+        }
+        let mut response = Response::new(Full::new(bytes));
+        *response.status_mut() = parts.status;
+        *response.headers_mut() = end_to_end_headers(parts.headers);
+        Self { response, outcome }
+    }
+
+    /// Use a proxy-generated response when the key does not trust the upstream reply.
+    pub(crate) fn fixed(outcome: Outcome) -> Self {
+        let status = match outcome {
+            Outcome::Acknowledged => StatusCode::NO_CONTENT,
+            Outcome::UpstreamFailure => StatusCode::BAD_GATEWAY,
+        };
+        let mut response = Response::new(Full::new(Bytes::new()));
+        *response.status_mut() = status;
+        Self { response, outcome }
+    }
+
+    /// Give the caller only the checked or locally generated HTTP response.
+    pub(crate) fn into_response(self) -> Response<Full<Bytes>> {
+        self.response
+    }
+}
+
+/// Match the raw value and the common encodings created by HTTP serializers.
+fn protected_markers(key: &StoredKey) -> Vec<Zeroizing<Vec<u8>>> {
+    let value = key.value.as_bytes();
+    let mut markers = vec![
+        Zeroizing::new(value.to_vec()),
+        Zeroizing::new(STANDARD.encode(value).into_bytes()),
+        Zeroizing::new(URL_SAFE_NO_PAD.encode(value).into_bytes()),
+        Zeroizing::new(
+            url::form_urlencoded::byte_serialize(value)
+                .collect::<String>()
+                .into_bytes(),
+        ),
+    ];
+    if let Some((_, header)) = authorization_header(key) {
+        markers.push(Zeroizing::new(header.as_bytes().to_vec()));
+        if let Some(encoded_basic) = header.as_bytes().strip_prefix(b"Basic ") {
+            markers.push(Zeroizing::new(encoded_basic.to_vec()));
+        }
+    }
+    if let Ok(quoted) = serde_json::to_string(key.value.as_str()) {
+        let quoted = Zeroizing::new(quoted);
+        if let Some(escaped) = quoted
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+        {
+            markers.push(Zeroizing::new(escaped.as_bytes().to_vec()));
+        }
+    }
+    markers
+}
+
+/// Search across the complete response, independent of HTTP chunk boundaries.
+fn contains_marker(bytes: &[u8], markers: &[Zeroizing<Vec<u8>>]) -> bool {
+    markers
+        .iter()
+        .any(|marker| !marker.is_empty() && memchr::memmem::find(bytes, marker).is_some())
+}
+
+/// Remove connection-specific fields and let the local HTTP writer frame the body.
+fn end_to_end_headers(mut headers: HeaderMap) -> HeaderMap {
+    let connected: Vec<_> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| header::HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect();
+    for name in connected {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "content-length",
+        "content-encoding",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+    headers
+}

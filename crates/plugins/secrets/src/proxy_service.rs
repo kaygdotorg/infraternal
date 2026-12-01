@@ -2,17 +2,21 @@
 
 use crate::{
     proxy_http::{Client, Outcome, ReviewedEndpoint},
-    proxy_policy::{Authority, Credential, Destination, Grant, MeshPeer, Refusal, RenewalKey},
-    proxy_vault::ProxyVault,
+    proxy_policy::{
+        Authority, Credential, Destination, Grant, HostChoice, MeshPeer, Refusal, RenewalKey,
+    },
+    proxy_reply::Reply,
+    proxy_vault::{HostMode, ProxyVault, VaultFailure},
 };
 use bytes::Bytes;
-use http_body_util::Empty;
+use http_body_util::Full;
 use hyper::{Response, StatusCode};
+use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     fs::{File, OpenOptions},
-    io::{self, BufRead as _, BufReader, Write as _},
+    io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -47,6 +51,20 @@ pub enum UseResult {
     Acknowledged,
     /// The local vault or the upstream failed, or the grant was cancelled.
     Failed,
+    /// An unknown host needs a decision in the app.
+    HostReviewRequired,
+    /// A previous use has already asked for the same key and host decision.
+    HostReviewPending,
+    /// The approved decision made this a stored host.
+    HostAllowedAlways,
+    /// One approval was spent without storing the host.
+    HostAllowedOnce,
+    /// The host or global key policy refused this use.
+    HostDenied,
+    /// Durable intent before changing the key's global mode.
+    KeyModeChangeStarted(HostMode),
+    /// The local operator changed the key's global host mode.
+    KeyModeChanged(HostMode),
 }
 
 impl From<Outcome> for UseResult {
@@ -92,7 +110,7 @@ impl Audit {
         #[cfg(unix)]
         use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
         let mut options = OpenOptions::new();
-        options.append(true).create(true);
+        options.read(true).append(true).create(true);
         #[cfg(unix)]
         options
             .mode(0o600)
@@ -127,12 +145,33 @@ impl Audit {
             .file
             .lock()
             .map_err(|_| io::Error::other("proxy audit unavailable"))?;
-        let old_length = file.metadata()?.len();
+        let _disk_guard = Flock::lock(file.try_clone()?, FlockArg::LockExclusive)
+            .map_err(|(_, error)| io::Error::from(error))?;
+        let old_length = Self::repair_tail(&mut file)?;
         if let Err(error) = file.write_all(&data).and_then(|()| file.sync_data()) {
             file.set_len(old_length)?;
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Discard an interrupted append while holding the cross-process writer lock.
+    fn repair_tail(file: &mut File) -> io::Result<u64> {
+        let length = file.metadata()?.len();
+        let start = length.saturating_sub(4096);
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail)?;
+        if tail.is_empty() || tail.ends_with(b"\n") {
+            return Ok(length);
+        }
+        let complete = match tail.iter().rposition(|byte| *byte == b'\n') {
+            Some(index) => start + index as u64 + 1,
+            None if start == 0 => 0,
+            None => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        file.set_len(complete)?;
+        Ok(complete)
     }
 
     /// Read a bounded page of recent audit records.
@@ -141,13 +180,21 @@ impl Audit {
             .file
             .lock()
             .map_err(|_| io::Error::other("proxy audit unavailable"))?;
+        let file = File::open(&self.path)?;
+        let _disk_guard = Flock::lock(file.try_clone()?, FlockArg::LockShared)
+            .map_err(|(_, error)| io::Error::from(error))?;
         let mut rows = VecDeque::with_capacity(RECENT_USES);
-        for line in BufReader::new(File::open(&self.path)?).lines() {
-            let line = line?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line)? > 0 {
+            if !line.ends_with(b"\n") {
+                break;
+            }
             if rows.len() == RECENT_USES {
                 rows.pop_front();
             }
-            rows.push_back(serde_json::from_str(&line)?);
+            rows.push_back(serde_json::from_slice(&line)?);
+            line.clear();
         }
         Ok(rows.into())
     }
@@ -209,7 +256,7 @@ impl CredentialProxy {
     }
 
     /// Deliver one allowed request, returning only a locally generated status.
-    pub async fn execute(&self, grant: &Grant, request: Use<'_>) -> Response<Empty<Bytes>> {
+    pub async fn execute(&self, grant: &Grant, request: Use<'_>) -> Response<Full<Bytes>> {
         let Ok(time) = now() else {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         };
@@ -250,31 +297,60 @@ impl CredentialProxy {
         let vault = Arc::clone(&self.vault);
         let key_name = key_name.to_owned();
         let destination = request.destination.clone();
+        let approval = grant.host_approval(endpoint.host());
         let key = tokio::task::spawn_blocking(move || {
-            vault.for_destination(&key_name, &destination, time)
+            vault.for_destination(&key_name, &destination, approval, time)
         })
         .await;
-
+        let key = match key {
+            Ok(Ok(key)) => key,
+            Ok(Err(VaultFailure::HostApprovalRequired)) => {
+                audit.result = UseResult::HostReviewRequired;
+                return self.record(&audit, StatusCode::PRECONDITION_REQUIRED).await;
+            }
+            Ok(Err(VaultFailure::HostApprovalPending)) => {
+                audit.result = UseResult::HostReviewPending;
+                return self.record(&audit, StatusCode::PRECONDITION_REQUIRED).await;
+            }
+            Ok(Err(VaultFailure::HostDenied)) => {
+                audit.result = UseResult::HostDenied;
+                return self.record(&audit, StatusCode::FORBIDDEN).await;
+            }
+            _ => {
+                audit.result = UseResult::Failed;
+                return self.record(&audit, StatusCode::BAD_GATEWAY).await;
+            }
+        };
+        if let Some(choice) = key.applied {
+            audit.result = match choice {
+                HostChoice::Always => UseResult::HostAllowedAlways,
+                HostChoice::Once => UseResult::HostAllowedOnce,
+                HostChoice::Deny => UseResult::HostDenied,
+            };
+            if self.append(&audit).await.is_err() {
+                return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
         let current = now();
-        let outcome = match (key, current) {
-            (Ok(Ok(key)), Ok(current)) if current < request.credential.expires_at() => {
+        let reply = match current {
+            Ok(current) if current < request.credential.expires_at() => {
                 let remaining = request.credential.expires_at().saturating_sub(current);
                 let timeout = Duration::from_secs(remaining.unsigned_abs());
                 tokio::select! {
                     biased;
-                    _ = revoked.wait_for(|closed| *closed) => Outcome::UpstreamFailure,
-                    _ = tokio::time::sleep(timeout) => Outcome::UpstreamFailure,
+                    _ = revoked.wait_for(|closed| *closed) => Reply::fixed(Outcome::UpstreamFailure),
+                    _ = tokio::time::sleep(timeout) => Reply::fixed(Outcome::UpstreamFailure),
                     outcome = self.client.send(endpoint, key, request.body) => outcome,
                 }
             }
-            _ => Outcome::UpstreamFailure,
+            _ => Reply::fixed(Outcome::UpstreamFailure),
         };
-        audit.result = outcome.into();
+        audit.result = reply.outcome.into();
         audit.time = now().unwrap_or(time);
         if self.append(&audit).await.is_err() {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         }
-        outcome.response()
+        reply.into_response()
     }
 
     /// Read the latest use rows for the local operator.
@@ -303,7 +379,7 @@ impl CredentialProxy {
     }
 
     /// Refusals use a fixed status and record only the audit metadata.
-    async fn record(&self, row: &AuditRow, status: StatusCode) -> Response<Empty<Bytes>> {
+    async fn record(&self, row: &AuditRow, status: StatusCode) -> Response<Full<Bytes>> {
         if self.append(row).await.is_err() {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -312,10 +388,36 @@ impl CredentialProxy {
 }
 
 /// Send a proxy-generated status with an empty body and no upstream headers.
-fn fixed_reply(status: StatusCode) -> Response<Empty<Bytes>> {
-    let mut response = Response::new(Empty::new());
+fn fixed_reply(status: StatusCode) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = status;
     response
+}
+
+/// Record an operator policy change before and after its durable vault write.
+#[cfg(target_os = "linux")]
+pub(crate) fn audit_mode_change(
+    path: PathBuf,
+    node: u64,
+    name: &str,
+    mode: HostMode,
+    change: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let log = Audit::open(path)?;
+    let mut row = AuditRow {
+        request: rand::random(),
+        program: [0; 16],
+        node,
+        key_name: name.to_owned(),
+        host: None,
+        time: now().map_err(|_| io::ErrorKind::Other)?,
+        result: UseResult::KeyModeChangeStarted(mode),
+    };
+    log.record(&row)?;
+    change()?;
+    row.result = UseResult::KeyModeChanged(mode);
+    row.time = now().unwrap_or(row.time);
+    log.record(&row)
 }
 
 /// List the private audit log for the local proxy operator.

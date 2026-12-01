@@ -486,6 +486,33 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
         .with_cli_handler(CliHandler::CredentialProxyLocal),
     );
     #[cfg(feature = "remote")]
+    actions.push(
+        ActionDefinition::new(
+            ["secrets", "key", "mode"],
+            "Set the audited global host policy for this key.",
+            "Run as root on the assigned credential proxy node.",
+            ["Use listed, any, or deny-all. The program grant and reviewed endpoints still apply."],
+            JsonSchema::object(
+                vec![
+                    ("name".to_owned(), JsonSchema::string("Local key name.")),
+                    (
+                        "mode".to_owned(),
+                        JsonSchema::string("listed, any, or deny-all."),
+                    ),
+                ],
+                vec!["name".to_owned(), "mode".to_owned()],
+            ),
+            JsonSchema::command_result(),
+            ActionContract::new(
+                ActionTarget::Global,
+                ActionEffect::Write,
+                "secrets.proxy.local",
+                DryRun::Unsupported,
+            ),
+        )
+        .with_cli_positionals(["name", "mode"])
+        .with_cli_handler(CliHandler::CredentialProxyLocal),
+    );
     actions.push(ActionDefinition::new(
         ["secrets", "use"],
         "Make one HTTPS request through the credential proxy.",

@@ -294,6 +294,7 @@ fn test_grant(expires_at: Option<i64>) -> Grant {
         }],
         expires_at,
         renewal_verifier: test_key().verifier(),
+        host_approval: None,
     })
     .unwrap()
 }

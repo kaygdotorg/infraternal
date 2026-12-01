@@ -176,6 +176,66 @@ impl Destination {
     }
 }
 
+/// Host decision displayed in the app and bound to its passkey tap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostChoice {
+    /// Save the host on the key and allow its normal replies.
+    Always,
+    /// Allow one request without making the host a persistent reply source.
+    Once,
+    /// Record a lasting refusal for this host.
+    Deny,
+}
+
+impl HostChoice {
+    /// Stable text for the passkey purpose and audit outcomes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Once => "once",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+/// Per-key host approval chosen by the person in the app.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostApproval {
+    /// Canonical host name from the scope the app is showing.
+    pub host: String,
+    /// What this decision allows the proxy to apply to the key.
+    pub choice: HostChoice,
+}
+
+impl HostApproval {
+    /// Refuse ambiguous domains before using the host in an approval digest.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.host.len() <= 253
+            && matches!(url::Host::parse(&self.host), Ok(url::Host::Domain(host)) if host == self.host)
+            && self
+                .host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+    }
+
+    /// The choice may affect only a host already present in the immutable grant.
+    #[must_use]
+    pub fn covers(&self, destinations: &[Destination]) -> bool {
+        self.valid()
+            && destinations.iter().any(|destination| {
+                destination
+                    .reviewed_url()
+                    .and_then(|url| url.domain().map(str::to_owned))
+                    .as_deref()
+                    == Some(self.host.as_str())
+            })
+    }
+}
+
 /// Immutable request fields covered by the app approval.
 #[derive(PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -195,6 +255,9 @@ pub struct GrantScope {
     pub expires_at: Option<i64>,
     /// Public verifier for the program's private renewal proof.
     pub renewal_verifier: [u8; 32],
+    /// One key-host decision made by the app, independent of the program's draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_approval: Option<HostApproval>,
 }
 
 /// Immutable scope and current revocation state of an app-approved grant.
@@ -218,6 +281,10 @@ impl Grant {
             || scope.destinations.is_empty()
             || scope.destinations.len() > 32
             || scope
+                .host_approval
+                .as_ref()
+                .is_some_and(|approval| !approval.covers(&scope.destinations))
+            || scope
                 .destinations
                 .iter()
                 .any(|destination| destination.reviewed_url().is_none())
@@ -232,6 +299,12 @@ impl Grant {
     #[cfg(target_os = "linux")]
     pub(crate) fn same_scope(&self, other: &Self) -> bool {
         self.scope == other.scope
+    }
+
+    /// Return the app choice if it covers this exact host.
+    pub(crate) fn host_approval(&self, host: &str) -> Option<([u8; 16], HostChoice)> {
+        let approved = self.scope.host_approval.as_ref()?;
+        (approved.host == host).then_some((self.scope.id, approved.choice))
     }
 
     /// The assigned node that may use this scope with its own vault.

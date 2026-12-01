@@ -23,6 +23,8 @@ pub mod proxy_http;
 pub mod proxy_node;
 /// Live grant and short-lived program credential checks for the credential proxy.
 pub mod proxy_policy;
+/// Checked upstream reply buffering and credential echo detection.
+pub mod proxy_reply;
 /// Runs approved credential proxy requests and records their use.
 pub mod proxy_service;
 /// Private, local KDBX vault for keys used by the credential proxy.
