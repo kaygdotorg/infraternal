@@ -14,6 +14,25 @@ Words used here:
 - **Key**: an API key, token, password or private key.
 - **Proxy**: a service that uses a key for a program.
 
+## Owner answers · 2026-12-01, 12:05 IST
+
+Passed on by the orchestrator. Words in quotation marks are the owner's.
+This file does not change any text in `DECISIONS.md`. The questions below
+keep their numbers and options.
+
+| Question | State | Answer |
+| --- | --- | --- |
+| 1. Programs using stored keys | **Answered** | Credential proxy: "yes, that's the entire point". AI agents use secrets and never read them. |
+| 2. OpenBao | **Removed** | OpenBao is no longer used. D320 is obsolete. |
+| 3. Where the proxy runs | **Partly answered** | The proxy is a node role, assignable by grant (D410). Not said: whether it may run on the program's own machine. |
+| 4. First slice | **Answered** | HTTP only: "simpler, narrower slices that become usable fast". |
+| 5. Where program keys live | **Partly answered** | In KeePass vaults "just the same as ever". Not said: how the proxy opens its vault. |
+| 6. Who gives proxy access | **Open** | On the owner's form. Recommended there: in the app only. |
+| 8. When a terminal may read | **Open** | On the owner's form. Recommended there: a fresh human confirmation for each terminal session; agents only through the proxy; works for friends and family by default. |
+| 7, 9, 10, 11 | Not answered | Question 10 depends on question 8. |
+| 12–15. Vault password | **Agreed** | Added to the passkey. No reset, with a warning. Argon2id 19 MiB, 2 passes, at least 12 characters. Personal vaults only at first. |
+| 16. AutoFill | **Partly answered** | It must work on macOS (auto-type as a separate mode), on iOS, and as a Chromium and Firefox extension. Not said: how often it asks. |
+
 ## What is decided and what exists
 
 | Date | Decided |
@@ -22,7 +41,7 @@ Words used here:
 | 2026-10-11, [D235](../../DECISIONS.md) | For mesh SSH, the infraternal agent holds the person's key and signs. The program on that machine does not receive the key. |
 | 2026-11-03, [D333](../../DECISIONS.md) | One passkey tap approves a key with its scopes and lifetime. Later actions need no tap. Creating or widening a key needs a tap each time. |
 | 2026-11-29, #609 ([access grill](https://git.kayg.org/kayg/infraternal/src/commit/51530ba58ec5057bfdd2adebd5689dd7e91f4a0d/docs/design/secrets-access-grill-v5.md)) | Secrets is a plugin. Vault files live on nodes marked **Secrets**. The server and storage nodes are not trusted with contents. An extra vault password is asked once per app session, and the account still opens with the passkey. Wipe after wrong passwords is off by default (limit 10). First slice includes one CLI job with its own vault. |
-| 2026-11-29/30, [D405](../../DECISIONS.md) and [D404](https://git.kayg.org/kayg/infraternal/src/commit/51530ba58ec5057bfdd2adebd5689dd7e91f4a0d/DECISIONS.md) (D404 is not on `dev` yet) | One encrypted KDBX file and one random key per vault, using our `keepass-rs` fork. |
+| 2026-11-29/30, [D405](../../DECISIONS.md) and [D404](../../DECISIONS.md) (on `dev` since `3b20f9059`) | One encrypted KDBX file and one random key per vault, using our `keepass-rs` fork. |
 | 2026-12-01, #609 ([UI answers](https://git.kayg.org/kayg/infraternal/src/commit/51530ba58ec5057bfdd2adebd5689dd7e91f4a0d/docs/design/secrets-ui-grill.md)) | The login passkey unlocks vaults by default. A per-vault password is a later slice. Phone and CLI get separate grills. |
 
 **On `dev` (`8dd4da2ed`).** The [Secrets core](../../crates/plugins/secrets)
@@ -32,7 +51,7 @@ words. No product path creates or opens a vault yet. The plugin is not
 loaded by the infraternal agent. The server issues no transfer grants.
 The core has no key for a job. The only command is `secrets status`.
 
-## First: two conflicts with earlier decisions
+## First: conflicts with earlier decisions
 
 **Q1. May a program use a stored key while you are away?**
 A proxy lets a script use a key from a vault at night. D23 and D148 say
@@ -46,19 +65,11 @@ goes past this, but `DECISIONS.md` does not say so.
 
 **Recommendation: A.**
 
-**Q2. Where do infrastructure keys live now?**
-[D320](../../DECISIONS.md) (2026-11-03) says infraternal runs OpenBao, a
-separate secrets server, for its own and your infrastructure secrets.
-D404/D405 chose vault files. D320 was never marked as replaced.
+**Answered (2026-12-01):** yes. "That's the entire point." The recorded
+change to D23 and D148, and its exact limits, are still to be written.
 
-- A: Keys for programs live in infraternal vaults. Mark D320 as replaced
-  for them. One store and one format. Cost: no second server's features,
-  such as short-lived database logins.
-- B: Keep OpenBao for infrastructure keys. Cost: a second service to run,
-  unlock, back up and audit.
-
-**Recommendation: A.** This does not decide where the server's own secrets
-live (for example DNS tokens). Say if you want that decided too.
+**Q2. Removed (2026-12-01).** OpenBao is no longer used. D320 is
+obsolete.
 
 ## A. Credential proxy
 
@@ -149,6 +160,11 @@ open a way in.
 **Recommendation: A only.** Refuse a request from the proxy machine
 itself. It covers Macs and agents with `sudo` with one rule.
 
+**Partly answered (2026-12-01):** the proxy is a node role, assignable by
+grant (D410). The answer does not say whether a program's own machine may
+hold the role. The conditions above still decide whether "never read" is
+true.
+
 **Q4. What is in the first slice?**
 You guessed: HTTP headers and the SSH signing path, both in the infraternal
 agent.
@@ -161,6 +177,9 @@ agent.
 
 **Recommendation: A.** I agree with the infraternal agent as the host. I
 disagree about SSH in the first slice.
+
+**Answered (2026-12-01):** A, HTTP only. "Simpler, narrower slices that
+become usable fast."
 
 **Q5. How does a key get to the proxy machine?**
 The app cannot create vaults yet, and the core has no key for a machine.
@@ -175,6 +194,11 @@ The app cannot create vaults yet, and the core has no key for a machine.
   the proxy works.
 
 **Recommendation: A first, B later** with the same format and code.
+
+**Partly answered (2026-12-01):** program keys live in KeePass vaults "just
+the same as ever". The answer does not pick A or B. It reads closer to B
+(ordinary vaults). B needs vaults in the app and a key for the proxy node
+first, so confirm this before slice 1 is planned.
 
 **Q6. Who gives a program access, and how long does it last?**
 Access means: this machine may use this key until this time. It covers
@@ -191,6 +215,10 @@ every account on that machine.
 
 **Recommendation: A in slice 1, B next.** No approval per request.
 
+**Open (2026-12-01).** The owner's form recommends **in the app only**.
+That replaces A here: no root command gives access. A taken-over server
+must still be unable to give access; the device signature in B is one way.
+
 **Q7. Which limits ship first?**
 A limit decides what a program can do with a key it cannot see.
 
@@ -202,17 +230,19 @@ A limit decides what a program can do with a key it cannot see.
 **Recommendation: A.** With no list, all methods and paths are allowed,
 and the command says so.
 
-### First slice (if Q3–Q7 follow the recommendations)
+### First slice (HTTP only)
 
-Add a key on the proxy machine, give one machine access, run a command
-through it, read the log, revoke.
+Put a key in a vault, assign the proxy role to a node, give one machine
+access, run a command through it, read the log, revoke. Questions 5 and 6
+still change how the first two steps work.
 
 - **Exists:** create, add, save and open a vault file with size limits and
   history.
-- **Build:** load the plugin in the infraternal agent and turn on its
-  role; the local vault and its root-only key; host, header and limit fields
-  in an entry; a listener on the mesh address that accepts only a mesh
-  member's own address; the access list; the audit log; the commands in B.
+- **Build:** load the plugin in the infraternal agent; the proxy node role,
+  assigned by grant (D410); the proxy's way to open its vault (Q5); host,
+  header and limit fields in an entry; a listener on the mesh address that
+  accepts only a mesh member's own address; the access list (Q6); the audit
+  log; the commands in B.
 - **Prove:** a test program cannot get the key by changing the host,
   following a redirect or asking for an echo; revoke cuts an open stream;
   added time per request (median and 95th percentile) against a direct
@@ -249,6 +279,12 @@ tool; `get` hands over the value. **Give AI agents `use`.**
 | Add or edit | Only `key add` and `remove` on the proxy machine. No editor. |
 | Lock, unlock | No. The CLI never holds your account key. |
 
+**Not yet updated for open answers.** These two tables follow this
+document's first recommendations. Because keys live in KeePass vaults (Q5),
+the `key` commands may not be needed. If Q6 is "app only", `grant add`
+leaves the CLI. If Q8 follows the form, a person can read in a terminal
+after confirming.
+
 **Output.** Colours and symbols follow the
 [CLI style guide](https://git.kayg.org/kayg/infraternal/src/commit/cce98a4d6c53d330a74cfa5987f1e38e53e86c33/docs/design/CLI-STYLE.md):
 names blue, addresses teal, paths amber, state words green, yellow or red.
@@ -278,7 +314,11 @@ command line, 3 not allowed (no access, expired), 4 no such key or item,
 - B: Yes, after a QR approval from your phone (D152). Convenient. Every
   program running as you can then read everything. Size: medium.
 
-**Recommendation: A.**
+**Open (2026-12-01).** The owner's form recommends **C: a fresh human
+confirmation for each terminal session**. Agents use only the proxy. It
+works for friends and family by default. Before C is built, its design must
+show that another program in the same account cannot use the confirmed
+session or take the key. This job did not design that.
 
 **Q9. How does a job prove who it is, and what may it read?**
 An API key with a scope ([D371](../../DECISIONS.md)) lets a caller ask the
@@ -308,7 +348,8 @@ accidents: screens, scrollback and logs.
 - B: A plus `--show` for a terminal. Easier by hand. Values reach
   scrollback and screen recordings.
 
-**Recommendation: A.**
+**Recommendation: A.** Not answered. The answer to Q8 can change the
+"never to a terminal" rule.
 
 **Q11. Which CLI slice comes first?**
 
@@ -395,7 +436,7 @@ default, passwords possible per vault") can also be read as "replace".
 - B: Replace (column 1). Weaker if stored data is copied.
 - C: Reveal gate (column 3). Smallest, and it is not encryption.
 
-**Recommendation: A.**
+**Recommendation: A.** **Agreed (2026-12-01).**
 
 **Q13. What if you forget the password?**
 
@@ -406,6 +447,7 @@ default, passwords possible per vault") can also be read as "replace".
   stolen recovery words then open it too.
 
 **Recommendation: A**, with that warning before you set it.
+**Agreed (2026-12-01).**
 
 **Q14. Which cost setting and shortest length?**
 
@@ -416,6 +458,7 @@ default, passwords possible per vault") can also be read as "replace".
 
 **Recommendation: A.** Open files with stronger settings up to the current
 64 MiB limit. Measure on an iPhone, with AutoFill, before release.
+**Agreed (2026-12-01):** 19 MiB, 2 passes, at least 12 characters.
 
 **Q15. May shared vaults have a password?**
 
@@ -427,6 +470,7 @@ default, passwords possible per vault") can also be read as "replace".
 
 **Recommendation: A.** Add B with sharing. Job and proxy vaults have no
 password, because no person is there to type it.
+**Agreed (2026-12-01):** personal vaults only at first.
 
 **Q16. How often does iPhone AutoFill ask?**
 AutoFill runs apart from the app, and you decided "once per app session".
@@ -436,6 +480,11 @@ AutoFill runs apart from the app, and you decided "once per app session".
   more code and a stored key.
 
 **Recommendation: A** until real use shows that it annoys.
+
+**Partly answered (2026-12-01):** AutoFill must work on macOS (auto-type as
+a separate mode), on iOS, and as a Chromium and Firefox extension. How often
+it asks is still open. Auto-type and the extension need their own grill and
+mockup.
 
 ## How the numbers were made
 
