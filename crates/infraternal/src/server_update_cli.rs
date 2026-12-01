@@ -198,9 +198,8 @@ impl Failure {
                 exit: Exit::Unreachable,
             },
             CallError::NotAllowed => Self {
-                message: "Only root or the account the server runs as may update the server."
-                    .into(),
-                next: "Run it as root on the server machine, for example with sudo.",
+                message: "The server refused: not permitted.".into(),
+                next: "Only root or the account the server runs as may update the server. Run it as root on the server machine, for example with sudo.",
                 exit: Exit::NotAllowed,
             },
             CallError::Closed => Self {

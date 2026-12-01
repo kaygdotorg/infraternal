@@ -41,14 +41,12 @@ fn remote_outcomes_keep_sent_and_unsent_apart() {
     }
 }
 
-/// A refused grant reads the same for updates and publish nodes and exits "not allowed".
+/// A refused call names both grants and exits "not allowed".
 #[test]
 fn a_remote_refusal_names_the_grant() {
-    for reason in ["not permitted", "forbidden"] {
-        let (message, next, exit) = explain_remote(&CallError::Refused(reason.into()));
-        assert_eq!(message, "The server refused: not permitted.");
-        assert!(next.contains("Mesh role"), "{next}");
-        assert_eq!(exit, Exit::NotAllowed);
-    }
+    let (message, next, exit) = explain_remote(&CallError::Refused("not permitted".into()));
+    assert_eq!(message, "The server refused: not permitted.");
+    assert!(next.contains("Mesh role"), "{next}");
+    assert_eq!(exit, Exit::NotAllowed);
     assert_eq!(explain_remote(&CallError::NotRunning).2, Exit::Unreachable);
 }

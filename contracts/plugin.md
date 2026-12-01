@@ -282,9 +282,15 @@ grant nor a proof (D400).
 The surface header is the client's own label for the record. It grants
 nothing, and no value of it names the local operator or the web canvas.
 
+**Refusal wording.** A governed action that is refused says `not permitted`
+on every surface, whether the grant or the admin window was missing; the
+audit entry tells them apart. The commands print `The server refused: not
+permitted.` and the next step.
+
 **HTTP results.** 200 with the action's output. 400 `{"error": …}` for a
-refusal by the handler. 403 `{"error": …}` when the check refuses. 401, 429
-and 404 as for every key action.
+refusal by the handler. Every 403 on this route, for any action, is
+`{"error":"not permitted"}`: an unknown, ended or unscoped key, or the check.
+401, 429 and 404 as for every key action, with no body.
 
 **Audit.** Each attempt leaves one `action_audit` entry: surface, actor kind
 and one-way id, person, action, resolved target, state (`pending`,

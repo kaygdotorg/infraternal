@@ -1055,10 +1055,7 @@ async fn a_missing_or_ended_authority_is_refused_and_recorded_on_every_remote_su
                     .run(surface, &held, action, input.clone())
                     .await
                     .unwrap_err();
-                assert!(
-                    matches!(refusal.as_str(), "not permitted" | "forbidden"),
-                    "{user} {surface} {action}: {refusal}"
-                );
+                assert_eq!(refusal, "not permitted", "{user} {surface} {action}");
                 assert_eq!(denied().await, before + 1, "{user} {surface} {action}");
             }
         }
@@ -1110,6 +1107,11 @@ async fn a_missing_or_ended_authority_is_refused_and_recorded_on_every_remote_su
                 let header = (surface != "api").then_some(surface);
                 let (status, body) = server.http(key, header, action, input.clone()).await;
                 assert_eq!(status, StatusCode::FORBIDDEN, "{surface} {action} {body}");
+                assert_eq!(
+                    body,
+                    json!({"error": "not permitted"}),
+                    "{surface} {action}"
+                );
                 assert_eq!(denied().await, before + 1, "{surface} {action}");
             }
         }
@@ -1241,6 +1243,34 @@ async fn authority_that_ends_during_slow_work_changes_nothing() {
             ("release.update.apply".to_owned(), "denied".to_owned()),
         ]
     );
+}
+
+/// One wording for a refused action over HTTP, whatever the key and the action: an unknown key, an
+/// ended key and a missing scope all read "not permitted", for governed actions and others, so a
+/// refusal tells a caller nothing about the action (#686).
+#[tokio::test]
+async fn every_refused_http_action_reads_not_permitted() {
+    let server = server().await;
+    let unscoped = server.key("owner", &["settings:read"]).await;
+    let revoked = server.key("owner", &["settings:write"]).await;
+    sqlx::query("UPDATE api_keys SET dead=1 WHERE token_hash=?")
+        .bind(crate::auth::hash(&revoked))
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    for (key, action) in [
+        ("not-a-stored-key", "release.update.status"),
+        ("not-a-stored-key", PUBLISH_MARK),
+        ("not-a-stored-key", "release.channel.set"),
+        ("not-a-stored-key", "no.such.action"),
+        (revoked.as_str(), "release.update.settings"),
+        (revoked.as_str(), "no.such.action"),
+        (unscoped.as_str(), PUBLISH_MARK),
+    ] {
+        let (status, body) = server.http(key, None, action, json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{action} {body}");
+        assert_eq!(body, json!({"error": "not permitted"}), "{action}");
+    }
 }
 
 /// The Mac release check and its cancel (#685) pass the same check as every governed action: the

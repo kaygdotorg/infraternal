@@ -166,7 +166,8 @@ fn failures_map_to_their_exit_codes() {
     );
     let refused = Failure::from_call(&CallError::NotAllowed);
     assert_eq!(refused.exit, Exit::NotAllowed);
-    assert!(refused.message.contains("root"));
+    assert_eq!(refused.message, "The server refused: not permitted.");
+    assert!(refused.next.contains("root"), "{}", refused.next);
     assert_eq!(
         Failure::from_call(&CallError::Closed).exit,
         Exit::Unreachable

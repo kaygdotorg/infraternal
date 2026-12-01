@@ -804,7 +804,7 @@ async fn governed_action(
 ) -> Response {
     let charged = match api.guard.charge_token(token, action.id).await {
         Ok(charged) => charged,
-        Err(status) => return status.into_response(),
+        Err(status) => return answer_status(status),
     };
     let AdmittedKey { key_id, person_id } = charged.key;
     let refusal = Arc::new(std::sync::OnceLock::new());
@@ -830,7 +830,7 @@ async fn governed_action(
     .await;
     let result = match finished {
         Ok(Ok(result)) => result,
-        Ok(Err(status)) => return status.into_response(),
+        Ok(Err(status)) => return answer_status(status),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let status = match (result.ok, refusal.get()) {
@@ -943,6 +943,19 @@ pub(crate) fn router(
         .with_state(api)
 }
 
+/// The response for a call that ends with a bare status. A refusal says so in the one sentence
+/// every surface uses, whatever refused it: an unknown, ended or unscoped key, or the authority
+/// check (#686). Every refused call reads the same, so a caller learns nothing about an action
+/// from its refusal. Other statuses carry no body.
+fn answer_status(status: StatusCode) -> Response {
+    if status == StatusCode::FORBIDDEN {
+        let refusal = Refusal::NotPermitted.message();
+        (status, Json(json!({"error": refusal}))).into_response()
+    } else {
+        status.into_response()
+    }
+}
+
 /// Admit a bearer-only action, enforce its review contract, and record the audited result.
 async fn action(
     State(api): State<Api>,
@@ -972,14 +985,14 @@ async fn action(
         .await
     {
         Ok(admitted) => admitted,
-        Err(status) => return status.into_response(),
+        Err(status) => return answer_status(status),
     };
     let Some(action) = action else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let identity = match api.guard.authorize_admitted(admitted, &action).await {
         Ok(identity) => identity,
-        Err(status) => return status.into_response(),
+        Err(status) => return answer_status(status),
     };
     let Ok(now) = crate::runtime::unix_seconds() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -989,12 +1002,12 @@ async fn action(
         let result = run_action(&api, action, identity.clone(), input, now, 0).await;
         let ok = matches!(result, Ok((_, true)));
         if let Err(status) = api.guard.record_read(&identity, action.id, ok, now).await {
-            return status.into_response();
+            return answer_status(status);
         }
         return match result {
             Ok((value, true)) => value.into_response(),
             Ok((value, false)) => (StatusCode::BAD_REQUEST, value).into_response(),
-            Err(status) => status.into_response(),
+            Err(status) => answer_status(status),
         };
     }
     let target_id = audit_target(&input);
@@ -1004,7 +1017,7 @@ async fn action(
         .await
     {
         Ok(audit_id) => audit_id,
-        Err(status) => return status.into_response(),
+        Err(status) => return answer_status(status),
     };
     let mut input = input;
     let review = match review_gate(&api, &identity, &action, &mut input, audit_id, now).await {
@@ -1059,7 +1072,7 @@ async fn action(
                 "failed"
             };
             let _ = api.guard.finish_audit(audit_id, state, None, now).await;
-            status.into_response()
+            answer_status(status)
         }
     }
 }
@@ -1094,7 +1107,7 @@ async fn review_gate(
         }
         Err(status) => {
             let _ = api.guard.finish_audit(audit_id, "failed", None, now).await;
-            Err(Box::new(status.into_response()))
+            Err(Box::new(answer_status(status)))
         }
     }
 }

@@ -7,8 +7,9 @@
  * canvas connection. The server decides everything: who may act (the owner, or a Mesh role with `mesh.manage_nodes` that
  * covers the node), which nodes the list names, and which node is eligible (a Linux node installed as root).
  *
- * A change needs a passkey tap in the last 15 minutes (D333). When the server asks for it, the call asks for the passkey once
- * and tries again. Any other refusal is final and is passed on with the server's own words.
+ * A change needs a passkey tap in the last 15 minutes (D333). The server refuses a missing tap and a missing grant with the
+ * same words, so a refused change asks for the passkey once and tries again; a second refusal is final. Any other refusal is
+ * passed on at once with the server's own words.
  */
 
 /** What these calls need from the canvas: the action call and a fresh passkey sign-in. */
@@ -47,8 +48,8 @@ export interface PublishAssignments {
   unmark(node: string): Promise<PublishChange>;
 }
 
-/** The server's refusal that a passkey tap can lift. */
-const PASSKEY = "confirm with your passkey again";
+/** The server's one refusal sentence for authority; a passkey tap lifts it when only the tap was missing. */
+const REFUSED = "not permitted";
 /** A bound on pages, far above the server's 256 nodes a page for any real mesh, so a broken cursor cannot loop. */
 const MAX_PAGES = 128;
 /** What an answer that does not have the expected shape says. */
@@ -69,7 +70,7 @@ export function publishAssignments(link: PublishLink): PublishAssignments {
     try {
       answer = await link.call(action, { node: target });
     } catch (error) {
-      if ((error as { reason?: unknown } | undefined)?.reason !== PASSKEY) throw error;
+      if ((error as { reason?: unknown } | undefined)?.reason !== REFUSED) throw error;
       await link.confirmAndReconnect();
       answer = await link.call(action, { node: target });
     }

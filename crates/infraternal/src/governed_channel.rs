@@ -199,18 +199,11 @@ fn explain_remote(error: &CallError) -> Explained {
             "Wait a moment, then read the current state before you repeat a change.",
             Exit::Unreachable,
         ),
-        CallError::Refused(reason)
-            if matches!(
-                reason.as_str(),
-                "not permitted" | "forbidden" | "confirm with your passkey again"
-            ) =>
-        {
-            (
-                "The server refused: not permitted.".into(),
-                REMOTE_AUTHORITY,
-                Exit::NotAllowed,
-            )
-        }
+        CallError::Refused(reason) if reason == "not permitted" => (
+            "The server refused: not permitted.".into(),
+            REMOTE_AUTHORITY,
+            Exit::NotAllowed,
+        ),
         CallError::Refused(reason) if reason == "invalid input" => (
             "The server did not accept those inputs.".into(),
             "See the command's --help.",

@@ -195,7 +195,10 @@ async fn execute(
         .await
         .map_err(storage_sql_error)?;
     // The change is recorded for a person; a server without an owner has none to name.
-    let person = admission.person().ok_or(MeshApiError::Denied)?.to_owned();
+    let person = admission
+        .person()
+        .ok_or(MeshApiError::NotPermitted)?
+        .to_owned();
     let node = resolve(&mut tx, &node).await?;
     admission.name_target(node.node_id.to_string());
     let grant = NodeManager { node: node.node_id };

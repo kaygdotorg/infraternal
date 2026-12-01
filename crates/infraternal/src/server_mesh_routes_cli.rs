@@ -411,9 +411,8 @@ fn from_publish_node_call(
     }
     match error {
         CallError::NotAllowed => (
-            "Only root or the account the server runs as may manage publish node assignments here."
-                .into(),
-            "Run it on the server machine as root or as the server account.",
+            "The server refused: not permitted.".into(),
+            "Only root or the account the server runs as may manage publish node assignments. Run it on the server machine as one of them.",
             Exit::NotAllowed,
         ),
         CallError::Closed => (
@@ -437,9 +436,11 @@ fn from_publish_node_call(
                 HELP,
                 Exit::NotFound,
             ),
-            "forbidden" => (
-                "Finish setting up the server owner first.".into(),
-                HELP,
+            // The local operator needs no grant (D400); only a server without an owner, whom
+            // a change is recorded for, refuses it.
+            "not permitted" => (
+                "The server refused: not permitted.".into(),
+                "Finish setting up the server owner first, then run the command again.",
                 Exit::NotAllowed,
             ),
             "publish node ineligible" => (

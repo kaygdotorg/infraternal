@@ -280,6 +280,7 @@ fn mesh_error_event(error: MeshApiError) -> Value {
     let message = match error {
         MeshApiError::InvalidInput => "invalid input",
         MeshApiError::Denied => "forbidden",
+        MeshApiError::NotPermitted => "not permitted",
         MeshApiError::FreshRequired => "confirm with your passkey again",
         MeshApiError::NotFound => "not found",
         MeshApiError::Conflict => "conflict",

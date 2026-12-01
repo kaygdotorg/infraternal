@@ -791,7 +791,7 @@ async fn publish_assignment_follows_the_node_management_grant() {
         service
             .publish_assignment(&alice, MARK, &of(other), 1000)
             .await,
-        Err(MeshApiError::Denied)
+        Err(MeshApiError::NotPermitted)
     );
     service
         .publish_assignment(&owner_browser, MARK, &of(other), 1000)
@@ -827,7 +827,7 @@ async fn publish_assignment_follows_the_node_management_grant() {
         service
             .publish_assignment(&alice, UNMARK, &of(tagged), 1000)
             .await,
-        Err(MeshApiError::Denied)
+        Err(MeshApiError::NotPermitted)
     );
     let seen = service
         .publish_assignment(&alice, LIST, b"{}", 1000)
@@ -855,7 +855,7 @@ async fn publish_assignment_follows_the_node_management_grant() {
             service
                 .publish_assignment(&alice, action, &input, 1000)
                 .await,
-            Err(MeshApiError::Denied)
+            Err(MeshApiError::NotPermitted)
         );
     }
 }

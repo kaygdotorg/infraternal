@@ -59,7 +59,7 @@ Send the key as a bearer token to `POST /v1/actions/<action id>` with the action
 | `mesh.publish.assignment.mark` | `{"node": "web01"}` |
 | `mesh.publish.assignment.unmark` | `{"node": "web01"}` |
 
-A call that is not permitted answers 403. A key may make 30 calls a minute.
+A refused call says `not permitted`, here and on every other surface. Over HTTP it answers 403. A key may make 30 calls a minute.
 
 ## From an AI tool
 

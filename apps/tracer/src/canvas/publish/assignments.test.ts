@@ -36,7 +36,7 @@ describe("publish node calls", () => {
   test("a change that needs a passkey asks once and tries again", async () => {
     let tapped = false;
     const server = link(() => {
-      if (!tapped) { tapped = true; return { refuse: "confirm with your passkey again" }; }
+      if (!tapped) { tapped = true; return { refuse: "not permitted" }; }
       return { publish_node: wire(7), assigned: true, changed: true };
     });
     expect(await publishAssignments(server.l).mark("node-7")).toEqual({ node: { nodeId: 7, name: "node-7", linux: "verified" }, assigned: true, changed: true });
@@ -44,9 +44,16 @@ describe("publish node calls", () => {
     expect(server.calls).toEqual([["mesh.publish.assignment.mark", { node: "node-7" }], ["mesh.publish.assignment.mark", { node: "node-7" }]]);
   });
 
-  test("a refusal a passkey cannot lift is final", async () => {
-    const server = link(() => ({ refuse: "forbidden" }));
-    await expect(publishAssignments(server.l).unmark("7")).rejects.toMatchObject({ reason: "forbidden" });
+  test("a second refusal after the passkey is final", async () => {
+    const server = link(() => ({ refuse: "not permitted" }));
+    await expect(publishAssignments(server.l).unmark("7")).rejects.toMatchObject({ reason: "not permitted" });
+    expect(server.confirmed()).toBe(1);
+    expect(server.calls.length).toBe(2);
+  });
+
+  test("a refusal a passkey cannot lift is final at once", async () => {
+    const server = link(() => ({ refuse: "publish node ineligible" }));
+    await expect(publishAssignments(server.l).mark("7")).rejects.toMatchObject({ reason: "publish node ineligible" });
     expect(server.confirmed()).toBe(0);
     expect(server.calls.length).toBe(1);
   });

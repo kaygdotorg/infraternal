@@ -314,6 +314,8 @@ pub enum MeshApiError {
     InvalidInput,
     /// The caller lacks the required role action or scope.
     Denied,
+    /// A governed action was refused: the one sentence every surface says for that (#686).
+    NotPermitted,
     /// Destructive browser authority expired before commit [28].
     FreshRequired,
     /// A referenced object is absent or hidden from this caller.
@@ -329,12 +331,12 @@ pub enum MeshApiError {
 }
 
 impl From<infraternal_plugin_api::authority::Refusal> for MeshApiError {
-    /// The authority check's refusals in the Mesh plugin's own wire sentences.
+    /// The authority check's refusals. A missing grant and a closed admin window read the same on
+    /// every surface; the action audit tells them apart.
     fn from(refusal: infraternal_plugin_api::authority::Refusal) -> Self {
         use infraternal_plugin_api::authority::Refusal;
         match refusal {
-            Refusal::NotPermitted => Self::Denied,
-            Refusal::ProofRequired => Self::FreshRequired,
+            Refusal::NotPermitted | Refusal::ProofRequired => Self::NotPermitted,
             Refusal::Unavailable => Self::Storage,
         }
     }
@@ -345,6 +347,7 @@ impl infraternal_plugin_api::authority::AuditReason for MeshApiError {
         match self {
             Self::InvalidInput => "invalid input",
             Self::Denied => "forbidden",
+            Self::NotPermitted => "not permitted",
             Self::FreshRequired => "confirm with your passkey again",
             Self::NotFound => "not found",
             Self::Conflict => "conflict",
@@ -363,6 +366,7 @@ impl MeshApiError {
             Self::InvalidInput => br#"{"error":"invalid input"}"#,
             Self::FreshRequired => br#"{"error":"confirm with your passkey again"}"#,
             Self::Denied => br#"{"error":"forbidden"}"#,
+            Self::NotPermitted => br#"{"error":"not permitted"}"#,
             Self::NotFound => br#"{"error":"not found"}"#,
             Self::Conflict => br#"{"error":"conflict"}"#,
             Self::Reserved => br#"{"error":"reserved for the server"}"#,
