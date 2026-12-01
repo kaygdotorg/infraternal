@@ -24,6 +24,7 @@ pub mod login_access;
 pub mod mesh_publish;
 pub mod mesh_ssh_files;
 pub mod mesh_view;
+pub mod network_change;
 pub mod node_channel;
 pub mod present;
 pub mod release_version;
@@ -36,6 +37,8 @@ pub mod datagrams;
 pub mod path;
 pub mod routing;
 pub mod server_path;
+/// When each step of this process's start first happened (#580).
+pub mod startup;
 pub mod stop_hook;
 #[cfg(feature = "socket-host")]
 pub mod storage;

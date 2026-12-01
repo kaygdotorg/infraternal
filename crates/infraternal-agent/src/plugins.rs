@@ -309,6 +309,7 @@ fn darwin_mesh_plugin(
     enrolment: Option<&Installation>,
 ) -> Result<infraternal_plugin_mesh::node_actions::MeshNodePlugin, PluginError> {
     eprintln!("Infraternal Mesh daemon restoring local node");
+    infraternal_plugin_api::startup::mark(infraternal_plugin_api::startup::Step::MeshRestore);
     let node = state
         .map_or_else(
             || Ok(infraternal_plugin_mesh::node::Node::default()),
@@ -321,6 +322,7 @@ fn darwin_mesh_plugin(
             );
             PluginError::Rejected
         })?;
+    infraternal_plugin_api::startup::mark(infraternal_plugin_api::startup::Step::MeshRestored);
     eprintln!(
         "Infraternal Mesh daemon restore complete active={}",
         node.active()

@@ -44,6 +44,9 @@ pub mod packet_filter;
 /// Recognize and answer resolver packets inside the tunnel.
 #[cfg(feature = "mesh-dns")]
 pub mod tunnel_dns;
+/// Wake and network-change recovery rounds and episode measurements (#580).
+#[cfg(feature = "engine")]
+pub mod recovery;
 /// Coalesce underlay events for the node worker.
 #[cfg(feature = "engine")]
 pub mod underlay_announce;

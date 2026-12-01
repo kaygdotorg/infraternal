@@ -305,10 +305,15 @@ async fn run_inner(
     let lifetime = Mutex::new(None::<std::sync::Arc<std::fs::File>>);
     let startup_notes =
         supervisor::LinkNotes::with_summary("Infraternal agent local runtime", "startup failures");
+    // Watch host address, route and link changes in this network namespace so
+    // stale server links drop immediately instead of waiting for transport timers (#580).
+    let network_changes = infraternal_plugin_api::network_change::NetworkChanges::new();
+    let _network_watcher = crate::network_watch::start(network_changes.clone());
     // The retry loop owns large QUIC/TLS state; keep that frame off the caller's stack.
     Box::pin(supervisor::run(|connected| {
         let service = &service;
         let startup_notes = &startup_notes;
+        let network_changes = network_changes.clone();
         #[cfg(target_os = "linux")]
         let lifetime = &lifetime;
         let state = state.clone();
@@ -382,6 +387,7 @@ async fn run_inner(
                         renewal,
                         plugins,
                         connected,
+                        network_changes,
                         Some(observer),
                     ))
                     .await,
@@ -390,7 +396,12 @@ async fn run_inner(
             let result = trace_attempt(
                 "server-path",
                 Box::pin(server_path::run(
-                    identity, state, renewal, plugins, connected,
+                    identity,
+                    state,
+                    renewal,
+                    plugins,
+                    connected,
+                    network_changes,
                 ))
                 .await,
             );

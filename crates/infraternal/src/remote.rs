@@ -1376,6 +1376,8 @@ async fn direct_endpoint(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_owned();
+    // The direct dial's name lookup is the server link's first step.
+    infraternal_plugin_api::startup::mark(infraternal_plugin_api::startup::Step::ServerDial);
     tokio::time::timeout(
         Duration::from_secs(5),
         tokio::net::lookup_host((host.as_str(), endpoint.port())),

@@ -676,6 +676,16 @@ impl AgentPlugin for MeshNodePlugin {
                         }
                         status["relay"] = relay;
                     }
+                    // How long the first peer took to answer after a start, wake or change (#580).
+                    #[cfg(target_os = "macos")]
+                    if let Some(report) = node.recovery_report() {
+                        status["recovery"] = json!(report);
+                    }
+                    // Where this process's start spent its time (#580).
+                    #[cfg(target_os = "macos")]
+                    if let Some(report) = infraternal_plugin_api::startup::report() {
+                        status["startup"] = report;
+                    }
                     // Public identity is useful for continuity checks; private key material never leaves the node.
                     if let Some(public_key) = node.interface_key() {
                         status["public_key"] = json!(public_key.0);

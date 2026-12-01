@@ -49,6 +49,7 @@
 //! the gateway ([`PeerToPeerLinks`]).
 
 use crate::underlay_announce::{AnnouncementWaiter, ChangeBook, UnderlayAnnounce};
+use infraternal_mesh_node::recovery::SleepWatch;
 use nix::{
     fcntl::{FcntlArg, FdFlag, OFlag, fcntl},
     libc,
@@ -383,6 +384,8 @@ pub(super) struct UnderlayMonitor {
     books: UnderlayBooks,
     /// Woken for every change that can move our endpoint.
     announce: Arc<UnderlayAnnounce>,
+    /// Notices a sleep between two batches of messages.
+    sleep: SleepWatch,
 }
 
 impl UnderlayMonitor {
@@ -417,6 +420,7 @@ impl UnderlayMonitor {
             buffer: vec![0; MESSAGE_BYTES],
             books,
             announce,
+            sleep: SleepWatch::start(),
         })
     }
 
@@ -445,9 +449,8 @@ impl UnderlayMonitor {
                 Err(error) => return Err(error.into()),
             }
         }
-        if changed {
-            self.announce.changed();
-        }
+        let (wall, awake) = (std::time::SystemTime::now(), std::time::Instant::now());
+        announce_batch(changed, &mut self.sleep, (wall, awake), &self.announce);
         Ok(())
     }
 
@@ -468,12 +471,40 @@ impl UnderlayMonitor {
     }
 }
 
+/// Announce one batch of routing messages read at `now` (wall and awake clock): when one
+/// of them changed something, and also when the host slept since the last batch, even if
+/// they only repeat known facts. The same network can come back, and every session is old
+/// by then.
+fn announce_batch(
+    changed: bool,
+    sleep: &mut SleepWatch,
+    now: (std::time::SystemTime, std::time::Instant),
+    announce: &UnderlayAnnounce,
+) {
+    let woke = sleep.observe(now.0, now.1).is_some();
+    if changed || woke {
+        announce.changed();
+    }
+}
+
+/// The next power event, or never without the helper.
+async fn next_event(power: Option<&mut power::PowerEvents>) -> power::PowerEvent {
+    match power {
+        Some(power) => power.next().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The worker's whole announce path on macOS: the routing-socket listener (when it could open)
 /// and the shared coalescing. [`Self::due`] yields when live sessions should announce our
 /// endpoint; the caller then calls `request_keepalives` on its `GotaTun` device.
 pub struct UnderlayAnnouncer {
     /// The listener, or `None` when it could not open or has failed.
     monitor: Option<UnderlayMonitor>,
+    /// The system's sleep, wake and path events, when their helper is installed.
+    power: Option<power::PowerEvents>,
+    /// What the listener and the power events announce.
+    announce: Arc<UnderlayAnnounce>,
     /// The shared 25 ms / 250 ms coalescing over the listener's wakeups.
     waiter: AnnouncementWaiter,
 }
@@ -492,7 +523,9 @@ impl UnderlayAnnouncer {
         };
         Self {
             monitor,
-            waiter: AnnouncementWaiter::new(announce),
+            power: power::PowerEvents::beside_agent(),
+            waiter: AnnouncementWaiter::new(Arc::clone(&announce)),
+            announce,
         }
     }
 
@@ -503,6 +536,13 @@ impl UnderlayAnnouncer {
         loop {
             tokio::select! {
                 () = self.waiter.next() => return,
+                // A wake or a new path counts even with no routing message; the worker
+                // sees the sleep on its own clocks.
+                event = next_event(self.power.as_mut()) => {
+                    if event != power::PowerEvent::Sleep {
+                        self.announce.changed();
+                    }
+                }
                 result = next_batch(self.monitor.as_mut()) => {
                     if let Err(error) = result {
                         tracing::warn!(%error, "mesh underlay listener stopped; peers follow an address change only on the next keepalive");
@@ -642,6 +682,9 @@ fn i32_at(bytes: &[u8], offset: usize) -> Option<i32> {
         .ok()
         .map(i32::from_ne_bytes)
 }
+
+/// The system's sleep, wake and network path events.
+mod power;
 
 /// Which routing messages count as an endpoint change, built byte for byte from the `libc`
 /// layouts, plus root tests against the real kernel and the real-change proof harness.
