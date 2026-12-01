@@ -1167,7 +1167,7 @@ private struct ApprovalSections: View {
         } header: {
             Text("Approve")
         } footer: {
-            Text("Only the owner of the server can approve, with a passkey. The link ends after 10 minutes.")
+            Text("A server owner or admin can approve with a passkey. The link ends after 10 minutes.")
         }
     }
 }
