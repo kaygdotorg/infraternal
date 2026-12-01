@@ -54,7 +54,7 @@ final class AppModel: ObservableObject {
     /// Words for the work in progress; `nil` when idle.
     @Published private(set) var progress: String?
     /// The approval being waited for.
-    @Published private(set) var approval: Approval?
+    @Published private(set) var approval: MachineApproval?
     /// Facts that stay true after an uninstall.
     @Published private(set) var afterUninstall: [String] = []
     /// What is at the command link's path.
