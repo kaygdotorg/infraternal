@@ -115,6 +115,11 @@ access (#341 B19).
     the user's passkeys (WebAuthn PRF). Each key is wrapped once for each
     passkey and once for the recovery key. Unattended work never uses stored
     keys. It uses the identity of the agent.
+    - *Amended (owner, 2026-12-01, #609):* the credential proxy may use a
+      stored key for an AI agent's HTTP request when a grant made in the app
+      allows it ("i mean yes that's the entire point"). The AI agent never
+      reads the key. A terminal reads a value only after a fresh human
+      confirmation for that terminal session.
 
 ## Identity and access
 
@@ -889,6 +894,12 @@ access (#341 B19).
        default.
      - Passwords are asked each time unless "remember (encrypted)" is
        chosen.
+     - *Amended (owner, 2026-12-01, #609):* the credential proxy may use a
+       stored key for an AI agent's HTTP request when a grant made in the app
+       allows it ("i mean yes that's the entire point"). The AI agent never
+       reads the key. A terminal reads a value only after a fresh human
+       confirmation for that terminal session. Stored SSH secrets for
+       installing infraternal agents stay owner-present only.
 149. **The sidebar is rearrangeable by direct drag and drop:** long-press on
      touch, or press and hold with a mouse, then drag. No drag handles.
 150. **Shared credentials (K6–K7):**
