@@ -813,6 +813,16 @@ impl Node {
             ..Self::default()
         }
     }
+
+    /// Build an in-memory node with a public identity and key store for relay-path tests.
+    #[cfg(feature = "relay")]
+    pub(crate) fn with_identity_and_store_for_test(identity: Identity, store: NodeStore) -> Self {
+        Self {
+            identity: Some(identity),
+            store: Some(store),
+            ..Self::default()
+        }
+    }
 }
 impl Node {
     /// Ensure the active node has a listener for exact owned peer-route deletions.

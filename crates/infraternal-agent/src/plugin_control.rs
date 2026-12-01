@@ -199,6 +199,9 @@ impl Registry {
         mode: crate::plugins::ExecutionMode,
         installation: Option<crate::plugins::Installation>,
         mesh_state: Option<PathBuf>,
+        #[cfg(feature = "remote")] network_changes: Option<
+            infraternal_plugin_api::network_change::NetworkChanges,
+        >,
     ) -> Self {
         #[cfg(test)]
         if let Ok(factory) = TEST_FACTORY.try_with(std::sync::Arc::clone) {
@@ -215,6 +218,8 @@ impl Registry {
                     Some(&state),
                     mesh_state.as_deref(),
                     installation.as_ref(),
+                    #[cfg(feature = "remote")]
+                    network_changes.as_ref(),
                 )
             }))
         });
@@ -541,10 +546,33 @@ impl Service {
             mode,
             installation,
             None,
+            #[cfg(feature = "remote")]
+            None,
             #[cfg(all(feature = "remote", target_os = "linux"))]
             None,
             #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
             None,
+            #[cfg(any(test, feature = "native-streams"))]
+            None,
+        )
+        .await
+    }
+    /// Start a remote plugin service on non-Linux hosts with the shared host network-change bus (#580).
+    /// # Errors
+    /// Returns an error if the state directory or its local control socket cannot be opened.
+    #[cfg(all(feature = "remote", not(target_os = "linux")))]
+    pub(crate) async fn start_with_network_changes(
+        state: &Path,
+        mode: crate::plugins::ExecutionMode,
+        installation: Option<&crate::plugins::Installation>,
+        network_changes: infraternal_plugin_api::network_change::NetworkChanges,
+    ) -> io::Result<Self> {
+        Self::start_inner(
+            state,
+            mode,
+            installation,
+            None,
+            Some(network_changes),
             #[cfg(any(test, feature = "native-streams"))]
             None,
         )
@@ -559,6 +587,8 @@ impl Service {
             crate::plugins::ExecutionMode::Embedded,
             None,
             Some(mesh_state.to_owned()),
+            #[cfg(feature = "remote")]
+            None,
             #[cfg(all(feature = "remote", target_os = "linux"))]
             None,
             #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
@@ -576,6 +606,7 @@ impl Service {
         state: &Path,
         installation: Option<&crate::plugins::Installation>,
         lifetime: &mut Option<std::sync::Arc<std::fs::File>>,
+        network_changes: infraternal_plugin_api::network_change::NetworkChanges,
         #[cfg(feature = "mesh")] enrolment: infraternal_plugin_mesh::node::Enrolment,
     ) -> io::Result<Self> {
         let service = Self::start_inner(
@@ -583,6 +614,7 @@ impl Service {
             crate::plugins::ExecutionMode::Remote,
             installation,
             None,
+            Some(network_changes),
             lifetime.clone(),
             #[cfg(feature = "mesh")]
             Some(enrolment),
@@ -600,13 +632,18 @@ impl Service {
     /// acquires one on a blocking thread, so the caller's event loop keeps
     /// running while acquisition waits (#355). `installation`, when present,
     /// binds acquisition to its host; `mesh_state` changes only the Mesh node's
-    /// files; `enrolment` reconciles remote Mesh files under the lifetime lock;
-    /// `supplied` replaces the registry in tests.
+    /// files; `network_changes`, when present, connects the Mesh node's relay
+    /// manager to Slice B's host network-change bus (#580); `enrolment`
+    /// reconciles remote Mesh files under the lifetime lock; `supplied`
+    /// replaces the registry in tests.
     fn start_inner<'a>(
         state: &'a Path,
         mode: crate::plugins::ExecutionMode,
         installation: Option<&'a crate::plugins::Installation>,
         mesh_state: Option<PathBuf>,
+        #[cfg(feature = "remote")] network_changes: Option<
+            infraternal_plugin_api::network_change::NetworkChanges,
+        >,
         #[cfg(all(feature = "remote", target_os = "linux"))] lifetime: Option<
             std::sync::Arc<std::fs::File>,
         >,
@@ -682,10 +719,24 @@ impl Service {
             let installation = installation.copied();
             #[cfg(any(test, feature = "native-streams"))]
             let registry = supplied.unwrap_or_else(|| {
-                Registry::for_mode(state.to_owned(), mode, installation, mesh_state)
+                Registry::for_mode(
+                    state.to_owned(),
+                    mode,
+                    installation,
+                    mesh_state,
+                    #[cfg(feature = "remote")]
+                    network_changes,
+                )
             });
             #[cfg(not(any(test, feature = "native-streams")))]
-            let registry = Registry::for_mode(state.to_owned(), mode, installation, mesh_state);
+            let registry = Registry::for_mode(
+                state.to_owned(),
+                mode,
+                installation,
+                mesh_state,
+                #[cfg(feature = "remote")]
+                network_changes,
+            );
             // Listener tasks and synchronous workers retain the same ownership even
             // when cancellation has been requested but their work has not stopped.
             #[cfg(all(feature = "remote", target_os = "linux"))]
@@ -1179,6 +1230,7 @@ mod tests {
                         None,
                         None,
                         None,
+                        None,
                         #[cfg(feature = "mesh")]
                         None,
                         None,
@@ -1584,6 +1636,8 @@ mod tests {
             PathBuf::from("unused-empty-catalog-state"),
             crate::plugins::ExecutionMode::Remote,
             None,
+            None,
+            #[cfg(feature = "remote")]
             None,
         );
         let mut events = registry.subscribe();

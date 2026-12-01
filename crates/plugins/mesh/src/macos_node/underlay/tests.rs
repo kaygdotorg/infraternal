@@ -471,6 +471,28 @@ async fn a_node_without_a_listener_never_announces() {
     assert!(quiet.is_err(), "nothing changed, so nothing is announced");
 }
 
+/// Underlay announcements publish `NetworkChange` onto the shared `NetworkChanges` bus (#580).
+#[tokio::test(start_paused = true)]
+async fn underlay_announcer_publishes_network_change() {
+    use infraternal_plugin_api::network_change::{NetworkChangeKind, NetworkChanges};
+
+    let bus = NetworkChanges::new();
+    let mut subscriber = bus.subscribe();
+    let mut announcer = UnderlayAnnouncer::start("utun-no-such-interface");
+    announcer.network_changes = Some(bus);
+    announcer.announce.changed();
+    tokio::time::timeout(Duration::from_secs(5), announcer.due())
+        .await
+        .expect("coalesced announcement arrives");
+    let event = subscriber.recv().await.expect("network change published");
+    assert_eq!(
+        event.kind,
+        NetworkChangeKind::NetworkChange {
+            source_changed: true
+        }
+    );
+}
+
 /// Run `command` and fail the test if it does not succeed.
 fn run(command: &str, arguments: &[&str]) {
     let status = std::process::Command::new(command)

@@ -50,6 +50,7 @@
 
 use crate::underlay_announce::{AnnouncementWaiter, ChangeBook, UnderlayAnnounce};
 use infraternal_mesh_node::recovery::SleepWatch;
+use infraternal_plugin_api::network_change::{NetworkChangeKind, NetworkChanges};
 use nix::{
     fcntl::{FcntlArg, FdFlag, OFlag, fcntl},
     libc,
@@ -60,7 +61,7 @@ use std::{
     mem::{offset_of, size_of},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::fd::OwnedFd,
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 use tokio::io::unix::AsyncFd;
 
@@ -495,6 +496,19 @@ async fn next_event(power: Option<&mut power::PowerEvents>) -> power::PowerEvent
     }
 }
 
+/// Process-wide host network-change bus shared between the agent's server link,
+/// [`UnderlayAnnouncer`], and `RelayPaths` (#580).
+static NETWORK_CHANGES: RwLock<Option<NetworkChanges>> = RwLock::new(None);
+
+/// Attach the host [`NetworkChanges`] bus so macOS underlay and power events publish onto it
+/// (#580).
+pub(crate) fn set_network_changes(changes: NetworkChanges) {
+    let mut slot = NETWORK_CHANGES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = Some(changes);
+}
+
 /// The worker's whole announce path on macOS: the routing-socket listener (when it could open)
 /// and the shared coalescing. [`Self::due`] yields when live sessions should announce our
 /// endpoint; the caller then calls `request_keepalives` on its `GotaTun` device.
@@ -507,6 +521,10 @@ pub struct UnderlayAnnouncer {
     announce: Arc<UnderlayAnnounce>,
     /// The shared 25 ms / 250 ms coalescing over the listener's wakeups.
     waiter: AnnouncementWaiter,
+    /// Optional per-instance bus for tests; `None` publishes to [`NETWORK_CHANGES`].
+    network_changes: Option<NetworkChanges>,
+    /// Avoid publishing a second `NetworkChange` 25 ms after a `Wake` already published.
+    suppress_next_network_change: bool,
 }
 
 impl UnderlayAnnouncer {
@@ -526,6 +544,22 @@ impl UnderlayAnnouncer {
             power: power::PowerEvents::beside_agent(),
             waiter: AnnouncementWaiter::new(Arc::clone(&announce)),
             announce,
+            network_changes: None,
+            suppress_next_network_change: false,
+        }
+    }
+
+    /// Publish one host network or power event onto the attached [`NetworkChanges`] bus.
+    fn publish_network_change(&self, kind: NetworkChangeKind) {
+        if let Some(bus) = self.network_changes.as_ref() {
+            bus.publish(kind);
+            return;
+        }
+        let slot = NETWORK_CHANGES
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(bus) = slot.as_ref() {
+            bus.publish(kind);
         }
     }
 
@@ -535,18 +569,43 @@ impl UnderlayAnnouncer {
     pub(super) async fn due(&mut self) {
         loop {
             tokio::select! {
-                () = self.waiter.next() => return,
+                () = self.waiter.next() => {
+                    if self.suppress_next_network_change {
+                        self.suppress_next_network_change = false;
+                    } else {
+                        self.publish_network_change(NetworkChangeKind::NetworkChange {
+                            source_changed: true,
+                        });
+                    }
+                    return;
+                }
                 // A wake or a new path counts even with no routing message; the worker
                 // sees the sleep on its own clocks.
                 event = next_event(self.power.as_mut()) => {
-                    if event != power::PowerEvent::Sleep {
-                        self.announce.changed();
+                    match event {
+                        power::PowerEvent::Sleep => {
+                            self.publish_network_change(NetworkChangeKind::Sleep);
+                        }
+                        power::PowerEvent::Wake => {
+                            self.publish_network_change(NetworkChangeKind::Wake);
+                            self.suppress_next_network_change = true;
+                            self.announce.changed();
+                        }
+                        power::PowerEvent::Path => {
+                            self.suppress_next_network_change = false;
+                            self.announce.changed();
+                        }
                     }
                 }
                 result = next_batch(self.monitor.as_mut()) => {
-                    if let Err(error) = result {
-                        tracing::warn!(%error, "mesh underlay listener stopped; peers follow an address change only on the next keepalive");
-                        self.monitor = None;
+                    match result {
+                        Ok(()) => {
+                            self.suppress_next_network_change = false;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "mesh underlay listener stopped; peers follow an address change only on the next keepalive");
+                            self.monitor = None;
+                        }
                     }
                 }
             }

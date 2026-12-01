@@ -293,6 +293,28 @@ impl MeshNodePlugin {
         self
     }
 
+    /// Attach the host [`NetworkChanges`](infraternal_plugin_api::network_change::NetworkChanges)
+    /// bus so direct-path probing clears back-offs and drops stale handshake proofs on wake or
+    /// network transitions, and macOS underlay/power events publish onto the same bus (#580).
+    #[must_use]
+    pub fn with_network_changes(
+        self,
+        changes: infraternal_plugin_api::network_change::NetworkChanges,
+    ) -> Self {
+        #[cfg(target_os = "macos")]
+        crate::macos_node::underlay::set_network_changes(changes.clone());
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+        if let Some(relays) = &self.relays {
+            relays.set_network_changes(changes);
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            all(feature = "relay", any(target_os = "linux", target_os = "macos"))
+        )))]
+        let _ = changes;
+        self
+    }
+
     /// Give the proxy controller a way to update this node's firewall after route application.
     #[cfg(target_os = "linux")]
     #[must_use]

@@ -216,11 +216,13 @@ fn mesh_enrolment_for(
     ))
 }
 
-/// Reuse the service across reconnects, carrying the enrollment into Linux Mesh startup.
+/// Reuse the service across reconnects, carrying the enrollment into Linux Mesh startup
+/// and the shared host network-change bus into the Mesh plugin (#580).
 async fn ensure_service(
     service: &Mutex<Option<crate::plugin_control::Service>>,
     state: &std::path::Path,
     installation: Option<&crate::plugins::Installation>,
+    network_changes: infraternal_plugin_api::network_change::NetworkChanges,
     #[cfg(target_os = "linux")] lifetime: &Mutex<Option<std::sync::Arc<std::fs::File>>>,
     #[cfg(all(feature = "mesh", target_os = "linux"))] identity: &RemoteIdentity,
     #[cfg(any(test, feature = "native-streams"))] supplied: Option<crate::plugin_control::Registry>,
@@ -249,6 +251,7 @@ async fn ensure_service(
                     state,
                     installation,
                     &mut *lifetime.lock().await,
+                    network_changes,
                     #[cfg(all(feature = "mesh", target_os = "linux"))]
                     mesh_enrolment_for(identity)?,
                 )
@@ -257,10 +260,11 @@ async fn ensure_service(
             #[cfg(not(target_os = "linux"))]
             let service = trace_attempt(
                 "plugin-service-start",
-                crate::plugin_control::Service::start(
+                crate::plugin_control::Service::start_with_network_changes(
                     state,
                     crate::plugins::ExecutionMode::Remote,
                     installation,
+                    network_changes,
                 )
                 .await,
             )?;
@@ -366,6 +370,7 @@ async fn run_inner(
                 service,
                 &state,
                 installation,
+                network_changes.clone(),
                 #[cfg(target_os = "linux")]
                 lifetime,
                 #[cfg(all(feature = "mesh", target_os = "linux"))]
