@@ -154,11 +154,13 @@ impl NetworkChanges {
     }
 
     /// Publish an event stamped with the current monotonic and wall clocks.
+    #[allow(clippy::must_use_candidate)]
     pub fn publish(&self, kind: NetworkChangeKind) -> NetworkChange {
         self.publish_at(kind, Instant::now(), SystemTime::now())
     }
 
     /// Publish an event with explicit timestamps, for deterministic tests.
+    #[allow(clippy::must_use_candidate)]
     pub fn publish_at(
         &self,
         kind: NetworkChangeKind,
@@ -262,7 +264,7 @@ impl NetworkChangeReceiver {
         loop {
             match self.receiver.recv().await {
                 Ok(event) => return Some(event),
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
@@ -273,7 +275,7 @@ impl NetworkChangeReceiver {
         loop {
             match self.receiver.try_recv() {
                 Ok(event) => return Some(event),
-                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
                 Err(
                     broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
                 ) => return None,

@@ -420,7 +420,7 @@ mod linux {
                     state.clear();
                     coalescer.record(tokio::time::Instant::now(), true);
                 }
-                Err(nix::errno::Errno::EINTR) => continue,
+                Err(nix::errno::Errno::EINTR) => {}
                 Err(_) => break,
             }
         }
@@ -527,7 +527,7 @@ mod macos {
                     }
                 }
                 Err(nix::errno::Errno::EAGAIN) => break,
-                Err(nix::errno::Errno::EINTR) => continue,
+                Err(nix::errno::Errno::EINTR) => {}
                 Err(_) => break,
             }
         }
@@ -542,7 +542,7 @@ mod tests {
 
     /// Build a synthetic aligned netlink message header + payload.
     fn nlmsg(nlmsg_type: u16, payload: &[u8]) -> Vec<u8> {
-        let len = (16 + payload.len()) as u32;
+        let len = u32::try_from(16 + payload.len()).unwrap();
         let mut out = Vec::with_capacity(len as usize);
         out.extend_from_slice(&len.to_ne_bytes());
         out.extend_from_slice(&nlmsg_type.to_ne_bytes());
