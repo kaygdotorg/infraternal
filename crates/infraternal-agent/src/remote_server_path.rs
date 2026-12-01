@@ -1213,6 +1213,7 @@ pub(super) async fn run_observed(
 }
 
 /// Outcome of one HTTPS link attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HttpsOutcome {
     /// A session ran and ended on its own.
     Ended,
