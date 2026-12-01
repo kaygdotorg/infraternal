@@ -40,7 +40,9 @@ infraternal sign-in https://infra.example.org --scope settings:write --scope set
 infraternal server update apply --server https://infra.example.org
 ```
 
-`apply` and `rollback` wait for the outcome, which needs `settings:read`. With `--no-wait` they need only `settings:write`.
+`apply` and `rollback` wait for the outcome, which needs `settings:read`. With `--no-wait` they need only `settings:write`. If the server does not answer such a request, the command says that it is unknown whether the switch started.
+
+A roll back loses what was written since the last update, so with a key you name the version you go back to: `infraternal server update rollback <version> --server https://infra.example.org`. `server update status` shows it.
 
 ## Over the HTTP API
 
@@ -51,7 +53,7 @@ Send the key as a bearer token to `POST /v1/actions/<action id>` with the action
 | `release.update.status` | `{}` |
 | `release.update.check` | `{}` or `{"version": "…"}` |
 | `release.update.apply` | `{}` or `{"version": "…"}` |
-| `release.update.rollback` | `{}` |
+| `release.update.rollback` | `{"version": "…"}`: the version the status says it goes back to |
 | `release.update.cancel` | `{}` |
 | `release.update.history` | `{}` |
 | `release.update.settings` | `{"automatic": false}`, `{"quiet_minutes": 30}` or both |

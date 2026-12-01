@@ -435,12 +435,14 @@ impl ReleaseService {
         if action == UPDATE_SETTINGS.id {
             return self.update_settings(input, admission.as_ref()).await;
         }
-        parse_empty(input).map_err(|_| "invalid input")?;
         if action == UPDATE_ROLLBACK.id {
+            let Versioned { version } = parse_versioned(input).map_err(|_| "invalid input")?;
+            self.confirm_rollback(version.as_deref(), admission.surface())?;
             let started = self.applier.rollback().await?;
             admission.name_target(started.to.clone());
             return to_json(started);
         }
+        parse_empty(input).map_err(|_| "invalid input")?;
         if action == UPDATE_CANCEL.id {
             self.lookup
                 .updater()?
@@ -457,6 +459,29 @@ impl ReleaseService {
             return self.update_status().await;
         }
         Err("invalid input")
+    }
+
+    /// A roll back discards data, and an API key (the remote command, the HTTP API and MCP)
+    /// acts without a tap (D333), so such a caller must name the version it goes back to as its
+    /// confirmation. The web app, which asks the person first, and the server machine may name it.
+    /// A named version must be the one that would be restored.
+    fn confirm_rollback(
+        &self,
+        version: Option<&str>,
+        surface: authority::Surface,
+    ) -> Result<(), &'static str> {
+        use authority::Surface;
+        match version {
+            None if matches!(surface, Surface::Api | Surface::Cli | Surface::Mcp) => {
+                Err(NAME_THE_VERSION)
+            }
+            Some(version)
+                if self.applier.rollback_plan().map(|plan| plan.to).as_deref() != Some(version) =>
+            {
+                Err(OTHER_VERSION)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// `release.update.check`: a periodic check now, or with `version` an explicit stage of
@@ -648,6 +673,12 @@ pub async fn quiet_minutes(pool: &SqlitePool) -> u32 {
         .filter(|m| (1..=MAX_QUIET_MINUTES).contains(m))
         .unwrap_or(DEFAULT_QUIET_MINUTES)
 }
+
+/// Why a key's roll back without a version is refused.
+const NAME_THE_VERSION: &str =
+    "name the version to go back to as confirmation; the update status shows it";
+/// Why a roll back naming another version than the plan's is refused.
+const OTHER_VERSION: &str = "a roll back would restore a different version";
 
 /// The status reason when the saved channel is neither stable nor edge.
 const NO_CHANNEL: &str = "no valid release channel is set; choose stable or edge";

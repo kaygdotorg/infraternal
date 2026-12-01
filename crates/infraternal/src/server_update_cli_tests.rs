@@ -110,9 +110,17 @@ fn arguments_parse_as_documented() {
     let (_, _, quiet, ..) =
         parse(&["server", "update", "settings", "--quiet-minutes", "30"]).unwrap();
     assert_eq!(quiet, Some(30));
-    // settings with no value parses (the input check refuses it), rollback takes no version, and quiet minutes are whole numbers.
+    // A roll back may name the version it goes back to; another machine's key must.
+    let (_, version, ..) =
+        parse(&["server", "update", "rollback", "edge-20261122T013516Z"]).unwrap();
+    assert_eq!(version.as_deref(), Some("edge-20261122T013516Z"));
+    assert_eq!(
+        input("rollback", version.as_deref(), None, None).unwrap(),
+        json!({"version": "edge-20261122T013516Z"})
+    );
+
+    // settings with no value parses (the input check refuses it), and quiet minutes are whole numbers.
     assert!(parse(&["server", "update", "settings", "--automatic"]).is_err());
-    assert!(parse(&["server", "update", "rollback", "edge-20261122T013516Z"]).is_err());
     assert!(parse(&["server", "update", "settings", "--quiet-minutes", "five"]).is_err());
     assert!(parse(&["server", "update", "status", "--no-wait"]).is_err());
 }

@@ -163,10 +163,13 @@ pub const UPDATE_ROLLBACK: ActionDef = ActionDef {
         "Restore the previous binary and the database copy taken right before the last update (D295).",
         "Everything written after that copy was taken is lost; the answer says since when.",
         "release.update.status shows the plan (rollback) before you ask.",
+        "With an API key, send version: the one the plan names. It confirms what you go back to; in the web app and on the server machine you may leave it out. A named version must be the plan's.",
         "No passkey is needed to unlock afterwards.",
         UPDATE_WHO,
     ],
-    input: CHANNEL_GET.input,
+    input: SchemaRef(
+        r#"{"type":"object","properties":{"version":{"type":"string","maxLength":64}},"additionalProperties":false}"#,
+    ),
     output: SchemaRef("UpdateStarted"),
     permission: Permission::One("server.configure"),
     // Write, not Destructive: a destructive action must offer a required dry run, and an update has none.
@@ -466,13 +469,13 @@ fn server_update_cli_actions() -> impl Iterator<Item = infraternal_plugin_api::A
         )];
         let required = Vec::new();
         let mut positionals = Vec::new();
-        if matches!(name, "check" | "apply") {
+        if matches!(name, "check" | "apply" | "rollback") {
             fields.push((
                 "version".to_owned(),
-                JsonSchema::string(if name == "check" {
-                    "Stage exactly this release (even an older one or another channel's). Leave it out to check the channel."
-                } else {
-                    "Apply only if this is the staged release."
+                JsonSchema::string(match name {
+                    "check" => "Stage exactly this release (even an older one or another channel's). Leave it out to check the channel.",
+                    "apply" => "Apply only if this is the staged release.",
+                    _ => "Go back only if this is the version that would be restored. Required with --server.",
                 }),
             ));
             positionals.push("version".to_owned());

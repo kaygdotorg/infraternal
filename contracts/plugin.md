@@ -260,6 +260,12 @@ live caller; a change needs the browser's 15-minute admin window, or an
 in-scope key with no further tap; `fresh_passkey` actions are never admitted
 through this check.
 
+**A key's roll back.** `release.update.rollback` discards what was written
+since the database copy (D295) and a key needs no tap, so a call from the
+remote command, the HTTP API or MCP must send `version`, equal to the plan's
+`rollback.to`. The web canvas and the local operator may send it; it must then
+match. The MCP tool carries `destructiveHint: true`.
+
 **Dispatch.** The handler calls `authority::dispatch`. The caller's
 `SocketHost::admit` asks the server's check; the default refuses. The handler
 holds the `Admission`, asks again after slow work and inside the committing

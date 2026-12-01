@@ -8,7 +8,7 @@
 //! | `status` | `release.update.status` |
 //! | `check [VERSION]` | `release.update.check` (with a version: stage exactly that release) |
 //! | `apply [VERSION] [--no-wait]` | `release.update.apply`, then wait for the outcome |
-//! | `rollback [--no-wait]` | `release.update.rollback`, then wait for the outcome |
+//! | `rollback [VERSION] [--no-wait]` | `release.update.rollback`, then wait for the outcome; with `--server`, VERSION confirms it |
 //! | `cancel` | `release.update.cancel` |
 //! | `history` | `release.update.history` |
 //! | `settings [--quiet-minutes N] [--automatic on\|off]` | `release.update.settings` |
@@ -240,7 +240,7 @@ fn failure(command: &str, json_output: bool, failure: &Failure) -> ExitCode {
 
 /// The action's JSON input for command `name`, from its parsed arguments.
 ///
-/// `check` and `apply` send their optional `version`; `settings` needs `--quiet-minutes`
+/// `check`, `apply` and `rollback` send their optional `version`; `settings` needs `--quiet-minutes`
 /// between 1 and 1440, `--automatic on|off`, or both (checked here so a typo is a usage
 /// error, not a server refusal); the other commands send `{}`.
 fn input(
@@ -250,7 +250,9 @@ fn input(
     automatic: Option<&str>,
 ) -> Result<Value, Failure> {
     match name {
-        "check" | "apply" => Ok(version.map_or_else(|| json!({}), |v| json!({"version": v}))),
+        "check" | "apply" | "rollback" => {
+            Ok(version.map_or_else(|| json!({}), |v| json!({"version": v})))
+        }
         "settings" => {
             let usage = |message: &str| Failure {
                 message: message.into(),
@@ -286,7 +288,7 @@ fn input(
             }
             Ok(Value::Object(body))
         }
-        "status" | "rollback" | "cancel" | "history" => Ok(json!({})),
+        "status" | "cancel" | "history" => Ok(json!({})),
         _ => Err(Failure::not_update()),
     }
 }

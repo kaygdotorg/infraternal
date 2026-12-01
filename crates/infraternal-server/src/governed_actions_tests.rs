@@ -930,6 +930,61 @@ async fn a_failed_settings_change_keeps_both_values() {
     assert_eq!(state["quiet_minutes"], 5);
 }
 
+/// A key's roll back is confirmed by the version it goes back to: without it, or with another one,
+/// nothing is handed to the applier and the attempt is on record. The web app needs none, and a
+/// version it names must still match (J1494 S5, D333).
+#[tokio::test]
+async fn a_key_roll_back_names_the_version_it_restores() {
+    let server = server().await;
+    let held = server.held("owner").await;
+    for surface in ["cli", "api", "mcp"] {
+        for (input, refusal) in [
+            (
+                json!({}),
+                "name the version to go back to as confirmation; the update status shows it",
+            ),
+            (
+                json!({"version": NEWER}),
+                "a roll back would restore a different version",
+            ),
+        ] {
+            assert_eq!(
+                server
+                    .run(surface, &held, "release.update.rollback", input.clone())
+                    .await
+                    .unwrap_err(),
+                refusal,
+                "{surface} {input}"
+            );
+        }
+        assert_eq!(
+            server.changes(surface).await.len(),
+            2,
+            "{surface}: both refusals are on record"
+        );
+    }
+    assert_eq!(
+        server
+            .run(
+                "web",
+                &held,
+                "release.update.rollback",
+                json!({"version": NEWER})
+            )
+            .await
+            .unwrap_err(),
+        "a roll back would restore a different version"
+    );
+    assert_eq!(server.channel.applied.seen(), Vec::<String>::new());
+    for (surface, input) in [("web", json!({})), ("mcp", json!({"version": OLDER}))] {
+        server
+            .run(surface, &held, "release.update.rollback", input)
+            .await
+            .unwrap();
+    }
+    assert_eq!(server.channel.applied.seen(), ["rollback", "rollback"]);
+}
+
 /// Why the fixture's roll back fails when a test asks it to.
 const ROLLBACK_FAULT: &str = "the roll back could not be prepared";
 
@@ -1008,7 +1063,9 @@ async fn the_update_actions_have_the_same_effect_on_all_five_surfaces() {
         let applied = go("release.update.apply", json!({"version": OLDER}))
             .await
             .unwrap();
-        let back = go("release.update.rollback", json!({})).await.unwrap();
+        let back = go("release.update.rollback", json!({"version": OLDER}))
+            .await
+            .unwrap();
         let cancelled = go("release.update.cancel", json!({})).await.unwrap();
         let history = go("release.update.history", json!({})).await.unwrap();
         let restored = go(
