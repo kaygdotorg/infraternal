@@ -51,6 +51,7 @@ test("half-visible windows at left and right viewport edges carry a soft alpha m
           overL,
           overR,
           inside,
+          visibleW: Math.min(v.right, r.right) - Math.max(v.left, r.left),
           attr: w.hasAttribute("data-edge-fade"),
           mask: style.maskImage || style.webkitMaskImage,
           l0: parseFloat(w.style.getPropertyValue("--cl-fade-l0") || "0"),
@@ -64,6 +65,11 @@ test("half-visible windows at left and right viewport edges carry a soft alpha m
     const at1x = await checkEdges();
     const overhanging = at1x.filter((w) => w.overL || w.overR);
     expect(overhanging.length, `${theme}: at least one half-visible window at viewport edge`).toBeGreaterThan(0);
+    const fullFade = overhanging.find((w) => w.visibleW >= 40);
+    expect(fullFade, `${theme}: one overhanging window has room for the full corner-radius fade`).toBeDefined();
+    const rootScale = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize) / 16);
+    const fadeWidth = fullFade!.overL ? fullFade!.l1 - fullFade!.l0 : fullFade!.r1 - fullFade!.r0;
+    expect(fadeWidth, `${theme}: the fade uses the 1.125 rem corner radius once`).toBeCloseTo(18 * rootScale, 0);
     for (const w of overhanging) {
       expect(w.attr, `${theme}: overhanging window ${w.id} has data-edge-fade`).toBe(true);
       expect(w.mask, `${theme}: overhanging window ${w.id} has linear-gradient mask`).toContain("linear-gradient");

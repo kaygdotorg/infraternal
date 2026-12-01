@@ -201,7 +201,7 @@ fn compiled_chunks_identify_the_server_and_old_snapshots_have_no_proposal() {
 /// Under a deny-by-default policy a peer this node may not reach has no published name, and
 /// a lookup of it gets NXDOMAIN, the same answer as a name that never existed (D327).
 #[test]
-#[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+#[cfg(all(feature = "agent", feature = "mesh-dns", target_os = "linux"))]
 fn denied_peer_name_is_absent_and_dns_returns_nxdomain() {
     let coord = coordinator();
     let config =
@@ -227,7 +227,7 @@ fn denied_peer_name_is_absent_and_dns_returns_nxdomain() {
 /// A one-way grant publishes the target's name only to the node allowed to reach it; the
 /// target itself does not learn the granted node's name.
 #[test]
-#[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+#[cfg(all(feature = "agent", feature = "mesh-dns", target_os = "linux"))]
 fn one_way_node_grant_publishes_the_real_hostname_only_to_the_allowed_receiver() {
     let mut coord = coordinator();
     coord
@@ -275,7 +275,7 @@ fn one_way_node_grant_publishes_the_real_hostname_only_to_the_allowed_receiver()
 
 /// A grant limited to one port still makes the target reachable, so its name is published.
 #[test]
-#[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+#[cfg(all(feature = "agent", feature = "mesh-dns", target_os = "linux"))]
 fn a_port_limited_grant_still_publishes_the_reachable_hostname() {
     let mut coord = coordinator();
     coord
@@ -442,7 +442,7 @@ fn default_allow_policy_also_publishes_reachable_peer_names() {
 /// A custom suffix answers peer names under it, and a name outside every mesh zone gets
 /// `REFUSED` rather than silence (#580).
 #[test]
-#[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+#[cfg(all(feature = "agent", feature = "mesh-dns", target_os = "linux"))]
 fn configured_custom_suffix_is_used_for_peer_dns_answers() {
     let mut coord = coordinator();
     coord.set_suffix("mesh.kayg.org".to_owned()).unwrap();
@@ -487,7 +487,7 @@ fn user_scoped_grants_remain_unexpressible_until_user_devices_are_in_the_policy_
 /// Revoking a grant removes the target's name from the next compiled snapshot, so its lookup
 /// turns into NXDOMAIN.
 #[test]
-#[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+#[cfg(all(feature = "agent", feature = "mesh-dns", target_os = "linux"))]
 fn revoking_a_node_grant_removes_its_name_from_the_next_snapshot_and_chunk() {
     let mut coord = coordinator();
     let grant = Arrow {

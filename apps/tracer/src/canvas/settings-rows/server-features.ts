@@ -24,7 +24,7 @@ const DESKTOP = "desktop";
 export const SWITCH_REFUSED = "Only the owner can switch this, with a passkey. Still using the old value.";
 
 /** Reads whether `plugin` is on, or `undefined` when this build has no such feature or the list could not be read. */
-async function readFeature(link: FeatureLink, plugin: string): Promise<boolean | undefined> {
+export async function readFeature(link: Pick<FeatureLink, "call">, plugin: string): Promise<boolean | undefined> {
   const list = await link.call("plugins.list", {}).catch(() => undefined);
   const plugins = Array.isArray(list?.plugins) ? list.plugins as unknown[] : [];
   for (const entry of plugins) {

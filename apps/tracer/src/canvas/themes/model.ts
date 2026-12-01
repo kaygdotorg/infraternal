@@ -20,6 +20,7 @@
 import { CUSTOM_ID, DEFAULT_CUSTOM, DEFAULT_CUSTOM_SOLID, DEFAULT_GRADIENT, GRADIENT_IDS, MAX_STOPS, MIN_STOPS, SOLID_CUSTOM_ID, SOLID_IDS, type CustomGradient } from "./backgrounds";
 import { fontById } from "../../../../../packages/ui/src/fonts";
 import { THEMES } from "../../../../../packages/ui/src/themes";
+import { migratePreviousUiBase, UI_BASE } from "../../../../../packages/ui/src/ui-scale";
 import { MAX_THEMES } from "./limits";
 
 /** Blur at 100%: the scale is linear from 0 px (0%) to this many pixels (D322: "0 px = 0% and 24 px = 100%"). */
@@ -87,7 +88,14 @@ export function builtIn(id: (typeof BUILT_IN_IDS)[number], basics: Basics): Appe
 }
 
 /** What is saved: the starting point the built-in themes were made from, every theme as it is now, and which one is selected. */
-export interface SavedThemes { v: 1; selected: string; basics: Basics; themes: AppearanceTheme[] }
+export interface SavedThemes {
+  v: 1;
+  /** The desktop base for UI-size percentages; it marks old values for one-time migration. */
+  uiSizeBase: 1;
+  selected: string;
+  basics: Basics;
+  themes: AppearanceTheme[];
+}
 
 /** The list of themes and the selected one. Everything the Themes window and the page's look read and change goes through it. */
 export interface ThemeStore {
@@ -126,17 +134,23 @@ const isBackground = (v: unknown): v is string => typeof v === "string" && (v ==
 /**
  * Reads a saved list back, field by field, so a damaged or edited copy can never put a theme out of range: a number outside its range is
  * moved into it, an unknown font, Colour or background falls back to the theme's base, and a built-in theme that is missing comes back
- * with its defaults. Returns undefined only when there is nothing usable (not an object, or no version 1).
+ * with its defaults. An absent size-base marker means the previous desktop base, so sizes migrate once; a new snapshot carries the current marker.
+ * Returns undefined only when there is nothing usable (not an object, or no version 1).
  */
 export function restore(saved: unknown): SavedThemes | undefined {
   if (typeof saved !== "object" || saved === null) return undefined;
   const raw = saved as Partial<Record<keyof SavedThemes, unknown>>;
-  if (raw.v !== 1 || typeof raw.basics !== "object" || raw.basics === null || !Array.isArray(raw.themes)) return undefined;
+  if (raw.v !== 1 || (raw.uiSizeBase !== undefined && raw.uiSizeBase !== UI_BASE) || typeof raw.basics !== "object" || raw.basics === null || !Array.isArray(raw.themes)) return undefined;
+  const needsUiSizeMigration = raw.uiSizeBase === undefined;
   const b = raw.basics as Partial<Basics>;
+  const savedSize = (value: unknown, fallback: number): number => {
+    if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+    return needsUiSizeMigration ? migratePreviousUiBase(value) : clamp(value, UI_SIZE_RANGE.min, UI_SIZE_RANGE.max, fallback);
+  };
   const basics: Basics = {
     colors: typeof b.colors === "string" && Object.hasOwn(THEMES, b.colors) ? b.colors : "mocha",
     font: fontById(typeof b.font === "string" ? b.font : null) ? (b.font as string) : "maple-mono-nf",
-    uiSize: clamp(b.uiSize, UI_SIZE_RANGE.min, UI_SIZE_RANGE.max, 100),
+    uiSize: savedSize(b.uiSize, 100),
   };
   const themes: AppearanceTheme[] = [];
   for (const item of raw.themes.slice(0, MAX_THEMES) as Array<Partial<Record<keyof AppearanceTheme, unknown>>>) {
@@ -153,7 +167,7 @@ export function restore(saved: unknown): SavedThemes | undefined {
       grain: clamp(item.grain, 0, 100, base.grain),
       font: typeof item.font === "string" && fontById(item.font) ? item.font : base.font,
       colors: typeof item.colors === "string" && Object.hasOwn(THEMES, item.colors) ? item.colors : base.colors,
-      uiSize: clamp(item.uiSize, UI_SIZE_RANGE.min, UI_SIZE_RANGE.max, base.uiSize),
+      uiSize: savedSize(item.uiSize, base.uiSize),
       background: isBackground(item.background) ? item.background : base.background,
       customSolid: isHex(item.customSolid) ? item.customSolid : base.customSolid,
       custom: { angle: clamp(custom?.angle, 0, 360, base.custom.angle), stops: stops.length >= MIN_STOPS ? stops : [...base.custom.stops] },
@@ -163,7 +177,7 @@ export function restore(saved: unknown): SavedThemes | undefined {
   // The built-in themes come first and in their own order, then the person's own in the order they were made.
   themes.sort((x, y) => { const i = BUILT_IN_IDS.indexOf(x.id as never), j = BUILT_IN_IDS.indexOf(y.id as never); return (i < 0 ? 99 : i) - (j < 0 ? 99 : j); });
   const selected = typeof raw.selected === "string" && themes.some((t) => t.id === raw.selected) ? raw.selected : DEFAULT_THEME;
-  return { v: 1, selected, basics, themes };
+  return { v: 1, uiSizeBase: UI_BASE, selected, basics, themes };
 }
 
 /** The number to put after "Theme" in the name of the next theme made, and in its id: one more than any in use. */
@@ -229,7 +243,7 @@ export function createThemeStore(basics: Basics, saved?: unknown, start: string 
       if (current === id) current = DEFAULT_THEME;
       emit();
     },
-    snapshot: () => ({ v: 1, selected: current, basics: { ...base }, themes: list.map(copyTheme) }),
+    snapshot: () => ({ v: 1, uiSizeBase: UI_BASE, selected: current, basics: { ...base }, themes: list.map(copyTheme) }),
     load(next) {
       const r = restore(next);
       if (!r) return false;

@@ -20,6 +20,9 @@ use tokio::sync::{Mutex, mpsc, watch};
 /// Maximum queued packets in each direction. Platform input waits for room, while
 /// delivery to the platform drops to relieve pressure.
 const QUEUE_PACKETS: usize = 64;
+/// Independent budget for local path errors. Peer delivery always gets its own slots.
+#[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+const QUEUE_FEEDBACK: usize = 4;
 /// Size of a default `GotaTun` packet buffer. Bound allocations before copying platform bytes.
 const MAX_PACKET_BYTES: usize = 4096;
 
@@ -28,11 +31,48 @@ pub struct PacketFlow {
     /// Offers packets read from the operating system.
     outbound: mpsc::Sender<Vec<u8>>,
     /// Receives authorized plaintext packets for the operating system.
-    inbound: Mutex<mpsc::Receiver<Packet<[u8]>>>,
+    inbound: Mutex<FlowInbound>,
     /// Last installed MTU, shared with the packet workers.
     mtu: watch::Sender<u16>,
     /// The owning control session has installed a current policy.
     admitting: Arc<AtomicBool>,
+}
+
+/// The platform drains peer data first. A local error never occupies a peer slot.
+struct FlowInbound {
+    /// Authorized packets delivered from the mesh.
+    peer: mpsc::Receiver<Packet<[u8]>>,
+    /// Locally generated errors for the host stack.
+    #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+    feedback: mpsc::Receiver<Packet<[u8]>>,
+    /// A separate batch lets the peer lane drain straight into the caller's buffer.
+    #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+    feedback_batch: Vec<Packet<[u8]>>,
+}
+
+impl FlowInbound {
+    /// Wait for a peer batch or a local error batch, or return zero once both lanes close.
+    async fn receive(&mut self, packets: &mut Vec<Packet<[u8]>>) -> usize {
+        #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+        loop {
+            let peer_open = !self.peer.is_closed() || !self.peer.is_empty();
+            let feedback_open = !self.feedback.is_closed() || !self.feedback.is_empty();
+            let count = tokio::select! {
+                biased;
+                count = self.peer.recv_many(packets, QUEUE_PACKETS), if peer_open => count,
+                count = self.feedback.recv_many(&mut self.feedback_batch, QUEUE_FEEDBACK), if feedback_open => {
+                    packets.append(&mut self.feedback_batch);
+                    count
+                },
+                else => return 0,
+            };
+            if count != 0 {
+                return count;
+            }
+        }
+        #[cfg(not(all(feature = "relay", any(test, target_vendor = "apple"))))]
+        self.peer.recv_many(packets, QUEUE_PACKETS).await
+    }
 }
 
 impl PacketFlow {
@@ -41,12 +81,20 @@ impl PacketFlow {
     pub fn pair(mtu: u16, filter: Arc<PacketFilter>) -> (Self, FlowTx, FlowRx) {
         let (outbound, from_host) = mpsc::channel(QUEUE_PACKETS);
         let (to_host, inbound) = mpsc::channel(QUEUE_PACKETS);
+        #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+        let (feedback, local_errors) = mpsc::channel(QUEUE_FEEDBACK);
         let (mtu, current) = watch::channel(mtu);
         let admitting = Arc::new(AtomicBool::new(true));
         (
             Self {
                 outbound,
-                inbound: Mutex::new(inbound),
+                inbound: Mutex::new(FlowInbound {
+                    peer: inbound,
+                    #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+                    feedback: local_errors,
+                    #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+                    feedback_batch: Vec::new(),
+                }),
                 mtu,
                 admitting: Arc::clone(&admitting),
             },
@@ -58,6 +106,8 @@ impl PacketFlow {
             },
             FlowRx {
                 queue: from_host,
+                #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+                feedback,
                 mtu: current.into(),
                 filter,
                 admitting,
@@ -116,7 +166,7 @@ impl PacketFlow {
         let mut inbound = self.inbound.lock().await;
         let start = packets.len();
         loop {
-            let count = inbound.recv_many(packets, QUEUE_PACKETS).await;
+            let count = inbound.receive(packets).await;
             if count == 0 || self.admitting.load(Ordering::Acquire) {
                 return count;
             }
@@ -160,6 +210,9 @@ impl IpSend for FlowTx {
 pub struct FlowRx {
     /// Bounded platform input.
     queue: mpsc::Receiver<Vec<u8>>,
+    /// Deliver locally generated ICMP feedback without sending it to a peer.
+    #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+    feedback: mpsc::Sender<Packet<[u8]>>,
     /// Live packet size ceiling.
     mtu: MtuWatcher,
     /// Current outbound grants.
@@ -180,15 +233,32 @@ impl IpRecv for FlowRx {
             {
                 continue;
             }
+            #[cfg(all(feature = "relay", any(test, target_vendor = "apple")))]
+            if self.filter.oversized_relay_packet(&bytes).is_some() {
+                let mut bytes = bytes;
+                if let Ok(slot) = self.feedback.try_reserve()
+                    && let Some(mtu) = self.filter.admit_relay_feedback(&mut bytes)
+                    && let Some(error) = super::relay_mtu::packet_too_big(&bytes, mtu)
+                {
+                    let mut reply = pool.get();
+                    if let Some(target) = reply.get_mut(..error.len()) {
+                        target.copy_from_slice(&error);
+                        reply.truncate(error.len());
+                        slot.send(reply);
+                    }
+                }
+                continue;
+            }
             let mut packet = pool.get();
             let Some(target) = packet.get_mut(..bytes.len()) else {
                 continue;
             };
             target.copy_from_slice(&bytes);
             packet.truncate(bytes.len());
-            if self.filter.check(packet.buf_mut(), Direction::HostToMesh)
-                && let Ok(packet) = packet.try_into_ip()
-            {
+            if !self.filter.check(packet.buf_mut(), Direction::HostToMesh) {
+                continue;
+            }
+            if let Ok(packet) = packet.try_into_ip() {
                 return Ok(std::iter::once(packet));
             }
         }

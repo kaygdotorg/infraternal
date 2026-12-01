@@ -8,7 +8,7 @@ import { THEMES } from "./themes";
 
 /** Reads one fixed string allowlist from the Rust canvas model so a client addition cannot silently become unsavable. */
 function serverIds(name: "SCHEME_IDS" | "FONT_IDS" | "BACKGROUND_IDS"): string[] {
-  const source = readFileSync(new URL("../../../crates/plugins/canvas/src/model.rs", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../../crates/infraternal-canvas-model/src/model.rs", import.meta.url), "utf8");
   const block = source.match(new RegExp(`const ${name}: &\\[&str\\] = &\\[([\\s\\S]*?)\\];`));
   if (!block) throw new Error(`the canvas model no longer declares ${name}`);
   return [...block[1]!.matchAll(/"([^"]+)"/g)].map((match) => match[1]!);

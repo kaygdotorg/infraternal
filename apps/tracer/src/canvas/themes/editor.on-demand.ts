@@ -131,12 +131,12 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
   const colour = el("section");
   colour.dataset.kind = "colour";
   colour.append(heading("Colour"));
-  const colourList = el("div", "ui-sp-list");
+  const colourList = el("div", "ui-sp-list ui-row-card");
   colourList.setAttribute("role", "radiogroup");
   colourList.setAttribute("aria-label", "Colour");
   const dots = new Map<string, HTMLButtonElement>(), rowOf = new Map<string, HTMLElement>();
   for (const f of FAMILIES) {
-    const row = el("div", "ui-sp-row cl-colour-row");
+    const row = el("div", "ui-sp-row cl-colour-row ui-list-tint");
     row.dataset.id = f.id;
     // The text sits in a label exactly one line tall, and the circles in a cell of the same height (`1lh`), so the two are centred together
     // by construction (TASTE: an icon and its text share one centre line), and the button around the label keeps the whole row as its target.

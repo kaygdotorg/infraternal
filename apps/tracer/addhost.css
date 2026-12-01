@@ -128,7 +128,9 @@
 .ah-lede { margin: 0 0 1.5rem; color: var(--fg-2); text-wrap: pretty; }
 .ah-text { margin: -0.75rem 0 1.125rem; color: var(--fg-2); text-wrap: pretty; }
 /* Keep the copied command readable at phone widths, with space for the approval text below it. */
-.auth-command.ah-local-command code { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+/* Keep the command on one line and let touch scroll it without moving the card. */
+.ah-scroll:has(.ah-local-command) { touch-action: pan-x pan-y; }
+.auth-command.ah-local-command code { min-width: 0; overscroll-behavior-inline: contain; }
 .ah-local-command + .ah-text { margin-top: 0.875rem; }
 
 .ah-quote { margin: 0 0 0.375rem; font-weight: var(--fw-label); }
@@ -162,8 +164,9 @@
 .ah-reveal[data-open="true"] { grid-template-rows: 1fr; opacity: 1; }
 .ah-reveal-in { min-height: 0; overflow: hidden; }
 
-/* ── List: plain rows, selection only in the checkbox ─────────────────────── */
+/* ── Discovery rows: one inset card, with selection in both the row and checkbox. ── */
 .ah-list { display: grid; margin: 0.875rem -0.625rem 0; container-type: inline-size; }
+.ah-list.ui-row-card { display: flex; flex-direction: column; gap: 0; margin-inline: 0; }
 .ah-row {
   display: grid;
   grid-template-columns: var(--ah-check) var(--ah-icon) minmax(0, 1fr) auto;
@@ -174,7 +177,7 @@
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
-@media (hover: hover) and (pointer: fine) { .ah-row:not(.is-added):hover { background: var(--hover); } }
+@media (hover: hover) and (pointer: fine) { .ah-row.is-added:hover { background: none; } }
 .ah-row.is-added { cursor: default; }
 .ah-row.is-added :is(.ah-name, .ah-meta, .ah-os-mark) { color: var(--fg-3); }
 .ah-check { display: grid; width: var(--ah-check); height: var(--ah-check); place-items: center; }
@@ -283,7 +286,7 @@
 /* ── Focus: rings only during Tab navigation ──────────────────────────────── */
 .ah :focus, .ah-float :focus, .ah-sidebar-add:focus, .ah-root-pill:focus { outline: none; }
 .ah .check input:focus-visible + .tick { outline: none; }
-:root[data-focus-ring="on"] .ah :is(button, summary, .ui-chip-text, .ah-secret):focus-visible,
+:root[data-focus-ring="on"] .ah :is(button, summary, .ui-chip-text, .ah-secret, .ah-local-command code):focus-visible,
 :root[data-focus-ring="on"] :is(.ah-sidebar-add, .ah-root-pill):focus-visible { outline: 2px solid var(--ah-ring); outline-offset: 2px; }
 :root[data-focus-ring="on"] .ah .check input:focus-visible + .tick,
 :root[data-focus-ring="on"] .ah-option input:focus-visible + .ah-radio { outline: 2px solid var(--ah-ring); outline-offset: 2px; }

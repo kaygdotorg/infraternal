@@ -128,7 +128,7 @@ export function installCopyCells(root: HTMLElement, pressOf: (cell: HTMLElement)
   };
 }
 
-/** Builds a list; call `set` to (re)fill it. */
+/** Builds a key/value list. Each section gets its own shared inset card; an unsectioned list uses one card for all rows. */
 export function createKeyValueList(label: string): KeyValueList {
   const root = document.createElement("div");
   root.className = "ui-kv";
@@ -228,7 +228,7 @@ export function createKeyValueList(label: string): KeyValueList {
 
   const rowNode = (row: KeyValueRow): HTMLElement => {
     const item = document.createElement("div");
-    item.className = "ui-kv-row";
+    item.className = "ui-kv-row ui-list-tint";
     item.setAttribute("role", "listitem");
     const key = cell("key", row.key, row.key, row.hint);
     const value = cell("value", row.value, row.copy ?? row.value);
@@ -304,11 +304,13 @@ export function createKeyValueList(label: string): KeyValueList {
       shape = next;
       entries = [];
       if (!rows.some((row) => row.group)) {
+        root.className = rows.length > 0 ? "ui-kv ui-row-card" : "ui-kv";
         root.setAttribute("role", "list");
         root.replaceChildren(...rows.map(rowNode));
         return;
       }
       // Titled sections: the root becomes a plain container, each section a labelled group holding its own list.
+      root.className = "ui-kv";
       root.setAttribute("role", "group");
       const sections: HTMLElement[] = [];
       let current: { group: string | undefined; list: HTMLElement } | undefined;
@@ -318,7 +320,7 @@ export function createKeyValueList(label: string): KeyValueList {
           section.className = "ui-kv-section";
           section.setAttribute("role", "group");
           const list = document.createElement("div");
-          list.className = "ui-kv-rows";
+          list.className = "ui-kv-rows ui-row-card";
           list.setAttribute("role", "list");
           if (row.group) {
             const title = document.createElement("div");

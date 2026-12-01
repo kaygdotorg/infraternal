@@ -1,8 +1,8 @@
 //! Adapts declared release actions and the `release.update` topic to the host's
 //! cancellable, authenticated socket lifecycle [16,198]; #211 S3.
 use crate::{
-    descriptor::{DESCRIPTOR, UPDATE_STATUS, UPDATE_TOPIC},
-    service::ReleaseService,
+    descriptor::{DESCRIPTOR, LATEST, LATEST_CANCEL, UPDATE_STATUS, UPDATE_TOPIC},
+    service::{ReleaseService, mac_request},
 };
 use bytes::Bytes;
 use infraternal_plugin_api::{
@@ -11,6 +11,7 @@ use infraternal_plugin_api::{
 };
 use infraternal_protocol::{Frame, decode_muxed_frame, encode_muxed_frame_into};
 use serde::Deserialize;
+use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -33,6 +34,30 @@ struct Subscription {
     sent: Option<Vec<u8>>,
 }
 
+/// One independent check per connection. Losing the worker also stops the download.
+struct MacCheck {
+    /// The control call awaiting one reply.
+    call: u32,
+    /// An optional caller-supplied token for cancellation on this socket.
+    request: Option<uuid::Uuid>,
+    /// A task owned by this worker and aborted on close.
+    task: tokio::task::JoinHandle<Result<Value, &'static str>>,
+}
+
+impl Drop for MacCheck {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The cancellation identifier must match the check that owns it on this connection.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelMacCheck {
+    /// The identifier sent with the in-flight call.
+    request: uuid::Uuid,
+}
+
 impl Plugin for ReleasePlugin {
     fn descriptor(&self) -> &'static PluginDescriptor {
         &DESCRIPTOR
@@ -50,6 +75,7 @@ impl Plugin for ReleasePlugin {
             // only wakes this worker while it has subscriptions: an idle socket costs nothing.
             let mut changes = crate::update::changes();
             let mut subscriptions = Vec::<Subscription>::new();
+            let mut mac = None::<MacCheck>;
             loop {
                 subscriptions.retain(|s| subscription_current(&registry, s.id, s.generation));
                 let result = tokio::select! {
@@ -57,19 +83,36 @@ impl Plugin for ReleasePlugin {
                         let Some(wire) = wire else { break };
                         let Ok(decoded) = decode_muxed_frame(&wire) else { break };
                         match decoded.frame {
+                            Frame::Call { call_id, action_id, input_json } if action_id == LATEST_CANCEL.id => {
+                                let Ok(cancel) = serde_json::from_slice::<CancelMacCheck>(input_json) else {
+                                    let result = reply(&replies, call_id, Err("invalid input")).await;
+                                    if result.is_err() { break; }
+                                    continue;
+                                };
+                                if mac.as_ref().is_some_and(|check| check.request == Some(cancel.request))
+                                    && let Some(check) = mac.take()
+                                {
+                                    let original = check.call;
+                                    drop(check);
+                                    if reply(&replies, original, Err("Mac release check cancelled")).await.is_err() { break; }
+                                }
+                                reply(&replies, call_id, Ok(serde_json::json!({}))).await
+                            }
                             Frame::Call { call_id, action_id, input_json } => {
-                                host.authorized(Box::pin(async {
-                                    let (ok, value) = match service
-                                        .call(action_id, input_json, Some(host.as_ref()))
-                                        .await
-                                    {
-                                        Ok(value) => (true, value),
-                                        Err(error) => (false, serde_json::json!({"error":error})),
-                                    };
-                                    let json = serde_json::to_vec(&value).map_err(|_| ())?;
-                                    send(&replies, 0, Frame::Result { call_id, ok, json: &json }).await
-                                }))
-                                .await
+                                if action_id == LATEST.id && let Some(input) = mac_request(input_json) {
+                                    if mac.is_some() {
+                                        reply(&replies, call_id, Err("a Mac release check is already running")).await
+                                    } else {
+                                        mac = Some(start_mac_check(service.clone(), host.clone(), call_id, input.request, input_json));
+                                        Ok(())
+                                    }
+                                } else {
+                                    host.authorized(Box::pin(async {
+                                        let value = service.call(action_id, input_json, Some(host.as_ref())).await;
+                                        reply(&replies, call_id, value).await
+                                    }))
+                                    .await
+                                }
                             }
                             Frame::Subscribe { sub_id, filter_json } => {
                                 let generation = decoded.stream_id >> 1;
@@ -90,6 +133,10 @@ impl Plugin for ReleasePlugin {
                             _ => Ok(()),
                         }
                     }
+                    (call, answer) = finish_mac_check(&mut mac) => {
+                        mac = None;
+                        host.authorized(Box::pin(reply(&replies, call, answer))).await
+                    }
                     notice = changes.changed(), if !subscriptions.is_empty() => {
                         if notice.is_err() { break; }
                         host.authorized(Box::pin(publish(&service, host.as_ref(), &replies, &registry, &mut subscriptions))).await
@@ -101,6 +148,66 @@ impl Plugin for ReleasePlugin {
             }
         })
     }
+}
+
+/// Run network and signature checks independently of status and cancellation handling.
+fn start_mac_check(
+    service: ReleaseService,
+    host: Arc<dyn SocketHost>,
+    call: u32,
+    request: Option<uuid::Uuid>,
+    input: &[u8],
+) -> MacCheck {
+    let input = input.to_vec();
+    let task = tokio::spawn(async move {
+        let mut answer = Err("not permitted");
+        host.authorized(Box::pin(async {
+            answer = service.call(LATEST.id, &input, Some(host.as_ref())).await;
+            Ok(())
+        }))
+        .await
+        .map_err(|()| "not permitted")?;
+        answer
+    });
+    MacCheck {
+        call,
+        request,
+        task,
+    }
+}
+
+/// Wait for the owned task without detaching it when another worker event wins.
+async fn finish_mac_check(mac: &mut Option<MacCheck>) -> (u32, Result<Value, &'static str>) {
+    let Some(check) = mac else {
+        return std::future::pending().await;
+    };
+    let result = (&mut check.task)
+        .await
+        .unwrap_or(Err("Mac release check stopped"));
+    (check.call, result)
+}
+
+/// Return one bounded result on the control stream.
+async fn reply(
+    replies: &ReplySender,
+    call_id: u32,
+    answer: Result<Value, &'static str>,
+) -> Result<(), ()> {
+    let (ok, value) = match answer {
+        Ok(value) => (true, value),
+        Err(error) => (false, serde_json::json!({"error":error})),
+    };
+    let json = serde_json::to_vec(&value).map_err(|_| ())?;
+    send(
+        replies,
+        0,
+        Frame::Result {
+            call_id,
+            ok,
+            json: &json,
+        },
+    )
+    .await
 }
 
 /// Send the current update state to every subscription that has not seen it yet.

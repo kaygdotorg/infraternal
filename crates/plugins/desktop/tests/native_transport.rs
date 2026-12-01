@@ -8,7 +8,6 @@ use infraternal_plugin_desktop::protocol;
 mod native;
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     sync::{Arc, Barrier},
     time::Instant,
 };
@@ -39,32 +38,15 @@ fn responsive_native_pipes_at_concurrent_scale() {
         let mut pids = vec![];
         let mut threads = vec![];
         for index in 0..count {
-            let path = root.join(format!("companion-{index}.py"));
-            fs::write(
+            let path = root.join(format!("companion-{count}-{index}.py"));
+            std::os::unix::fs::symlink(
+                std::path::Path::new(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/responsive-native-pipe.py"
+                )),
                 &path,
-                concat!(
-                    "#!/usr/bin/env python3\n",
-                    include_str!("fixtures/atomic_marker.py"),
-                    r#"# Role: drain complete native packets and send small framed acknowledgements.
-import struct, sys
-publish_marker(sys.argv[0] + '.pid', str(os.getpid()).encode())
-source=sys.stdin.buffer
-sink=sys.stdout.buffer
-while True:
-    prefix=source.read(4)
-    if len(prefix)!=4: break
-    size,=struct.unpack('>I',prefix)
-    body=source.read(size)
-    if len(body)!=size: break
-    kind=70 if body[1]==101 else 68
-    payload=bytes(8)+b'\x01e' if kind==70 else b'{}'
-    sink.write(struct.pack('>IBB',len(payload)+2,1,kind)+payload)
-    sink.flush()
-"#,
-                ),
             )
             .unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             let mut companion = native::Native::spawn(&path).unwrap();
             companion.call(protocol::Kind::Status, b"{}").unwrap();
             let pid: u32 = fs::read_to_string(path.with_extension("py.pid"))
@@ -115,33 +97,21 @@ while True:
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Check that writes to one, ten and fifty companions that never read their
+/// input all end at the operation deadline, and print how long that took.
 #[test]
 #[ignore = "Native nonreading-pipe deadline at 1/10/50 companions; run alone"]
 fn nonreading_native_pipes_at_concurrent_scale() {
     use std::time::Duration;
-    let root = std::env::var_os("CARGO_TARGET_DIR")
-        .map_or_else(
-            || std::path::PathBuf::from("target"),
-            std::path::PathBuf::from,
-        )
-        .join(format!("desktop-pipe-nonreading-{}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
-    let path = root.join("companion.py");
-    fs::write(
-        &path,
-        r"#!/usr/bin/env python3
-# Role: retain an open input pipe without draining it.
-import signal
-signal.pause()
-",
-    )
-    .unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/nonreading-native-pipe.py"
+    ));
     for count in [1, 10, 50] {
         let barrier = Arc::new(Barrier::new(count));
         let mut threads = vec![];
         for _ in 0..count {
-            let mut child = native::Native::spawn(&path).unwrap();
+            let mut child = native::Native::spawn(path).unwrap();
             let barrier = Arc::clone(&barrier);
             threads.push(std::thread::spawn(move || {
                 let pixels = vec![0; 512 * 512 * 4];
@@ -174,5 +144,4 @@ signal.pause()
                 .join("/")
         );
     }
-    fs::remove_dir_all(root).unwrap();
 }

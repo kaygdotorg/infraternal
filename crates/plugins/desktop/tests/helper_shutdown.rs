@@ -61,7 +61,7 @@ fn signal_stop_joins_capture_without_waiting_for_a_blocked_encoder() {
         fs,
         io::Read,
         net::Shutdown,
-        os::unix::{fs::PermissionsExt, net::UnixStream},
+        os::unix::net::UnixStream,
         path::PathBuf,
         sync::{
             Arc,
@@ -93,33 +93,14 @@ fn signal_stop_joins_capture_without_waiting_for_a_blocked_encoder() {
     let dir = root.join(format!("desktop-helper-stop-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let executable = dir.join("native-fixture.py");
-    fs::write(
+    std::os::unix::fs::symlink(
+        std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/blocked-encoder-cleanup.py"
+        )),
         &executable,
-        r"#!/usr/bin/env python3
-# Role: acknowledge control cleanup but stop draining the encoder pixel packet.
-import json, signal, struct, sys
-source = sys.stdin.buffer
-sink = sys.stdout.buffer
-encoder = '--encoder' in sys.argv
-while True:
-    header = source.read(6)
-    if len(header) != 6: break
-    length, version, kind = struct.unpack('>IBB', header)
-    if encoder and kind == 101:
-        # The parent observes only existence; create the empty event in one step.
-        open(sys.argv[0] + '.ready', 'xb').close()
-        signal.pause()
-        break
-    if len(source.read(length-2)) != length-2: break
-    payload = {'capture_ticks': 1} if encoder else {'capture_rect': {'x': 0, 'y': 0, 'width': 512, 'height': 512}, 'restored': True}
-    body = json.dumps(payload).encode()
-    reply = 66 if kind == 2 else 68
-    sink.write(struct.pack('>IBB', len(body)+2, 1, reply)+body)
-    sink.flush()
-",
     )
     .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let mut companion = native::Native::spawn(&executable).unwrap();
     let (mut client, server) = UnixStream::pair().unwrap();
     let stopping = Arc::new(AtomicBool::new(false));

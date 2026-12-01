@@ -151,7 +151,7 @@ for (const size of SIZES) for (const scheme of ["dark", "light"] as const) {
 
       // Nothing scrolls sideways (wide tables and code scroll inside their own box), and the text meets the type scale.
       expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
-      expect(await page.evaluate(() => parseFloat(getComputedStyle(document.querySelector(".doc-body p")!).fontSize))).toBe(size.touch ? 16 : 17.6);
+      expect(await page.evaluate(() => parseFloat(getComputedStyle(document.querySelector(".doc-body p")!).fontSize))).toBe(16);
       if (size.touch) expect(await page.evaluate(() => document.querySelector("header a")!.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
 
       // The keys page: a long page with sub-headings under three groups.
