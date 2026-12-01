@@ -126,6 +126,14 @@ access (#341 B19).
       stay owner-present only (D148). D224 unchanged: only the owner deploys
       the signer Worker. The owner: "the rule that unattended work never uses
       stored keys is stupid. releases would need it and it's faster!"
+      - Every credential the pipeline uses (listed 2026-12-01, #580, under
+        the words above):
+        - the Apple Developer ID certificate and the notarization key;
+        - the release caller token;
+        - the R2 upload keys of the release bucket;
+        - the signer rollback token;
+        - the 1Password service token, read only, to fetch the certificate;
+        - the test admin passkey helper, on the test server only.
 
 ## Identity and access
 
