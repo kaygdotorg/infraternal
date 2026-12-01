@@ -395,6 +395,9 @@ access (#341 B19).
     the same persistence and resume. Browsers, CLIs and apps only subscribe
     and send input. When you close every client, nothing changes:
     notifications still come from the server.
+    - *Later (owner, 2026-12-01, #580):* SSH for setting up a new host runs
+      on the person's own device (app or CLI) by default; a jump node they
+      pick when the device cannot reach the host (see D416).
 76. **Restore after a reboot.** When a host reboots, its sessions are gone.
     infraternal offers to reopen the same tabs in the same directories, and
     the old scrollback stays visible above them, read-only.
@@ -709,6 +712,10 @@ access (#341 B19).
        optional;
      - if the agent loses the server, direct sessions **fail closed** after
        a short lease (about 60 s); the shim keeps running;
+       - *Amended (owner, 2026-12-01, #580):* superseded for mesh connections
+         and open sessions by D416 — nothing that already works stops when
+         the coordinator is down; only new joins, new grants and changes need
+         a coordinator.
      - **audit mode** (per deployment, host group or role) relays all bytes
        through the server. Session recording is done by the **agent**
        (signed, uploaded to the server), which works on every path; the
@@ -1130,8 +1137,10 @@ access (#341 B19).
      node can be a mesh peer, a relay (D131) and/or a backup host (D147).
      - **Stages:** stage 1 joins nodes (the server and infraternal agents);
        stage 2 adds user devices as native clients, **macOS first, then
-       iOS**. A browser cannot be a mesh peer: it reaches mesh hosts
-       through infraternal (terminals, VNC). Mesh stays optional (N2).
+       iOS**. ~~A browser cannot be a mesh peer: it reaches mesh hosts
+       through infraternal (terminals, VNC).~~ *(Superseded 2026-12-01; see
+       the browser and extension peer amendment below.)* Mesh stays optional
+       (N2).
      - **Stage 1 platforms:** Linux only (D161 set), using **kernel
        WireGuard**. macOS and Windows nodes follow with a **userspace
        engine** chosen by the owner from measured candidates
@@ -1164,6 +1173,12 @@ access (#341 B19).
      kernel's. That gap is tracked work, not an accepted cost. A
      userspace engine lets mesh SSH and published services on the
      node's mesh address be answered in-process (#221 S4, #281).
+     **Browser and extension peers amended (owner, 2026-12-01, #580):** a
+     browser page and the Chromium/Firefox extension become real mesh peers
+     ("yes please"): our Rust engine runs as WebAssembly and sends its
+     encrypted packets over WebTransport or a WebSocket to a relay, since a
+     browser cannot send UDP. The WebAssembly peer in the browser is built
+     first; the extension follows.
 164. **Mesh membership and access:**
      - **Automatic join:** every infraternal agent joins the mesh.
      - **Deny by default:** a joined node reaches only the server until
@@ -5632,7 +5647,7 @@ access (#341 B19).
      - **Grants.** Grants come from the app only (D410, no exception).
 
 416. **The server becomes the coordinator role (owner, 2026-12-01, #580;
-     extends D163, D197, D402; amends D10; opens HA work under D19, D136):**
+     extends D163, D197, D402; amends D10, D128; opens HA work under D19, D136):**
      - **Coordinator role only.** The server becomes the coordinator role. It
        only coordinates; other duties are node roles (logs, canvas/UI,
        publish, relay, Secrets, credential proxy, backup): "the server should
@@ -5648,3 +5663,13 @@ access (#341 B19).
        first slice is one active and one standby that the owner promotes. The
        replication library is a foundation choice brought to the owner with
        measurements.
+     - **Grant key.** Session permissions are signed by a separate
+       short-lived grant key that the CA certifies (owner, 2026-12-01,
+       agreed).
+     - **Coordinator outage.** Nothing that already works stops when the
+       coordinator is down (owner, 2026-12-01): "the whole point of the mesh
+       is that learnt and discovered nodes and open connections continue to
+       work". Only new joins, new grants and changes need a coordinator.
+     - **Host setup over SSH.** SSH for setting up a new host runs on the
+       person's own device (app or CLI) by default; a jump node they pick
+       when the device cannot reach the host (owner, 2026-12-01: "correct!").
