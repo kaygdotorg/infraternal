@@ -272,7 +272,7 @@ fn unix_secs(time: SystemTime) -> u64 {
 ///
 /// The first repeat waits [`ASK_AGAIN`] (300 ms) so a lost first question recovers
 /// quickly. Subsequent repeats double (600 ms, 1.2 s, 2.4 s, capped at 5 s) so
-/// peers with RTT > 500 ms keep their two newest WireGuard handshake slots during
+/// peers with RTT > 500 ms keep their two newest `WireGuard` handshake slots during
 /// a burst of notices.
 #[must_use]
 fn repeat_wait(asks_in_episode: u32) -> Duration {
@@ -281,9 +281,7 @@ fn repeat_wait(asks_in_episode: u32) -> Duration {
         1 => ASK_AGAIN,
         n => {
             let shift = (n - 1).min(4);
-            ASK_AGAIN
-                .saturating_mul(1u32 << shift)
-                .min(ASK_AGAIN_MAX)
+            ASK_AGAIN.saturating_mul(1u32 << shift).min(ASK_AGAIN_MAX)
         }
     }
 }
@@ -409,12 +407,12 @@ impl<K: Ord + Copy> RoundMemory<K> {
         for (peer, last) in peers {
             if let Some(last_at) = last {
                 self.heard.insert(peer);
-                // If the peer answered since we last asked it, reset its repeat backoff.
-                if self
-                    .asked_at
-                    .get(&peer)
-                    .is_some_and(|asked_at| last_at >= *asked_at)
-                {
+                // If the peer answered since we last asked it (allowing for handshake
+                // timestamp rounding slack), reset its repeat backoff.
+                if self.asked_at.get(&peer).is_some_and(|asked_at| {
+                    let threshold = asked_at.checked_sub(HANDSHAKE_SLACK).unwrap_or(*asked_at);
+                    last_at >= threshold
+                }) {
                     self.episode_asks.remove(&peer);
                 }
             }
@@ -798,17 +796,29 @@ mod tests {
         let mut memory = RoundMemory::default();
         assert_eq!(memory.round(1, None, false, since, silent()), [1]);
         assert_eq!(
-            memory.round(2, Some(since), false, since + Duration::from_millis(250), silent()),
+            memory.round(
+                2,
+                Some(since),
+                false,
+                since + Duration::from_millis(250),
+                silent()
+            ),
             Vec::<u32>::new()
         );
         assert_eq!(
-            memory.round(3, Some(since), false, since + Duration::from_millis(300), silent()),
+            memory.round(
+                3,
+                Some(since),
+                false,
+                since + Duration::from_millis(300),
+                silent()
+            ),
             [1]
         );
     }
 
     /// J1487-8: during a burst of notices every 250 ms, a peer with a 700 ms round trip is
-    /// asked at most twice before its first answer arrives, so neither of its two WireGuard
+    /// asked at most twice before its first answer arrives, so neither of its two `WireGuard`
     /// handshake slots is evicted.
     #[test]
     fn slow_rtt_peer_keeps_in_flight_handshake_during_burst() {
@@ -976,9 +986,10 @@ mod tests {
         }
         assert_eq!(asked.len(), 1_100);
         // A peer whose handshake time is gone is still one that answered; a stranger is not.
+        // Wait past the per-peer repeat backoff window (J1487-8) before asking peer 0 again.
         let gone = [(0, None), (count, None)];
         assert_eq!(
-            memory.round(3, Some(since), false, now + ASK_AGAIN, gone),
+            memory.round(3, Some(since), false, now + ASK_AGAIN_MAX, gone),
             vec![0]
         );
     }

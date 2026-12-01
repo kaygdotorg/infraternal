@@ -59,6 +59,7 @@ async fn run(
             renewal,
             registry.clone(),
             connected,
+            infraternal_plugin_api::network_change::NetworkChanges::new(),
         )
     }))
     .await
@@ -1848,6 +1849,7 @@ async fn failed_control_worker_returns_to_retry_owner() {
             None,
             crate::plugin_control::Registry::unavailable(),
             tokio::sync::watch::channel(false).0,
+            infraternal_plugin_api::network_change::NetworkChanges::new(),
         )),
     )
     .await
@@ -2034,6 +2036,9 @@ async fn backed_discovery_keeps_control_cancellation_and_udp_recovery_bounded() 
                     }
                     std::task::Poll::Ready(Steered::Retired(_)) => {
                         panic!("the peer never sent a retirement frame")
+                    }
+                    std::task::Poll::Ready(Steered::NetworkChanged) => {
+                        panic!("no network change was published in this test")
                     }
                     std::task::Poll::Pending => std::task::Poll::Ready(false),
                 })

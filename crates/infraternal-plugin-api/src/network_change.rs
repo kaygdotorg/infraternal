@@ -154,11 +154,13 @@ impl NetworkChanges {
     }
 
     /// Publish an event stamped with the current monotonic and wall clocks.
+    #[allow(clippy::must_use_candidate)]
     pub fn publish(&self, kind: NetworkChangeKind) -> NetworkChange {
         self.publish_at(kind, Instant::now(), SystemTime::now())
     }
 
     /// Publish an event with explicit timestamps, for deterministic tests.
+    #[allow(clippy::must_use_candidate)]
     pub fn publish_at(
         &self,
         kind: NetworkChangeKind,
@@ -262,7 +264,7 @@ impl NetworkChangeReceiver {
         loop {
             match self.receiver.recv().await {
                 Ok(event) => return Some(event),
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
@@ -273,7 +275,7 @@ impl NetworkChangeReceiver {
         loop {
             match self.receiver.try_recv() {
                 Ok(event) => return Some(event),
-                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
                 Err(
                     broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
                 ) => return None,
@@ -308,10 +310,12 @@ impl NetworkChangeReceiver {
     }
 }
 
+/// Unit tests for [`NetworkChanges`] generation, lag recovery and monotonic windows.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Publishing increments generation, updates latest snapshots, and delivers to all subscribers.
     #[tokio::test]
     async fn publish_increments_generation_and_notifies_subscribers() {
         let bus = NetworkChanges::new();
@@ -351,6 +355,7 @@ mod tests {
         assert_eq!(rx_b.recv().await, Some(src));
     }
 
+    /// A receiver that falls behind more than the channel capacity skips the lost prefix and keeps reading.
     #[tokio::test]
     async fn lagged_receiver_recovers_to_latest_buffered_events() {
         let bus = NetworkChanges::new();
@@ -372,24 +377,29 @@ mod tests {
         assert_eq!(seen, last);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn changed_within_uses_monotonic_window() {
+    /// `changed_within` checks only recovery-triggering events against the monotonic window.
+    #[test]
+    fn changed_within_uses_monotonic_window() {
         let bus = NetworkChanges::new();
         let start = Instant::now();
+        let wall = SystemTime::now();
         assert!(!bus.changed_within(start, Duration::from_secs(30)));
 
-        bus.publish(NetworkChangeKind::Sleep);
-        assert!(!bus.changed_within(Instant::now(), Duration::from_secs(30)));
+        bus.publish_at(NetworkChangeKind::Sleep, start, wall);
+        assert!(!bus.changed_within(start, Duration::from_secs(30)));
 
-        bus.publish(NetworkChangeKind::NetworkChange {
-            source_changed: false,
-        });
-        assert!(bus.changed_within(Instant::now(), Duration::from_secs(30)));
-
-        tokio::time::advance(Duration::from_secs(30)).await;
-        assert!(bus.changed_within(Instant::now(), Duration::from_secs(30)));
-
-        tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(!bus.changed_within(Instant::now(), Duration::from_secs(30)));
+        bus.publish_at(
+            NetworkChangeKind::NetworkChange {
+                source_changed: false,
+            },
+            start,
+            wall,
+        );
+        assert!(bus.changed_within(start, Duration::from_secs(30)));
+        assert!(bus.changed_within(start + Duration::from_secs(30), Duration::from_secs(30)));
+        assert!(!bus.changed_within(
+            start + Duration::from_secs(30) + Duration::from_millis(1),
+            Duration::from_secs(30)
+        ));
     }
 }

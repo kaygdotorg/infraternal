@@ -58,20 +58,15 @@ impl Drop for NetworkWatcher {
 #[must_use]
 pub(crate) fn start(bus: NetworkChanges) -> NetworkWatcher {
     #[cfg(target_os = "linux")]
-    {
-        let task = linux::spawn(bus);
-        return NetworkWatcher { task };
-    }
+    let task = linux::spawn(bus);
     #[cfg(target_os = "macos")]
-    {
-        let task = macos::spawn(bus);
-        return NetworkWatcher { task };
-    }
+    let task = macos::spawn(bus);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
+    let task = {
         let _ = bus;
-        NetworkWatcher { task: None }
-    }
+        None
+    };
+    NetworkWatcher { task }
 }
 
 /// Wait until a recovery-triggering event (`Wake` or `NetworkChange`) arrives
@@ -95,6 +90,7 @@ struct BurstCoalescer {
     pending: Option<PendingBurst>,
 }
 
+/// One pending coalesced burst: its quiet deadline, hard cap, and merged source flag.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 struct PendingBurst {
     deadline: tokio::time::Instant,
@@ -140,32 +136,45 @@ mod linux_filter {
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
     };
 
-    /// Netlink message types we inspect.
+    /// Netlink message type for link additions and flag updates.
     pub(super) const RTM_NEWLINK: u16 = 16;
+    /// Netlink message type for link removals.
     pub(super) const RTM_DELLINK: u16 = 17;
+    /// Netlink message type for interface address additions and refreshes.
     pub(super) const RTM_NEWADDR: u16 = 20;
+    /// Netlink message type for interface address removals.
     pub(super) const RTM_DELADDR: u16 = 21;
+    /// Netlink message type for route additions and replacements.
     pub(super) const RTM_NEWROUTE: u16 = 24;
+    /// Netlink message type for route removals.
     pub(super) const RTM_DELROUTE: u16 = 25;
 
-    /// Interface flags of interest (loopback is ignored; UP|RUNNING are tracked).
+    /// Interface is administratively up.
     const IFF_UP: u32 = 0x1;
+    /// Loopback interface flag (ignored by the watcher).
     const IFF_LOOPBACK: u32 = 0x8;
+    /// Interface carrier is running.
     const IFF_RUNNING: u32 = 0x40;
+    /// Bitmask of link flags whose transitions indicate a real link state change.
     const TRACKED_LINK_FLAGS: u32 = IFF_UP | IFF_RUNNING;
 
-    /// `ifaddrmsg` attribute types.
+    /// `ifaddrmsg` attribute carrying the peer/interface address.
     const IFA_ADDRESS: u16 = 1;
+    /// `ifaddrmsg` attribute carrying the local interface address.
     const IFA_LOCAL: u16 = 2;
 
-    /// `rtmsg` constants: protocol 250 is our own mesh peer-route protocol.
+    /// `rtmsg` protocol 250 is our own mesh peer-route protocol (ignored).
     const MESH_ROUTE_PROTOCOL: u8 = 250;
+    /// Kernel local routing table (ignored).
     const RT_TABLE_LOCAL: u8 = 255;
+    /// Unicast route type; non-unicast routes are ignored.
     const RTN_UNICAST: u8 = 1;
+    /// Cloned route cache flag (ignored).
     const RTM_F_CLONED: u32 = 0x200;
 
-    /// Address families.
+    /// IPv4 address family constant.
     const AF_INET: u8 = 2;
+    /// IPv6 address family constant.
     const AF_INET6: u8 = 10;
 
     /// Minimal state used to suppress duplicate link flags and address lifetime
@@ -194,11 +203,9 @@ mod linux_filter {
         let mut changed = false;
         let mut source_changed = false;
         while offset + 16 <= datagram.len() {
-            let nlmsg_len = u32::from_ne_bytes(
-                datagram[offset..offset + 4]
-                    .try_into()
-                    .unwrap_or([0; 4]),
-            ) as usize;
+            let nlmsg_len =
+                u32::from_ne_bytes(datagram[offset..offset + 4].try_into().unwrap_or([0; 4]))
+                    as usize;
             if nlmsg_len < 16 || offset + nlmsg_len > datagram.len() {
                 break;
             }
@@ -219,20 +226,14 @@ mod linux_filter {
     }
 
     /// Classify one netlink message payload.
-    fn classify_message(
-        nlmsg_type: u16,
-        payload: &[u8],
-        state: &mut WatchState,
-    ) -> Option<bool> {
+    fn classify_message(nlmsg_type: u16, payload: &[u8], state: &mut WatchState) -> Option<bool> {
         match nlmsg_type {
             RTM_NEWLINK | RTM_DELLINK => {
                 if payload.len() < 16 {
                     return None;
                 }
-                let ifindex =
-                    i32::from_ne_bytes(payload[4..8].try_into().unwrap_or([0; 4]));
-                let flags =
-                    u32::from_ne_bytes(payload[8..12].try_into().unwrap_or([0; 4]));
+                let ifindex = i32::from_ne_bytes(payload[4..8].try_into().unwrap_or([0; 4]));
+                let flags = u32::from_ne_bytes(payload[8..12].try_into().unwrap_or([0; 4]));
                 if flags & IFF_LOOPBACK != 0 {
                     return None;
                 }
@@ -251,8 +252,7 @@ mod linux_filter {
                 }
                 let family = payload[0];
                 let prefixlen = payload[1];
-                let ifindex =
-                    u32::from_ne_bytes(payload[4..8].try_into().unwrap_or([0; 4]));
+                let ifindex = u32::from_ne_bytes(payload[4..8].try_into().unwrap_or([0; 4]));
                 let addr = extract_addr(family, &payload[8..])?;
                 if addr.is_loopback() || is_ipv6_link_local(addr) {
                     return None;
@@ -268,8 +268,7 @@ mod linux_filter {
                 let table = payload[4];
                 let protocol = payload[5];
                 let rtm_type = payload[7];
-                let flags =
-                    u32::from_ne_bytes(payload[8..12].try_into().unwrap_or([0; 4]));
+                let flags = u32::from_ne_bytes(payload[8..12].try_into().unwrap_or([0; 4]));
                 if protocol == MESH_ROUTE_PROTOCOL
                     || table == RT_TABLE_LOCAL
                     || rtm_type != RTN_UNICAST
@@ -288,15 +287,14 @@ mod linux_filter {
         let mut offset = 0usize;
         let mut fallback = None;
         while offset + 4 <= attrs.len() {
-            let rta_len = u16::from_ne_bytes(
-                attrs[offset..offset + 2].try_into().unwrap_or([0; 2]),
-            ) as usize;
+            let rta_len =
+                u16::from_ne_bytes(attrs[offset..offset + 2].try_into().unwrap_or([0; 2])) as usize;
             if rta_len < 4 || offset + rta_len > attrs.len() {
                 break;
             }
-            let rta_type = u16::from_ne_bytes(
-                attrs[offset + 2..offset + 4].try_into().unwrap_or([0; 2]),
-            ) & 0x3fff;
+            let rta_type =
+                u16::from_ne_bytes(attrs[offset + 2..offset + 4].try_into().unwrap_or([0; 2]))
+                    & 0x3fff;
             let value = &attrs[offset + 4..offset + rta_len];
             let parsed = match (family, value.len()) {
                 (AF_INET, 4) => Some(IpAddr::V4(Ipv4Addr::new(
@@ -331,6 +329,7 @@ mod linux_filter {
     }
 }
 
+/// Linux `NETLINK_ROUTE` async socket task.
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{BurstCoalescer, NetworkChangeKind, NetworkChanges, linux_filter};
@@ -359,6 +358,9 @@ mod linux {
     /// Spawn the Linux netlink watcher task on the current Tokio runtime.
     pub(super) fn spawn(bus: NetworkChanges) -> Option<JoinHandle<()>> {
         let fd = open_socket().ok()?;
+        // `infraternal-agent` denies `unsafe_code`; `OwnedFd` keeps the descriptor
+        // open until `AsyncFd` deregisters and drops it.
+        #[allow(deprecated)]
         let async_fd = AsyncFd::new(fd).ok()?;
         Some(tokio::spawn(async move {
             let mut state = linux_filter::WatchState::default();
@@ -400,26 +402,25 @@ mod linux {
         let raw = async_fd.get_ref().as_raw_fd();
         loop {
             match recv(raw, buffer, MsgFlags::MSG_DONTWAIT) {
-                Ok(0) => break,
-                Ok(len) => {
+                Ok(len @ 1..) => {
                     if let Some(source_changed) =
                         linux_filter::classify_datagram(&buffer[..len], state)
                     {
                         coalescer.record(tokio::time::Instant::now(), source_changed);
                     }
                 }
-                Err(nix::errno::Errno::EAGAIN) => break,
                 Err(nix::errno::Errno::ENOBUFS) => {
                     state.clear();
                     coalescer.record(tokio::time::Instant::now(), true);
                 }
-                Err(nix::errno::Errno::EINTR) => continue,
-                Err(_) => break,
+                Err(nix::errno::Errno::EINTR) => {}
+                Ok(0) | Err(_) => break,
             }
         }
     }
 }
 
+/// macOS `PF_ROUTE` async socket task.
 #[cfg(target_os = "macos")]
 mod macos {
     use super::{BurstCoalescer, NetworkChangeKind, NetworkChanges};
@@ -433,12 +434,7 @@ mod macos {
 
     /// Open a non-blocking `PF_ROUTE` socket.
     fn open_route_socket() -> std::io::Result<OwnedFd> {
-        let fd = socket(
-            AddressFamily::Route,
-            SockType::Raw,
-            SockFlag::empty(),
-            None,
-        )?;
+        let fd = socket(AddressFamily::Route, SockType::Raw, SockFlag::empty(), None)?;
         fcntl(&fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
         let flags = fcntl(&fd, FcntlArg::F_GETFL)?;
         let mut oflags = OFlag::from_bits_truncate(flags);
@@ -467,9 +463,7 @@ mod macos {
                 }
                 let rtm_flags = i32::from_ne_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
                 let rtm_errno = i32::from_ne_bytes(bytes[16..20].try_into().unwrap_or([0; 4]));
-                if rtm_errno != 0
-                    || (rtm_flags & (libc::RTF_LLINFO | libc::RTF_WASCLONED)) != 0
-                {
+                if rtm_errno != 0 || (rtm_flags & (libc::RTF_LLINFO | libc::RTF_WASCLONED)) != 0 {
                     return None;
                 }
                 Some(false)
@@ -481,6 +475,9 @@ mod macos {
     /// Spawn the macOS `PF_ROUTE` watcher task on the current Tokio runtime.
     pub(super) fn spawn(bus: NetworkChanges) -> Option<JoinHandle<()>> {
         let fd = open_route_socket().ok()?;
+        // `infraternal-agent` denies `unsafe_code`; `OwnedFd` keeps the descriptor
+        // open until `AsyncFd` deregisters and drops it.
+        #[allow(deprecated)]
         let async_fd = AsyncFd::new(fd).ok()?;
         Some(tokio::spawn(async move {
             let mut coalescer = BurstCoalescer::default();
@@ -512,35 +509,31 @@ mod macos {
     }
 
     /// Drain all immediately available routing messages from the socket.
-    fn drain(
-        async_fd: &AsyncFd<OwnedFd>,
-        buffer: &mut [u8],
-        coalescer: &mut BurstCoalescer,
-    ) {
+    fn drain(async_fd: &AsyncFd<OwnedFd>, buffer: &mut [u8], coalescer: &mut BurstCoalescer) {
         let raw = async_fd.get_ref().as_raw_fd();
         loop {
             match recv(raw, buffer, MsgFlags::MSG_DONTWAIT) {
-                Ok(0) => break,
-                Ok(len) => {
+                Ok(len @ 1..) => {
                     if let Some(source_changed) = classify_route_message(&buffer[..len]) {
                         coalescer.record(tokio::time::Instant::now(), source_changed);
                     }
                 }
-                Err(nix::errno::Errno::EAGAIN) => break,
-                Err(nix::errno::Errno::EINTR) => continue,
-                Err(_) => break,
+                Err(nix::errno::Errno::EINTR) => {}
+                Ok(0) | Err(_) => break,
             }
         }
     }
 }
 
+/// Unit tests for Linux netlink message filtering and burst coalescing.
 #[cfg(test)]
 mod tests {
     use super::{BurstCoalescer, COALESCE_MAX_DELAY, COALESCE_QUIET, linux_filter};
     use std::time::Duration;
 
+    /// Build a synthetic aligned netlink message header + payload.
     fn nlmsg(nlmsg_type: u16, payload: &[u8]) -> Vec<u8> {
-        let len = (16 + payload.len()) as u32;
+        let len = u32::try_from(16 + payload.len()).unwrap();
         let mut out = Vec::with_capacity(len as usize);
         out.extend_from_slice(&len.to_ne_bytes());
         out.extend_from_slice(&nlmsg_type.to_ne_bytes());
@@ -551,6 +544,7 @@ mod tests {
         out
     }
 
+    /// Build a synthetic `ifinfomsg` payload for link tests.
     fn ifinfomsg(ifindex: i32, flags: u32) -> Vec<u8> {
         let mut p = vec![0u8; 16];
         p[4..8].copy_from_slice(&ifindex.to_ne_bytes());
@@ -558,6 +552,7 @@ mod tests {
         p
     }
 
+    /// Build a synthetic IPv4 `ifaddrmsg` payload with an `IFA_LOCAL` attribute.
     fn ifaddrmsg_v4(ifindex: u32, prefixlen: u8, ip: [u8; 4]) -> Vec<u8> {
         let mut p = vec![0u8; 8];
         p[0] = 2; // AF_INET
@@ -570,6 +565,7 @@ mod tests {
         p
     }
 
+    /// Build a synthetic `rtmsg` payload for route filtering tests.
     fn rtmsg(table: u8, protocol: u8, rtm_type: u8, flags: u32) -> Vec<u8> {
         let mut p = vec![0u8; 12];
         p[0] = 2; // AF_INET
@@ -580,6 +576,8 @@ mod tests {
         p
     }
 
+    /// Loopback, mesh peer routes, local table routes and address refreshes are ignored;
+    /// real unicast routes and address adds/removals are classified accurately.
     #[test]
     fn linux_filter_ignores_loopback_mesh_routes_and_refreshes() {
         let mut state = linux_filter::WatchState::default();
@@ -587,14 +585,23 @@ mod tests {
         // Loopback link and address are ignored.
         let lo_link = nlmsg(linux_filter::RTM_NEWLINK, &ifinfomsg(1, 0x1 | 0x8 | 0x40));
         assert_eq!(linux_filter::classify_datagram(&lo_link, &mut state), None);
-        let lo_addr = nlmsg(linux_filter::RTM_NEWADDR, &ifaddrmsg_v4(1, 8, [127, 0, 0, 1]));
+        let lo_addr = nlmsg(
+            linux_filter::RTM_NEWADDR,
+            &ifaddrmsg_v4(1, 8, [127, 0, 0, 1]),
+        );
         assert_eq!(linux_filter::classify_datagram(&lo_addr, &mut state), None);
 
         // Mesh peer routes (protocol 250) and local table routes (255) are ignored.
         let mesh_route = nlmsg(linux_filter::RTM_NEWROUTE, &rtmsg(254, 250, 1, 0));
-        assert_eq!(linux_filter::classify_datagram(&mesh_route, &mut state), None);
+        assert_eq!(
+            linux_filter::classify_datagram(&mesh_route, &mut state),
+            None
+        );
         let local_route = nlmsg(linux_filter::RTM_NEWROUTE, &rtmsg(255, 2, 1, 0));
-        assert_eq!(linux_filter::classify_datagram(&local_route, &mut state), None);
+        assert_eq!(
+            linux_filter::classify_datagram(&local_route, &mut state),
+            None
+        );
 
         // A real unicast route counts as a non-source change.
         let main_route = nlmsg(linux_filter::RTM_NEWROUTE, &rtmsg(254, 4, 1, 0));
@@ -627,6 +634,7 @@ mod tests {
         assert_eq!(linux_filter::classify_datagram(&add_new, &mut state), None);
     }
 
+    /// Rapid kernel events merge into one burst, preserve `source_changed`, and never exceed `COALESCE_MAX_DELAY`.
     #[tokio::test(start_paused = true)]
     async fn burst_coalescer_merges_and_preserves_source_changed_up_to_cap() {
         let mut coalescer = BurstCoalescer::default();
