@@ -1459,18 +1459,37 @@ pub(crate) fn retire_for_local_uninstall(data: &Path, host: &str) -> bool {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .is_ok_and(|runtime| {
-            runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(8), request_local_retirement(data, host))
-                    .await
-                    .is_ok_and(|result| result.is_ok())
-            })
-        })
+        .is_ok_and(|runtime| runtime.block_on(retirement_within(data, host, false)))
+}
+
+/// Ask the server to drop the record of a join whose service never started (#713).
+///
+/// The server completes such a removal at once. A server that does not know the unfinished
+/// form refuses it; the ordinary request then at least revokes the access, and the record
+/// waits for a person to forget it, so the answer is still false.
+#[cfg(all(machine_up, target_os = "linux"))]
+pub(crate) async fn retire_unfinished_install(data: &Path, host: &str) -> bool {
+    if retirement_within(data, host, true).await {
+        return true;
+    }
+    retirement_within(data, host, false).await;
+    false
+}
+
+/// One retirement request under its deadline; true only when the server completed it.
+#[cfg(machine_up)]
+async fn retirement_within(data: &Path, host: &str, unfinished: bool) -> bool {
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        request_local_retirement(data, host, unfinished),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok())
 }
 
 /// Authenticate the HTTPS origin and send proof only for the reviewed host.
 #[cfg(machine_up)]
-async fn request_local_retirement(data: &Path, host: &str) -> io::Result<()> {
+async fn request_local_retirement(data: &Path, host: &str, unfinished: bool) -> io::Result<()> {
     use infraternal_plugin_remote::local_retirement::{self, Request};
     let (stored, _) = load_snapshot(data)?;
     if stored.host_id.simple().to_string() != host
@@ -1495,6 +1514,7 @@ async fn request_local_retirement(data: &Path, host: &str) -> io::Result<()> {
         fingerprint: openssl::sha::sha256(&certificate),
         signed_at,
         signature: Vec::new(),
+        unfinished,
     };
     let key_der = decode_candidate_key(&stored.key_der)?;
     let key = PKey::private_key_from_pkcs8(&key_der).map_err(|_| refused())?;

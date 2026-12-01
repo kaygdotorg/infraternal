@@ -18,12 +18,23 @@ pub struct Request {
     pub signed_at: i64,
     /// Ed25519 signature of [`transcript`].
     pub signature: Vec<u8>,
+    /// A system join that failed before its service ever ran (#713). No login or session
+    /// can exist, so the server completes the removal without waiting for the host's
+    /// cleanup receipt. Left out of an ordinary request, which older servers accept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfinished: bool,
 }
 
 /// Bind the host, certificate and time to this action alone using fixed-width fields.
+/// An unfinished join signs under its own label, so neither form can be turned into the other.
 #[must_use]
 pub fn transcript(request: &Request) -> Vec<u8> {
-    let mut bytes = b"infraternal local uninstall v1\0".to_vec();
+    let label: &[u8] = if request.unfinished {
+        b"infraternal unfinished install v1\0"
+    } else {
+        b"infraternal local uninstall v1\0"
+    };
+    let mut bytes = label.to_vec();
     bytes.extend_from_slice(request.host_id.as_bytes());
     bytes.extend_from_slice(&request.fingerprint);
     bytes.extend_from_slice(&request.signed_at.to_be_bytes());

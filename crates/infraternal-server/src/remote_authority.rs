@@ -30,6 +30,10 @@ pub struct DeviceAuthority {
     pub not_after: i64,
 }
 
+/// How long after a join's approval the host may still call it unfinished (#713). An
+/// approval lives ten minutes, and an install that fails does so within seconds of joining.
+pub(crate) const UNFINISHED_JOIN_SECONDS: i64 = 900;
+
 impl EnrollmentStore {
     /// Admit an exact certificate fingerprint against a live `device` row (#580).
     ///
@@ -508,6 +512,11 @@ impl EnrollmentStore {
 
     /// Retire only the installation that signed this request with its enrolled host key.
     /// Recheck authority under the writer lock so a replaced certificate cannot retire its successor.
+    ///
+    /// An `unfinished` join (#713) is accepted only within [`UNFINISHED_JOIN_SECONDS`] of the
+    /// host's approval, and its removal completes at once: its service never ran, so no
+    /// cleanup receipt will ever arrive. The signing key is the one that would send that
+    /// receipt, so trusting its statement grants nothing new.
     pub(crate) async fn retire_from_installation(
         &self,
         request: &infraternal_plugin_remote::local_retirement::Request,
@@ -533,15 +542,21 @@ impl EnrollmentStore {
         ) {
             return Err(EnrollmentError::Denied);
         }
+        // The earliest approval an unfinished join may name; any age for an ordinary one.
+        let oldest = if request.unfinished {
+            now.saturating_sub(UNFINISHED_JOIN_SECONDS)
+        } else {
+            0
+        };
         let mut transaction = self.0.begin().await?;
         let changed = sqlx::query(
-            "UPDATE remote_hosts SET id=id WHERE id=? AND created_at<=? \
+            "UPDATE remote_hosts SET id=id WHERE id=? AND created_at<=? AND created_at>=? \
              AND mode IN ('rootless','rootful') AND EXISTS(SELECT 1 FROM remote_certificates c \
              WHERE c.fingerprint=? AND c.host_id=remote_hosts.id AND c.role='active' \
              AND c.execution_uid=remote_hosts.execution_uid AND c.key_algorithm='ed25519' AND c.public_key=? \
              AND c.not_before<=? AND c.not_after>? AND c.revoked_at IS NULL)",
         )
-        .bind(host.as_bytes().as_slice()).bind(now).bind(request.fingerprint.as_slice())
+        .bind(host.as_bytes().as_slice()).bind(now).bind(oldest).bind(request.fingerprint.as_slice())
         .bind(key.as_bytes()).bind(now).bind(now)
         .execute(&mut *transaction).await?.rows_affected();
         if changed != 1 {
@@ -572,7 +587,22 @@ impl EnrollmentStore {
         sqlx::query("INSERT INTO remote_host_removals(host_id,owner_id,requested_at,uninstall,host_cleanup) \
             SELECT id,owner_id,?,0,'pending' FROM remote_hosts WHERE id=? ON CONFLICT(host_id) DO NOTHING")
             .bind(now).bind(host.as_bytes().as_slice()).execute(&mut *transaction).await?;
-        self.commit_revocation(transaction, host, now).await
+        if !request.unfinished {
+            return self.commit_revocation(transaction, host, now).await;
+        }
+        let owner: String = sqlx::query_scalar("SELECT owner_id FROM remote_hosts WHERE id=?")
+            .bind(host.as_bytes().as_slice())
+            .fetch_one(&mut *transaction)
+            .await?;
+        if self
+            .commit_revocation_intent(transaction, host, now)
+            .await?
+            && let Ok(person) = Uuid::parse_str(&owner)
+        {
+            self.confirm_removal_cleanup(host, person, None, None)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Preserve the synchronous revocation contract for callers that require a
@@ -898,6 +928,7 @@ pub(crate) mod tests {
             fingerprint: [1; 32],
             signed_at: 150,
             signature: vec![0; 64],
+            unfinished: false,
         };
         assert!(matches!(
             store.retire_from_installation(&request, 150).await,
@@ -929,6 +960,76 @@ pub(crate) mod tests {
             .unwrap(),
             1
         );
+    }
+
+    /// #713: a join whose service never ran is removed at once, because no cleanup receipt
+    /// will ever come. The claim is signed, and only a just-approved join may make it.
+    #[tokio::test]
+    async fn an_unfinished_join_is_removed_without_a_cleanup_receipt() {
+        use infraternal_plugin_remote::local_retirement::{Request, transcript};
+        use openssl::{pkey::PKey, sign::Signer};
+
+        let key = PKey::generate_ed25519().unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let (store, pool, host) =
+            enrolled_with_key(pool, key.raw_public_key().unwrap().try_into().unwrap()).await;
+        let person = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO users (id, name, owner, recovery_hash, username, display_name) VALUES (?, 'p', 0, 'test', 'p', 'P')").bind(&person).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE remote_hosts SET owner_id=?")
+            .bind(&person)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let signed = |signed_at, unfinished| {
+            let mut request = Request {
+                host_id: host,
+                fingerprint: [1; 32],
+                signed_at,
+                signature: Vec::new(),
+                unfinished,
+            };
+            request.signature = Signer::new_without_digest(&key)
+                .unwrap()
+                .sign_oneshot_to_vec(&transcript(&request))
+                .unwrap();
+            request
+        };
+        // An ordinary statement cannot be turned into an unfinished one.
+        let mut forged = signed(150, false);
+        forged.unfinished = true;
+        assert!(matches!(
+            store.retire_from_installation(&forged, 150).await,
+            Err(EnrollmentError::Denied)
+        ));
+        // A join older than the window cannot claim that it never ran.
+        assert!(matches!(
+            store
+                .retire_from_installation(&signed(1001, true), 1001)
+                .await,
+            Err(EnrollmentError::Denied)
+        ));
+        assert!(store.admit(&[1; 32], 150).await.is_ok());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            store.retire_from_installation(&signed(150, true), 150),
+        )
+        .await
+        .expect("an unfinished join waits for no receipt")
+        .unwrap();
+        let row: (bool, bool, String) = sqlx::query_as(
+            "SELECT h.revoked_at IS NOT NULL, q.confirmed, r.host_cleanup FROM remote_hosts h \
+             JOIN remote_login_cleanup q ON q.host_id=h.id \
+             JOIN remote_host_removals r ON r.host_id=h.id WHERE h.id=?",
+        )
+        .bind(host.as_bytes().as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (true, true, "retained".to_owned()));
     }
 
     #[tokio::test]

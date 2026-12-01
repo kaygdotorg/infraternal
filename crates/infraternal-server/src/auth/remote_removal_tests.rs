@@ -886,6 +886,7 @@ async fn local_uninstall_retires_an_up_install_without_a_browser_remove() {
         fingerprint,
         signed_at: now,
         signature: Vec::new(),
+        unfinished: false,
     };
     request.signature = Signer::new_without_digest(&signing)
         .unwrap()

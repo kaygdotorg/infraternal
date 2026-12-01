@@ -72,6 +72,8 @@ const MAX_HANDOFF_BYTES: usize = 16 * 1024;
 /// The whole private input of a root helper that only checks the machine: it runs the
 /// privileged preflight and changes nothing (#714). No enrollment input starts like this.
 const INSTALL_CHECK_REQUEST: &[u8] = b"UPCHECK1";
+/// The root helper's result line for a machine without `nft` (#713).
+const MISSING_NFT_MARKER: &str = "UP_MISSING_NFT";
 #[cfg(any(target_os = "macos", test))]
 /// User-mode Mac refresh message shared with a Linux regression test.
 const MACOS_USER_REFRESH_MESSAGE: &str = "this Mac already runs infraternal in user mode with another build; updating its CLI, mesh helper, infraternal-desktop-helper, InfraternalCaptureHelper.app, and infraternal agent to this one.";
@@ -142,6 +144,18 @@ pub(crate) enum Failure {
     NoSystemd,
     /// Local installation conflicts are distinct from a remote approval refusal.
     InstallConflict,
+    /// The mesh firewall's `nft` program is not installed; carries how to name its package.
+    #[cfg_attr(
+        not(all(
+            target_os = "linux",
+            any(feature = "plugin-mesh", feature = "plugin-server")
+        )),
+        allow(
+            dead_code,
+            reason = "only a Linux install with the host firewall runs nft"
+        )
+    )]
+    MissingNft(Distribution),
     /// `infraternal up` already joined this machine and its service is running.
     #[cfg_attr(
         target_os = "macos",
@@ -173,7 +187,8 @@ impl Failure {
             | Self::Failed
             | Self::LocalState
             | Self::SudoUnavailable
-            | Self::NoSystemd => CommandState::Failed,
+            | Self::NoSystemd
+            | Self::MissingNft(_) => CommandState::Failed,
         }
     }
 
@@ -189,7 +204,9 @@ impl Failure {
             | Self::InstallConflict
             | Self::AlreadyJoined
             | Self::HostFirewall => Exit::NotAllowed,
-            Self::Unsupported | Self::SudoUnavailable | Self::NoSystemd => Exit::NotFound,
+            Self::Unsupported | Self::SudoUnavailable | Self::NoSystemd | Self::MissingNft(_) => {
+                Exit::NotFound
+            }
             Self::Unreachable => Exit::Unreachable,
             Self::Partial => Exit::Partial,
             Self::Throttled | Self::Runtime | Self::Failed | Self::LocalState => Exit::Failed,
@@ -206,9 +223,7 @@ impl Failure {
             Self::Refused(reason) => reason.plain_message(),
             Self::Expired => "The machine join code expired before approval.",
             Self::Unreachable => "Could not reach the server over HTTPS.",
-            Self::Partial => {
-                "The machine joined, but service setup or private-key cleanup did not finish."
-            }
+            Self::Partial => "Service setup or private-key cleanup did not finish.",
             Self::Unsupported => "This server does not support machine join.",
             Self::Throttled => "The server is limiting machine join requests.",
             Self::Runtime => "Could not start the machine join.",
@@ -223,12 +238,15 @@ impl Failure {
                 "sudo did not authorize the system service installation. Check your privileges, then rerun infraternal up."
             }
             Self::UntrustedTool => {
-                "sudo or systemctl can be changed by a user other than root. Give it and its directories back to root, then rerun infraternal up."
+                "sudo, systemctl or nft can be changed by a user other than root. Give it and its directories back to root, then rerun infraternal up."
             }
             Self::InstallConflict => {
                 "The local installation was refused. Resolve the conflict reported above before retrying infraternal up."
             }
             Self::AlreadyJoined => "This machine already joined a server with infraternal up.",
+            Self::MissingNft(_) => {
+                "The system service needs nft (nftables), and it is not installed."
+            }
             Self::HostFirewall => {
                 "The host firewall settings are invalid. Check each --host-firewall-allow rule (INTERFACE,SOURCE,PROTOCOL,PORT), then rerun infraternal up."
             }
@@ -258,9 +276,10 @@ impl Failure {
                 "Couldn't reach the server over HTTPS.",
                 "Check the address and open it in your browser before retrying.",
             ),
+            // An unfinished install is rolled back, so never name a command it removed (#713).
             Self::Partial => (
-                "The machine joined, but setup stopped before it finished.",
-                "Run infraternal status to see what started before you retry.",
+                "Setup stopped before it finished.",
+                "Fix the problem shown above, then run infraternal up again.",
             ),
             Self::Unsupported => (
                 self.message(),
@@ -290,6 +309,10 @@ impl Failure {
             Self::InstallConflict => (
                 "Can't install infraternal with this machine's current setup.",
                 "Resolve the conflict shown above, then run infraternal up again.",
+            ),
+            Self::MissingNft(distribution) => (
+                "This machine does not have nft (nftables), which the mesh firewall needs. Nothing was installed.",
+                distribution.nft_hint(),
             ),
             Self::AlreadyJoined => (
                 "This machine already joined a server. Nothing was changed.",
@@ -323,6 +346,121 @@ impl Failure {
             7 => Some(Self::HostFirewall),
             _ => None,
         }
+    }
+}
+
+/// The Linux family of this machine, only to name the command that installs a missing tool.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "only Linux installs name a package command")
+)]
+pub(crate) enum Distribution {
+    /// Debian, Ubuntu and their derivatives.
+    Debian,
+    /// Fedora, RHEL and their derivatives.
+    Fedora,
+    /// Arch and its derivatives.
+    Arch,
+    /// openSUSE and SUSE.
+    Suse,
+    /// Anything else: no command is guessed.
+    Other,
+}
+
+impl Distribution {
+    /// Read the family from `os-release` text: its `ID` first, then each `ID_LIKE` word.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only Linux installs name a package command")
+    )]
+    fn from_os_release(text: &str) -> Self {
+        let value = |key: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(key))
+                .map(|value| value.trim().trim_matches(['"', '\'']))
+                .unwrap_or_default()
+        };
+        std::iter::once(value("ID="))
+            .chain(value("ID_LIKE=").split_ascii_whitespace())
+            .find_map(|id| match id {
+                "debian" | "ubuntu" => Some(Self::Debian),
+                "fedora" | "rhel" | "centos" => Some(Self::Fedora),
+                "arch" => Some(Self::Arch),
+                "suse" | "opensuse" => Some(Self::Suse),
+                _ => None,
+            })
+            .unwrap_or(Self::Other)
+    }
+
+    /// This machine's family; an unreadable `os-release` guesses nothing.
+    fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            fs::read_to_string("/etc/os-release")
+                .map_or(Self::Other, |text| Self::from_os_release(&text))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::Other
+        }
+    }
+
+    /// The next step for a machine without `nft`.
+    const fn nft_hint(self) -> &'static str {
+        match self {
+            Self::Debian => "Run sudo apt-get install nftables, then run infraternal up again.",
+            Self::Fedora => "Run sudo dnf install nftables, then run infraternal up again.",
+            Self::Arch => "Run sudo pacman -S nftables, then run infraternal up again.",
+            Self::Suse => "Run sudo zypper install nftables, then run infraternal up again.",
+            Self::Other => {
+                "Install the nftables package with this machine's package manager, then run infraternal up again."
+            }
+        }
+    }
+}
+
+/// Check, before an approval is asked, for every program the system install runs besides
+/// `sudo` and `systemctl`, which their callers resolve (#713).
+///
+/// The Linux input firewall needs `nft`, and a minimal cloud image often lacks it. The root
+/// helper repeats this check before it enrolls.
+#[cfg(target_os = "linux")]
+#[cfg_attr(
+    not(any(feature = "plugin-mesh", feature = "plugin-server")),
+    allow(
+        clippy::unnecessary_wraps,
+        reason = "one signature for builds with and without the host firewall"
+    )
+)]
+fn require_system_tools() -> Result<(), Failure> {
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "plugin-mesh", feature = "plugin-server")
+    ))]
+    require_nft(host_firewall::nft_candidates(), Path::new("/nix/store"), 0)?;
+    Ok(())
+}
+
+/// Find a trusted `nft` among `candidates`.
+///
+/// An ordinary account cannot look inside root's own Nix profile. Such an unreadable
+/// candidate counts only on a host with a Nix store, where it can hold `nft`; the root
+/// helper then decides.
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "plugin-mesh", feature = "plugin-server")
+))]
+fn require_nft(candidates: &[&str], nix_store: &Path, owner: u32) -> Result<(), Failure> {
+    let (hidden, visible): (Vec<&str>, Vec<&str>) =
+        candidates.iter().copied().partition(|candidate| {
+            matches!(fs::metadata(candidate), Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+        });
+    match trusted_program(&visible, owner) {
+        Ok(_) => Ok(()),
+        Err(ToolError::Missing) if !hidden.is_empty() && nix_store.is_dir() => Ok(()),
+        Err(ToolError::Missing) => Err(Failure::MissingNft(Distribution::current())),
+        Err(ToolError::Untrusted) => Err(Failure::UntrustedTool),
     }
 }
 
@@ -529,6 +667,8 @@ pub(crate) async fn run(
     }
     #[cfg(target_os = "linux")]
     let systemctl = trusted_tool(&SYSTEMCTL_CANDIDATES, Failure::NoSystemd)?;
+    #[cfg(target_os = "linux")]
+    require_system_tools()?;
     install_preflight()?;
     // The preflight above cannot read root's install journal. Settle an earlier install
     // now, so a joined machine never costs the owner a passkey approval (#714).
@@ -732,6 +872,9 @@ pub(crate) fn run_helper(server_input: &str, _json_output: bool) -> ExitCode {
     if result == Err(Failure::InstallConflict) {
         println!("UP_PREFLIGHT_REFUSED");
     }
+    if matches!(result, Err(Failure::MissingNft(_))) {
+        println!("{MISSING_NFT_MARKER}");
+    }
     if let Err(Failure::Refused(reason)) = result {
         println!("UP_REASON={}", reason.as_str());
     }
@@ -787,6 +930,9 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
     #[cfg(target_os = "linux")]
     let systemctl =
         trusted_tool(&SYSTEMCTL_CANDIDATES, Failure::NoSystemd).map_err(|_| Failure::Failed)?;
+    // Authoritative for tools the ordinary account could not see (#713).
+    #[cfg(target_os = "linux")]
+    require_system_tools()?;
     let mut invitation = ApprovedInvitation(
         serde_json::from_slice(&handoff.invitation)
             .map_err(|_| Failure::Refused(JoinRefusalReason::HandoffInvalid))?,
@@ -797,7 +943,6 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
     if crate::remote::key_digest_from_pkcs8(&handoff.key_pkcs8).ok() != Some(handoff.key_digest) {
         return Err(Failure::Refused(JoinRefusalReason::HandoffInvalid));
     }
-    #[cfg(target_os = "macos")]
     let host = invitation.0.host_id;
     invitation.wipe();
     #[cfg(target_os = "linux")]
@@ -860,17 +1005,28 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
             joined
                 .map_err(|_| Failure::Failed)?
                 .map_err(|error| map_remote_failure(&error))?;
-            cancelled.check().map_err(|_| Failure::Failed)?;
+            // From here the server lists this machine, so a failure removes that record
+            // while the installer still holds the key that may ask for it (#713).
+            let finished: Result<(), Failure> = async {
+                cancelled.check().map_err(|_| Failure::Failed)?;
+                #[cfg(target_os = "linux")]
+                let activation = copied
+                    .map_err(io::Error::other)
+                    .and_then(|image| install.activate_copied(image?));
+                #[cfg(target_os = "macos")]
+                let activation =
+                    env::current_exe().and_then(|image| install.activate(&image, host));
+                activation.map_err(|error| {
+                    eprintln!("{error}");
+                    Failure::Partial
+                })
+            }
+            .await;
             #[cfg(target_os = "linux")]
-            let activation = copied
-                .map_err(io::Error::other)
-                .and_then(|image| install.activate_copied(image?));
-            #[cfg(target_os = "macos")]
-            let activation = env::current_exe().and_then(|image| install.activate(&image, host));
-            activation.map_err(|error| {
-                eprintln!("{error}");
-                Failure::Partial
-            })
+            if finished.is_err() {
+                forget_unfinished_join(host).await;
+            }
+            finished
         }
         .await;
         (result, cancelled.received())
@@ -891,6 +1047,7 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
     result
 }
 
+/// The server origin given to `up`: HTTPS only, with nothing after the host and port.
 fn server_url(input: &str) -> Result<Url, Failure> {
     let server = Url::parse(input).map_err(|_| Failure::InvalidServer)?;
     if server.scheme() != "https"
@@ -904,6 +1061,20 @@ fn server_url(input: &str) -> Result<Url, Failure> {
         return Err(Failure::InvalidServer);
     }
     Ok(server)
+}
+
+/// Remove the server's record of a join whose service never started, and say which
+/// of the two happened (#713).
+#[cfg(target_os = "linux")]
+async fn forget_unfinished_join(host: uuid::Uuid) {
+    let host = host.simple().to_string();
+    if crate::remote::retire_unfinished_install(Path::new(SERVICE_DATA), &host).await {
+        eprintln!("Removed this machine from the server.");
+    } else {
+        eprintln!(
+            "The server may still list this machine. In the web app, open the command palette and choose Forget for it, or Remove host first if it shows offline."
+        );
+    }
 }
 
 /// The kernel's host name, the one fact the owner reads on the approval page.
@@ -1448,6 +1619,12 @@ async fn run_sudo_helper(
     {
         return Err(Failure::InstallConflict);
     }
+    if output
+        .split(|byte| *byte == b'\n')
+        .any(|line| line == MISSING_NFT_MARKER.as_bytes())
+    {
+        return Err(Failure::MissingNft(Distribution::current()));
+    }
     let installation_started = output
         .split(|byte| *byte == b'\n')
         .any(|line| line == b"UP_STAGE=installation");
@@ -1809,6 +1986,8 @@ mod tests {
         );
     }
 
+    /// The caller runs exactly one trusted `sudo`, with this binary's hidden helper and
+    /// the server.
     #[test]
     fn one_sudo_command_runs_the_hidden_system_enrollment_helper() {
         let Ok(command) = sudo_command(
@@ -1838,6 +2017,74 @@ mod tests {
                 std::ffi::OsStr::new("https://mesh.example.org"),
             ]
         );
+    }
+
+    /// #713: a machine without `nft` is refused before approval, with the command that
+    /// installs it. Root's unreadable Nix profile counts only where a Nix store exists.
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    #[test]
+    fn a_missing_nft_is_named_before_approval() {
+        let temporary = TemporaryDirectory::new();
+        fs::set_permissions(&temporary.0, fs::Permissions::from_mode(0o700)).unwrap();
+        let store = temporary.0.join("nix/store");
+        let hidden = temporary.0.join("root");
+        fs::create_dir(&hidden).unwrap();
+        let tool = temporary.0.join("sbin/nft");
+        let hidden_tool = hidden.join("nft");
+        let candidates = [tool.to_str().unwrap(), hidden_tool.to_str().unwrap()];
+        let check = || super::require_nft(&candidates, &store, me());
+        assert!(matches!(check(), Err(Failure::MissingNft(_))));
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads everything, so the unreadable case exists only for other accounts.
+        if me() != 0 {
+            assert!(
+                matches!(check(), Err(Failure::MissingNft(_))),
+                "no Nix store"
+            );
+            fs::create_dir_all(&store).unwrap();
+            assert_eq!(check(), Ok(()), "root's Nix profile may hold it");
+            fs::remove_dir_all(temporary.0.join("nix")).unwrap();
+        }
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(temporary.0.join("sbin")).unwrap();
+        fs::set_permissions(temporary.0.join("sbin"), fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write(&tool, "#!/bin/sh\n", 0o755);
+        assert_eq!(check(), Ok(()));
+    }
+
+    /// #713: the package command follows the distribution, and no failed install advises a
+    /// command that its own rollback removed.
+    #[test]
+    fn install_failures_name_a_next_step_that_still_exists() {
+        use super::Distribution;
+        for (release, command) in [
+            (
+                "ID=debian\nVERSION_ID=\"12\"\n",
+                "sudo apt-get install nftables",
+            ),
+            (
+                "ID=ubuntu\nID_LIKE=debian\n",
+                "sudo apt-get install nftables",
+            ),
+            (
+                "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n",
+                "sudo dnf install nftables",
+            ),
+            ("ID=endeavouros\nID_LIKE=arch\n", "sudo pacman -S nftables"),
+            (
+                "ID=\"opensuse-leap\"\nID_LIKE=\"suse opensuse\"\n",
+                "sudo zypper install nftables",
+            ),
+            ("ID=gentoo\n", "package manager"),
+        ] {
+            let (message, next) =
+                Failure::MissingNft(Distribution::from_os_release(release)).text();
+            assert!(message.contains("nft"), "{message}");
+            assert!(next.contains(command), "{release}: {next}");
+        }
+        let (message, next) = Failure::Partial.text();
+        assert!(!next.contains("infraternal status"), "{next}");
+        assert!(!message.contains("joined"), "{message}");
     }
 
     /// The test account, which stands in for root as the trusted owner.
