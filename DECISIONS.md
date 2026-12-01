@@ -5558,3 +5558,15 @@ access (#341 B19).
      - **Reason:** undo needs the previous release, and keeping 3 gives
        margin. Without retention, prod accumulated 28 releases at about
        100 MB each.
+
+415. **Credential proxy slice 1 is HTTP only, CLI-first, backed by a
+     KeePass vault on a separate proxy node, with app-only grants (owner,
+     2026-12-01, #609; follows D23, D148, D410):**
+     - **Scope and order.** Slice 1 supports HTTP only and is tested from
+       the CLI first ("test it with the CLI, the GUI has a long way to go").
+     - **Key storage.** Proxy keys come from a small KeePass vault on the
+       proxy node. The AI agent uses keys through the proxy and never reads
+       them.
+     - **Node separation.** The AI agent's own machine may never hold the
+       proxy role.
+     - **Grants.** Grants come from the app only (D410, no exception).
