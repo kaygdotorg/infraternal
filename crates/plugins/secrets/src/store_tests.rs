@@ -201,3 +201,31 @@ fn restore_counts_unconfirmed_vaults() {
         .expect("restore");
     assert_eq!((again.unchanged_vaults, again.unconfirmed_vaults), (1, 0));
 }
+
+/// A retried stream commit reports an unconfirmed file until a flush succeeds.
+#[test]
+fn a_retried_stream_commit_reports_unconfirmed_until_flushed() {
+    let node = Fixture::new();
+    let bytes = serde_json::to_vec(&node.envelope(1)).expect("serialize");
+    let stream_commit = || {
+        let mut stream = VaultWriteStream::open(
+            &node.store,
+            &node.grant(1),
+            &node.vault_id,
+            0,
+            "req-1",
+            bytes.len(),
+            NOW,
+        )
+        .expect("open");
+        stream.write_frame(&bytes, NOW).expect("frame");
+        stream.finish(NOW).expect("the file is in place")
+    };
+    node.fail_flushes_of(&[node.store.root_dir()]);
+    assert!(!stream_commit().durable);
+    let retry = stream_commit();
+    assert!(retry.idempotent_retry && !retry.durable);
+    node.fail_flushes_of(&[]);
+    let confirmed = stream_commit();
+    assert!(confirmed.idempotent_retry && confirmed.durable);
+}

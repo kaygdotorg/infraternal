@@ -558,3 +558,83 @@ fn a_save_after_removing_a_file_succeeds() {
     node.save(&mut db, 0).unwrap();
     assert_eq!(node.stored(1).num_attachments(), 1);
 }
+
+/// A save the node refuses as stale drops nothing, even when the vault needs trimming.
+#[test]
+fn a_stale_save_keeps_all_history() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    node.save(&mut db, 0).unwrap();
+    keep_one_version(&mut db);
+    let id = login(&mut db, "trimmed");
+    edit(&mut db, id, EditableField::Notes, "one");
+    edit(&mut db, id, EditableField::Notes, "two");
+    assert!(node.save(&mut db, 0).is_err(), "generation 0 is stale");
+    assert_eq!(history_len(&db.entry(id).unwrap()), 2);
+}
+
+/// The version at position 0 stays even when another version is later and the
+/// item is over its limit.
+#[test]
+fn position_zero_stays_when_it_is_not_the_latest() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    keep_one_version(&mut db);
+    let id = login(&mut db, "skewed");
+    {
+        let mut entry = db.entry_mut(id).unwrap();
+        let mut first = entry.clone();
+        first.set_unprotected("Notes", "position-0");
+        first.times.last_modification = Some(Times::epoch());
+        let mut second = entry.clone();
+        second.set_unprotected("Notes", "later");
+        second.times.last_modification = Some(Times::epoch().replace_year(2025).unwrap());
+        let mut history = History::default();
+        history.add_entry(second);
+        history.add_entry(first);
+        entry.history = Some(history);
+    }
+    node.save(&mut db, 0).unwrap();
+    let stored = node.stored(1);
+    let entry = stored.entry(id).unwrap();
+    let kept: Vec<_> = entry
+        .history
+        .as_ref()
+        .unwrap()
+        .get_entries()
+        .iter()
+        .map(|version| version.get("Notes").unwrap_or_default())
+        .collect();
+    assert_eq!(kept, ["position-0", "later"]);
+}
+
+/// While the owner keeps the full-vault choice off, a vault whose current items
+/// and protected versions do not fit is refused, and nothing is dropped.
+#[test]
+fn a_full_vault_is_refused() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    node.save(&mut db, 0).unwrap();
+    // Versions saved earlier (no edit since): the choice, if on, would drop them.
+    let ids: Vec<_> = (0..150)
+        .map(|index| {
+            let id = login(&mut db, &format!("full{index}"));
+            let mut entry = db.entry_mut(id).unwrap();
+            let mut version = entry.clone();
+            version.set_unprotected("Notes", "n".repeat(60 * 1024));
+            let mut history = History::default();
+            history.add_entry(version);
+            entry.history = Some(history);
+            entry.set_unprotected("Notes", "m".repeat(60 * 1024));
+            id
+        })
+        .collect();
+    assert!(matches!(
+        node.save(&mut db, 1),
+        Err(KdbxError::SaveWouldNotOpen)
+    ));
+    assert!(
+        ids.iter()
+            .all(|&id| history_len(&db.entry(id).unwrap()) == 1)
+    );
+}
