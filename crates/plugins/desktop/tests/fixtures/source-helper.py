@@ -178,6 +178,12 @@ try:
         elif kind == 8:
             send(68, {"released": True})
         elif kind == 10:
+            gate_path = os.path.join(companion, "release-ack.sock")
+            if body["active"] is False and os.path.exists(gate_path):
+                # A test can observe the release and hold its reply until it probes a second lane.
+                with socket.socket(socket.AF_UNIX) as gate:
+                    gate.connect(gate_path)
+                    assert gate.recv(1) == b"\x01"
             send(68, {"state": "on", "control": body["active"]})
         elif kind == 9:
             # This is a routing fixture, not a hardware/quality measurement.

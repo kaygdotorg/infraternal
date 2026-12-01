@@ -23,13 +23,16 @@ use infraternal_protocol::{
 use serde_json::{Value, json};
 use std::{
     fs,
+    future::Future,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
+use tokio::io::AsyncWriteExt as _;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
 struct TargetParent {
@@ -475,6 +478,104 @@ async fn known_session_reconnect_keeps_capture_resize_sequence_and_input_clock_r
     assert!(pair.server.close_reason().is_none());
     fixture.bridge.set_enabled(false).await.unwrap();
     assert_eq!(fixture.bridge.status().active_work, 0);
+}
+
+/// A capture with no replacement relay retires at the grace deadline [D416].
+#[tokio::test]
+async fn abandoned_detached_capture_retires_at_the_grace_deadline() {
+    let fixture = Fixture::new();
+    fixture.bridge.set_enabled(true).await.unwrap();
+    let id = Uuid::from_u128(1);
+    fixture.bridge.prepare(id, start()).unwrap();
+    let pair = Pair::new().await;
+    let (requester, provider, opening) = pair.lanes(id, 42, Delivery::Reliable).await;
+    let serving = tokio::spawn(fixture.bridge.serve(&WIRE, opening, provider));
+    assert_eq!(next_video(requester.as_ref()).await.0, 1);
+    let events = fixture.events();
+    let pid = events.iter().find(|event| event["kind"] == 2).unwrap()["pid"]
+        .as_u64()
+        .unwrap();
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    requester.retire();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(())
+    );
+    assert_eq!(fixture.bridge.status().active_work, 1);
+    assert!(process.exists());
+
+    // Use the contract's duration independently of the production constant.
+    // Run the process cleanup on real time so EOF and exit can use OS scheduling.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(15)).await;
+    tokio::time::resume();
+    let retired = tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.bridge.status().active_work != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let process_retired = !process.exists();
+    fixture.bridge.stop(id).await.unwrap();
+    assert!(
+        retired.is_ok(),
+        "capture still active after the grace deadline"
+    );
+    assert!(
+        process_retired,
+        "helper still running after the grace deadline"
+    );
+}
+
+/// Polls a new lane once. Refusal is synchronous, and a pending reply means the lane was admitted.
+async fn probe_attachment(
+    bridge: &SourceBridge,
+    pair: &Pair,
+    id: Uuid,
+    stream: u32,
+) -> Poll<Result<(), ()>> {
+    let (_requester, provider, opening) = pair.lanes(id, stream, Delivery::Reliable).await;
+    let mut serving = bridge.serve(&WIRE, opening, provider);
+    std::future::poll_fn(|cx| Poll::Ready(serving.as_mut().poll(cx))).await
+}
+
+/// A second lane must wait until the old lane's native input release is acknowledged [D416].
+#[tokio::test]
+async fn second_attach_is_refused_until_native_input_release_is_acknowledged() {
+    let fixture = Fixture::new();
+    let gate = tokio::net::UnixListener::bind(fixture.runtime.join("release-ack.sock")).unwrap();
+    fixture.bridge.set_enabled(true).await.unwrap();
+    let id = Uuid::from_u128(1);
+    fixture.bridge.prepare(id, start()).unwrap();
+    let pair = Pair::new().await;
+    let (requester, provider, opening) = pair.lanes(id, 42, Delivery::Reliable).await;
+    let serving = tokio::spawn(fixture.bridge.serve(&WIRE, opening, provider));
+    assert_eq!(next_video(requester.as_ref()).await.0, 1);
+    let while_active = probe_attachment(&fixture.bridge, &pair, id, 44).await;
+
+    requester.retire();
+    let (mut release, _) = tokio::time::timeout(Duration::from_secs(5), gate.accept())
+        .await
+        .expect("the helper must request release acknowledgement")
+        .unwrap();
+    let while_releasing = probe_attachment(&fixture.bridge, &pair, id, 46).await;
+    release.write_all(&[1]).await.unwrap();
+    assert_eq!(serving.await.unwrap(), Err(()));
+    fixture.bridge.stop(id).await.unwrap();
+
+    assert_eq!(
+        while_active,
+        Poll::Ready(Err(())),
+        "active lane was replaced"
+    );
+    assert_eq!(
+        while_releasing,
+        Poll::Ready(Err(())),
+        "lane was admitted before the native helper acknowledged input release"
+    );
 }
 
 #[tokio::test]

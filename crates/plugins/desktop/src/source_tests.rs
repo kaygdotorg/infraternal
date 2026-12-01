@@ -1,4 +1,4 @@
-//! Controls cleanup scheduling to prove a retired source generation cannot remove a freshly prepared UUID [D198,D232], #146.
+//! Exercises source admission and cleanup without starting a native helper [D198,D232], #146.
 #![allow(clippy::unwrap_used)]
 use super::*;
 use crate::protocol::{Size, Target};
@@ -16,6 +16,72 @@ fn start() -> Start {
             canvas_height: 600.0,
             backing_scale: 1.0,
         },
+    }
+}
+
+/// An unused lane lets the test detect admission before any helper can start.
+struct UnusedLane;
+
+impl WireLane for UnusedLane {
+    fn stream_id(&self) -> u32 {
+        1
+    }
+
+    fn receive(&self) -> Operation<'_, Result<Bytes, ()>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn send<'a>(&'a self, _: &'a [u8]) -> Operation<'a, Result<(), ()>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn retire(&self) {}
+}
+
+/// A known session only accepts a lane while both the bridge and the record allow it.
+#[tokio::test]
+async fn attach_refuses_each_closed_admission_gate() {
+    type CloseGate = fn(&mut State, Uuid);
+    let cases: [(&str, CloseGate); 5] = [
+        ("disabled", |state, _| state.enabled = false),
+        ("no desktop capability", |state, _| {
+            state.native_caps = Some(0)
+        }),
+        ("stopping", |state, id| {
+            state.prepared.get_mut(&id).unwrap().stopping = true;
+        }),
+        ("window gone", |state, id| {
+            state.prepared[&id]
+                .metadata
+                .latch_gone(EndReason::WindowClosed);
+        }),
+        ("console changed", |state, id| {
+            state.prepared[&id].metadata.console_changed();
+        }),
+    ];
+    for (name, close_gate) in cases {
+        let bridge = SourceBridge::new("missing-runtime".into(), "missing-helper".into(), 2);
+        bridge.set_enabled(true).await.unwrap();
+        let id = Uuid::from_u128(1);
+        bridge.prepare(id, start()).unwrap();
+        close_gate(&mut bridge.0.state.lock().unwrap(), id);
+        let mut opening = Vec::new();
+        infraternal_protocol::encode_frame_into(
+            &Frame::Desktop(Message::Attach {
+                session_id: id.as_bytes(),
+                delivery: Delivery::Reliable,
+            }),
+            &mut opening,
+        )
+        .unwrap();
+        let mut serving = bridge.serve(&WIRE, opening.into(), Arc::new(UnusedLane));
+        let result = std::future::poll_fn(|cx| Poll::Ready(serving.as_mut().poll(cx))).await;
+        assert_eq!(result, Poll::Ready(Err(())), "{name} admitted a lane");
+        assert!(
+            bridge.0.state.lock().unwrap().prepared[&id]
+                .worker
+                .is_none()
+        );
     }
 }
 
