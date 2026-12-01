@@ -22,7 +22,7 @@ Words used here:
 | 2026-10-11, [D235](../../DECISIONS.md) | For mesh SSH, the infraternal agent holds the person's key and signs. The program on that machine does not receive the key. |
 | 2026-11-03, [D333](../../DECISIONS.md) | One passkey tap approves a key with its scopes and lifetime. Later actions need no tap. Creating or widening a key needs a tap each time. |
 | 2026-11-29, #609 ([access grill](https://git.kayg.org/kayg/infraternal/src/commit/51530ba58ec5057bfdd2adebd5689dd7e91f4a0d/docs/design/secrets-access-grill-v5.md)) | Secrets is a plugin. Vault files live on nodes marked **Secrets**. The server and storage nodes are not trusted with contents. An extra vault password is asked once per app session, and the account still opens with the passkey. Wipe after wrong passwords is off by default (limit 10). First slice includes one CLI job with its own vault. |
-| 2026-11-29/30, [D404/D405](../../DECISIONS.md) | One encrypted KDBX file and one random key per vault, using our `keepass-rs` fork. |
+| 2026-11-29/30, [D405](../../DECISIONS.md) and [D404](https://git.kayg.org/kayg/infraternal/src/commit/51530ba58ec5057bfdd2adebd5689dd7e91f4a0d/DECISIONS.md) (D404 is not on `dev` yet) | One encrypted KDBX file and one random key per vault, using our `keepass-rs` fork. |
 | 2026-12-01, #609 ([UI answers](https://git.kayg.org/kayg/infraternal/src/commit/51530ba58ec5057bfdd2adebd5689dd7e91f4a0d/docs/design/secrets-ui-grill.md)) | The login passkey unlocks vaults by default. A per-vault password is a later slice. Phone and CLI get separate grills. |
 
 **On `dev` (`8dd4da2ed`).** The [Secrets core](../../crates/plugins/secrets)
