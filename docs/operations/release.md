@@ -410,9 +410,9 @@ account id) in its environment. It cannot read the signer rollback token, the
 1Password token or the issue tracker's key. The tested bundle is read only
 inside it, and verification after publication requires the bundle to be the one
 that passed the test check. Without this sandbox the runner publishes nothing.
-The sandbox shares the host's network, which publication needs, so its script can
-reach services on the control host's own addresses; it holds no credential for
-them. No process of the runner can write a core file.
+Its network is its own: the internet and a resolver, but no route to the control
+host's loopback or to any private address, so none to the host's own services.
+The script has no capability. No process of the runner can write a core file.
 
 **Stopping.** HOLD, HALT and the blocked list are read when a run starts and
 again right before the test switch and right before publication.
