@@ -5710,6 +5710,9 @@ access (#341 B19).
      - **Log summary.** The log summary (D260) moves to a logs node; without
        one, the coordinator's machine has that role (owner, 2026-12-01,
        agreed).
+     - **Command and role names.** The command name stays `infraternal server`
+       (owner, 2026-12-01: "let's keep using the name server"); "coordinator"
+       is the role name in docs.
 
 417. **Design foundations for the new app shell (owner, 2026-12-01, #691;
      amends D372):** owner replied "agreed" to all 8 recommendations in
