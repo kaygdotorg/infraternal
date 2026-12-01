@@ -59,6 +59,8 @@ const MAX_QR_TEXT_BYTES: usize = MAX_ORIGIN_BYTES + 160;
 /// What follows the origin in a QR code. The values come after `#`, which a
 /// browser does not send to the server.
 const QR_PATH: &str = "/unlock#";
+/// Domain of the digest a passkey tap is bound to.
+const APPROVAL_DIGEST_DOMAIN: &[u8] = b"infraternal/secrets/qr/v1/approval\0";
 /// Domain of the hash of the new device's public key.
 const NEW_DEVICE_KEY_DOMAIN: &[u8] = b"infraternal/secrets/qr/v1/new-device-key\0";
 
@@ -180,6 +182,24 @@ impl QrApproval {
         decode_public_key(&self.public_key)?;
         decode_fixed_b64::<WRAP_NONCE_BYTES>(&self.nonce, "nonce")?;
         decode_fixed_b64::<WRAP_CIPHERTEXT_BYTES>(&self.ciphertext, "ciphertext").map(drop)
+    }
+
+    /// A digest of exactly this approval, which the phone's passkey tap is bound
+    /// to: base64url of SHA-256 over the domain and the four fields, each ended by
+    /// `|`. No valid field holds that character.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        let mut hash = Sha256::new().chain_update(APPROVAL_DIGEST_DOMAIN);
+        for field in [
+            &self.request_id,
+            &self.public_key,
+            &self.nonce,
+            &self.ciphertext,
+        ] {
+            hash.update(field.as_bytes());
+            hash.update(b"|");
+        }
+        B64.encode(hash.finalize())
     }
 }
 
@@ -973,5 +993,13 @@ mod tests {
         assert_eq!(B64.encode(&ciphertext), text("ciphertext"));
         let opened = seal.decrypt(nonce, &ciphertext).unwrap();
         assert_eq!(opened.as_bytes(), account_key.as_bytes());
+
+        let approval = QrApproval {
+            request_id: text("request_id").to_owned(),
+            public_key: text("approver_public_key").to_owned(),
+            nonce: text("nonce").to_owned(),
+            ciphertext: text("ciphertext").to_owned(),
+        };
+        assert_eq!(approval.digest(), text("approval_digest"));
     }
 }

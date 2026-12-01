@@ -163,6 +163,7 @@ The server takes accounts, devices, addresses and times from its own session and
 - `info = "infraternal/secrets/qr/v1|<purpose>|<account_id>|<request_id>|<device_id>|<approver_device_id>"`
 - `key = HKDF-SHA256(ikm = shared_secret || qr_secret, salt = SHA256(new_device_key || approver_key), info)`, where `shared_secret` is the P-256 ECDH result of the two one-time keys.
 - `ciphertext = AES-256-GCM(key, nonce, account_key, aad = "<info>|<expires_at>")`.
+- The **approval digest**, which the passkey proof is bound to, is base64url of `SHA256("infraternal/secrets/qr/v1/approval\0" || request_id || "|" || public_key || "|" || nonce || "|" || ciphertext || "|")` over the `QrApproval` fields as written.
 
 **Rules.**
 
@@ -173,7 +174,7 @@ The server takes accounts, devices, addresses and times from its own session and
    Sealing checks again that the request is of the phone's own account and not the phone's own.
 5. The opened account key is held in memory only. A lock or a restart locks Secrets again.
 
-**Server rules** (the relay that applies them is not built yet).
+**Server rules** (the relay's table of requests is in `unlock/relay.rs`; its routes and the passkey proof follow).
 
 1. Take the account and both devices from the authenticated sessions, never from a message.
 2. Keep a request in memory only and drop it when it ends, 60 s after it started.

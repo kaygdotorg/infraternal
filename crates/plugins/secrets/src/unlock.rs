@@ -26,6 +26,8 @@
 
 /// Unlocking a signed-in device by scanning its QR code with an unlocked one.
 pub mod qr;
+/// The server's table of open QR unlock requests.
+pub mod relay;
 
 use crate::envelope::{
     VaultEnvelope, VaultId, VaultKey, account_key_binding, verify_and_open_vault_envelope,
