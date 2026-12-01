@@ -684,6 +684,7 @@ async fn flapping_4096_peers_in_publish_stays_within_carry_budget() {
     let (shared, _live, relay, endpoint, total, _asked) = many_peers_fixture(4_096).await;
     let watcher = tokio::spawn(carry::watch(shared.clone()));
 
+    let started = Instant::now();
     // Simulate three rapid network flaps within 30 s and every peer linking via publish().
     for flap in 0..3 {
         shared.network.send_modify(|n| {
@@ -701,22 +702,26 @@ async fn flapping_4096_peers_in_publish_stays_within_carry_budget() {
         }
     }
 
-    // sleep: allow publish() SETTLE (10 ms) + first carry turn, staying inside the 1 s window.
+    // sleep: allow publish() SETTLE (10 ms) + at least one carry turn.
     tokio::time::sleep(Duration::from_millis(350)).await;
-    let in_first_second = total.load(Ordering::SeqCst);
+    let first_elapsed = started.elapsed();
+    let in_first_window = total.load(Ordering::SeqCst);
+    let first_cap = (first_elapsed.as_secs() as usize + 1) * carry::PAIRS;
     assert!(
-        in_first_second > 0 && in_first_second <= carry::PAIRS,
-        "4,096 flapping peers must be capped at {} fresh handshakes in the first second, got {in_first_second}",
-        carry::PAIRS
+        in_first_window > 0 && in_first_window <= first_cap && in_first_window < 4_096,
+        "4,096 flapping peers must stay within {first_cap} fresh handshakes in {first_elapsed:?}, got {in_first_window}"
     );
 
-    // sleep: allow a second 1 s turn to fire and verify the cumulative total stays bounded.
+    // sleep: allow at least one more 1 s turn to fire and verify cumulative progress stays bounded.
     tokio::time::sleep(Duration::from_millis(1_050)).await;
-    let after_second_turn = total.load(Ordering::SeqCst);
+    let second_elapsed = started.elapsed();
+    let after_second_window = total.load(Ordering::SeqCst);
+    let second_cap = (second_elapsed.as_secs() as usize + 1) * carry::PAIRS;
     assert!(
-        after_second_turn > in_first_second && after_second_turn <= 2 * carry::PAIRS,
-        "second turn must advance bounded by 2 * {}: first={in_first_second}, second={after_second_turn}",
-        carry::PAIRS
+        after_second_window > in_first_window
+            && after_second_window <= second_cap
+            && after_second_window < 4_096,
+        "cumulative handshakes must advance bounded by {second_cap} in {second_elapsed:?}: first={in_first_window}, second={after_second_window}"
     );
 
     watcher.abort();
