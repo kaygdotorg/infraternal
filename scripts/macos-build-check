@@ -79,6 +79,10 @@ portable=(
 for crate in "${portable[@]}"; do
     cargo test --locked -p "$crate"
 done
+# Direct-path recovery tests run on macOS too so Apple socket and engine rules are
+# covered here (#580, Slice D).
+cargo test --locked -p infraternal-mesh-node --features engine,relay,test-support --lib -- \
+    candidate_return_tests direct_probe::tests pair_path::tests
 # The SSH plugin's integration tests drive the Linux installer and its
 # runtime guard; its library tests (including the unreaped child-exit check)
 # are portable.

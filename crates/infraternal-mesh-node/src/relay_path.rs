@@ -4253,3 +4253,8 @@ mod mobile_retry_tests {
         paths.shutdown(false).await;
     }
 }
+
+/// Two restarted ends of a saved pair, and what moves them back to the direct path.
+#[cfg(all(test, feature = "test-support", feature = "engine"))]
+#[path = "relay_path_direct_tests.rs"]
+mod candidate_return_tests;

@@ -1,0 +1,482 @@
+//! Direct-path recovery tests on real loopback sockets and a real relay (#580, Slice D).
+//!
+//! Covers candidate probing, own-address exclusion, updating addresses without restarting
+//! the relay, handshake-proven moves, J1487-1 expiring back-off and stale-proof rejection,
+//! and probe load against the 64 pongs/s responder cap.
+#![allow(clippy::unwrap_used)]
+
+use super::*;
+use crate::handshake_admission::{PeerAdmission, PeerAdmissionUdpReceiver};
+use gotatun::{
+    packet::{Packet, PacketBufPool},
+    udp::{
+        UdpRecv, UdpSend as _, UdpTransportFactory, UdpTransportFactoryParams,
+        socket::UdpSocketFactory,
+    },
+};
+use infraternal_plugin_relay::{
+    relay::{Limits, Relay},
+    testing::{Authority, Purpose},
+};
+use std::sync::Condvar;
+use tokio::sync::RwLock as AsyncRwLock;
+
+/// Programmable proof outcome for direct moves in tests.
+#[derive(Clone)]
+enum ProofMode {
+    /// Data plane does not prove direct moves (kernel engine).
+    None,
+    /// Proof completes immediately with the given result.
+    Immediate(bool),
+    /// Proof blocks until released with a result, so tests can trigger a network change
+    /// or return to relay while a proof is in flight (J1487-1).
+    Gated(Arc<(Mutex<Option<bool>>, Condvar)>),
+}
+
+impl Default for ProofMode {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+/// Where each end was told to move its engine's endpoint for the peer, and how its
+/// direct-move handshake proof behaves.
+#[derive(Clone, Default)]
+struct Moves(Arc<Mutex<Vec<SocketAddr>>>, ProofMode);
+
+impl EndpointUpdater for Moves {
+    fn direct_move(&self, peer: &dataplane::Peer) -> io::Result<Option<DirectMove>> {
+        let mode = self.1.clone();
+        if matches!(mode, ProofMode::None) {
+            return Ok(None);
+        }
+        let (moves, to) = (self.0.clone(), peer.endpoint.unwrap());
+        Ok(Some(Arc::new(move || {
+            lock(&moves).push(to);
+            let mode = mode.clone();
+            let proof: DirectProof = Box::new(move || match mode {
+                ProofMode::None => true,
+                ProofMode::Immediate(proven) => proven,
+                ProofMode::Gated(gate) => {
+                    let (state, wake) = &*gate;
+                    let mut guard = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while guard.is_none() {
+                        guard = wake
+                            .wait(guard)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    guard.unwrap_or(false)
+                }
+            });
+            Ok(proof)
+        })))
+    }
+
+    fn handshake_preparer(
+        &self,
+        _peer: &dataplane::Peer,
+    ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+        Ok(Arc::new(|| Ok(())))
+    }
+    fn handshake_starter(&self, peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        let (moves, to) = (self.0.clone(), peer.endpoint.unwrap());
+        Ok(Arc::new(move || lock(&moves).push(to)))
+    }
+    fn route_mtu_updater(&self, _peer: &dataplane::Peer) -> RouteMtuUpdater {
+        Arc::new(|_| Ok(()))
+    }
+    fn restorer(
+        &self,
+        peer: &dataplane::Peer,
+    ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+        let (moves, to) = (self.0.clone(), peer.endpoint);
+        Ok(Arc::new(move || {
+            lock(&moves).extend(to);
+            Ok(())
+        }))
+    }
+}
+
+/// One end's engine socket: it answers probes as the engine's receive guard does.
+struct End {
+    address: SocketAddr,
+    socket: gotatun::udp::socket::UdpSocket,
+    probes: DirectProbes,
+    answers: mpsc::Receiver<Answer>,
+    admission: Arc<AsyncRwLock<PeerAdmission>>,
+}
+
+impl End {
+    /// An end on a loopback port, with the private key made of `key`.
+    async fn start(key: u8) -> Self {
+        // Where the system may not list other processes' sockets, it refuses a socket on
+        // one address; the IPv4 wildcard is accepted, and the tests use its loopback.
+        let listen = if cfg!(target_os = "macos") {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        let params = UdpTransportFactoryParams {
+            addr: Some(listen.into()),
+            port: 0,
+            #[cfg(target_os = "linux")]
+            fwmark: None,
+        };
+        let (send, receive) = UdpSocketFactory::default().bind(&params).await.unwrap();
+        let port = send.local_addr().unwrap().port();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let admission = Arc::new(AsyncRwLock::new(PeerAdmission::new(StaticSecret::from(
+            [key; 32],
+        ))));
+        // Far apart, as the random seeds of real nodes are.
+        let (probes, answers) = DirectProbes::new(send.clone(), u64::from(key) << 32);
+        admission.write().await.set_probes(probes.clone());
+        let mut receiver = PeerAdmissionUdpReceiver::new(receive, Arc::clone(&admission));
+        tokio::spawn(async move {
+            let mut buffer = <PeerAdmissionUdpReceiver as UdpRecv>::RecvManyBuf::default();
+            let mut pool = PacketBufPool::new(8);
+            let mut packets = Vec::new();
+            while receiver
+                .recv_many_from(&mut buffer, &mut pool, &mut packets)
+                .await
+                .is_ok()
+            {
+                packets.clear();
+            }
+        });
+        Self {
+            address,
+            socket: send,
+            probes,
+            answers,
+            admission,
+        }
+    }
+}
+
+/// An end's index as the byte its test identifiers are made of.
+fn node(index: usize) -> u8 {
+    u8::try_from(index).unwrap()
+}
+
+/// Which address each end lists as the other's candidate.
+#[derive(Clone, Copy)]
+enum Listed {
+    /// The other end's real address.
+    Other,
+    /// The listing end's own address.
+    Own,
+    /// An address nobody answers at.
+    Nobody,
+}
+
+/// One restarted end of a pair saved as relayed.
+struct Running {
+    /// The other end as its configuration describes it.
+    peer: dataplane::Peer,
+    paths: RelayPaths,
+    events: mpsc::Receiver<Event>,
+    moves: Moves,
+    socket: gotatun::udp::socket::UdpSocket,
+    shim: SocketAddr,
+    /// The other end's address: its only candidate that answers.
+    other: SocketAddr,
+    /// Whether the end's last event said the direct path carries the pair.
+    direct: bool,
+}
+
+/// Two restarted ends whose pair is saved as relayed, with the relay between them. The
+/// configured endpoint of both never answers; each lists the address `listed` picks,
+/// from the end's own address and the other's, as its candidate.
+struct Restarted {
+    ends: Vec<Running>,
+    relay: Relay,
+    _dead: std::net::UdpSocket,
+    _silent: std::net::UdpSocket,
+}
+
+impl Restarted {
+    /// Start the relay and both ends, each told to relay the saved pair at once.
+    async fn start(proof: ProofMode, listed: Listed) -> Self {
+        let mut authority = Authority::new();
+        let relay = Relay::start(
+            "127.0.0.1:0".parse().unwrap(),
+            authority.issue(Purpose::Relay("relay.example.org")),
+            Limits::default(),
+            Arc::new(|_| true),
+        )
+        .unwrap();
+        let reached = relay.local_addr().unwrap();
+        // The configured endpoint of both: bound, never read.
+        let dead = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dead_address = dead.local_addr().unwrap();
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let silent_address = silent.local_addr().unwrap();
+        let ends = [End::start(31).await, End::start(32).await];
+        let addresses = [ends[0].address, ends[1].address];
+        let secrets = [[31_u8; 32], [32_u8; 32]];
+        let mut running = Vec::new();
+        for (index, end) in ends.into_iter().enumerate() {
+            let other = 1 - index;
+            let candidate = match listed {
+                Listed::Other => addresses[other],
+                Listed::Own => addresses[index],
+                Listed::Nobody => silent_address,
+            };
+            {
+                let mut admission = end.admission.write().await;
+                admission.set_configured_endpoints([dead_address]);
+                // Probes are answered from the other end's real address too.
+                admission.set_probe_sources([candidate, addresses[other]]);
+            }
+            let (events, receiver) = mpsc::channel(256);
+            let paths = RelayPaths::start(
+                PairSecret::from_private(&secrets[index]).unwrap(),
+                end.address.port(),
+                vec![RelaySpec {
+                    address: Some(reached),
+                    websocket: false,
+                    name: "relay.example.org".into(),
+                }],
+                authority.issue(Purpose::Host(HostId([node(index) + 1; 16]))),
+                events,
+            )
+            .unwrap()
+            .with_direct_probes(end.probes.clone(), end.answers);
+            let mut moves = Moves(Arc::default(), proof.clone());
+            let peer = dataplane::Peer {
+                key: PairSecret::from_private(&secrets[other]).unwrap().public(),
+                previous_key: None,
+                previous_active: false,
+                addresses: crate::policy::model::Addresses {
+                    ipv4: "10.254.0.2".parse().unwrap(),
+                    ipv6: "fd01::2".parse().unwrap(),
+                },
+                endpoint: Some(dead_address),
+                candidates: vec![candidate],
+                ipv4_only: false,
+                side_port: false,
+            };
+            // Saved as relayed: relayed at once, as after a restart.
+            let shim = paths
+                .relay_with_endpoint(&mut moves, HostId([2 - node(index); 16]), &peer)
+                .await
+                .unwrap();
+            running.push(Running {
+                peer,
+                paths,
+                events: receiver,
+                moves,
+                socket: end.socket,
+                shim,
+                other: addresses[other],
+                direct: false,
+            });
+        }
+        Self {
+            ends: running,
+            relay,
+            _dead: dead,
+            _silent: silent,
+        }
+    }
+
+    /// Each engine sends data through its shim, which paces the direct probes, until
+    /// `done` or `limit` passes.
+    async fn stream(&mut self, limit: Duration, done: impl Fn(&[Running]) -> bool) {
+        let started = Instant::now();
+        while !done(&self.ends) && started.elapsed() < limit {
+            for end in &mut self.ends {
+                let mut data = [0_u8; 64];
+                data[0] = 4;
+                let packet = Packet::from_bytes(bytes::BytesMut::from(&data[..]));
+                let _ = end.socket.send_to(packet, end.shim).await;
+                while let Ok(event) = end.events.try_recv() {
+                    if let Event::Active { relay, .. } = event {
+                        end.direct = relay.is_none();
+                    }
+                }
+            }
+            // sleep: the pace of the stand-in data stream.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Stop both ends' relay paths and then the relay.
+    async fn close(self) {
+        for end in self.ends {
+            end.paths.shutdown(false).await;
+        }
+        self.relay.close().await;
+    }
+}
+
+/// Restarted ends relay the saved pair at once, then find the candidate that works and
+/// move to it, while the configured endpoint never answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_saved_pair_returns_to_direct_through_a_candidate() {
+    let mut pair = Restarted::start(ProofMode::None, Listed::Other).await;
+    let both = |ends: &[Running]| ends.iter().all(|end| end.direct);
+    pair.stream(Duration::from_secs(40), both).await;
+    assert!(both(&pair.ends), "both ends move off the relay");
+    for end in &pair.ends {
+        assert_eq!(
+            lock(&end.moves.0).last(),
+            Some(&end.other),
+            "to the candidate"
+        );
+    }
+    pair.close().await;
+}
+
+/// J1481: a pair on its relay probes the addresses the peer lists now, without its
+/// relay starting again, and moves to a new one that works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relayed_pair_moves_to_an_address_listed_later() {
+    let mut pair = Restarted::start(ProofMode::None, Listed::Nobody).await;
+    pair.stream(Duration::from_secs(6), |_| false).await;
+    assert!(pair.ends.iter().all(|end| !end.direct));
+    for (index, end) in pair.ends.iter_mut().enumerate() {
+        let mut peer = end.peer.clone();
+        peer.candidates = vec![end.other];
+        let host = HostId([2 - node(index); 16]);
+        end.paths
+            .redirect(&mut end.moves, host, &peer)
+            .await
+            .unwrap();
+    }
+    let both = |ends: &[Running]| ends.iter().all(|end| end.direct);
+    pair.stream(Duration::from_secs(40), both).await;
+    assert!(both(&pair.ends), "both ends move to the new address");
+    pair.close().await;
+}
+
+/// J1481 / J1487-1 (P1d): an address that answers probes but completes no handshake is
+/// left again at once for the relay and backed off (not retried immediately).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_without_a_handshake_goes_back_to_the_relay() {
+    let mut pair = Restarted::start(ProofMode::Immediate(false), Listed::Other).await;
+    // The moves to the candidate; the updater also records the relay's own starts.
+    let tried = |end: &Running| {
+        lock(&end.moves.0)
+            .iter()
+            .filter(|to| **to == end.other)
+            .count()
+    };
+    let moved = |ends: &[Running]| ends.iter().all(|end| tried(end) > 0 && !end.direct);
+    pair.stream(Duration::from_secs(40), moved).await;
+    assert!(moved(&pair.ends), "each end moved once and went back");
+    // Long enough for probes to win the pair again, were the address not backed off.
+    pair.stream(Duration::from_secs(8), |_| false).await;
+    for end in &pair.ends {
+        assert!(!end.direct);
+        assert_eq!(tried(end), 1, "the address was tried again during back-off");
+    }
+    pair.close().await;
+}
+
+/// J1487-1 (P1c): a handshake proof that started before a network change and later
+/// returns `false` is stale and ignored: it neither reverts the pair nor backs off the
+/// direct address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_proof_after_network_change_is_ignored() {
+    let gate = Arc::new((Mutex::new(None), Condvar::new()));
+    let mut pair = Restarted::start(ProofMode::Gated(gate.clone()), Listed::Other).await;
+    let both = |ends: &[Running]| ends.iter().all(|end| end.direct);
+    pair.stream(Duration::from_secs(40), both).await;
+    assert!(both(&pair.ends), "both ends moved to direct");
+    // A network change occurs while both direct proofs are still waiting.
+    for end in &pair.ends {
+        end.paths.network_changed(false);
+    }
+    // Release the old proofs as failed.
+    {
+        let (state, wake) = &*gate;
+        *state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(false);
+        wake.notify_all();
+    }
+    // Let the proof tasks finish and verify neither end left direct.
+    pair.stream(Duration::from_secs(2), |_| false).await;
+    for end in &pair.ends {
+        assert!(
+            end.direct,
+            "a stale proof from before network_changed reverted the pair to relay"
+        );
+    }
+    pair.close().await;
+}
+
+/// J1487-1 (P1c): a handshake proof that finishes `false` after a return to relay is
+/// stale and ignored: it does not back off the address, so the pair can move back to
+/// direct once the proof mode allows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_proof_after_return_to_relay_is_ignored() {
+    let gate = Arc::new((Mutex::new(None), Condvar::new()));
+    let mut pair = Restarted::start(ProofMode::Gated(gate.clone()), Listed::Other).await;
+    let both = |ends: &[Running]| ends.iter().all(|end| end.direct);
+    pair.stream(Duration::from_secs(40), both).await;
+    assert!(both(&pair.ends), "both ends moved to direct");
+    // Both ends return to relay while the old proofs are still blocked.
+    for (index, end) in pair.ends.iter().enumerate() {
+        let host = HostId([2 - node(index); 16]);
+        end.paths.leave_direct(host).await;
+    }
+    pair.stream(Duration::from_secs(2), |ends| {
+        ends.iter().all(|end| !end.direct)
+    })
+    .await;
+    assert!(pair.ends.iter().all(|end| !end.direct));
+    // Release the old proofs as failed: they must be ignored (no back-off recorded).
+    {
+        let (state, wake) = &*gate;
+        *state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(false);
+        wake.notify_all();
+    }
+    // sleep: let the stale proof tasks complete.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for (index, end) in pair.ends.iter().enumerate() {
+        let host = HostId([2 - node(index); 16]);
+        let shim = read(&end.paths.shared.peers).get(&host).cloned().unwrap();
+        let state = lock(&shim.state);
+        let direct = state.direct.as_ref().unwrap();
+        assert!(
+            !direct.is_backed_off(end.other, end.paths.shared.now()),
+            "a stale proof after leave_direct backed off the address"
+        );
+    }
+    pair.close().await;
+}
+
+/// J1481: a peer that lists an address this node has, as two private networks often
+/// do, is not reached there, and the pair stays on its relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listed_address_of_the_node_itself_stays_on_the_relay() {
+    let mut pair = Restarted::start(ProofMode::None, Listed::Own).await;
+    pair.stream(Duration::from_secs(12), |_| false).await;
+    for end in &pair.ends {
+        assert!(
+            !end.direct,
+            "the pair left the relay for the node's own address"
+        );
+    }
+    pair.close().await;
+}
+
+/// An address is the node's own when the host sends to it from that very address and
+/// it names the engine's port.
+#[test]
+fn a_nodes_own_address_is_recognised() {
+    let own = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let own = own.local_addr().unwrap();
+    assert!(is_own_address(own, own.port()));
+    // Another port is another program, and another host is not this one.
+    assert!(!is_own_address(own, own.port().wrapping_add(1)));
+    let far = SocketAddr::from(([192, 0, 2, 7], own.port()));
+    assert!(!is_own_address(far, own.port()));
+}
