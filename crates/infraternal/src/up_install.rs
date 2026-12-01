@@ -6,8 +6,8 @@
 #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
 use super::host_firewall_systemd_unit;
 use super::{
-    HOST_FIREWALL_SERVICE, PATH_BINARY, SERVICE_BINARY, SERVICE_DATA, SERVICE_NAME,
-    check_directory, hash_stream, run_systemctl, systemd_unit,
+    HOST_FIREWALL_SERVICE, PATH_BINARY, SERVICE_BINARY, SERVICE_NAME, check_directory, hash_stream,
+    run_systemctl, systemd_unit,
 };
 #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
 use infraternal_plugin_mesh::host_firewall::{self, Policy};
@@ -64,52 +64,16 @@ pub(super) struct Accepted {
     owner: u32,
 }
 
-/// What an ordinary account can see of an earlier `up` install, before it asks for approval.
+/// Whether the install journal holds records, which any account can see from its size.
 ///
-/// The install journal is private to root, so the ordinary-user [`preflight`] cannot tell a
-/// finished install from an unfinished one. These public facts decide whether the person may
-/// go on to the passkey approval (#714).
-#[derive(Debug, Eq, PartialEq)]
-pub(super) enum EarlierInstall {
-    /// No journal with records: nothing was installed here, or it was removed or rolled back.
-    Nothing,
-    /// Records, the `up` service unit and a running service: this machine has joined.
-    Joined,
-    /// Records without a running service: stopped, retired or unfinished. Only root can tell.
-    Unclear,
-}
-
-/// Classify an earlier install from what any account may read: the journal's size, the public
-/// unit file and the service manager's state. It only ever causes a refusal or a root check,
-/// never a write, so none of these facts needs an ownership proof.
-pub(super) fn earlier_install(root: &Path, systemctl: &Path) -> io::Result<EarlierInstall> {
-    match existing(&root.join(journal::NAME))? {
-        Some(metadata) if metadata.is_file() && metadata.len() > 0 => {}
-        _ => return Ok(EarlierInstall::Nothing),
-    }
-    let unit = root.join("etc/systemd/system").join(SERVICE_NAME);
-    let ours = fs::read_to_string(unit).is_ok_and(|text| {
-        let start = format!("ExecStart={SERVICE_BINARY} agent run --data {SERVICE_DATA}");
-        text.lines().any(|line| line == start)
-    });
-    // `is-active` exits non-zero for a stopped unit and still prints its state.
-    let running = ours
-        && std::process::Command::new(systemctl)
-            .args(["is-active", SERVICE_NAME])
-            .env_clear()
-            .env("PATH", super::HELPER_PATH)
-            .output()
-            .is_ok_and(|output| {
-                matches!(
-                    String::from_utf8_lossy(&output.stdout).trim(),
-                    "active" | "activating" | "reloading"
-                )
-            });
-    Ok(if running {
-        EarlierInstall::Joined
-    } else {
-        EarlierInstall::Unclear
-    })
+/// The records are private to root, so an ordinary account cannot tell a finished install
+/// from one that was cut off before its commit, even with the service running. Both go to
+/// the privileged preflight before anything asks for an approval (#714): it refuses a
+/// finished install and lets `up` recover an unfinished one. An empty or absent journal
+/// means nothing is installed.
+pub(super) fn has_install_records(root: &Path) -> io::Result<bool> {
+    Ok(existing(&root.join(journal::NAME))?
+        .is_some_and(|metadata| metadata.is_file() && metadata.len() > 0))
 }
 
 /// Check every installation destination and its ancestry before the first write.
@@ -1499,45 +1463,37 @@ mod tests {
         assert!(left.is_empty(), "staging files left behind: {left:?}");
     }
 
-    /// #714: a joined, running machine is known without root, before any approval. A stopped
-    /// or unfinished install is left to the root check, and a rolled-back one is nothing.
+    /// #714: finished and unfinished installs both have records, so root decides for each;
+    /// a running service proves nothing, because the commit comes after it starts. An
+    /// install stopped abruptly before its commit passes the root preflight and recovers.
     #[test]
-    fn an_ordinary_account_recognises_a_joined_machine_before_approval() {
-        use super::{EarlierInstall, earlier_install};
-        let fixture = crate::restart_binary::fixture::Directory::new();
-        let root = &fixture.0;
-        let manager = root.join("systemctl");
-        let state = root.join("state");
-        crate::test_executable::write(
-            &manager,
-            format!("#!/bin/sh\ncat '{}'\n", state.display()),
-            0o700,
+    fn an_install_stopped_before_its_commit_is_left_to_the_root_check() {
+        let fixture = super::j218_review::Fixture::new();
+        let owner = nix::unistd::geteuid().as_raw();
+        let records = || super::has_install_records(&fixture.0).unwrap();
+        assert!(!records(), "a fresh host");
+        fs::write(fixture.0.join(".infraternal-up.journal"), "").unwrap();
+        assert!(!records(), "a rolled-back install");
+        // The installer creates its own private journal.
+        fs::remove_file(fixture.0.join(".infraternal-up.journal")).unwrap();
+        let manager = fixture.0.join("systemctl");
+        crate::test_executable::write(&manager, "#!/bin/sh\n", 0o700);
+        let source = fixture.0.join("test-binary");
+        fs::write(&source, b"fixture executable").unwrap();
+        // The service never answers "active", so the installer never commits.
+        let mut install = Install::begin(&fixture.0, owner, &manager).unwrap();
+        let image = install.stage_image(&source).unwrap().copy().unwrap();
+        install.activate_copied_in(image, None).unwrap_err();
+        // An abrupt stop: no rollback and no commit; only the journal lock goes away.
+        install.committed = true;
+        drop(install);
+        assert!(
+            !super::journal::inspect(&fixture.0, owner)
+                .unwrap()
+                .committed
         );
-        fs::write(&state, "active\n").unwrap();
-        let journal = root.join(".infraternal-up.journal");
-        let seen = || earlier_install(root, &manager).unwrap();
-        assert_eq!(seen(), EarlierInstall::Nothing, "a fresh host");
-        fs::write(&journal, "").unwrap();
-        assert_eq!(seen(), EarlierInstall::Nothing, "a rolled-back install");
-        fs::write(&journal, "records\n").unwrap();
-        assert_eq!(seen(), EarlierInstall::Unclear, "records without a unit");
-        let units = root.join("etc/systemd/system");
-        fs::create_dir_all(&units).unwrap();
-        fs::write(units.join(SERVICE_NAME), systemd_unit()).unwrap();
-        assert_eq!(seen(), EarlierInstall::Joined);
-        fs::write(&state, "inactive\n").unwrap();
-        assert_eq!(
-            seen(),
-            EarlierInstall::Unclear,
-            "a stopped or retired service"
-        );
-        fs::write(&state, "active\n").unwrap();
-        fs::write(
-            units.join(SERVICE_NAME),
-            "[Service]\nExecStart=/opt/other\n",
-        )
-        .unwrap();
-        assert_eq!(seen(), EarlierInstall::Unclear, "another unit of that name");
+        assert!(records(), "an unfinished install is checked by root");
+        super::preflight(&fixture.0, owner).unwrap();
     }
 
     /// #713: a service that does not start is reported with the unit's result and log, not

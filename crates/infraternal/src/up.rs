@@ -160,12 +160,6 @@ pub(crate) enum Failure {
         )
     )]
     MissingNft(Distribution),
-    /// `infraternal up` already joined this machine and its service is running.
-    #[cfg_attr(
-        target_os = "macos",
-        expect(dead_code, reason = "a Mac refreshes its existing install instead")
-    )]
-    AlreadyJoined,
     /// The host firewall rules given to `up`, or the SSH session, could not be read.
     HostFirewall,
 }
@@ -182,8 +176,7 @@ impl Failure {
             | Self::HostFirewall
             | Self::SudoDenied
             | Self::UntrustedTool
-            | Self::InstallConflict
-            | Self::AlreadyJoined => CommandState::Refused,
+            | Self::InstallConflict => CommandState::Refused,
             Self::Unreachable => CommandState::Unknown,
             Self::Partial
             | Self::Throttled
@@ -206,7 +199,6 @@ impl Failure {
             | Self::SudoDenied
             | Self::UntrustedTool
             | Self::InstallConflict
-            | Self::AlreadyJoined
             | Self::HostFirewall => Exit::NotAllowed,
             Self::Unsupported | Self::SudoUnavailable | Self::NoSystemd | Self::MissingNft(_) => {
                 Exit::NotFound
@@ -247,7 +239,6 @@ impl Failure {
             Self::InstallConflict => {
                 "The local installation was refused. Resolve the conflict reported above before retrying infraternal up."
             }
-            Self::AlreadyJoined => "This machine already joined a server with infraternal up.",
             Self::MissingNft(_) => {
                 "The system service needs nft (nftables), and it is not installed."
             }
@@ -317,10 +308,6 @@ impl Failure {
             Self::MissingNft(distribution) => (
                 "This machine does not have nft (nftables), which the mesh firewall needs. Nothing was installed.",
                 distribution.nft_hint(),
-            ),
-            Self::AlreadyJoined => (
-                "This machine already joined a server. Nothing was changed.",
-                "To check it, run infraternal status. To join again, run infraternal uninstall --system, then run infraternal up.",
             ),
             Self::HostFirewall => (
                 "The firewall settings are invalid.",
@@ -670,27 +657,21 @@ pub(crate) async fn run(
         }
     }
     #[cfg(target_os = "linux")]
-    let systemctl = trusted_tool(&SYSTEMCTL_CANDIDATES, Failure::NoSystemd)?;
+    trusted_tool(&SYSTEMCTL_CANDIDATES, Failure::NoSystemd)?;
     #[cfg(target_os = "linux")]
     require_system_tools()?;
     install_preflight()?;
     // The preflight above cannot read root's install journal. Settle an earlier install
     // now, so a joined machine never costs the owner a passkey approval (#714).
     #[cfg(target_os = "linux")]
-    if !nix::unistd::Uid::effective().is_root() {
-        match install::earlier_install(Path::new("/"), &systemctl)
-            .map_err(|_| Failure::LocalState)?
-        {
-            install::EarlierInstall::Nothing => {}
-            install::EarlierInstall::Joined => return Err(Failure::AlreadyJoined),
-            install::EarlierInstall::Unclear => {
-                eprintln!(
-                    "An earlier infraternal install is on this machine. Administrator access is needed to check it before you approve anything."
-                );
-                let check = sudo_command(&executable, &origin, json_output)?;
-                run_sudo_helper(check, INSTALL_CHECK_REQUEST, cancelled).await?;
-            }
-        }
+    if !nix::unistd::Uid::effective().is_root()
+        && install::has_install_records(Path::new("/")).map_err(|_| Failure::LocalState)?
+    {
+        eprintln!(
+            "An earlier infraternal install is on this machine. Administrator access is needed to check it before you approve anything."
+        );
+        let check = sudo_command(&executable, &origin, json_output)?;
+        run_sudo_helper(check, INSTALL_CHECK_REQUEST, cancelled).await?;
     }
     let hostname = local_hostname();
     let host_id = uuid::Uuid::new_v4();
