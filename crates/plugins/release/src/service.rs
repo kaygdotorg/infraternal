@@ -371,16 +371,52 @@ impl ReleaseService {
     ) -> Result<Value, &'static str> {
         // No caller, nobody to admit. The local operator is a host like every other caller.
         let host = host.ok_or("not permitted")?;
+        let target = self.named_target(definition.id, input).await;
         authority::dispatch(
             host,
             ActionCall {
                 action: definition,
-                target: named_version(input),
+                target,
                 grant: &Owner,
             },
             |admission| self.run_update(definition.id, input, admission),
         )
         .await
+    }
+
+    /// What an update call acts on, for the audit and the log, known before anything happens: the
+    /// release named or found waiting, the version a roll back restores, or the new settings. A
+    /// check without a version names the channel until it finds a release. Only well-formed
+    /// versions, channel names and the settings' own values; never other caller text.
+    async fn named_target(&self, action: &str, input: &[u8]) -> Option<String> {
+        if action == UPDATE_SETTINGS.id {
+            return named_settings(input);
+        }
+        if action == UPDATE_ROLLBACK.id {
+            return self.applier.rollback_plan().map(|plan| plan.to);
+        }
+        if action == UPDATE_CANCEL.id {
+            return self.saved_release("hold");
+        }
+        if action == UPDATE_APPLY.id {
+            return named_version(input).or_else(|| self.saved_release("staged"));
+        }
+        if action == UPDATE_CHECK.id {
+            return match named_version(input) {
+                Some(version) => Some(version),
+                None => settings(&self.pool).await.ok().map(|(_, channel)| channel),
+            };
+        }
+        None
+    }
+
+    /// The well-formed release version the update state holds under `field`.
+    fn saved_release(&self, field: &str) -> Option<String> {
+        let state = self.lookup.update_status().ok()?;
+        state[field]
+            .as_str()
+            .filter(|version| infraternal_plugin_api::release_version::channel(version).is_some())
+            .map(str::to_owned)
     }
 
     /// The effect of one admitted update action.
@@ -448,6 +484,9 @@ impl ReleaseService {
             Outcome::Held(v) => ("held", Some(v), None),
             Outcome::Refused(r) => ("refused", None, Some(r)),
         };
+        if let Some(version) = &version {
+            admission.name_target(version.clone());
+        }
         Ok(
             json!({"outcome":name,"version":version,"reason":reason,"state":self.update_status().await?}),
         )
@@ -552,6 +591,22 @@ fn named_version(input: &[u8]) -> Option<String> {
         .ok()?
         .version
         .filter(|version| infraternal_plugin_api::release_version::channel(version).is_some())
+}
+
+/// The values a settings input asks for, as `automatic=false,quiet_minutes=30`, for the audit.
+fn named_settings(input: &[u8]) -> Option<String> {
+    let QuietSet {
+        quiet_minutes,
+        automatic,
+    } = parse_quiet(input).ok()?;
+    let values: Vec<String> = [
+        automatic.map(|value| format!("automatic={value}")),
+        quiet_minutes.map(|value| format!("quiet_minutes={value}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!values.is_empty()).then(|| values.join(","))
 }
 
 /// Turn an applier's answer into the wire JSON.

@@ -31,7 +31,10 @@ use sqlx::SqlitePool;
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 use tower::ServiceExt;
@@ -115,9 +118,10 @@ impl ReleaseEngine for HeldEngine {
     }
 }
 
-/// An applier that records which release it was handed instead of switching the process.
+/// An applier that records which release it was handed instead of switching the process. Its
+/// second field makes a roll back fail.
 #[derive(Default)]
-struct Recorder(Mutex<Vec<String>>);
+struct Recorder(Mutex<Vec<String>>, AtomicBool);
 
 impl Recorder {
     /// Everything handed to the applier so far.
@@ -138,6 +142,9 @@ impl UpdateApplier for Recorder {
         })
     }
     fn rollback(&self) -> Operation<'_, Result<Started, &'static str>> {
+        if self.1.load(Ordering::Relaxed) {
+            return Box::pin(async { Err(ROLLBACK_FAULT) });
+        }
         self.0.lock().unwrap().push("rollback".into());
         Box::pin(async {
             Ok(Started {
@@ -802,6 +809,42 @@ impl Server {
     }
 }
 
+/// Why the fixture's roll back fails when a test asks it to.
+const ROLLBACK_FAULT: &str = "the roll back could not be prepared";
+
+/// Every update change says what it acted on, also when it fails: the release a cancel dropped, the
+/// release a check without a version found, the version a failed roll back would have restored and
+/// the new settings (J1494 N8).
+#[tokio::test]
+async fn every_update_change_records_its_target() {
+    let server = server().await;
+    let held = server.held("owner").await;
+    let go = |action: &'static str, input: Value| server.run("web", &held, action, input);
+    go("release.update.check", json!({})).await.unwrap();
+    go("release.update.check", json!({"version": OLDER}))
+        .await
+        .unwrap();
+    go("release.update.cancel", json!({})).await.unwrap();
+    server.channel.applied.1.store(true, Ordering::Relaxed);
+    assert_eq!(
+        go("release.update.rollback", json!({})).await.unwrap_err(),
+        ROLLBACK_FAULT
+    );
+    go("release.update.settings", json!({"quiet_minutes": 9}))
+        .await
+        .unwrap();
+    assert_eq!(
+        server.changes("web").await,
+        [
+            row("release.update.check", NEWER, "complete", ""),
+            row("release.update.check", OLDER, "complete", ""),
+            row("release.update.cancel", OLDER, "complete", ""),
+            row("release.update.rollback", OLDER, "failed", ROLLBACK_FAULT),
+            row("release.update.settings", "quiet_minutes=9", "complete", ""),
+        ]
+    );
+}
+
 /// The parts of an update state that a caller acts on.
 fn settled(state: &Value) -> Value {
     json!({
@@ -874,7 +917,12 @@ async fn the_update_actions_have_the_same_effect_on_all_five_surfaces() {
             server.changes(surface).await,
             [
                 row("release.update.check", OLDER, "complete", ""),
-                row("release.update.settings", "", "complete", ""),
+                row(
+                    "release.update.settings",
+                    "automatic=false,quiet_minutes=7",
+                    "complete",
+                    ""
+                ),
                 row(
                     "release.update.apply",
                     NEWER,
@@ -883,8 +931,13 @@ async fn the_update_actions_have_the_same_effect_on_all_five_surfaces() {
                 ),
                 row("release.update.apply", OLDER, "complete", ""),
                 row("release.update.rollback", OLDER, "complete", ""),
-                row("release.update.cancel", "", "complete", ""),
-                row("release.update.settings", "", "complete", ""),
+                row("release.update.cancel", OLDER, "complete", ""),
+                row(
+                    "release.update.settings",
+                    "automatic=true,quiet_minutes=5",
+                    "complete",
+                    ""
+                ),
             ],
             "{surface}"
         );

@@ -193,8 +193,9 @@ impl Grant for Owner {
 pub struct ActionCall<'a> {
     /// The declared action: its proof, key scope and audit id.
     pub action: ActionDef,
-    /// The target named by the input, for the audit. Only validated identifiers belong here; the
-    /// handler can replace it with the resolved one ([`Admission::name_target`]).
+    /// What the call acts on, for the audit and the log. Only validated identifiers and setting
+    /// values belong here; the handler can replace it with the resolved one
+    /// ([`Admission::name_target`]).
     pub target: Option<String>,
     /// What the caller must hold to be admitted at all. A handler that resolves a narrower target
     /// checks that target's grant again with [`Admission::check`].
