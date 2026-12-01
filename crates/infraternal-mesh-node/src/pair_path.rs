@@ -8,11 +8,7 @@
 
 use crate::direct_probe;
 use infraternal_mesh::path_choice::Samples;
-use std::{
-    collections::HashMap,
-    net::SocketAddr,
-    time::Duration,
-};
+use std::{collections::HashMap, net::SocketAddr, time::Duration};
 
 /// How long a direct-move handshake proof waits before declaring failure (#580, J1487-1).
 ///
@@ -175,7 +171,9 @@ impl PairDirectState {
     #[must_use]
     pub fn is_backed_off(&self, address: SocketAddr, now: Duration) -> bool {
         let key = direct_probe::canonical(address);
-        self.backoff.get(&key).is_some_and(|entry| now < entry.until)
+        self.backoff
+            .get(&key)
+            .is_some_and(|entry| now < entry.until)
     }
 
     /// Whether the path selector may consider `Path::Direct` at `now`: the endpoint must
