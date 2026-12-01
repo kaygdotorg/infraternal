@@ -5736,3 +5736,17 @@ access (#341 B19).
        only as an extra on lists.
      - **Desktop sidebar.** Three scroll blocks (Workspaces, sections, Inbox)
        when the window is at least about 560 px high; one scroll otherwise.
+
+418. **QR unlock, the first slice (owner, 2026-12-01, #609; follows D152, D153
+     and D405):**
+     - **Split.** Unlock a signed-in device now. QR sign-in comes later, as its
+       own auth job.
+     - **Location.** The confirmation shows the network address now. An offline
+       location database comes later; the candidates come to the owner as a
+       foundation choice.
+     - **Key.** Memory only. A restart locks Secrets again.
+     - **Browser.** The browser runs the Rust core compiled to WebAssembly
+       (owner: "wasm").
+     - **Approval.** A passkey tap on the phone for each approval.
+     - **Binding.** `wasm-bindgen` is accepted as the browser binding (owner,
+       2026-12-01).
