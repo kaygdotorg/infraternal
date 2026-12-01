@@ -1130,8 +1130,10 @@ access (#341 B19).
      node can be a mesh peer, a relay (D131) and/or a backup host (D147).
      - **Stages:** stage 1 joins nodes (the server and infraternal agents);
        stage 2 adds user devices as native clients, **macOS first, then
-       iOS**. A browser cannot be a mesh peer: it reaches mesh hosts
-       through infraternal (terminals, VNC). Mesh stays optional (N2).
+       iOS**. ~~A browser cannot be a mesh peer: it reaches mesh hosts
+       through infraternal (terminals, VNC).~~ *(Superseded 2026-12-01; see
+       the browser and extension peer amendment below.)* Mesh stays optional
+       (N2).
      - **Stage 1 platforms:** Linux only (D161 set), using **kernel
        WireGuard**. macOS and Windows nodes follow with a **userspace
        engine** chosen by the owner from measured candidates
@@ -1164,6 +1166,12 @@ access (#341 B19).
      kernel's. That gap is tracked work, not an accepted cost. A
      userspace engine lets mesh SSH and published services on the
      node's mesh address be answered in-process (#221 S4, #281).
+     **Browser and extension peers amended (owner, 2026-12-01, #580):** a
+     browser page and the Chromium/Firefox extension become real mesh peers
+     ("yes please"): our Rust engine runs as WebAssembly and sends its
+     encrypted packets over WebTransport or a WebSocket to a relay, since a
+     browser cannot send UDP. The WebAssembly peer in the browser is built
+     first; the extension follows.
 164. **Mesh membership and access:**
      - **Automatic join:** every infraternal agent joins the mesh.
      - **Deny by default:** a joined node reaches only the server until
