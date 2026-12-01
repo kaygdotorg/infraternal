@@ -16,8 +16,9 @@ if [[ "$(uname -s)" != Darwin ]]; then
 fi
 
 simulator_id="${INFRATERAL_SIMULATOR_ID:-38E1ABE6-A982-46DD-90E1-99231E5EF91C}"
-scratch_root="$HOME/.cache/codex-scratch/j1312"
-out="${1:-$scratch_root/xcframework}"
+scratch_root="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-ios.XXXXXX")"
+trap 'rm -rf -- "$scratch_root"' EXIT
+out="${1:-$(mktemp -d "$HOME/infraternal-ios-build.XXXXXX")}"
 mkdir -p "$scratch_root" "$out" "$out/generated/client" "$out/generated/tunnel"
 out="$(cd -- "$out" && pwd -P)"
 mkdir -p "$repo/ios/Generated/Client" "$repo/ios/Generated/Tunnel" "$repo/ios/Frameworks"
@@ -35,7 +36,6 @@ fi
 
 target_dir="$scratch_root/cargo-target"
 mkdir -p "$target_dir"
-trap 'rm -rf -- "$target_dir"' EXIT
 mac_sdk="$(xcrun --sdk macosx --show-sdk-path)"
 device_sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
 simulator_sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
@@ -51,15 +51,15 @@ nix_run() {
     # so ring uses Xcode's clang and the SDK selected for the current slice.
     "$nix_bin" develop "$ios_toolchain" -c bash -c '
         set -euo pipefail
-        scratch="$1"
-        target="$2"
-        shift 2
-        tmp="$(mktemp -d "$scratch/tmp.XXXXXX")"
+        target="$1"
+        shift
+        mkdir -p "$HOME/.t"
+        tmp="$(mktemp -d "$HOME/.t/XXXX")"
         chmod 700 "$tmp"
         trap '\''rm -rf -- "$tmp"'\'' EXIT
         export TMPDIR="$tmp" CARGO_TARGET_DIR="$target" CARGO_INCREMENTAL=0
         "$@"
-    ' build-xcframework-in-nix "$scratch_root" "$target_dir" "$@"
+    ' build-xcframework-in-nix "$target_dir" "$@"
 }
 
 common=(CC=/usr/bin/clang AR=/usr/bin/ar IPHONEOS_DEPLOYMENT_TARGET=26.0)
@@ -120,6 +120,11 @@ client_headers="$out/headers/client"
 tunnel_headers="$out/headers/tunnel"
 make_headers "$out/generated/client" "$client_headers" infraternal_client_ffiFFI
 make_headers "$out/generated/tunnel" "$tunnel_headers" infraternal_tunnel_ffiFFI
+cp "$repo/ios/Native/NativeTerminal.h" "$client_headers/"
+sed -i.bak '/^    export/i\
+    header "NativeTerminal.h"
+' "$client_headers/module.modulemap"
+rm "$client_headers/module.modulemap.bak"
 
 build_slice() {
     local target="$1" sdk="$2"
@@ -128,13 +133,18 @@ build_slice() {
         --target "$target" --package infraternal-client-ffi --lib -- --crate-type staticlib
     nix_run env "${common[@]}" "${linkers[@]}" "SDKROOT=$sdk" cargo rustc --locked --release \
         --target "$target" --package infraternal-tunnel-ffi --lib -- --crate-type staticlib
+    nix_run env "SDKROOT=$sdk" TARGET="$target" PROFILE=release INFRATERNAL_APPLE_TERMINAL_VT=1 \
+        "$repo/scripts/build-vt" "$target_dir/$target/terminal"
+    /usr/bin/libtool -static -o "$target_dir/$target/release/libinfraternal_console.a" \
+        "$target_dir/$target/release/libinfraternal_client_ffi.a" \
+        "$target_dir/$target/terminal/native/lib/libghostty-vt.a"
 }
 
 build_slice aarch64-apple-ios "$device_sdk"
 build_slice aarch64-apple-ios-sim "$simulator_sdk"
 
-client_device="$target_dir/aarch64-apple-ios/release/libinfraternal_client_ffi.a"
-client_sim="$target_dir/aarch64-apple-ios-sim/release/libinfraternal_client_ffi.a"
+client_device="$target_dir/aarch64-apple-ios/release/libinfraternal_console.a"
+client_sim="$target_dir/aarch64-apple-ios-sim/release/libinfraternal_console.a"
 tunnel_device="$target_dir/aarch64-apple-ios/release/libinfraternal_tunnel_ffi.a"
 tunnel_sim="$target_dir/aarch64-apple-ios-sim/release/libinfraternal_tunnel_ffi.a"
 

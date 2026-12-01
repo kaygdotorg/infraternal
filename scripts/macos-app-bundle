@@ -26,7 +26,30 @@ unset DEVELOPER_DIR TOOLCHAINS SDKROOT
 # Signing runs under a private umask; an installed app is readable by every account.
 umask 022
 # The oldest macOS the app runs on.
-minimum=14.0
+minimum=26.0
+
+# Link the same generated bindings as the phone app. Keep all generated files
+# in the caller's build target so signing starts from a complete app.
+target="${CARGO_TARGET_DIR:-$root/target}"
+[[ "$target" = /* ]] || target="$root/$target"
+console="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-console.XXXXXX")"
+trap 'rm -rf -- "$console"' EXIT
+sdk="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
+env SDKROOT="$sdk" MACOSX_DEPLOYMENT_TARGET="$minimum" CARGO_TARGET_DIR="$target" \
+    cargo build --locked --release -p infraternal-client-ffi --features bindgen
+ffi="$target/release"
+"$ffi/client-uniffi-bindgen" generate --library "$ffi/libinfraternal_client_ffi.dylib" \
+    --language swift --out-dir "$console"
+cp "$root/ios/Native/NativeTerminal.h" "$console/"
+cat >"$console/module.modulemap" <<'MODULE'
+module infraternal_client_ffiFFI {
+    header "infraternal_client_ffiFFI.h"
+    header "NativeTerminal.h"
+    export *
+}
+MODULE
+env SDKROOT="$sdk" CARGO_TARGET_DIR="$target" TARGET=aarch64-apple-darwin PROFILE=release \
+    INFRATERNAL_APPLE_TERMINAL_VT=1 "$root/scripts/build-vt" "$console/terminal"
 
 mkdir -p -- "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Contents/Resources"
 /usr/bin/ditto "$components/infraternal" "$bundle/Contents/Helpers/infraternal"
@@ -36,15 +59,17 @@ mkdir -p -- "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Content
 /usr/bin/xcrun --sdk macosx swiftc -O -whole-module-optimization -swift-version 5 -parse-as-library \
     -target "arm64-apple-macos$minimum" \
     -file-prefix-map "$root=/infraternal" \
-    -module-name Infraternal \
+    -module-name Infraternal -D INFRATERNAL_NATIVE_CONSOLE -I "$console" \
     -o "$bundle/Contents/MacOS/Infraternal" \
     "$root"/apps/macos/Core/*.swift "$root/ios/Shared/DeviceName.swift" \
-    "$root"/apps/macos/Shared/*.swift "$root"/apps/macos/App/*.swift
+    "$root"/apps/macos/Shared/*.swift "$root"/apps/macos/App/*.swift \
+    "$root/ios/Shared/NativeConsole.swift" "$root/ios/Shared/NativeTerminal.swift" \
+    "$console"/*.swift "$ffi/libinfraternal_client_ffi.a" "$console/terminal/native/lib/libghostty-vt.a"
 /usr/bin/strip -Sx "$bundle/Contents/MacOS/Infraternal"
 
 # The icon is the web app's dark app icon in the sizes macOS asks for.
 iconset="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-icon.XXXXXX")/AppIcon.iconset"
-trap 'rm -rf -- "$(dirname -- "$iconset")"' EXIT
+trap 'rm -rf -- "$console" "$(dirname -- "$iconset")"' EXIT
 mkdir "$iconset"
 for size in 16 32 128 256 512; do
     /usr/bin/sips -z "$size" "$size" "$root/apps/tracer/icons/dark-512.png" \
@@ -73,6 +98,8 @@ cat >"$bundle/Contents/Info.plist" <<PLIST
 	<key>InfraternalSourceCommit</key><string>${commit}</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
 	<key>LSMinimumSystemVersion</key><string>${minimum}</string>
+	<key>CFBundleURLTypes</key>
+	<array><dict><key>CFBundleURLSchemes</key><array><string>org.infraternal.auth</string></array></dict></array>
 	<key>NSHighResolutionCapable</key><true/>
 	<key>NSHumanReadableCopyright</key><string>AGPL-3.0-only</string>
 </dict>

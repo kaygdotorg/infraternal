@@ -6,6 +6,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A1000000000000000000001B /* NativeTerminal.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001B /* NativeTerminal.swift */; };
+		A1000000000000000000001A /* NativeConsole.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001A /* NativeConsole.swift */; };
 		A10000000000000000000001 /* InfraternalApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* InfraternalApp.swift */; };
 		A10000000000000000000002 /* ClientBindings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002 /* ClientBindings.swift */; };
 		A10000000000000000000003 /* PacketTunnelProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000003 /* PacketTunnelProvider.swift */; };
@@ -40,6 +42,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		A2000000000000000000001B /* NativeTerminal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeTerminal.swift; sourceTree = "<group>"; };
+		A2000000000000000000001A /* NativeConsole.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeConsole.swift; sourceTree = "<group>"; };
 		A20000000000000000000001 /* InfraternalApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InfraternalApp.swift; sourceTree = "<group>"; };
 		A20000000000000000000002 /* ClientBindings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClientBindings.swift; sourceTree = "<group>"; };
 		A20000000000000000000003 /* PacketTunnelProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketTunnelProvider.swift; sourceTree = "<group>"; };
@@ -81,7 +85,7 @@
 		A80000000000000000000005 /* Products */ = {isa = PBXGroup; children = (A2000000000000000000000C /* Infraternal.app */, A20000000000000000000007 /* InfraternalTunnel.appex */, ); name = Products; sourceTree = "<group>"; };
 		A80000000000000000000006 /* Generated client bindings */ = {isa = PBXGroup; children = (A20000000000000000000002 /* ClientBindings.swift */, ); path = ../Generated/Client; sourceTree = "<group>"; };
 		A80000000000000000000007 /* Generated tunnel bindings */ = {isa = PBXGroup; children = (A20000000000000000000004 /* TunnelBindings.swift */, ); path = ../Generated/Tunnel; sourceTree = "<group>"; };
-		A80000000000000000000008 /* Shared */ = {isa = PBXGroup; children = (A2000000000000000000000F /* TunnelEnd.swift */, A20000000000000000000012 /* TunnelStart.swift */, A20000000000000000000013 /* DeviceName.swift */, A20000000000000000000014 /* ApprovalWait.swift */, A20000000000000000000015 /* QRCode.swift */, A20000000000000000000017 /* DeviceStanding.swift */, A20000000000000000000018 /* MeshReport.swift */, A20000000000000000000019 /* ForgetDevice.swift */, ); path = Shared; sourceTree = "<group>"; };
+		A80000000000000000000008 /* Shared */ = {isa = PBXGroup; children = (A2000000000000000000000F /* TunnelEnd.swift */, A20000000000000000000012 /* TunnelStart.swift */, A20000000000000000000013 /* DeviceName.swift */, A20000000000000000000014 /* ApprovalWait.swift */, A20000000000000000000015 /* QRCode.swift */, A20000000000000000000017 /* DeviceStanding.swift */, A20000000000000000000018 /* MeshReport.swift */, A2000000000000000000001A /* NativeConsole.swift */, A2000000000000000000001B /* NativeTerminal.swift */, A20000000000000000000019 /* ForgetDevice.swift */, ); path = Shared; sourceTree = "<group>"; };
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -99,7 +103,7 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		AA000000000000000000001 /* App Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000001 /* InfraternalApp.swift in Sources */, A10000000000000000000002 /* ClientBindings.swift in Sources */, A1000000000000000000000B /* TunnelEnd.swift in Sources */, A1000000000000000000000E /* TunnelStart.swift in Sources */, A1000000000000000000000F /* DeviceName.swift in Sources */, A10000000000000000000010 /* ApprovalWait.swift in Sources */, A10000000000000000000011 /* QRCode.swift in Sources */, A10000000000000000000013 /* DeviceStanding.swift in Sources */, A10000000000000000000014 /* MeshReport.swift in Sources */, A10000000000000000000016 /* ForgetDevice.swift in Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
+		AA000000000000000000001 /* App Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A1000000000000000000001A /* NativeConsole.swift in Sources */, A10000000000000000000001 /* InfraternalApp.swift in Sources */, A10000000000000000000002 /* ClientBindings.swift in Sources */, A1000000000000000000000B /* TunnelEnd.swift in Sources */, A1000000000000000000000E /* TunnelStart.swift in Sources */, A1000000000000000000000F /* DeviceName.swift in Sources */, A10000000000000000000010 /* ApprovalWait.swift in Sources */, A10000000000000000000011 /* QRCode.swift in Sources */, A10000000000000000000013 /* DeviceStanding.swift in Sources */, A10000000000000000000014 /* MeshReport.swift in Sources */, A10000000000000000000016 /* ForgetDevice.swift in Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
 		AA000000000000000000002 /* Tunnel Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000003 /* PacketTunnelProvider.swift in Sources */, A10000000000000000000004 /* TunnelBindings.swift in Sources */, A10000000000000000000008 /* DeviceIdentity.swift in Sources */, A10000000000000000000009 /* TunnelRecovery.swift in Sources */, A1000000000000000000000A /* TunnelEnd.swift in Sources */, A10000000000000000000012 /* JoinStop.swift in Sources */, A1000000000000000000000C /* EnrolmentVault.swift in Sources */, A1000000000000000000000D /* KeychainStore.swift in Sources */, A10000000000000000000015 /* MeshReport.swift in Sources */, A10000000000000000000017 /* StartPlan.swift in Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 

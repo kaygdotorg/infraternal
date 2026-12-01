@@ -1,0 +1,518 @@
+/// Person sign-in and terminal transport shared by the Mac and iPhone apps.
+
+import AuthenticationServices
+import Security
+import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
+/// Stores the person credential in an app-only password item.
+private enum PersonKeychain {
+    /// Match the same item on read, update and delete.
+    private static var query: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "org.infraternal.person-session",
+            kSecAttrAccount as String: Bundle.main.bundleIdentifier ?? "infraternal",
+            kSecAttrSynchronizable as String: false
+        ]
+    }
+
+    /// Restore a saved session while keeping the secret out of preferences.
+    static func read() throws -> Data? {
+        var request = query
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data else { throw ConsoleFailure.keychain }
+        return data
+    }
+
+    /// Add the credential or atomically replace the previous value.
+    static func save(_ data: Data) throws {
+        let value = [kSecValueData as String: data]
+        let updated = SecItemUpdate(query as CFDictionary, value as CFDictionary)
+        if updated == errSecSuccess { return }
+        guard updated == errSecItemNotFound else { throw ConsoleFailure.keychain }
+        var item = query
+        item[kSecValueData as String] = data
+        #if os(iOS)
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        #endif
+        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw ConsoleFailure.keychain }
+    }
+
+    /// Remove the credential after the server confirms revocation.
+    static func remove() throws {
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw ConsoleFailure.keychain }
+    }
+}
+
+/// Local failure reasons suitable for the Console's status line.
+private enum ConsoleFailure: Error {
+    /// Keychain could not read, save, or remove the credential.
+    case keychain
+    /// The system could not open the browser sheet.
+    case systemSheet
+    /// The HTTPS or WebSocket response could not be used.
+    case transport
+    /// The current socket can no longer keep outgoing frames in order.
+    case queue
+}
+
+/// The network layer sends explicit credentials only to the URLs supplied by Rust.
+private final class ConsoleNetwork: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    /// Both HTTP and the WebSocket use one ephemeral session with no cookie or credential cache.
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.timeoutIntervalForRequest = 20
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
+
+    /// Create the system request from the validated Rust request.
+    private func request(_ core: HttpRequest) throws -> URLRequest {
+        guard let url = URL(string: core.url) else { throw ConsoleFailure.transport }
+        var request = URLRequest(url: url)
+        request.httpMethod = core.method
+        request.httpShouldHandleCookies = false
+        for (key, value) in core.headers { request.setValue(value, forHTTPHeaderField: key) }
+        if !core.body.isEmpty { request.httpBody = core.body }
+        return request
+    }
+
+    /// Collect the bounded reply for the Rust session parser.
+    func post(_ core: HttpRequest) async throws -> HttpResponse {
+        let (stream, response) = try await session.bytes(for: request(core))
+        guard let status = (response as? HTTPURLResponse)?.statusCode else { throw ConsoleFailure.transport }
+        var data = Data()
+        for try await byte in stream {
+            guard data.count < 16 * 1024 else { throw ConsoleFailure.transport }
+            data.append(byte)
+        }
+        return HttpResponse(status: UInt16(status), body: data, retryAfterSeconds: nil)
+    }
+
+    /// Connect the authenticated WebSocket with the mux's existing frame limit.
+    func socket(_ core: HttpRequest) throws -> URLSessionWebSocketTask {
+        let socket = session.webSocketTask(with: try request(core))
+        socket.maximumMessageSize = 4 * 1024 * 1024 + 10
+        return socket
+    }
+
+    /// Stop a redirect before forwarding any credential or verifier.
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    /// No app-level callback is needed once the binary pump sees socket failure.
+    func urlSession(
+        _ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?
+    ) {}
+
+    /// URLSession owns the transport handshake.
+    func urlSession(
+        _ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?
+    ) {}
+
+    /// Invalidate the session when its Console is torn down to release the delegate.
+    func close() { session.invalidateAndCancel() }
+}
+
+/// Controls platform presentation and delegates session state and wire rules to Rust.
+@MainActor
+final class NativeConsoleModel: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
+    /// The origin to sign into when there is no saved session.
+    @Published var origin: String
+    /// Identity shown only after the server confirms the current credential.
+    @Published private(set) var identity: PersonIdentity?
+    /// Keep sign-out available while restoring a saved credential offline.
+    @Published private(set) var hasCredential = false
+    /// The account's live local-server sessions.
+    @Published private(set) var sessions: [String] = []
+    /// The selected shell, including a terminal that ended while visible.
+    @Published private(set) var selected: String?
+    /// Whether the link can accept terminal actions.
+    @Published private(set) var connected = false
+    /// Whether the terminal can receive keyboard input.
+    @Published private(set) var ready = false
+    /// Keeps sign-in and sign-out from overlapping.
+    @Published private(set) var busy = false
+    /// Feedback from the current action or connection.
+    @Published private(set) var status = ""
+    /// The shared native screen fed by the Rust transport.
+    let screen = NativeTerminalScreen()
+
+    /// Pinned session capability. It is only persisted through Keychain.
+    private var person: PersonSession?
+    /// One mux state machine for this signed-in account.
+    private var terminal = TerminalClient()
+    /// Authentication and socket I/O.
+    private let network = ConsoleNetwork()
+    /// The system authentication sheet lives through its callback.
+    private var sheet: ASWebAuthenticationSession?
+    /// Complete the sheet exactly once, including a synchronous start refusal.
+    private var sheetResult: CheckedContinuation<String, any Error>?
+    /// Only the visible Console runs a socket pump.
+    private var socket: URLSessionWebSocketTask?
+    /// Serialized outbound messages for the active socket.
+    private var outbox: AsyncStream<Data>.Continuation?
+    /// Whether Keychain restoration has been attempted.
+    private var restored = false
+    /// Whether the user will need to check typing after a writer replacement.
+    private var inputUnconfirmed = false
+
+    /// Prefill the machine's server when it is already known.
+    init(origin: String) {
+        self.origin = origin
+        super.init()
+    }
+
+    deinit { network.close() }
+
+    /// The last selected session is a hint scoped to the authenticated identity.
+    private var selectionKey: String? {
+        guard let person, let identity else { return nil }
+        return "native-console-selection|\(person.server())|\(identity.userId)"
+    }
+
+    /// Run only while the Console is visible and the app is active.
+    func watch() async {
+        if !restored {
+            restored = true
+            do {
+                if let record = try PersonKeychain.read() {
+                    let saved = try PersonSession.restore(record: record)
+                    person = saved
+                    hasCredential = true
+                    origin = saved.server()
+                }
+            } catch {
+                status = "Couldn’t read your saved sign-in."
+            }
+        }
+        var retry = 1
+        while !Task.isCancelled {
+            guard let person, !busy else {
+                // SwiftUI restarts this task when sign-in supplies a credential.
+                return
+            }
+            do {
+                try await verify(person)
+                try Task.checkCancellation()
+                if selected == nil, let key = selectionKey, let saved = UserDefaults.standard.string(forKey: key) {
+                    apply(try terminal.select(session: saved))
+                }
+                try await pump(person)
+                retry = 1
+            } catch ClientError.ServerReply(let status) where status == 401 {
+                clearSession()
+                self.status = "Your sign-in ended. Sign in again."
+                return
+            } catch {
+                if Task.isCancelled { return }
+                status = "Reconnecting…"
+            }
+            // A broken route should not keep the radios or server awake.
+            try? await Task.sleep(for: .seconds(retry))
+            retry = min(15, retry * 2)
+        }
+    }
+
+    /// Run the app-only passkey handoff and save the accepted credential.
+    func signIn() async {
+        guard !busy, person == nil else { return }
+        restored = true
+        busy = true
+        status = ""
+        defer { busy = false }
+        do {
+            let attempt = try PersonSignIn(origin: origin)
+            let callback = try await authenticate(attempt)
+            let session = try attempt.finish(response: await network.post(attempt.redeemRequest(callback: callback)))
+            do {
+                try await verify(session)
+                try PersonKeychain.save(session.keychainRecord())
+            } catch {
+                _ = try? await network.post(session.signOutRequest())
+                identity = nil
+                throw error
+            }
+            person = session
+            hasCredential = true
+            origin = session.server()
+            revision += 1
+        } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {
+            status = ""
+        } catch ClientError.InvalidInput {
+            status = "Check the HTTPS server address and try again."
+        } catch ConsoleFailure.keychain {
+            status = "Couldn’t save your sign-in in Keychain."
+        } catch {
+            status = "Couldn’t sign in. Check the server and try again."
+        }
+    }
+
+    /// Revoke the native session on the server before dropping its Keychain item.
+    func signOut() async {
+        guard !busy, let person else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let response = try await network.post(person.signOutRequest())
+            guard (200..<300).contains(response.status) || response.status == 401 else { throw ConsoleFailure.transport }
+            clearSession()
+        } catch {
+            status = "Couldn’t sign out. Check your connection and try again."
+        }
+    }
+
+    /// Recreate the SwiftUI socket task when the stored credential changes.
+    @Published private(set) var revision = 0
+
+    /// Start or resume a terminal through the core, leaving any detached shell running.
+    func open() { run { try terminal.open(host: nil) } }
+
+    /// Attach to the person's selected terminal.
+    func select(_ id: String) { run { try terminal.select(session: id) } }
+
+    /// Send terminal bytes through the core. No local echo is manufactured.
+    func input(_ bytes: Data) {
+        guard ready else { return }
+        run { try terminal.input(bytes: bytes) }
+    }
+
+    /// Report pixel-aligned cell dimensions for this view.
+    func resize(cols: UInt16, rows: UInt16, width: UInt16, height: UInt16) {
+        run { try terminal.resize(cols: cols, rows: rows, width: width, height: height) }
+    }
+
+    /// Present the pinned origin in a private system sheet.
+    private func authenticate(_ attempt: PersonSignIn) async throws -> String {
+        guard let url = URL(string: attempt.authorizationUrl()) else { throw ConsoleFailure.systemSheet }
+        return try await withCheckedThrowingContinuation { continuation in
+            sheetResult = continuation
+            let auth = ASWebAuthenticationSession(url: url, callback: .customScheme(attempt.callbackScheme())) { url, error in
+                Task { @MainActor in self.finishSheet(url: url, error: error) }
+            }
+            auth.presentationContextProvider = self
+            auth.prefersEphemeralWebBrowserSession = true
+            sheet = auth
+            if !auth.start() { finishSheet(url: nil, error: ConsoleFailure.systemSheet) }
+        }
+    }
+
+    /// Release the system sheet and deliver its one result.
+    private func finishSheet(url: URL?, error: (any Error)?) {
+        guard let result = sheetResult else { return }
+        sheetResult = nil
+        sheet = nil
+        if let url { result.resume(returning: url.absoluteString) }
+        else { result.resume(throwing: error ?? ConsoleFailure.systemSheet) }
+    }
+
+    /// The system sheet attaches to this app's active window.
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        #if os(macOS)
+        return NSApp.keyWindow ?? ASPresentationAnchor()
+        #else
+        return UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows).first(where: \.isKeyWindow) ?? ASPresentationAnchor()
+        #endif
+    }
+
+    /// Refresh and confirm session authority without a second passkey prompt.
+    private func verify(_ session: PersonSession) async throws {
+        let response = try await network.post(session.refreshRequest())
+        try Task.checkCancellation()
+        identity = try session.refreshResult(response: response)
+    }
+
+    /// Remove all state belonging to the ended session, even if Keychain reports an error.
+    private func clearSession() {
+        socket?.cancel(with: .goingAway, reason: nil)
+        person = nil
+        identity = nil
+        hasCredential = false
+        terminal = TerminalClient()
+        selected = nil
+        sessions = []
+        connected = false
+        ready = false
+        inputUnconfirmed = false
+        screen.reset()
+        revision += 1
+        do {
+            try PersonKeychain.remove()
+            status = ""
+        } catch {
+            status = "Signed out. Keychain couldn’t remove the saved sign-in."
+        }
+    }
+
+    /// One reader and one ordered writer own the active socket until either fails.
+    private func pump(_ person: PersonSession) async throws {
+        let active = try network.socket(person.terminalRequest())
+        let (messages, sender) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(128))
+        socket = active
+        outbox = sender
+        defer {
+            sender.finish()
+            active.cancel(with: .goingAway, reason: nil)
+            if socket === active {
+                socket = nil
+                outbox = nil
+                connected = false
+                ready = false
+                try? terminal.disconnect()
+            }
+        }
+        active.resume()
+        try publish(terminal.connect())
+        try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for await message in messages { try await active.send(.data(message)) }
+                }
+                group.addTask { @MainActor [weak self] in
+                    while !Task.isCancelled {
+                        guard case let .data(data) = try await active.receive(),
+                              let self, self.socket === active else { throw ConsoleFailure.transport }
+                        try self.publish(self.terminal.receive(message: data))
+                    }
+                }
+                defer {
+                    active.cancel(with: .goingAway, reason: nil)
+                    group.cancelAll()
+                }
+                _ = try await group.next()
+            }
+        } onCancel: {
+            active.cancel(with: .goingAway, reason: nil)
+            sender.finish()
+        }
+    }
+
+    /// Apply presentation updates before granting the host more output credit.
+    private func publish(_ update: TerminalUpdate) throws {
+        apply(update)
+        for message in update.messages {
+            guard let outbox, case .enqueued = outbox.yield(message) else {
+                socket?.cancel(with: .goingAway, reason: nil)
+                throw ConsoleFailure.queue
+            }
+        }
+    }
+
+    /// Update the selected native view without duplicating terminal wire state.
+    private func apply(_ update: TerminalUpdate) {
+        var changed = false
+        for event in update.events {
+            switch event {
+            case .connected:
+                connected = true
+                status = ""
+            case let .sessions(ids): sessions = ids
+            case let .selected(id):
+                selected = id
+                ready = false
+                screen.reset()
+                changed = true
+                if let key = selectionKey { UserDefaults.standard.set(id, forKey: key) }
+            case let .output(data):
+                screen.write(data)
+                changed = true
+            case let .snapshot(data):
+                screen.write(data)
+                changed = true
+            case .ready:
+                ready = true
+                status = inputUnconfirmed ? "Check your last input. The server didn’t confirm it." : ""
+                inputUnconfirmed = false
+            case .catchingUp:
+                ready = false
+                status = "Catching up…"
+            case .inputUnconfirmed:
+                inputUnconfirmed = true
+            case .ended:
+                ready = false
+                status = "Terminal ended."
+                if let key = selectionKey { UserDefaults.standard.removeObject(forKey: key) }
+            case .openRefused: status = "This server couldn’t open a terminal."
+            case .disconnected: socket?.cancel(with: .goingAway, reason: nil)
+            }
+        }
+        if changed { screen.present?() }
+    }
+
+    /// Forward a user action and show a short, credential-free failure.
+    private func run(_ command: () throws -> TerminalUpdate) {
+        do { try publish(command()) }
+        catch TerminalError.InputLimit { status = "Terminal input is full. Try a smaller paste." }
+        catch { status = "The terminal is still connecting." }
+    }
+}
+
+/// The thin native Console shared by both platforms.
+struct NativeConsole: View {
+    /// Keep the protocol and terminal state for the life of this window.
+    @StateObject private var model: NativeConsoleModel
+    /// The system deactivates the app while a web sheet is open.
+    @Environment(\.scenePhase) private var phase
+
+    /// Seed the sign-in address from the enclosing app, if one is configured.
+    init(server: String = "") {
+        _model = StateObject(wrappedValue: NativeConsoleModel(origin: server))
+    }
+
+    /// Show passkey sign-in, then the live session controls and terminal.
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if model.hasCredential {
+                HStack {
+                    Text(model.identity?.displayName ?? model.origin)
+                    Spacer()
+                    Button("Sign out") { Task { await model.signOut() } }.disabled(model.busy)
+                }
+                HStack {
+                    Button("New terminal", action: model.open).disabled(!model.connected)
+                    Menu("Sessions") {
+                        ForEach(model.sessions, id: \.self) { id in
+                            Button(String(id.prefix(8))) { model.select(id) }
+                        }
+                    }.disabled(model.sessions.isEmpty || !model.connected)
+                    #if os(iOS)
+                    PasteButton(payloadType: String.self) { strings in
+                        model.input(Data(strings.joined().utf8))
+                    }.disabled(!model.ready)
+                    #endif
+                }
+                NativeTerminalSurface(screen: model.screen, input: model.input, resize: model.resize)
+                    .accessibilityLabel("Terminal")
+            } else {
+                TextField("HTTPS server address", text: $model.origin)
+                    .textContentType(.URL)
+                    .autocorrectionDisabled()
+                Button("Sign in with passkey") { Task { await model.signIn() } }
+                    .disabled(model.busy || model.origin.isEmpty)
+            }
+            if !model.status.isEmpty { Text(model.status).font(.footnote) }
+        }
+        .padding()
+        .task(id: phase == .active ? model.revision : -1) {
+            if phase == .active { await model.watch() }
+        }
+    }
+}

@@ -13,10 +13,15 @@ struct InfraternalApp: App {
     /// Owns the join flow while SwiftUI redraws its status.
     @StateObject private var model = JoinModel()
 
-    /// Shows the app's single device-join screen.
+    /// The Console uses a person session independently of this phone's mesh join.
     var body: some Scene {
         WindowGroup {
-            ContentView(model: model)
+            TabView {
+                NativeConsole(server: model.server)
+                    .tabItem { Label("Console", systemImage: "terminal") }
+                ContentView(model: model)
+                    .tabItem { Label("Mesh", systemImage: "network") }
+            }
         }
     }
 }
