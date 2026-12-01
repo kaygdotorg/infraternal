@@ -1001,18 +1001,25 @@ pub(super) async fn run_observed(
             // A direct dial that stays silent does not hold the HTTPS link back (#580).
             let direct = || available(identity, renewal, &registry, force_fallback);
             let mut https_net_rx = network_changes.subscribe();
-            let https = identity.public_origin.is_some().then(|| async move {
-                https_once(
-                    identity,
-                    &state,
-                    renewal,
-                    &registry,
-                    &connected,
-                    &https_notes,
-                    &mut https_net_rx,
-                )
-                .await
-                .map(|outcome| outcome != HttpsOutcome::Unreachable)
+            let https = identity.public_origin.is_some().then(|| {
+                let state = &state;
+                let registry = &registry;
+                let connected = &connected;
+                let https_notes = &https_notes;
+                let https_net_rx = &mut https_net_rx;
+                async move {
+                    https_once(
+                        identity,
+                        state,
+                        renewal,
+                        registry,
+                        connected,
+                        https_notes,
+                        https_net_rx,
+                    )
+                    .await
+                    .map(|outcome| outcome != HttpsOutcome::Unreachable)
+                }
             });
             let mut proposals = registry.server_paths();
             proposals.borrow_and_update();
