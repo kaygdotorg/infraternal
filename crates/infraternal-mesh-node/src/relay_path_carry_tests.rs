@@ -380,10 +380,14 @@ async fn a_replaced_relay_connection_starts_a_fresh_handshake_over_a_live_sessio
 
 /// An arrival within 1 s of a previous start is rate-limited until `EVERY` elapses, and
 /// must not be swallowed: once the 1 s cooldown passes, it still triggers the start even
-/// with no further packets arriving (J1487-7).
+/// with no further packets arriving (J1487-7, J1551 M3).
+///
+/// Runs over `Session::Tcp` (which has no background QUIC ACKs or keepalives) so that
+/// swallowing `known.seen` during the cooldown leaves `arrivals()` unchanged after 1 s
+/// and fails this test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_arrival_within_one_second_of_a_start_waits_then_starts() {
-    let mut pair = RelayedPair::start_quic(false).await;
+    let (mut pair, _underlay_txs) = start_tcp_pair().await;
     let packet = sample_packet();
 
     // First change + arrival -> immediate start on both ends.
@@ -404,7 +408,7 @@ async fn an_arrival_within_one_second_of_a_start_waits_then_starts() {
         "first change must trigger a start"
     );
 
-    // Second change immediately after (< 1 s) with ONE burst of packets, then total silence.
+    // Second change immediately after (< 1 s) with ONE datagram per end, then total silence.
     pair.notice(false);
     for end in &pair.ends {
         let _ = end.engine.send_to(&packet, end.shim).await;
@@ -443,10 +447,8 @@ async fn an_arrival_within_one_second_of_a_start_waits_then_starts() {
     pair.close().await;
 }
 
-/// A TCP relay (`Session::Tcp`) counts incoming datagrams and notices on `Live::arrived`,
-/// so carrying again after a network change starts fresh handshakes there too (J1487-7).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_tcp_relay_that_carries_again_starts_the_handshake() {
+/// Start two ends connected over a real `Session::Tcp` relay (with no background QUIC ACKs).
+async fn start_tcp_pair() -> (RelayedPair, Vec<watch::Sender<bool>>) {
     let authority = Arc::new(Mutex::new(Authority::new()));
     let relay = Relay::start(
         "127.0.0.1:0".parse().unwrap(),
@@ -533,6 +535,14 @@ async fn a_tcp_relay_that_carries_again_starts_the_handshake() {
     pair.wait_linked(Duration::from_secs(5)).await;
     // sleep: let initial link-start settle before testing carry-again.
     tokio::time::sleep(Duration::from_millis(100)).await;
+    (pair, underlay_txs)
+}
+
+/// A TCP relay (`Session::Tcp`) counts incoming datagrams and notices on `Live::arrived`,
+/// so carrying again after a network change starts fresh handshakes there too (J1487-7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tcp_relay_that_carries_again_starts_the_handshake() {
+    let (mut pair, _underlay_txs) = start_tcp_pair().await;
     let before = pair.rehandshakes();
 
     // Report a network change on the surviving TCP relay, then send traffic across it.
@@ -551,7 +561,6 @@ async fn a_tcp_relay_that_carries_again_starts_the_handshake() {
         "TCP relay arrival after a network change must start fresh handshakes: {before:?} -> {:?}",
         pair.rehandshakes()
     );
-    drop(underlay_txs);
     pair.close().await;
 }
 
@@ -727,4 +736,46 @@ fn stale_replacement_backoff_starts_immediate_then_bounds_flaps() {
     assert_eq!(stale_backoff(5), Duration::from_secs(4));
     assert_eq!(stale_backoff(6), Duration::from_secs(8));
     assert_eq!(stale_backoff(20), Duration::from_secs(8));
+}
+
+/// With more than [`carry::PAIRS`] (128) active peers on a relay, each `carry::start` turn
+/// asks exactly 128 peers and rotates the cursor across turns so every peer is served
+/// without starvation (J1551 M2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn carry_start_caps_at_128_peers_and_rotates_cursor() {
+    let peer_count = 300;
+    let (shared, live, relay, endpoint, total, asked) = many_peers_fixture(peer_count).await;
+    for (i, peer) in read(&shared.peers).values().enumerate() {
+        *write(&peer.active) = Some((live.clone(), LinkId(u32::try_from(i + 1).unwrap())));
+    }
+
+    let (asked1, cursor1) = carry::start(&shared, &live, None, None);
+    assert_eq!(
+        asked1,
+        carry::PAIRS,
+        "first turn must cap at PAIRS ({})",
+        carry::PAIRS
+    );
+    let (asked2, cursor2) = carry::start(&shared, &live, cursor1, None);
+    assert_eq!(asked2, carry::PAIRS, "second turn must cap at PAIRS");
+    let (asked3, _cursor3) = carry::start(&shared, &live, cursor2, None);
+    assert_eq!(asked3, carry::PAIRS, "third turn must cap at PAIRS");
+
+    let expected_total = 3 * carry::PAIRS;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && total.load(Ordering::SeqCst) < expected_total {
+        // sleep: wait for spawned blocking rehandshake callbacks to finish.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(total.load(Ordering::SeqCst), expected_total);
+
+    let unique: std::collections::HashSet<HostId> = lock(&asked).iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        peer_count,
+        "three 128-peer turns (384 asks) must rotate across all {peer_count} peers"
+    );
+
+    endpoint.close(0_u32.into(), b"done");
+    relay.close().await;
 }
