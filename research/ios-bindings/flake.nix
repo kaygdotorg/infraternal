@@ -35,6 +35,8 @@
         exit 1
       '';
     in {
-      devShells.aarch64-darwin.default = pkgs.mkShellNoCC { packages = [ rust rustupShim ]; };
+      devShells.aarch64-darwin.default = pkgs.mkShellNoCC {
+        packages = [ rust rustupShim pkgs.minisign pkgs.xz ];
+      };
     };
 }
