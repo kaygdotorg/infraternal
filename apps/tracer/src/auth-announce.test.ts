@@ -11,6 +11,7 @@ class Assertion { clientDataJSON = new Uint8Array(1); authenticatorData = new Ui
 /** A passkey answer with no extension output, so the sign-in fails at its key step. */
 class Credential {
   id = "key"; type = "public-key"; rawId = new Uint8Array(16); response = new Assertion();
+  /** The browser asks for extension output; this passkey has none. */
   getClientExtensionResults(): Record<string, unknown> { return {}; }
 }
 

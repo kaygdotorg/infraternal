@@ -241,6 +241,7 @@ export class ServerCanvasStore implements CanvasStore {
   }
   /** Kept for the canvas adapter: there is no persistence or full-history serialization. */
   flush(): void {}
+  /** Stops the store: its subscriptions, timers and sign-in listener end, the queue is cleared and nothing is written again. */
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;

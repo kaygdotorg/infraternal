@@ -3,6 +3,7 @@ import { randomUuid } from "../../identifiers";
 import { documentWindows as windows, parseDocument, type CanvasDocument } from "./schema";
 import { edits, reduce, type Intent, type LayoutEdit } from "./operations";
 export interface Pending { op_id: string; base_revision: number; intent: Intent; revision?: number; sent?: boolean; held?: boolean }
+/** The import of a legacy local layout: sent once, and kept on disk until a receipt confirms it. */
 export interface Migration { op_id: string; document: CanvasDocument; revision?: number; sent?: boolean }
 export interface JournalState { canonical: CanvasDocument; pending: Pending[]; unresolved: Set<string>; migration?: Migration }
 /** Backpressure is explicit; the tab never silently drops an unconfirmed identity. */
