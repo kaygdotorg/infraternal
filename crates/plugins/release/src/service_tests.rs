@@ -1,7 +1,7 @@
 //! Real SQLite tests ensure stable defaults, explicit edge opt-in and commit-time authority [226].
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
-use crate::test_caller::{Operator, Recorder};
+use crate::test_caller::{EndedMeanwhile, Operator, Recorder};
 use std::sync::atomic::{AtomicUsize, Ordering};
 struct Lookup(AtomicUsize);
 impl ReleaseLookup for Lookup {
@@ -620,4 +620,22 @@ async fn a_refused_cancel_leaves_the_mac_check_running() {
     );
     drop(input);
     worker.await.unwrap();
+}
+
+/// The quiet window is written only for a caller who still passes at the commit (J1494 S6): a
+/// refusal there leaves the saved value.
+#[tokio::test]
+async fn a_refusal_at_the_commit_leaves_the_quiet_window() {
+    let (service, _) = fixture().await;
+    assert_eq!(
+        service
+            .call(
+                crate::descriptor::UPDATE_SETTINGS.id,
+                br#"{"quiet_minutes":30}"#,
+                Some(&EndedMeanwhile),
+            )
+            .await,
+        Err("not permitted")
+    );
+    assert_eq!(quiet_minutes(&service.pool).await, DEFAULT_QUIET_MINUTES);
 }

@@ -533,6 +533,49 @@ impl Server {
         reply
     }
 
+    /// Hold the update folder the way a running check or switch does, so that a call admitted
+    /// meanwhile has to wait for it.
+    fn hold_update_folder(&self) -> nix::fcntl::Flock<std::fs::File> {
+        let folder = std::fs::File::open(self.data.join("updates")).expect("update folder");
+        nix::fcntl::Flock::lock(folder, nix::fcntl::FlockArg::LockExclusive)
+            .map_err(|(_, error)| error)
+            .expect("update folder lock")
+    }
+
+    /// What an update change could alter: the update state file and the saved release settings.
+    async fn update_facts(&self) -> (Vec<u8>, String) {
+        let state = std::fs::read(self.data.join("updates/state.json")).expect("update state");
+        let settings = sqlx::query_scalar(
+            "SELECT settings FROM plugin_settings WHERE role='server' AND plugin='release'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .expect("release settings");
+        (state, settings)
+    }
+
+    /// Wait until a change of `action` has passed the check and is on record as under way.
+    async fn admitted(&self, action: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let open: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM action_audit WHERE action_id=? AND state='pending'",
+                )
+                .bind(action)
+                .fetch_one(&self.pool)
+                .await
+                .expect("pending changes");
+                if open > 0 {
+                    return;
+                }
+                // sleep: the admission is a database write of the server's own; the timeout bounds this poll.
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the change was admitted");
+    }
+
     /// Every recorded attempt of a governed action, oldest first:
     /// `(surface, actor, person, action, target, state)`.
     async fn audit(&self) -> Vec<(String, String, String, String, String, String)> {
@@ -806,6 +849,57 @@ impl Server {
             .fetch_one(&self.pool)
             .await
             .expect("counted")
+    }
+}
+
+/// The checks at the commit points (J1494 S6): a key that ends while an update change waits for
+/// the update folder changes nothing. No check is made, no held release is dropped and no setting
+/// is written.
+#[tokio::test]
+async fn a_key_that_ends_while_a_change_waits_for_the_update_folder_changes_nothing() {
+    let server = Arc::new(server().await);
+    let owner = server.held("owner").await;
+    // A held release, so that a cancel has something to drop.
+    server
+        .run(
+            "local",
+            &owner,
+            "release.update.check",
+            json!({"version": OLDER}),
+        )
+        .await
+        .unwrap();
+    for (action, input) in [
+        ("release.update.check", json!({})),
+        ("release.update.cancel", json!({})),
+        ("release.update.settings", json!({"automatic": false})),
+        (
+            "release.update.settings",
+            json!({"automatic": false, "quiet_minutes": 9}),
+        ),
+    ] {
+        // An old check time, so that any check that runs is visible in the state.
+        let file = server.data.join("updates/state.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        state["last_check"] = json!(1);
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        let before = server.update_facts().await;
+        let key = server.key("owner", &["settings:write"]).await;
+        let folder = server.hold_update_folder();
+        let call = tokio::spawn({
+            let (server, key, input) = (server.clone(), key.clone(), input.clone());
+            async move { server.http(&key, Some("cli"), action, input).await }
+        });
+        server.admitted(action).await;
+        sqlx::query("UPDATE api_keys SET dead=1 WHERE token_hash=?")
+            .bind(crate::auth::hash(&key))
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        drop(folder);
+        let (status, body) = call.await.unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{action} {input} {body}");
+        assert_eq!(server.update_facts().await, before, "{action} {input}");
     }
 }
 

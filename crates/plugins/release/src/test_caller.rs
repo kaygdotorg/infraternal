@@ -113,3 +113,63 @@ impl SocketHost for Recorder {
         })
     }
 }
+
+/// A caller who passes admission and has stopped passing by the next check, as a key revoked while
+/// its change waits.
+pub(crate) struct EndedMeanwhile;
+
+/// The admission [`EndedMeanwhile`] receives.
+struct Ended;
+
+impl Admission for Ended {
+    fn person(&self) -> Option<&str> {
+        Some("owner")
+    }
+    fn surface(&self) -> Surface {
+        Surface::Api
+    }
+    fn name_target(&self, _: String) {}
+    fn recheck<'a>(&'a self, _: &'a dyn Grant) -> Operation<'a, Result<(), Refusal>> {
+        Box::pin(async { Err(Refusal::NotPermitted) })
+    }
+    fn check<'a>(
+        &'a self,
+        _: &'a mut sqlx::Transaction<'static, sqlx::Sqlite>,
+        _: &'a dyn Grant,
+    ) -> Operation<'a, Result<(), Refusal>> {
+        Box::pin(async { Err(Refusal::NotPermitted) })
+    }
+    fn finish(&self, _: Result<(), &'static str>) -> Operation<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+impl SocketHost for EndedMeanwhile {
+    fn user_id(&self) -> &'static str {
+        "owner"
+    }
+    fn token_hash(&self) -> &'static str {
+        "fixture-session-hash"
+    }
+    fn authorized<'a>(
+        &'a self,
+        operation: Operation<'a, Result<(), ()>>,
+    ) -> Operation<'a, Result<(), ()>> {
+        operation
+    }
+    fn fresh(&self, _: i64) -> Operation<'_, bool> {
+        Box::pin(async { false })
+    }
+    fn live(&self) -> Operation<'_, bool> {
+        Box::pin(async { true })
+    }
+    fn may_configure(&self) -> Operation<'_, bool> {
+        Box::pin(async { true })
+    }
+    fn admit<'a>(
+        &'a self,
+        _: &'a ActionCall<'_>,
+    ) -> Operation<'a, Result<Arc<dyn Admission>, Refusal>> {
+        Box::pin(async { Ok(Arc::new(Ended) as Arc<dyn Admission>) })
+    }
+}
