@@ -79,6 +79,9 @@ portable=(
 for crate in "${portable[@]}"; do
     cargo test --locked -p "$crate"
 done
+# The mesh engine runs only on Apple systems, so the Linux gate cannot run its
+# recovery worker tests: they run here (#580).
+cargo test --locked -p infraternal-mesh-node --features engine,relay,test-support --lib -- recovery
 # The SSH plugin's integration tests drive the Linux installer and its
 # runtime guard; its library tests (including the unreaped child-exit check)
 # are portable.
