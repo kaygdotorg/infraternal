@@ -980,6 +980,9 @@ struct Dialed {
 
 impl Dialed {
     /// What an attempt for slot `index` would be built on now.
+    ///
+    /// A WebSocket-only relay with no resolved address and no QUIC sibling falls back to
+    /// [`default_source`], so non-wake source-address changes still replace it (J1551 P3).
     fn now(shared: &Shared, index: usize) -> Self {
         let address = shared.relays[index].address.or_else(|| {
             // The extra TCP slot reaches the same relay as its QUIC sibling.
@@ -988,7 +991,7 @@ impl Dialed {
         });
         Self {
             wakes: shared.network.borrow().wakes,
-            source: address.and_then(source_toward),
+            source: address.and_then(source_toward).or_else(default_source),
         }
     }
 }

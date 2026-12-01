@@ -150,6 +150,9 @@ struct State {
     paths_generation: u64,
     /// A first start is running, so pairs failing at the same deadline start it only once.
     paths_starting: Option<u64>,
+    /// Deferred network-change watcher held until relays actually exist, so a node with
+    /// no relays never creates the two-thread relay runtime (D81, J1551 P3).
+    pending_network_watch: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
 }
 
 /// Clears [`State::paths_starting`] when a start ends, whichever way it ends.
@@ -370,10 +373,13 @@ impl RelayManager {
     }
 
     /// Forward every event from `source` into [`Self::network_changed`] until `source` closes.
+    ///
+    /// When no relays are listed or running yet, the watcher is deferred until `run_paths`
+    /// starts, so a node without relays never creates the relay runtime (D81, J1551 P3).
     #[allow(dead_code)] // Wired to Slice B's network-change bus once B lands on dev (#580).
     pub(crate) fn watch_network_changes<S: NetworkChangeSource>(&self, mut source: S) {
         let state = self.state.clone();
-        self.spawn(async move {
+        let task = Box::pin(async move {
             while let Some(woke) = source.next_change().await {
                 let paths = lock(&state)
                     .paths
@@ -384,6 +390,18 @@ impl RelayManager {
                 }
             }
         });
+        let spawn_now = {
+            let mut guard = lock(&self.state);
+            if guard.paths.is_some() || !guard.relays.is_empty() {
+                true
+            } else {
+                guard.pending_network_watch = Some(task);
+                return;
+            }
+        };
+        if spawn_now {
+            self.spawn(task);
+        }
     }
 
     /// Rebuild pair tokens from the node's newly committed mesh identity.
@@ -737,6 +755,9 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
     }
     if relays.is_empty() {
         return;
+    }
+    if let Some(watch_task) = lock(&state).pending_network_watch.take() {
+        spawn(watch_task);
     }
     let specs = resolve(&relays).await;
     if specs.is_empty() {
@@ -1435,5 +1456,30 @@ mod stale_relay_path_review_tests {
         drop(tx);
         paths.shutdown(false).await;
         relay.close().await;
+    }
+
+    /// Calling `watch_network_changes` when no relays are listed or running must not eagerly
+    /// create the two-thread relay Tokio runtime (D81, J1551 P3).
+    #[test]
+    fn watch_network_changes_stays_lazy_when_no_relays_exist() {
+        struct PendingSource;
+        impl NetworkChangeSource for PendingSource {
+            async fn next_change(&mut self) -> Option<bool> {
+                std::future::pending().await
+            }
+        }
+
+        let owner = Arc::new(Mutex::new(Owner {
+            node: None,
+            path: None,
+            restore_failed: false,
+        }));
+        let manager = RelayManager::new(owner, &RelayList::default());
+        manager.watch_network_changes(PendingSource);
+        assert!(
+            manager.runtime.get().is_none(),
+            "no relays exist, so watch_network_changes must not spawn the relay runtime"
+        );
+        assert!(lock(&manager.state).pending_network_watch.is_some());
     }
 }
