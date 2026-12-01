@@ -329,6 +329,8 @@ enum WorkerCommand {
         endpoint: SocketAddr,
         reply: sync::SyncSender<io::Result<()>>,
     },
+    #[cfg(feature = "relay")]
+    Rehandshake { key: PublicKey },
     Stop(sync::SyncSender<()>),
 }
 
@@ -680,6 +682,16 @@ impl Engine {
             {
                 let _ = result.recv();
             }
+        })
+    }
+
+    /// Return a relay callback that sends `key` a fresh handshake at its current address,
+    /// even over a live session or an unanswered initiation.
+    #[cfg(feature = "relay")]
+    pub(crate) fn rehandshaker(&self, key: PublicKey) -> Arc<dyn Fn() + Send + Sync> {
+        let commands = self.commands.clone();
+        Arc::new(move || {
+            let _ = commands.send(WorkerCommand::Rehandshake { key });
         })
     }
 
@@ -1064,6 +1076,10 @@ async fn run_worker(
                 #[cfg(feature = "relay")]
                 Some(WorkerCommand::ForceHandshake { key, endpoint, reply }) => {
                     let _ = reply.send(state.force_handshake(key, endpoint).await);
+                }
+                #[cfg(feature = "relay")]
+                Some(WorkerCommand::Rehandshake { key }) => {
+                    let _ = state.rehandshake_all(vec![key]);
                 }
                 Some(WorkerCommand::Stop(reply)) => {
                     state.stop().await;

@@ -43,6 +43,10 @@ impl EndpointUpdater for crate::node::Node {
         self.relay_handshake_starter(peer)
     }
 
+    fn rehandshake(&self, peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        self.relay_rehandshake(peer)
+    }
+
     fn handshake_preparer(
         &self,
         peer: &dataplane::Peer,

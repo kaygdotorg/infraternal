@@ -1469,6 +1469,25 @@ impl Node {
         }
     }
 
+    /// Return a relay callback that sends a fresh handshake to `peer` at its current address,
+    /// even over a live session or an unanswered initiation.
+    /// # Errors
+    /// Reports a stopped or unavailable data plane.
+    #[cfg(feature = "relay")]
+    pub(crate) fn relay_rehandshake(
+        &self,
+        peer: &crate::dataplane::Peer,
+    ) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        match self.engine_kind {
+            EngineKind::Kernel => self.relay_handshake_starter(peer),
+            EngineKind::GotaTun => Ok(self
+                .gotatun
+                .as_ref()
+                .ok_or(io::ErrorKind::NotConnected)?
+                .rehandshaker(peer.key)),
+        }
+    }
+
     /// Return a callback that preserves a completed session or clears an incomplete relay handshake.
     #[cfg(feature = "relay")]
     pub(crate) fn relay_handshake_preparer(

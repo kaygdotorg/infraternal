@@ -226,6 +226,10 @@ impl EndpointUpdater for OwnerUpdater {
         self.with_node(|node| node.relay_handshake_starter(peer))
     }
 
+    fn rehandshake(&self, peer: &Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        self.with_node(|node| node.relay_rehandshake(peer))
+    }
+
     fn route_mtu_updater(&self, peer: &Peer) -> RouteMtuUpdater {
         match self.with_node(|node| Ok(node.relay_route_mtu_updater(peer))) {
             Ok(updater) => updater,

@@ -1171,6 +1171,16 @@ pub trait EndpointUpdater {
     /// Reports a stopped or unavailable data plane.
     fn handshake_starter(&self, peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>>;
 
+    /// Return a callback that sends a fresh handshake to this peer now, even while an
+    /// earlier initiation is unanswered or a session is live: the relay paths call it when
+    /// a relay carries again or forms a link shortly after a network change. The default
+    /// falls back to the handshake starter.
+    /// # Errors
+    /// Reports a stopped or unavailable data plane.
+    fn rehandshake(&self, peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        self.handshake_starter(peer)
+    }
+
     /// Whether each end of a pair may start a relayed session, whatever the order of
     /// their keys. An end that restarted or woke must be able to start at once, since
     /// its peer may hold the old session and then never starts. Only a data plane
@@ -1198,6 +1208,10 @@ pub trait EndpointUpdater {
 impl<H: crate::engine::node::NodeHost> EndpointUpdater for crate::engine::node::Node<H> {
     fn starts_from_both_ends(&self) -> bool {
         self.relay_starts_from_both_ends()
+    }
+
+    fn rehandshake(&self, peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        self.relay_rehandshake(peer)
     }
 
     fn handshake_starter(&self, peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
