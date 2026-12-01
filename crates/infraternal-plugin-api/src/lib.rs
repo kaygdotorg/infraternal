@@ -37,6 +37,8 @@ pub const RELEASE_USER_AGENT: &str = concat!("infraternal/", env!("INFRATERNAL_V
 #[cfg(any(test, feature = "native-wire"))]
 pub mod datagrams;
 pub mod path;
+/// Bounds unauthenticated connections to an agent listener (#580).
+pub mod pending;
 pub mod routing;
 pub mod server_path;
 pub mod stop_hook;
