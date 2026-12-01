@@ -20,6 +20,12 @@ const COOKIE_PREFIX: &str = "__Host-infraternal-session-";
 /// Largest reply expected from a person authentication request.
 const AUTH_REPLY_LIMIT: usize = 16 * 1024;
 
+/// The callback scheme registered with the system authentication sheet.
+#[uniffi::export]
+pub fn person_callback_scheme() -> String {
+    CALLBACK_SCHEME.to_owned()
+}
+
 /// One pending app sign-in. The private verifier stays in this object.
 #[derive(uniffi::Object)]
 pub struct PersonSignIn {
@@ -93,11 +99,6 @@ impl PersonSignIn {
         let mut url = self.origin.clone();
         url.set_fragment(Some(&format!("native-sign-in={}", self.challenge)));
         url.into()
-    }
-
-    /// Register this callback scheme with the system authentication sheet.
-    pub fn callback_scheme(&self) -> String {
-        CALLBACK_SCHEME.to_owned()
     }
 
     /// Validate the callback route, state and exactly one code before releasing the verifier.

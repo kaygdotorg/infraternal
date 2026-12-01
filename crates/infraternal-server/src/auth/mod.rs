@@ -21,6 +21,7 @@ pub(crate) use devices::ApprovedMachineJoin;
 #[cfg(all(feature = "remote", any(test, feature = "parser-checks")))]
 pub(crate) use devices::check_join_machine_sample;
 mod http;
+/// Passkey handoff from the system web sheet to a native person session.
 mod native_sign_in;
 /// Community invitations and administrator actions.
 mod people;
