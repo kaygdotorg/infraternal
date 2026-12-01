@@ -1,0 +1,197 @@
+<!-- Clients and nodes reach a node's services directly, admitted by a coordinator permission [D10 amended, D416], #580. -->
+# Contract: node services and direct terminal sessions
+
+Status: slice 2 of the coordinator plan (#580). Implements DECISIONS 10
+(amended 2026-12-01), 41, 163, 168, 235, 240, 307, 416.
+
+The coordinator (the server) says who may use which service on which node. The
+node (the infraternal agent on that machine) checks that statement by itself
+and then talks to the client directly. Terminals are the first service. Logs
+and files use the same listener, key and permission, each with its own grant
+kind and handler. The route through the server (contracts/wire.md) does not
+change and stays the fallback.
+
+```
+client ──1 ask for a permission──▶ coordinator      (only to start)
+client ──2 TLS, node.admit, service frames──▶ node  (no coordinator)
+```
+
+Words: the **grant key** signs. A **permission** is the signed statement. A
+**grant** is the part of it that names the service and target. A **login grant**
+(D235) says which accounts a person may use; a terminal grant carries one.
+
+## 1. The grant key
+
+- An Ed25519 key that the coordinator makes. The machine CA (D168) certifies it.
+- The certificate is `CA:false`, key usage `digitalSignature` (critical),
+  extended key usage `1.3.6.1.5.5.7.3.36` (document signing, RFC 9336) and
+  nothing else, and exactly one subject alternative name:
+  `URI:urn:infraternal:grant-key`.
+- Valid 7 days. `notBefore` is set one day early for clock differences. The
+  coordinator issues a new one at half life, and on every CA unlock. It never
+  signs a certificate while the CA is locked.
+- The coordinator keeps the key in a private file (mode 0600), so a locked CA
+  (D168) does not stop new permissions. A restart leaves at least 3 days.
+- No other certificate the CA signs carries this name. A node accepts a
+  permission only from an Ed25519 certificate whose one name is this. Host,
+  server and relay certificates never have it. The extended key usage keeps the
+  grant key unusable for TLS.
+
+## 2. The permission
+
+Binary, carried as hexadecimal text in JSON:
+
+```
+u16 LE  certificate length (1..2048)
+bytes   grant key certificate, DER
+64      Ed25519 signature over "infraternal.node-permission.v1\0" ‖ payload
+bytes   payload: JSON, at most 8192 bytes
+```
+
+The signature covers the payload bytes as sent. A node verifies the signature
+before it parses the payload. The payload refuses unknown fields and unknown
+grant kinds.
+
+```json
+{
+  "v": 1,
+  "id": "<uuid, unique for each permission>",
+  "subject": {"person": "<uuid>"} | {"node": "<uuid>"},
+  "host": "<uuid of the one node that may accept it>",
+  "grant": {"terminal_open":   {"session": "<uuid>", "account": "name or null", "login": {…}}}
+         | {"terminal_attach": {"session": "<uuid>"}},
+  "scopes": ["read", "write"],
+  "client_key": "<64 hexadecimal characters, the client's Ed25519 public key>",
+  "issued_at": 0,
+  "expires_at": 0
+}
+```
+
+- `scopes` is never empty. Each service says what it needs.
+- Times are Unix seconds. `expires_at - issued_at` is at most 900. A node
+  allows 60 seconds of clock difference at both ends.
+- Expiry limits **admission only**. An admitted connection continues until its
+  service ends it, the person's access is revoked on the node, or the
+  connection drops (D416: nothing that works stops when the coordinator is
+  down).
+- A new service adds a grant kind here. It does not add a key, a token format
+  or a listener.
+
+### What a node checks, in order
+
+1. The certificate chains to the node's pinned CA certificates, is valid now,
+   is Ed25519 and has the one grant key name of section 1.
+2. The signature.
+3. `v`, grant kind, `host` (this node), times, lifetime and scopes.
+4. The client proof of section 3.
+5. For a person: the node holds no pending or saved login refusal (D235).
+6. The service's own checks.
+
+It makes no call to the coordinator. Every refusal is the same: the node closes
+the connection without a reason on the wire and logs a fixed text.
+
+## 3. The node's service listener
+
+- TCP port **7445** on the node's **mesh addresses only** (D197: mesh services
+  never listen on other addresses). On Linux the socket is also bound to the
+  mesh interface. A source address that no mesh peer owns is closed at once.
+- It runs on Linux infraternal agents that run as root with the mesh. Other
+  hosts have no direct route and use the server.
+- TLS 1.3, ALPN `infraternal/node/1`. The node presents its own host
+  certificate (D168). The client requires a chain to the CA and the name
+  `URI:urn:infraternal:host:<the permitted node>`. The client sends no
+  certificate: the permission and the proof identify it.
+- Proof of possession: an Ed25519 signature by `client_key` over
+  `"infraternal.node-proof.v1\0" ‖ exporter ‖ SHA-256(permission bytes)`,
+  where `exporter` is 32 bytes of TLS keying material with the label
+  `EXPORTER-infraternal-node-v1` and an empty context. A recorded proof is
+  useless on any other connection.
+- One connection carries one use of one service. Frames use the codec of
+  wire.md §2 without the mux envelope, as a native leg-B stream does.
+
+```
+client → node  Call   call_id 1, "node.admit",
+                      {"permission": hex, "proof": hex, "request": {…service…}}
+node → client  Result call_id 1, ok, {…service reply…}
+…              the service's frames
+```
+
+### Limits
+
+Each one protects a resource (D214).
+
+- Before admission: 64 connections in total, 8 from one source address; 5
+  seconds for TLS and the first frame; 16 KiB read.
+- Admitted: 128 connections for one subject on one node (handler memory).
+
+## 4. The terminal service
+
+Grants `terminal_open` and `terminal_attach`. The subject is a person. `read`
+is required. Without `write` the node refuses keystrokes, query replies and size
+changes.
+
+```
+request  {"cols": u16, "rows": u16}      (sizes a new shell; an attach ignores it)
+reply    {"session_id": uuid}
+…        AttachTerm (that session id, last_out_seq, last_in_seq)
+…        client: Input, InputReply, Resize, Credit, Ping, Close
+…        node:   Output, Snapshot, Ack, Event, Pong, Close
+```
+
+- `terminal_open` lets the node create the shell with exactly this session id,
+  as this account (null: the infraternal agent's own account, as on the server
+  path), only if the login grant allows the account the host resolves (D235,
+  D319). The same permission can attach to that session again.
+- A client that attaches may send `AttachTerm` right after the Call, without
+  waiting.
+- `AttachTerm` for any other session id closes the connection.
+- Admitting the same `terminal_open` permission again gives the same session
+  while that shell lives (a lost reply is safe to retry). After the shell ended,
+  the node refuses.
+- Resume without lost or doubled bytes (wire.md §5) works as on the server
+  path. The node derives the shim writer identity from the client key and the
+  session: the first 4 bytes of
+  `SHA-256("infraternal.session-writer.v1\0" ‖ client_key ‖ session)`, little
+  endian, with the lowest bit set. The server uses only even identities, so the
+  two never meet. A client keeps one key for each terminal window, and uses it
+  again when it reconnects.
+- Query replies (D307): the node lets one reply through for each query, across
+  the direct connections and the server path.
+
+## 5. Asking for a terminal permission
+
+`session.permit`, a Call on stream 0 of the browser socket (wire.md §3), under
+the signed-in session. API keys cannot ask: they cannot open terminals today,
+and giving them that is an owner decision.
+
+```
+input   {"host_id": uuid, "session_id": uuid | null, "client_key": hex}
+output  {"session_id": uuid, "permission": hex, "expires_at": u64,
+         "node": {"host_id": uuid, "addresses": [ip, …], "port": 7445,
+                  "roots": [hex DER, …]}}
+```
+
+- `session_id` null asks for a new shell. The coordinator picks the id and
+  records the session before it answers, so the server path can attach to it too.
+- The checks are those of a terminal open on the server path: the signed-in
+  session is live, the person owns the host, the host is not revoked or being
+  upgraded, and the login grant is computed fresh (D235).
+- Refused when the host has no mesh address or no direct route; the client then
+  uses the server path.
+- `expires_at` is at most 900 seconds ahead, and never later than the sign-in
+  session or the grant key certificate.
+
+## 6. What slice 2 does not do
+
+- The server's own host has no direct route: its infraternal agent runs inside
+  the server process.
+- A mesh in deny-by-default mode needs an access rule that admits TCP 7445
+  between the two machines. D163 says our own traffic needs no rule; that mesh
+  change is a later slice. Without a rule the client uses the server path.
+- A default-drop firewall of another tool on the node (for example `ufw`) also
+  drops mesh traffic to port 7445, as it drops every other mesh service.
+  infraternal never edits a table it does not own (D386). The administrator
+  opens TCP 7445 on the mesh interface; until then the client uses the server
+  route.
+- Sign-out does not close an admitted direct connection. Revoking the person's
+  access does, because the node ends the shells.
