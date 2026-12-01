@@ -298,6 +298,8 @@ pub struct NodeProxy {
     address: SocketAddr,
     /// Current state shared by both network entry points.
     active: Arc<RwLock<Active>>,
+    /// Current local vault and checked HTTPS configuration.
+    proxy: Arc<CredentialProxy>,
     /// Accept and client workers stop together when the assignment is removed.
     worker: tokio::task::JoinHandle<()>,
 }
@@ -341,9 +343,17 @@ impl NodeProxy {
             .as_mut()
             .filter(|proxy| proxy.address == address && !proxy.worker.is_finished())
         {
-            let mut previous = existing.active.write().map_err(|_| io::ErrorKind::Other)?;
-            previous.replace(active);
-            return Ok(());
+            let applied = apply_host_policies(&existing.proxy, &active).and_then(|()| {
+                existing
+                    .active
+                    .write()
+                    .map_err(|_| io::ErrorKind::Other.into())
+                    .map(|mut previous| previous.replace(active))
+            });
+            if applied.is_err() {
+                *current = None;
+            }
+            return applied;
         }
         *current = None;
         state.set_assigned(assignment.node, true)?;
@@ -358,15 +368,25 @@ impl NodeProxy {
         )?);
         drop(guard);
         let listener = bind(address, &mesh.interface)?;
+        apply_host_policies(&proxy, &active)?;
         let active = Arc::new(RwLock::new(active));
-        let worker = tokio::spawn(serve(listener, Arc::clone(&active), proxy));
+        let worker = tokio::spawn(serve(listener, Arc::clone(&active), Arc::clone(&proxy)));
         *current = Some(Self {
             address,
             active,
+            proxy,
             worker,
         });
         Ok(())
     }
+}
+
+/// Install lasting decisions before admitting calls under the new snapshot.
+fn apply_host_policies(proxy: &CredentialProxy, active: &Active) -> io::Result<()> {
+    for grant in active.grants.values() {
+        proxy.apply_host_policy(grant).map_err(vault_error)?;
+    }
+    Ok(())
 }
 
 impl Drop for NodeProxy {

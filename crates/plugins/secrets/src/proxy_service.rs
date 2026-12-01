@@ -237,6 +237,17 @@ impl CredentialProxy {
         })
     }
 
+    /// Apply a lasting host decision from a newly effective app grant.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn apply_host_policy(&self, grant: &Grant) -> Result<(), VaultFailure> {
+        if let Some(approval) = grant.persistent_host_approval() {
+            let time = now().map_err(|_| VaultFailure::Unavailable)?;
+            self.vault
+                .apply_host_approval(grant.key_name(), approval, time)?;
+        }
+        Ok(())
+    }
+
     /// Renew a short program credential without prompting for a second passkey.
     ///
     /// # Errors

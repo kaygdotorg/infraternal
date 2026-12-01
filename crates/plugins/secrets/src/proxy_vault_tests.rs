@@ -194,3 +194,65 @@ fn any_and_deny_all_are_per_key_even_for_stored_hosts() {
         ));
     }
 }
+
+/// An app denial is durable before a program retries, and an older grant cannot replace it.
+#[cfg(target_os = "linux")]
+#[test]
+fn applying_a_denial_closes_the_pending_host_without_a_retry() {
+    use crate::proxy_policy::HostApproval;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let vault = ProxyVault::new(
+        scratch.path().join("vaults"),
+        VaultId::generate(),
+        VaultKey::generate(),
+    )
+    .unwrap();
+    let key = VaultKey::generate();
+    let value = Zeroizing::new(base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        key.as_bytes(),
+    ));
+    let fresh = endpoint("GET", "https://new.example.com/status");
+    vault
+        .add(
+            "release",
+            &KeyPolicy {
+                destinations: Vec::new(),
+                injection: Injection::Bearer,
+                host_policy: HostPolicy::default(),
+            },
+            &value,
+            100,
+        )
+        .unwrap();
+    assert!(matches!(
+        vault.for_destination("release", &fresh, None, 101),
+        Err(VaultFailure::HostApprovalRequired)
+    ));
+    vault
+        .apply_host_approval(
+            "release",
+            &HostApproval {
+                host: "new.example.com".into(),
+                choice: HostChoice::Deny,
+            },
+            102,
+        )
+        .unwrap();
+    vault
+        .apply_host_approval(
+            "release",
+            &HostApproval {
+                host: "new.example.com".into(),
+                choice: HostChoice::Always,
+            },
+            103,
+        )
+        .unwrap();
+    vault.set_mode("release", HostMode::Any, 104).unwrap();
+    assert!(matches!(
+        vault.for_destination("release", &fresh, None, 105),
+        Err(VaultFailure::HostDenied)
+    ));
+}

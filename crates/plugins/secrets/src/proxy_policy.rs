@@ -307,6 +307,15 @@ impl Grant {
         (approved.host == host).then_some((self.scope.id, approved.choice))
     }
 
+    /// A lasting app decision is applied when the listener installs its grant.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn persistent_host_approval(&self) -> Option<&HostApproval> {
+        self.scope
+            .host_approval
+            .as_ref()
+            .filter(|approval| approval.choice != HostChoice::Once)
+    }
+
     /// The assigned node that may use this scope with its own vault.
     pub(crate) fn proxy_node(&self) -> u64 {
         self.scope.proxy_node

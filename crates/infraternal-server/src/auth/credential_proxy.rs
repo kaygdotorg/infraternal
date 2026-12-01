@@ -165,7 +165,7 @@ impl Auth {
             &session.user_id,
             &TapAction::ProxyGrant {
                 request,
-                host_approval,
+                host_approval: host_approval.clone(),
             },
             now,
         )
@@ -179,6 +179,18 @@ impl Auth {
             .await?;
         bump_generation(&mut tx, row.get("proxy_node")).await?;
         write_audit(&mut tx, &session.user_id, "secrets.proxy.approve", id, now).await?;
+        if let Some(approval) = host_approval {
+            sqlx::query(
+                "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
+                 VALUES (?,'secrets.proxy.host_decision',?,0,MAX(?,unixepoch()),?)",
+            )
+            .bind(&session.user_id)
+            .bind(id)
+            .bind(now)
+            .bind(serde_json::to_string(&approval)?)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         infraternal_plugin_secrets::proxy_policy::coordinator_changed();
         Ok(json!({"grant": id}))

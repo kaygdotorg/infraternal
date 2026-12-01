@@ -219,6 +219,41 @@ impl ProxyVault {
         self.save_policy(&mut db, generation, entry, &policy, now)
     }
 
+    /// Apply a lasting app decision even if the program never retries the request.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn apply_host_approval(
+        &self,
+        name: &str,
+        approval: &crate::proxy_policy::HostApproval,
+        now: i64,
+    ) -> Result<(), VaultFailure> {
+        if approval.choice == HostChoice::Once {
+            return Ok(());
+        }
+        let (db, _) = self.load(now)?;
+        let (_, policy) = match Self::entry_policy(&db, name) {
+            Ok(entry) => entry,
+            Err(VaultFailure::Unavailable) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if policy.has_host_decision(&approval.host, approval.choice) {
+            return Ok(());
+        }
+        drop(db);
+        let _guard = self.edit_guard()?;
+        let (mut db, generation) = self.load(now)?;
+        let (entry, mut policy) = Self::entry_policy(&db, name)?;
+        if policy.has_host_decision(&approval.host, approval.choice) {
+            return Ok(());
+        }
+        policy
+            .host_policy
+            .hosts
+            .insert(approval.host.clone(), approval.choice == HostChoice::Always);
+        policy.host_policy.pending.remove(&approval.host);
+        self.save_policy(&mut db, generation, entry, &policy, now)
+    }
+
     /// Read the key only after destination check and any app-approved host change.
     pub(crate) fn for_destination(
         &self,
@@ -410,6 +445,30 @@ impl ProxyVault {
 }
 
 impl KeyPolicy {
+    /// Denials remain in force if an older Always approval is delivered again.
+    #[cfg(target_os = "linux")]
+    fn has_host_decision(&self, host: &str, choice: HostChoice) -> bool {
+        match self.stored_host(host) {
+            Some(false) => true,
+            Some(true) => choice == HostChoice::Always,
+            None => false,
+        }
+    }
+
+    /// Resolve prior app decisions and the immutable initial operator host list.
+    fn stored_host(&self, host: &str) -> Option<bool> {
+        self.host_policy.hosts.get(host).copied().or_else(|| {
+            self.destinations
+                .iter()
+                .any(|destination| {
+                    destination
+                        .reviewed_url()
+                        .is_some_and(|url| url.domain() == Some(host))
+                })
+                .then_some(true)
+        })
+    }
+
     /// Resolve the same key host for all grants while keeping once choices independent.
     fn use_host(
         &mut self,
@@ -419,19 +478,12 @@ impl KeyPolicy {
         if self.host_policy.mode == HostMode::DenyAll {
             return Err(VaultFailure::HostDenied);
         }
-        if let Some(allowed) = self.host_policy.hosts.get(host) {
-            return if *allowed {
+        if let Some(allowed) = self.stored_host(host) {
+            return if allowed {
                 Ok((true, None))
             } else {
                 Err(VaultFailure::HostDenied)
             };
-        }
-        if self.destinations.iter().any(|destination| {
-            destination
-                .reviewed_url()
-                .is_some_and(|url| url.domain() == Some(host))
-        }) {
-            return Ok((true, None));
         }
         match approval {
             Some((_, HostChoice::Always)) => {
