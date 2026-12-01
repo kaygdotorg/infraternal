@@ -58,20 +58,15 @@ impl Drop for NetworkWatcher {
 #[must_use]
 pub(crate) fn start(bus: NetworkChanges) -> NetworkWatcher {
     #[cfg(target_os = "linux")]
-    {
-        let task = linux::spawn(bus);
-        return NetworkWatcher { task };
-    }
+    let task = linux::spawn(bus);
     #[cfg(target_os = "macos")]
-    {
-        let task = macos::spawn(bus);
-        return NetworkWatcher { task };
-    }
+    let task = macos::spawn(bus);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
+    let task = {
         let _ = bus;
-        NetworkWatcher { task: None }
-    }
+        None
+    };
+    NetworkWatcher { task }
 }
 
 /// Wait until a recovery-triggering event (`Wake` or `NetworkChange`) arrives
@@ -407,21 +402,19 @@ mod linux {
         let raw = async_fd.get_ref().as_raw_fd();
         loop {
             match recv(raw, buffer, MsgFlags::MSG_DONTWAIT) {
-                Ok(0) => break,
-                Ok(len) => {
+                Ok(len) if len > 0 => {
                     if let Some(source_changed) =
                         linux_filter::classify_datagram(&buffer[..len], state)
                     {
                         coalescer.record(tokio::time::Instant::now(), source_changed);
                     }
                 }
-                Err(nix::errno::Errno::EAGAIN) => break,
                 Err(nix::errno::Errno::ENOBUFS) => {
                     state.clear();
                     coalescer.record(tokio::time::Instant::now(), true);
                 }
                 Err(nix::errno::Errno::EINTR) => {}
-                Err(_) => break,
+                Ok(0) | Err(_) => break,
             }
         }
     }
@@ -520,15 +513,13 @@ mod macos {
         let raw = async_fd.get_ref().as_raw_fd();
         loop {
             match recv(raw, buffer, MsgFlags::MSG_DONTWAIT) {
-                Ok(0) => break,
-                Ok(len) => {
+                Ok(len) if len > 0 => {
                     if let Some(source_changed) = classify_route_message(&buffer[..len]) {
                         coalescer.record(tokio::time::Instant::now(), source_changed);
                     }
                 }
-                Err(nix::errno::Errno::EAGAIN) => break,
                 Err(nix::errno::Errno::EINTR) => {}
-                Err(_) => break,
+                Ok(0) | Err(_) => break,
             }
         }
     }
