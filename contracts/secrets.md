@@ -166,10 +166,22 @@ The server takes accounts, devices, addresses and times from its own session and
 
 **Rules.**
 
-1. The new device shows the code and takes exactly one `QrRequest` that echoes its `QrStart` and names its own account and device. It stops 60 s after the start by its own clock (10 s of skew allowed). One answer ends the request, whether it opens or not.
+1. The new device shows the code and takes exactly one `QrRequest` that echoes its `QrStart` and names its own account and device. It stops 60 s after the start by its own clock (10 s of skew allowed) and refuses a time before the start. One reply ends the request when it does not open or cannot be read. Cancelling ends only a waiting request.
 2. The phone checks, before it shows the confirmation: the request ID, the same account, another device, the key hash from the code, and that the request has not ended (10 s of skew) and does not end later than 70 s from now.
 3. The phone shows one confirmation with the device name and the source address, takes a passkey tap, and seals. The device name is the new device's own claim. D153 also asks for an approximate location; until an offline location database is chosen, the address is shown.
-4. A phone approves a request ID at most once.
+4. A phone approves a request ID at most once, remembering it for two minutes in memory; a reloaded page forgets, so the server rule below also holds.
+   Sealing checks again that the request is of the phone's own account and not the phone's own.
 5. The opened account key is held in memory only. A lock or a restart locks Secrets again.
 
+**Server rules** (the relay that applies them is not built yet).
+
+1. Take the account and both devices from the authenticated sessions, never from a message.
+2. Keep a request in memory only and drop it when it ends, 60 s after it started.
+3. Accept one approval per request, only from another device of the same account.
+4. Accept an approval only with a fresh passkey proof for that request and that approval.
+
 **What this protects against.** The server sees the messages and never the QR secret, a private key or the account key. Because the sealing key needs the QR secret, a server that changes a public key can neither read the account key nor forge an answer. In the web app the server also ships the code, so a server that ships bad code is outside this.
+
+**What it does not protect against.** The new device cannot authenticate the phone. Someone who **sees the code and also controls the relay** can give the new device a false account key, and can then read what that device wraps with it. They cannot read the real account key. A check of the received key against something the new device can trust is not designed yet.
+
+**In a browser.** The copies of keys and of the QR secret inside the WebAssembly module are wiped, and the module's exchange test searches its memory after lock. The one-time private key may remain in freed memory; without the QR secret it opens nothing. A script on the same page can read the module's memory while a session is unlocked. A page opened from a scanned code must remove the part after `#` from its history at once and never pass it into a sign-in redirect.
