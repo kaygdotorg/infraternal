@@ -185,6 +185,12 @@ impl HostNet for PacketFlowHost {
         false
     }
 
+    /// Preserve the provider's IPv6-safe settings when any one peer starts relaying.
+    #[cfg(feature = "relay")]
+    fn keep_interface_mtu_on_relay() -> bool {
+        true
+    }
+
     /// Include only exact mesh addresses; the OS retains the ordinary default route.
     fn route_addresses(config: &Config) -> BTreeSet<IpAddr> {
         config

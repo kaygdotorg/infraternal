@@ -3,10 +3,10 @@
 /* One type system (D372, TASTE section 2): the sizes of the sign-in-derived roles (--ui-size-*, further down), the same on every
    platform except body, which is set once for phones. --row is the list row height (macOS sidebar 28 px, iOS 44 px). --text-input is the one
    size that is not a role: it stays 16 px on touch so iOS never zooms. */
-:root { --ui-base: 1.1; font-size: calc(16px * var(--ui-base) * var(--ui-scale, 1)); --ui-press-scale: 0.97; --ui-press-scale-small: 0.94; --ui-press-scale-soft: 0.98; --row: 1.75rem; }
-/* The UI's base size (owner, 2026-11-01: "110% should be the new 100%"): a desktop's UI is drawn at 1.1 times the 16 px root and
-   the UI size slider (--ui-scale, 50-150 %) is relative to it. A touch screen keeps 1: it already has its own larger sizes below
-   (16 px text, 44 px rows) and its width is the screen's. Phones taking the 1.1 as well is this one number. */
+:root { --ui-base: 1; font-size: calc(16px * var(--ui-base) * var(--ui-scale, 1)); --ui-press-scale: 0.97; --ui-press-scale-small: 0.94; --ui-press-scale-soft: 0.98; --row: 1.75rem; }
+/* The UI's base size (owner, 2026-11-30: the old 90% is the new 100%): the desktop starts at 16 px, and the UI size slider
+   (--ui-scale, 50-150 %) is relative to it. A touch screen also keeps 1: it already has its own larger sizes below (16 px text,
+   44 px rows) and its width is the screen's. */
 @media (pointer: coarse) { :root { --ui-base: 1; } }
 @media (pointer: coarse) { :root { --row: 2.75rem; } }
 
@@ -481,7 +481,7 @@
   --ui-size-label: 0.8125rem;
   --ui-size-button: 0.84375rem;
   --ui-size-eyebrow: 0.75rem;
-  /* The one title size (D372) for every large title (sign-in, add host, access): 22 px at the default 110 % desktop root (1.25 rem x 17.6 px),
+  /* The one title size (D372) for every large title (sign-in, add host, access): 20 px at the default 100 % desktop root (1.25 rem x 16 px),
      22 px on a phone too (1.375 rem x its 16 px root, set in the touch block). Titles of a window or a section are the name role, not this. */
   --ui-size-title: 1.25rem;
   /* The older names, kept as aliases of the sizes above so a reader never has two scales: on desktop body text in a row is a label,

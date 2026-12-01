@@ -588,6 +588,10 @@ function discoveryRows(): unknown[] {
  */
 export async function handleBootstrapHttp(request: IncomingMessage, response: ServerResponse, path: string, authorized: boolean): Promise<boolean> {
   if (path === "/__mock/bootstrap/reset" && request.method === "POST") { resetBootstrapDouble(); json(response, 200, { ok: true }); return true; }
+  if (path === "/__mock/bootstrap/mac-release" && request.method === "GET") {
+    json(response, 200, { channel: "stable", state: "verified" });
+    return true;
+  }
   if (path === "/__mock/bootstrap/config" && request.method === "POST") {
     const body = await bodyOf(request);
     if (body?.sshKey === "ok" || body?.sshKey === "locked" || body?.sshKey === "missing") sshKeyMode = body.sshKey;

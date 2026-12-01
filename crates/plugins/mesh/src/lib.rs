@@ -171,6 +171,10 @@ pub mod macos_node;
 #[cfg(any(all(feature = "agent", target_os = "macos"), test))]
 pub mod macos_user_mode;
 
+/// Bound relay host-route changes to the caller's own Mac mesh routes.
+#[cfg(any(all(feature = "agent", target_os = "macos"), test))]
+mod macos_relay_routes;
+
 /// Raises and watches macOS Local Network access for the user-mode infraternal agent (#576).
 /// Interface selection is pure code, so its tests also run in the Linux gate.
 #[cfg(all(feature = "agent", any(target_os = "macos", test)))]

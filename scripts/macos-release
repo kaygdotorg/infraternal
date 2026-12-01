@@ -39,6 +39,8 @@ usage: scripts/macos-release ABSOLUTE_OUTPUT_DIRECTORY [options]
   --notary-profile NAME          notarytool profile stored in the dedicated keychain
   --skip-notarize                build, sign and verify signatures only (NOT a release)
   --app-dmg                      also build Infraternal.app and its disk image
+  --stage                        build only: write the unsigned build to the output
+                                 directory for scripts/release/macos-sign-staged
 EOF
     exit 2
 }
@@ -61,6 +63,9 @@ notary_profile_explicit=0
 # signing path while the notarization credential is unavailable.
 skip_notarize=0
 app_dmg=0
+# --stage builds without any credential and writes the unsigned pieces, which
+# scripts/release/macos-sign-staged then signs, notarizes and staples.
+stage=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --keychain)
@@ -94,6 +99,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --app-dmg)
             app_dmg=1
+            shift
+            ;;
+        --stage)
+            stage=1
             shift
             ;;
         *) usage ;;
@@ -182,6 +191,7 @@ export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin"
 unset DEVELOPER_DIR TOOLCHAINS
 export SDKROOT="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
 
+if [[ "$stage" -eq 0 ]]; then
 signing_dir="$HOME/.config/infraternal-signing"
 token_file="$signing_dir/op-service-account-token"
 [[ -r "$password_file" && -n "$keychain" && -e "$keychain" ]] || {
@@ -349,6 +359,8 @@ if [[ "$skip_notarize" -eq 0 ]]; then
     fi
 fi
 
+fi # signing setup, skipped for --stage
+
 target="${CARGO_TARGET_DIR:-$root/target}"
 [[ "$target" = /* ]] || target="$root/$target"
 export CARGO_TARGET_DIR="$target"
@@ -431,6 +443,22 @@ install -m 0755 "$cli" "$release_root/infraternal"
 ln -s infraternal "$release_root/infra"
 install -m 0755 "$rust_helper" "$release_root/infraternal-desktop-helper"
 "$root/scripts/desktop-helper-bundle" "$release_root/InfraternalCaptureHelper.app"
+
+if [[ "$stage" -eq 1 ]]; then
+    staged="$scratch/stage"
+    mkdir -p "$staged"
+    /usr/bin/ditto "$release_root" "$staged/components"
+    if [[ "$app_dmg" -eq 1 ]]; then
+        mkdir "$staged/image"
+        "$root/scripts/macos-app-bundle" "$staged/image/Infraternal.app" "$staged/components" \
+            "$version" "$short_commit"
+    fi
+    printf '%s\n%s\n' "$version" "$short_commit" >"$staged/BUILD"
+    mkdir -p "$(dirname "$output")"
+    mv "$staged" "$output"
+    printf 'Unsigned stage: %s\n' "$output"
+    exit 0
+fi
 
 # Apple tools can print signing identifiers in their diagnostics. Keep those
 # private and name the failed step in the public build log.

@@ -1,6 +1,7 @@
 /** Pure v1 layout schema and bounded decoder, independent of runtime geometry and rendering (D180, D245). */
 import { isCanonicalUuid } from "../../identifiers";
 import { MAX_THEMES } from "../themes/limits";
+import { migratePreviousUiBase, UI_BASE } from "../../../../../packages/ui/src/ui-scale";
 export const FORMAT = "infraternal.canvas";
 export const VERSION = 1;
 /** Smallest canonical column share accepted by the server. */
@@ -47,6 +48,8 @@ export interface DocWindowSizes { phone: "full" | "edge" | "comfortable"; deskto
 export interface DocLook {
   v: 1;
   selected: string;
+  /** Desktop base used by the saved UI-size percentages; absent means the old 1.1 base. */
+  uiSizeBase: 1;
   /** The page font family; absent in older v1 looks and defaults to mono during migration. */
   uiFont?: "mono" | "sans";
   basics: { colors: string; font: string; uiSize: number };
@@ -103,7 +106,8 @@ const hex = (v: unknown): v is string => typeof v === "string" && /^#[0-9a-fA-F]
 
 /** Checks an untrusted look with the server's bounds (text up to 200 characters, percentages 0 to 100, size 50 to 150, hex colours, at most 16 distinct themes). */
 export function parseLook(input: unknown): DocLook | undefined {
-  if (!isObject(input) || !shape(input, ["v", "selected", "uiFont", "basics", "themes", "windowSizes", "extendedInfo", "themeChosen"]) || input.v !== 1 || !text(input.selected) || !isObject(input.basics) || !shape(input.basics, ["colors", "font", "uiSize"]) || !Array.isArray(input.themes) || input.themes.length > MAX_THEMES) return undefined;
+  if (!isObject(input) || !shape(input, ["v", "selected", "uiSizeBase", "uiFont", "basics", "themes", "windowSizes", "extendedInfo", "themeChosen"]) || input.v !== 1 || !text(input.selected) || (input.uiSizeBase !== undefined && input.uiSizeBase !== UI_BASE) || !isObject(input.basics) || !shape(input.basics, ["colors", "font", "uiSize"]) || !Array.isArray(input.themes) || input.themes.length > MAX_THEMES) return undefined;
+  const needsUiSizeMigration = input.uiSizeBase === undefined;
   if (input.uiFont !== undefined && input.uiFont !== "mono" && input.uiFont !== "sans") return undefined;
   if (input.extendedInfo !== undefined && typeof input.extendedInfo !== "boolean") return undefined;
   if (input.themeChosen !== undefined && typeof input.themeChosen !== "boolean") return undefined;
@@ -119,10 +123,10 @@ export function parseLook(input: unknown): DocLook | undefined {
     if (!isObject(t) || !shape(t, ["id", "name", "tint", "blur", "grain", "font", "colors", "uiSize", "background", "customSolid", "custom"]) || !text(t.id) || !text(t.name) || !text(t.font) || !text(t.colors) || !text(t.background) || !whole(t.tint, 0, 100) || !whole(t.blur, 0, 100) || !whole(t.grain, 0, 100) || !whole(t.uiSize, 50, 150) || !hex(t.customSolid) || !isObject(t.custom) || !shape(t.custom, ["stops", "angle"])) return undefined;
     const c = t.custom;
     if (!Array.isArray(c.stops) || c.stops.length < 2 || c.stops.length > 4 || !c.stops.every(hex) || !whole(c.angle, 0, 360) || themes.some((seen) => seen.id === t.id)) return undefined;
-    themes.push({ id: t.id, name: t.name, tint: t.tint, blur: t.blur, grain: t.grain, font: t.font, colors: t.colors, uiSize: t.uiSize, background: t.background, customSolid: t.customSolid, custom: { stops: [...c.stops as string[]], angle: c.angle } });
+    themes.push({ id: t.id, name: t.name, tint: t.tint, blur: t.blur, grain: t.grain, font: t.font, colors: t.colors, uiSize: needsUiSizeMigration ? migratePreviousUiBase(t.uiSize) : t.uiSize, background: t.background, customSolid: t.customSolid, custom: { stops: [...c.stops as string[]], angle: c.angle } });
   }
   return {
-    v: 1, selected: input.selected, ...(input.uiFont === undefined ? {} : { uiFont: input.uiFont }), basics: { colors: b.colors, font: b.font, uiSize: b.uiSize }, themes,
+    v: 1, selected: input.selected, uiSizeBase: UI_BASE, ...(input.uiFont === undefined ? {} : { uiFont: input.uiFont }), basics: { colors: b.colors, font: b.font, uiSize: needsUiSizeMigration ? migratePreviousUiBase(b.uiSize) : b.uiSize }, themes,
     ...(windowSizes ? { windowSizes } : {}),
     ...(input.extendedInfo === undefined ? {} : { extendedInfo: input.extendedInfo }),
     ...(input.themeChosen === undefined ? {} : { themeChosen: input.themeChosen }),

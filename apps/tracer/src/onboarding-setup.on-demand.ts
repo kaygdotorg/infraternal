@@ -6,7 +6,7 @@ import { recoveryWords } from "./recovery-words";
 import { swapCard } from "./auth-motion";
 import { AuthError, checkSetupToken, registerOwner } from "./auth";
 import { safeAuthMessage, deviceName, validUsername } from "./onboarding";
-import { copyFeedback, swapIcon, CLIPBOARD } from "../../../packages/ui/src/copy-feedback";
+import { createCopyCommand } from "../../../packages/ui/src/copy-command";
 import { loading, type Loading } from "../../../packages/ui/src/countup";
 import { tick } from "../../../packages/ui/src/tick";
 import { BRAND_MARK, KEY_MARK } from "./auth-marks";
@@ -181,11 +181,21 @@ export function mountSetup(
     body.innerHTML = `<label class="auth-label" for="setup-token">setup token</label>
       <input id="setup-token" class="auth-input auth-mono" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="paste token" />
       <p class="auth-error-line" id="setup-token-error" role="alert" hidden></p>
-      <div class="auth-command"><code data-setup-token-command></code><button class="icon-action" type="button" aria-label="Copy setup token command" data-copy-command>${swapIcon(CLIPBOARD)}</button></div>
+      <div data-setup-command-row></div>
       <p class="auth-hint">Run the command on the server. The token expires after 24 hours.</p>`;
     const token = body.querySelector<HTMLInputElement>("#setup-token")!;
     const tokenError = body.querySelector<HTMLElement>("#setup-token-error")!;
-    body.querySelector<HTMLElement>("[data-setup-token-command]")!.textContent = setupTokenCommand;
+    const row = createCopyCommand(setupTokenCommand, {
+      label: "Copy setup token command",
+      beforeCopy: () => markMotion(true),
+      afterCopy(copied) {
+        if (!copied) host.querySelector<HTMLElement>("#auth-error")!.textContent = "Copy is unavailable here.";
+        row.button.blur();
+      },
+    });
+    row.code.dataset.setupTokenCommand = "";
+    row.button.dataset.copyCommand = "";
+    body.querySelector("[data-setup-command-row]")!.replaceWith(row.root);
     token.value = state.token;
     token.addEventListener("input", () => {
       markMotion(token.matches(":focus-visible"));
@@ -196,7 +206,6 @@ export function mountSetup(
       updateReady();
     });
     token.addEventListener("keydown", enterToContinue);
-    wireCopy(body.querySelector<HTMLButtonElement>("[data-copy-command]")!, setupTokenCommand);
     focusInput(token);
   }
 
@@ -345,15 +354,6 @@ export function mountSetup(
       host.querySelector<HTMLElement>("#auth-error")!.textContent = safeAuthMessage(error);
       renderFooter();
     }
-  }
-
-  function wireCopy(button: HTMLButtonElement, text: string): void {
-    button.addEventListener("click", async (event) => {
-      markMotion(true); // status text changes snap so a frequent copy action cannot tween layout
-      const copied = await copyFeedback(button, text, event.detail === 0);
-      if (!copied) host.querySelector<HTMLElement>("#auth-error")!.textContent = "Copy is unavailable here.";
-      button.blur();
-    });
   }
 
   function enterToContinue(event: KeyboardEvent): void {

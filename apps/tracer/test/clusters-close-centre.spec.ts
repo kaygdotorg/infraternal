@@ -9,9 +9,8 @@ import { expect, test, type Page } from "playwright/test";
 async function ink(page: Page, selector: string, dpr: number): Promise<{ dx: number; dy: number; box: [number, number] }> {
   const el = page.locator(selector).first();
   const rect = (await el.boundingBox())!;
-  // The default UI size scales every header by 1.1, so a button sits on fractional pixels (28.59 px wide at x 483.61). A screenshot clip is
-  // snapped to whole pixels, so the middle of the image is not the middle of the button. The clip is taken on whole CSS pixels and the
-  // button's true centre and half-sizes are passed in device pixels, measured against the clip's origin.
+  // The screenshot clip uses whole CSS pixels, but the button can sit on fractional pixels after a canvas transform. Measure against
+  // its true center and half-sizes in device pixels, relative to the clip's origin.
   const x0 = Math.floor(rect.x), y0 = Math.floor(rect.y);
   const clip = { x: x0, y: y0, width: Math.ceil(rect.x + rect.width) - x0, height: Math.ceil(rect.y + rect.height) - y0 };
   const png = await page.screenshot({ clip });

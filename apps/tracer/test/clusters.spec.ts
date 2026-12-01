@@ -119,7 +119,7 @@ test("a window kind decides its controls, and a terminal splits", async ({ page 
   await expect(page.locator(".cl-badge[data-open='true']")).toContainText("session in Console");
   await open(page, 3);
   const before = await page.locator('.cl[data-view="console"] .ui-window').count();
-  await page.locator('.ui-window[data-window-id="w-studio-mac"] [data-action="split-down"]').evaluate((b) => (b as HTMLElement).click()); // off screen at the 1.1 default: three windows no longer fit side by side
+  await page.locator('.ui-window[data-window-id="w-studio-mac"] [data-action="split-down"]').evaluate((b) => (b as HTMLElement).click()); // the three windows do not fit side by side at this viewport
   await expect(page.locator('.cl[data-view="console"] .ui-window')).toHaveCount(before + 1);
 });
 
@@ -842,7 +842,7 @@ test("a pointer split fades the new window in over 240 ms and draws no liquid la
       }
     }).observe(document.body, { subtree: true, childList: true, attributes: true });
   });
-  await page.locator('.ui-window[data-window-id="w-studio-mac"] [data-action="split-down"]').evaluate((b) => (b as HTMLElement).click()); // off screen at the 1.1 default: three windows no longer fit side by side
+  await page.locator('.ui-window[data-window-id="w-studio-mac"] [data-action="split-down"]').evaluate((b) => (b as HTMLElement).click()); // the three windows do not fit side by side at this viewport
   await expect.poll(() => page.evaluate(() => (window as unknown as { __splitFade: number[] }).__splitFade), { timeout: 3000 }).toContain(240); // declared duration, not a measured one
   expect(await page.evaluate(() => (window as unknown as { __splitGoo: number }).__splitGoo)).toBe(0);
   // Every animation shorter than 2 s has ended (named in the failure, so a straggler is easy to find); loops that run while a state lasts (the caret blink, the connection pulse) last far longer than any transition and are not the split.

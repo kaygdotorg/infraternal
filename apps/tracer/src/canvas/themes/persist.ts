@@ -5,7 +5,7 @@
  * wins over the server document.
  */
 import { readLocal, writeLocal } from "../../../../../packages/ui/src/local-pref";
-import { clampUiSize, migrateLegacy, UI_SIZE } from "../../../../../packages/ui/src/ui-scale";
+import { clampUiSize, migrateLegacy, migratePreviousUiBase, UI_SIZE } from "../../../../../packages/ui/src/ui-scale";
 import { lastAccountKey, LEGACY_APPEARANCE_KEYS, LEGACY_OWNER_KEY } from "../../account-storage";
 import { parseLook, type DocLook } from "../model/schema";
 
@@ -21,6 +21,7 @@ export interface LegacyAppearance {
   look: unknown;
   theme: string | null;
   font: string | null;
+  uiSizeV3: string | null;
   uiSizeV2: string | null;
   uiSizeLegacy: string | null;
   phoneSize: string | null;
@@ -52,14 +53,14 @@ export function readLegacyAppearance(accountId: string): LegacyAppearance | unde
   if (hasAccountCache(accountId) || !ownsLegacyValues(accountId)) return undefined;
   const look = readLocal(CACHE_KEY);
   const theme = readLocal("tracer.theme"), font = readLocal("tracer.font");
-  const uiSizeV2 = readLocal("tracer.ui-size.v2"), uiSizeLegacy = readLocal("tracer.ui-size");
+  const uiSizeV3 = readLocal("tracer.ui-size.v3"), uiSizeV2 = readLocal("tracer.ui-size.v2"), uiSizeLegacy = readLocal("tracer.ui-size");
   const phoneSize = readLocal("tracer.window-size.phone"), desktopSize = readLocal("tracer.window-size.desktop");
   const extendedInfo = readLocal("tracer.extended-info");
   const card = readLocal("tracer.card"), windows = readLocal("tracer.windows"), background = readLocal("tracer.background");
-  if ([look, theme, font, uiSizeV2, uiSizeLegacy, phoneSize, desktopSize, extendedInfo, card, windows, background].every((value) => value === null)) return undefined;
+  if ([look, theme, font, uiSizeV3, uiSizeV2, uiSizeLegacy, phoneSize, desktopSize, extendedInfo, card, windows, background].every((value) => value === null)) return undefined;
   let parsedLook: unknown;
   try { parsedLook = look === null ? undefined : JSON.parse(look) as unknown; } catch { parsedLook = undefined; }
-  return { look: parsedLook, theme, font, uiSizeV2, uiSizeLegacy, phoneSize, desktopSize, extendedInfo, card, windows, background };
+  return { look: parsedLook, theme, font, uiSizeV3, uiSizeV2, uiSizeLegacy, phoneSize, desktopSize, extendedInfo, card, windows, background };
 }
 
 /** The cached look, still unchecked for the theme store, or undefined when none belongs to this account. */
@@ -95,8 +96,10 @@ export function readLegacyUiFont(accountId: string | undefined, accountFont: Doc
 /** The newest usable old UI-size choice, converted without rewriting or clearing its source before server confirmation. */
 export function readLegacyUiSize(legacy: LegacyAppearance | undefined): number | undefined {
   if (!legacy) return undefined;
-  const current = Number(legacy.uiSizeV2);
-  if (legacy.uiSizeV2 !== null && Number.isFinite(current) && current > 0) return clampUiSize(current);
+  const current = Number(legacy.uiSizeV3);
+  if (legacy.uiSizeV3 !== null && Number.isFinite(current) && current > 0) return clampUiSize(current);
+  const previous = Number(legacy.uiSizeV2);
+  if (legacy.uiSizeV2 !== null && Number.isFinite(previous) && previous > 0) return migratePreviousUiBase(previous);
   const older = Number(legacy.uiSizeLegacy);
   if (legacy.uiSizeLegacy !== null && Number.isFinite(older) && older > 0) return older === UI_SIZE.standard ? UI_SIZE.standard : migrateLegacy(older);
   return undefined;
