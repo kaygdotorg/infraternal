@@ -1206,8 +1206,9 @@ access (#341 B19).
        **locked** until **any user with the administrator role** unlocks it
        with their passkey. The CA key is wrapped once per administrator
        (as with device keys, D151), and granting or revoking the role
-       rewraps it. A new administrator confirms with their own passkey while
-       the CA is unlocked to seal their copy.
+       rewraps it.
+     - **Owner, 2026-12-01 (#643):** A new administrator confirms with
+       their own passkey while the CA is unlocked to seal their copy.
      - Revocation stops the server from accepting that administrator's copy.
        An offline copy they kept still holds the CA signing key. Replace the
        CA root to stop trusting that key.
