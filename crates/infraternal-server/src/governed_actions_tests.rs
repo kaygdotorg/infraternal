@@ -809,6 +809,33 @@ impl Server {
     }
 }
 
+/// A settings call keeps both values or neither: when the quiet window cannot be written, the
+/// automatic switch stays as it was (J1494 S3).
+#[tokio::test]
+async fn a_failed_settings_change_keeps_both_values() {
+    let server = server().await;
+    let held = server.held("owner").await;
+    sqlx::query("CREATE TRIGGER refuse_quiet BEFORE UPDATE ON plugin_settings WHEN json_extract(NEW.settings,'$.quiet_minutes') IS NOT NULL BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let refused = server
+        .run(
+            "api",
+            &held,
+            "release.update.settings",
+            json!({"automatic": false, "quiet_minutes": 9}),
+        )
+        .await;
+    assert_eq!(refused.unwrap_err(), "release unavailable");
+    let state = server
+        .run("local", &held, "release.update.status", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(state["automatic"], true);
+    assert_eq!(state["quiet_minutes"], 5);
+}
+
 /// Why the fixture's roll back fails when a test asks it to.
 const ROLLBACK_FAULT: &str = "the roll back could not be prepared";
 

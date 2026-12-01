@@ -528,29 +528,50 @@ impl ReleaseService {
         {
             return Err("invalid input");
         }
-        if let Some(automatic) = automatic {
-            self.lookup
-                .updater()?
-                .set_automatic_for(automatic, admission)
-                .await?;
-        }
+        self.write_settings(automatic, minutes, admission).await?;
+        self.update_status().await
+    }
+
+    /// Keep both settings or neither. The update folder is held for the automatic switch and the
+    /// database writer for the quiet window; the caller is then asked once more, and only a
+    /// caller who still passes changes anything. A failed write leaves both as they were.
+    async fn write_settings(
+        &self,
+        automatic: Option<bool>,
+        minutes: Option<u32>,
+        admission: &dyn authority::Admission,
+    ) -> Result<(), &'static str> {
+        let mut switch = match automatic {
+            Some(_) => Some(self.lookup.updater()?.hold_automatic().await?),
+            None => None,
+        };
+        let _writer = self
+            .writer_admission
+            .acquire()
+            .await
+            .map_err(|_| "release unavailable")?;
+        let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool)
+            .await
+            .map_err(|_| "release unavailable")?;
         if let Some(minutes) = minutes {
-            let _writer = self
-                .writer_admission
-                .acquire()
-                .await
-                .map_err(|_| "release unavailable")?;
-            let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool)
-                .await
-                .map_err(|_| "release unavailable")?;
             sqlx::query("INSERT INTO plugin_settings(role,plugin,enabled,settings) VALUES('server','release',1,json_object('quiet_minutes',?)) ON CONFLICT(role,plugin) DO UPDATE SET settings=json_set(plugin_settings.settings,'$.quiet_minutes',?)")
                 .bind(minutes).bind(minutes).execute(&mut *tx).await.map_err(|_| "release unavailable")?;
-            // Checked after the write, where a refusal still rolls the setting back.
-            admission.check(&mut tx, &Owner).await?;
-            tx.commit().await.map_err(|_| "release unavailable")?;
-            crate::update::notify_changed();
         }
-        self.update_status().await
+        // The one check, after every wait. The writer lock keeps the authority from ending
+        // before the commit, and a refusal here rolls the quiet window back.
+        admission.check(&mut tx, &Owner).await?;
+        let before = switch.as_ref().map(crate::update::AutomaticSwitch::on);
+        if let (Some(switch), Some(automatic)) = (switch.as_mut(), automatic) {
+            switch.set(automatic)?;
+        }
+        if tx.commit().await.is_err() {
+            if let (Some(switch), Some(before)) = (switch.as_mut(), before) {
+                switch.set(before)?;
+            }
+            return Err("release unavailable");
+        }
+        crate::update::notify_changed();
+        Ok(())
     }
 
     /// `release.update.status`: the update state with `mode` and `reason` (J725 P3-4).

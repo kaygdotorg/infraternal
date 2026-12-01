@@ -919,37 +919,16 @@ impl Updater {
         lock.write_state(&state)
     }
 
-    /// Turn automatic apply on or off (owner setting, J1130). It lives in `state.json`, beside
-    /// the update's other durable facts, so the D295 database restore of an undone update never
-    /// takes the owner's choice back.
+    /// Hold the update folder to change automatic apply (owner setting, J1130), waiting for a
+    /// running check or switch. The setting lives in `state.json`, beside the update's other
+    /// durable facts, so the D295 database restore of an undone update never takes the owner's
+    /// choice back. The caller asks for authority after this wait and then writes.
     /// # Errors
-    /// The update folder is unsafe or the state could not be saved.
-    pub async fn set_automatic(&self, automatic: bool) -> Result<(), &'static str> {
-        self.set_automatic_as(automatic, None).await
-    }
-
-    /// [`Updater::set_automatic`] for an admitted caller, asked again once the folder is free.
-    /// # Errors
-    /// As [`Updater::set_automatic`], or the refusal of a caller who no longer passes.
-    pub async fn set_automatic_for(
-        &self,
-        automatic: bool,
-        caller: &dyn Caller,
-    ) -> Result<(), &'static str> {
-        self.set_automatic_as(automatic, Some(caller)).await
-    }
-
-    /// The body of [`Updater::set_automatic`] and [`Updater::set_automatic_for`].
-    async fn set_automatic_as(
-        &self,
-        automatic: bool,
-        caller: Option<&dyn Caller>,
-    ) -> Result<(), &'static str> {
+    /// The update folder is unsafe.
+    pub async fn hold_automatic(&self) -> Result<AutomaticSwitch, &'static str> {
         let lock = Locked::wait(&self.directory).await?;
-        still_permitted(caller).await?;
-        let mut state = status_of(&self.directory, &self.current);
-        state.automatic = automatic;
-        lock.write_state(&state)
+        let state = status_of(&self.directory, &self.current);
+        Ok(AutomaticSwitch { lock, state })
     }
 
     /// Start the periodic check: one task that sleeps between checks (no polling).
@@ -1210,6 +1189,36 @@ pub(crate) fn open_private(path: &Path) -> Result<std::fs::File, &'static str> {
         return Err("the downloaded release is unsafe");
     }
     Ok(file)
+}
+
+/// The automatic apply switch, with the update folder locked while this value lives
+/// ([`Updater::hold_automatic`]). A settings change writes it together with its other values.
+pub struct AutomaticSwitch {
+    /// Held so no check or switch changes the state in between.
+    lock: Locked,
+    /// The state as read under the lock, rewritten whole.
+    state: UpdateState,
+}
+
+impl AutomaticSwitch {
+    /// Whether staged releases apply by themselves, as last written.
+    #[must_use]
+    pub const fn on(&self) -> bool {
+        self.state.automatic
+    }
+
+    /// Save the switch.
+    /// # Errors
+    /// The state could not be saved; the saved value is then unchanged.
+    pub fn set(&mut self, automatic: bool) -> Result<(), &'static str> {
+        let state = UpdateState {
+            automatic,
+            ..self.state.clone()
+        };
+        self.lock.write_state(&state)?;
+        self.state = state;
+        Ok(())
+    }
 }
 
 /// A staged release [`Updater::confirm_staged`] just re-verified against the channel.
