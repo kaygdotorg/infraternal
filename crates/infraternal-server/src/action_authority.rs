@@ -22,10 +22,12 @@
 //! person, the action, the resolved target and the outcome. A change has its own row. Reads and
 //! refusals are counted per caller, action, target, outcome and minute, so repeating them cannot
 //! grow the table at the caller's request rate; past [`COUNTED_TARGETS_PER_MINUTE`] targets in a
-//! minute, further targets share the entry with an empty one. A read that its caller cancels, or that ends with its
-//! connection, is counted as failed, `abandoned`. Entries live [`AUDIT_RETENTION_SECONDS`]. Each outcome is
-//! also logged, because rolling an update back restores the database copy taken before it (D295)
-//! and with it the audit as it was then.
+//! minute, further targets share the entry with an empty one. A read that its caller cancels, or
+//! that ends with its connection, is counted as failed, `abandoned`. Entries live
+//! [`AUDIT_RETENTION_SECONDS`]. Each outcome is also logged, because rolling an update back
+//! restores the database copy taken before it (D295) and with it the audit as it was then. The
+//! log therefore names the account and the target too, and a change is logged when it is
+//! admitted, before it can restore anything.
 
 use crate::auth::Auth;
 use infraternal_plugin_api::{
@@ -150,6 +152,7 @@ impl Gate {
             Err(Refusal::Unavailable) if self.is_local_operator() => {
                 tracing::warn!(
                     action = call.action.id,
+                    target = call.target.as_deref().unwrap_or_default(),
                     "the action audit could not be written; the local operator's action runs and is logged only"
                 );
                 Ok(Arc::new(Admitted {
@@ -199,6 +202,16 @@ impl Gate {
                     )
                 };
                 tx.commit().await.map_err(unavailable)?;
+                if pending.is_some() {
+                    // On record outside the database before the change can start: a roll back
+                    // restores an older copy, and with it forgets the row just written.
+                    self.log(
+                        &call.action,
+                        person.as_deref(),
+                        call.target.as_deref(),
+                        ("pending", ""),
+                    );
+                }
                 Ok(Arc::new(Admitted {
                     gate: self.clone(),
                     action: call.action,
@@ -224,7 +237,12 @@ impl Gate {
                 .await
                 .map_err(unavailable)?;
                 tx.commit().await.map_err(unavailable)?;
-                self.log(&call.action, "denied", refusal.code());
+                self.log(
+                    &call.action,
+                    self.caller.person(),
+                    call.target.as_deref(),
+                    ("denied", refusal.code()),
+                );
                 prune_if_due(&self.pool, now).await;
                 Err(refusal)
             }
@@ -365,12 +383,21 @@ impl Gate {
         tx.commit().await
     }
 
-    /// Log one outcome. The line survives a database restore; it names no secret and no input.
-    fn log(&self, action: &ActionDef, state: &str, result: &str) {
+    /// Log one admission or outcome with who acted and on what. The line survives a database
+    /// restore; it names an account id and a validated target, never a secret or other input.
+    fn log(
+        &self,
+        action: &ActionDef,
+        person: Option<&str>,
+        target: Option<&str>,
+        (state, result): (&str, &str),
+    ) {
         tracing::info!(
             action = action.id,
             surface = self.surface.label(),
             actor = self.caller.actor().0,
+            person = person.unwrap_or_default(),
+            target = target.unwrap_or_default(),
             state,
             result,
             "governed_action"
@@ -417,7 +444,12 @@ impl Drop for Admitted {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        gate.log(&action, "failed", "abandoned");
+        gate.log(
+            &action,
+            person.as_deref(),
+            target.as_deref(),
+            ("failed", "abandoned"),
+        );
         runtime.spawn(async move {
             if gate
                 .count_abandoned(&action, person.as_deref(), target.as_deref())
@@ -543,7 +575,17 @@ impl Admission for Admitted {
                 (Err(_), Some(refusal)) => ("denied", refusal.code()),
                 (Err(reason), None) => ("failed", reason),
             };
-            self.gate.log(&self.action, state, result);
+            let target = self
+                .target
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            self.gate.log(
+                &self.action,
+                self.person.as_deref(),
+                target.as_deref(),
+                (state, result),
+            );
             let Ok(now) = now() else { return };
             if self.unrecorded {
                 return;

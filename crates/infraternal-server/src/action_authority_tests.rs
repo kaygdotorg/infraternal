@@ -572,3 +572,87 @@ async fn refused_attempts_on_different_targets_are_counted_apart_and_bounded() {
         assert_eq!(*unnamed, calls - COUNTED_TARGETS_PER_MINUTE - 1);
     }
 }
+
+/// What a test's log subscriber printed.
+#[derive(Clone, Default)]
+struct Printed(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Printed {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Printed {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+
+/// A roll back restores an older database and forgets the audit row, so the log alone must say who
+/// did what: a change is logged with its account and target when admitted and again when it ends,
+/// and a refusal names both too (J1494 B2).
+#[tokio::test]
+async fn the_log_names_who_acted_and_on_what_before_and_after_a_change() {
+    let (pool, _) = fixture().await;
+    let printed = Printed::default();
+    // With a single registered subscriber the tracing library decides whether a log line is wanted
+    // from whichever thread reaches it first, so a parallel test could switch it off here. A second
+    // one, kept alive, makes it ask every subscriber.
+    let _other = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish(),
+    );
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(printed.clone())
+            .finish(),
+    );
+    let lines = || -> Vec<String> {
+        String::from_utf8(printed.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("governed_action"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let call = |target: &str| ActionCall {
+        action: CHANGE,
+        target: Some(target.to_owned()),
+        grant: &Owner,
+    };
+    let owner = session(&pool, "owner", "acting", 0).await;
+    let admitted = owner.admit(&call("target-before")).await.unwrap();
+    let before = lines();
+    assert_eq!(before.len(), 1, "{before:?}");
+    for part in ["pending", "person=\"owner\"", "target=\"target-before\""] {
+        assert!(before[0].contains(part), "{part}: {}", before[0]);
+    }
+    admitted.name_target("target-resolved".to_owned());
+    admitted.finish(Ok(())).await;
+    let member = session(&pool, "member", "refused", 0).await;
+    assert!(member.admit(&call("target-denied")).await.is_err());
+    let after = lines();
+    assert_eq!(after.len(), 3, "{after:?}");
+    for (line, parts) in [
+        (
+            &after[1],
+            ["complete", "person=\"owner\"", "target=\"target-resolved\""],
+        ),
+        (
+            &after[2],
+            ["denied", "person=\"member\"", "target=\"target-denied\""],
+        ),
+    ] {
+        for part in parts {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+    }
+}
