@@ -5625,3 +5625,21 @@ access (#341 B19).
      - **Node separation.** The AI agent's own machine may never hold the
        proxy role.
      - **Grants.** Grants come from the app only (D410, no exception).
+
+416. **The server becomes the coordinator role (owner, 2026-12-01, #580;
+     extends D163, D197, D402; amends D10; opens HA work under D19, D136):**
+     - **Coordinator role only.** The server becomes the coordinator role. It
+       only coordinates; other duties are node roles (logs, canvas/UI,
+       publish, relay, Secrets, credential proxy, backup): "the server should
+       become a role coordinator and it should only do coordination while the
+       nodes marked as logs should do logs, marked as canvas should have
+       canvas/ui, marked as publish should be able to publish services".
+     - **Original canvas direction.** Detaching the canvas into the clients
+       was the original idea so that the server does not see the actual
+       traffic.
+     - **Trust model.** The server stays trusted (D8).
+     - **Order.** Less traffic through the server first, then HA.
+     - **HA.** Active/active coordinators with an odd number (3) later; the
+       first slice is one active and one standby that the owner promotes. The
+       replication library is a foundation choice brought to the owner with
+       measurements.
