@@ -1019,6 +1019,10 @@ fn private_directory(metadata: &std::fs::Metadata) -> bool {
 
 /// Whether `metadata` (from `lstat`, so a symlink is never a directory) is a directory
 /// owned by `expected_uid` with no group or other access.
+#[expect(
+    clippy::verbose_bit_mask,
+    reason = "explicit octal group/other permission mask 0o077 for auditability"
+)]
 pub(crate) fn private_directory_owned_by(metadata: &std::fs::Metadata, expected_uid: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
     metadata.is_dir() && metadata.uid() == expected_uid && metadata.mode() & 0o077 == 0
