@@ -381,8 +381,13 @@ manual release:
    rollback route and restores the test server.
 
 It holds one lock, resumes an unfinished attempt, publishes at most one release
-in six hours, and stops at the first failure. It may use only the stored release
-credentials named in D23. Only the owner deploys the signer Worker (D224).
+in six hours, and stops at the first failure. Before it builds, it proves that
+the signer accepts its tokens with an empty request, which changes nothing.
+
+It uses the release credentials named in D23. Publication also needs the upload
+keys of the release bucket, and a rollback needs the signer's rollback token.
+The runner never uses a stored SSH key (D148), and only the owner deploys the
+signer Worker (D224).
 
 A server with automatic apply on can take a published release before step 4
 ends. The pointer rollback stops servers that have not switched yet. A server
