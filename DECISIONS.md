@@ -5656,3 +5656,6 @@ access (#341 B19).
        first slice is one active and one standby that the owner promotes. The
        replication library is a foundation choice brought to the owner with
        measurements.
+     - **Grant key.** Session permissions are signed by a separate
+       short-lived grant key that the CA certifies (owner, 2026-12-01,
+       agreed).
