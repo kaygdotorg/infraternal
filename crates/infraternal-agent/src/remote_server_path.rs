@@ -436,6 +436,9 @@ async fn to_enrolled(
 enum Steered {
     /// The session or its transport ended; the caller reconnects.
     Ended,
+    /// A host network-change or wake event requires dropping the old link and
+    /// redialing immediately without waiting for transport timers (#580).
+    NetworkChanged,
     /// The server marked the installation permanently retired.
     Retired(io::Error),
     /// A TCP link was replaced by a separately proven QUIC link.
@@ -860,6 +863,7 @@ pub(super) async fn run(
     renewal: Option<&crate::remote_renewal::RenewalIdentity>,
     registry: crate::plugin_control::Registry,
     connected: tokio::sync::watch::Sender<bool>,
+    network_changes: infraternal_plugin_api::network_change::NetworkChanges,
 ) -> io::Result<()> {
     Box::pin(run_observed(
         identity,
@@ -867,6 +871,7 @@ pub(super) async fn run(
         renewal,
         registry,
         connected,
+        network_changes,
         #[cfg(any(test, feature = "native-streams"))]
         None,
     ))
@@ -889,10 +894,11 @@ pub(super) async fn run_observed(
     renewal: Option<&crate::remote_renewal::RenewalIdentity>,
     registry: crate::plugin_control::Registry,
     connected: tokio::sync::watch::Sender<bool>,
+    network_changes: infraternal_plugin_api::network_change::NetworkChanges,
     #[cfg(any(test, feature = "native-streams"))] observer: Option<&super::FailureObserver<'_>>,
 ) -> io::Result<()> {
     if identity.endpoint.is_none() {
-        return run_https(identity, state, renewal, registry, connected).await;
+        return run_https(identity, state, renewal, registry, connected, network_changes).await;
     }
     // No preference is valid; an error means the local worker is unavailable.
     // The retry owner replaces only a terminated worker before reconnecting.
@@ -900,6 +906,7 @@ pub(super) async fn run_observed(
         .initialize_paths()
         .await
         .map_err(|_| io::ErrorKind::Other)?;
+    let mut net_rx = network_changes.subscribe();
     let mut live = None;
     let mut force_fallback = false;
     let mut reason = ServerLinkReason::MeshUnavailable;
@@ -915,7 +922,17 @@ pub(super) async fn run_observed(
         let mut link = if let Some(link) = live.take() {
             link
         } else {
-            match available(identity, renewal, &registry, force_fallback).await {
+            let dial = tokio::select! {
+                biased;
+                result = available(identity, renewal, &registry, force_fallback) => Some(result),
+                () = crate::network_watch::wait_recovery_change(&mut net_rx) => None,
+            };
+            let Some(dial_result) = dial else {
+                force_fallback = false;
+                backoff = Duration::from_millis(200);
+                continue;
+            };
+            match dial_result {
                 Ok(link) => {
                     force_fallback = false;
                     // Available proves only its mesh dial before activation.
@@ -947,21 +964,38 @@ pub(super) async fn run_observed(
                     // public HTTPS origin; app windows need QUIC lanes, so they
                     // wait for the next direct dial after this session ends
                     // (#146).
-                    if identity.public_origin.is_some()
-                        && https_once(
-                            identity,
-                            &state,
-                            renewal,
-                            &registry,
-                            &connected,
-                            &https_notes,
-                        )
-                        .await?
-                    {
-                        registry.capabilities(0);
+                    if identity.public_origin.is_some() {
+                        let https_res = tokio::select! {
+                            biased;
+                            res = https_once(
+                                identity,
+                                &state,
+                                renewal,
+                                &registry,
+                                &connected,
+                                &https_notes,
+                            ) => Some(res?),
+                            () = crate::network_watch::wait_recovery_change(&mut net_rx) => None,
+                        };
+                        match https_res {
+                            Some(true) => registry.capabilities(0),
+                            Some(false) => {}
+                            None => {
+                                registry.capabilities(0);
+                                connected.send_replace(false);
+                                backoff = Duration::from_millis(200);
+                                continue;
+                            }
+                        }
                     }
-                    tokio::time::sleep(retry_delay(backoff, attempt_started.elapsed())).await;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    tokio::select! {
+                        () = tokio::time::sleep(retry_delay(backoff, attempt_started.elapsed())) => {
+                            backoff = (backoff * 2).min(MAX_BACKOFF);
+                        }
+                        () = crate::network_watch::wait_recovery_change(&mut net_rx) => {
+                            backoff = Duration::from_millis(200);
+                        }
+                    }
                     continue;
                 }
             }
@@ -987,26 +1021,33 @@ pub(super) async fn run_observed(
                 proof,
             );
             tokio::pin!(active);
-            if link.path.is_some() {
-                steer(
-                    &link,
-                    identity,
-                    &registry,
-                    cooling,
-                    &mut reason,
-                    active.as_mut(),
-                )
-                .await
-            } else {
-                replace_tcp(
-                    &link,
-                    identity,
-                    renewal,
-                    &registry,
-                    cooling,
-                    active.as_mut(),
-                )
-                .await
+            let run_link = async {
+                if link.path.is_some() {
+                    steer(
+                        &link,
+                        identity,
+                        &registry,
+                        cooling,
+                        &mut reason,
+                        active.as_mut(),
+                    )
+                    .await
+                } else {
+                    replace_tcp(
+                        &link,
+                        identity,
+                        renewal,
+                        &registry,
+                        cooling,
+                        active.as_mut(),
+                    )
+                    .await
+                }
+            };
+            tokio::select! {
+                biased;
+                steered = run_link => steered,
+                () = crate::network_watch::wait_recovery_change(&mut net_rx) => Steered::NetworkChanged,
             }
         };
         connected.send_replace(false);
@@ -1018,6 +1059,22 @@ pub(super) async fn run_observed(
                 cooling = false;
             }
             Steered::Retired(error) => return Err(error),
+            Steered::NetworkChanged => {
+                let lasted = started.elapsed();
+                reason = interruption_reason(&registry, was, reason);
+                if let Some(line) = notes.note(tokio::time::Instant::now(), || {
+                    format!(
+                        "Infraternal agent server link reset after host network change (link {was:?}, path reason {reason:?}, lasted {} ms); reconnecting",
+                        lasted.as_millis()
+                    )
+                }) {
+                    eprintln!("{line}");
+                }
+                cooling = false;
+                force_fallback = false;
+                backoff = Duration::from_millis(200);
+                report(&registry, None, reason);
+            }
             Steered::Ended => {
                 // A transport close can race a component down; the current
                 // applied preference owns the reason.
@@ -1041,8 +1098,14 @@ pub(super) async fn run_observed(
                     } else {
                         attempt_started.elapsed()
                     };
-                    tokio::time::sleep(retry_delay(backoff, elapsed)).await;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    tokio::select! {
+                        () = tokio::time::sleep(retry_delay(backoff, elapsed)) => {
+                            backoff = (backoff * 2).min(MAX_BACKOFF);
+                        }
+                        () = crate::network_watch::wait_recovery_change(&mut net_rx) => {
+                            backoff = Duration::from_millis(200);
+                        }
+                    }
                 }
             }
         }
@@ -1059,17 +1122,35 @@ async fn run_https(
     renewal: Option<&crate::remote_renewal::RenewalIdentity>,
     registry: crate::plugin_control::Registry,
     connected: tokio::sync::watch::Sender<bool>,
+    network_changes: infraternal_plugin_api::network_change::NetworkChanges,
 ) -> io::Result<()> {
+    let mut net_rx = network_changes.subscribe();
     let mut backoff = Duration::from_millis(200);
     let notes = https_link_notes();
     loop {
         let started = tokio::time::Instant::now();
-        let ran = https_once(identity, &state, renewal, &registry, &connected, &notes).await?;
+        let ran = tokio::select! {
+            biased;
+            res = https_once(identity, &state, renewal, &registry, &connected, &notes) => Some(res?),
+            () = crate::network_watch::wait_recovery_change(&mut net_rx) => None,
+        };
+        let Some(ran) = ran else {
+            registry.capabilities(0);
+            connected.send_replace(false);
+            backoff = Duration::from_millis(200);
+            continue;
+        };
         if ran && started.elapsed() >= Duration::from_secs(10) {
             backoff = Duration::from_millis(200);
         }
-        tokio::time::sleep(retry_delay(backoff, started.elapsed())).await;
-        backoff = (backoff * 2).min(MAX_BACKOFF);
+        tokio::select! {
+            () = tokio::time::sleep(retry_delay(backoff, started.elapsed())) => {
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+            () = crate::network_watch::wait_recovery_change(&mut net_rx) => {
+                backoff = Duration::from_millis(200);
+            }
+        }
     }
 }
 
