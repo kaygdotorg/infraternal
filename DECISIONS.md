@@ -5515,3 +5515,13 @@ access (#341 B19).
        guest vCPU count, RAM size and virtual disk capacity.
        [Mac resource limits](docs/design/microvm-macos-grill.md#are-these-full-vms-and-what-can-we-limit)
        [Virtual Machines grill](docs/design/microvm-grill.md)
+
+413. **Link edits apply without review and keep item history (owner,
+     2026-11-29, #609):**
+     - Apply valid link edits without a review queue.
+     - Each changed field shows the link ID and time.
+     - Keep encrypted item versions and let a vault editor restore an
+       earlier version in one click.
+     - Recorded 2026-12-01 from the owner answers in
+       `docs/design/secrets-access-grill-v5.md`, commit `99362cfba` on
+       `j1375-secrets-one-product`.
