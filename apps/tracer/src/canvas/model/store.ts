@@ -9,6 +9,10 @@ import { parseDocument, type CanvasDocument } from "./schema";
 import type { LayoutEdit } from "./operations";
 import { canvasKey } from "../../account-storage";
 
+/**
+ * Where a canvas keeps its layout. The product's store is the server's shared document (`server-store.ts`); mockups and tests
+ * use one of the small stores below. A member marked optional is something only some stores can do.
+ */
 export interface CanvasStore {
   readonly acceptsPendingReferences?: boolean;
   readonly pending?: boolean;
@@ -17,6 +21,8 @@ export interface CanvasStore {
   save(doc: CanvasDocument, splits?: ReadonlyMap<string, LayoutEdit>, before?: CanvasDocument, unresolved?: ReadonlySet<string>): Promise<void>;
   current?(): CanvasDocument;
   unresolvedWindow?(id: string): boolean;
+  /** The account lifetime the canvas belongs to now; it moves with this page's own passkey confirmation (#706). */
+  readonly lifetime?: string | undefined;
   flush?(): void;
   dispose?(): void;
   /** Read the latest projection after asynchronous work instead of retaining an obsolete event snapshot. */
