@@ -24,6 +24,7 @@ pub mod login_access;
 pub mod mesh_publish;
 pub mod mesh_ssh_files;
 pub mod mesh_view;
+pub mod network_change;
 pub mod node_channel;
 pub mod present;
 pub mod release_version;
