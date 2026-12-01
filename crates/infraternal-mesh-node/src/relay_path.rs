@@ -448,12 +448,18 @@ impl SessionNotices {
     }
 }
 
+/// Fresh handshakes once a relay carries again or forms a link after a network change.
+#[path = "relay_path_carry.rs"]
+mod carry;
+
 /// Holds a connected relay session and the peer links that use it.
 struct Live {
     /// Relay slot that owns this connection.
     index: usize,
     client: Session,
     links: RwLock<HashMap<LinkId, HostId>>,
+    /// Relayed datagrams and notices received, for a carrier with no transport counts.
+    arrived: AtomicU64,
 }
 
 /// Tracks one peer's relay control state and active path callbacks.
@@ -469,6 +475,8 @@ struct Peer {
     prepare_handshake: Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
     /// Starts a handshake through the engine that owns this peer.
     handshake_starter: Arc<dyn Fn() + Send + Sync>,
+    /// Sends a fresh handshake through the relay entrance now (see [`carry`]).
+    rehandshake: Arc<dyn Fn() + Send + Sync>,
     /// Updates this peer's route from the live relay MTU, or re-derives its direct-path budget.
     route_mtu_updater: RouteMtuUpdater,
     /// Moves the engine's endpoint for this peer back to its direct endpoint, keeping the
@@ -1369,9 +1377,10 @@ impl RelayPaths {
             tokens: AtomicU64::new(token_seed()),
             probes: OnceLock::new(),
         });
-        let drivers = (0..shared.relays.len())
+        let mut drivers: Vec<_> = (0..shared.relays.len())
             .map(|index| tokio::spawn(drive(shared.clone(), index)))
             .collect();
+        drivers.push(tokio::spawn(carry::watch(shared.clone())));
         Self {
             shared,
             drivers,
@@ -1466,6 +1475,7 @@ impl RelayPaths {
         };
         let prepare_handshake = endpoint_updater.handshake_preparer(&relayed_peer)?;
         let handshake_starter = endpoint_updater.handshake_starter(&relayed_peer)?;
+        let rehandshake = endpoint_updater.rehandshake(&relayed_peer)?;
         let both_start = endpoint_updater.starts_from_both_ends();
         let route_mtu_updater = endpoint_updater.route_mtu_updater(kernel);
         let restore = endpoint_updater.restorer(kernel)?;
@@ -1484,6 +1494,7 @@ impl RelayPaths {
             tokens: tokens.clone(),
             prepare_handshake,
             handshake_starter,
+            rehandshake,
             route_mtu_updater,
             use_direct,
             restore,
@@ -1931,6 +1942,7 @@ async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         };
+        live.arrived.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "test-support")]
         shared
             .counters
@@ -2544,10 +2556,13 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
     // retained with an endpoint-only update; incomplete handshakes are reset on
     // both ends, which then start the replacement session after settling.
     if linked && (prepare || !was_linked) && !peer.starting.swap(true, Ordering::AcqRel) {
+        let shared = shared.clone();
         let peer = peer.clone();
         let prepare_handshake = peer.prepare_handshake.clone();
         let handshake_starter = peer.handshake_starter.clone();
+        let rehandshake = peer.rehandshake.clone();
         let initiates = peer.both_start || shared.local < peer.key;
+        let fresh = carry::recently_changed(&shared);
         tokio::spawn(async move {
             let prepared = tokio::task::spawn_blocking(move || prepare_handshake())
                 .await
@@ -2559,7 +2574,14 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
             tokio::time::sleep(SETTLE).await;
             peer.starting.store(false, Ordering::Release);
             if initiates && read(&peer.active).is_some() {
-                let _ = tokio::task::spawn_blocking(move || handshake_starter()).await;
+                // A link formed within 30 s of a network change (including on a replaced
+                // relay connection) must send a fresh handshake even over a live session
+                // (J1487-3, W1).
+                if fresh || carry::recently_changed(&shared) {
+                    let _ = tokio::task::spawn_blocking(move || rehandshake()).await;
+                } else {
+                    let _ = tokio::task::spawn_blocking(move || handshake_starter()).await;
+                }
             }
         });
     }
@@ -2774,6 +2796,7 @@ async fn connect(
 async fn receive_notices(shared: &Arc<Shared>, live: &Live, mut notices: SessionNotices) {
     let index = live.index;
     while let Some(notice) = notices.next().await {
+        live.arrived.fetch_add(1, Ordering::Relaxed);
         let (token, link) = match notice {
             Notice::Linked { token, id } => (token, Some(id)),
             Notice::Unlinked { token } => (token, None),
@@ -2833,6 +2856,7 @@ async fn serve(
         index,
         client,
         links: RwLock::new(HashMap::new()),
+        arrived: AtomicU64::new(0),
     });
     *write(&shared.live[index]) = Some(live.clone());
     emit(shared, Event::RelayUp { relay: index });
@@ -3804,6 +3828,7 @@ mod review_j375_tests {
             index: 0,
             client: Session::Quic(Box::new(client)),
             links: RwLock::default(),
+            arrived: AtomicU64::new(0),
         });
         let maximum = live.client.max_datagram_size();
         assert_eq!(maximum, Some(1434));
@@ -3823,6 +3848,7 @@ mod review_j375_tests {
             tokens: vec![],
             prepare_handshake: Arc::new(|| Ok(())),
             handshake_starter: Arc::new(|| {}),
+            rehandshake: Arc::new(|| {}),
             route_mtu_updater: callback,
             use_direct: None,
             restore: Arc::new(|| Ok(())),
@@ -4062,6 +4088,7 @@ mod relay_identity_refresh_tests {
             index: 0,
             client: Session::Quic(Box::new(client)),
             links: RwLock::new(HashMap::new()),
+            arrived: AtomicU64::new(0),
         });
         *write(&shim.active) = Some((live, infraternal_plugin_relay::wire::LinkId(1)));
         paths.release(host).await;
@@ -4344,3 +4371,7 @@ mod mobile_retry_tests {
         paths.shutdown(false).await;
     }
 }
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "relay_path_carry_tests.rs"]
+mod carry_tests;
