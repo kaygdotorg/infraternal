@@ -3,6 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
+import { expectInlineSettingCard } from "./settings-card-row-audit";
 
 const captures = tracerEvidencePath("certificates-settings");
 const sizes = [
@@ -63,6 +64,7 @@ for (const theme of ["ink", "paper"]) for (const size of sizes) {
       const card = settings.locator(".ui-setting-list.ui-row-card");
       const row = card.locator(":scope > .ui-setting.ui-list-tint[data-setting='renew-early']");
       await expect(row).toBeVisible();
+      await expectInlineSettingCard(card);
       const metrics = await card.evaluate((element) => {
         const cardBounds = element.getBoundingClientRect(), cardStyle = getComputedStyle(element);
         const rowBounds = element.querySelector<HTMLElement>(":scope > .ui-setting")!.getBoundingClientRect();

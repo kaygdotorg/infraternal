@@ -21,7 +21,8 @@ for (const theme of ["ink", "paper"]) for (const size of sizes) {
     await page.goto(`/?mock=1&proto=product&fresh=1&bg=none&theme=${theme}&appwin=1`);
     await expect(page.locator(".ui-window").first()).toBeVisible();
     await page.keyboard.press(paletteShortcut);
-    await expect(page.getByRole("option", { name: /Open shell on build-01/ })).toBeVisible({ timeout: 25_000 });
+    // The product mock can seed either build-01 or the local test host; the picker needs any admitted shell.
+    await expect(page.getByRole("option", { name: /Open shell on/ })).toBeVisible({ timeout: 25_000 });
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "New window", exact: true }).click();
     const pop = page.locator(".aw-pop");
@@ -33,10 +34,46 @@ for (const theme of ["ink", "paper"]) for (const size of sizes) {
       const card = element.getBoundingClientRect(), style = getComputedStyle(element);
       const borders = Number.parseFloat(style.borderLeftWidth) + Number.parseFloat(style.borderRightWidth);
       const rows = [...element.querySelectorAll<HTMLElement>(":scope > .aw-row")];
-      return { cardWidth: card.width, borders, rows: rows.map((row) => ({ width: row.getBoundingClientRect().width, height: row.getBoundingClientRect().height, tinted: row.classList.contains("ui-list-tint") })) };
+      return { cardWidth: card.width, borders, rows: rows.map((row) => {
+        const name = row.querySelector<HTMLElement>(".aw-name")!;
+        const sub = row.querySelector<HTMLElement>(".aw-sub")!;
+        const nameRect = name.getBoundingClientRect(), subRect = sub.getBoundingClientRect();
+        return {
+          width: row.getBoundingClientRect().width,
+          height: row.getBoundingClientRect().height,
+          tinted: row.classList.contains("ui-list-tint"),
+          name: name.textContent?.trim() ?? "",
+          sub: sub.textContent?.trim() ?? "",
+          sameLine: Math.min(nameRect.bottom, subRect.bottom) > Math.max(nameRect.top, subRect.top)
+            && nameRect.right <= subRect.left + 1,
+        };
+      }) };
     }));
     expect(metrics.every(({ rows }) => rows.length > 0 && rows.every((row) => row.tinted))).toBe(true);
     expect(metrics.every(({ cardWidth, borders, rows }) => rows.every((row) => Math.abs(row.width - (cardWidth - borders)) <= 1))).toBe(true);
+    const knownShortPairs = metrics.flatMap(({ rows }) => rows).filter((row) =>
+      (row.name === "Shell" && row.sub === "test-host") || (row.name === "Browser" && row.sub === "Getting started"),
+    );
+    expect(knownShortPairs.map(({ name, sub }) => `${name}: ${sub}`)).toEqual(expect.arrayContaining(["Shell: test-host", "Browser: Getting started"]));
+    expect.soft(knownShortPairs.every((row) => row.sameLine), "short row values stay beside their labels").toBe(true);
+    const longTitle = "A long app window title that cannot fit beside its name and should wrap below the label";
+    await page.request.post("/__mock/appwin/config", { data: { windows: [{
+      window_id: 401, owner_pid: 504, app_name: "Browser", title: longTitle, bundle_id: "test.browser", app_version: "1.0",
+      layer: 0, frame: [60, 40, 1200, 800], on_screen: true, app: "browser",
+    }] } });
+    const longRow = pop.locator(".aw-row").filter({ hasText: longTitle });
+    await expect(longRow).toHaveCount(1, { timeout: 10_000 });
+    await expect.poll(() => longRow.locator(".ui-row-paired").getAttribute("data-stacked"), { timeout: 10_000 }).toBe("");
+    const longRowAlignment = await longRow.evaluate((row) => {
+      const name = row.querySelector<HTMLElement>(".aw-name")!.getBoundingClientRect();
+      const sub = row.querySelector<HTMLElement>(".aw-sub")!.getBoundingClientRect();
+      return { stacked: row.querySelector(".ui-row-paired")!.hasAttribute("data-stacked"), nameLeft: name.left, nameBottom: name.bottom, subLeft: sub.left, subTop: sub.top };
+    });
+    expect(longRowAlignment.stacked).toBe(true);
+    expect(longRowAlignment.subTop, "a long row value starts below its label").toBeGreaterThanOrEqual(longRowAlignment.nameBottom - 1);
+    expect(Math.abs(longRowAlignment.subLeft - longRowAlignment.nameLeft), "a long row value aligns to the label").toBeLessThanOrEqual(1);
+    await page.request.post("/__mock/appwin/config", { data: { reset: true } });
+    await expect(pop.getByRole("option", { name: /Browser, Getting started/ })).toBeVisible({ timeout: 10_000 });
     if (size.touch) expect(metrics.flatMap(({ rows }) => rows).every((row) => row.height >= 44)).toBe(true);
     else {
       const active = pop.locator(".aw-row.ui-list-tint").first();

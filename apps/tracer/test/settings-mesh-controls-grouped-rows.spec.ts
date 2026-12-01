@@ -3,6 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
+import { expectInlineSettingCard } from "./settings-card-row-audit";
 
 const captures = tracerEvidencePath("mesh-settings-controls");
 const sizes = [
@@ -66,6 +67,7 @@ for (const item of pages) for (const theme of ["ink", "paper"]) for (const size 
       const settings = page.locator(`.ui-window[data-window-id="s-mesh-${item.id}"]`);
       const card = settings.locator(".ui-setting-list.ui-row-card");
       await expect(card).toBeVisible();
+      await expectInlineSettingCard(card);
       const rows = card.locator(":scope > .ui-setting.ui-list-tint");
       await expect(rows).toHaveCount(item.count);
       if (item.id === "keys") {

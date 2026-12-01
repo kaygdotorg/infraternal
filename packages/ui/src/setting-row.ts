@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * One setting as a row (issue #304), in one column on one left edge: its name, a one-line plain explanation, its value with
- * a Reset that appears only when the value is not the default, and (for typed settings) under them the default and allowed range.
+ * One setting as a row (issue #304): its name and value with a Reset that appears only when the value is not the default.
+ * Ungrouped settings keep the explanatory copy and allowed range below the control. Grouped settings use one inline row and
+ * return that copy as a note to place below the card.
  *
  *   Connection keys
  *   How often every machine swaps the keys that encrypt mesh traffic (WireGuard).
@@ -10,8 +11,8 @@
  *
  * Switch and choice rows omit the "Default …" caption by default because their options already speak for themselves (TASTE §4, #598).
  *
- * Stacked rather than side by side because a window can be a fifth of the screen wide (five to a row): a field beside the
- * name would leave the name a sliver and wrap it.
+ * The default layout stays stacked because an ungrouped setting can be in a narrow pane. A shared grouped card opts into
+ * the inline layout after its card has established a useful row width.
  *
  * The value control depends on the kind (`setting-value.ts`): a **typed** value (a duration, a count, a text) is a text field
  * in the setting's own unit; a **choice** is the shared segmented control; a **switch** is the shared switch. Only a typed
@@ -46,6 +47,8 @@ export interface SettingRowOptions {
    * "Default On", "Default System" and "Default Mine" do not add noise (TASTE §4, #211, #598).
    */
   caption?: boolean;
+  /** Keeps the label and value control on one row and exposes help/range as `note` for placement below a grouped card. */
+  layout?: "inline";
   /**
    * Called with a valid new value after it is saved. A store that can say no (a server) returns a promise: when it resolves to a
    * sentence, or fails, the row puts the previous value back and shows the sentence as a refusal, so the screen never keeps a
@@ -57,6 +60,8 @@ export interface SettingRowOptions {
 /** A setting row on screen: its element, its value, and the ways to put a stored value in, highlight it and let it go. */
 export interface SettingRow {
   readonly root: HTMLElement;
+  /** Help and range for an inline row; the caller places this below the shared card. */
+  readonly note?: HTMLElement;
   value(): SettingValue;
   /** Puts a value that came from the store on screen (not a save): a row is drawn before a server has answered. */
   set(value: SettingValue): void;
@@ -65,13 +70,36 @@ export interface SettingRow {
   dispose(): void;
 }
 
+/** Stacks an inline row's control only when its label and control cannot fit across the card. */
+function fitInlineRow(root: HTMLElement): () => void {
+  const title = root.querySelector<HTMLElement>(".ui-setting-title")!;
+  const control = root.querySelector<HTMLElement>(".ui-setting-control")!;
+  const fit = (): void => {
+    if (!root.isConnected) return;
+    root.removeAttribute("data-stacked");
+    const style = getComputedStyle(root);
+    const inset = (Number.parseFloat(style.paddingInlineStart) || 0) + (Number.parseFloat(style.paddingInlineEnd) || 0);
+    const gap = Number.parseFloat(style.columnGap) || 0;
+    const available = root.clientWidth - inset;
+    const needsStack = title.scrollWidth + gap + control.scrollWidth > available + 1;
+    root.toggleAttribute("data-stacked", needsStack);
+  };
+  const observer = new ResizeObserver(fit);
+  observer.observe(root);
+  observer.observe(title);
+  observer.observe(control);
+  fit();
+  void document.fonts?.ready.then(fit);
+  return () => observer.disconnect();
+}
+
 /** Counter-clockwise arrow: back to the default. */
 export const RESET_ICON = '<path d="M4.5 12a7.5 7.5 0 1 0 2.4-5.5"/><path d="M4.5 4.5v4h4"/>';
 
 /** Gives each row its own element ids, so its label and help can be read out with its field. */
 let serial = 0;
 
-/** Builds one setting row: the control for its kind, a Reset, its default and range, and an inline refusal for a bad value. */
+/** Builds a setting row with its control and Reset; inline rows return their help and range for a note below the card. */
 export function createSettingRow(options: SettingRowOptions): SettingRow {
   const { spec } = options;
   const n = ++serial;
@@ -92,9 +120,19 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
     <div class="ui-setting-refusal" aria-hidden="true"><div><p id="ui-setting-${n}-refusal" role="status"></p></div></div>`;
   const q = <T extends HTMLElement>(selector: string): T => root.querySelector<T>(selector)!;
   q(".ui-setting-title").textContent = options.title;
-  q(".ui-setting-explain").textContent = options.explain;
-  if (options.caption ?? isTyped(spec)) q(".ui-setting-caption").textContent = captionFor(spec);
-  else q(".ui-setting-caption").remove();
+  const explain = q<HTMLElement>(".ui-setting-explain");
+  explain.textContent = options.explain;
+  const caption = q<HTMLElement>(".ui-setting-caption");
+  if (options.caption ?? isTyped(spec)) caption.textContent = captionFor(spec);
+  else caption.remove();
+  let note: HTMLElement | undefined;
+  if (options.layout === "inline") {
+    root.dataset.layout = "inline";
+    note = document.createElement("div");
+    note.className = "ui-setting-note";
+    note.append(explain);
+    if (caption.parentElement) note.append(caption);
+  }
   const reset = q<HTMLButtonElement>(".ui-setting-reset");
   const control = q<HTMLElement>(".ui-setting-control");
   const refusal = q<HTMLElement>(".ui-setting-refusal");
@@ -187,10 +225,12 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
   const onReset = (): void => save(defaultValue(spec));
   reset.addEventListener("click", onReset);
   show();
+  const stopFit = options.layout === "inline" ? fitInlineRow(root) : undefined;
 
   let foundTimer = 0;
   return {
     root,
+    ...(note ? { note } : {}),
     value: () => saved,
     set(value) { saved = value; show(); },
     found() {
@@ -202,9 +242,11 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
     },
     dispose() {
       window.clearTimeout(foundTimer);
+      stopFit?.();
       for (const stop of cleanups) stop();
       reset.removeEventListener("click", onReset);
       root.remove();
+      note?.remove();
     },
   };
 }

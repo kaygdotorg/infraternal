@@ -59,10 +59,13 @@ export function renderUpdates(cx: Ctx, pane: HTMLElement, source: UpdatesSource)
   actions.append(apply, check, back);
 
   const settings = el("div", "ui-setting-list ui-row-card");
+  // The shared setting rows are inline; their help belongs to one note below the card.
+  const settingsNote = el("div", "ui-row-card-note");
   const refuse = (error: unknown): string => (error instanceof Error ? error.message : "Update action failed. Check your connection and try again.");
   const channel = createSettingRow({
     id: "update-channel", title: "Channel", spec: CHANNEL, value: source.facts().channel,
     explain: "Stable is the tested release. Edge gets every build first and may break.",
+    layout: "inline",
     onSave: (v: SettingValue) => {
       if (v !== "edge") return source.setChannel(v as Channel).then(() => undefined, refuse);
       // Edge asks first, naming the risk (owner, 2026-11-22). Staying on Stable puts the switch back; nothing was sent.
@@ -76,16 +79,19 @@ export function renderUpdates(cx: Ctx, pane: HTMLElement, source: UpdatesSource)
   const quiet = createSettingRow({
     id: "update-quiet", title: "Quiet window", spec: QUIET, value: source.facts().quietMinutes,
     explain: "An update installs only after nobody has typed or opened a session for this long.",
+    layout: "inline",
     onSave: (v: SettingValue) => source.setQuietMinutes(Number(v)).then(() => undefined, refuse),
   });
   channel.root.classList.add("ui-list-tint");
   quiet.root.classList.add("ui-list-tint");
   settings.append(channel.root, quiet.root);
+  if (channel.note) settingsNote.append(channel.note);
+  if (quiet.note) settingsNote.append(quiet.note);
 
   const historyHead = heading("History");
   const history = createKeyValueList("Update history");
   const older = el("p", "cl-settings-later");
-  root.append(status.root, detail, actions, refusal, settings, historyHead, history.root, older);
+  root.append(status.root, detail, actions, refusal, settings, settingsNote, historyHead, history.root, older);
   pane.append(root);
 
   /** Runs one owner action; a refusal (not the owner, no fresh sign-in, nothing to do) is said under the buttons, in the server's sentence. */

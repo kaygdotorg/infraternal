@@ -74,11 +74,20 @@ for (const theme of ["ink", "paper"]) for (const size of sizes) {
           cardBorders: Number.parseFloat(style.borderLeftWidth) + Number.parseFloat(style.borderRightWidth),
           rowWidth: rowBounds.width,
           rowHeight: rowBounds.height,
+          insetLeft: row.querySelector<HTMLElement>(".ui-sp-label")!.getBoundingClientRect().left - cardBounds.left - Number.parseFloat(style.borderLeftWidth),
+          insetRight: cardBounds.right - Number.parseFloat(style.borderRightWidth) - row.querySelector<HTMLElement>(".ui-window-action")!.getBoundingClientRect().right,
+          labelActionCenterDelta: Math.abs((row.querySelector<HTMLElement>(".ui-sp-label")!.getBoundingClientRect().top + row.querySelector<HTMLElement>(".ui-sp-label")!.getBoundingClientRect().height / 2) - (row.querySelector<HTMLElement>(".ui-window-action")!.getBoundingClientRect().top + row.querySelector<HTMLElement>(".ui-window-action")!.getBoundingClientRect().height / 2)),
+          hintInRow: row.querySelector<HTMLElement>(".ui-sp-hint")?.textContent?.trim() ?? "",
+          note: card.parentElement?.querySelector<HTMLElement>(":scope > .ui-row-card-note")?.textContent?.trim() ?? "",
         };
       }));
       expect(measurements.every((row) => row.grouped), "the sign-out action is in a card").toBe(true);
       expect(measurements.every((row) => row.tinted), "each card row uses the shared tint class").toBe(true);
       expect(measurements.every((row) => Math.abs(row.rowWidth - (row.cardWidth - row.cardBorders)) <= 1), "card rows fill the card width").toBe(true);
+      expect(measurements.every((row) => row.insetLeft >= 11 && row.insetRight >= 11), "the label and action stay inside the shared card inset").toBe(true);
+      expect(measurements.every((row) => row.labelActionCenterDelta <= 2), "the label and action share one line").toBe(true);
+      expect(measurements.every((row) => row.hintInRow === ""), "the description is not a second row line").toBe(true);
+      expect(measurements.every((row) => row.note.includes("You will need your passkey")), "the description is the card footnote").toBe(true);
       if (size.touch) expect(measurements.every((row) => row.rowHeight >= 44), "phone rows meet the touch target").toBe(true);
       await page.screenshot({ path: resolve(captures, `profile-${theme}-${size.width}x${size.height}.png`) });
     } finally {

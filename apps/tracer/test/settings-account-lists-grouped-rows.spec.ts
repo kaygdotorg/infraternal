@@ -3,6 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
+import { expectInlineSettingCard } from "./settings-card-row-audit";
 
 const captures = tracerEvidencePath("account-settings-lists");
 const sizes = [
@@ -67,6 +68,7 @@ for (const item of pages) for (const theme of ["ink", "paper"]) for (const size 
       const listCard = settings.locator(".ui-sp-devices.ui-row-card");
       await expect(settingCard).toBeVisible();
       await expect(listCard).toBeVisible();
+      await expectInlineSettingCard(settingCard);
       const groups = await settings.locator(".ui-row-card").evaluateAll((nodes) => nodes.map((node) => {
         const card = node as HTMLElement;
         const bounds = card.getBoundingClientRect(), style = getComputedStyle(card);

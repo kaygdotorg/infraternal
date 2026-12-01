@@ -69,24 +69,58 @@ for (const item of pages) for (const theme of ["ink", "paper"]) for (const size 
       expect(await lists.count()).toBeGreaterThan(0);
       expect(await settings.locator(".ui-sp-list.ui-row-card").count(), "every Appearance choice group is a card").toBe(await lists.count());
       const measurements = await settings.locator(".ui-sp-list.ui-row-card").evaluateAll((nodes) => nodes.map((node) => {
+        const lineCount = (element: HTMLElement): number => {
+          const range = document.createRange();
+          range.selectNodeContents(element);
+          return new Set([...range.getClientRects()].filter((rect) => rect.width > 0).map((rect) => Math.round(rect.top * 10) / 10)).size;
+        };
         const card = node as HTMLElement;
         const section = card.parentElement!;
         const bounds = card.getBoundingClientRect();
         const sectionBounds = section.getBoundingClientRect();
         const border = Number.parseFloat(getComputedStyle(card).borderLeftWidth) + Number.parseFloat(getComputedStyle(card).borderRightWidth);
-        const rows = [...card.querySelectorAll<HTMLElement>(":scope > .ui-sp-row")].map((row) => ({
-          width: row.getBoundingClientRect().width,
-          height: row.getBoundingClientRect().height,
-          separator: getComputedStyle(row, "::after").height,
-          tint: row.classList.contains("ui-list-tint"),
-        }));
-        return { width: bounds.width, sectionWidth: sectionBounds.width, border, rows };
+        const rows = [...card.querySelectorAll<HTMLElement>(":scope > .ui-sp-row")].map((row) => {
+          const label = row.querySelector<HTMLElement>(".ui-sp-label, .cl-colour-label")!;
+          const hint = row.querySelector<HTMLElement>(".ui-sp-hint");
+          const first = row.firstElementChild as HTMLElement | null;
+          const last = row.lastElementChild as HTMLElement | null;
+          return {
+            width: row.getBoundingClientRect().width,
+            height: row.getBoundingClientRect().height,
+            separator: getComputedStyle(row, "::after").height,
+            tint: row.classList.contains("ui-list-tint"),
+            labelLines: lineCount(label),
+            labelOverflow: label.scrollWidth - label.clientWidth,
+            hint: hint?.textContent?.trim() ?? "",
+            textInset: first ? first.getBoundingClientRect().left - bounds.left - Number.parseFloat(getComputedStyle(card).borderLeftWidth) : 0,
+            trailingInset: last ? bounds.right - Number.parseFloat(getComputedStyle(card).borderRightWidth) - last.getBoundingClientRect().right : 0,
+          };
+        });
+        const note = card.nextElementSibling instanceof HTMLElement && card.nextElementSibling.matches(".ui-row-card-note")
+          ? card.nextElementSibling
+          : undefined;
+        const current = card.querySelector<HTMLElement>(".ui-sp-row[data-current]");
+        return {
+          width: bounds.width, sectionWidth: sectionBounds.width, border, rows,
+          selectedHint: current?.dataset.hint?.trim() ?? "",
+          selectedLabel: current?.dataset.label?.trim() ?? "",
+          noteText: note?.textContent?.trim() ?? "",
+          noteAfterCard: Boolean(note && note.getBoundingClientRect().top >= bounds.bottom - 1),
+        };
       }));
       for (const [index, group] of measurements.entries()) {
         expect(group.rows.length, `group ${index} has rows`).toBeGreaterThan(0);
         expect(Math.abs(group.width - group.sectionWidth), `group ${index} fills its section`).toBeLessThanOrEqual(1);
         expect(group.rows.every((row) => row.tint), `group ${index} rows use the shared tint`).toBe(true);
+        expect(group.rows.every((row) => row.labelLines === 1), `group ${index} labels stay on one line`).toBe(true);
+        expect(group.rows.every((row) => row.labelOverflow <= 1), `group ${index} labels are not clipped`).toBe(true);
+        expect(group.rows.every((row) => row.hint === ""), `group ${index} help is not a second row line`).toBe(true);
+        if (group.selectedHint) {
+          expect(group.noteText).toBe(`${group.selectedLabel}: ${group.selectedHint}`);
+          expect(group.noteAfterCard, `group ${index} help follows the card`).toBe(true);
+        }
         expect(group.rows.every((row) => Math.abs(row.width - (group.width - group.border)) <= 1), `group ${index} rows fill the card`).toBe(true);
+        expect(group.rows.every((row) => row.textInset >= 11 && row.trailingInset >= 11), `group ${index} contents use the card inset`).toBe(true);
         expect(group.rows.slice(0, -1).every((row) => row.separator === "1px"), `group ${index} has hairline separators`).toBe(true);
         if (size.touch) expect(group.rows.every((row) => row.height >= 44), `group ${index} rows meet the touch target`).toBe(true);
       }

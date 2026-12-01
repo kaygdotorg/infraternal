@@ -64,10 +64,17 @@ for (const theme of ["ink", "paper"]) for (const size of sizes) {
     try {
       await openHosts(page, theme);
       const measurements = await page.locator(windowSelector).evaluate((root) => {
+        const textLineCount = (node: HTMLElement): number => {
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          return new Set([...range.getClientRects()].filter((rect) => rect.width > 0).map((rect) => Math.round(rect.top * 10) / 10)).size;
+        };
         const result: Array<{
           kind: string; cardLeft: number; cardRight: number; sectionLeft: number; sectionRight: number;
           headingBottom: number; cardTop: number; rowLeft: number; rowRight: number; cardBorderLeft: number;
           cardBorderRight: number; rowHeight: number; rowTintLeft: string; rowTintRight: string; background: string;
+          contentInsetLeft: number; contentInsetRight: number; labelControlCenterDelta: number; labelLines: number; labelOverflow: number;
+          hintInRow: string; noteText: string; noteTop: number; rowBottom: number;
         }> = [];
         for (const row of root.querySelectorAll<HTMLElement>(".ui-sp-row.ui-list-tint")) {
           if (row.closest<HTMLElement>("section")?.hidden) continue;
@@ -76,6 +83,10 @@ for (const theme of ["ink", "paper"]) for (const size of sizes) {
           const heading = section.querySelector<HTMLElement>(".ui-ts-title")!;
           const cardStyle = getComputedStyle(card), tint = getComputedStyle(row, "::before");
           const rect = (node: Element) => node.getBoundingClientRect();
+          const label = row.querySelector<HTMLElement>(".ui-sp-label")!;
+          const control = row.querySelector<HTMLElement>(".ui-switch, .ui-sp-status-action")!;
+          const note = section.querySelector<HTMLElement>(":scope > .ui-row-card-note");
+          const labelRect = rect(label), controlRect = rect(control);
           result.push({
             kind: section.dataset.kind ?? "",
             cardLeft: rect(card).left, cardRight: rect(card).right,
@@ -86,6 +97,15 @@ for (const theme of ["ink", "paper"]) for (const size of sizes) {
             cardBorderRight: Number.parseFloat(cardStyle.borderRightWidth),
             rowHeight: rect(row).height, rowTintLeft: tint.left, rowTintRight: tint.right,
             background: cardStyle.backgroundColor,
+            contentInsetLeft: labelRect.left - rect(card).left - Number.parseFloat(cardStyle.borderLeftWidth),
+            contentInsetRight: rect(card).right - Number.parseFloat(cardStyle.borderRightWidth) - controlRect.right,
+            labelControlCenterDelta: Math.abs((labelRect.top + labelRect.height / 2) - (controlRect.top + controlRect.height / 2)),
+            labelLines: textLineCount(label),
+            labelOverflow: label.scrollWidth - label.clientWidth,
+            hintInRow: row.querySelector<HTMLElement>(".ui-sp-hint")?.textContent?.trim() ?? "",
+            noteText: note?.textContent?.trim() ?? "",
+            noteTop: note ? rect(note).top : 0,
+            rowBottom: rect(row).bottom,
           });
         }
         return result;
@@ -103,6 +123,15 @@ for (const theme of ["ink", "paper"]) for (const size of sizes) {
         expect(group.rowTintLeft, `${group.kind}: hover tint reaches the leading card edge`).toBe("0px");
         expect(group.rowTintRight, `${group.kind}: hover tint reaches the trailing card edge`).toBe("0px");
         expect(group.background, `${group.kind}: card has a visible translucent fill`).not.toBe("rgba(0, 0, 0, 0)");
+        expect(group.contentInsetLeft, `${group.kind}: label stays inside the shared card inset`).toBeGreaterThanOrEqual(11);
+        expect(group.contentInsetRight, `${group.kind}: control stays inside the shared card inset`).toBeGreaterThanOrEqual(11);
+        expect(group.labelControlCenterDelta, `${group.kind}: label and control share one line`).toBeLessThanOrEqual(2);
+        expect(group.labelLines, `${group.kind}: label stays on one line`).toBe(1);
+        expect(group.labelOverflow, `${group.kind}: label is not clipped`).toBeLessThanOrEqual(1);
+        expect(group.hintInRow, `${group.kind}: explanatory text is not a second row line`).toBe("");
+        if (group.kind === "extended-info") expect(group.noteText).toContain("Init, virtualization, shell and locale");
+        if (group.kind === "program-copy") expect(group.noteText).toContain("Off: a Copy button appears instead");
+        if (group.noteText) expect(group.noteTop, `${group.kind}: its note follows the card`).toBeGreaterThanOrEqual(group.rowBottom - 1);
         if (size.touch) expect(group.rowHeight, `${group.kind}: touch target is at least 44 px`).toBeGreaterThanOrEqual(44);
       }
 

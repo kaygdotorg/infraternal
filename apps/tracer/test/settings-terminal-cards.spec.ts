@@ -3,6 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
+import { expectInlineSettingCard } from "./settings-card-row-audit";
 
 const captures = tracerEvidencePath("terminal-settings");
 const sizes = [
@@ -67,6 +68,29 @@ for (const item of pages) for (const theme of ["ink", "paper"]) for (const size 
       const row = card.locator(`.ui-setting.ui-list-tint[data-setting="${item.setting}"]`);
       await expect(card).toBeVisible();
       await expect(row).toBeVisible();
+      await expectInlineSettingCard(card);
+      if (item.id === "scrollback") {
+        const inline = await row.evaluate((element) => {
+          const title = element.querySelector<HTMLElement>(".ui-setting-title")!.getBoundingClientRect();
+          const control = element.querySelector<HTMLElement>(".ui-setting-control")!.getBoundingClientRect();
+          const note = element.parentElement!.nextElementSibling?.matches(".ui-row-card-note") ? element.parentElement!.nextElementSibling as HTMLElement : null;
+          return {
+            layout: (element as HTMLElement).dataset.layout,
+            sameLine: Math.abs((title.top + title.height / 2) - (control.top + control.height / 2)) <= 2,
+            noteText: note?.textContent?.trim() ?? "",
+            noteAfterRow: Boolean(note && note.getBoundingClientRect().top >= element.parentElement!.getBoundingClientRect().bottom - 1),
+            rowHasExplanation: Boolean(element.querySelector(".ui-setting-explain")),
+            rowHasRange: Boolean(element.querySelector(".ui-setting-caption")),
+          };
+        });
+        expect(inline.layout, "Scrollback label and number share a compact row").toBe("inline");
+        expect(inline.sameLine, "Scrollback label and number share one line").toBe(true);
+        expect(inline.noteText).toContain("How many lines each terminal keeps");
+        expect(inline.noteText).toContain("Default 10000");
+        expect(inline.noteAfterRow, "explanation and range follow the card").toBe(true);
+        expect(inline.rowHasExplanation).toBe(false);
+        expect(inline.rowHasRange).toBe(false);
+      }
       const measurements = await card.evaluate((element) => {
         const row = element.querySelector<HTMLElement>(".ui-setting.ui-list-tint")!;
         const cardRect = element.getBoundingClientRect(), rowRect = row.getBoundingClientRect(), style = getComputedStyle(element);
