@@ -22,11 +22,11 @@
 //! passed its health check (or the server went back by itself), reading the outcome from the
 //! status the server records. The warm restart closes the connection that asked, so a missing
 //! answer to those two requests is expected and is not an error.
-use crate::cli::output::{CommandResult, CommandState, Exit, emit};
+use crate::cli::output::{CommandResult, CommandState, Exit, Progress, emit};
 use infraternal_plugin_release::descriptor::UPDATE_WAIT_MINUTES;
 use infraternal_server::release_control::{CallError, call};
 use serde_json::{Value, json};
-use std::{path::Path, process::ExitCode, time::Duration};
+use std::{io::IsTerminal, path::Path, process::ExitCode, time::Duration};
 
 /// How often `apply` and `rollback` read the status while they wait.
 const POLL: Duration = Duration::from_secs(1);
@@ -70,6 +70,24 @@ pub(crate) fn run(
     else {
         return failure(&command, json_output, &Failure::runtime());
     };
+    let style = infraternal_plugin_api::present::OutputStyle::for_progress(
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+        json_output,
+    );
+    let progress = match name.as_str() {
+        "apply" => Some(Progress::start(
+            "Applying server update",
+            style,
+            infraternal_plugin_api::present::Tone::Good,
+        )),
+        "rollback" => Some(Progress::start(
+            "Rolling back server update",
+            style,
+            infraternal_plugin_api::present::Tone::Attention,
+        )),
+        _ => None,
+    };
     let report = crate::block_on(&runtime, async {
         if matches!(name.as_str(), "apply" | "rollback") {
             switch(&data, name, source.id, &input, version.as_deref(), no_wait).await
@@ -80,6 +98,7 @@ pub(crate) fn run(
                 .map_err(|error| Failure::from_call(&error))
         }
     });
+    drop(progress);
     match report {
         Ok(report) => {
             let mut result = CommandResult::new(

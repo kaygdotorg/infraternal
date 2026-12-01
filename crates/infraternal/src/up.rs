@@ -49,7 +49,7 @@ use tokio::{
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::cli::output::{CommandResult, CommandState, Exit, emit};
+use crate::cli::output::{CommandResult, CommandState, Exit, Progress, emit};
 use crate::trusted_program::{ToolError, trusted_program};
 use infraternal_plugin_api::elevation_prompt::ElevationPrompt;
 #[cfg(all(
@@ -532,6 +532,15 @@ pub(crate) async fn run(
         let approval = start_approval(&server, &body).await?;
         let link = join_approval_link(&server, &approval.user_code);
         print_approval(json_output, &short_key, &approval.user_code, &link)?;
+        let progress = Progress::start(
+            "Waiting for approval",
+            infraternal_plugin_api::present::OutputStyle::for_progress(
+                io::stdout().is_terminal(),
+                io::stderr().is_terminal(),
+                json_output,
+            ),
+            infraternal_plugin_api::present::Tone::Attention,
+        );
         let invitation = wait_for_approval(
             &server,
             &approval,
@@ -541,6 +550,7 @@ pub(crate) async fn run(
             retirement_hint.as_deref(),
         )
         .await?;
+        drop(progress);
         Ok::<_, Failure>((invitation, key_pkcs8, key_digest, fingerprint, short_key))
     };
     let approved = cancelled
@@ -994,11 +1004,11 @@ fn print_approval(
             .next()
             .is_some_and(|row| row.chars().count() <= options.width)
         {
-            if options.color {
+            if options.color == present::ColorDepth::None {
+                qr
+            } else {
                 // A light quiet zone lets the same code scan against light and dark themes.
                 format!("\u{1b}[30;107m{qr}\u{1b}[0m")
-            } else {
-                qr
             }
         } else {
             String::new()
@@ -1006,8 +1016,10 @@ fn print_approval(
     } else {
         String::new()
     };
+    let link = present::style_role_value(link, present::ColorRole::Address, options.color);
+    let link = present::hyperlink_urls(&link, options.hyperlinks);
     let out = format!(
-        "Open this link to approve the machine with your passkey.\n{link}\n\n{codes}\n{qr}Waiting for approval.\n"
+        "Open this link to approve the machine with your passkey.\n{link}\n\n{codes}\n{qr}\n\n"
     );
     let write = |stream: &mut dyn Write| {
         stream

@@ -1,6 +1,6 @@
 //! Preview and remove one native host installation using its existing ownership checks.
 
-use crate::cli::output::{CommandResult, CommandState, Exit, emit, print};
+use crate::cli::output::{CommandResult, CommandState, Exit, Progress, emit, print};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -302,8 +302,19 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
     {
         return discovery_error(&error, json_output);
     }
+    let progress = Progress::start(
+        "Removing infraternal",
+        infraternal_plugin_api::present::OutputStyle::for_progress(
+            io::stdout().is_terminal(),
+            io::stderr().is_terminal(),
+            json_output,
+        ),
+        infraternal_plugin_api::present::Tone::Attention,
+    );
     let server = !plan.retired && crate::remote::retire_for_local_uninstall(&plan.data, host);
-    let left = match remove(plan, host, keep) {
+    let removed = remove(plan, host, keep);
+    drop(progress);
+    let left = match removed {
         Ok(left) => left,
         Err(error) => {
             return emit(
