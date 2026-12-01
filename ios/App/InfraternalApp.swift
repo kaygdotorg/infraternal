@@ -67,6 +67,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     @Published var report: MeshReport?
     /// Whether the join is being erased.
     @Published var forgetting = false
+    /// Whether Connect is reading or saving the VPN settings.
+    @Published private(set) var preparingConnect = false
 #if INFRATERNAL_RELAY_DIAGNOSTICS
     /// The last reading from the extension, refreshed by a diagnostics action.
     @Published private(set) var diagnostics: ExtensionDiagnostics?
@@ -137,14 +139,33 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
 
     /// Starts the tunnel again for the kept join; no approval is needed.
     func connect() async {
-        guard standing == .off, let session = manager?.connection as? NETunnelProviderSession else { return }
+        guard standing == .off, !preparingConnect, let saved = kept else { return }
+        preparingConnect = true
+        defer { preparingConnect = false }
+        status = "Connecting"
+        detail = "Starting the VPN."
         do {
-            status = "Connecting"
-            detail = "Starting the VPN."
-            try session.startVPNTunnel(options: nil)
+            let profile = try await SavedTunnelStart.prepare(profileID: saved.profile) {
+                try await NETunnelProviderManager.loadAllFromPreferences()
+            }
+            guard let session = profile.connection as? NETunnelProviderSession else {
+                throw SavedTunnelStart.MissingProfile()
+            }
+            manager = profile
+            if !Self.isUp(session.status) {
+                try session.startVPNTunnel(options: nil)
+            }
+            tunnelUp = Self.isUp(session.status)
+        } catch is SavedTunnelStart.MissingProfile {
+            status = "VPN off"
+            detail = "The saved VPN profile is missing. Check VPN in iPhone Settings."
         } catch {
-            status = "Disconnected"
-            detail = "The VPN could not be started."
+            let failure = error as NSError
+            if failure.domain == NEVPNErrorDomain {
+                logger.notice("J687_CONNECT_FAILED vpn_code=\(failure.code, privacy: .public)")
+            }
+            status = "VPN off"
+            detail = "The VPN could not start. Try Connect again. Your approval is saved."
         }
     }
 
@@ -268,8 +289,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
 
     /// The id the extension ties its saved join to.
     private static func profileID(of manager: NETunnelProviderManager?) -> String? {
-        (manager?.protocolConfiguration as? NETunnelProviderProtocol)?
-            .providerConfiguration?["profile"] as? String
+        manager?.savedProfileID
     }
 
     /// Whether a status means the tunnel is up or on its way up.
@@ -281,7 +301,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// profile. Also stops a join in progress.
     func stop() {
         // One erase at a time: it stops and starts the tunnel itself.
-        guard !forgetting else { return }
+        guard !forgetting, !preparingConnect else { return }
         forgetting = true
         waiting = nil
         joinTask?.cancel()
@@ -629,6 +649,21 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     }
 }
 
+/// Use the saved join's identity and the shared settings update for explicit VPN starts.
+extension NETunnelProviderManager: SavedTunnelProfile {
+    /// The profile identity stored alongside the extension's enrollment.
+    var savedProfileID: String? {
+        (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["profile"] as? String
+    }
+
+    /// Save the enabled state and obtain the connection the system now owns.
+    func enableAndReload() async throws {
+        isEnabled = true
+        try await saveToPreferences()
+        try await loadFromPreferences()
+    }
+}
+
 /// The system's VPN profile, as forgetting uses it.
 private struct SystemTunnel: ForgettableTunnel {
     /// The app's VPN profile.
@@ -645,9 +680,7 @@ private struct SystemTunnel: ForgettableTunnel {
     /// Enables the profile, which another VPN app may have switched off, and
     /// starts the extension to erase.
     func startToForget() async throws {
-        manager.isEnabled = true
-        try await manager.saveToPreferences()
-        try await manager.loadFromPreferences()
+        try await manager.enableAndReload()
         guard let session = manager.connection as? NETunnelProviderSession else {
             throw ForgetDevice.NotErased()
         }
@@ -864,6 +897,7 @@ private struct ContentView: View {
                     EmptyView()
                 case .off:
                     Button("Connect") { Task { await model.connect() } }
+                        .disabled(model.preparingConnect)
                 case .forgetting:
                     Button("Forgetting") {}.disabled(true)
                 case .on:
@@ -1043,7 +1077,7 @@ private struct DeviceSettings: View {
                     NavigationLink("Font licence") { FontLicence() }
                 }
                 if model.standing == .off || model.standing == .on {
-                    Section { forgetRow }
+                    Section { forgetRow.disabled(model.preparingConnect) }
                 }
             }
             .canvasTitle("Settings")

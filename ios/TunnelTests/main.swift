@@ -1164,6 +1164,67 @@ func peerGroupsSeparateTheServerLink() async {
     report.expect(peers.first?.label == "10.254.0.1", "an unnamed peer uses the address")
 }
 
+/// A stored profile with the enable and reload actions visible to the test.
+@MainActor
+final class FakeSavedProfile: SavedTunnelProfile {
+    /// The profile identifier from system settings.
+    var savedProfileID: String?
+    /// Whether the profile can start a tunnel.
+    var isEnabled: Bool
+    /// How many times the app saved and reloaded the profile.
+    var reloads = 0
+    /// An external edit to the profile observed during reload.
+    var replaced = false
+
+    /// Creates a candidate system profile.
+    init(_ id: String, enabled: Bool) {
+        savedProfileID = id
+        isEnabled = enabled
+    }
+
+    /// Simulates saving and reading back the enabled profile.
+    func enableAndReload() async throws {
+        reloads += 1
+        isEnabled = true
+        if replaced { savedProfileID = "another-profile" }
+    }
+}
+
+/// Connect looks up the right profile again and re-enables it if needed.
+@MainActor
+func connectLoadsTheSavedProfile() async {
+    let unrelated = FakeSavedProfile("other", enabled: false)
+    let saved = FakeSavedProfile("saved", enabled: false)
+    do {
+        let chosen = try await SavedTunnelStart.prepare(profileID: "saved") { [unrelated, saved] }
+        report.expect(chosen === saved, "select the profile that holds the join")
+        report.expect(saved.isEnabled && saved.reloads == 1, "enable and reload before starting")
+        report.expect(unrelated.reloads == 0, "leave the other profile alone")
+        _ = try await SavedTunnelStart.prepare(profileID: "saved") { [saved] }
+        report.expect(saved.reloads == 1, "an enabled profile needs no settings write")
+    } catch {
+        report.expect(false, "resume the saved profile: \(error)")
+    }
+}
+
+/// A removed profile cannot start an unrelated enrollment.
+@MainActor
+func connectRejectsAChangedProfile() async {
+    let unrelated = FakeSavedProfile("other", enabled: false)
+    let changed = FakeSavedProfile("saved", enabled: false)
+    changed.replaced = true
+    for candidate in [unrelated, changed] {
+        do {
+            _ = try await SavedTunnelStart.prepare(profileID: "saved") { [candidate] }
+            report.expect(false, "a missing or changed identity must not be started")
+        } catch is SavedTunnelStart.MissingProfile {
+            // The app can now show a useful error without forgetting the join.
+        } catch {
+            report.expect(false, "unexpected resume error: \(error)")
+        }
+    }
+}
+
 /// A VPN profile and extension that record what forgetting did to them.
 @MainActor
 final class FakeForgettable: ForgettableTunnel {
@@ -1439,6 +1500,8 @@ let tests: [(String, () async -> Void)] = [
     ("only an erased join allows a new one", onlyAnErasedJoinAllowsANewOne),
     ("the kept join belongs to its profile", theKeptJoinBelongsToItsProfile),
     ("peer groups separate the server link", peerGroupsSeparateTheServerLink),
+    ("Connect loads the saved profile", connectLoadsTheSavedProfile),
+    ("Connect rejects a changed profile", connectRejectsAChangedProfile),
     ("forgetting erases in every state", forgettingErasesInEveryState),
     ("a failed erase keeps the profile", aFailedEraseKeepsTheProfile),
     ("erasing removes the record and the mesh files", erasingRemovesTheRecordAndTheMeshFiles),
