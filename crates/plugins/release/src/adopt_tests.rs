@@ -227,3 +227,38 @@ fn nothing_is_installed_while_a_switch_is_in_flight() {
     assert!(error.contains("has not finished"), "{error}");
     assert!(!data.join("updates/current").exists());
 }
+
+/// Adopting a release prunes older releases beyond the keep-3 retention limit in both
+/// `updates/releases/` and `<data>/releases/` (#580, P3-8).
+#[test]
+fn adopt_prunes_older_releases_beyond_retention_limit() {
+    let scratch = Scratch::new("adopt-prune");
+    let data = data(&scratch);
+    for day in 1..=6 {
+        let version = format!("edge-202611{day:02}T000000Z");
+        for dir in [data.join("releases"), data.join("updates/releases")] {
+            let folder = dir.join(&version);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&folder)
+                .unwrap();
+            std::fs::write(folder.join(IMAGE), b"old").unwrap();
+        }
+    }
+    let source = release(&scratch, "adopted", b"image-adopted", None);
+    let installed = install(&data, &source, IMAGE, &verify).unwrap();
+    assert_eq!(installed.version, VERSION);
+
+    // Adopted version (`edge-20261121T000000Z`) plus the two newest prior releases stay.
+    for kept in [
+        VERSION,
+        "edge-20261106T000000Z",
+        "edge-20261105T000000Z",
+    ] {
+        assert!(data.join("updates/releases").join(kept).is_dir());
+    }
+    assert!(!data.join("updates/releases/edge-20261101T000000Z").exists());
+    assert!(!data.join("releases/edge-20261101T000000Z").exists());
+    assert!(data.join("releases/edge-20261106T000000Z").is_dir());
+}

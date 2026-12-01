@@ -169,6 +169,8 @@ pub fn install(
         sync(&releases)?;
     }
     crate::apply::point_current(&lock, &version)?;
+    // Prune older releases beyond the retention limit after adopting (#580, D414, P3-8).
+    let _ = crate::retention::prune_server(data, &version, None);
     Ok(Installed {
         image: target.join(artifact),
         web: web || target.join(crate::web::FOLDER).is_dir(),

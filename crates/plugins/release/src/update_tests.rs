@@ -320,3 +320,78 @@ fn the_server_image_is_the_release_server_never_a_host_payload() {
     ));
     assert!(!lists(b"short  infraternal\n", SERVER_IMAGE));
 }
+
+/// When staging lacks free disk space, the updater prunes older releases before
+/// returning the disk-space fault (#580, D414, P3-8).
+#[tokio::test]
+async fn low_disk_space_prunes_older_releases_before_failing() {
+    /// Minimal engine stub; `ensure_free_space` never touches the network.
+    struct NoopEngine;
+    impl ReleaseEngine for NoopEngine {
+        fn fetch(
+            &self,
+            _url: &str,
+            _limit: u64,
+        ) -> infraternal_plugin_api::Operation<'_, Result<Vec<u8>, crate::latest::ReleaseError>>
+        {
+            unreachable!()
+        }
+        fn download(
+            &self,
+            _url: &str,
+            _destination: &Path,
+            _limit: u64,
+        ) -> infraternal_plugin_api::Operation<'_, Result<(), crate::latest::ReleaseError>>
+        {
+            unreachable!()
+        }
+        fn verify_image(
+            &self,
+            _version: &std::fs::File,
+            _payload: &std::fs::File,
+            _filename: &str,
+            _sums: &[u8],
+            _signature: &[u8],
+        ) -> Result<String, &'static str> {
+            unreachable!()
+        }
+    }
+
+    let scratch = Scratch::new();
+    let updates = scratch.0.join("updates");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&updates)
+        .unwrap();
+    for day in 1..=6 {
+        let version = format!("edge-202611{day:02}T000000Z");
+        for dir in [scratch.0.join("releases"), updates.join("releases")] {
+            let folder = dir.join(&version);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&folder)
+                .unwrap();
+            std::fs::write(folder.join(SERVER_IMAGE), b"old").unwrap();
+        }
+    }
+    let settings: Settings = Arc::new(|| Box::pin(async { Ok((true, "edge".to_owned())) }));
+    let updater = Updater::new(
+        &scratch.0,
+        "https://infraternal.com".to_owned(),
+        "edge-20261106T000000Z".to_owned(),
+        SERVER_IMAGE.to_owned(),
+        Arc::new(NoopEngine),
+        settings,
+    )
+    .with_limits(u64::MAX, MAX_IMAGE);
+
+    let err = updater.ensure_free_space().await.unwrap_err();
+    assert_eq!(
+        err,
+        Stop::Fault("there is not enough free disk space to stage the update")
+    );
+    assert!(!scratch.0.join("releases/edge-20261101T000000Z").exists());
+    assert!(!updates.join("releases/edge-20261101T000000Z").exists());
+    assert!(scratch.0.join("releases/edge-20261106T000000Z").is_dir());
+}

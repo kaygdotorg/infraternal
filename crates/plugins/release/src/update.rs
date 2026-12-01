@@ -647,11 +647,7 @@ impl Updater {
         if !lists(&signed_list(&download.path)?, &self.artifact) {
             return Err(Stop::Fault(NO_SERVER_IMAGE));
         }
-        if free_space(&self.directory)? < self.required_space {
-            return Err(Stop::Fault(
-                "there is not enough free disk space to stage the update",
-            ));
-        }
+        self.ensure_free_space().await?;
         self.engine
             .download(
                 &format!("{}/releases/{version}/{}", self.origin, self.artifact),
@@ -693,6 +689,30 @@ impl Updater {
         state.staged = Some(version.clone());
         state.removed = None;
         Ok(Outcome::Staged(version))
+    }
+
+    /// Check whether enough disk space is free to stage an update, pruning older
+    /// releases first if the disk is too full (#580, D414, P3-8).
+    ///
+    /// Runs pruning on the blocking pool so it never stalls the async runtime (P2).
+    /// Caller holds the `updates/` folder lock.
+    async fn ensure_free_space(&self) -> Result<(), Stop> {
+        if free_space(&self.directory)? >= self.required_space {
+            return Ok(());
+        }
+        if let Some(data) = self.directory.parent().map(Path::to_owned) {
+            let current = self.current.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::retention::prune_server(&data, &current, None);
+            })
+            .await;
+        }
+        if free_space(&self.directory)? < self.required_space {
+            return Err(Stop::Fault(
+                "there is not enough free disk space to stage the update",
+            ));
+        }
+        Ok(())
     }
 
     /// Re-check `staged/` before anything uses it (J725 P3-1) and return its verified
