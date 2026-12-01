@@ -74,6 +74,13 @@ verification failures cannot enable the development fallback.
    project name and its configured production branch. Supply the Pages-scoped
    credentials through the environment.
 
+   The published `install.sh` adds a Mac only when its programs are signed by
+   our Apple team (#725). Set `INFRATERNAL_APPLE_TEAM_ID` to the team of the
+   Developer ID certificate that signs the Mac release (below). It is build
+   configuration: never commit it and never print it. The build stops without
+   it. A wrong value makes every Mac install stop at the signature check, so
+   add one Mac, or run the join command up to its confirmation, after a deploy.
+
    ```sh
    # From the repository root, with the existing production values set.
    (cd apps/tracer && bun install --frozen-lockfile && bun run site-build.ts ../website/site-dist)
