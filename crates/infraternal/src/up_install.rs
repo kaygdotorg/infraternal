@@ -6,8 +6,8 @@
 #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
 use super::host_firewall_systemd_unit;
 use super::{
-    HOST_FIREWALL_SERVICE, PATH_BINARY, SERVICE_BINARY, SERVICE_NAME, check_directory, hash_stream,
-    run_systemctl, systemd_unit,
+    HOST_FIREWALL_SERVICE, PATH_BINARY, SERVICE_BINARY, SERVICE_DATA, SERVICE_NAME,
+    check_directory, hash_stream, run_systemctl, systemd_unit,
 };
 #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
 use infraternal_plugin_mesh::host_firewall::{self, Policy};
@@ -60,6 +60,54 @@ pub(super) struct Accepted {
     owner: u32,
 }
 
+/// What an ordinary account can see of an earlier `up` install, before it asks for approval.
+///
+/// The install journal is private to root, so the ordinary-user [`preflight`] cannot tell a
+/// finished install from an unfinished one. These public facts decide whether the person may
+/// go on to the passkey approval (#714).
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum EarlierInstall {
+    /// No journal with records: nothing was installed here, or it was removed or rolled back.
+    Nothing,
+    /// Records, the `up` service unit and a running service: this machine has joined.
+    Joined,
+    /// Records without a running service: stopped, retired or unfinished. Only root can tell.
+    Unclear,
+}
+
+/// Classify an earlier install from what any account may read: the journal's size, the public
+/// unit file and the service manager's state. It only ever causes a refusal or a root check,
+/// never a write, so none of these facts needs an ownership proof.
+pub(super) fn earlier_install(root: &Path, systemctl: &Path) -> io::Result<EarlierInstall> {
+    match existing(&root.join(journal::NAME))? {
+        Some(metadata) if metadata.is_file() && metadata.len() > 0 => {}
+        _ => return Ok(EarlierInstall::Nothing),
+    }
+    let unit = root.join("etc/systemd/system").join(SERVICE_NAME);
+    let ours = fs::read_to_string(unit).is_ok_and(|text| {
+        let start = format!("ExecStart={SERVICE_BINARY} agent run --data {SERVICE_DATA}");
+        text.lines().any(|line| line == start)
+    });
+    // `is-active` exits non-zero for a stopped unit and still prints its state.
+    let running = ours
+        && std::process::Command::new(systemctl)
+            .args(["is-active", SERVICE_NAME])
+            .env_clear()
+            .env("PATH", super::HELPER_PATH)
+            .output()
+            .is_ok_and(|output| {
+                matches!(
+                    String::from_utf8_lossy(&output.stdout).trim(),
+                    "active" | "activating" | "reloading"
+                )
+            });
+    Ok(if running {
+        EarlierInstall::Joined
+    } else {
+        EarlierInstall::Unclear
+    })
+}
+
 /// Check every installation destination and its ancestry before the first write.
 /// Existing shared bases must already be 0711: this command never repairs their modes.
 pub(super) fn preflight(root: &Path, owner: u32) -> io::Result<Accepted> {
@@ -96,7 +144,7 @@ fn check_preflight(
 ) -> io::Result<()> {
     if recovery.committed {
         return Err(refused(
-            "A completed infraternal installation is recorded on this host. Manage the existing service; inspect /.infraternal-up.journal as root before preparing a fresh host.",
+            "This machine already has a finished infraternal up install. To join again, run infraternal uninstall --system, then run infraternal up. Nothing was changed.",
         ));
     }
     validate_recovery(root, recovery)?;
@@ -1347,6 +1395,47 @@ mod tests {
             .filter(|name| name.to_string_lossy().ends_with(".pending"))
             .collect::<Vec<_>>();
         assert!(left.is_empty(), "staging files left behind: {left:?}");
+    }
+
+    /// #714: a joined, running machine is known without root, before any approval. A stopped
+    /// or unfinished install is left to the root check, and a rolled-back one is nothing.
+    #[test]
+    fn an_ordinary_account_recognises_a_joined_machine_before_approval() {
+        use super::{EarlierInstall, earlier_install};
+        let fixture = crate::restart_binary::fixture::Directory::new();
+        let root = &fixture.0;
+        let manager = root.join("systemctl");
+        let state = root.join("state");
+        crate::test_executable::write(
+            &manager,
+            format!("#!/bin/sh\ncat '{}'\n", state.display()),
+            0o700,
+        );
+        fs::write(&state, "active\n").unwrap();
+        let journal = root.join(".infraternal-up.journal");
+        let seen = || earlier_install(root, &manager).unwrap();
+        assert_eq!(seen(), EarlierInstall::Nothing, "a fresh host");
+        fs::write(&journal, "").unwrap();
+        assert_eq!(seen(), EarlierInstall::Nothing, "a rolled-back install");
+        fs::write(&journal, "records\n").unwrap();
+        assert_eq!(seen(), EarlierInstall::Unclear, "records without a unit");
+        let units = root.join("etc/systemd/system");
+        fs::create_dir_all(&units).unwrap();
+        fs::write(units.join(SERVICE_NAME), systemd_unit()).unwrap();
+        assert_eq!(seen(), EarlierInstall::Joined);
+        fs::write(&state, "inactive\n").unwrap();
+        assert_eq!(
+            seen(),
+            EarlierInstall::Unclear,
+            "a stopped or retired service"
+        );
+        fs::write(&state, "active\n").unwrap();
+        fs::write(
+            units.join(SERVICE_NAME),
+            "[Service]\nExecStart=/opt/other\n",
+        )
+        .unwrap();
+        assert_eq!(seen(), EarlierInstall::Unclear, "another unit of that name");
     }
 
     /// Global output selection can precede either long-running host mode.

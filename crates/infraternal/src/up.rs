@@ -69,6 +69,9 @@ const MAX_RESPONSE_BYTES: usize = 8 * 1024;
 const MAX_INVITATION_BYTES: usize = 8 * 1024;
 const MAX_KEY_BYTES: usize = 4 * 1024;
 const MAX_HANDOFF_BYTES: usize = 16 * 1024;
+/// The whole private input of a root helper that only checks the machine: it runs the
+/// privileged preflight and changes nothing (#714). No enrollment input starts like this.
+const INSTALL_CHECK_REQUEST: &[u8] = b"UPCHECK1";
 #[cfg(any(target_os = "macos", test))]
 /// User-mode Mac refresh message shared with a Linux regression test.
 const MACOS_USER_REFRESH_MESSAGE: &str = "this Mac already runs infraternal in user mode with another build; updating its CLI, mesh helper, infraternal-desktop-helper, InfraternalCaptureHelper.app, and infraternal agent to this one.";
@@ -139,6 +142,12 @@ pub(crate) enum Failure {
     NoSystemd,
     /// Local installation conflicts are distinct from a remote approval refusal.
     InstallConflict,
+    /// `infraternal up` already joined this machine and its service is running.
+    #[cfg_attr(
+        target_os = "macos",
+        expect(dead_code, reason = "a Mac refreshes its existing install instead")
+    )]
+    AlreadyJoined,
     /// The host firewall rules given to `up`, or the SSH session, could not be read.
     HostFirewall,
 }
@@ -155,7 +164,8 @@ impl Failure {
             | Self::HostFirewall
             | Self::SudoDenied
             | Self::UntrustedTool
-            | Self::InstallConflict => CommandState::Refused,
+            | Self::InstallConflict
+            | Self::AlreadyJoined => CommandState::Refused,
             Self::Unreachable => CommandState::Unknown,
             Self::Partial
             | Self::Throttled
@@ -177,6 +187,7 @@ impl Failure {
             | Self::SudoDenied
             | Self::UntrustedTool
             | Self::InstallConflict
+            | Self::AlreadyJoined
             | Self::HostFirewall => Exit::NotAllowed,
             Self::Unsupported | Self::SudoUnavailable | Self::NoSystemd => Exit::NotFound,
             Self::Unreachable => Exit::Unreachable,
@@ -217,6 +228,7 @@ impl Failure {
             Self::InstallConflict => {
                 "The local installation was refused. Resolve the conflict reported above before retrying infraternal up."
             }
+            Self::AlreadyJoined => "This machine already joined a server with infraternal up.",
             Self::HostFirewall => {
                 "The host firewall settings are invalid. Check each --host-firewall-allow rule (INTERFACE,SOURCE,PROTOCOL,PORT), then rerun infraternal up."
             }
@@ -278,6 +290,10 @@ impl Failure {
             Self::InstallConflict => (
                 "Can't install infraternal with this machine's current setup.",
                 "Resolve the conflict shown above, then run infraternal up again.",
+            ),
+            Self::AlreadyJoined => (
+                "This machine already joined a server. Nothing was changed.",
+                "To check it, run infraternal status. To join again, run infraternal uninstall --system, then run infraternal up.",
             ),
             Self::HostFirewall => (
                 "The firewall settings are invalid.",
@@ -512,8 +528,26 @@ pub(crate) async fn run(
         }
     }
     #[cfg(target_os = "linux")]
-    trusted_tool(&SYSTEMCTL_CANDIDATES, Failure::NoSystemd)?;
+    let systemctl = trusted_tool(&SYSTEMCTL_CANDIDATES, Failure::NoSystemd)?;
     install_preflight()?;
+    // The preflight above cannot read root's install journal. Settle an earlier install
+    // now, so a joined machine never costs the owner a passkey approval (#714).
+    #[cfg(target_os = "linux")]
+    if !nix::unistd::Uid::effective().is_root() {
+        match install::earlier_install(Path::new("/"), &systemctl)
+            .map_err(|_| Failure::LocalState)?
+        {
+            install::EarlierInstall::Nothing => {}
+            install::EarlierInstall::Joined => return Err(Failure::AlreadyJoined),
+            install::EarlierInstall::Unclear => {
+                eprintln!(
+                    "An earlier infraternal install is on this machine. Administrator access is needed to check it before you approve anything."
+                );
+                let check = sudo_command(&executable, &origin, json_output)?;
+                run_sudo_helper(check, INSTALL_CHECK_REQUEST, cancelled).await?;
+            }
+        }
+    }
     let hostname = local_hostname();
     let host_id = uuid::Uuid::new_v4();
     #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
@@ -726,7 +760,16 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
             }
         }
     }
-    let handoff = read_handoff(&mut io::stdin().lock())?;
+    let mut input = Zeroizing::new(Vec::new());
+    (&mut io::stdin().lock())
+        .take((MAX_HANDOFF_BYTES + 1) as u64)
+        .read_to_end(&mut input)
+        .map_err(|_| Failure::Refused(JoinRefusalReason::HandoffInvalid))?;
+    if input.as_slice() == INSTALL_CHECK_REQUEST {
+        install_preflight()?;
+        return Ok(());
+    }
+    let handoff = read_handoff(&mut input.as_slice())?;
     #[cfg(all(
         target_os = "linux",
         any(feature = "plugin-mesh", feature = "plugin-server")
@@ -1374,6 +1417,15 @@ async fn invoke_sudo(
         return Err(Failure::Failed);
     }
     system_elevation_prompt().print_to_stderr(json_output);
+    run_sudo_helper(command, payload, cancelled).await
+}
+
+/// Run one root helper through `sudo` with its private input, and read its bounded result.
+async fn run_sudo_helper(
+    command: Command,
+    payload: &[u8],
+    cancelled: &Cancellation,
+) -> Result<(), Failure> {
     let mut child = tokio::process::Command::from(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
