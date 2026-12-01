@@ -195,7 +195,7 @@ async fn log_refusal(
         .describe(&api.store, address, certificate, refused, error, now)
         .await
     {
-        eprintln!("{line}");
+        api.refusals.write(line);
     }
 }
 
@@ -679,6 +679,53 @@ pub(crate) mod tests {
             sources.reserve(address).is_some(),
             "cleanup retained source handshake slot"
         );
+    }
+
+    /// #719: a certificate of another authority and one the ledger does not know are each
+    /// refused by the route, and each writes the line that names it.
+    #[tokio::test]
+    async fn both_kinds_of_refusal_write_the_described_line() {
+        let (leaf, node, root, _) = crate::remote_runtime::tests::identities();
+        let (_, stranger, _, _) = crate::remote_runtime::tests::identities();
+        let (store, _pool, _host) = crate::enrollment::authority::tests::enrolled().await;
+        let refusals = Arc::<LinkRefusals>::default();
+        let api = Api {
+            hosts: RemoteHosts::default(),
+            store,
+            admission: Arc::new(Semaphore::new(2)),
+            sources: Arc::new(crate::remote_admission::SourceSlots::new(2)),
+            refusals: refusals.clone(),
+        };
+        let route = serve(api, &leaf, &root).await;
+        for (identity, expected) in [
+            (
+                &stranger,
+                "during mutual TLS (PermissionDenied): unknown certificate authority;",
+            ),
+            (
+                &node,
+                "during enrolled certificate lookup (PermissionDenied): certificate not on record;",
+            ),
+        ] {
+            let before = refusals.1.lock().unwrap().len();
+            // TLS 1.3 lets the dialling side finish before the server has judged it.
+            let link = HostLink::dial(route.endpoint, identity, &root).await;
+            let written = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(line) = refusals.1.lock().unwrap().get(before) {
+                        return line.clone();
+                    }
+                    // sleep: polls the log, which the route writes after the dial ends.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the refusal is logged");
+            drop(link);
+            assert!(written.contains(expected), "{written}");
+            assert!(written.contains("peer 127.0.0.1;"), "{written}");
+            assert!(written.contains(" sha256 "), "{written}");
+        }
     }
 
     /// The budget hands out at most its size, refuses the next read, and

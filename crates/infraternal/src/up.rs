@@ -424,12 +424,14 @@ impl Distribution {
         reason = "one signature for builds with and without the host firewall"
     )
 )]
-fn require_system_tools() -> Result<(), Failure> {
+fn require_system_tools(machine: &Machine) -> Result<(), Failure> {
     #[cfg(all(
         target_os = "linux",
         any(feature = "plugin-mesh", feature = "plugin-server")
     ))]
-    require_nft(host_firewall::nft_candidates(), Path::new("/nix/store"), 0)?;
+    require_nft(&machine.nft, &machine.nix_store, machine.owner)?;
+    #[cfg(not(any(feature = "plugin-mesh", feature = "plugin-server")))]
+    let _ = machine;
     Ok(())
 }
 
@@ -442,9 +444,13 @@ fn require_system_tools() -> Result<(), Failure> {
     target_os = "linux",
     any(feature = "plugin-mesh", feature = "plugin-server")
 ))]
-fn require_nft(candidates: &[&str], nix_store: &Path, owner: u32) -> Result<(), Failure> {
-    let (hidden, visible): (Vec<&str>, Vec<&str>) =
-        candidates.iter().copied().partition(|candidate| {
+fn require_nft<P: AsRef<Path>>(
+    candidates: &[P],
+    nix_store: &Path,
+    owner: u32,
+) -> Result<(), Failure> {
+    let (hidden, visible): (Vec<&Path>, Vec<&Path>) =
+        candidates.iter().map(AsRef::as_ref).partition(|candidate| {
             matches!(fs::metadata(candidate), Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
         });
     match trusted_program(&visible, owner) {
@@ -561,6 +567,87 @@ pub(crate) fn with_cancellation<F: std::future::Future<Output = Result<ExitCode,
 #[path = "up_retire_previous.rs"]
 mod retire_previous;
 
+/// What `up` and its root helper look at on this machine before they install.
+///
+/// [`Machine::this`] is the real one. A test substitutes a private tree, so that it can
+/// drive both entry points and see them refuse before they contact the server.
+#[derive(Clone)]
+struct Machine {
+    /// Whether this process runs as root.
+    is_root: bool,
+    /// The account that must own the system tools and installation files.
+    owner: u32,
+    /// Whether the stream for the approval code is a terminal, given `--json`.
+    at_terminal: fn(bool) -> bool,
+    /// Where `sudo` may be.
+    sudo: Vec<PathBuf>,
+    /// The filesystem root the installation lives under.
+    #[cfg(target_os = "linux")]
+    root: PathBuf,
+    /// Where `systemctl` may be.
+    #[cfg(target_os = "linux")]
+    systemctl: Vec<PathBuf>,
+    /// Where `nft` may be.
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "plugin-mesh", feature = "plugin-server")
+    ))]
+    nft: Vec<PathBuf>,
+    /// The Nix store that makes an unreadable `nft` candidate plausible.
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "plugin-mesh", feature = "plugin-server")
+    ))]
+    nix_store: PathBuf,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// The private machine a test on this thread substitutes.
+    static TEST_MACHINE: std::cell::RefCell<Option<Machine>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl Machine {
+    /// The machine this process runs on.
+    fn this() -> Self {
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(substitute) = TEST_MACHINE.with_borrow(Clone::clone) {
+            return substitute;
+        }
+        let paths = |candidates: &[&str]| candidates.iter().map(PathBuf::from).collect();
+        Self {
+            is_root: nix::unistd::Uid::effective().is_root(),
+            owner: 0,
+            at_terminal: approval_display_is_terminal,
+            sudo: paths(&SUDO_CANDIDATES),
+            #[cfg(target_os = "linux")]
+            root: PathBuf::from("/"),
+            #[cfg(target_os = "linux")]
+            systemctl: paths(&SYSTEMCTL_CANDIDATES),
+            #[cfg(all(
+                target_os = "linux",
+                any(feature = "plugin-mesh", feature = "plugin-server")
+            ))]
+            nft: paths(host_firewall::nft_candidates()),
+            #[cfg(all(
+                target_os = "linux",
+                any(feature = "plugin-mesh", feature = "plugin-server")
+            ))]
+            nix_store: PathBuf::from("/nix/store"),
+        }
+    }
+
+    /// The first of `candidates` that exists, if only the system owner can replace it.
+    /// `missing` is the failure when none exists.
+    fn tool(&self, candidates: &[PathBuf], missing: Failure) -> Result<PathBuf, Failure> {
+        trusted_program(candidates, self.owner).map_err(|error| match error {
+            ToolError::Missing => missing,
+            ToolError::Untrusted => Failure::UntrustedTool,
+        })
+    }
+}
+
 /// Request a fresh machine approval, wait for its one-use enrollment receipt, and install it.
 pub(crate) async fn run(
     server_input: &str,
@@ -568,12 +655,13 @@ pub(crate) async fn run(
     json_output: bool,
     cancelled: &Cancellation,
 ) -> Result<ExitCode, Failure> {
+    let machine = Machine::this();
     let server = server_url(server_input)?;
     let origin = server.origin().ascii_serialization();
     // The code and link are a live approval capability for ten minutes. Show
     // them only to a person at a terminal, never into a pipe, file or CI log,
     // and do not wait out the lifetime when nobody can see them (#263).
-    if !approval_display_is_terminal(json_output) {
+    if !(machine.at_terminal)(json_output) {
         return Ok(needs_terminal(&origin, json_output));
     }
     // A redirected invocation exits before approval, so it should not fail a
@@ -618,7 +706,7 @@ pub(crate) async fn run(
         eprintln!("{error}");
         return Err(Failure::Refused(JoinRefusalReason::LocalExecutable));
     }
-    let sudo = sudo_command(&executable, &origin, json_output)?;
+    let sudo = sudo_command(&machine, &executable, &origin, json_output)?;
     #[cfg(target_os = "macos")]
     match macos::system_install_exists() {
         Ok(true) => {
@@ -657,20 +745,20 @@ pub(crate) async fn run(
         }
     }
     #[cfg(target_os = "linux")]
-    trusted_tool(&SYSTEMCTL_CANDIDATES, Failure::NoSystemd)?;
+    machine.tool(&machine.systemctl, Failure::NoSystemd)?;
     #[cfg(target_os = "linux")]
-    require_system_tools()?;
-    install_preflight()?;
+    require_system_tools(&machine)?;
+    install_preflight(&machine)?;
     // The preflight above cannot read root's install journal. Settle an earlier install
     // now, so a joined machine never costs the owner a passkey approval (#714).
     #[cfg(target_os = "linux")]
-    if !nix::unistd::Uid::effective().is_root()
-        && install::has_install_records(Path::new("/")).map_err(|_| Failure::LocalState)?
+    if !machine.is_root
+        && install::has_install_records(&machine.root).map_err(|_| Failure::LocalState)?
     {
         eprintln!(
             "An earlier infraternal install is on this machine. Administrator access is needed to check it before you approve anything."
         );
-        let check = sudo_command(&executable, &origin, json_output)?;
+        let check = sudo_command(&machine, &executable, &origin, json_output)?;
         run_sudo_helper(check, INSTALL_CHECK_REQUEST, cancelled).await?;
     }
     let hostname = local_hostname();
@@ -853,7 +941,7 @@ fn agent_host_firewall_rules(
 
 /// Run only the privileged half requested by `sudo`; all credentials arrive on stdin.
 pub(crate) fn run_helper(server_input: &str, _json_output: bool) -> ExitCode {
-    let result = run_helper_inner(server_input);
+    let result = run_helper_inner(server_input, &mut io::stdin().lock());
     if result == Err(Failure::InstallConflict) {
         println!("UP_PREFLIGHT_REFUSED");
     }
@@ -869,8 +957,9 @@ pub(crate) fn run_helper(server_input: &str, _json_output: bool) -> ExitCode {
 }
 
 /// Validate private enrollment input and keep the local install under rollback until active.
-fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
-    if nix::unistd::Uid::effective().as_raw() != 0 {
+fn run_helper_inner(server_input: &str, private_input: &mut dyn Read) -> Result<(), Failure> {
+    let machine = Machine::this();
+    if !machine.is_root {
         return Err(Failure::Refused(JoinRefusalReason::HelperNotRoot));
     }
     let server = server_url(server_input)?;
@@ -889,12 +978,12 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
         }
     }
     let mut input = Zeroizing::new(Vec::new());
-    (&mut io::stdin().lock())
+    private_input
         .take((MAX_HANDOFF_BYTES + 1) as u64)
         .read_to_end(&mut input)
         .map_err(|_| Failure::Refused(JoinRefusalReason::HandoffInvalid))?;
     if input.as_slice() == INSTALL_CHECK_REQUEST {
-        install_preflight()?;
+        install_preflight(&machine)?;
         return Ok(());
     }
     let handoff = read_handoff(&mut input.as_slice())?;
@@ -913,11 +1002,12 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
     // After the handoff is read (the caller's write must not fail on a closed
     // pipe) and before enrollment, so a refusal leaves no half-joined machine.
     #[cfg(target_os = "linux")]
-    let systemctl =
-        trusted_tool(&SYSTEMCTL_CANDIDATES, Failure::NoSystemd).map_err(|_| Failure::Failed)?;
+    let systemctl = machine
+        .tool(&machine.systemctl, Failure::NoSystemd)
+        .map_err(|_| Failure::Failed)?;
     // Authoritative for tools the ordinary account could not see (#713).
     #[cfg(target_os = "linux")]
-    require_system_tools()?;
+    require_system_tools(&machine)?;
     let mut invitation = ApprovedInvitation(
         serde_json::from_slice(&handoff.invitation)
             .map_err(|_| Failure::Refused(JoinRefusalReason::HandoffInvalid))?,
@@ -931,9 +1021,9 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
     let host = invitation.0.host_id;
     invitation.wipe();
     #[cfg(target_os = "linux")]
-    let accepted = install_preflight()?;
+    let accepted = install_preflight(&machine)?;
     #[cfg(target_os = "macos")]
-    install_preflight()?;
+    install_preflight(&machine)?;
     let join_url = format!("{origin}/remote/join");
     let (result, signal) = termination::scope(|cancelled| async move {
         let result = async {
@@ -1008,9 +1098,7 @@ fn run_helper_inner(server_input: &str) -> Result<(), Failure> {
             }
             .await;
             #[cfg(target_os = "linux")]
-            if finished.is_err() {
-                forget_unfinished_join(host).await;
-            }
+            let finished = settle_join(finished, Path::new(SERVICE_DATA), host).await;
             finished
         }
         .await;
@@ -1048,18 +1136,25 @@ fn server_url(input: &str) -> Result<Url, Failure> {
     Ok(server)
 }
 
-/// Remove the server's record of a join whose service never started, and say which
-/// of the two happened (#713).
+/// Pass on how a join ended. When its service never started, first remove the server's
+/// record, signed with the identity under `data`, and say which of the two happened (#713).
 #[cfg(target_os = "linux")]
-async fn forget_unfinished_join(host: uuid::Uuid) {
-    let host = host.simple().to_string();
-    if crate::remote::retire_unfinished_install(Path::new(SERVICE_DATA), &host).await {
-        eprintln!("Removed this machine from the server.");
-    } else {
-        eprintln!(
-            "The server may still list this machine. In the web app, open the command palette and choose Forget for it, or Remove host first if it shows offline."
-        );
+pub(crate) async fn settle_join<E>(
+    finished: Result<(), E>,
+    data: &Path,
+    host: uuid::Uuid,
+) -> Result<(), E> {
+    if finished.is_err() {
+        let host = host.simple().to_string();
+        if crate::remote::retire_unfinished_install(data, &host).await {
+            eprintln!("Removed this machine from the server.");
+        } else {
+            eprintln!(
+                "The server may still list this machine. In the web app, open the command palette and choose Forget for it, or Remove host first if it shows offline."
+            );
+        }
     }
+    finished
 }
 
 /// The kernel's host name, the one fact the owner reads on the approval page.
@@ -1539,8 +1634,13 @@ const fn system_elevation_prompt() -> ElevationPrompt {
 }
 
 /// The one sudo invocation: a root-owned sudo runs this binary's hidden helper.
-fn sudo_command(executable: &Path, server: &str, json_output: bool) -> Result<Command, Failure> {
-    let mut command = Command::new(trusted_tool(&SUDO_CANDIDATES, Failure::SudoUnavailable)?);
+fn sudo_command(
+    machine: &Machine,
+    executable: &Path,
+    server: &str,
+    json_output: bool,
+) -> Result<Command, Failure> {
+    let mut command = Command::new(machine.tool(&machine.sudo, Failure::SudoUnavailable)?);
     command
         .arg("--")
         .arg(executable)
@@ -1662,11 +1762,14 @@ fn parse_reason_marker(output: &[u8]) -> Option<JoinRefusalReason> {
 /// Refuse a host that cannot take a fresh installation, before anything asks
 /// for an approval or writes. The result lets the Linux installer start without
 /// repeating the pass it just made.
-fn install_preflight() -> Result<Preflighted, Failure> {
+fn install_preflight(machine: &Machine) -> Result<Preflighted, Failure> {
     #[cfg(target_os = "linux")]
-    let system = install::preflight(Path::new("/"), 0);
+    let system = install::preflight(&machine.root, machine.owner);
     #[cfg(target_os = "macos")]
-    let system = macos::preflight();
+    let system = {
+        let _ = machine;
+        macos::preflight()
+    };
     finish_install_preflight(system, crate::remote::default_data)
 }
 
@@ -1842,6 +1945,11 @@ fn fail(json_output: bool, failure: Failure) -> ExitCode {
     )
 }
 
+/// The two `up` entry points over a private machine (#713, #714).
+#[cfg(all(test, target_os = "linux"))]
+#[path = "up_entry_tests.rs"]
+mod entry_tests;
+
 /// Local enrollment, privilege, and transactional installation regressions.
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
@@ -1976,6 +2084,7 @@ mod tests {
     #[test]
     fn one_sudo_command_runs_the_hidden_system_enrollment_helper() {
         let Ok(command) = sudo_command(
+            &super::Machine::this(),
             Path::new("/home/user/bin/infraternal"),
             "https://mesh.example.org",
             false,

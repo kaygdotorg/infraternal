@@ -62,6 +62,9 @@ pub(crate) enum Refused {
 pub(crate) struct LinkRefusals(
     /// When each peer's last line was written, and how many were held back since.
     Mutex<HashMap<Peer, (Instant, u64)>>,
+    /// Every line written, so a test can read what the admission logged.
+    #[cfg(test)]
+    pub(crate) Mutex<Vec<String>>,
 );
 
 impl LinkRefusals {
@@ -107,6 +110,24 @@ impl LinkRefusals {
                 Some((key, held))
             }
         }
+    }
+
+    /// Put `line` in the server's log.
+    #[cfg_attr(
+        not(test),
+        allow(
+            clippy::unused_self,
+            clippy::needless_pass_by_value,
+            reason = "a test build keeps the line"
+        )
+    )]
+    pub(crate) fn write(&self, line: String) {
+        eprintln!("{line}");
+        #[cfg(test)]
+        self.1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(line);
     }
 
     /// The line to write for one refusal, or `None` while the peer's window is open.

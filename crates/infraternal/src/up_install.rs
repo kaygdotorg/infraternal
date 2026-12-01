@@ -76,6 +76,28 @@ pub(super) fn has_install_records(root: &Path) -> io::Result<bool> {
         .is_some_and(|metadata| metadata.is_file() && metadata.len() > 0))
 }
 
+/// Leave the install under the private `root` as an abrupt stop before its commit does.
+#[cfg(test)]
+pub(super) fn cut_off_before_commit(root: &Path) {
+    let manager = root.join("systemctl");
+    crate::test_executable::write(&manager, "#!/bin/sh\n", 0o700);
+    let source = root.join("test-binary");
+    fs::write(&source, b"fixture executable").expect("fixture source");
+    let owner = nix::unistd::geteuid().as_raw();
+    // The service never answers "active", so the installer never commits.
+    let mut install = Install::begin(root, owner, &manager).expect("fixture install");
+    let image = install
+        .stage_image(&source)
+        .expect("staged fixture")
+        .copy()
+        .expect("copied fixture");
+    install
+        .activate_copied_in(image, None)
+        .expect_err("the service never answers active");
+    // No rollback and no commit; only the journal lock goes away.
+    install.committed = true;
+}
+
 /// Check every installation destination and its ancestry before the first write.
 /// Existing shared bases must already be 0711: this command never repairs their modes.
 pub(super) fn preflight(root: &Path, owner: u32) -> io::Result<Accepted> {
@@ -1476,17 +1498,7 @@ mod tests {
         assert!(!records(), "a rolled-back install");
         // The installer creates its own private journal.
         fs::remove_file(fixture.0.join(".infraternal-up.journal")).unwrap();
-        let manager = fixture.0.join("systemctl");
-        crate::test_executable::write(&manager, "#!/bin/sh\n", 0o700);
-        let source = fixture.0.join("test-binary");
-        fs::write(&source, b"fixture executable").unwrap();
-        // The service never answers "active", so the installer never commits.
-        let mut install = Install::begin(&fixture.0, owner, &manager).unwrap();
-        let image = install.stage_image(&source).unwrap().copy().unwrap();
-        install.activate_copied_in(image, None).unwrap_err();
-        // An abrupt stop: no rollback and no commit; only the journal lock goes away.
-        install.committed = true;
-        drop(install);
+        super::cut_off_before_commit(&fixture.0);
         assert!(
             !super::journal::inspect(&fixture.0, owner)
                 .unwrap()
