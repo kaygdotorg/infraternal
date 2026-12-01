@@ -369,30 +369,41 @@ file changed by the run, or an interrupted run. The newest run of a commit wins.
 An unattended release runner may release a commit of `origin/dev` only when it
 is on the first-parent line after the current release, and a record with `exit`
 0 names that commit, or names the identical source tree (a merge that added
-nothing to the gated branch head). The runner is operator-owned and holds the
-host names, so it is not in this repository. It follows the same steps as a
-manual release:
+nothing to the gated branch head). The newest record counts. When no commit
+after the release has such a record, the runner starts `scripts/gate` for the
+newest one on its gate host, in a target of its own and outside that host's
+nightly measurement window, and releases it only after `VERIFY_EXIT=0`.
+
+The runner is operator-owned and holds the host names, so it is not in this
+repository. It uses the same scripts as a manual release, and nothing is public
+before the test server has run it:
 
 1. notarized macOS handoff with `scripts/release/macos-signed`;
 2. Linux bundle with `scripts/release/build` in a build slot;
-3. `scripts/release/publish` and `scripts/release/verify`;
-4. deploy of those exact bytes to the test server and its health check. If this
-   fails, the runner moves the channel pointer back through the signer's
-   rollback route and restores the test server.
+3. deploy of those exact bytes to the test server and its health check (web,
+   administrator sign-in, and every row of the host and mesh check). If this
+   fails, nothing is published, the commit is blocked and the test server gets
+   its previous build and data back;
+4. `scripts/release/publish` of the tested bytes, then `scripts/release/verify`,
+   and a comparison of the public signed list with the tested files. If this
+   fails after the channel pointer moved, the runner moves the pointer back
+   through the signer's rollback route and restores the test server.
+
+It leaves the test server alone when the build there is not part of the commit
+being released: a branch build or a newer commit means someone else is using it.
 
 It holds one lock, resumes an unfinished attempt, publishes at most one release
 in six hours, and stops at the first failure. Before it builds, it proves that
 the signer accepts its tokens with an empty request, which changes nothing.
 
-It uses the release credentials named in D23. Publication also needs the upload
-keys of the release bucket, and a rollback needs the signer's rollback token.
-The runner never uses a stored SSH key (D148), and only the owner deploys the
-signer Worker (D224).
+D23 lists every credential the runner uses. It never uses an SSH key that the
+product stores (D148), and only the owner deploys the signer Worker (D224).
 
-A server with automatic apply on can take a published release before step 4
-ends. The pointer rollback stops servers that have not switched yet. A server
-that already switched keeps that release unless its own health check undoes it
-(D295).
+A server with automatic apply on can take a release as soon as it is public. The
+test deploy before publication is what protects it: a build that fails there
+never reaches the channel. A pointer rollback after publication stops servers
+that have not switched yet; a server that already switched keeps that release
+unless its own health check undoes it (D295).
 
 ## Update check and staging (#211 S3)
 
