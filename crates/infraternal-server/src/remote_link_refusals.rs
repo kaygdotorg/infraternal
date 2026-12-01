@@ -6,10 +6,12 @@
 //! behind the trusted proxy), the presented certificate's serial and fingerprint, the host
 //! record that certificate belongs to and the reason.
 //!
-//! The peer is not authenticated here. At most one line is written for each address and
-//! certificate in a minute, with the number held back since the previous one; the table of
-//! peers is bounded, and peers beyond it share one entry. The ledger is read only for a
-//! line that is written.
+//! The peer is not authenticated here. At most one line is written for each source and
+//! certificate in a minute, with the number held back since the previous one. A source is
+//! an IPv4 address or an IPv6 /64, as for the other unauthenticated budgets, and has room
+//! for a few certificates of its own: more share one entry, so a source that changes its
+//! address or certificate cannot hide the others. The table is bounded, and peers beyond
+//! it share one entry. The ledger is read only for a line that is written.
 
 use crate::enrollment::EnrollmentStore;
 use infraternal_agent::remote_tls::{PresentedCertificate, RefusalReason};
@@ -25,13 +27,26 @@ use tokio::time::Instant;
 const WINDOW: Duration = Duration::from_secs(60);
 /// The most peers remembered at once.
 const PEERS: usize = 256;
+/// The most certificates one source is told apart by in a window.
+const PER_SOURCE: usize = 4;
 /// A bound on the one ledger read a line may cost.
 const LOOKUP: Duration = Duration::from_secs(2);
 
-/// One peer: where it dials from and the certificate it presents.
-type Peer = (IpAddr, Option<[u8; 32]>);
+/// Which certificate an entry is about.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Seen {
+    /// The peer presented none.
+    None,
+    /// The leaf with this SHA-256.
+    Leaf([u8; 32]),
+    /// Every further certificate of a source that has used its own entries.
+    More,
+}
+
+/// One entry: the source it dials from and the certificate it presents.
+type Peer = (IpAddr, Seen);
 /// The entry shared by peers that do not fit the table.
-const OTHERS: Peer = (IpAddr::V4(Ipv4Addr::UNSPECIFIED), None);
+const OTHERS: Peer = (IpAddr::V4(Ipv4Addr::UNSPECIFIED), Seen::More);
 
 /// Where the refusal was decided.
 #[derive(Clone, Copy, Debug)]
@@ -50,22 +65,39 @@ pub(crate) struct LinkRefusals(
 );
 
 impl LinkRefusals {
-    /// Whether a line may be written for `peer` now: how many were held back since its
-    /// previous line, or `None` to hold this one back too.
-    fn admit(&self, peer: Peer, now: Instant) -> Option<(Peer, u64)> {
+    /// Whether a line may be written now for a peer at `address` presenting the leaf with
+    /// `fingerprint`: the entry it counts under and how many were held back since that
+    /// entry's previous line, or `None` to hold this one back too.
+    fn admit(
+        &self,
+        address: IpAddr,
+        fingerprint: Option<[u8; 32]>,
+        now: Instant,
+    ) -> Option<(Peer, u64)> {
+        let source = crate::runtime::device_source(address);
         let mut peers = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut key = peer;
+        let live = |written: &Instant| now.duration_since(*written) < WINDOW;
+        let mut key = (source, fingerprint.map_or(Seen::None, Seen::Leaf));
+        if !peers.contains_key(&key)
+            && peers
+                .iter()
+                .filter(|((from, _), (written, _))| *from == source && live(written))
+                .count()
+                >= PER_SOURCE
+        {
+            key = (source, Seen::More);
+        }
         if !peers.contains_key(&key) && peers.len() >= PEERS {
-            peers.retain(|_, (written, _)| now.duration_since(*written) < WINDOW);
+            peers.retain(|_, (written, _)| live(written));
             if peers.len() >= PEERS {
                 key = OTHERS;
             }
         }
         match peers.get_mut(&key) {
-            Some((written, held)) if now.duration_since(*written) < WINDOW => {
+            Some((written, held)) if live(written) => {
                 *held = held.saturating_add(1);
                 None
             }
@@ -87,11 +119,8 @@ impl LinkRefusals {
         refused: Refused,
         wall: i64,
     ) -> Option<String> {
-        let peer = (
-            address,
-            certificate.map(|certificate| certificate.fingerprint),
-        );
-        let (key, held) = self.admit(peer, Instant::now())?;
+        let fingerprint = certificate.map(|certificate| certificate.fingerprint);
+        let (key, held) = self.admit(address, fingerprint, Instant::now())?;
         let record = match certificate {
             Some(certificate) => {
                 tokio::time::timeout(LOOKUP, store.certificate_record(&certificate.fingerprint))
@@ -129,7 +158,8 @@ impl LinkRefusals {
             Refused::Handshake(_) => "mutual TLS",
             Refused::Ledger => "enrolled certificate lookup",
         };
-        let from = if key == OTHERS && peer != OTHERS {
+        // A shared entry's count covers other certificates or peers than this one.
+        let from = if key.1 == Seen::More {
             format!("peer {address} (one of many)")
         } else {
             format!("peer {address}")
@@ -177,20 +207,49 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_peer_gets_one_line_a_minute_with_the_held_count() {
         let refusals = LinkRefusals::default();
-        let peer: Peer = ("192.0.2.7".parse().unwrap(), Some([1; 32]));
-        assert_eq!(refusals.admit(peer, Instant::now()), Some((peer, 0)));
+        let address: IpAddr = "192.0.2.7".parse().unwrap();
+        let admit = |certificate| refusals.admit(address, Some([certificate; 32]), Instant::now());
+        let first: Peer = (address, Seen::Leaf([1; 32]));
+        assert_eq!(admit(1), Some((first, 0)));
         for _ in 0..2 {
             tokio::time::advance(Duration::from_secs(20)).await;
-            assert_eq!(refusals.admit(peer, Instant::now()), None);
+            assert_eq!(admit(1), None);
         }
-        let other: Peer = (peer.0, Some([2; 32]));
-        assert_eq!(refusals.admit(other, Instant::now()), Some((other, 0)));
+        assert_eq!(admit(2), Some(((address, Seen::Leaf([2; 32])), 0)));
         tokio::time::advance(Duration::from_secs(20)).await;
-        assert_eq!(refusals.admit(peer, Instant::now()), Some((peer, 2)));
+        assert_eq!(admit(1), Some((first, 2)));
         for index in 0..u32::try_from(PEERS * 2).unwrap() {
-            let _ = refusals.admit((IpAddr::V4(index.into()), None), Instant::now());
+            let _ = refusals.admit(IpAddr::V4(index.into()), None, Instant::now());
         }
         assert!(refusals.0.lock().unwrap().len() <= PEERS + 1);
+    }
+
+    /// #719: one IPv6 /64, or one address changing certificates, gets a few lines a window
+    /// and never the room another peer needs.
+    #[tokio::test(start_paused = true)]
+    async fn one_source_cannot_hide_other_peers() {
+        for rotating_certificates in [false, true] {
+            let refusals = LinkRefusals::default();
+            let mut lines = 0;
+            for index in 0..u16::try_from(PEERS * 2).unwrap() {
+                let (address, certificate) = if rotating_certificates {
+                    let mut certificate = [0; 32];
+                    certificate[..2].copy_from_slice(&index.to_be_bytes());
+                    ("198.51.100.9".to_owned(), Some(certificate))
+                } else {
+                    (format!("2001:db8:0:1::{:x}", index + 1), None)
+                };
+                let admitted =
+                    refusals.admit(address.parse().unwrap(), certificate, Instant::now());
+                lines += usize::from(admitted.is_some());
+            }
+            assert!(lines <= PER_SOURCE + 1, "{lines} lines from one source");
+            let other: IpAddr = "203.0.113.7".parse().unwrap();
+            assert_eq!(
+                refusals.admit(other, Some([1; 32]), Instant::now()),
+                Some(((other, Seen::Leaf([1; 32])), 0))
+            );
+        }
     }
 
     /// The line names the address, the certificate, the host record and the reason.
