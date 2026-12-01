@@ -5,6 +5,7 @@ use super::udp::DirectProbeHandle;
 use super::udp::{BoundUdpFactory, bind_udp};
 #[cfg(feature = "relay")]
 use crate::policy::model::PublicKey;
+use crate::recovery;
 use crate::{
     dataplane::Config,
     handshake_admission::{ConfirmedEndpointFeed, PeerAdmission},
@@ -111,6 +112,13 @@ pub trait HostNet: Send + Sync + Sized + 'static {
 
     /// Reconcile observed routes after this worker changed its own routes.
     fn resync_underlay(listener: &mut Self::Underlay);
+
+    /// Whether the worker itself tries every peer again after a wake or an underlay change
+    /// ([`crate::recovery`]). A host whose owner already does that leaves this off.
+    #[must_use]
+    fn recovers_peers() -> bool {
+        false
+    }
 
     /// Reconcile routes across a newly accepted snapshot or confirmed endpoints.
     fn reconcile_networks<'a>(
@@ -440,6 +448,14 @@ pub enum WorkerCommand {
         key: PublicKey,
         /// Whether a new authenticated handshake completed in time.
         answered: tokio::sync::oneshot::Sender<bool>,
+    },
+    /// Report how long the first peer took to answer after the start, a wake and a change.
+    RecoveryReport(sync::SyncSender<recovery::Report>),
+    /// Report the count of recovery rounds, so the relay paths can start theirs.
+    #[cfg(feature = "relay")]
+    Recoveries {
+        /// A receiver that changes after each round the worker runs.
+        reply: sync::SyncSender<tokio::sync::watch::Receiver<recovery::Round>>,
     },
     /// Remove any relay endpoint override and restore `key` from the accepted configuration.
     #[cfg(feature = "relay")]
@@ -839,6 +855,30 @@ impl Worker {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         Some((probes.clone(), taken))
+    }
+
+    /// How long the first peer took to answer after the start, a wake and a network change
+    /// (#580). Empty on a host that runs no recovery rounds.
+    /// # Errors
+    /// Reports a stopped worker.
+    pub fn recovery_report(&self) -> io::Result<recovery::Report> {
+        let (reply, result) = sync::sync_channel(1);
+        self.commands
+            .send(WorkerCommand::RecoveryReport(reply))
+            .map_err(|_| io::ErrorKind::NotConnected)?;
+        Ok(result.recv().map_err(|_| io::ErrorKind::NotConnected)?)
+    }
+
+    /// Watch the rounds this worker runs after a wake or a network change (#580).
+    /// # Errors
+    /// Reports a stopped worker.
+    #[cfg(feature = "relay")]
+    pub fn recoveries(&self) -> io::Result<tokio::sync::watch::Receiver<recovery::Round>> {
+        let (reply, result) = sync::sync_channel(1);
+        self.commands
+            .send(WorkerCommand::Recoveries { reply })
+            .map_err(|_| io::ErrorKind::NotConnected)?;
+        Ok(result.recv().map_err(|_| io::ErrorKind::NotConnected)?)
     }
 
     /// Ask the worker to send a fresh handshake to the peer's current direct endpoint.
@@ -1709,6 +1749,17 @@ pub async fn run_worker<H: HostNet>(
     let mut announcer = H::start_underlay(state.utun.as_ref().map(H::tunnel_name));
     let mut confirmed_scan = CoalescedSchedule::default();
     confirmed_scan.arm(Instant::now());
+    let mut sleep = recovery::SleepWatch::start();
+    let mut rounds = recovery::Rounds::new(Instant::now());
+    let mut episodes = recovery::Episodes::default();
+    let mut memory = recovery::RoundMemory::default();
+    if H::recovers_peers() {
+        episodes.start(std::time::SystemTime::now(), Instant::now());
+    }
+    #[cfg(feature = "relay")]
+    let (recovered, _) = tokio::sync::watch::channel(recovery::Round::NONE);
+    // Opening the underlay listener sends one initial notice; the first real change comes after.
+    let mut opened = false;
     // A restored configuration may carry subnet routes and candidates; no session predates it.
     H::reconcile_networks(&mut state, None).await;
     state.refresh_walks(&BTreeMap::new()).await;
@@ -1802,6 +1853,13 @@ pub async fn run_worker<H: HostNet>(
                     }
                     #[cfg(feature = "relay")]
                     WorkerCommand::RecheckDirect { key, answered } => state.recheck_direct(key, answered),
+                    WorkerCommand::RecoveryReport(reply) => {
+                        let _ = reply.send(episodes.report());
+                    }
+                    #[cfg(feature = "relay")]
+                    WorkerCommand::Recoveries { reply } => {
+                        let _ = reply.send(recovered.subscribe());
+                    }
                     #[cfg(feature = "relay")]
                     WorkerCommand::RestorePeer { key, reply } => {
                         let result = state.restore_peer(key).await;
@@ -1829,6 +1887,7 @@ pub async fn run_worker<H: HostNet>(
             () = confirmed_scan.wait() => {
                 confirmed_scan.start();
                 let endpoints = state.admit_confirmed_endpoints().await;
+                memory.heard_from(endpoints.iter().map(|(key, _)| *key));
                 if H::reconcile_networks(&mut state, Some(&endpoints)).await
                     && let Some(announcer) = announcer.as_mut()
                 {
@@ -1846,6 +1905,41 @@ pub async fn run_worker<H: HostNet>(
                 {
                     tracing::debug!(sessions, "underlay changed; live sessions announce our endpoint");
                 }
+                let woke = sleep.check();
+                if H::recovers_peers() && (std::mem::replace(&mut opened, true) || woke.is_some()) {
+                    if let Some(slept) = woke {
+                        tracing::info!(slept_secs = slept.as_secs(), "mesh: the host woke");
+                    }
+                    let now = Instant::now();
+                    if woke.is_some() {
+                        rounds.request(now, true);
+                    } else if memory.peek_moved(recovery::default_source()) {
+                        rounds.request_new_source(now);
+                    } else {
+                        rounds.request(now, false);
+                    }
+                    episodes.changed(woke.is_some(), std::time::SystemTime::now(), now);
+                }
+            }
+            () = episodes.due() => {
+                let counters = state.counters().await.unwrap_or_default();
+                let handshakes = counters
+                    .values()
+                    .filter_map(crate::peer_stats::Counters::handshake_at);
+                episodes.look(handshakes, Instant::now());
+            }
+            () = rounds.due() => {
+                let mut round = rounds.begin(Instant::now(), std::time::SystemTime::now());
+                let asked_count = state
+                    .rehandshake_configured(round.number, round.silent_since, &mut memory)
+                    .await;
+                round.asked = Some(memory.asked());
+                eprintln!(
+                    "mesh recovery round={} wakes={} waited_ms={} asked={}",
+                    round.number, round.wakes, round.waited_ms, asked_count
+                );
+                #[cfg(feature = "relay")]
+                recovered.send_replace(round);
             }
             () = crate::candidate_walks::walk_due(next_walk), if next_walk.is_some() => {
                 state.step_walks().await;
@@ -1889,6 +1983,10 @@ pub async fn announce_underlay(
     request_keepalives().await
 }
 
+/// The worker's recovery round with real handshake packets.
+#[cfg(all(test, feature = "relay"))]
+mod recovery_worker_tests;
+
 #[cfg(all(test, feature = "relay"))]
 mod relay_tests {
     //! Regression tests for portable relay bookkeeping, key-rotation overlap, responder resets,
@@ -1907,6 +2005,8 @@ mod relay_tests {
     #[cfg(feature = "mesh-dns")]
     use std::net::Ipv6Addr;
     use std::{
+        cell::RefCell,
+        collections::VecDeque,
         net::Ipv4Addr,
         os::{fd::OwnedFd, unix::net::UnixDatagram},
         sync::atomic::{AtomicBool, Ordering},
@@ -1918,7 +2018,7 @@ mod relay_tests {
 
     /// Minimal in-process tunnel backed by a non-blocking Unix datagram socket pair.
     #[derive(Clone)]
-    struct TestTunnel {
+    pub(super) struct TestTunnel {
         fd: Arc<AsyncFd<OwnedFd>>,
         _peer: Arc<OwnedFd>,
         mtu: Arc<watch::Sender<u16>>,
@@ -1927,14 +2027,20 @@ mod relay_tests {
         helper_offline: Arc<AtomicBool>,
     }
 
+    thread_local! {
+        /// Underlay listeners for the next workers started on this thread, oldest first.
+        pub(super) static UNDERLAY: RefCell<VecDeque<mpsc::UnboundedReceiver<()>>> =
+            const { RefCell::new(VecDeque::new()) };
+    }
+
     /// Mock `HostNet` for testing `RuntimeState` relay bookkeeping without OS utun/route calls.
-    struct TestHost;
+    pub(super) struct TestHost;
 
     impl HostNet for TestHost {
         type OpenTunnel = ();
         type Tunnel = TestTunnel;
         type NetworkStatus = ();
-        type Underlay = ();
+        type Underlay = mpsc::UnboundedReceiver<()>;
         #[cfg(feature = "mesh-dns")]
         type Resolver = ();
         #[cfg(feature = "mesh-dns")]
@@ -2008,14 +2114,20 @@ mod relay_tests {
         }
 
         fn start_underlay(_tunnel_name: Option<&str>) -> Option<Self::Underlay> {
-            None
+            UNDERLAY.with(|queue| queue.borrow_mut().pop_front())
         }
 
-        async fn underlay_due(_listener: &mut Self::Underlay) {
-            std::future::pending::<()>().await;
+        async fn underlay_due(listener: &mut Self::Underlay) {
+            if listener.recv().await.is_none() {
+                std::future::pending::<()>().await;
+            }
         }
 
         fn resync_underlay(_listener: &mut Self::Underlay) {}
+
+        fn recovers_peers() -> bool {
+            true
+        }
 
         fn reconcile_networks<'a>(
             _state: &'a mut RuntimeState<Self>,
@@ -2110,13 +2222,13 @@ mod relay_tests {
     }
 
     /// Derive a deterministic WireGuard public key from `byte`.
-    fn key(byte: u8) -> PublicKey {
+    pub(super) fn key(byte: u8) -> PublicKey {
         let secret = StaticSecret::from([byte; 32]);
         PublicKey(*X25519PublicKey::from(&secret).as_bytes())
     }
 
     /// Build a single-peer mesh snapshot for `RuntimeState` relay tests.
-    fn test_config(peer: Peer, version: u64, epoch: Option<&str>) -> Config {
+    pub(super) fn test_config(peer: Peer, version: u64, epoch: Option<&str>) -> Config {
         Config {
             version,
             authority_epoch: epoch.map(str::to_owned),
@@ -2151,7 +2263,12 @@ mod relay_tests {
 
     /// Start an in-process `RuntimeState<TestHost>` with `config` installed.
     async fn start_runtime(config: Config) -> RuntimeState<TestHost> {
-        let secret = StaticSecret::from([99; 32]);
+        start_runtime_as(99, config).await
+    }
+
+    /// [`start_runtime`] for the node whose private key is `byte` repeated.
+    pub(super) async fn start_runtime_as(byte: u8, config: Config) -> RuntimeState<TestHost> {
+        let secret = StaticSecret::from([byte; 32]);
         let filter = Arc::new(PacketFilter::new(&config, MeshProxyIngress::default()).unwrap());
         let utun = TestHost::register((), filter).unwrap();
         let (factory, port) = bind_udp(

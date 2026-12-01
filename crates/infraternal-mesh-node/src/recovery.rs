@@ -343,10 +343,33 @@ impl<K> Default for RoundMemory<K> {
     }
 }
 
+/// The local address the OS routing table picks for the default route, without sending
+/// any packet (`UdpSocket::connect` only queries the routing table). Returns `None` when
+/// there is no default route.
+#[must_use]
+pub fn default_source() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // Documentation address (RFC 5737): only the routing table is queried; no packet leaves.
+    socket
+        .connect(std::net::SocketAddr::from(([192, 0, 2, 1], 9)))
+        .ok()?;
+    socket.local_addr().ok().map(|addr| addr.ip())
+}
+
 impl<K: Ord + Copy> RoundMemory<K> {
     /// These peers have answered this node.
     pub fn heard_from(&mut self, peers: impl IntoIterator<Item = K>) {
         self.heard.extend(peers);
+    }
+
+    /// Whether `source` differs from the last source address recorded, without updating
+    /// the stored address yet (so the round itself still observes the move).
+    #[must_use]
+    pub fn peek_moved(&self, source: Option<IpAddr>) -> bool {
+        let Some(source) = source else {
+            return false;
+        };
+        self.source.is_some_and(|before| before != source)
     }
 
     /// The node sends from `source` now. Whether that is another address than before,

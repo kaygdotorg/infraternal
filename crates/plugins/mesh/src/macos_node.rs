@@ -513,6 +513,10 @@ impl HostNet for MacHostNet {
         listener.resync();
     }
 
+    fn recovers_peers() -> bool {
+        true
+    }
+
     async fn reconcile_networks<'a>(
         state: &'a mut RuntimeState,
         confirmed: Option<&'a [(crate::policy::model::PublicKey, std::net::SocketAddr)]>,

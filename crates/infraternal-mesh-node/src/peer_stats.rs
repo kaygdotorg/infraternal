@@ -4,10 +4,11 @@ use crate::{dataplane::Config, policy::model::PublicKey};
 #[cfg(all(unix, feature = "engine"))]
 use gotatun::device::configure::PeerStats;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 #[cfg(all(unix, feature = "engine"))]
+use std::net::SocketAddr;
 use std::{
-    net::SocketAddr,
+    collections::BTreeMap,
+    // Needed without the engine too: `Counters` are part of every build.
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -30,6 +31,19 @@ pub struct Counters {
     /// Last endpoint reported by the device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<std::net::SocketAddr>,
+}
+
+impl Counters {
+    /// When the last handshake completed, or `None` before the first. A build without the
+    /// relay feature knows it to the second.
+    #[must_use]
+    pub fn handshake_at(&self) -> Option<SystemTime> {
+        #[cfg(feature = "relay")]
+        let nanos = self.handshake_nanos;
+        #[cfg(not(feature = "relay"))]
+        let nanos = 0;
+        (self.handshake_secs != 0).then(|| UNIX_EPOCH + Duration::new(self.handshake_secs, nanos))
+    }
 }
 
 /// Peer counters indexed by device key.
