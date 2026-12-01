@@ -469,8 +469,41 @@ async fn dial_socket(address: SocketAddr) -> io::Result<tokio::net::TcpStream> {
     let socket = connected(tokio::net::TcpStream::connect(address)).await?;
     socket.set_nodelay(true)?;
     #[cfg(feature = "agent")]
-    bound_silence(&socket)?;
+    bound_silence(&socket);
     Ok(socket)
+}
+
+/// Ensures refused TCP keepalive / user-timeout options are logged at most once
+/// per process (J1519 P3).
+#[cfg(feature = "agent")]
+static SILENCE_OPTION_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Record a refused `setsockopt` call at most once using `logged`, without
+/// failing the caller's dial (J1519 P3).
+#[cfg(feature = "agent")]
+fn record_silence_option(
+    option: &'static str,
+    result: Result<(), nix::errno::Errno>,
+    logged: &std::sync::atomic::AtomicBool,
+    log: impl FnOnce(String),
+) {
+    if let Err(errno) = result
+        && !logged.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        log(format!(
+            "Infraternal agent could not set {option} ({errno}); continuing dial without that TCP silence bound"
+        ));
+    }
+}
+
+/// Apply one TCP silence socket option, logging the first refusal once to
+/// standard error and continuing the dial (J1519 P3).
+#[cfg(feature = "agent")]
+fn apply_silence_option(option: &'static str, result: Result<(), nix::errno::Errno>) {
+    record_silence_option(option, result, &SILENCE_OPTION_LOGGED, |line| {
+        eprintln!("{line}");
+    });
 }
 
 /// Bound how long an outgoing TCP link may stay silent, for every link to the server.
@@ -480,26 +513,42 @@ async fn dial_socket(address: SocketAddr) -> io::Result<tokio::net::TcpStream> {
 /// most. That ends a link whose own address went away, as after a network change: the
 /// kernel then sends nothing and reports no error, and without a limit the link lasts
 /// until its retry limit, about a quarter of an hour (#580).
-/// # Errors
-/// Reports a socket that refuses an option.
+///
+/// If the kernel refuses any individual socket option (for example `TCP_USER_TIMEOUT`
+/// or keepalive options in a restricted environment), the refusal is logged once to
+/// standard error and the dial continues so connectivity is never blocked (J1519 P3).
 #[cfg(feature = "agent")]
-pub fn bound_silence(socket: &tokio::net::TcpStream) -> io::Result<()> {
+pub fn bound_silence(socket: &tokio::net::TcpStream) {
     use nix::sys::socket::{setsockopt, sockopt};
-    setsockopt(socket, sockopt::KeepAlive, &true)?;
+    apply_silence_option(
+        "SO_KEEPALIVE",
+        setsockopt(socket, sockopt::KeepAlive, &true),
+    );
     #[cfg(target_os = "linux")]
     {
-        setsockopt(socket, sockopt::TcpKeepIdle, &30)?;
+        apply_silence_option(
+            "TCP_KEEPIDLE",
+            setsockopt(socket, sockopt::TcpKeepIdle, &30),
+        );
         // Keepalive alone only covers idle sockets: a queued write needs its own bound.
-        setsockopt(socket, sockopt::TcpUserTimeout, &60_000)?;
+        apply_silence_option(
+            "TCP_USER_TIMEOUT",
+            setsockopt(socket, sockopt::TcpUserTimeout, &60_000),
+        );
     }
     #[cfg(target_os = "macos")]
-    setsockopt(socket, sockopt::TcpKeepAlive, &30)?;
+    apply_silence_option(
+        "TCP_KEEPALIVE",
+        setsockopt(socket, sockopt::TcpKeepAlive, &30),
+    );
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        setsockopt(socket, sockopt::TcpKeepInterval, &10)?;
-        setsockopt(socket, sockopt::TcpKeepCount, &3)?;
+        apply_silence_option(
+            "TCP_KEEPINTVL",
+            setsockopt(socket, sockopt::TcpKeepInterval, &10),
+        );
+        apply_silence_option("TCP_KEEPCNT", setsockopt(socket, sockopt::TcpKeepCount, &3));
     }
-    Ok(())
 }
 
 /// Authenticate a server-side accepted socket before handing it to host admission.
@@ -1043,5 +1092,34 @@ pub mod tests {
         // The server must refuse, regardless of when that alert reaches the dialer.
         assert!(task.await.unwrap().is_err());
         drop(connection);
+    }
+
+    /// J1519 P3: a refused `TCP_USER_TIMEOUT` or keepalive `setsockopt` logs
+    /// once and never fails the dial.
+    #[cfg(feature = "agent")]
+    #[test]
+    fn refused_silence_option_logs_once_and_does_not_fail_dial() {
+        let logged = std::sync::atomic::AtomicBool::new(false);
+        let mut lines = Vec::new();
+        record_silence_option("SO_KEEPALIVE", Ok(()), &logged, |line| lines.push(line));
+        assert!(lines.is_empty());
+
+        record_silence_option(
+            "TCP_USER_TIMEOUT",
+            Err(nix::errno::Errno::ENOPROTOOPT),
+            &logged,
+            |line| lines.push(line),
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("TCP_USER_TIMEOUT"));
+
+        // Subsequent refusals do not spam stderr.
+        record_silence_option(
+            "TCP_KEEPIDLE",
+            Err(nix::errno::Errno::EPERM),
+            &logged,
+            |line| lines.push(line),
+        );
+        assert_eq!(lines.len(), 1);
     }
 }

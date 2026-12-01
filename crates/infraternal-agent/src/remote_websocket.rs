@@ -621,7 +621,7 @@ async fn upgraded(
     stream
         .set_nodelay(true)
         .map_err(|_| PreflightFailure::Connect)?;
-    remote_tls::bound_silence(&stream).map_err(|_| PreflightFailure::Connect)?;
+    remote_tls::bound_silence(&stream);
     let ssl = connector
         .configure()
         .map_err(|_| PreflightFailure::Tls)?
