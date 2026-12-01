@@ -120,8 +120,8 @@ def security(commands):
 word = secrets.token_hex(24)
 p12 = private("cert.p12", base64.b64decode(data["p12_b64"]))
 password = data["p12_pass"]
-if any(c in password for c in "\r\n \"\x27"):
-    sys.exit("the certificate password has a character `security -i` cannot take")
+if not password or any(c in password for c in "\r\n \"\x27"):
+    sys.exit("the certificate password is empty or has a character `security -i` cannot take")
 security(f"create-keychain -p {word} {keychain}\n"
          f"unlock-keychain -p {word} {keychain}\n"
          f"set-keychain-settings -t 7200 {keychain}\n")
