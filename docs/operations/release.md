@@ -407,8 +407,12 @@ sandbox inside that one. It sees the system's programs and certificate files,
 the release checkout (read only), the bundle and the publisher's lock folder,
 and it gets the publication credentials (caller token, bucket upload keys and
 account id) in its environment. It cannot read the signer rollback token, the
-1Password token or the issue tracker's key. Without this sandbox the runner
-publishes nothing.
+1Password token or the issue tracker's key. The tested bundle is read only
+inside it, and verification after publication requires the bundle to be the one
+that passed the test check. Without this sandbox the runner publishes nothing.
+The sandbox shares the host's network, which publication needs, so its script can
+reach services on the control host's own addresses; it holds no credential for
+them. No process of the runner can write a core file.
 
 **Stopping.** HOLD, HALT and the blocked list are read when a run starts and
 again right before the test switch and right before publication.
