@@ -121,6 +121,7 @@ access (#341 B19).
 24. **Passkeys only.** Each user has one passkey and a recovery key
     (mandatory) and can add one more passkey (optional). No passwords.
     - *Later (owner, 2026-11-21, #557):* D375 A2 (2026-11-09) adds sign-in through an identity provider ("Continue with: Passkey, OIDC"), so passkeys are no longer the only way in.
+    - Exception (owner, 2026-12-01): a personal vault may add its own password on top of the passkey. It never replaces the passkey, it cannot be reset, and it needs 12 or more characters. Key derivation uses Argon2id (19 MiB, 2 passes, per the Secrets grill, #609).
 25. **Recovery key.** 24 words. Recovery waits 24 h. Signed-in devices can
     cancel it.
     *Pointer (2026-11-08, #341 B3):* D113 settles the delay: recovery is
