@@ -5717,6 +5717,8 @@ access (#341 B19).
        node and runs relays the same way as any other relay node (owner,
        2026-12-01): "every server node should just be marked as a relay node
        and it should run relays in the same fashion as any other relay node".
+     - **Schedule.** The backend work starts now, independent of the new UI
+       (owner, 2026-12-01).
 
 417. **Design foundations for the new app shell (owner, 2026-12-01, #691;
      amends D372):** owner replied "agreed" to all 8 recommendations in
