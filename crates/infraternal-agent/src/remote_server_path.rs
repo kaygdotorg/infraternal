@@ -1330,10 +1330,11 @@ async fn https_once(
     // The same channel type and adapter as the direct TCP fallback, so both
     // share one compiled control loop. On network-change events, send one
     // WebSocket ping with a short deadline and drop the link if unanswered (#580).
+    let control = super::ControlChannel::Tcp(&channel);
     let active = tokio::select! {
         biased;
         res = daemon::run_authenticated_with_plugins(
-            &super::ControlChannel::Tcp(&channel),
+            &control,
             state.to_path_buf(),
             identity.execution_uid,
             renewal,
