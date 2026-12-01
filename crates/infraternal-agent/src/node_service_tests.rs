@@ -1,0 +1,609 @@
+//! The node listener end to end over real TLS, with a shim stand-in that speaks
+//! the shim protocol on the session's rendezvous socket (contracts/node-service.md).
+//! No server runs in any of these: admission is local (D416).
+
+use super::*;
+use crate::{node_terminals::Terminals, sessions};
+use infraternal_plugin_api::{
+    login_access::LoginGrant,
+    mesh_view::{MeshPeer, MeshView},
+};
+use infraternal_plugin_remote::{
+    node_fixtures,
+    node_permission::{self, Scope},
+    node_transport::Client,
+};
+use infraternal_shim::frame::{
+    APPROXIMATE_SNAPSHOT, Frame as Shim, MULTI_WRITER, QUERY_REPLIES, SEQUENCED_INPUT,
+    SHARED_WRITER,
+};
+use openssl::pkey::{PKey, Private};
+use std::collections::BTreeMap;
+use tokio::sync::mpsc;
+
+/// How long any single step may take before the test fails.
+const BOUND: Duration = Duration::from_secs(10);
+/// What the stand-in shell prints when a viewer starts reading.
+const PROMPT: &[u8] = b"ready$ \x1b[6n";
+
+/// What the stand-in shim was asked to do.
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    Writer(u32),
+    Input(u64, Vec<u8>),
+    Reply(Vec<u8>),
+}
+
+/// Answer one data link of the stand-in shim, echoing input.
+async fn shim_link(
+    mut link: tokio::net::UnixStream,
+    session: [u8; 16],
+    written: Arc<Mutex<HashMap<u32, u64>>>,
+    asked: mpsc::UnboundedSender<Asked>,
+) -> io::Result<()> {
+    let caps =
+        SEQUENCED_INPUT | MULTI_WRITER | APPROXIMATE_SNAPSHOT | SHARED_WRITER | QUERY_REPLIES;
+    sessions::send(
+        &mut link,
+        &Shim::Hello {
+            version: 1,
+            caps,
+            session,
+            pid: std::process::id(),
+            cols: 80,
+            rows: 24,
+            created: 0,
+            head: 0,
+            start: 0,
+        },
+    )
+    .await?;
+    let mut reader = sessions::Reader::default();
+    let mut writer = 0;
+    let mut head = 0;
+    loop {
+        match reader.read(&mut link).await? {
+            Shim::SelectWriter(selected) => {
+                writer = selected;
+                let _ = asked.send(Asked::Writer(selected));
+            }
+            Shim::InputStateRequest => {
+                let at = written
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&writer)
+                    .copied()
+                    .unwrap_or(0);
+                sessions::send(&mut link, &Shim::InputState(at, at)).await?;
+            }
+            Shim::ReadFrom(_) => {
+                sessions::send(&mut link, &Shim::Output(0, PROMPT.to_vec())).await?;
+                head = PROMPT.len() as u64;
+            }
+            Shim::SequencedInput(seq, bytes) => {
+                let end = seq + bytes.len() as u64;
+                written
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(writer, end);
+                let _ = asked.send(Asked::Input(seq, bytes.clone()));
+                sessions::send(&mut link, &Shim::InputAck(end)).await?;
+                let length = bytes.len() as u64;
+                sessions::send(&mut link, &Shim::Output(head, bytes)).await?;
+                head += length;
+            }
+            Shim::QueryReply(bytes) => {
+                let _ = asked.send(Asked::Reply(bytes));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A node listener on loopback with one running stand-in shell.
+struct Fixture {
+    ca: Identity,
+    grant: Identity,
+    host: Uuid,
+    person: Uuid,
+    session: Uuid,
+    client: PKey<Private>,
+    address: SocketAddr,
+    state: PathBuf,
+    asked: mpsc::UnboundedReceiver<Asked>,
+    service: Arc<NodeService>,
+    _mesh: watch::Sender<Option<MeshView>>,
+    _tasks: Vec<Owned>,
+    _directory: infraternal_test_support::SocketTempDir,
+}
+
+/// A mesh view whose only peer owns `peer`.
+fn view(peer: IpAddr) -> MeshView {
+    MeshView {
+        node: 1,
+        addresses: vec![IpAddr::from([127, 0, 0, 1])],
+        interface: "lo".into(),
+        userspace_filter: false,
+        peers: BTreeMap::from([(
+            2,
+            MeshPeer {
+                addresses: vec![peer],
+                ssh_allowed: false,
+            },
+        )]),
+    }
+}
+
+impl Fixture {
+    /// A listener on loopback that admits a mesh peer at 127.0.0.1, with one running stand-in shell.
+    async fn new() -> Self {
+        Self::with_peer(IpAddr::from([127, 0, 0, 1])).await
+    }
+
+    /// The same listener, admitting only sources that `peer` owns.
+    async fn with_peer(peer: IpAddr) -> Self {
+        let session = Uuid::new_v4();
+        let directory = crate::socket_test_dir(format!("state/sessions/{}.sock", session.simple()));
+        let state = sessions::state(Some(directory.path().join("state"))).unwrap();
+        let shim =
+            tokio::net::UnixListener::bind(sessions::rendezvous(&state, session.into_bytes()))
+                .unwrap();
+        let (asked_tx, asked) = mpsc::unbounded_channel();
+        let written = Arc::new(Mutex::new(HashMap::new()));
+        let shim = Owned(tokio::spawn(async move {
+            while let Ok((link, _)) = shim.accept().await {
+                tokio::spawn(shim_link(
+                    link,
+                    session.into_bytes(),
+                    Arc::clone(&written),
+                    asked_tx.clone(),
+                ));
+            }
+        }));
+        let ca = node_fixtures::root();
+        let host = Uuid::new_v4();
+        let leaf = node_fixtures::host(&ca, host);
+        let service = NodeService::new(
+            Node {
+                host,
+                roots: vec![ca.certificate.clone()],
+                identity: Box::new(move || {
+                    Ok(Identity {
+                        certificate: leaf.certificate.clone(),
+                        key: leaf.key.clone(),
+                    })
+                }),
+                state: state.clone(),
+            },
+            vec![Arc::new(Terminals::new(
+                state.clone(),
+                PathBuf::from("/nonexistent"),
+            ))],
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (mesh, views) = watch::channel(Some(view(peer)));
+        let accept = Owned(tokio::spawn(
+            Arc::clone(&service).accept_on(listener, views),
+        ));
+        Self {
+            grant: node_fixtures::grant_key(&ca),
+            ca,
+            host,
+            person: Uuid::new_v4(),
+            session,
+            client: PKey::generate_ed25519().unwrap(),
+            address,
+            state,
+            asked,
+            service,
+            _mesh: mesh,
+            _tasks: vec![shim, accept],
+            _directory: directory,
+        }
+    }
+
+    /// The public half of the fixture's client key.
+    fn client_key(&self) -> [u8; 32] {
+        self.client.raw_public_key().unwrap().try_into().unwrap()
+    }
+
+    /// A signed permission for `grant` with `scopes`.
+    fn permit(&self, grant: Grant, scopes: &[Scope]) -> Vec<u8> {
+        let permission = Permission::new(
+            Subject::Person(self.person),
+            self.host,
+            grant,
+            scopes.to_vec(),
+            self.client_key(),
+            now(),
+            now() + 60,
+        );
+        node_permission::sign(&permission, &self.grant.certificate, &self.grant.key).unwrap()
+    }
+
+    /// A signed permission to read and type in the fixture's session.
+    fn attach_permit(&self) -> Vec<u8> {
+        self.permit(
+            Grant::TerminalAttach {
+                session: self.session,
+            },
+            &[Scope::Read, Scope::Write],
+        )
+    }
+
+    /// Admit with `permission` and `key`, attaching to `session` in the same flight.
+    async fn admit(
+        &self,
+        permission: &[u8],
+        key: &PKey<Private>,
+        session: Uuid,
+    ) -> io::Result<Client> {
+        let id = session.into_bytes();
+        let attach = Frame::AttachTerm {
+            session_id: &id,
+            last_out_seq: 0,
+            last_in_seq: 0,
+        };
+        let (mut client, reply) = tokio::time::timeout(
+            BOUND,
+            Client::admit(
+                self.address,
+                self.host,
+                std::slice::from_ref(&self.ca.certificate),
+                permission,
+                key,
+                serde_json::json!({"cols": 80, "rows": 24}),
+                Some(&attach),
+            ),
+        )
+        .await
+        .expect("admission hung")?;
+        assert!(reply["session_id"].is_string());
+        client.send(&Frame::Credit { bytes: 1 << 20 }).await?;
+        Ok(client)
+    }
+
+    /// The next thing the shim was asked, within the bound.
+    async fn asked(&mut self) -> Asked {
+        tokio::time::timeout(BOUND, self.asked.recv())
+            .await
+            .expect("the shim was not asked")
+            .expect("the shim ended")
+    }
+}
+
+/// Read until the output holds `marker`.
+async fn output_until(client: &mut Client, marker: &[u8]) {
+    let mut seen = Vec::new();
+    while !seen.windows(marker.len()).any(|window| window == marker) {
+        let frame = tokio::time::timeout(BOUND, client.receive())
+            .await
+            .expect("output stopped")
+            .expect("connection closed");
+        if let Frame::Output { bytes, .. } = frame {
+            seen.extend_from_slice(bytes);
+        }
+    }
+}
+
+/// Wait until the node closes the connection.
+async fn closed(client: &mut Client) {
+    tokio::time::timeout(BOUND, async { while client.receive().await.is_ok() {} })
+        .await
+        .expect("the node kept the connection");
+}
+
+/// A permitted client attaches, types and resumes with the same writer.
+#[tokio::test]
+async fn a_permitted_client_attaches_types_and_resumes_with_the_same_writer() {
+    let mut fixture = Fixture::new().await;
+    let permission = fixture.attach_permit();
+    let writer = crate::node_terminals::writer_id(&fixture.client_key(), fixture.session);
+    let mut client = fixture
+        .admit(&permission, &fixture.client, fixture.session)
+        .await
+        .unwrap();
+    assert_eq!(fixture.asked().await, Asked::Writer(writer));
+    output_until(&mut client, b"ready$ ").await;
+    client
+        .send(&Frame::Input {
+            in_seq: 0,
+            bytes: b"ls\n",
+        })
+        .await
+        .unwrap();
+    assert_eq!(fixture.asked().await, Asked::Input(0, b"ls\n".to_vec()));
+    output_until(&mut client, b"ls\n").await;
+    drop(client);
+    // The same key resumes the same shim cursor: the node reports it as the Ack.
+    let id = fixture.session.into_bytes();
+    let attach = Frame::AttachTerm {
+        session_id: &id,
+        last_out_seq: 0,
+        last_in_seq: 3,
+    };
+    let (mut again, _) = Client::admit(
+        fixture.address,
+        fixture.host,
+        std::slice::from_ref(&fixture.ca.certificate),
+        &permission,
+        &fixture.client,
+        serde_json::Value::Null,
+        Some(&attach),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.asked().await, Asked::Writer(writer));
+    let frame = tokio::time::timeout(BOUND, again.receive())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame, Frame::Ack { in_seq_acked: 3 });
+}
+
+/// A view-only client never reaches the shell with input.
+#[tokio::test]
+async fn a_view_only_client_never_reaches_the_shell_with_input() {
+    let mut fixture = Fixture::new().await;
+    let permission = fixture.permit(
+        Grant::TerminalAttach {
+            session: fixture.session,
+        },
+        &[Scope::Read],
+    );
+    for refused in [
+        Frame::Input {
+            in_seq: 0,
+            bytes: b"rm\n",
+        },
+        Frame::Resize {
+            cols: 1,
+            rows: 1,
+            px_w: 0,
+            px_h: 0,
+        },
+        Frame::InputReply {
+            query_seq: 7,
+            bytes: b"\x1b[1;1R",
+        },
+    ] {
+        let mut client = fixture
+            .admit(&permission, &fixture.client, fixture.session)
+            .await
+            .unwrap();
+        assert!(matches!(fixture.asked().await, Asked::Writer(_)));
+        output_until(&mut client, b"ready$ ").await;
+        client.send(&refused).await.unwrap();
+        closed(&mut client).await;
+    }
+    assert!(
+        fixture.asked.try_recv().is_err(),
+        "nothing reached the shim"
+    );
+}
+
+/// One query gets one reply from two direct viewers.
+#[tokio::test]
+async fn one_query_gets_one_reply_from_two_direct_viewers() {
+    let mut fixture = Fixture::new().await;
+    let first_key = PKey::generate_ed25519().unwrap();
+    let permission = fixture.attach_permit();
+    let mut first = fixture
+        .admit(&permission, &fixture.client, fixture.session)
+        .await
+        .unwrap();
+    assert!(matches!(fixture.asked().await, Asked::Writer(_)));
+    let other = Permission::new(
+        Subject::Person(fixture.person),
+        fixture.host,
+        Grant::TerminalAttach {
+            session: fixture.session,
+        },
+        vec![Scope::Read, Scope::Write],
+        first_key.raw_public_key().unwrap().try_into().unwrap(),
+        now(),
+        now() + 60,
+    );
+    let other =
+        node_permission::sign(&other, &fixture.grant.certificate, &fixture.grant.key).unwrap();
+    let mut second = fixture
+        .admit(&other, &first_key, fixture.session)
+        .await
+        .unwrap();
+    assert!(matches!(fixture.asked().await, Asked::Writer(_)));
+    output_until(&mut first, b"ready$ ").await;
+    output_until(&mut second, b"ready$ ").await;
+    // The query's ESC sits at output position 7.
+    let reply = Frame::InputReply {
+        query_seq: 7,
+        bytes: b"\x1b[1;1R",
+    };
+    first.send(&reply).await.unwrap();
+    assert_eq!(fixture.asked().await, Asked::Reply(b"\x1b[1;1R".to_vec()));
+    second.send(&reply).await.unwrap();
+    second
+        .send(&Frame::Input {
+            in_seq: 0,
+            bytes: b"x",
+        })
+        .await
+        .unwrap();
+    // The duplicate reply was dropped: the next thing the shim sees is typing.
+    assert_eq!(fixture.asked().await, Asked::Input(0, b"x".to_vec()));
+}
+
+/// A permission attaches only its own session.
+#[tokio::test]
+async fn a_permission_attaches_only_its_own_session() {
+    let mut fixture = Fixture::new().await;
+    let elsewhere = fixture.permit(
+        Grant::TerminalAttach {
+            session: Uuid::new_v4(),
+        },
+        &[Scope::Read, Scope::Write],
+    );
+    let mut client = fixture
+        .admit(&elsewhere, &fixture.client, fixture.session)
+        .await
+        .unwrap();
+    closed(&mut client).await;
+    assert!(fixture.asked.try_recv().is_err());
+}
+
+/// Bad permissions and stolen ones are not admitted.
+#[tokio::test]
+async fn bad_permissions_and_stolen_ones_are_not_admitted() {
+    let mut fixture = Fixture::new().await;
+    let permission = fixture.attach_permit();
+    // Someone else's copy of a good permission.
+    let thief = PKey::generate_ed25519().unwrap();
+    assert!(
+        fixture
+            .admit(&permission, &thief, fixture.session)
+            .await
+            .is_err()
+    );
+    // A permission for another node.
+    let mut other_node = Permission::new(
+        Subject::Person(fixture.person),
+        Uuid::new_v4(),
+        Grant::TerminalAttach {
+            session: fixture.session,
+        },
+        vec![Scope::Read],
+        fixture.client_key(),
+        now(),
+        now() + 60,
+    );
+    let signed =
+        node_permission::sign(&other_node, &fixture.grant.certificate, &fixture.grant.key).unwrap();
+    assert!(
+        fixture
+            .admit(&signed, &fixture.client, fixture.session)
+            .await
+            .is_err()
+    );
+    // An expired one, and one signed by the node's own certificate.
+    other_node.host = fixture.host;
+    other_node.issued_at = now() - 600;
+    other_node.expires_at = now() - 120;
+    let expired =
+        node_permission::sign(&other_node, &fixture.grant.certificate, &fixture.grant.key).unwrap();
+    let own = node_fixtures::host(&fixture.ca, fixture.host);
+    other_node.issued_at = now();
+    other_node.expires_at = now() + 60;
+    let forged = node_permission::sign(&other_node, &own.certificate, &own.key).unwrap();
+    // A node subject is not a terminal viewer.
+    other_node.subject = Subject::Node(fixture.host);
+    let node_subject =
+        node_permission::sign(&other_node, &fixture.grant.certificate, &fixture.grant.key).unwrap();
+    for refused in [expired, forged, node_subject] {
+        assert!(
+            fixture
+                .admit(&refused, &fixture.client, fixture.session)
+                .await
+                .is_err()
+        );
+    }
+    assert!(fixture.asked.try_recv().is_err());
+}
+
+/// A revoked person is refused even with a current permission.
+#[tokio::test]
+async fn a_revoked_person_is_refused_even_with_a_current_permission() {
+    // A root test run keeps revocation markers in the host's /run.
+    if nix::unistd::Uid::effective().is_root() {
+        return;
+    }
+    let mut fixture = Fixture::new().await;
+    let permission = fixture.attach_permit();
+    let locks = fixture.state.join("infraternal-login-locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    std::fs::write(
+        locks.join(format!("{}.revoked", fixture.person.simple())),
+        [],
+    )
+    .unwrap();
+    assert!(
+        fixture
+            .admit(&permission, &fixture.client, fixture.session)
+            .await
+            .is_err()
+    );
+    assert!(fixture.asked.try_recv().is_err());
+}
+
+/// A reused open permission finds its shell and never reopens an ended one.
+#[tokio::test]
+async fn a_reused_open_permission_finds_its_shell_and_never_reopens_an_ended_one() {
+    let mut fixture = Fixture::new().await;
+    let permission = fixture.permit(
+        Grant::TerminalOpen {
+            session: fixture.session,
+            account: None,
+            login: LoginGrant::default(),
+        },
+        &[Scope::Read, Scope::Write],
+    );
+    // The shell exists (as after a lost reply or an agent restart): attach, and
+    // start nothing (the shim image here does not exist).
+    let mut client = fixture
+        .admit(&permission, &fixture.client, fixture.session)
+        .await
+        .unwrap();
+    assert!(matches!(fixture.asked().await, Asked::Writer(_)));
+    output_until(&mut client, b"ready$ ").await;
+    drop(client);
+    let socket = sessions::rendezvous(&fixture.state, fixture.session.into_bytes());
+    infraternal_shim::ended::record(&socket, 0, 0).unwrap();
+    assert!(
+        fixture
+            .admit(&permission, &fixture.client, fixture.session)
+            .await
+            .is_err()
+    );
+}
+
+/// A source no mesh peer owns is closed before TLS.
+#[tokio::test]
+async fn a_source_no_mesh_peer_owns_is_closed_before_tls() {
+    let fixture = Fixture::with_peer(IpAddr::from([10, 254, 0, 9])).await;
+    let mut stream = tokio::net::TcpStream::connect(fixture.address)
+        .await
+        .unwrap();
+    let mut byte = [0; 1];
+    let read = tokio::time::timeout(BOUND, tokio::io::AsyncReadExt::read(&mut stream, &mut byte))
+        .await
+        .expect("the node kept a stranger's connection");
+    assert!(matches!(read, Ok(0) | Err(_)));
+    assert_eq!(fixture.service.refusals.load(Ordering::Relaxed), 0);
+}
+
+/// An unadmitted peer is bounded in bytes.
+#[tokio::test]
+async fn an_unadmitted_peer_is_bounded_in_bytes() {
+    let fixture = Fixture::new().await;
+    let roots = std::slice::from_ref(&fixture.ca.certificate);
+    let (channel, _) = node_transport::connect(fixture.address, fixture.host, roots)
+        .await
+        .unwrap();
+    // One frame announcing more than the bound, then more than the bound of it.
+    let mut frame = Vec::new();
+    encode_frame_into(
+        &Frame::Call {
+            call_id: ADMIT_CALL,
+            action_id: ADMIT_ACTION,
+            input_json: &vec![b' '; ADMISSION_BYTES * 2],
+        },
+        &mut frame,
+    )
+    .unwrap();
+    // The node closes at the bound, so the write or the read after it fails.
+    let _ = channel.write(&frame).await;
+    let mut byte = [0; 1];
+    let read = tokio::time::timeout(BOUND, channel.read(&mut byte))
+        .await
+        .expect("the node kept reading past the bound");
+    assert!(matches!(read, Ok(0) | Err(_)));
+}

@@ -229,6 +229,8 @@ enum Command {
 /// One terminal stream the shared dispatcher has attached: where its commands go,
 /// and how to stop its relay task.
 struct Stream {
+    /// The terminal session this stream shows, for query reply arbitration.
+    session: [u8; 16],
     /// The relay task's bounded command queue.
     commands: session_commands::Sender,
     /// Stops the relay task. Dropping it retires a stalled handshake as well as
@@ -268,6 +270,7 @@ use crate::remote_renewal::RenewalIdentity;
 // The private local-only dispatcher always supplies None in core builds.
 #[cfg(not(feature = "remote"))]
 type RenewalIdentity = ();
+/// The server's request to open one terminal, or to prepare one person's login for it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Open {
@@ -284,6 +287,10 @@ struct Open {
     uid: u32,
     cols: u16,
     rows: u16,
+    /// The session id a direct session permission names (#580). Never read from
+    /// the server's request, which has the infraternal agent choose.
+    #[serde(skip)]
+    session_id: Option<uuid::Uuid>,
 }
 
 pub(crate) use crate::daemon_writer::hello_capabilities;
@@ -975,11 +982,60 @@ pub async fn open_mesh_ssh_shell(
         uid: nix::unistd::Uid::effective().as_raw(),
         cols,
         rows,
+        session_id: None,
     };
     open_requested(&exe, state, manager, input, false)
         .await?
         .session
         .ok_or_else(|| io::Error::other("login opened no session"))
+}
+
+/// Open the shell a direct session permission names, with exactly its session id
+/// [D235, D416], #580.
+///
+/// It is the server path's ordered admission: account resolution, the login
+/// access check against the permission's grant, the real login and its fencing.
+/// The signed permission stands in for the server's request as the positive
+/// authority for this person; it never clears a pending or saved refusal. A
+/// `None` account is the infraternal agent's own, as on the server path.
+/// # Errors
+/// Returns the same refusals as a server terminal open, and refuses a host that
+/// cannot open the shell under the permitted id.
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub(crate) async fn open_direct_shell(
+    exe: &std::path::Path,
+    state: &std::path::Path,
+    person: uuid::Uuid,
+    account: Option<String>,
+    grant: infraternal_plugin_api::login_access::LoginGrant,
+    session_id: uuid::Uuid,
+    cols: u16,
+    rows: u16,
+) -> io::Result<()> {
+    static MANAGER: tokio::sync::OnceCell<Manager> = tokio::sync::OnceCell::const_new();
+    if cols == 0 || rows == 0 || usize::from(cols) * usize::from(rows) > 200_000 {
+        return Err(sessions::invalid("invalid terminal dimensions"));
+    }
+    let manager = Manager::resolve(&MANAGER).await;
+    let input = Open {
+        person: Some(person),
+        account,
+        grant: Some(grant),
+        readiness: false,
+        uid: nix::unistd::Uid::effective().as_raw(),
+        cols,
+        rows,
+        session_id: Some(session_id),
+    };
+    let opened = open_requested(exe, state, manager, input, false).await?;
+    // The shim outlives this first connection; viewers attach by id.
+    if opened
+        .session
+        .is_none_or(|session| session.id != session_id.into_bytes())
+    {
+        return Err(io::Error::other("the host opened another session"));
+    }
+    Ok(())
 }
 
 /// Refuse a person's open unless their login access grant allows the account
@@ -1091,6 +1147,11 @@ async fn open_requested(
             && endpoint.is_none()
             && !nix::unistd::Uid::effective().is_root()
         {
+            // A rootless login reserves its own id, and direct sessions run on
+            // root hosts only, so a named id here is a refusal, not a guess.
+            if input.session_id.is_some() {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
             crate::rootless_sessions::launch(
                 exe, state, manager, person, uid, input.cols, input.rows,
             )
@@ -1113,6 +1174,7 @@ async fn open_requested(
                     .as_ref()
                     .and_then(|identity| identity.parent.as_ref().map(|parent| parent.pid)),
                 group.as_ref().map(|identity| identity.process.as_ref()),
+                input.session_id,
             )
             .await?
         };
@@ -1879,7 +1941,7 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                             let id = *session_id;
                             let (commands, rx) = session_commands::channel();
                             let (cancel, cancelled) = oneshot::channel();
-                            streams.insert(stream, Stream { commands, cancel });
+                            streams.insert(stream, Stream { session: id, commands, cancel });
                             let tx = tx.clone();
                             let forget = tx.clone();
                             let priority = priority.clone();
@@ -1902,6 +1964,13 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                             });
                         }
                         frame => {
+                            // A direct viewer of the same session may have
+                            // answered this query already (D307, #580).
+                            if let Frame::InputReply {query_seq, ..} = frame
+                                && streams.get(&stream).is_some_and(|entry| !crate::reply_arbiter::coordinator_reply(entry.session, query_seq))
+                            {
+                                continue;
+                            }
                             let command = match frame {
                                 Frame::Input {in_seq, bytes} => Command::Input(in_seq, bytes.to_vec()),
                                 Frame::InputReply {bytes, ..} => Command::Reply(bytes.to_vec()),
@@ -1970,10 +2039,10 @@ pub async fn run_bound_terminal(channel: &impl Channel, state: Option<PathBuf>) 
         channel,
         state,
         false,
-        #[cfg(any(test, feature = "native-streams"))]
         Receive::default(),
         #[cfg(any(test, feature = "native-streams"))]
         None,
+        Viewer::Coordinator,
     )
     .await
 }
@@ -1993,33 +2062,57 @@ pub async fn run_negotiated_bound_terminal(
         channel,
         state,
         true,
-        #[cfg(any(test, feature = "native-streams"))]
         Receive::default(),
         #[cfg(any(test, feature = "native-streams"))]
         None,
+        Viewer::Coordinator,
     )
     .await
 }
 
-/// Serve a channel bound to one terminal session, as a remote terminal attach uses.
+/// Who is at the other end of a native terminal channel, which decides its
+/// writer identity and what it may do.
 #[cfg(feature = "remote")]
-async fn run_bound_terminal_mode(
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Viewer {
+    /// The server, relaying a browser: it assigns even writer identities and
+    /// has already checked who may attach.
+    Coordinator,
+    /// A client admitted by a session permission (#580).
+    // Only Linux runs the session service that constructs it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Direct {
+        /// The only session it may attach.
+        session: [u8; 16],
+        /// Its odd writer identity, which the channel also reports.
+        writer: u32,
+        /// Whether it may type, answer queries and size the terminal.
+        input: bool,
+    },
+}
+
+/// Serve a channel bound to one terminal session, as a remote terminal attach uses.
+/// `receive` holds any bytes the caller already read past its admission frame.
+#[cfg(feature = "remote")]
+pub(crate) async fn run_bound_terminal_mode(
     channel: &impl Channel,
     state: Option<PathBuf>,
     allow_priming: bool,
-    #[cfg(any(test, feature = "native-streams"))] mut receive: Receive,
+    mut receive: Receive,
     #[cfg(any(test, feature = "native-streams"))] opening: Option<bytes::Bytes>,
+    viewer: Viewer,
 ) -> io::Result<()> {
     let writer_id = channel
         .native_stream_id()
-        .filter(|id| *id != 0 && id & 1 == 0)
+        .filter(|id| match viewer {
+            Viewer::Coordinator => *id != 0 && id & 1 == 0,
+            Viewer::Direct { writer, .. } => *id == writer && id & 1 == 1,
+        })
         .ok_or_else(|| sessions::invalid("native terminal writer binding required"))?;
     let _retire = RetireChannel(channel);
     let state = sessions::state(state)?;
     // Generic native classification may hand off an owned opening. Terminal-only
     // builds retain the borrowed reader and never carry that optional packet.
-    #[cfg(not(any(test, feature = "native-streams")))]
-    let mut receive = Receive::default();
     let (id, cursor, input, primed) =
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             #[cfg(not(any(test, feature = "native-streams")))]
@@ -2059,6 +2152,11 @@ async fn run_bound_terminal_mode(
         })
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    if matches!(viewer, Viewer::Direct { session, .. } if session != id) {
+        return Err(sessions::invalid(
+            "attachment outside the session permission",
+        ));
+    }
     let path = sessions::rendezvous(&state, id);
     let (tx, rx) = mpsc::channel(8);
     let (priority, priority_rx) = mpsc::channel(PRIORITY_CAPACITY);
@@ -2066,6 +2164,26 @@ async fn run_bound_terminal_mode(
     let dispatch = async {
         loop {
             let decoded = receive.next(channel).await?;
+            if matches!(viewer, Viewer::Direct { input: false, .. })
+                && matches!(
+                    decoded.frame,
+                    Frame::Input { .. } | Frame::InputReply { .. } | Frame::Resize { .. }
+                )
+            {
+                return Err(sessions::invalid("view-only terminal attachment"));
+            }
+            // One reply per query, whichever path it arrives on (D307, #580).
+            if let Frame::InputReply { query_seq, bytes } = decoded.frame {
+                let forward = match viewer {
+                    Viewer::Coordinator => crate::reply_arbiter::coordinator_reply(id, query_seq),
+                    Viewer::Direct { .. } => {
+                        crate::reply_arbiter::direct_reply(id, query_seq, bytes)
+                    }
+                };
+                if !forward {
+                    continue;
+                }
+            }
             let command = match decoded.frame {
                 Frame::Input { in_seq, bytes } => Command::Input(in_seq, bytes.to_vec()),
                 Frame::InputReply { bytes, .. } => Command::Reply(bytes.to_vec()),
@@ -3258,7 +3376,15 @@ pub(crate) async fn run_bound_terminal_opened_mode(
     opening: Option<bytes::Bytes>,
     allow_priming: bool,
 ) -> io::Result<()> {
-    run_bound_terminal_mode(channel, state, allow_priming, receive, opening).await
+    run_bound_terminal_mode(
+        channel,
+        state,
+        allow_priming,
+        receive,
+        opening,
+        Viewer::Coordinator,
+    )
+    .await
 }
 
 /// The next finished `privilege.*` call. On builds without root upgrades

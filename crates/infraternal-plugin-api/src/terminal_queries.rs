@@ -141,6 +141,25 @@ impl Registry {
             Some(expires)
         })
     }
+    /// Note a reply that another arbiter already admitted, such as the
+    /// coordinator's, and say whether it is the first one for this position.
+    /// A session this table does not watch has no other viewer to repeat it.
+    pub fn claim_admitted(&mut self, session: [u8; 16], seq: u64, now: Instant) -> bool {
+        let Some(state) = self.sessions.get_mut(&session) else {
+            return true;
+        };
+        state.claimed.retain(|claim| now < claim.expires);
+        if state.claimed.iter().any(|claim| claim.seq == seq) {
+            return false;
+        }
+        if state.claimed.len() < POSITIONS {
+            state.claimed.push_back(Claim {
+                seq,
+                expires: now + WINDOW,
+            });
+        }
+        true
+    }
     /// Whether a reply to the query at `seq` is let through.
     #[cfg(test)]
     fn accept(&mut self, session: [u8; 16], seq: u64, bytes: &[u8], now: Instant) -> bool {
@@ -304,6 +323,25 @@ mod lifecycle_tests {
         assert!(state.accept([255; 16], 0, b"\x1b[1;1R", now));
         state.output([1; 16], 0, b"\x1b[6n", now);
         assert!(state.accept([1; 16], 0, b"\x1b[1;1R", now));
+    }
+}
+
+#[cfg(test)]
+mod two_arbiter_tests {
+    //! A reply admitted elsewhere and a reply admitted here never both pass.
+    use super::*;
+    /// Either order lets exactly one reply through.
+    #[test]
+    fn either_order_lets_exactly_one_reply_through() {
+        let now = Instant::now();
+        let mut state = Registry::default();
+        // Nothing watched here: the other arbiter's decision stands.
+        assert!(state.claim_admitted([1; 16], 0, now));
+        state.observe([1; 16], None, 0, b"\x1b[6n\x1b[6n", now);
+        assert!(state.claim_admitted([1; 16], 0, now));
+        assert!(state.claim([1; 16], 0, b"\x1b[1;1R", now).is_none());
+        assert!(state.claim([1; 16], 4, b"\x1b[1;1R", now).is_some());
+        assert!(!state.claim_admitted([1; 16], 4, now));
     }
 }
 

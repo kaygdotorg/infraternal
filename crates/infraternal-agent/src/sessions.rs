@@ -996,11 +996,15 @@ pub async fn launch_with_command(
         None,
         retain_output,
         program,
+        None,
     )
     .await
 }
 
 /// Launch a shim whose shell belongs to an authenticated host login worker.
+/// `id` names the new session when the caller was given one (a direct session
+/// permission, #580); `None` makes a fresh one. The caller makes sure no shim
+/// already uses it.
 /// # Errors
 /// Returns the same validation/launch errors as `launch`.
 pub async fn launch_with_login(
@@ -1015,6 +1019,7 @@ pub async fn launch_with_login(
     login_worker_pid: Option<i32>,
     login_worker_parent: Option<i32>,
     login_worker_proc: Option<&std::fs::File>,
+    id: Option<uuid::Uuid>,
 ) -> io::Result<Session> {
     launch_configured(
         exe,
@@ -1032,6 +1037,7 @@ pub async fn launch_with_login(
         None,
         false,
         &[],
+        id,
     )
     .await
 }
@@ -1063,6 +1069,7 @@ pub(crate) async fn launch_rootless_person(
         Some((person, person_guard)),
         false,
         &[],
+        None,
     )
     .await
 }
@@ -1088,6 +1095,7 @@ async fn launch_configured(
     person: Option<(uuid::Uuid, crate::logins::PersonGuard)>,
     retain_output: bool,
     program: &[String],
+    id: Option<uuid::Uuid>,
 ) -> io::Result<Session> {
     let manager = manager.for_shim(exe, login.is_some());
     let program_bytes = command_input(program, readiness)?;
@@ -1103,7 +1111,7 @@ async fn launch_configured(
             "rootless infraternal agent can only open its own sessions",
         ));
     }
-    let id = uuid::Uuid::new_v4();
+    let id = id.unwrap_or_else(uuid::Uuid::new_v4);
     let name = id.simple().to_string();
     let path = session_dir(state).join(format!("{name}.sock"));
     let mut reservation = match person {

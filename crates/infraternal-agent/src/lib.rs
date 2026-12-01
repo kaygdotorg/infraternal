@@ -65,6 +65,12 @@ pub mod privilege_relay_host;
 #[cfg(all(feature = "remote", target_os = "linux"))]
 pub mod privilege_take_over;
 // Shim census exists only on the local terminal platform; portable control has no PTYs.
+/// The listener where clients and nodes reach this node's services directly (#580).
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub mod node_service;
+/// The terminal service behind the node listener (#580).
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub mod node_terminals;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod process_exits;
 pub mod relay;
@@ -74,6 +80,9 @@ pub mod remote_client;
 pub mod remote_cursor;
 #[cfg(feature = "remote")]
 pub mod remote_websocket;
+/// One reply per terminal query across the paths that reach this node (#580).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod reply_arbiter;
 mod rootless_sessions;
 #[cfg(feature = "remote")]
 pub use infraternal_plugin_remote::remote_native;
