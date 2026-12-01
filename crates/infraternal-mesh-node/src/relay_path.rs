@@ -1142,7 +1142,7 @@ pub type DirectMove = Arc<dyn Fn() -> io::Result<DirectProof> + Send + Sync>;
 /// The local address the operating system picks for packets to `target`, found by
 /// connecting a UDP socket, which sends nothing.
 #[must_use]
-pub fn source_toward(target: SocketAddr) -> Option<IpAddr> {
+pub fn source_toward(target: SocketAddr) -> Option<std::net::IpAddr> {
     let local: SocketAddr = if target.is_ipv4() {
         (Ipv4Addr::UNSPECIFIED, 0).into()
     } else {
@@ -1662,22 +1662,13 @@ impl RelayPaths {
         let shared = self.shared.clone();
         let mut receiver = changes.subscribe();
         self.drivers.push(tokio::spawn(async move {
-            loop {
-                match receiver.recv().await {
-                    Ok(event) if event.kind.is_recovery_trigger() => {
-                        let woke = matches!(
-                            event.kind,
-                            infraternal_plugin_api::network_change::NetworkChangeKind::Wake
-                        );
-                        apply_network_change(&shared, woke);
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // A lagged subscriber missed one or more changes: invalidate
-                        // in-flight proofs and clear back-offs conservatively.
-                        apply_network_change(&shared, false);
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            while let Some(event) = receiver.recv().await {
+                if event.kind.is_recovery_trigger() {
+                    let woke = matches!(
+                        event.kind,
+                        infraternal_plugin_api::network_change::NetworkChangeKind::Wake
+                    );
+                    apply_network_change(&shared, woke);
                 }
             }
         }));

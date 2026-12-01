@@ -190,7 +190,7 @@ mod tests {
     fn a_relayed_pair_with_new_addresses_is_redirected() {
         use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
         let peer_a = Peer {
-            key: [2_u8; 32],
+            key: crate::policy::model::PublicKey([2_u8; 32]),
             previous_key: None,
             previous_active: false,
             addresses: crate::policy::model::Addresses {
@@ -212,7 +212,7 @@ mod tests {
             Pair {
                 peer: peer_a,
                 installed: now,
-                relayed: Some(Reason::Changed),
+                relayed: Some(Reason::NoHandshake),
                 generation: 1,
             },
         );
@@ -221,27 +221,32 @@ mod tests {
             NodeId(2),
             crate::dataplane::PeerPolicy {
                 peer: peer_b,
-                inbound: crate::policy::model::PeerAccess::All,
-                outbound: crate::policy::model::PeerAccess::All,
-                subnet_routes: Vec::new(),
+                inbound: crate::policy::rules::TrafficPolicy::All,
+                outbound: crate::policy::rules::TrafficPolicy::All,
+                access_ssh: None,
+                networks: crate::dataplane::PeerNetworks::default(),
             },
         );
         let config = Config {
-            revision: 1,
+            local_key: None,
+            server: None,
+            authority_epoch: None,
+            rotation_operation: None,
             node: NodeId(1),
+            #[cfg(feature = "mesh-dns")]
+            name: None,
+            #[cfg(feature = "mesh-dns")]
+            dns_suffix: String::new(),
+            version: 1,
             addresses: crate::policy::model::Addresses {
                 ipv4: Ipv4Addr::new(10, 254, 0, 1),
                 ipv6: Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 0, 1),
             },
+            default_policy: crate::dataplane::DefaultPolicy::Allow,
+            exposure: None,
             peers,
-            listen_port: 51820,
-            ipv4_only: false,
-            underlay_mtu: None,
-            dns_records: Vec::new(),
-            dns_zone: None,
-            mesh_dns_enabled: false,
-            exit_node: None,
-            offer_exit: false,
+            #[cfg(feature = "mesh-dns")]
+            peer_names: BTreeMap::new(),
         };
 
         let changes = schedule.apply(&config, now, now, None);
@@ -250,7 +255,7 @@ mod tests {
         assert_eq!(redirected, vec![NodeId(2)]);
         assert_eq!(
             schedule.pairs.get(&NodeId(2)).and_then(|pair| pair.relayed),
-            Some(Reason::Changed)
+            Some(Reason::NoHandshake)
         );
     }
 }
