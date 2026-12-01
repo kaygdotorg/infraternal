@@ -756,6 +756,43 @@ mod tests {
         }
     }
 
+    /// A repeat whose unit cannot start leaves the unit of a removal already under way.
+    #[test]
+    fn a_failed_repeat_keeps_the_unit_of_a_removal_under_way() {
+        let fixture = Installed::new();
+        fixture.accept();
+        let reply = fixture
+            .handler(false)
+            .call_with_reply(UNINSTALL.id, &Installed::request(fixture.host, false))
+            .unwrap();
+        assert_eq!(reply.json, br#"{"state":"failed","cleanup":"not-started"}"#);
+        for kept in [UNIT, WANTS, PROGRAM] {
+            assert!(fixture.root.join(kept).symlink_metadata().is_ok(), "{kept}");
+        }
+    }
+
+    /// `uninstall --system` also removes the unit that an earlier server request left idle.
+    #[test]
+    fn uninstall_system_removes_the_unit_a_request_left() {
+        let fixture = Installed::new();
+        fixture
+            .handler(true)
+            .call_with_reply(UNINSTALL.id, &Installed::request(fixture.host, false))
+            .unwrap();
+        assert!(fixture.root.join(UNIT).exists());
+        uninstall::remove_system(
+            &fixture.root,
+            fixture.owner,
+            fixture.host,
+            false,
+            &fixture.anchor(),
+            |_| Ok(()),
+            |_, _| Ok((Vec::new(), false)),
+        )
+        .unwrap();
+        fixture.assert_gone();
+    }
+
     /// Cut off after the journal is gone and before the unit is: the next run removes only
     /// the unit.
     #[test]

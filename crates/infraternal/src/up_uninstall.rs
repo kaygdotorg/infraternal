@@ -162,7 +162,7 @@ pub(crate) fn remove(expected: Uuid, keep: bool, anchor: &str) -> io::Result<Vec
     let root = Path::new("/");
     let manager = crate::trusted_program::trusted_program(&SYSTEMCTL_CANDIDATES, 0)
         .map_err(|_| refused("Could not resolve the system service manager."))?;
-    let left = remove_at(
+    remove_system(
         root,
         0,
         expected,
@@ -188,9 +188,22 @@ pub(crate) fn remove(expected: Uuid, keep: bool, anchor: &str) -> io::Result<Vec
                 shared,
             ))
         },
-    )?;
-    // Last, once nothing is left to resume: the unit a server removal may have set up (#715).
-    super::remote_uninstall::remove_unit(root, |args| run_systemctl(&manager, args, None))?;
+    )
+}
+
+/// The whole system uninstall: the journaled removal, then the unit that a server's Remove
+/// may have set up (#715). That unit goes last, once nothing is left for it to resume.
+pub(super) fn remove_system(
+    root: &Path,
+    owner: u32,
+    expected: Uuid,
+    keep: bool,
+    anchor: &str,
+    manager: impl Fn(&[&str]) -> io::Result<()>,
+    retire: impl FnOnce(&Path, &Snapshot) -> io::Result<(Vec<String>, bool)>,
+) -> io::Result<Vec<String>> {
+    let left = remove_at(root, owner, expected, keep, anchor, &manager, retire)?;
+    super::remote_uninstall::remove_unit(root, &manager)?;
     Ok(left)
 }
 
