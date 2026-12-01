@@ -30,6 +30,25 @@ pub struct DeviceAuthority {
     pub not_after: i64,
 }
 
+/// One certificate's ledger row: host id, reported name, reported OS, host removed,
+/// certificate revoked, end of validity.
+type CertificateRow = (Vec<u8>, Option<String>, Option<String>, bool, bool, i64);
+
+/// The ledger's facts about one certificate, as a refusal line states them.
+#[derive(Debug)]
+pub(crate) struct CertificateOnRecord {
+    /// The host the certificate was issued to.
+    pub(crate) host: Uuid,
+    /// That host's display name.
+    pub(crate) name: String,
+    /// The host was removed.
+    pub(crate) host_revoked: bool,
+    /// This certificate was revoked on its own.
+    pub(crate) revoked: bool,
+    /// The end of its validity, in Unix seconds.
+    pub(crate) not_after: i64,
+}
+
 /// How far a host's own retirement is when its request is answered (#717).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Retirement {
@@ -134,6 +153,37 @@ impl EnrollmentStore {
             execution_uid,
             not_after,
         })
+    }
+
+    /// What the ledger holds for a certificate a refused peer presented, for the server's
+    /// log (#719). It grants nothing.
+    pub(crate) async fn certificate_record(
+        &self,
+        fingerprint: &[u8; 32],
+    ) -> Result<Option<CertificateOnRecord>, EnrollmentError> {
+        let row: Option<CertificateRow> = sqlx::query_as(
+            "SELECT h.id,h.hostname,COALESCE(h.reported_os,h.device_os),h.revoked_at IS NOT NULL,c.revoked_at IS NOT NULL,c.not_after \
+             FROM remote_certificates c JOIN remote_hosts h ON h.id=c.host_id WHERE c.fingerprint=?",
+        )
+        .bind(fingerprint.as_slice())
+        .fetch_optional(&self.0)
+        .await?;
+        row.map(|(host, hostname, os, host_revoked, revoked, not_after)| {
+            let host = Uuid::from_slice(&host).map_err(|_| EnrollmentError::Denied)?;
+            Ok(CertificateOnRecord {
+                host,
+                name: crate::remote_inventory::host_display_name(
+                    host,
+                    "",
+                    hostname.as_deref(),
+                    os.as_deref(),
+                ),
+                host_revoked,
+                revoked,
+                not_after,
+            })
+        })
+        .transpose()
     }
 
     /// Confirm that this exact certificate belongs to a permanently retired install.
