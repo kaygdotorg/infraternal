@@ -2292,11 +2292,14 @@ dependencies = [
 name = "infraternal-client-ffi"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "infraternal-mesh-node",
  "infraternal-protocol",
  "infraternal-sign-in",
+ "rand 0.10.4",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "uniffi",
  "url",

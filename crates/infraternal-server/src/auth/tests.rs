@@ -3209,6 +3209,79 @@ async fn pending_unlock_expires_without_terminal_authority() {
         .unwrap();
     assert_eq!(count, 0, "server did not revoke expired incomplete unlock");
 }
+
+/// A real passkey tap must produce a one-use code bound to this app's verifier.
+#[tokio::test]
+async fn native_passkey_code_cannot_act_as_a_cookie_or_cross_verifiers() {
+    use super::native_sign_in::{Authorize, Redeem};
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    let verifier = random();
+    let challenge = hash(&verifier);
+    let action = TapAction::NativeSignIn {
+        challenge: challenge.clone(),
+    };
+    let start = f
+        .auth
+        .discoverable_login_start_from(NOW, None, Some(&action))
+        .await
+        .unwrap();
+    let mut proof = f.software.login(&start, ORIGIN, true);
+    proof["response"]["userHandle"] =
+        json!(B64.encode(Uuid::parse_str(&f.user).unwrap().as_bytes()));
+    let browser = f
+        .auth
+        .pending_login_finish(str_field(&start, "ceremony"), proof, "Native app", NOW)
+        .await
+        .unwrap();
+    let authorize = |challenge: String| Authorize {
+        pending_transaction: super::sessions::pending_transaction(&browser),
+        challenge,
+    };
+    assert!(
+        f.auth
+            .native_authorize(&browser, authorize(hash(&random())), NOW)
+            .await
+            .is_err()
+    );
+    let code = f
+        .auth
+        .native_authorize(&browser, authorize(challenge.clone()), NOW)
+        .await
+        .unwrap();
+    assert!(
+        f.auth
+            .native_authorize(&browser, authorize(challenge), NOW)
+            .await
+            .is_err()
+    );
+    assert!(f.auth.unlock_session(&browser, NOW).await.is_err());
+    assert!(f.auth.unlock_session(&code, NOW).await.is_err());
+    let redeem = |verifier| Redeem {
+        code: code.to_string(),
+        verifier,
+    };
+    assert!(f.auth.native_redeem(redeem(random()), NOW).await.is_err());
+    assert!(
+        f.auth
+            .native_redeem(redeem(verifier.clone()), NOW + 61)
+            .await
+            .is_err()
+    );
+    let (first, second) = tokio::join!(
+        f.auth.native_redeem(redeem(verifier.clone()), NOW),
+        f.auth.native_redeem(redeem(verifier), NOW),
+    );
+    let token = match (first, second) {
+        (Ok(token), Err(Error::Denied)) | (Err(Error::Denied), Ok(token)) => token,
+        _ => panic!("the grant should be spent exactly once"),
+    };
+    assert_eq!(f.auth.session(&token, NOW).await.unwrap().user_id, f.user);
+    assert!(f.auth.fresh_session(&token, NOW).await.is_err());
+    f.auth.logout(&token).await.unwrap();
+    assert!(f.auth.session(&token, NOW).await.is_err());
+    assert!(f.auth.session(&f.session, NOW).await.is_ok());
+}
 /// Independent audit: browser-bound ceremonies cannot be redeemed in another cookie context.
 #[tokio::test]
 async fn audit_ceremony_browser_binding() {

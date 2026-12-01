@@ -18,6 +18,9 @@ use zeroize::Zeroizing;
 
 uniffi::setup_scaffolding!();
 
+/// Person sign-in, session persistence and authenticated transport requests.
+mod person;
+
 /// An error reported by the iOS sign-in surface without echoing response data.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum ClientError {

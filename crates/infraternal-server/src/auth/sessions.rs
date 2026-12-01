@@ -772,7 +772,8 @@ pub(super) async fn insert_session(
 pub(super) fn pending_transaction(token: &str) -> String {
     hash(&format!("infraternal/unlock/v1|{token}"))
 }
-fn require_pending_transaction(token: &str, transaction: &str) -> Result<()> {
+/// Check that completion came from the page that received this pending login.
+pub(super) fn require_pending_transaction(token: &str, transaction: &str) -> Result<()> {
     let expected = pending_transaction(token);
     if transaction.len() != expected.len()
         || !openssl::memcmp::eq(transaction.as_bytes(), expected.as_bytes())

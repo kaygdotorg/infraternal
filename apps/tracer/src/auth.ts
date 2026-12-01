@@ -481,6 +481,7 @@ export type TapAction =
   | { kind: "people.invite.rotate" | "people.invite.cancel"; id: string }
   | { kind: "people.remove"; id: string }
   | { kind: "people.command"; request: string }
+  | { kind: "native.sign-in"; challenge: string }
   | { kind: "people.role"; id: string; role: "admin" | "member" };
 
 /** A new link and the QR modules that encode it. The server returns these once. */
@@ -543,6 +544,22 @@ export async function loginWithPasskey(device: string, action?: TapAction): Prom
   return unlockWithPasskey(device, undefined, undefined, action);
 }
 
+/** Runs the same passkey and local key unwrap, then returns only a one-use code to the calling app. */
+export async function nativeSignIn(challenge: string): Promise<string> {
+  let code: string | undefined;
+  await unlockWithPasskey("Native app", undefined, undefined, { kind: "native.sign-in", challenge }, async (transaction) => {
+    const result = await post<{ code: string }>("native-authorize", { pending_transaction: transaction, challenge });
+    code = requiredString(result?.code, "app sign-in code");
+    if (!/^[A-Za-z0-9_-]{43}$/.test(code)) throw new AuthError("The server returned an invalid sign-in code.");
+  });
+  return `org.infraternal.auth://sign-in?state=${challenge}&code=${code}`;
+}
+
+/** Activates the browser's pending login after successful local key unwrap. */
+async function finishBrowserUnlock(transaction: string): Promise<void> {
+  await post("unlock-finish", { pending_transaction: transaction });
+}
+
 /** Adding a key needs the same authenticated local unwrap, without retaining a DEK in the screen. */
 export async function addSecondPasskey(userId: string): Promise<void> {
   await unlockWithPasskey("Browser", userId, async (dek) => {
@@ -568,6 +585,7 @@ async function unlockWithPasskey(
   expectedUser?: string,
   useKey?: (key: Uint8Array) => Promise<void>,
   action?: TapAction,
+  completeUnlock = finishBrowserUnlock,
 ): Promise<string> {
   const start = await post<AuthStart>("login-start", {
     ...(expectedUser ? { user_id: expectedUser } : {}),
@@ -612,7 +630,7 @@ async function unlockWithPasskey(
       unlockedKey = await unwrapDek(prf, envelope, userId, "passkey");
       if (unlockedKey.byteLength !== 32) throw new AuthError("Couldn't unlock your account key. Try your passkey again.");
       if (!useKey) { unlockedKey.fill(0); unlockedKey = undefined; }
-      await post("unlock-finish", { pending_transaction: transaction });
+      await completeUnlock(transaction);
     } catch (error: unknown) {
       try { await post("logout", { pending_transaction: transaction }); }
       catch { throw new AuthError("Your account key was not unlocked. Sign in again; this incomplete session cannot access the terminal."); }
