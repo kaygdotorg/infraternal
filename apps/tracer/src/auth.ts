@@ -1,6 +1,6 @@
 /** Implements the same-origin passkey ceremonies and browser-only key wrapping contract. */
 import { onDemand } from "./on-demand";
-import { announceSignedInAgain } from "./session-lifetime";
+import { announceSignedInAgain, retractSignedInAgain, type SignedInAgain } from "./session-lifetime";
 
 const KEY_CONTEXT = "infraternal/keywrap/v1";
 const encoder = new TextEncoder();
@@ -602,12 +602,13 @@ async function unlockWithPasskey(
 
     // Keep completion in this page call; shared cookies cannot identify which tab unwrapped.
     const transaction = requiredString(pending?.pending_transaction, "pending login transaction");
+    let announced: SignedInAgain | undefined;
     try {
       const session = await post<AuthSession>("unlock-session", {});
       userId = canonicalUuid(session?.user_id, "session user id");
       if (expectedUser && userId !== expectedUser) throw new AuthError("Choose a passkey for the account you are adding to.");
       // Told before the new session is switched on, so a reconnect that lands in between already belongs to it (#706).
-      if (session.session_incarnation) announceSignedInAgain({ userId, incarnation: session.session_incarnation });
+      if (session.session_incarnation) announceSignedInAgain(announced = { userId, incarnation: session.session_incarnation });
       const stored = await post<StoredWrap[]>("wraps", {});
       const keyId = base64url(copyBytes(assertion.rawId, "rawId"));
       const entry = stored.find((entry) => entry.kind === "passkey" && entry.key_id === keyId);
@@ -628,6 +629,8 @@ async function unlockWithPasskey(
       if (!useKey) { unlockedKey.fill(0); unlockedKey = undefined; }
       await post("unlock-finish", { pending_transaction: transaction });
     } catch (error: unknown) {
+      // The session this sign-in created is rolled back below: no canvas may keep waiting for its lifetime.
+      if (announced) retractSignedInAgain(announced);
       try { await post("logout", { pending_transaction: transaction }); }
       catch { throw new AuthError("Your account key was not unlocked. Sign in again; this incomplete session cannot access the terminal."); }
       throw error;

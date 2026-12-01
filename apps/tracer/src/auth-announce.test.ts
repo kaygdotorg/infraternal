@@ -15,7 +15,7 @@ class Credential {
   getClientExtensionResults(): Record<string, unknown> { return {}; }
 }
 
-test("this page's passkey sign-in announces the new lifetime before it switches it on", async () => {
+test("this page's passkey sign-in announces the new lifetime before it switches it on, and takes it back when it fails", async () => {
   const names = ["PublicKeyCredential", "AuthenticatorAssertionResponse", "AuthenticatorAttestationResponse"] as const;
   const globals = globalThis as unknown as Record<string, unknown>;
   const saved = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
@@ -36,10 +36,13 @@ test("this page's passkey sign-in announces the new lifetime before it switches 
     const action = String(url).replace("/auth/", ""); seen.push(action);
     return Response.json(answers[action]);
   }, { preconnect: original.preconnect }) as typeof fetch;
-  const off = onSignedInAgain((next) => { seen.push(`announced ${next.userId} ${next.incarnation}`); });
+  const off = onSignedInAgain(
+    (next) => { seen.push(`announced ${next.userId} ${next.incarnation}`); },
+    (next) => { seen.push(`retracted ${next.userId} ${next.incarnation}`); },
+  );
   try {
     await expect(loginWithPasskey("Browser")).rejects.toThrow("account key is unavailable");
-    expect(seen).toEqual(["login-start", "login-finish", "unlock-session", `announced ${USER} next`, "wraps", "logout"]);
+    expect(seen).toEqual(["login-start", "login-finish", "unlock-session", `announced ${USER} next`, "wraps", `retracted ${USER} next`, "logout"]);
   } finally {
     off(); globalThis.fetch = original;
     names.forEach((name, index) => { const was = saved[index]; if (was) Object.defineProperty(globalThis, name, was); else delete globals[name]; });
