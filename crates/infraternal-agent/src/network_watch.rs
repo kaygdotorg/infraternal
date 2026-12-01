@@ -268,6 +268,10 @@ mod linux_filter {
                 }
                 let present = nlmsg_type == RTM_NEWADDR;
                 let prev = state.addrs.insert((ifindex, addr, prefixlen), present);
+                // Keep tombstones bounded when IPv6 privacy addresses rotate (J1552 P3-7).
+                if !present && state.addrs.len() > 256 {
+                    state.addrs.retain(|_, &mut alive| alive);
+                }
                 (prev != Some(present)).then_some(true)
             }
             RTM_NEWROUTE | RTM_DELROUTE => {
