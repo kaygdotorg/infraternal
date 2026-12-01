@@ -504,3 +504,57 @@ fn a_sealed_update_reports_the_versions_it_drops() {
     let again = seal_kdbx_update(&mut db, &VaultId::generate(), 0, &key, "req-count").unwrap();
     assert_eq!(again.dropped_versions(), &[]);
 }
+
+/// Removing a file after an edit saves, and the old version keeps its own file.
+#[test]
+fn a_removed_file_stays_with_the_old_version_through_a_save() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    let id = login(&mut db, "attached");
+    let _ = db
+        .entry_mut(id)
+        .unwrap()
+        .add_attachment("a.bin", Value::unprotected(b"AAAA".to_vec()));
+    edit(&mut db, id, EditableField::Notes, "snap");
+    db.entry_mut(id).unwrap().remove_attachment_by_name("a.bin");
+    let other = login(&mut db, "other");
+    let _ = db
+        .entry_mut(other)
+        .unwrap()
+        .add_attachment("b.bin", Value::unprotected(b"BBBB-OTHER-ITEM".to_vec()));
+    node.save(&mut db, 0).unwrap();
+    let stored = node.stored(1);
+    let entry = stored.entry(id).unwrap();
+    let old = entry.historical(0).unwrap();
+    assert_eq!(old.attachment_by_name("a.bin").unwrap().data.get(), b"AAAA");
+}
+
+/// Notes of only spaces or line breaks are saved as they are.
+#[test]
+fn blank_notes_survive_a_save() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    let id = login(&mut db, "blank");
+    edit(&mut db, id, EditableField::Notes, "  \n ");
+    node.save(&mut db, 0).unwrap();
+    assert_eq!(
+        node.stored(1).entry(id).unwrap().get("Notes"),
+        Some("  \n ")
+    );
+}
+
+/// Sealing after a file was removed from an edited item neither panics nor fails.
+#[test]
+fn a_save_after_removing_a_file_succeeds() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    let id = login(&mut db, "attached");
+    let _ = db
+        .entry_mut(id)
+        .unwrap()
+        .add_attachment("a.bin", Value::unprotected(b"AAAA".to_vec()));
+    edit(&mut db, id, EditableField::Notes, "snap");
+    db.entry_mut(id).unwrap().remove_attachment_by_name("a.bin");
+    node.save(&mut db, 0).unwrap();
+    assert_eq!(node.stored(1).num_attachments(), 1);
+}
