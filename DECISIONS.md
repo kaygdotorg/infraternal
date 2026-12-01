@@ -5550,3 +5550,11 @@ access (#341 B19).
      - Recorded 2026-12-01 from the owner answers in
        `docs/design/secrets-access-grill-v5.md`, commit `99362cfba` on
        `j1375-secrets-one-product`.
+
+414. **A server keeps the newest 3 downloaded releases and removes older
+     ones (owner, 2026-12-01, #580):**
+     - Keep the newest 3 downloaded release directories on a server and
+       remove older ones.
+     - **Reason:** undo needs the previous release, and keeping 3 gives
+       margin. Without retention, prod accumulated 28 releases at about
+       100 MB each.
