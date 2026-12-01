@@ -2509,3 +2509,21 @@ async fn flap_burst_during_https_ping_does_not_replay_stale_pings() {
     watcher.abort();
     reader.abort();
 }
+
+/// J1552 P2-6: normal links keep the 1 s QUIC ping deadline while slow links
+/// (700 ms RTT satellite) get room for two RTTs plus jitter, capped at 3 s.
+#[test]
+fn quic_ping_deadline_scales_for_slow_links_and_caps_at_3s() {
+    assert_eq!(
+        super::quic_ping_deadline(Duration::from_millis(50)),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        super::quic_ping_deadline(Duration::from_millis(700)),
+        Duration::from_millis(1600)
+    );
+    assert_eq!(
+        super::quic_ping_deadline(Duration::from_secs(5)),
+        Duration::from_secs(3)
+    );
+}

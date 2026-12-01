@@ -70,17 +70,26 @@ pub(crate) fn start(bus: NetworkChanges) -> NetworkWatcher {
 }
 
 /// Wait until a recovery-triggering event (`Wake` or `NetworkChange`) arrives
+/// on `rx` and return it. Pends forever if the bus is closed so `tokio::select!`
+/// callers never busy-loop.
+pub(crate) async fn wait_recovery_event(
+    rx: &mut infraternal_plugin_api::network_change::NetworkChangeReceiver,
+) -> infraternal_plugin_api::network_change::NetworkChange {
+    while let Some(event) = rx.recv().await {
+        if event.kind.is_recovery_trigger() {
+            return event;
+        }
+    }
+    std::future::pending().await
+}
+
+/// Wait until a recovery-triggering event (`Wake` or `NetworkChange`) arrives
 /// on `rx`. Pends forever if the bus is closed so `tokio::select!` callers
 /// never busy-loop.
 pub(crate) async fn wait_recovery_change(
     rx: &mut infraternal_plugin_api::network_change::NetworkChangeReceiver,
 ) {
-    while let Some(event) = rx.recv().await {
-        if event.kind.is_recovery_trigger() {
-            return;
-        }
-    }
-    std::future::pending::<()>().await;
+    let _ = wait_recovery_event(rx).await;
 }
 
 /// Tracks a pending coalesced kernel burst before publishing one event.

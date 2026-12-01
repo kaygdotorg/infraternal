@@ -46,11 +46,29 @@ const SWITCH_MARGIN: Duration = Duration::from_millis(200);
 /// window, the old link is dropped at once and a fresh dial starts.
 const NETWORK_CHANGE_PING_DEADLINE: Duration = Duration::from_secs(1);
 
-/// Send one ack-eliciting QUIC liveness probe and return `true` if the server
-/// sends an authenticated frame within `deadline`. Causes no periodic idle
-/// wakeups: only called when a network-change event arrives (#580).
+/// Upper bound on the RTT-scaled QUIC liveness probe deadline for high-latency
+/// healthy links such as satellite links (J1552 P2-6, #580).
+const NETWORK_CHANGE_PING_MAX_DEADLINE: Duration = Duration::from_secs(3);
+
+/// Compute the QUIC liveness probe deadline for a link whose smoothed RTT is
+/// `rtt`: at least [`NETWORK_CHANGE_PING_DEADLINE`] (1 s) and up to
+/// [`NETWORK_CHANGE_PING_MAX_DEADLINE`] (3 s) so a 700 ms RTT link with jitter
+/// or one lost datagram is not dropped on a network change (J1552 P2-6, #580).
+fn quic_ping_deadline(rtt: Duration) -> Duration {
+    NETWORK_CHANGE_PING_DEADLINE
+        .max(rtt.saturating_mul(2) + Duration::from_millis(200))
+        .min(NETWORK_CHANGE_PING_MAX_DEADLINE)
+}
+
+/// Send an ack-eliciting QUIC liveness probe (with one retry halfway through
+/// `deadline` so a single lost datagram does not drop a live link) and return
+/// `true` if the server sends an authenticated frame within `deadline`. Causes
+/// no periodic idle wakeups: only called when a network-change event arrives (#580).
 async fn quic_ping_within(connection: &quinn::Connection, deadline: Duration) -> bool {
     let mut freshness = remote_quic::PeerFreshness::new(connection);
+    let started = tokio::time::Instant::now();
+    let retry_at = deadline / 2;
+    let mut retried = false;
     remote_quic::probe_liveness(connection);
     tokio::time::timeout(deadline, async {
         let mut check = tokio::time::interval(Duration::from_millis(20));
@@ -58,6 +76,10 @@ async fn quic_ping_within(connection: &quinn::Connection, deadline: Duration) ->
         loop {
             if freshness.observe_change(connection) {
                 return;
+            }
+            if !retried && started.elapsed() >= retry_at {
+                retried = true;
+                remote_quic::probe_liveness(connection);
             }
             check.tick().await;
         }
@@ -77,24 +99,35 @@ fn drain_network_changes(
 
 /// Watch for host network-change events while a direct link is live (#580).
 ///
-/// On each recovery-triggering event, sends one ping on the link with a
-/// [`NETWORK_CHANGE_PING_DEADLINE`] deadline. Returns only when the link fails
-/// to answer (meaning it is dead and must be dropped at once); healthy links
-/// survive unrelated network changes uninterrupted.
+/// On each recovery-triggering event, QUIC sends a liveness probe (with one
+/// midpoint retry and an RTT-aware deadline) and drops only if unanswered.
+/// Direct TCP has no application-level Ping frame, so it drops immediately on
+/// wake or source-address changes and relies on `bound_silence` (`TCP_USER_TIMEOUT`)
+/// for unrelated route notices (J1552 P2-6).
 async fn watch_link_after_changes(
     link: &Link,
     net_rx: &mut infraternal_plugin_api::network_change::NetworkChangeReceiver,
 ) {
     loop {
-        crate::network_watch::wait_recovery_change(net_rx).await;
+        let event = crate::network_watch::wait_recovery_event(net_rx).await;
         match &link.connected {
             Connected::Quic(connection) => {
-                if !quic_ping_within(connection, NETWORK_CHANGE_PING_DEADLINE).await {
+                let deadline = quic_ping_deadline(connection.rtt());
+                if !quic_ping_within(connection, deadline).await {
                     return;
                 }
                 drain_network_changes(net_rx);
             }
-            Connected::Tcp(_) => return,
+            Connected::Tcp(_) => {
+                if event.kind.source_changed()
+                    || matches!(
+                        event.kind,
+                        infraternal_plugin_api::network_change::NetworkChangeKind::Wake
+                    )
+                {
+                    return;
+                }
+            }
         }
     }
 }
