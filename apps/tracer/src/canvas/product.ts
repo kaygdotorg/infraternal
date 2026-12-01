@@ -211,6 +211,8 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     // the layout is waiting and already says to keep the tab open. A second transient toast said the same and stacked on it (#377).
   }, options.onSessionRevoked, (look) => {
     if (!disposed) lookBridge()?.lookRefused(look);
+  }, () => {
+    if (!disposed) core.toast.show({ message: "A layout change may not have saved. The saved layout is shown.", tone: "error", duration: 5000 });
   });
   const pendingNotice = mountToast(core.stage, { aboveNotifications: true });
   // Shown only when an edit is still unsaved after about a second, so a normal move never flashes it (D358).

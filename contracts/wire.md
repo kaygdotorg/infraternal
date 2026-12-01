@@ -961,8 +961,14 @@ existing not-saved notice. Account-only binding is insufficient because signing 
 and signing back into the same account revokes the original lifetime too.
 
 One change is expected (#706). A Settings change that needs a fresh passkey tap makes
-the page sign in again, which creates a new session. When that sign-in, started by the
-same page, signs in the same account, the tab accepts exactly the label its own
-`unlock-session` response named: it keeps its screen and sends unconfirmed edits under
-that label. Any other label, a sign-in from another tab, another account, or a tab that
-had no label still ends the screen as above.
+the page sign in again, which creates a new session. When a sign-in started by the same
+page signs in the same account, the tab accepts exactly the label its own
+`unlock-session` response named and keeps its screen.
+
+Edits that never left the tab are sent under the new label. An edit already sent without
+a receipt is never sent again under it: the server's receipt hash covers the label, so a
+copy would be refused as `operation_conflict` even when the first was saved. The tab drops
+such edits, loads the snapshot and says that a change may not have saved.
+
+Any other label, a sign-in from another tab, another account, or a tab that had no label
+still ends the screen as above.

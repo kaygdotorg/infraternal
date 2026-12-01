@@ -1,6 +1,7 @@
 /** Pending edits stay with their original authenticated lifetime across reconnects (D312, R250-02). */
 import { expect, test } from "bun:test";
 import { ServerCanvasStore, type LayoutTransport } from "./server-store";
+import { LayoutJournal } from "./journal";
 import { announceSignedInAgain } from "../../session-lifetime";
 import type { CanvasDocument } from "./schema";
 
@@ -146,6 +147,57 @@ test("R250-R3-01: a server-confirmed edit is never reported as lost on session r
 });
 test("a sent edit without a receipt is reported as uncertain, not lost", async () => {
   expect(await revokeAfter(false)).toEqual(["unconfirmed"]);
+});
+
+/** A store with one sent edit and, optionally, its receipt, on a transport whose replies the test controls. */
+const sentEdit = async (receipt: boolean) => {
+  const transport = new ReceiptTransport(); const lost: string[] = []; let uncertain = 0;
+  const store = new ServerCanvasStore(transport, "session-test", () => {}, (work) => { lost.push(work); }, () => {}, () => { uncertain++; });
+  transport.snapshot();
+  const next = document(); next.views[0]!.name = "Renamed"; await store.save(next);
+  if (receipt) { transport.receipts[0]!({ revision: 2 }); await Promise.resolve(); await Promise.resolve(); }
+  return { transport, store, lost, uncertain: () => uncertain, next };
+};
+const reconnectConfirmed = (transport: Transport): void => {
+  transport.isWelcomed = false; confirm();
+  transport.sessionIncarnation = "confirmed"; transport.isWelcomed = true; transport.open(); transport.snapshot();
+};
+
+test("a sent edit without a receipt is not sent again under the confirmed lifetime, and is reported as uncertain (#706)", async () => {
+  const { transport, store, lost, uncertain } = await sentEdit(false);
+  try {
+    reconnectConfirmed(transport);
+    expect(transport.calls).toHaveLength(1); expect(store.pending).toBe(false); expect(uncertain()).toBe(1); expect(lost).toEqual([]);
+    // The saved layout is what is drawn, and the next edit goes out under the new lifetime.
+    expect(store.current()).toEqual(document());
+    const later = document(); later.views[0]!.name = "Later"; await store.save(later);
+    expect(transport.calls).toHaveLength(2); expect(transport.calls[1]!.session_incarnation).toBe("confirmed");
+  } finally { store.dispose(); }
+});
+
+test("a sent edit with a receipt is neither sent again nor reported after a confirmation (#706)", async () => {
+  const { transport, store, uncertain } = await sentEdit(true);
+  try {
+    reconnectConfirmed(transport);
+    expect(transport.calls).toHaveLength(1); expect(uncertain()).toBe(0);
+  } finally { store.dispose(); }
+});
+
+test("an ordinary reconnect still sends an unanswered edit again and reports nothing (#706)", async () => {
+  const { transport, store, uncertain } = await sentEdit(false);
+  try {
+    transport.open(); transport.snapshot();
+    expect(transport.calls).toHaveLength(2); expect(transport.calls[1]!.op_id).toBe(transport.calls[0]!.op_id); expect(uncertain()).toBe(0);
+  } finally { store.dispose(); }
+});
+
+test("only a sent import without a receipt is dropped (#706)", () => {
+  const journal = () => new LayoutJournal({ canonical: emptyDocument(), pending: [], unresolved: new Set(), migration: { op_id: "import", document: document() } });
+  const unsent = journal();
+  expect(unsent.dropUnconfirmed()).toBe(false); expect(unsent.migration).toBeDefined();
+  const sent = journal(); sent.accept({ type: "canvas.layout.snapshot", revision: 0, document: emptyDocument(), initialized: false });
+  expect(sent.next()).toBeDefined();
+  expect(sent.dropUnconfirmed()).toBe(true); expect(sent.migration).toBeUndefined();
 });
 
 test("another account's confirmation changes nothing, so its lifetime still ends the canvas (#706)", async () => {
