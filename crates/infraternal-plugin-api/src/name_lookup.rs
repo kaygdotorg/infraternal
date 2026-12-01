@@ -23,6 +23,9 @@
 //! [`ATTEMPT_DELAY`] while the earlier ones go on, keeps the first that connects, and
 //! asks both families again for further addresses.
 //!
+//! A question already under way is joined rather than asked again, so a resolver that
+//! answers nothing holds at most one thread per question.
+//!
 //! The system resolver still answers every question, so VPN resolvers, split DNS and the
 //! hosts file behave as for any other program. This is the only module that calls the
 //! system for one family; the standard library cannot ask for one.
@@ -278,11 +281,86 @@ fn literal(host: &str, port: u16) -> Option<SocketAddr> {
         .map(|address| SocketAddr::new(address, port))
 }
 
-/// Ask the system resolver one question, on Tokio's blocking threads.
+/// Ask the system resolver one question, on Tokio's blocking threads. One already
+/// under way is joined, not asked again.
 async fn blocking(host: String, port: u16, which: Which) -> Answer {
-    tokio::task::spawn_blocking(move || system(&host, port, which))
-        .await
-        .map_err(io::Error::other)?
+    let key = (host.clone(), port, which);
+    ASKING.join(key, move || system(&host, port, which)).await
+}
+
+/// What a joined question gets: the answer, or the failure's kind and message.
+type Shared = Result<Vec<SocketAddr>, (io::ErrorKind, String)>;
+
+/// A question's name, port and what it asks for.
+type Question = (String, u16, Which);
+
+/// The questions under way.
+type Questions = BTreeMap<Question, tokio::sync::watch::Receiver<Option<Shared>>>;
+
+/// At most one blocking thread per question. The system call cannot be cancelled, so
+/// with a resolver that answers nothing, callers that gave up and ask again would
+/// otherwise pile up threads until the pool is full.
+#[derive(Clone, Default)]
+struct SingleFlight(Arc<Mutex<Questions>>);
+
+/// The questions of this process.
+static ASKING: LazyLock<SingleFlight> = LazyLock::new(SingleFlight::default);
+
+/// Takes a question out of the map when its thread ends, however it ends.
+struct Asked {
+    /// The map the question is in.
+    flight: SingleFlight,
+    /// Which question the thread asks.
+    key: Question,
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.flight.lock().remove(&self.key);
+    }
+}
+
+impl SingleFlight {
+    /// The answer of the question `key`: of the one under way, or else of `work`, run
+    /// on a blocking thread.
+    async fn join(&self, key: Question, work: impl FnOnce() -> Answer + Send + 'static) -> Answer {
+        let mut answer = {
+            let mut questions = self.lock();
+            if let Some(under_way) = questions.get(&key) {
+                under_way.clone()
+            } else {
+                let (done, answer) = tokio::sync::watch::channel(None);
+                questions.insert(key.clone(), answer.clone());
+                let asked = Asked {
+                    flight: self.clone(),
+                    key,
+                };
+                // The lock is free before the thread can end.
+                drop(questions);
+                tokio::task::spawn_blocking(move || {
+                    let result = work().map_err(|error| (error.kind(), error.to_string()));
+                    drop(asked);
+                    done.send_replace(Some(result));
+                });
+                answer
+            }
+        };
+        let shared = answer
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?
+            .clone();
+        match shared {
+            Some(Ok(addresses)) => Ok(addresses),
+            Some(Err((kind, message))) => Err(io::Error::new(kind, message)),
+            None => Err(io::ErrorKind::Interrupted.into()),
+        }
+    }
+
+    /// The map; a panic elsewhere leaves it usable.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Questions> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// One `getaddrinfo` call for the stream addresses `which` asks for, in the system's

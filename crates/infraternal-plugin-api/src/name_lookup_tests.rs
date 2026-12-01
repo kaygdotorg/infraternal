@@ -194,6 +194,60 @@ async fn an_older_attempts_answer_does_not_replace_a_newer_one() {
     assert_eq!(answer.unwrap(), addresses(&[V4]));
 }
 
+/// J1481: while a question is under way, further callers wait for its answer on the one
+/// thread, and a caller that gives up does not free the way for another thread.
+#[tokio::test]
+async fn a_question_under_way_is_not_asked_again() {
+    let flight = SingleFlight::default();
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(Mutex::new(held));
+    let ask = || {
+        let (calls, held) = (calls.clone(), held.clone());
+        let key = ("w.example".to_owned(), 443, Some(Family::V4));
+        flight.join(key, move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // A resolver that answers only when the test lets it.
+            held.lock().unwrap().recv().unwrap();
+            Ok(vec![V4.parse().unwrap()])
+        })
+    };
+    for _ in 0..8 {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), ask())
+                .await
+                .is_err()
+        );
+    }
+    // Join before the release: a caller that comes after the answer asks anew.
+    let joined = ask();
+    tokio::pin!(joined);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), &mut joined)
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    assert_eq!(joined.await.unwrap(), addresses(&[V4]));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Answered: the next caller asks anew.
+    release.send(()).unwrap();
+    assert_eq!(ask().await.unwrap(), addresses(&[V4]));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// J1495-7: lookups of this process share their questions: two at once ask the resolver
+/// three times, for each family and for both.
+#[tokio::test]
+async fn lookups_share_the_questions_under_way() {
+    let host = "shared.names.test";
+    let slow = Duration::from_millis(200);
+    test_names::answer_for(host, &[Ipv4Addr::LOCALHOST.into()], slow, slow);
+    let (one, two) = tokio::join!(lookup(host, 7), lookup(host, 7));
+    assert_eq!(one.unwrap(), two.unwrap());
+    assert_eq!(test_names::asked(host), 3);
+}
+
 /// J1495-1: a lookup gives the system's order, and does not wait for a family that is
 /// late.
 #[tokio::test]
