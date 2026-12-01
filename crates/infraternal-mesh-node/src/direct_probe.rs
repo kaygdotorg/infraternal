@@ -646,6 +646,39 @@ mod tests {
         );
     }
 
+    /// Measure probe load against the 64 pongs/s responder cap (`PONGS_PER_SECOND`) across
+    /// 8, 16, 32, and 64 relayed peers with 4 candidate addresses each (#580, Slice D).
+    #[tokio::test]
+    async fn measure_probe_load_against_sixty_four_answers_per_second() {
+        let cap = u64::from(super::PONGS_PER_SECOND);
+        for &peers in &[8_u64, 16, 32, 64] {
+            let responder = Node::start(0x44).await;
+            let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+            let burst_pings = peers * 4;
+            for index in 0..burst_pings {
+                responder
+                    .probes
+                    .handle(&frame(PING, 10_000 + index), source, true)
+                    .await;
+            }
+            let ponged = responder.probes.counts().ponged;
+            let expected = burst_pings.min(cap);
+            assert!(
+                ponged <= cap,
+                "peers={peers} burst={burst_pings} ponged={ponged} exceeded cap={cap}"
+            );
+            assert_eq!(
+                ponged, expected,
+                "peers={peers} burst={burst_pings} expected={expected} ponged={ponged}"
+            );
+            let steady_rate_per_sec = burst_pings / 5;
+            eprintln!(
+                "PROBE_LOAD peers={peers} candidates=4 burst_1s={burst_pings} ponged_1s={ponged} dropped_1s={} steady_5s_rate={steady_rate_per_sec}/s",
+                burst_pings.saturating_sub(ponged)
+            );
+        }
+    }
+
     /// A ping from an endpoint the node does not know gets no answer: the port stays silent.
     #[tokio::test]
     async fn a_stranger_gets_no_answer() {

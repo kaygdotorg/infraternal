@@ -381,8 +381,12 @@ fn recording_worker_with_replace_hook(
                     let _ = reply.send(Ok(()));
                     break;
                 }
-                // A recording worker has no guard; dropping the reply tells the asker so.
-                WorkerCommand::Admission(_) => {}
+                // A recording worker has no guard or recovery scheduler; dropping replies tells the asker so.
+                WorkerCommand::Admission(_)
+                | WorkerCommand::RecoveryReport(_)
+                | WorkerCommand::Recoveries { .. } => {}
+                #[cfg(feature = "relay")]
+                WorkerCommand::RecheckDirect { .. } => {}
             }
         }
     });
