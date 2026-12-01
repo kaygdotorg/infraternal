@@ -103,6 +103,8 @@ access (#341 B19).
     snapshot plus a restore command). No HA: HA comes from Kubernetes or
     Proxmox. The server ships as a static binary with a systemd unit, and also
     as a container image.
+    - *Later (owner, 2026-12-01, #580):* the owner has opened HA work for
+      coordinators (see D416).
 20. **Platforms.** Agents first for linux x86_64 and aarch64. armv7 comes when
     CI is cheap, then macOS (host stats for Macs). FreeBSD only on demand. The
     server runs on linux x86_64 and aarch64.
@@ -777,6 +779,9 @@ access (#341 B19).
      availability is planned later as a commercial (`ee/`) feature, not in
      the open product.
      - *Later (owner, 2026-11-21, #557):* commercial code is not an ee/ directory: it lives in kayg/infraternal-enterprise (D277).
+     - *Later (owner, 2026-12-01, #580):* the owner has opened HA work for
+       coordinators (see D416). Who gets HA (open vs. Enterprise) is unchanged
+       here; question 8 in `docs/design/coordination-role.md` is still open.
 137. **Transport proof before UI (T7):** the orchestrator enrolls o1, o2 and
      minipc01 with the operator join command and runs chaos tests
      (NetBird/Tailscale restarts, agent restarts, network loss, a 300 ms+
