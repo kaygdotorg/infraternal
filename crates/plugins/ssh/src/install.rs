@@ -23,6 +23,14 @@ pub(crate) const SETUP_LOCK: &str = concat!(
     include_str!("setup_lock.sh")
 );
 
+/// [`SETUP_LOCK`] as setup commands send it: without comment lines and indentation. A root
+/// command nests every step, each with its own copy of the lock routines, inside one kernel
+/// argument of at most 128 KiB (#230), so these bytes count several times over.
+fn sent_setup_lock() -> &'static str {
+    static SENT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| compact(SETUP_LOCK));
+    &SENT
+}
+
 /// Paths are trusted server settings; no target may select an executable to upload.
 #[derive(Clone)]
 pub struct BinaryPaths {
@@ -536,7 +544,7 @@ start_setup_lease
                 self.mode,
                 self.host,
                 self.transaction,
-                &format!("setup_guarded=yes\n{SETUP_LOCK}\n{cleanup}"),
+                &format!("setup_guarded=yes\n{}\n{cleanup}", sent_setup_lock()),
             );
             writeln!(upload, "sh -c {}", shell_quote(&guarded_cleanup))
                 .map_err(|_| Failure::install("The host setup script could not be prepared."))?;
@@ -971,7 +979,7 @@ fi
         // no descriptors; retirement completes only after acquiring the journal flock.
         // Also detect a holder whose creation was interrupted before PID journaling.
         // Such an unrecorded lease expires at the same bounded setup deadline.
-        let guarded = format!("{SETUP_LOCK}\nsetup_guard\n{body}");
+        let guarded = format!("{}\nsetup_guard\n{body}", sent_setup_lock());
         Self::script_for(self.mode, self.host, self.transaction, &guarded)
     }
 
@@ -2477,6 +2485,8 @@ mod tests {
         );
     }
 
+    /// Every program that is sent compacted has no here-document, line continuation or string
+    /// across lines, so dropping comments and indentation cannot change what it does.
     #[test]
     fn embedded_setup_programs_have_no_constructs_compaction_would_change() {
         // Compaction is sound only without here-documents, line continuations
@@ -2485,6 +2495,7 @@ mod tests {
             crate::probe::CHECK_SCRIPT,
             crate::previous_attempt::INSPECT,
             SETUP_GUARD,
+            include_str!("setup_lock.sh"),
             RUNTIME_CLEANUP,
             PAYLOAD_CACHE,
             STAGE_TRANSACTION,
