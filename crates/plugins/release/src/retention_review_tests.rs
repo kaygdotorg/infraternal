@@ -439,7 +439,12 @@ fn failed_folder_flush_skips_deletion_and_keeps_hidden_folder() {
         .filter(|name| name.starts_with(PRUNING_PREFIX))
         .collect();
     assert_eq!(hidden.len(), 1);
-    assert!(data.payloads().join(&hidden[0]).join("infraternal").exists());
+    assert!(
+        data.payloads()
+            .join(&hidden[0])
+            .join("infraternal")
+            .exists()
+    );
 }
 
 /// After a commit keeps the previous release folder, the owner's manual roll back still
@@ -451,9 +456,15 @@ fn manual_roll_back_works_over_a_retained_previous_folder() {
     for version in &v {
         release(&data.installed(), version);
     }
-    private(&data.installed().join(&v[2]).join("infraternal"), b"old image");
+    private(
+        &data.installed().join(&v[2]).join("infraternal"),
+        b"old image",
+    );
     mkdir(&data.updates().join("previous"));
-    private(&data.updates().join("previous").join("infraternal"), b"old image");
+    private(
+        &data.updates().join("previous").join("infraternal"),
+        b"old image",
+    );
     private(&data.updates().join("previous").join(DATABASE), b"sqlite");
     from_record(&data, &v[2]);
     let pending = trial(&data, &v[2], &v[3]);

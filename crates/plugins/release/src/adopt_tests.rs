@@ -251,11 +251,7 @@ fn adopt_prunes_older_releases_beyond_retention_limit() {
     assert_eq!(installed.version, VERSION);
 
     // Adopted version (`edge-20261121T000000Z`) plus the two newest prior releases stay.
-    for kept in [
-        VERSION,
-        "edge-20261106T000000Z",
-        "edge-20261105T000000Z",
-    ] {
+    for kept in [VERSION, "edge-20261106T000000Z", "edge-20261105T000000Z"] {
         assert!(data.join("updates/releases").join(kept).is_dir());
     }
     assert!(!data.join("updates/releases/edge-20261101T000000Z").exists());

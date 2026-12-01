@@ -247,8 +247,9 @@ fn prune_directory_with(
     let mut to_remove: Vec<(String, PathBuf)> = Vec::new();
     let mut channel_kept = 0usize;
     for (version, path) in releases {
-        let on_active_channel = active_channel
-            .is_none_or(|ch| infraternal_plugin_api::release_version::channel(&version) == Some(ch));
+        let on_active_channel = active_channel.is_none_or(|ch| {
+            infraternal_plugin_api::release_version::channel(&version) == Some(ch)
+        });
         if on_active_channel && channel_kept < keep {
             channel_kept += 1;
             report.kept.push(version);
@@ -452,7 +453,9 @@ fn verify_private_dir(path: &Path, expected_uid: u32) -> DirCheck {
         Err(_) => return DirCheck::Unsafe("could not stat releases directory"),
     };
     if !private_directory_owned_by(&metadata, expected_uid) {
-        return DirCheck::Unsafe("releases directory is not a private directory owned by the server user");
+        return DirCheck::Unsafe(
+            "releases directory is not a private directory owned by the server user",
+        );
     }
     DirCheck::Ok
 }
