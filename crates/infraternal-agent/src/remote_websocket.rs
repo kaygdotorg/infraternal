@@ -39,6 +39,10 @@ use tokio_tungstenite::{
 };
 use url::Url;
 
+/// The last address each origin resolved to.
+#[path = "remote_websocket_addresses.rs"]
+mod addresses;
+
 const HANDSHAKE: Duration = Duration::from_secs(5);
 /// How often an idle link sends a WebSocket ping, so proxies that close idle
 /// upgraded connections (often after 60 s) keep it open. This is the link's
@@ -431,6 +435,10 @@ pub async fn open_carrier(
         .map_err(preflight_io)
 }
 
+/// Where each origin last resolved to, shared by every link over the public origin.
+static LAST_ADDRESSES: std::sync::LazyLock<addresses::Addresses> =
+    std::sync::LazyLock::new(addresses::Addresses::default);
+
 /// Dial the origin, complete the outer TLS session and the WebSocket upgrade.
 async fn upgraded(
     public_origin: &str,
@@ -441,18 +449,32 @@ async fn upgraded(
     let (mut url, host, port) =
         origin(public_origin).map_err(|_| PreflightFailure::InvalidOrigin)?;
     let connector = https_connector(root, system_roots).map_err(|_| PreflightFailure::Tls)?;
-    let addresses = tokio::time::timeout(HANDSHAKE, tokio::net::lookup_host((host.as_str(), port)))
+    // The address reached last stands in while the resolver cannot say, as right after a
+    // wake (#580).
+    let name = host.clone();
+    let addresses = LAST_ADDRESSES
+        .resolve(
+            &host,
+            port,
+            async move {
+                tokio::net::lookup_host((name, port))
+                    .await
+                    .map(Vec::from_iter)
+                    .map(Vec::into_iter)
+            },
+            HANDSHAKE,
+        )
         .await
-        .map_err(|_| PreflightFailure::Dns)?
-        .map_err(|_| PreflightFailure::Dns)?
-        .collect::<Vec<_>>();
-    if addresses.is_empty() {
-        return Err(PreflightFailure::Dns);
-    }
+        .ok_or(PreflightFailure::Dns)?;
     let stream = tokio::time::timeout(HANDSHAKE, TcpStream::connect(addresses.as_slice()))
         .await
         .map_err(|_| PreflightFailure::Connect)?
-        .map_err(|_| PreflightFailure::Connect)?;
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::ConnectionRefused {
+                LAST_ADDRESSES.failed(&host, port, &addresses);
+            }
+            PreflightFailure::Connect
+        })?;
     stream
         .set_nodelay(true)
         .map_err(|_| PreflightFailure::Connect)?;
@@ -465,7 +487,12 @@ async fn upgraded(
     tokio::time::timeout(HANDSHAKE, Pin::new(&mut tls).connect())
         .await
         .map_err(|_| PreflightFailure::Tls)?
-        .map_err(|_| PreflightFailure::Tls)?;
+        .map_err(|_| {
+            // Something answered there and it is not this server.
+            LAST_ADDRESSES.failed(&host, port, &addresses);
+            PreflightFailure::Tls
+        })?;
+    LAST_ADDRESSES.reached(&host, port, &addresses);
     url.set_scheme("wss")
         .map_err(|()| PreflightFailure::InvalidOrigin)?;
     url.set_path(path);
