@@ -52,6 +52,9 @@ pub mod node_fixtures;
 /// grant key that signs it (contracts/node-service.md, #580).
 #[cfg(feature = "transport")]
 pub mod node_permission;
+/// The TLS connection to a node's service listener, and its client (#580).
+#[cfg(feature = "transport")]
+pub mod node_transport;
 /// The floor's tests with real OpenSSL-built certificates.
 #[cfg(all(test, feature = "transport"))]
 #[path = "server_leaf_floor_tests.rs"]
