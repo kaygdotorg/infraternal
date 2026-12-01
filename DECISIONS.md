@@ -629,11 +629,16 @@ access (#341 B19).
        finger over a full-width window still scrolls its content in either
        direction when it can; at an edge or with no scroll range it does
        nothing to the canvas. Pinch still changes the window's font size.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas with a conventional
+     app shell; the canvas panning and routing rules above are superseded.
 119. **Windows on a tiling canvas (W1–W2):** a terminal (later VNC) view is
      called a **window** ("card" stays the styling term). Windows tile in
      rows and columns inside groups that live on an infinite canvas you can
      pan and zoom, with niri-style scrollable tiling as the reference feel.
      Scrolling follows D118.
+     *Pointer (2026-12-01, #691):* D418 supersedes the infinite pan/zoom
+     canvas here, replacing it with a conventional app shell of sideways-
+     scrolling columns of stacked windows.
 120. **Window pill and info popover (W3–W7):** each window has a small pill
      (OS logo, user@host, session name, status dot) that opens an info
      popover with tabs: **Machine** (a GUI fastfetch: OS, kernel,
@@ -677,6 +682,8 @@ access (#341 B19).
      - Tooltips on touch appear on long-press, as everywhere.
      - The Machine tab (M3) and the session manager (M7) each get their own
        interactive design and mockup round.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas with a conventional
+     app shell; the mobile canvas navigation part above is superseded.
 126. **Machine tab and share card (MT1–MT6):**
      - fastfetch style, with the logo on the left when the popover is wide
        and on top when it is narrow;
@@ -1107,6 +1114,8 @@ access (#341 B19).
      need for accessibility. Zoomed out to thumbnails on an unlocked canvas,
      a pinch zooms the canvas so you can get back in.
      - *Later (owner, 2026-11-21, #557):* D374 A17 and D377 replace D275's vertical column step and Shift+wheel behaviour.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas with a conventional
+     app shell; the canvas pan, zoom and pinch-zoom parts above are superseded.
 160. **One reusable, per-instance-extensible component per UI concept:**
      every UI concept (overlay/popover/sheet material, pill, capsule tabs,
      rows, tooltip, tick and copy swap, toast, buttons, spring) exists
@@ -1385,6 +1394,10 @@ access (#341 B19).
        horizontal swipe on the top pill steps between views with motion,
        and the canvas lock re-engages on landing.
      - *Later (owner, 2026-11-21, #557):* D374 A17 and D377 replace D275's vertical column step and Shift+wheel behaviour.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas, views and top pill
+     with a conventional app shell (flat sections, generic Workspaces, no top
+     bar); the canvas vocabulary, canvas lock and top pill parts above are
+     superseded.
 178. **Sessions, the per-account canvas and the sidebar (owner, 2026-10-08, #89):**
      - **The canvas belongs to the account:** open windows and their
        arrangement are the same on every device; each device keeps only
@@ -1422,6 +1435,9 @@ access (#341 B19).
        online state, with "Jump to its view" and "Sign out this device"
        (compact confirm). Opening the app on a different device shows a
        one-time "Continue from <device>?" chip that fades on its own.
+     *Pointer (2026-12-01, #691):* D418 replaces the per-account canvas,
+     per-device camera and canvas views with a conventional app shell, flat
+     sections and generic Workspaces saved end-to-end encrypted on coordinators.
 179. **Settings is a view on the canvas, not an overlay (owner, 2026-10-08, #89):**
      Settings is a view like Console or Topology, listed last in the sidebar
      and the view switcher. Each section (Appearance, Toolbar, Shortcuts,
@@ -1429,6 +1445,8 @@ access (#341 B19).
      view, using the same window frame, tiling and canvas lock. ⌘K jumps to
      any section. Leaving Settings is switching views. Changes apply live.
      Supersedes the Settings overlay mentioned in D177 and D178.
+     *Pointer (2026-12-01, #691):* D418 replaces canvas views and the canvas
+     lock with a conventional app shell of flat sections and generic Workspaces.
 180. **The canvas document (owner, 2026-10-08, #93):** our own small,
      versioned JSON format (`infraternal.canvas`), per account (D178).
      - It holds layout and references only, never content (no scrollback,
@@ -1450,6 +1468,9 @@ access (#341 B19).
      - Live sharing of content (a link for instance users or anonymous
        viewers, with view or edit permission) is a separate feature from
        the share studio, still to be designed.
+     *Pointer (2026-12-01, #691):* D418 supersedes the `infraternal.canvas`
+     document and coarse-grid views here; layouts and generic Workspaces are
+     saved on the coordinators end-to-end encrypted.
 181. **Adding hosts uses the system OpenSSH (owner, 2026-10-08, #78):** the
      add-host flow runs the system `ssh`, so the user's `~/.ssh/config`,
      `known_hosts`, keys and agent work unchanged. A built-in client (russh)
@@ -1502,6 +1523,8 @@ access (#341 B19).
        count.
      *Pointer (2026-11-08, #341 B5):* D214 replaces the "one connection" rule
      above: the number of WebSockets per page is a measured choice.
+     *Pointer (2026-12-01, #691):* D418 supersedes the canvas document and
+     zoomed-out canvas thumbnail parts above.
 184. **Update source and signing (owner, 2026-10-08, backend grill round 3):**
      server and agent releases come from **builds.infraternal.com** (the
      URL stays configurable). Every release is signed, and the server refuses
@@ -1979,6 +2002,8 @@ access (#341 B19).
      "no scrolling inside a window", which the owner did not say.)*
      *Pointer (2026-11-08, #341 B11):* D222 replaces this decision's key table:
      the shortcuts in its "Keys" bullet are superseded by D222.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas, camera and
+     Settings canvas-row panning parts above with the conventional app shell.
 213. **Zig is the C toolchain for static builds (owner, 2026-10-10):** the
      C dependencies of the static musl binaries (OpenSSL, SQLite, and
      libghostty-vt, which is written in Zig per D94) are compiled with `zig
@@ -2445,6 +2470,10 @@ access (#341 B19).
        correct System Settings pane. Use a `→` progress line while
        waiting. Confirm when the process that uses the permission sees
        the grant. See the [proposed transcript](docs/design/macos-app-follow-up-grill.md#proposed-interactive-cli-transcript).
+     *Pointer (2026-12-01, #691):* D418 supersedes the canvas part of this
+     decision (Metal pan/zoom/snap canvas and separate TypeScript layout
+     logic): the canvas is replaced by a conventional app shell whose layout
+     logic lives in the Rust core shared by Mac, iOS and web.
 239. **`infraternal up`: the CLI is a client through the canvas (owner grill, 2026-10-11; extends D235, D237):**
      - **Commands (Q31):** `infraternal up`, `down` and `status`; the
        installer also provides `infra` as a short alias.
@@ -2592,6 +2621,10 @@ access (#341 B19).
      - **Browsers:** Chrome asks once for local network access; the handoff
        works in Chrome, Firefox and WebKit (measured, #167). A node-served
        canvas answered in 1.2 ms against 151.6 ms across a long link.
+     *Pointer (2026-12-01, #691):* D418 supersedes the canvas and server-held
+     canvas-layout parts here: the canvas is replaced by a conventional app
+     shell, and layouts and Workspaces are saved on the coordinators
+     end-to-end encrypted.
 249. **The cursor blinks while you can type (owner, 2026-10-12; amends D112):**
      when typing will reach the terminal (focused, and on phones the keyboard
      is up), the cursor blinks. It is drawn as its own small layer above the
@@ -3102,6 +3135,8 @@ access (#341 B19).
        and "Comfortable". The owner: "simplify and make UI/UX extremely
        easy".
      - *Later (owner, 2026-11-21, #557):* D374 A17 replaces the vertical column step, and D377 replaces the Shift+wheel behaviour.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas with a conventional
+     app shell; the canvas wheel, zoom and peeking parts above are superseded.
 276. **Inbox items can be dismissed (owner, 2026-10-15, #215):** every Inbox
      item can be dismissed, except the few that block something from
      working until they are acted on (for example "Allow host connections").
@@ -3702,6 +3737,9 @@ access (#341 B19).
      - Plan: `docs/plans/250-layout-journal.md` (branch plan-250-journal).
        Rejected after three review rounds: a cross-tab Web Lock journal
        (sign-out privacy and lost-entry interleavings kept recurring).
+     *Pointer (2026-12-01, #691):* D418 supersedes the canvas layout saving
+     model here: Workspaces save automatically, and layouts and Workspaces
+     are saved on the coordinators end-to-end encrypted.
 313. **Mesh direct paths and relays: grill round 1 (owner, 2026-10-30, #220;
      extends D163, D176, D185, D196, D197, D201):** answers to the #220 design
      questions Q1–Q7; Q8 (port mapping and connection checklist code) waits
@@ -4477,6 +4515,8 @@ access (#341 B19).
      reports real trouble (a slow or lost connection), never a normal edit.
      It still stays until every waiting edit is saved. The rejected option
      was showing it at once (D312 as it was).
+     *Pointer (2026-12-01, #691):* D418 supersedes D312's canvas layout model
+     that this decision amended.
 
 359. **Root SSH may take over another server's install (owner, 2026-11-06,
      #394; amends D337):** a machine can hold a finished install whose
@@ -4759,6 +4799,8 @@ access (#341 B19).
        (github.com/ahatem/IoskeleyMono) and Obel Mono
        (typographic.systems/obel-mono) to the app's font choices, licences
        permitting.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas with a conventional
+     app shell; the canvas scrolling part of A17 above is superseded.
 
 375. **#341 answers, round 2, and 120 Hz latency targets (owner,
      2026-11-09; rewrites D41's budgets):**
@@ -4890,6 +4932,8 @@ access (#341 B19).
        finger on empty canvas moves it"). Nothing there can scroll, so the
        drag can't be an accident. A one-finger drag that starts on a window
        only ever scrolls that window's content.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas with a conventional
+     app shell, superseding the canvas scrolling rules above.
 
 378. **macOS batched UDP sends in GotaTun (owner, 2026-11-09, #260):** The
      Mac build turns on batched sends through Apple's private `sendmsg_x`.
@@ -5743,3 +5787,29 @@ access (#341 B19).
        only as an extra on lists.
      - **Desktop sidebar.** Three scroll blocks (Workspaces, sections, Inbox)
        when the window is at least about 560 px high; one scroll otherwise.
+
+418. **The canvas is replaced by a conventional app shell (owner, 2026-12-01,
+     #691; supersedes the canvas, camera and zoom parts of D118, D119, D125,
+     D159, D177, D178, D179, D180, D183, D212, D238, D248, D275, D312, D358,
+     D374 A17 and D377):** the owner decided to replace the infinite canvas
+     with a conventional app shell ("let's replace it and grill for the new
+     design extensively"):
+     - **Windows and scrolling columns.** Tiles are called **windows**.
+       Columns of stacked windows scroll sideways (niri-like).
+     - **Flat sections and generic Workspaces.** Sections are flat.
+       Workspaces are generic and can hold any window from any section
+       ("i want the mesh access rules next to a terminal next to a container
+       window").
+     - **No top bar.** There is no top bar.
+     - **Launch and saving.** Launch reopens the last workspace. Workspaces
+       save automatically.
+     - **Maximise and drag/drop.** Maximise with fluid drag/drop previews.
+     - **Closing and no tabs.** ⌘W closes the focused window. There are no
+       tabs.
+     - **Shared Rust layout core.** Layout logic lives in the Rust core,
+       shared by Mac, iOS and web.
+     - **Terminal keyboard capture.** Terminals keep a keyboard-capture mode.
+     - **Encrypted sync on coordinators.** Layouts and Workspaces are saved
+       on the coordinators end-to-end encrypted.
+     - **Rollout order.** Console ships first on web and Mac after the mockup
+       is approved.
