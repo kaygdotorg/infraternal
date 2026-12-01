@@ -181,6 +181,13 @@ pub(crate) fn registry_at_with_mesh_state(
             registry.register(Box::new(plugin))?;
         }
     }
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    if mode == ExecutionMode::Remote
+        && installation.is_none()
+        && let Some(plugin) = INSTALL_REMOVAL.get().and_then(|factory| factory())
+    {
+        registry.register(plugin)?;
+    }
     #[cfg(all(feature = "remote", feature = "mesh", target_os = "macos"))]
     if mode == ExecutionMode::Remote
         && state
@@ -411,6 +418,22 @@ pub async fn stop_components(bound: std::time::Duration) {
     .await;
 }
 
+/// Builds the handler that removes this process's own installation, when the binary that
+/// made the installation recognises it (#715). SSH installs and Macs register theirs here
+/// in the registry itself; an `infraternal up` install is known only to the binary.
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub type InstallRemovalFactory = fn() -> Option<Box<dyn infraternal_plugin_api::AgentPlugin>>;
+
+/// The factory the binary installed for this process, if any.
+#[cfg(all(feature = "remote", target_os = "linux"))]
+static INSTALL_REMOVAL: std::sync::OnceLock<InstallRemovalFactory> = std::sync::OnceLock::new();
+
+/// Install the removal handler factory. Only the first call takes effect.
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub fn set_install_removal(factory: InstallRemovalFactory) {
+    let _ = INSTALL_REMOVAL.set(factory);
+}
+
 /// Install the mesh service factory. Only the first call takes effect.
 #[cfg(all(feature = "mesh", target_os = "linux"))]
 pub fn set_mesh_service(factory: MeshServiceFactory) {
@@ -555,6 +578,8 @@ mod proxy_registry_tests {
     }
 }
 
+/// The facts the publication proxy takes from an accepted mesh configuration: this node's
+/// name and address, and which peers it admits over TCP (#266, #281).
 #[cfg(all(feature = "proxy", feature = "mesh", target_os = "linux"))]
 fn proxy_mesh_context(
     config: &infraternal_plugin_mesh::dataplane::Config,
@@ -591,6 +616,55 @@ fn proxy_mesh_context(
         all_tcp_sources,
         tcp_sources_by_port,
     )
+}
+
+#[cfg(all(test, feature = "remote", target_os = "linux"))]
+mod install_removal_registry_tests {
+    //! The handler the binary offers answers the server's uninstall on a remote host (#715).
+    use super::{ExecutionMode, registry_at, set_install_removal};
+    use infraternal_plugin_api::{AgentPlugin, PluginDescriptor, PluginError};
+
+    thread_local! {
+        /// Whether the factory answers on this thread, so other tests see none.
+        static OFFERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Stands in for the binary's removal handler and says that it was reached.
+    struct Probe;
+
+    impl AgentPlugin for Probe {
+        fn descriptor(&self) -> &'static PluginDescriptor {
+            &infraternal_plugin_remote::NODE_DESCRIPTOR
+        }
+
+        fn call(&mut self, _: &str, _: &[u8]) -> Result<Vec<u8>, PluginError> {
+            Ok(b"probe".to_vec())
+        }
+    }
+
+    /// #715: only a remote host's registry takes the handler, and only when one is offered.
+    #[test]
+    fn a_remote_registry_takes_the_binarys_removal_handler() {
+        set_install_removal(|| {
+            OFFERED
+                .get()
+                .then(|| Box::new(Probe) as Box<dyn AgentPlugin>)
+        });
+        let ask = |mode| {
+            registry_at(mode, None, None)
+                .expect("build plugin registry")
+                .call_with_reply("remote.host.uninstall", b"{}")
+                .map(|reply| reply.json)
+        };
+        assert_eq!(ask(ExecutionMode::Remote), Err(PluginError::UnknownAction));
+        OFFERED.set(true);
+        assert_eq!(ask(ExecutionMode::Remote), Ok(b"probe".to_vec()));
+        // The node inside a server never takes this machine's removal.
+        assert_eq!(
+            ask(ExecutionMode::Embedded),
+            Err(PluginError::UnknownAction)
+        );
+    }
 }
 
 #[cfg(all(test, feature = "proxy", feature = "mesh", target_os = "linux"))]

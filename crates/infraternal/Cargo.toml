@@ -71,7 +71,31 @@ staging-trust = ["plugin-server", "infraternal-server/staging-trust"]
 # gate refuses an image holding the variable name.
 test-trust-anchor = ["remote"]
 release = ["plugin-server", "infraternal-server/release", "dep:infraternal-plugin-release", "dep:sqlx"]
-remote = ["infraternal-shim/ca-handoff", "plugin-agent", "dep:tokio","dep:tracing", "infraternal-agent/remote", "infraternal-server?/remote", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/agent", "infraternal-plugin-api/tls-roots", "infraternal-plugin-api/name-lookup", "dep:base64", "dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:openssl", "dep:qrcodegen", "dep:tokio-openssl", "dep:tokio-tungstenite", "dep:url", "dep:infraternal-sign-in", "dep:zeroize"]
+remote = [
+    "infraternal-shim/ca-handoff",
+    "infraternal-shim/macos-refresh",
+    "plugin-agent",
+    "dep:tokio",
+    "dep:tracing",
+    "infraternal-agent/remote",
+    "infraternal-server?/remote",
+    "dep:infraternal-plugin-remote",
+    "infraternal-plugin-remote/agent",
+    "infraternal-plugin-api/tls-roots",
+    "infraternal-plugin-api/name-lookup",
+    "dep:base64",
+    "dep:futures-util",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:openssl",
+    "dep:qrcodegen",
+    "dep:tokio-openssl",
+    "dep:tokio-tungstenite",
+    "dep:url",
+    "dep:infraternal-sign-in",
+    "dep:zeroize",
+]
 # Private SSH session routes need the host runtime even when its operator role is absent.
 ssh = ["plugin-ssh", "dep:infraternal-agent", "dep:tokio", "infraternal-server?/ssh"]
 # Private release profile for the early shim/SSH startup image.
@@ -104,5 +128,5 @@ infraternal-test-support.workspace = true
 # Names the join test makes up, so it can say which address family answers late.
 infraternal-plugin-api = { workspace = true, features = ["test-resolver"] }
 nix.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 vt100.workspace = true

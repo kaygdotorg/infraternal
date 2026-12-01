@@ -495,11 +495,15 @@ The removal outbox delivers the rest on the host's cleanup-only reconnect: at on
 after the cut for a connected host, on its return for an offline one. In order:
 `terminal.login.revoke` and its durable receipt (D352); then, if the removal asked
 for it and the host has not accepted yet, `remote.host.uninstall`; then one
-transaction records the answer (`host_cleanup` `requested` or, when the host
-refused, `unreachable`; `retained`, the server-known kernel objects the host left
-in place), confirms the receipt, retires the host and deletes its bootstrap
-inventory. An answer that never arrives confirms nothing, and the next reconnect
-asks again. `requested` means the host accepted, not that its helper finished.
+transaction records the acceptance (`host_cleanup` `requested`; `retained`, the
+server-known kernel objects the host left in place), confirms the receipt,
+retires the host and deletes its bootstrap inventory. An answer that never
+arrives confirms nothing, and the next reconnect asks again. A refusal confirms
+nothing either (#715): `host_cleanup` becomes `unreachable`, the host stays
+listed as removal pending and is asked again until it accepts or the owner uses
+Forget (D369). A removal waiting at the click ends on a refusal too, and answers
+`pending` with `host_cleanup` `unreachable`. `requested` means the host accepted, not that its helper
+finished.
 When the host was connected at the click, the removal waits up to five seconds,
 after its commit, for that transaction and then answers `removed` with the host's
 `host_cleanup` and `left` objects; otherwise it answers `pending` with the
@@ -507,7 +511,16 @@ ownership-checked manual command. Legacy non-person owners have no outbox and ge
 one immediate attempt inside the removal instead.
 
 The internal `remote.host.uninstall` action is absent from the browser action
-catalogue. Only a checked managed remote installation registers its handler.
+catalogue. Only a checked managed remote installation registers its handler: an
+SSH-installed service, a Mac install, or the root service `infraternal up`
+installed on Linux (#715). The `up` handler checks the committed install journal
+and the host id, and installs `infraternal-uninstall.service`: enabled at boot,
+restarted after every failure without a start limit, and run from a second link to
+the installed program (a private copy where a link cannot cross filesystems). After the reply is written the journal records the removal.
+The unit then runs the journaled removal of `infraternal uninstall --system` until
+it completes, across reboots, and removes itself last. That removal keeps nothing,
+so `infraternal uninstall --system --keep` stops and removes the unit before it
+records its own removal.
 Its input contains the exact host identity and a dry-run flag; paths never come
 from the action. It revalidates the owned root, marker, launcher, unit, enable
 link and absence of an in-progress bootstrap. A generic `after_write` plugin
@@ -523,3 +536,11 @@ response names the service, binary and data that may remain for local removal.
 The CLI uses the same HTTPS start/finish routes, with session and passkey proof
 only on bounded private stdin. Its default output is organized human text;
 `--json` exposes the structured preview or result.
+
+A local uninstall on the host retires it with `POST /remote/local-retirement`,
+signed with the enrolled host key (#717). `204` means the host is retired. A
+command that sends `Prefer: respond-async` gets an answer at once: `202` means the
+linked host's receipt is on its way and the command asks again; `200` means the
+removal is recorded and the host is not linked. Without that header (a command
+from before #717, which asks once) the request waits for the receipt and answers
+`204`, or `408` at the five-second deadline.

@@ -482,7 +482,7 @@ fn start_legacy_shim(
     use std::io::{BufRead, BufReader, Read};
 
     let shim = r"
-import ctypes, os, socket, struct, sys
+import ctypes, os, signal, socket, struct, sys
 path, session, reported_pid = sys.argv[1:]
 listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 listener.bind(path)
@@ -519,10 +519,11 @@ if reported_pid == 'close':
     peer.close()
     sys.exit(0)
 assert read_frame() == b'\x21'
-# Serve until the test closes its end. recv returns b'' at EOF, so the loop must end there;
-# a `while True` loop would spin at 100% CPU forever once the peer is gone.
-while peer.recv(1):
-    pass
+# The cleanup helper closes the connection before it signals this shim. Stay alive
+# after ExitAck so the test can check that SIGTERM was sent to the verified process.
+# SIGALRM bounds the wait and fails that check if cleanup never sends SIGTERM.
+signal.alarm(10)
+signal.pause()
 ";
     let mut server = std::process::Command::new("python3")
         .args(["-c", shim])
@@ -550,6 +551,7 @@ while peer.recv(1):
     server
 }
 
+/// Require the helper to acknowledge the reaped shell before signalling the live shim.
 #[test]
 fn stale_session_cleanup_reaps_legacy_shell_before_stopping_its_shim() {
     use std::{
@@ -586,7 +588,11 @@ fn stale_session_cleanup_reaps_legacy_shell_before_stopping_its_shim() {
         Some(0),
         "legacy session cleanup was refused: {stderr_text}"
     );
-    assert_eq!(status.signal(), Some(nix::libc::SIGTERM));
+    assert_eq!(
+        status.signal(),
+        Some(nix::libc::SIGTERM),
+        "{status}: {stderr_text}"
+    );
     assert!(!path.exists(), "retired session socket was left behind");
 }
 
