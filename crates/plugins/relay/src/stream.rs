@@ -96,6 +96,19 @@ impl Client {
         relay_name: &str,
         deadline: Duration,
     ) -> io::Result<(Self, mpsc::Receiver<wire::Notice>)> {
+        Self::connect_with_signer(open, credentials.try_into()?, relay_name, deadline).await
+    }
+
+    /// Open the HTTPS relay and authenticate using a host or device signer.
+    ///
+    /// # Errors
+    /// Returns the carrier, authentication, framing or deadline error.
+    pub async fn connect_with_signer(
+        open: &OpenCarrier,
+        credentials: tls::ClientCredentials,
+        relay_name: &str,
+        deadline: Duration,
+    ) -> io::Result<(Self, mpsc::Receiver<wire::Notice>)> {
         let config = tls::stream_client_config(credentials)?;
         let name = rustls::pki_types::ServerName::try_from(relay_name.to_owned())
             .map_err(io::Error::other)?;

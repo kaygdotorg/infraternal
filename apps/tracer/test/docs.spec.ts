@@ -11,6 +11,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { expect, test, type Page } from "playwright/test";
+import { THEMES } from "../../../packages/ui/src/themes";
 import { tracerEvidencePath } from "./evidence-path";
 
 const OUT = tracerEvidencePath("docs");
@@ -48,13 +49,13 @@ for (const size of SIZES) for (const scheme of ["dark", "light"] as const) {
       await expect(page.locator(".doc .lede")).toHaveText("Guides for using Infraternal, written for the people who use it.");
       // The sections of D317, in Settings order; the pages of a section are listed on its own overview.
       const listed = await page.locator(".pages a strong").allTextContents();
-      expect(listed).toEqual(["Get started", "Terminal", "Machines", "Mesh", "Access", "You", "Sharing", "Appearance", "Reference"]);
+      expect(listed).toEqual(["Get started", "Console", "Machines", "Mesh", "Access", "You", "Sharing", "Appearance", "Reference"]);
       // By the title line, not by any text: the summaries mention other sections by name.
       for (const name of listed) await expect(page.locator(".pages a").filter({ has: page.locator("strong", { hasText: new RegExp(`^${name}$`) }) }).locator("span")).not.toHaveText("");
       await page.screenshot({ path: `${OUT}/${size.name}-${scheme}-index.png` });
 
       // ---- a page --------------------------------------------------------------------------------------------------
-      await page.locator(".pages a").filter({ has: page.locator("strong", { hasText: /^Terminal$/ }) }).click();
+      await page.locator(".pages a").filter({ has: page.locator("strong", { hasText: /^Console$/ }) }).click();
       await expect(page).toHaveURL(/\/docs\/terminal\/$/);
       await page.getByRole("link", { name: /The Infraternal Multiplexer/ }).click();
       await expect(page).toHaveURL(/\/docs\/terminal\/multiplexer\/$/);
@@ -68,7 +69,9 @@ for (const size of SIZES) for (const scheme of ["dark", "light"] as const) {
       expect(await page.locator("script").evaluateAll((scripts) => scripts.map((s) => s.getAttribute("src")))).toEqual(["/docs/doc.js"]);
       expect(await page.content()).not.toContain("SPDX");
       const background = await page.evaluate(() => getComputedStyle(document.body.parentElement!).backgroundColor);
-      expect(background).toBe(scheme === "dark" ? "rgb(16, 17, 19)" : "rgb(246, 246, 244)");
+      const pageTheme = scheme === "dark" ? THEMES.ink! : THEMES.paper!;
+      const [red, green, blue] = pageTheme.bg.match(/[0-9a-f]{2}/gi)!.map((channel) => Number.parseInt(channel, 16));
+      expect(background).toBe(`rgb(${red}, ${green}, ${blue})`);
 
       // The structure a reader relies on: one title, a one-sentence summary right under it, a hierarchy without skipped levels.
       expect(await page.locator("h1").count()).toBe(1);
@@ -148,7 +151,7 @@ for (const size of SIZES) for (const scheme of ["dark", "light"] as const) {
 
       // Nothing scrolls sideways (wide tables and code scroll inside their own box), and the text meets the type scale.
       expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
-      expect(await page.evaluate(() => parseFloat(getComputedStyle(document.querySelector(".doc-body p")!).fontSize))).toBe(size.touch ? 16 : 17.6);
+      expect(await page.evaluate(() => parseFloat(getComputedStyle(document.querySelector(".doc-body p")!).fontSize))).toBe(16);
       if (size.touch) expect(await page.evaluate(() => document.querySelector("header a")!.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
 
       // The keys page: a long page with sub-headings under three groups.
@@ -165,7 +168,7 @@ for (const size of SIZES) for (const scheme of ["dark", "light"] as const) {
       await expect(page).toHaveURL(/\/docs\/reference\/keys\/$/);
 
       // The web root serves the encodings precompress writes next to every text file, so the pages need them too.
-      for (const file of ["terminal/multiplexer/index.html", "terminal/multiplexer/fragment.html", "multiplexer/index.html", "index/fragment.html", "index.html", "docs.css", "doc.css", "doc.js", "index.json"]) {
+      for (const file of ["terminal/multiplexer/index.html", "terminal/multiplexer/fragment.html", "multiplexer/index.html", "index/fragment.html", "index.html", "docs-theme.css", "docs.css", "doc.css", "doc.js", "index.json"]) {
         for (const ext of ["br", "gz"]) expect(existsSync(resolve(process.env.TRACER_DIST ?? "dist", "docs", `${file}.${ext}`)), `${file}.${ext}`).toBe(true);
       }
       expect(failures).toEqual([]);

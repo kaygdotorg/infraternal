@@ -178,7 +178,7 @@ validate_upgrade_sessions() {
    proxy-secrets) private_tree "$setup_runtime_entry";;
    # A finished root install's mesh state (crates/plugins/mesh, node_state.rs):
    # private files the agent wrote; Take over moves them, never reads them.
-   mesh-public.json|mesh-routes.json|mesh-interface.json|mesh-key-rotation.bin|mesh-engine.json|mesh-private-key)
+   mesh-public.json|mesh-routes.json|mesh-interface.json|mesh-key-rotation.bin|mesh-engine.json|mesh-private-key|mesh-publish.assigned|mesh-relays.json|mesh-authority.json)
     [ "${validating_finished:-no}" = yes ] || exit 71
     [ -f "$setup_runtime_entry" ] && [ ! -L "$setup_runtime_entry" ] && [ -O "$setup_runtime_entry" ] && [ "$(stat -c '%a:%h' "$setup_runtime_entry")" = 600:1 ] || exit 71
     [ "$(stat -c '%s' "$setup_runtime_entry")" -le 65536 ] || exit 71;;

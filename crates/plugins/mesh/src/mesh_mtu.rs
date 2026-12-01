@@ -7,8 +7,6 @@
 
 #[cfg(target_os = "linux")]
 pub(crate) use infraternal_mesh_node::mesh_mtu::MIN_MESH_MTU;
-#[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
-pub(crate) use infraternal_mesh_node::mesh_mtu::for_relay_datagram;
 use infraternal_mesh_node::mesh_mtu::mtu_for_route;
 #[cfg(target_os = "macos")]
 pub(crate) use infraternal_mesh_node::mesh_mtu::parse_macos_interface_mtu;

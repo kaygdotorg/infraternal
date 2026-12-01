@@ -60,6 +60,15 @@ async fn pending_removal_allows_fresh_bootstrap_invitation() {
             )
             .await
             .unwrap();
+        let (verified, os): (bool, Option<String>) = sqlx::query_as(
+            "SELECT linux_at_enrollment,os FROM remote_host_bootstrap WHERE host_id=?",
+        )
+        .bind(host.as_bytes().as_slice())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(verified);
+        assert_eq!(os, None);
         assert_ne!(host, f.prior);
     }
     let retained: i64 =

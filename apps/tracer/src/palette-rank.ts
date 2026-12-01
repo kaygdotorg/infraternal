@@ -1,47 +1,63 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-/**
- * The command palette's one ranking rule (#442). The palette filters by substring and lists its groups in a fixed order, so a
- * page that is named by what the person typed could sit under a row that merely mentions the words (typing "infraternal
- * multiplexer" listed the Settings row "Offer To Switch", which explains the switch, before the page of that name).
- *
- * The rule: a row can carry a `title`, its own name when its label is a longer trail. When the title is, or starts with, the
- * query (case and a leading "the", "a" or "an" ignored), the group of that row is listed first. Every other order stays as it
- * was: groups keep their relative order, rows keep theirs inside a group, and a query that no title starts with changes
- * nothing. Moving the whole group, not the one row, keeps each group heading shown once.
- */
+/** The command palette's title ranking rule (#442): exact and prefix title matches lead, then other word matches. */
+import { paletteSearchDocument, paletteSearchMatches, paletteSearchMatchesExactly, paletteSearchWords } from "./palette-search";
 
 /** A palette row as far as ranking is concerned: the group it is listed under and, optionally, its own title. */
 export interface Rankable {
   group: string;
-  /** The row's own name when `label` is a longer trail ("Terminal › The Infraternal Multiplexer" has the title "The Infraternal Multiplexer"). */
+  /** The row's own name when `label` is a longer trail ("Console › The Infraternal Multiplexer" has the title "The Infraternal Multiplexer"). */
   title?: string | undefined;
 }
 
-/** A leading "the", "a" or "an" and the space after it, which a title match ignores. */
-const LEADING_ARTICLE = /^(?:the|a|an)\s+/;
+/** A leading article does not change the words a person uses to find a title. */
+const LEADING_ARTICLE = /^(?:the|a|an) /;
 
 /**
- * True when `title` equals `needle` or starts with it, ignoring case, surrounding spaces and a leading article of the title.
- * An empty or blank needle matches nothing.
+ * True when every query word appears in the title, in any order and with the palette's punctuation and typo rules.
  */
 export function titleMatches(title: string, needle: string): boolean {
-  const wanted = needle.trim().toLocaleLowerCase();
-  if (wanted === "") return false;
-  const full = title.trim().toLocaleLowerCase();
-  return full.startsWith(wanted) || full.replace(LEADING_ARTICLE, "").startsWith(wanted);
+  const words = paletteSearchWords(needle);
+  return words.length > 0 && paletteSearchMatches(paletteSearchDocument(title), words);
 }
 
 /**
- * The rows with the groups that have a title match for `needle` moved to the front; the same array when there is no such group
- * (so the common keystroke allocates nothing). Linear in the number of rows.
+ * Moves groups with an exact title match first, prefix matches second, and other word matches third. Rows in a group stay
+ * together, and every tie keeps its original order. With no title match, it returns the same array without copying it.
  */
 export function rankByTitle<T extends Rankable>(rows: T[], needle: string): T[] {
-  let lead: Set<string> | undefined;
+  const words = paletteSearchWords(needle);
+  if (!words.length) return rows;
+  let ranks: Map<string, number> | undefined;
   for (const row of rows) {
-    if (row.title !== undefined && titleMatches(row.title, needle)) (lead ??= new Set()).add(row.group);
+    if (row.title === undefined) continue;
+    const rank = titleRank(row.title, words);
+    if (rank === undefined) continue;
+    const groupRanks = ranks ??= new Map();
+    const current = groupRanks.get(row.group);
+    if (current === undefined || rank < current) groupRanks.set(row.group, rank);
   }
-  if (!lead) return rows;
-  const first: T[] = [], rest: T[] = [];
-  for (const row of rows) (lead.has(row.group) ? first : rest).push(row);
-  return [...first, ...rest];
+  if (!ranks) return rows;
+  const exact: T[] = [], prefix: T[] = [], wordsMatch: T[] = [], typo: T[] = [], rest: T[] = [];
+  for (const row of rows) {
+    const rank = ranks.get(row.group);
+    if (rank === 0) exact.push(row);
+    else if (rank === 1) prefix.push(row);
+    else if (rank === 2) wordsMatch.push(row);
+    else if (rank === 3) typo.push(row);
+    else rest.push(row);
+  }
+  return [...exact, ...prefix, ...wordsMatch, ...typo, ...rest];
+}
+
+/** Exact and prefix titles outrank unordered matches, which outrank a one-letter typo. */
+function titleRank(title: string, words: readonly string[]): number | undefined {
+  const document = paletteSearchDocument(title);
+  const phrase = words.join(" ");
+  const full = document.text;
+  const withoutArticle = full.replace(LEADING_ARTICLE, "");
+  if (full === phrase || withoutArticle === phrase) return 0;
+  if (full.startsWith(phrase) || withoutArticle.startsWith(phrase)) return 1;
+  if (paletteSearchMatchesExactly(document, words)) return 2;
+  if (paletteSearchMatches(document, words)) return 3;
+  return undefined;
 }

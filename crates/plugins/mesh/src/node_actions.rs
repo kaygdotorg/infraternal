@@ -642,6 +642,8 @@ impl AgentPlugin for MeshNodePlugin {
                         "addresses": node.config().map(|config| config.addresses),
                         "peer_count": node.config().map_or(0, |config| config.peers.len()),
                         "default_policy": node.config().map(|config| config.default_policy),
+                        "publish_assigned": owner_path.as_deref()
+                            .is_some_and(crate::node_state::publish_assigned),
                         "udp_port": node.listen_port(),
                         "dns": node.dns_state(),
                         "ipv6": !ipv4_only(node),
@@ -695,6 +697,19 @@ impl AgentPlugin for MeshNodePlugin {
                         reply["ipv4_only"] = json!(true);
                     }
                     reply
+                }
+                Request::PublishAssignment(assignment) => {
+                    let path = owner_path.as_deref().ok_or(PluginError::Rejected)?;
+                    // A storage failure is retryable. A peer that predates this action refuses it.
+                    let accepted = crate::node_state::set_publish_assignment(
+                        path,
+                        assignment.assigned,
+                    )
+                    .map_err(
+                        |error| tracing::warn!(%error, "mesh: could not save Publish assignment"),
+                    )
+                    .is_ok();
+                    json!({"accepted": accepted})
                 }
                 Request::Relays(list) => {
                     // The public part is saved first, so the node keeps its relays across a
@@ -1211,6 +1226,36 @@ mod tests {
 
         assert_eq!(status["public_key"], json!(vec![7; 32]));
         assert!(status.get("private_key").is_none());
+    }
+
+    /// Publish assignment uses its own action and survives a fresh node plugin instance.
+    #[test]
+    fn publish_node_assignment_is_persisted_for_status() {
+        let directory = crate::node_state::tests::Directory::new();
+        let mut plugin = MeshNodePlugin::new(&directory.0);
+        let assignment = "mesh.publish.assignment";
+        assert!(
+            plugin
+                .call(assignment, br#"{"assigned":true,"extra":true}"#)
+                .is_err()
+        );
+        let ack = plugin
+            .call(assignment, br#"{"assigned":true}"#)
+            .expect("assign Publish");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ack).unwrap()["accepted"],
+            true
+        );
+        drop(plugin);
+        let mut plugin = MeshNodePlugin::new(&directory.0);
+        let status = |plugin: &mut MeshNodePlugin| -> serde_json::Value {
+            serde_json::from_slice(&plugin.call("mesh.status", b"{}").unwrap()).unwrap()
+        };
+        assert_eq!(status(&mut plugin)["publish_assigned"], true);
+        plugin
+            .call(assignment, br#"{"assigned":false}"#)
+            .expect("clear Publish");
+        assert_eq!(status(&mut plugin)["publish_assigned"], false);
     }
 
     /// A rejected renewed relay leaf is reported so the coordinator retries it.

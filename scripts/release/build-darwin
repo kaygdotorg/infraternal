@@ -1,18 +1,7 @@
 #!/usr/bin/env bash
-# Builds the release-stamped macOS arm64 infraternal binary for a signed release bundle (#483).
-#
-# Run on the Mac build machine, from the repository's nix shell:
-#   nix develop -c scripts/release/build-darwin --channel {stable|edge} OUTPUT
-# OUTPUT must be an absolute path that does not exist yet. It receives:
-#   infraternal-aarch64-darwin  the default-feature `infraternal`, ad-hoc signed
-#   VERSION                     the stamped release version, one line
-#   BUILD-INFO                  toolchain, SDK, size and digest, for reproducibility notes
-# Copy OUTPUT to the Linux release builder, then run
-#   scripts/release/build --channel <same channel> --darwin OUTPUT
-# That build takes its release version from VERSION, so the Linux and macOS halves
-# carry one identity, and publication puts the Mac binary into the SHA256SUMS
-# that the release signer signs (D224). No new key is involved.
-#
+# Builds an ad-hoc macOS arm64 binary for development (#483).
+# For a public signed release use scripts/release/macos-signed instead.
+# Run from the repository's Nix shell. OUTPUT must be a new absolute path.
 # Why on the Mac and not cross-compiled: the CLI's native dependencies (SQLite,
 # OpenSSL, the VT library) compile through .cargo/apple-cc.sh, which needs the
 # Apple SDK and /usr/bin/clang. Linux has neither (#379).

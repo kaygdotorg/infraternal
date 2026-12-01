@@ -22,8 +22,10 @@ impl Fixture {
     }
 
     /// Session shims bind `base/sessions/sessions/<32 hex>.sock`, which is
-    /// longer than the shared fixture's `AF_UNIX` budget allows for, so these
-    /// tests take a private directory directly under /tmp.
+    /// longer than the shared fixture's `AF_UNIX` budget allows. Keep these
+    /// fixtures under `/tmp` even when a job sets a private `TMPDIR`: the
+    /// explicit-runtime test must still see `/tmp` as a shared ancestor so it
+    /// can prove that shared state is refused.
     fn short() -> Self {
         let socket_directory = SocketTempDir::in_root(
             "/tmp",
@@ -79,7 +81,12 @@ fn lifetime_precedes_bind_and_survives_until_last_description_closes() {
 #[test]
 fn explicit_state_refuses_a_shared_ancestor() {
     let fixture = Fixture::short();
-    assert!(prepare_explicit(&fixture.state()).is_err());
+    // Give the fixture its own shared ancestor even when TMPDIR is private.
+    fs::set_permissions(fixture.0.join("base"), fs::Permissions::from_mode(0o770)).unwrap();
+    assert_eq!(
+        prepare_explicit(&fixture.state()).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
 }
 
 /// A standalone startup has no bootstrap guard to publish.

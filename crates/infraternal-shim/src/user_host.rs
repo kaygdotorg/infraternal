@@ -1649,9 +1649,17 @@ mod tests {
         let before_screen = session.terminal.snapshot().unwrap();
         session.pty.master.write_all(b"continue\n").unwrap();
         let response_bytes = b"infraternal-ready\n".len();
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while crate::pty::available_output(&session.pty.master).unwrap() < response_bytes {
+        // Wait until the readiness shell exits so all echoed input and reply
+        // bytes are buffered before measuring `ready` and stepping once (#683).
+        // Checking only `available_output >= 18` can race the final bytes of
+        // `infraternal-ready\r\n` under CPU load and leave them arriving after
+        // `session.step()` has already drained the PTY.
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        while session.pty.child.try_wait().unwrap().is_none()
+            || crate::pty::available_output(&session.pty.master).unwrap() < response_bytes
+        {
             assert!(Instant::now() < deadline, "readiness shell did not answer");
+            // sleep: poll until the readiness shell exits and flushes its PTY output.
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let ready = crate::pty::available_output(&session.pty.master).unwrap();

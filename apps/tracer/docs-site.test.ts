@@ -77,6 +77,23 @@ test("every docs tree writes search.json, and every page of the site has the sea
   } finally { await rm(out, { recursive: true, force: true }); }
 });
 
+test("/install serves the shell entry point and keeps the browser installer", async () => {
+  const request = (path: string, accept: string) => ({
+    request: new Request(`https://infraternal.com${path}`, { headers: { accept } }),
+    next: () => new Response("Browser install page"),
+  });
+  const route = new URL("../website/functions/install.js", import.meta.url);
+  const { onRequestGet } = await import(route.href) as {
+    onRequestGet(context: ReturnType<typeof request>): Response;
+  };
+  const shell = onRequestGet(request("/install", "*/*"));
+  expect(shell.status).toBe(307);
+  expect(shell.headers.get("Location")).toBe("https://infraternal.com/install.sh");
+  expect(shell.headers.get("Vary")).toBe("Accept");
+  expect(onRequestGet(request("/install", "text/html")).headers.get("Location")).toBe("https://infraternal.com/install/");
+  expect(await onRequestGet(request("/install/", "text/html")).text()).toBe("Browser install page");
+});
+
 test("the install page resolves releases dynamically without hardcoded versions, placeholder links, or pushing edge", async () => {
   const out = await mkdtemp(join(tmpdir(), "site-"));
   try {
@@ -95,7 +112,7 @@ test("the install page resolves releases dynamically without hardcoded versions,
       expect(published).toContain("ssh-keygen -Y verify");
     }
     expect(JSON.parse(await readFile(join(site, "_routes.json"), "utf8"))).toEqual({
-      version: 1, include: ["/releases/*"], exclude: ["/releases/"],
+      version: 1, include: ["/releases/*", "/install"], exclude: ["/releases/"],
     });
     expect(html).toContain('href="/allowed_signers"');
     const publishedSigners = await readFile(join(site, "allowed_signers"), "utf8");

@@ -284,6 +284,7 @@ fn mesh_error_event(error: MeshApiError) -> Value {
         MeshApiError::NotFound => "not found",
         MeshApiError::Conflict => "conflict",
         MeshApiError::Reserved => "reserved for the server",
+        MeshApiError::PublishIneligible => "publish node ineligible",
         MeshApiError::Storage => "mesh unavailable",
     };
     json!({"type":"error","error":message})

@@ -1,6 +1,6 @@
 /**
  * Windows grow with the UI size (#283, owner 2026-11-01: "windows grow with the UI size"): the default width of a desktop window is
- * multiplied by the UI's factor (the 1.1 base and the slider together), a window the person widened keeps its proportion to the
+ * multiplied by the UI's factor (the 1.0 base and the slider together), a window the person widened keeps its proportion to the
  * default, the ceiling (99% of the canvas, #267) holds at every size, the camera keeps framing the active window, and at 150 %
  * on 1440 x 900 no window title is cut and no Settings row is clipped.
  *
@@ -11,12 +11,13 @@ import { expect, test, type Page } from "playwright/test";
 const COLS = '.cl[data-view="console"] .cl-col';
 /** The canvas area's width: a window's ceiling is 99% of it (window-sizes.ts `maxColumnWidth`). */
 const VIEWPORT = ".cl-viewport";
-/** The desktop's base factor (16 px x 1.1). */
-const BASE = 1.1;
+/** The desktop's base factor (16 px x 1). */
+const BASE = 1;
 
+/** Opens the mock scene at desktop size and may set a saved UI size before it starts. */
 async function open(page: Page, percent?: number): Promise<void> {
   await page.setViewportSize({ width: 1440, height: 900 });
-  if (percent !== undefined) await page.addInitScript((p) => localStorage.setItem("tracer.ui-size.v2", String(p)), percent);
+  if (percent !== undefined) await page.addInitScript((p) => localStorage.setItem("tracer.ui-size.v3", String(p)), percent);
   await page.goto("/?mock=1&proto=clusters&scene=1&theme=ink&bg=none");
   await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
   await page.waitForTimeout(1500);
@@ -46,9 +47,9 @@ const slider = (page: Page) => page.getByRole("slider", { name: "UI size" });
 
 test("a default window is as many times wider as the UI is bigger: 50, 100 and 150 %", async ({ page }) => {
   await open(page);
-  expect((await saved(page))[0]!, "the standard size: 1.1 times a third of the canvas, less the gaps").toBe(await expectedDefault(page, BASE));
+  expect((await saved(page))[0]!, "the standard size: one third of the canvas, less the gaps").toBe(await expectedDefault(page, BASE));
   for (const percent of [50, 150, 100]) {
-    await page.evaluate((p) => localStorage.setItem("tracer.ui-size.v2", String(p)), percent);
+    await page.evaluate((p) => localStorage.setItem("tracer.ui-size.v3", String(p)), percent);
     await page.reload();
     await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
     await page.waitForTimeout(1500);
@@ -216,7 +217,7 @@ test("window titles are cut at 150 % exactly where they are at the default and a
   // A session name yields before the host, and a long name is cut at the standard size too (the design: the title gives way before the
   // actions do). What the UI size must not change is which names are cut, so the window and its title grow by the same factor.
   const cutAt = async (percent: number): Promise<string[]> => {
-    await page.addInitScript((p) => localStorage.setItem("tracer.ui-size.v2", String(p)), percent);
+    await page.addInitScript((p) => localStorage.setItem("tracer.ui-size.v3", String(p)), percent);
     await open(page, percent);
     await enter(page);
     return page.evaluate(() => {

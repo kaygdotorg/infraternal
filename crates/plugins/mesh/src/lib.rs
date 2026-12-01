@@ -168,8 +168,12 @@ pub mod macos_node;
 /// Pure rules for macOS user mode: the helper's wire format, request checks, routing-table
 /// reading and launchd property lists (#146). Free of side effects, so its tests also run in
 /// the Linux gate.
-#[cfg(any(all(feature = "agent", target_os = "macos"), test))]
+#[cfg(all(feature = "agent", any(target_os = "macos", test)))]
 pub mod macos_user_mode;
+
+/// Bound relay host-route changes to the caller's own Mac mesh routes.
+#[cfg(all(feature = "agent", any(target_os = "macos", test)))]
+mod macos_relay_routes;
 
 /// Raises and watches macOS Local Network access for the user-mode infraternal agent (#576).
 /// Interface selection is pure code, so its tests also run in the Linux gate.
@@ -178,7 +182,7 @@ pub mod macos_local_network;
 
 /// Which subnet routes a Mac client puts on its mesh utun, and why it leaves one out (D197 M3,
 /// #580). Pure rules shared by root and user mode, so its tests also run in the Linux gate.
-#[cfg(any(all(feature = "agent", target_os = "macos"), test))]
+#[cfg(all(feature = "agent", any(target_os = "macos", test)))]
 pub mod macos_subnet_routes;
 
 /// The on-demand root helper for macOS user mode and the agent's client for it (#146).
@@ -204,6 +208,9 @@ mod macos_utun_holder;
 #[cfg(feature = "server")]
 pub mod settings;
 
+/// Operator actions for coordinator-owned publish node assignments (#640).
+#[cfg(feature = "server")]
+pub mod publish_node_api;
 /// Administrator actions for subnet routes: list, approve, revoke (D197 M3).
 #[cfg(feature = "server")]
 pub mod route_api;

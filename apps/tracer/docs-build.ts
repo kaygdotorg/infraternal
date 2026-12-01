@@ -38,6 +38,7 @@
 import { cp, mkdir, readdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { checkReferences, referencesInPage, referencesInTree } from "./docs-anchors";
+import { docsThemeCss } from "../../packages/ui/src/docs-theme";
 import { citations, factsOf, readingAids, sourcesOf, type Facts } from "./docs-extras";
 import { figures, type FigureManifest, type FigureOptions } from "./docs-figure";
 import { searchPageOf } from "./docs-search-index";
@@ -352,6 +353,7 @@ export async function buildDocs(out: string, source: string = USER_DOCS_DIR, sca
   await mkdir(tree, { recursive: true });
   await Promise.all([
     cp(resolve(import.meta.dirname, "docs.css"), resolve(out, "docs.css")),
+    writeFile(resolve(out, "docs-theme.css"), docsThemeCss()),
     // The frame around the pages: top bar, footer, side column, and the landing and install layouts.
     cp(resolve(import.meta.dirname, "site.css"), resolve(out, "site.css")),
     // The structure shared with the canvas reader: summary, table of contents, footer.

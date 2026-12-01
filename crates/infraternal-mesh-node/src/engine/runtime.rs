@@ -178,6 +178,23 @@ pub trait HostNet: Send + Sync + Sized + 'static {
         None
     }
 
+    /// Keep the shared interface at its direct-path MTU while applying a per-peer relay limit.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    fn keep_interface_mtu_on_relay() -> bool {
+        false
+    }
+
+    /// Sync host-route overrides owned by a platform helper. Local PMTU feedback stays active
+    /// even if the helper cannot apply a metric.
+    #[cfg(feature = "relay")]
+    fn sync_relay_host_routes<'a>(
+        _utun: &'a Self::Tunnel,
+        _limits: &'a BTreeMap<IpAddr, u16>,
+    ) -> impl Future<Output = ()> + Send + 'a {
+        std::future::ready(())
+    }
+
     /// Bind a DNS listener for the snapshot's local resolver address.
     #[cfg(feature = "mesh-dns")]
     /// # Errors
@@ -415,6 +432,14 @@ pub enum WorkerCommand {
         endpoint: SocketAddr,
         /// Result of updating the endpoint and spawning the handshake.
         reply: sync::SyncSender<io::Result<()>>,
+    },
+    /// Check the current direct endpoints after the physical network changes.
+    #[cfg(feature = "relay")]
+    RecheckDirect {
+        /// The peer to check, using its current endpoint.
+        key: PublicKey,
+        /// Whether a new authenticated handshake completed in time.
+        answered: tokio::sync::oneshot::Sender<bool>,
     },
     /// Remove any relay endpoint override and restore `key` from the accepted configuration.
     #[cfg(feature = "relay")]
@@ -814,6 +839,21 @@ impl Worker {
         Some((probes.clone(), taken))
     }
 
+    /// Ask the worker to send a fresh handshake to the peer's current direct endpoint.
+    /// # Errors
+    /// Reports a stopped worker.
+    #[cfg(feature = "relay")]
+    pub fn recheck_direct(
+        &self,
+        key: PublicKey,
+    ) -> io::Result<tokio::sync::oneshot::Receiver<bool>> {
+        let (answered, result) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(WorkerCommand::RecheckDirect { key, answered })
+            .map_err(|_| io::ErrorKind::NotConnected)?;
+        Ok(result)
+    }
+
     /// Return a relay callback that points `key` at `endpoint` and initiates a handshake.
     #[cfg(feature = "relay")]
     #[must_use]
@@ -1037,6 +1077,8 @@ impl<H: HostNet> RuntimeState<H> {
                 H::filter(self.utun.as_ref().ok_or(io::ErrorKind::NotConnected)?)
                     .publish_policy(policy);
                 self.config = Some(config);
+                #[cfg(feature = "relay")]
+                self.publish_relay_mtus().await;
                 return Ok(RuntimeInfo {
                     interface,
                     port: self.port,
@@ -1073,19 +1115,30 @@ impl<H: HostNet> RuntimeState<H> {
         }
         let utun = self.utun.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         let interface = H::tunnel_name(utun).to_owned();
-        let staging = self.interface_mtu.max(budgets.interface_mtu);
+        let previous_mtu = self.interface_mtu;
+        let staging = previous_mtu.max(budgets.interface_mtu);
         let changed = route_mtus_to_refresh(
             &self.routes,
             &self.routes,
             &self.route_mtus,
             &budgets.route_mtus,
         );
+        if changed.is_empty() && budgets.interface_mtu == previous_mtu {
+            // A prefix-routed platform has no host routes in this list. It can still
+            // publish a relay limit to the packet adapters while its helper is down.
+            self.route_mtus = budgets.route_mtus;
+            return Ok(());
+        }
         // The watcher accepts both budgets throughout the host update. Outbound packets are
         // still bounded by the kernel's interface and route MTUs until each utility completes.
-        H::set_packet_mtu(utun, staging);
+        if staging != previous_mtu {
+            H::set_packet_mtu(utun, staging);
+        }
         let host_utun = utun.clone();
         let budgets = tokio::task::spawn_blocking(move || {
-            H::set_interface_mtu(&host_utun, staging)?;
+            if staging != previous_mtu {
+                H::set_interface_mtu(&host_utun, staging)?;
+            }
             for address in changed {
                 let mtu = budgets
                     .route_mtus
@@ -1094,12 +1147,16 @@ impl<H: HostNet> RuntimeState<H> {
                     .unwrap_or(crate::mesh_mtu::FALLBACK_MESH_MTU);
                 H::route(&interface, address, "change", Some(mtu))?;
             }
-            H::set_interface_mtu(&host_utun, budgets.interface_mtu)?;
+            if budgets.interface_mtu != staging {
+                H::set_interface_mtu(&host_utun, budgets.interface_mtu)?;
+            }
             Ok::<_, io::Error>(budgets)
         })
         .await
         .map_err(|_| io::Error::other("Mesh MTU update worker could not finish."))??;
-        H::set_packet_mtu(utun, budgets.interface_mtu);
+        if budgets.interface_mtu != staging {
+            H::set_packet_mtu(utun, budgets.interface_mtu);
+        }
         self.route_mtus = budgets.route_mtus;
         self.interface_mtu = budgets.interface_mtu;
         Ok(())
@@ -1309,6 +1366,8 @@ impl<H: HostNet> RuntimeState<H> {
         #[cfg(not(feature = "relay"))]
         let readdressed = walks::readdressed(old_config.as_ref(), &config);
         self.config = Some(config);
+        #[cfg(feature = "relay")]
+        self.publish_relay_mtus().await;
         self.rehandshake_all(readdressed);
         Ok(RuntimeInfo {
             interface,
@@ -1367,8 +1426,32 @@ impl<H: HostNet> RuntimeState<H> {
         );
         PathBudgets {
             route_mtus,
-            interface_mtu,
+            interface_mtu: if H::keep_interface_mtu_on_relay() {
+                base.interface_mtu
+            } else {
+                interface_mtu
+            },
         }
+    }
+
+    /// Give host packets the unrounded address-family limit of their current relay leg.
+    /// The OS route retains IPv6's 1280-byte floor, which can exceed that leg's real limit.
+    #[cfg(feature = "relay")]
+    async fn publish_relay_mtus(&mut self) {
+        let Some(utun) = self.utun.as_ref() else {
+            return;
+        };
+        let mut limits = BTreeMap::new();
+        if let Some(config) = self.config.as_ref() {
+            for policy in installed_peers(config) {
+                let key = crate::candidate_walks::active_peer_key(&policy.peer);
+                if let Some(&mtu) = self.relay_mtus.get(&key) {
+                    limits.extend(policy.peer.routed_addresses().map(|address| (address, mtu)));
+                }
+            }
+        }
+        H::filter(utun).set_relay_mtus(limits.clone());
+        H::sync_relay_host_routes(utun, &limits).await;
     }
 
     /// Preserve a completed session on `endpoint`, or clear an incomplete direct handshake so
@@ -1393,9 +1476,10 @@ impl<H: HostNet> RuntimeState<H> {
             .get(&key)
             .is_some_and(|counters| counters.handshake_secs != 0);
         if has_session {
-            self.set_endpoint(key, endpoint).await?;
+            self.set_endpoint(key, endpoint, true).await?;
         } else {
-            let mut peers = peer_for_policy(&policy, H::side_socket())?;
+            // The endpoint-less responder will learn the main-port-only relay shim.
+            let mut peers = peer_for_policy(&policy, false)?;
             if let Some(active) = peers
                 .iter_mut()
                 .find(|peer| peer.public_key.as_bytes() == &key.0)
@@ -1421,7 +1505,7 @@ impl<H: HostNet> RuntimeState<H> {
     /// Reports a stopped device, unknown peer, or rejected endpoint update.
     #[cfg(feature = "relay")]
     async fn force_handshake(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
-        self.set_endpoint(key, endpoint).await?;
+        self.set_endpoint(key, endpoint, true).await?;
         self.walks.abandon(key);
         self.relayed.insert(key, endpoint);
         self.initiate(key)
@@ -1442,6 +1526,26 @@ impl<H: HostNet> RuntimeState<H> {
         Ok(())
     }
 
+    /// Prove the current direct endpoint, even when a young session would suppress a
+    /// regular handshake. The old session can still carry packets while this runs.
+    #[cfg(feature = "relay")]
+    fn recheck_direct(&mut self, key: PublicKey, answered: tokio::sync::oneshot::Sender<bool>) {
+        let Some(device) = &self.device else { return };
+        if self.relayed.contains_key(&key) {
+            return;
+        }
+        let device = Arc::clone(device);
+        let key = X25519PublicKey::from(key.0);
+        self.handshakes.spawn(async move {
+            let result = tokio::time::timeout(
+                crate::candidate_walks::HANDSHAKE_WAIT,
+                device.rehandshake(&key),
+            )
+            .await;
+            let _ = answered.send(matches!(result, Ok(Ok(()))));
+        });
+    }
+
     /// Remove the relay endpoint override and restore `key` from the accepted configuration.
     /// Never re-inserts a peer that has since lost network access.
     /// # Errors
@@ -1450,7 +1554,7 @@ impl<H: HostNet> RuntimeState<H> {
     async fn restore_peer(&mut self, key: PublicKey) -> io::Result<()> {
         self.walks.abandon(key);
         self.relayed.remove(&key);
-        let cleared_mtu = self.relay_mtus.remove(&key).is_some();
+        let cleared_mtu = self.relay_mtus.contains_key(&key);
         let peers = self
             .config
             .as_ref()
@@ -1472,9 +1576,8 @@ impl<H: HostNet> RuntimeState<H> {
                 .await
                 .map_err(|_| io::Error::other("WireGuard relay peer could not be restored."))?;
         }
-        if cleared_mtu && let Some(config) = self.config.as_ref() {
-            let effective = self.effective_budgets(config, &self.base_budgets);
-            self.refresh_unchanged_mesh_mtus(effective).await?;
+        if cleared_mtu {
+            self.set_relay_route_mtu(key, None).await?;
         }
         Ok(())
     }
@@ -1521,6 +1624,7 @@ impl<H: HostNet> RuntimeState<H> {
             }
             return Err(error);
         }
+        self.publish_relay_mtus().await;
         Ok(())
     }
 }
@@ -1695,6 +1799,8 @@ pub async fn run_worker<H: HostNet>(
                         let _ = reply.send(result);
                     }
                     #[cfg(feature = "relay")]
+                    WorkerCommand::RecheckDirect { key, answered } => state.recheck_direct(key, answered),
+                    #[cfg(feature = "relay")]
                     WorkerCommand::RestorePeer { key, reply } => {
                         let result = state.restore_peer(key).await;
                         let _ = reply.send(result);
@@ -1796,8 +1902,10 @@ mod relay_tests {
             rules::TrafficPolicy,
         },
     };
+    #[cfg(feature = "mesh-dns")]
+    use std::net::Ipv6Addr;
     use std::{
-        net::{Ipv4Addr, Ipv6Addr},
+        net::Ipv4Addr,
         os::{fd::OwnedFd, unix::net::UnixDatagram},
         sync::atomic::{AtomicBool, Ordering},
     };
@@ -1813,6 +1921,8 @@ mod relay_tests {
         _peer: Arc<OwnedFd>,
         mtu: Arc<watch::Sender<u16>>,
         filter: Arc<PacketFilter>,
+        /// Simulate the unprivileged adapter's root helper being offline.
+        helper_offline: Arc<AtomicBool>,
     }
 
     /// Mock `HostNet` for testing `RuntimeState` relay bookkeeping without OS utun/route calls.
@@ -1840,6 +1950,7 @@ mod relay_tests {
                 _peer: Arc::new(OwnedFd::from(b)),
                 mtu: Arc::new(mtu),
                 filter,
+                helper_offline: Arc::new(AtomicBool::new(false)),
             })
         }
 
@@ -1885,7 +1996,7 @@ mod relay_tests {
         }
 
         fn side_socket() -> bool {
-            false
+            true
         }
 
         fn route_addresses(config: &Config) -> BTreeSet<IpAddr> {
@@ -1932,8 +2043,15 @@ mod relay_tests {
             std::future::ready(Ok(()))
         }
 
-        fn set_interface_mtu(_utun: &Self::Tunnel, _mtu: u16) -> io::Result<()> {
-            Ok(())
+        fn set_interface_mtu(utun: &Self::Tunnel, _mtu: u16) -> io::Result<()> {
+            if utun.helper_offline.load(Ordering::Relaxed) {
+                Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "root helper unavailable",
+                ))
+            } else {
+                Ok(())
+            }
         }
 
         fn route(
@@ -2046,7 +2164,7 @@ mod relay_tests {
         .unwrap();
         let admission = Arc::clone(&factory.admission);
         let udp = factory.send.clone();
-        let peers = peers_for_config(&config, false).unwrap();
+        let peers = peers_for_config(&config, TestHost::side_socket()).unwrap();
         let keys = installed_keys(&peers);
         admission.write().await.install(keys, &peers);
         let (tx, rx) = TestHost::packet_pair(&utun).expect("packet pair");
@@ -2054,7 +2172,7 @@ mod relay_tests {
             .with_udp(factory)
             .with_private_key(secret)
             .with_listen_port(port)
-            .with_side_socket(false)
+            .with_side_socket(TestHost::side_socket())
             .with_ip_pair(tx, rx)
             .with_peers(peers)
             .build()
@@ -2087,6 +2205,171 @@ mod relay_tests {
             #[cfg(feature = "mesh-dns")]
             dns_integration: (),
         }
+    }
+
+    /// Make a valid IPv4 UDP frame for the fixture utun. The sizes exercise both send lanes.
+    fn relay_test_frame(size: u16) -> Vec<u8> {
+        let mut frame = vec![0; usize::from(size) + 4];
+        frame[..4].copy_from_slice(&2_u32.to_be_bytes());
+        let packet = &mut frame[4..];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&size.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[10, 254, 0, 1]);
+        packet[16..20].copy_from_slice(&[10, 254, 0, 2]);
+        packet[20..22].copy_from_slice(&40_000_u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&8_000_u16.to_be_bytes());
+        packet[24..26].copy_from_slice(&(size - 20).to_be_bytes());
+        frame
+    }
+
+    /// The connected relay shim takes only the main port. A small packet after bulk must
+    /// reach it immediately, even for a peer that negotiated the side socket on direct paths.
+    #[tokio::test]
+    async fn relay_shim_receives_each_bulk_and_reply_pair_in_order() {
+        use gotatun::{
+            noise::{Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter},
+            packet::Packet,
+        };
+        use std::time::Duration;
+        use tokio::net::{UdpSocket, UnixDatagram as AsyncUnixDatagram};
+
+        let peer_key = key(7);
+        let peer = Peer {
+            key: peer_key,
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 2),
+                ipv6: "fd01::2".parse().unwrap(),
+            },
+            endpoint: None,
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: true,
+        };
+        let mut state = start_runtime(test_config(peer, 1, Some("epoch-1"))).await;
+        let shim = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        shim.connect((Ipv4Addr::LOCALHOST, state.port))
+            .await
+            .unwrap();
+        state
+            .prepare_handshake(peer_key, shim.local_addr().unwrap())
+            .await
+            .unwrap();
+        let secret = StaticSecret::from([7; 32]);
+        let public = X25519PublicKey::from(&secret);
+        let mut remote = Tunn::new(
+            secret,
+            X25519PublicKey::from(&StaticSecret::from([99; 32])),
+            None,
+            None,
+            IndexTable::from_os_rng(),
+            Arc::new(RateLimiter::new(&public, 100)),
+        );
+        let init = remote
+            .format_handshake_initiation(false)
+            .unwrap()
+            .into_bytes();
+        shim.send(init.as_ref()).await.unwrap();
+        let mut received = [0; 1500];
+        let size = tokio::time::timeout(Duration::from_secs(2), shim.recv(&mut received))
+            .await
+            .expect("the connected shim receives the handshake")
+            .unwrap();
+        let response = Packet::from_bytes(bytes::BytesMut::from(&received[..size]))
+            .try_into_wg()
+            .unwrap();
+        let TunnResult::WriteToNetwork(finish) = remote.handle_incoming_packet(response) else {
+            panic!("the fixture must complete its WireGuard session");
+        };
+        shim.send(Packet::from(finish).into_bytes().as_ref())
+            .await
+            .unwrap();
+
+        let tunnel = state.utun.as_ref().unwrap();
+        let input =
+            AsyncUnixDatagram::from_std(UnixDatagram::from(tunnel._peer.try_clone().unwrap()))
+                .unwrap();
+        let bulk = relay_test_frame(304);
+        let reply = relay_test_frame(80);
+        for pair in 0..1_000 {
+            input.send(&bulk).await.unwrap();
+            let size = tokio::time::timeout(Duration::from_secs(1), shim.recv(&mut received))
+                .await
+                .expect("the large packet reaches the relay shim")
+                .unwrap();
+            assert_eq!(size, 336, "pair {pair} arrives with the large packet first");
+            let first = u64::from_le_bytes(received[8..16].try_into().unwrap());
+            // sleep: Exercise the original one-millisecond gap between the header and body.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            input.send(&reply).await.unwrap();
+            let size = tokio::time::timeout(Duration::from_secs(1), shim.recv(&mut received))
+                .await
+                .expect("the small packet reaches the same shim without a retransmit")
+                .unwrap();
+            assert_eq!(
+                size, 112,
+                "pair {pair} arrives with the small packet second"
+            );
+            let second = u64::from_le_bytes(received[8..16].try_into().unwrap());
+            assert_eq!(
+                second,
+                first + 1,
+                "the relay receives both counters in order"
+            );
+        }
+        state.restore_peer(peer_key).await.unwrap();
+        let restored = state
+            .device
+            .as_ref()
+            .unwrap()
+            .read(async |reader| reader.peers().await)
+            .await;
+        assert_eq!(
+            restored[0].peer.side_port,
+            Some(true),
+            "restoring the direct peer restores its negotiated side socket"
+        );
+        state.stop().await.unwrap();
+    }
+
+    /// A passive direct peer has no endpoint yet, but a fresh snapshot must retain its
+    /// negotiated side socket. Only the relay handshake callbacks suppress that setting.
+    #[tokio::test]
+    async fn passive_direct_peer_keeps_its_negotiated_side_socket() {
+        let peer = Peer {
+            key: key(8),
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 2),
+                ipv6: "fd01::2".parse().unwrap(),
+            },
+            endpoint: None,
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: true,
+        };
+        let mut state = start_runtime(test_config(peer.clone(), 1, Some("epoch-1"))).await;
+        let mut changed = peer;
+        changed.ipv4_only = true;
+        let next = test_config(changed, 2, Some("epoch-1"));
+        let budgets = TestHost::probe_paths(Some(&next));
+        let before = state.engine_addresses(&next).await;
+        state.apply(next, budgets, &before).await.unwrap();
+
+        assert!(state.relayed.is_empty());
+        let peers = state
+            .device
+            .as_ref()
+            .unwrap()
+            .read(async |reader| reader.peers().await)
+            .await;
+        assert_eq!(peers[0].peer.endpoint, None);
+        assert_eq!(peers[0].peer.side_port, Some(true));
+        state.stop().await.unwrap();
     }
 
     /// Key overlap (`previous_active == true`) routes relay operations to `active_peer_key`
@@ -2235,6 +2518,47 @@ mod relay_tests {
             "failed MTU update must roll back self.relay_mtus"
         );
 
+        let _ = state.stop().await;
+    }
+
+    /// User mode needs local PMTU feedback even when its route helper cannot be reached.
+    #[tokio::test]
+    async fn relay_pmtu_works_without_the_macos_route_helper() {
+        let peer_key = key(8);
+        let peer = Peer {
+            key: peer_key,
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 8),
+                ipv6: "fd01::8".parse().unwrap(),
+            },
+            endpoint: None,
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let mut state = start_runtime(test_config(peer, 1, None)).await;
+        // User mode uses a mesh prefix route and the same interface MTU across the switch.
+        state.routes.clear();
+        state.base_budgets.interface_mtu = 1280;
+        state.interface_mtu = 1280;
+        state
+            .utun
+            .as_ref()
+            .unwrap()
+            .helper_offline
+            .store(true, Ordering::Relaxed);
+        state
+            .set_relay_route_mtu(peer_key, Some(1104))
+            .await
+            .expect("a route-only change must not need to set the interface MTU");
+        let mut outgoing = [0_u8; 1260];
+        outgoing[0] = 0x45;
+        outgoing[16..20].copy_from_slice(&[10, 254, 0, 8]);
+        let filter = TestHost::filter(state.utun.as_ref().unwrap());
+        assert_eq!(filter.oversized_relay_packet(&outgoing), Some(1104));
+        assert_eq!(state.interface_mtu, 1280);
         let _ = state.stop().await;
     }
 }

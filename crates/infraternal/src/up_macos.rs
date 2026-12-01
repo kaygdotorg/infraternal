@@ -498,7 +498,8 @@ impl Install {
 }
 
 /// Check that the code at `path` has a valid, strict signature that meets
-/// `requirement` (code requirement language), through `codesign`.
+/// `requirement` (code requirement language), through `codesign`. Every build has it, so
+/// that a caller holding a requirement always checks it.
 pub(super) fn verify_signature(path: &Path, requirement: &str) -> io::Result<()> {
     run_tool(
         "/usr/bin/codesign",
@@ -576,7 +577,7 @@ fn run_tool(program: &str, arguments: &[&std::ffi::OsStr]) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "{program} failed while installing app windows"
+            "{program} failed while installing"
         )))
     }
 }

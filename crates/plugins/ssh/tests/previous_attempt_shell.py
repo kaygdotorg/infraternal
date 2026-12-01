@@ -1963,7 +1963,9 @@ manager=kill_manager
         cache = Path(f'{self.base}.bootstrap-cache/payload')
         live.unlink()
         os.link(cache, live)
-        for name in ('mesh-public.json', 'mesh-routes.json', 'mesh-interface.json', 'mesh-key-rotation.bin', 'mesh-engine.json', 'mesh-private-key'):
+        for name in ('mesh-public.json', 'mesh-routes.json', 'mesh-interface.json',
+                     'mesh-key-rotation.bin', 'mesh-engine.json', 'mesh-private-key',
+                     'mesh-publish.assigned', 'mesh-relays.json', 'mesh-authority.json'):
             state = self.base / 'sessions' / name
             state.write_text('{}\n')
             state.chmod(0o600)

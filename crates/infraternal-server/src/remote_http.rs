@@ -25,7 +25,128 @@ use std::{
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-pub use infraternal_plugin_remote::enrollment::{JoinInvitation, JoinRequest, JoinResponse};
+pub use infraternal_plugin_remote::enrollment::{
+    JOIN_REASON_HEADER, JoinInvitation, JoinRefusalReason, JoinRequest, JoinResponse,
+};
+
+/// Rate-limits `warn` logs for unauthenticated `POST /remote/join` refusals so an
+/// unauthenticated flood cannot spam `journald` (#669 P1-1).
+///
+/// Allows up to [`PRE_AUTH_WARN_BURST`] `warn` entries per [`PRE_AUTH_WARN_WINDOW`];
+/// excess pre-auth refusals log at `debug`, and the next emitted `warn` after a
+/// window reset reports how many lines were suppressed.
+struct PreAuthWarnLimiter {
+    state: std::sync::Mutex<PreAuthWarnWindow>,
+}
+
+/// Window state for [`PreAuthWarnLimiter`].
+struct PreAuthWarnWindow {
+    window_start: std::time::Instant,
+    emitted: u32,
+    suppressed: u64,
+}
+
+/// Maximum unauthenticated pre-auth `warn` lines emitted per window.
+const PRE_AUTH_WARN_BURST: u32 = 5;
+/// Length of one pre-auth `warn` rate-limit window.
+const PRE_AUTH_WARN_WINDOW: Duration = Duration::from_secs(60);
+
+impl PreAuthWarnLimiter {
+    /// Create a fresh limiter with an empty burst budget.
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(PreAuthWarnWindow {
+                window_start: std::time::Instant::now(),
+                emitted: 0,
+                suppressed: 0,
+            }),
+        }
+    }
+
+    /// Log a pre-auth join refusal at `warn` within the burst budget, or at `debug` once capped.
+    fn log(&self, host: Option<Uuid>, reason: JoinRefusalReason, check: &'static str) {
+        let now = std::time::Instant::now();
+        let (emit_warn, suppressed) = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if now.duration_since(guard.window_start) >= PRE_AUTH_WARN_WINDOW {
+                let suppressed = guard.suppressed;
+                guard.window_start = now;
+                guard.emitted = 1;
+                guard.suppressed = 0;
+                (true, suppressed)
+            } else if guard.emitted < PRE_AUTH_WARN_BURST {
+                guard.emitted += 1;
+                (true, 0)
+            } else {
+                guard.suppressed = guard.suppressed.saturating_add(1);
+                (false, 0)
+            }
+        };
+        if emit_warn {
+            if let Some(host_id) = host {
+                tracing::warn!(
+                    event = "remote_join_refused",
+                    host_id = %host_id,
+                    reason = reason.as_str(),
+                    check,
+                    suppressed,
+                    "Machine join refused"
+                );
+            } else {
+                tracing::warn!(
+                    event = "remote_join_refused",
+                    reason = reason.as_str(),
+                    check,
+                    suppressed,
+                    "Machine join refused"
+                );
+            }
+        } else if let Some(host_id) = host {
+            tracing::debug!(
+                event = "remote_join_refused",
+                host_id = %host_id,
+                reason = reason.as_str(),
+                check,
+                "Machine join refused (pre-auth rate limited)"
+            );
+        } else {
+            tracing::debug!(
+                event = "remote_join_refused",
+                reason = reason.as_str(),
+                check,
+                "Machine join refused (pre-auth rate limited)"
+            );
+        }
+    }
+}
+
+/// Build a status-only join refusal response carrying the stable [`JOIN_REASON_HEADER`] (#669).
+fn refused_join_response(status: StatusCode, reason: JoinRefusalReason) -> Response {
+    (status, [(JOIN_REASON_HEADER, reason.as_str())]).into_response()
+}
+
+/// Log a post-auth machine join refusal at `warn` level with a stable reason code and failing check (#669).
+fn log_join_refusal(host: Option<Uuid>, reason: JoinRefusalReason, check: &'static str) {
+    if let Some(host_id) = host {
+        tracing::warn!(
+            event = "remote_join_refused",
+            host_id = %host_id,
+            reason = reason.as_str(),
+            check,
+            "Machine join refused"
+        );
+    } else {
+        tracing::warn!(
+            event = "remote_join_refused",
+            reason = reason.as_str(),
+            check,
+            "Machine join refused"
+        );
+    }
+}
 
 /// Server-owned public transport metadata, independent of the signer lock.
 #[derive(Clone)]
@@ -47,6 +168,7 @@ pub struct EnrollmentService {
     pub endpoint: EnrollmentEndpoint,
 }
 
+/// Shared state for the remote enrollment and revocation HTTP router.
 #[derive(Clone)]
 struct Api {
     auth: Auth,
@@ -57,6 +179,7 @@ struct Api {
     admission: Arc<Semaphore>,
     owner_admission: Arc<Semaphore>,
     sources: Arc<crate::remote_admission::SourceSlots>,
+    pre_auth_warn: Arc<PreAuthWarnLimiter>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +196,7 @@ pub(crate) struct InvitationRequest {
 #[derive(Clone)]
 pub(crate) struct InvitationIssuer(Api);
 impl InvitationIssuer {
+    /// Construct an issuer sharing the server's auth store, enrollment ledger, and CA source.
     pub(crate) fn new(
         auth: Auth,
         pool: SqlitePool,
@@ -88,6 +212,7 @@ impl InvitationIssuer {
             admission: Arc::new(Semaphore::new(8)),
             owner_admission: Arc::new(Semaphore::new(8)),
             sources: Arc::new(crate::remote_admission::SourceSlots::new(2)),
+            pre_auth_warn: Arc::new(PreAuthWarnLimiter::new()),
         })
     }
     /// The setup address is committed with its new host record and invitation.
@@ -160,7 +285,7 @@ impl InvitationIssuer {
         poll_token: &str,
         approval: ApprovedMachineJoin,
         now: i64,
-    ) -> Result<JoinInvitation, StatusCode> {
+    ) -> Result<JoinInvitation, (StatusCode, JoinRefusalReason)> {
         issue_approved_machine_join(self.0.clone(), poll_token, approval, now).await
     }
     /// The invitation of a root upgrade's successor (D376, #399): a rootful,
@@ -258,11 +383,24 @@ pub(crate) fn unavailable_router() -> Router {
     async fn unavailable() -> StatusCode {
         StatusCode::SERVICE_UNAVAILABLE
     }
+    async fn join_unavailable(State(limiter): State<Arc<PreAuthWarnLimiter>>) -> Response {
+        limiter.log(
+            None,
+            JoinRefusalReason::RemoteUnavailable,
+            "remote_trust_unconfigured",
+        );
+        refused_join_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            JoinRefusalReason::RemoteUnavailable,
+        )
+    }
+    let limiter = Arc::new(PreAuthWarnLimiter::new());
     Router::new()
         .route("/remote/invitations", post(unavailable))
-        .route("/remote/join", post(unavailable))
+        .route("/remote/join", post(join_unavailable))
         .route("/remote/revocations", post(unavailable))
         .route(local_retirement::PATH, post(unavailable))
+        .with_state(limiter)
 }
 
 /// Runtime supplies the same event scope used by its admitted host transports.
@@ -282,6 +420,7 @@ pub(crate) fn router_with_store(
         admission: Arc::new(Semaphore::new(8)),
         owner_admission: Arc::new(Semaphore::new(8)),
         sources: Arc::new(crate::remote_admission::SourceSlots::new(2)),
+        pre_auth_warn: Arc::new(PreAuthWarnLimiter::new()),
     };
     Router::new()
         .route("/remote/invitations", post(invite))
@@ -331,13 +470,27 @@ async fn retire_local(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Bound the total time a remote enrollment HTTP request may occupy a slot.
 async fn admission(State(api): State<Api>, request: Request, next: Next) -> Response {
+    let is_join = request.uri().path() == "/remote/join";
+    let pre_auth_warn = Arc::clone(&api.pre_auth_warn);
     tokio::time::timeout(Duration::from_secs(5), admit_request(api, request, next))
         .await
-        .unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
+        .unwrap_or_else(|_| {
+            if is_join {
+                pre_auth_warn.log(None, JoinRefusalReason::RequestTimeout, "admission_timeout");
+                refused_join_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    JoinRefusalReason::RequestTimeout,
+                )
+            } else {
+                StatusCode::REQUEST_TIMEOUT.into_response()
+            }
+        })
 }
 /// Reserve a bounded request slot and authorize owner routes before reading their bodies.
 async fn admit_request(api: Api, request: Request, next: Next) -> Response {
+    let is_join = request.uri().path() == "/remote/join";
     let owner = !matches!(
         request.uri().path(),
         "/remote/join" | local_retirement::PATH
@@ -381,6 +534,14 @@ async fn admit_request(api: Api, request: Request, next: Next) -> Response {
             })
             .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         let Some(permit) = api.sources.reserve(address) else {
+            if is_join {
+                api.pre_auth_warn
+                    .log(None, JoinRefusalReason::RateLimited, "source_slot_limit");
+                return refused_join_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    JoinRefusalReason::RateLimited,
+                );
+            }
             return StatusCode::TOO_MANY_REQUESTS.into_response();
         };
         Some(permit)
@@ -391,12 +552,31 @@ async fn admit_request(api: Api, request: Request, next: Next) -> Response {
         &api.admission
     };
     let Ok(_permit) = semaphore.try_acquire() else {
+        if is_join {
+            api.pre_auth_warn
+                .log(None, JoinRefusalReason::RateLimited, "admission_semaphore");
+            return refused_join_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                JoinRefusalReason::RateLimited,
+            );
+        }
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     // Includes body extraction: a slow upload cannot hold a signer slot indefinitely.
     tokio::time::timeout(Duration::from_secs(5), next.run(request))
         .await
-        .unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
+        .unwrap_or_else(|_| {
+            if is_join {
+                api.pre_auth_warn
+                    .log(None, JoinRefusalReason::RequestTimeout, "handler_timeout");
+                refused_join_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    JoinRefusalReason::RequestTimeout,
+                )
+            } else {
+                StatusCode::REQUEST_TIMEOUT.into_response()
+            }
+        })
 }
 
 fn now() -> Result<i64, StatusCode> {
@@ -551,8 +731,10 @@ async fn issue_invitation(
         if occupied {
             return Err(StatusCode::CONFLICT);
         }
+        // Only the SSH bootstrap entry points pass a destination. Their
+        // preflight has already verified the host runs Linux.
         sqlx::query(
-            "INSERT INTO remote_host_bootstrap(host_id,address,trust_lookup) VALUES(?,?,?)",
+            "INSERT INTO remote_host_bootstrap(host_id,address,trust_lookup,linux_at_enrollment) VALUES(?,?,?,1)",
         )
         .bind(request.host_id.as_bytes().as_slice())
         .bind(address)
@@ -606,8 +788,13 @@ async fn issue_approved_machine_join(
     poll_token: &str,
     approval: ApprovedMachineJoin,
     now: i64,
-) -> Result<JoinInvitation, StatusCode> {
+) -> Result<JoinInvitation, (StatusCode, JoinRefusalReason)> {
     let request = approval.request;
+    let host_id = request.host_id;
+    let refuse = |status: StatusCode, reason: JoinRefusalReason, check: &'static str| {
+        log_join_refusal(Some(host_id), reason, check);
+        (status, reason)
+    };
     // `execution_uid` is `None` for a device, which the host row stores as NULL
     // (migration 20261125055624). The request was validated before approval, so
     // a mode and uid that disagree here are refused again, not trusted.
@@ -615,17 +802,35 @@ async fn issue_approved_machine_join(
         ("system", Some(0)) => (Mode::Rootful, Some(0)),
         ("user", Some(uid)) if uid != 0 => (Mode::Rootless, Some(uid)),
         ("device", None) => (Mode::Device, None),
-        _ => return Err(StatusCode::FORBIDDEN),
+        _ => {
+            return Err(refuse(
+                StatusCode::FORBIDDEN,
+                JoinRefusalReason::InvalidModeUid,
+                "approval_mode_uid",
+            ));
+        }
     };
-    let expected_key_digest = request.key_digest().map_err(|_| StatusCode::FORBIDDEN)?;
-    let invitation_secret = request
-        .receipt_token(poll_token)
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let mut transaction = api
-        .pool
-        .begin()
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let expected_key_digest = request.key_digest().map_err(|_| {
+        refuse(
+            StatusCode::FORBIDDEN,
+            JoinRefusalReason::InvalidKeyDigest,
+            "approval_key_digest",
+        )
+    })?;
+    let invitation_secret = request.receipt_token(poll_token).map_err(|_| {
+        refuse(
+            StatusCode::UNAUTHORIZED,
+            JoinRefusalReason::InvalidReceiptToken,
+            "approval_receipt_token",
+        )
+    })?;
+    let mut transaction = api.pool.begin().await.map_err(|_| {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            JoinRefusalReason::StorageUnavailable,
+            "sqlite_begin",
+        )
+    })?;
     // A device approval can create only its requested owner-bound host row;
     // the SELECT below refuses a row that existed before this approval.
     sqlx::query(
@@ -647,7 +852,13 @@ async fn issue_approved_machine_join(
     .bind(now)
     .execute(&mut *transaction)
     .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    .map_err(|_| {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            JoinRefusalReason::StorageUnavailable,
+            "remote_hosts_insert",
+        )
+    })?;
     // The host id is chosen by the requester, so `ON CONFLICT DO NOTHING` can
     // land on a host that already exists. Accept only the row this approval
     // made (device-approved, created at the approval's own issue time), which
@@ -664,9 +875,19 @@ async fn issue_approved_machine_join(
     .bind(approval.issued_at)
     .fetch_optional(&mut *transaction)
     .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    .map_err(|_| {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            JoinRefusalReason::StorageUnavailable,
+            "remote_hosts_select",
+        )
+    })?;
     if stored_uid != Some(execution_uid.map(i64::from)) {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            JoinRefusalReason::HostConflictOrSessionExpired,
+            "remote_hosts_insert_verify",
+        ));
     }
     let token = api
         .store
@@ -687,8 +908,16 @@ async fn issue_approved_machine_join(
         )
         .await
         .map_err(|error| match error {
-            crate::enrollment::EnrollmentError::Denied => StatusCode::FORBIDDEN,
-            crate::enrollment::EnrollmentError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+            crate::enrollment::EnrollmentError::Denied => refuse(
+                StatusCode::FORBIDDEN,
+                JoinRefusalReason::ReceiptDenied,
+                "issue_approved_receipt",
+            ),
+            crate::enrollment::EnrollmentError::Storage(_) => refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                JoinRefusalReason::StorageUnavailable,
+                "issue_approved_receipt_storage",
+            ),
         })?;
     let invitation = JoinInvitation {
         host_id: request.host_id,
@@ -702,7 +931,13 @@ async fn issue_approved_machine_join(
                 .public_issuer()
                 .map(|issuer| issuer.to_der())
                 .transpose()
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                .map_err(|_| {
+                    refuse(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        JoinRefusalReason::IssuerUnavailable,
+                        "ca_public_issuer_der",
+                    )
+                })?
                 .unwrap_or(api.endpoint.ca_der),
         ),
         https_system_roots: api.source.uses_system_https(),
@@ -711,7 +946,13 @@ async fn issue_approved_machine_join(
             .https_certificate()
             .map(|leaf| leaf.to_der().map(|der| B64.encode(der)))
             .transpose()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+            .map_err(|_| {
+                refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    JoinRefusalReason::IssuerUnavailable,
+                    "ca_https_certificate_der",
+                )
+            })?,
         // The same direct QUIC listener an Add-host invitation names. It
         // travels only to the poll-token holder over this pinned HTTPS reply,
         // inside the invitation already bound to the approved host and key,
@@ -720,10 +961,13 @@ async fn issue_approved_machine_join(
         endpoint: Some(api.endpoint.endpoint),
         server_name: api.endpoint.server_name,
     };
-    transaction
-        .commit()
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    transaction.commit().await.map_err(|_| {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            JoinRefusalReason::StorageUnavailable,
+            "sqlite_commit",
+        )
+    })?;
     Ok(invitation)
 }
 
@@ -773,49 +1017,117 @@ pub(crate) fn check_join_request_sample(data: &[u8]) {
 /// `POST /remote/join`: a host redeems its invitation (or a root upgrade's
 /// successor its promotion token) with a CSR, and gets its signed
 /// certificate and the uid it is bound to.
-async fn join(
-    State(api): State<Api>,
-    Json(request): Json<JoinRequest>,
-) -> Result<Json<JoinResponse>, StatusCode> {
-    let der = canonical_csr(&request.csr_der).ok_or(StatusCode::BAD_REQUEST)?;
+async fn join(State(api): State<Api>, Json(request): Json<JoinRequest>) -> Response {
+    let Some(der) = canonical_csr(&request.csr_der) else {
+        api.pre_auth_warn.log(
+            Some(request.host_id),
+            JoinRefusalReason::InvalidCsrEncoding,
+            "canonical_csr",
+        );
+        return refused_join_response(
+            StatusCode::BAD_REQUEST,
+            JoinRefusalReason::InvalidCsrEncoding,
+        );
+    };
+    let Ok(current_now) = now() else {
+        log_join_refusal(
+            Some(request.host_id),
+            JoinRefusalReason::ServerClockError,
+            "system_time",
+        );
+        return refused_join_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            JoinRefusalReason::ServerClockError,
+        );
+    };
     let store = api.store;
-    let certificate = RemoteEnrollment::new(api.source, store.clone())
-        .join(request.host_id, request.mode, &request.token, &der, now()?)
+    let certificate = match RemoteEnrollment::new(api.source, store.clone())
+        .join(
+            request.host_id,
+            request.mode,
+            &request.token,
+            &der,
+            current_now,
+        )
         .await
-        .map_err(|_| StatusCode::FORBIDDEN)?;
+    {
+        Ok(certificate) => certificate,
+        Err(error) => {
+            let reason = error
+                .reason()
+                .unwrap_or(JoinRefusalReason::InvitationInvalid);
+            if reason == JoinRefusalReason::InvitationInvalid {
+                let check = if request.mode == Mode::Rootful {
+                    "preflight_invitation_or_promotion"
+                } else {
+                    "preflight_invitation"
+                };
+                api.pre_auth_warn.log(Some(request.host_id), reason, check);
+            }
+            return refused_join_response(StatusCode::FORBIDDEN, reason);
+        }
+    };
+    let Ok(admit_now) = now() else {
+        log_join_refusal(
+            Some(request.host_id),
+            JoinRefusalReason::ServerClockError,
+            "post_commit_system_time",
+        );
+        return refused_join_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            JoinRefusalReason::ServerClockError,
+        );
+    };
     // A root upgrade's successor (D376) is not the host yet, so ordinary
     // admission refuses its certificate by design (J415 R1); it answers as
     // uid 0 through its own check instead.
     // A device has no uid: it answers 0 on the wire, which clients ignore for
     // that mode. It is admitted by its own check, never by the host guard.
     let execution_uid = if request.mode == Mode::Device {
-        store
-            .admit_device(&certificate.record.fingerprint, now()?)
+        if store
+            .admit_device(&certificate.record.fingerprint, admit_now)
             .await
-            .map(|_| 0)
-            .map_err(|_| {
-                tracing::debug!(event = "remote_join_refused", host_id = %request.host_id,
-                    reason = "post_commit_admission", "Machine join refused");
-                StatusCode::FORBIDDEN
-            })?
-    } else {
-        match store.admit(&certificate.record.fingerprint, now()?).await {
-            Ok(identity) => identity.execution_uid,
-            Err(_) => store
-                .admit_successor(&certificate.record.fingerprint, now()?)
-                .await
-                .map(|_| 0)
-                .map_err(|_| {
-                    tracing::debug!(event = "remote_join_refused", host_id = %request.host_id,
-                        reason = "post_commit_admission", "Machine join refused");
-                    StatusCode::FORBIDDEN
-                })?,
+            .is_ok()
+        {
+            0
+        } else {
+            log_join_refusal(
+                Some(request.host_id),
+                JoinRefusalReason::PostCommitAdmission,
+                "admit_device",
+            );
+            return refused_join_response(
+                StatusCode::FORBIDDEN,
+                JoinRefusalReason::PostCommitAdmission,
+            );
         }
+    } else if let Ok(identity) = store
+        .admit(&certificate.record.fingerprint, admit_now)
+        .await
+    {
+        identity.execution_uid
+    } else if store
+        .admit_successor(&certificate.record.fingerprint, admit_now)
+        .await
+        .is_ok()
+    {
+        0
+    } else {
+        log_join_refusal(
+            Some(request.host_id),
+            JoinRefusalReason::PostCommitAdmission,
+            "admit_host_or_successor",
+        );
+        return refused_join_response(
+            StatusCode::FORBIDDEN,
+            JoinRefusalReason::PostCommitAdmission,
+        );
     };
-    Ok(Json(JoinResponse {
+    Json(JoinResponse {
         certificate_der: B64.encode(certificate.der),
         execution_uid,
-    }))
+    })
+    .into_response()
 }
 
 #[cfg(test)]

@@ -310,6 +310,27 @@ test("the machine's local-input pause shows for as long as it lasts, then contro
   await expect(page.locator(".aw-pillmark")).toHaveAttribute("data-tip", "Controlled from infraternal", { timeout: 10_000 });
 });
 
+/** The picker and the window name the pane as this Mac shows it, on a desktop and on a phone (J1412, #580). */
+for (const size of [{ width: 1440, height: 900 }, { width: 393, height: 852 }]) {
+  test(`permission words name the capture app and this Mac's pane at ${size.width}`, async ({ page }) => {
+    test.setTimeout(120_000);
+    await page.setViewportSize(size);
+    await openCanvas(page, "&appwin=1", { accessibility: false });
+    await requireFixtureH264(page);
+    await plus(page).click();
+    const note = page.locator(".aw-perm");
+    await expect(note).toContainText("Privacy & Security, Device Control and Data Access, and turn on InfraternalCaptureHelper.");
+    await note.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: test.info().outputPath(`permission-picker-${size.width}.png`) });
+    await page.keyboard.press("Escape");
+    await config(page, { screenRecording: false, accessibility: true });
+    await plus(page).click();
+    await page.getByRole("option", { name: /Notebook, Today/ }).click();
+    await expect(appWindow(page).locator(".aw-card")).toContainText("Screen & System Audio Recording, and turn on InfraternalCaptureHelper.");
+    await page.screenshot({ path: test.info().outputPath(`permission-card-${size.width}.png`) });
+  });
+}
+
 /** After a console-user change the card says who changed, not that the still-open app was closed (#146). */
 test("a console user change ends the window with its own words, and the app is still open", async ({ page }) => {
   test.setTimeout(120_000);
@@ -352,7 +373,7 @@ test("every state is honest: closed, permission missing, connecting, reconnectin
   await config(page, { screenRecording: false });
   await plus(page).click();
   await page.getByRole("option", { name: /Notebook, Today/ }).click();
-  await expect(appWindow(page).locator(".aw-card")).toContainText("System Settings, Privacy & Security, Screen Recording");
+  await expect(appWindow(page).locator(".aw-card")).toContainText("System Settings, Privacy & Security, Screen & System Audio Recording, and turn on InfraternalCaptureHelper.");
   await config(page, { screenRecording: true });
   await appWindow(page).locator(".aw-action").click();
   await expect(appWindow(page).locator(".aw-stage")).toHaveAttribute("data-picture", "live", { timeout: 20_000 });

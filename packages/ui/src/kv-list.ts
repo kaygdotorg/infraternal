@@ -1,7 +1,7 @@
 /**
  * Key/value list: the one way infraternal shows facts (machine details, connection,
- * session, version). Keys sit left and can shrink before values; values stay right-aligned and wrap only at spaces or path
- * separators. A value is never cut off with an ellipsis (docs/design/TASTE.md §4).
+ * session, version). A value that fits beside its key sits at the right edge. A value that needs more room starts on its
+ * own line at the left edge and wraps only at spaces or separators (docs/design/TASTE.md §4).
  *
  * What a press does (owner, 2026-11-01: "the default action should be contextual; if there's no contextual action, copy it"):
  * - a value with a `press` does that action, and only that: a state you can change from its own row ("Updates")
@@ -18,7 +18,7 @@
  * Rows may carry a `group`: consecutive rows with the same group sit under one quiet title (the machine tab's
  * System, Resources and Access). A list with no groups is the flat list it always was.
  *
- * Meters (memory, disk) are a thin bar under the value; they span the value column.
+ * Meters (memory, disk) are a thin bar across the row under the value.
  *
  * `set` again with the same rows (same groups, keys and layout, only new values) patches in place: a list that
  * refreshes every second while its popover is open keeps its hover and its copy confirmation, and a value that changes
@@ -30,12 +30,15 @@
 import { copyTextInPlace } from "./copy-feedback";
 import { ICONS } from "./icons";
 
+/** One fact in a shared list, with optional copy text, action, or detail panel. */
 export interface KeyValueRow {
   key: string;
   value: string;
   meter?: number; // 0..100
   /** Copied instead of `value` when the value is an abbreviation (a short commit id). */
   copy?: string;
+  /** Keeps both ends of a separator-free identifier visible when it is wider than the row. */
+  middleEllipsis?: boolean;
   /** A technical subtitle under the key, for a plainly named row ("Connection delay": "Round-trip time to the server"). */
   hint?: string;
   /** A short title for the group this row starts or continues. Rows with the same consecutive group share one titled section. */
@@ -179,21 +182,32 @@ export function createKeyValueList(label: string): KeyValueList {
       mark = undefined;
     }
     run.toggleAttribute("data-short", [...row.value].length <= SHORT_VALUE_LIMIT);
-    // Keep each word together. Spaces and the explicit opportunities after path separators are the only places where the
-    // browser can wrap a value. This also keeps dots and hyphens inside names such as hostnames and versions.
+    // A URL can break between host labels as well as between path segments. Dots in other values, such as versions,
+    // stay with the surrounding word.
+    const isUrl = row.value.includes("://");
+    const breakAfter = isUrl ? /(?<=[/\\.])/u : /(?<=[/\\])/u;
+    const separator = isUrl ? /[/\\.]$/u : /[/\\]$/u;
     const content: Node[] = mark ? [mark] : [];
-    for (const part of row.value.split(/(\s+)/u)) {
+    run.toggleAttribute("data-middle-ellipsis", Boolean(row.middleEllipsis));
+    if (row.middleEllipsis) {
+      const characters = [...row.value], middle = Math.ceil(characters.length / 2);
+      for (const part of [characters.slice(0, middle), characters.slice(middle)]) {
+        const half = document.createElement("span");
+        half.textContent = part.join("");
+        content.push(half);
+      }
+    } else for (const part of row.value.split(/(\s+)/u)) {
       if (!part) continue;
       if (/^\s+$/u.test(part)) {
         content.push(document.createTextNode(part));
         continue;
       }
-      for (const segment of part.split(/(?<=[/\\])/u)) {
+      for (const segment of part.split(breakAfter)) {
         const token = document.createElement("span");
         token.className = "ui-kv-token";
         token.textContent = segment;
         content.push(token);
-        if (/[/\\]$/u.test(segment)) content.push(document.createElement("wbr"));
+        if (separator.test(segment)) content.push(document.createElement("wbr"));
       }
     }
     run.replaceChildren(...content);
@@ -255,7 +269,7 @@ export function createKeyValueList(label: string): KeyValueList {
   /** What decides the structure: rows that differ only in value, mark, press and meter level patch in place. */
   const shapeOf = (rows: KeyValueRow[]): string => rows.map((r) => `${r.group ?? ""}\u0001${r.key}\u0001${r.hint ?? ""}\u0001${r.meter === undefined ? "-" : "m"}${r.wide ? "w" : ""}${r.wide && r.press ? "p" : ""}${r.panel ? "n" : ""}`).join("\u0002");
   let shape: string | undefined;
-  const sameFace = (a: KeyValueRow, b: KeyValueRow): boolean => a.value === b.value && a.mark === b.mark && a.press?.tip === b.press?.tip && Boolean(a.press) === Boolean(b.press);
+  const sameFace = (a: KeyValueRow, b: KeyValueRow): boolean => a.value === b.value && a.middleEllipsis === b.middleEllipsis && a.mark === b.mark && a.press?.tip === b.press?.tip && Boolean(a.press) === Boolean(b.press);
 
   const patch = (rows: KeyValueRow[]): void => {
     rows.forEach((row, i) => {

@@ -13,21 +13,24 @@ ee = []
 engine = ["dep:bytes", "dep:foldhash", "dep:gotatun", "dep:nix", "dep:tokio", "dep:ipnetwork", "dep:tracing"]
 # Carries the same optional DNS fields as the mesh plugin.
 mesh-dns = ["dep:hickory-proto"]
-# Preserve the subsecond handshake counter used by relayed paths.
-relay = []
+# Build relay paths and preserve the subsecond handshake counter they use.
+relay = ["engine", "dep:infraternal-plugin-relay", "dep:tracing", "dep:socket2", "infraternal-mesh/relay", "infraternal-plugin-relay/client-runtime"]
 # Expose the node fixtures needed by the platform plugin's tests.
-test-support = []
+test-support = ["infraternal-plugin-relay?/test-support"]
 
 [dependencies]
 infraternal-mesh = { version = "0.1.0", path = "../infraternal-mesh" }
 infraternal-plugin-api.workspace = true
+infraternal-plugin-relay = { version = "0.1.0", path = "../plugins/relay", optional = true }
 bytes = { workspace = true, optional = true }
 foldhash = { version = "0.2", optional = true }
 hickory-proto = { workspace = true, optional = true }
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2 = { version = "0.6", optional = true }
 zeroize.workspace = true
+tracing = { workspace = true, optional = true }
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time", "net", "macros"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -36,11 +39,18 @@ gotatun = { workspace = true, optional = true }
 [target.'cfg(target_vendor = "apple")'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["fs", "user"], optional = true }
 ipnetwork = { version = "0.21.1", optional = true }
-tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 nix = { version = "0.32", default-features = false, features = ["time"] }
-tokio = { version = "1", default-features = false, features = ["macros", "net", "test-util"] }
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread", "test-util"] }
 
-[lints]
-workspace = true
+# Keep the descriptor boundary scoped to relay_socket (client-core-split.md).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+too_many_lines = "allow"
+too_many_arguments = "allow"
+unwrap_used = "deny"
+expect_used = "deny"

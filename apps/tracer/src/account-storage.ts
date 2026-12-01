@@ -20,7 +20,7 @@ const HINTS = "tracer.hints.";
 export const LEGACY_OWNER_KEY = "tracer.look.legacy-owner";
 /** Device-wide appearance keys of earlier releases; they move into the account look and are removed once the server confirms it. */
 export const LEGACY_APPEARANCE_KEYS = [
-  "tracer.look", "tracer.theme", "tracer.font", "tracer.ui-size.v2", "tracer.ui-size",
+  "tracer.look", "tracer.theme", "tracer.font", "tracer.ui-size.v3", "tracer.ui-size.v2", "tracer.ui-size",
   "tracer.window-size.phone", "tracer.window-size.desktop", "tracer.extended-info", "tracer.card", "tracer.windows", "tracer.background", "tracer.ui-font",
 ] as const;
 

@@ -106,6 +106,189 @@ fn legacy_shard(peer: NodeId) -> usize {
     usize::try_from(hasher.finish() & 63).expect("legacy shard index")
 }
 
+/// A 1232-byte echo gets local feedback on a narrow relay and goes through on direct.
+#[cfg(all(unix, feature = "relay"))]
+#[tokio::test]
+async fn packet_flow_reports_relay_mtu_then_restores_the_direct_budget() {
+    use crate::engine::packet_flow::PacketFlow;
+    use gotatun::{packet::PacketBufPool, tun::IpRecv};
+    use std::sync::Arc;
+
+    let filter = Arc::new(
+        PacketFilter::new(
+            &config(TrafficPolicy::All, TrafficPolicy::All),
+            MeshProxyIngress::default(),
+        )
+        .expect("packet policy"),
+    );
+    let (flow, _tx, mut rx) = PacketFlow::pair(1280, Arc::clone(&filter));
+    let mut pool = PacketBufPool::new(4);
+    let small = icmp4(LOCAL4, PEER4, 8, 1);
+    let mut large = icmp4(LOCAL4, PEER4, 8, 2);
+    large.resize(1260, 0);
+    large[2..4].copy_from_slice(&1260_u16.to_be_bytes());
+    large[6] = 0x40;
+
+    filter.set_relay_mtus(BTreeMap::from([(IpAddr::V4(PEER4), 1104)]));
+    flow.submit_batch(vec![large.clone(), small.clone()])
+        .await
+        .expect("submit relay packets");
+    let sent: Vec<_> = tokio::time::timeout(Duration::from_secs(1), rx.recv(&mut pool))
+        .await
+        .expect("small packet arrives")
+        .expect("read platform packet")
+        .collect();
+    assert_eq!(sent.len(), 1);
+    let sent = sent
+        .into_iter()
+        .next()
+        .expect("one small packet")
+        .into_bytes();
+    assert_eq!(sent.as_ref(), small.as_slice());
+    let mut feedback = Vec::new();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), flow.receive(&mut feedback))
+            .await
+            .expect("feedback returns to the platform"),
+        1
+    );
+    assert_eq!(&feedback[0].as_ref()[20..22], &[3, 4]);
+    assert_eq!(&feedback[0].as_ref()[26..28], &1104_u16.to_be_bytes());
+
+    filter.set_relay_mtus(BTreeMap::new());
+    flow.submit_batch(vec![large.clone()])
+        .await
+        .expect("submit direct packet");
+    let sent: Vec<_> = tokio::time::timeout(Duration::from_secs(1), rx.recv(&mut pool))
+        .await
+        .expect("large packet arrives")
+        .expect("read platform packet")
+        .collect();
+    assert_eq!(sent.len(), 1);
+    let sent = sent
+        .into_iter()
+        .next()
+        .expect("one large packet")
+        .into_bytes();
+    assert_eq!(sent.as_ref(), large.as_slice());
+}
+
+/// A feedback flood is rate-limited and cannot take the peer receive queue's slots.
+#[cfg(all(unix, feature = "relay"))]
+#[tokio::test]
+async fn relay_pmtu_flood_leaves_room_for_peer_packets() {
+    use crate::engine::packet_flow::PacketFlow;
+    use gotatun::{
+        packet::{Packet, PacketBufPool},
+        tun::{IpRecv, IpSend},
+    };
+    use std::sync::Arc;
+
+    let filter = Arc::new(
+        PacketFilter::new(
+            &config(TrafficPolicy::All, TrafficPolicy::All),
+            MeshProxyIngress::default(),
+        )
+        .expect("packet policy"),
+    );
+    filter.set_relay_mtus(BTreeMap::from([(IpAddr::V4(PEER4), 1104)]));
+    let (flow, mut tx, mut rx) = PacketFlow::pair(1280, filter);
+    let mut pool = PacketBufPool::new(4);
+    let mut large = icmp4(LOCAL4, PEER4, 8, 1);
+    large.resize(1260, 0);
+    large[2..4].copy_from_slice(&1260_u16.to_be_bytes());
+    large[6] = 0x40;
+    let mut flood = vec![large; 80];
+    flood.push(icmp4(LOCAL4, PEER4, 8, 2));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let (submitted, outbound) = tokio::join!(flow.submit_batch(flood), rx.recv(&mut pool));
+        submitted.expect("submit all packets");
+        assert_eq!(outbound.expect("read the small outbound packet").count(), 1);
+    })
+    .await
+    .expect("drain the outbound queue");
+
+    let incoming = udp4(PEER4, LOCAL4, 5000, 5001);
+    tx.send(
+        Packet::from_bytes(incoming.as_slice().into())
+            .try_into_ip()
+            .expect("peer packet has a valid IP header"),
+    )
+    .await
+    .expect("deliver peer packet");
+    let mut received = Vec::new();
+    let count = flow.receive(&mut received).await;
+    assert_eq!(count, 1, "feedback must leave peer receive slots available");
+    assert_eq!(
+        received[0].as_ref(),
+        incoming.as_slice(),
+        "peer traffic goes first"
+    );
+    received.clear();
+    assert_eq!(
+        flow.receive(&mut received).await,
+        1,
+        "immediate burst gets one local error"
+    );
+    assert_eq!(&received[0].as_ref()[20..22], &[3, 4]);
+}
+
+/// Local PMTU feedback is never a reply to another error or a non-first fragment.
+#[cfg(all(unix, feature = "relay"))]
+#[test]
+fn local_pmtu_quotes_refuse_errors_and_nonfirst_fragments() {
+    let original = udp4_payload(LOCAL4, PEER4, 5000, 5001);
+    assert!(super::pmtu_quote(&original).is_some());
+    let later = ipv4_fragment(&original, 17, 16, 8, false);
+    assert!(super::parse_packet(&later).is_some());
+    assert!(super::pmtu_quote(&later).is_none());
+
+    let mut error = icmp4(PEER4, LOCAL4, 3, 0);
+    error.truncate(28);
+    error.extend_from_slice(&original[..28]);
+    let length = u16::try_from(error.len()).expect("test ICMP packet fits");
+    error[2..4].copy_from_slice(&length.to_be_bytes());
+    assert!(super::parse_packet(&error).is_some());
+    assert!(super::pmtu_quote(&error).is_none());
+}
+
+/// Only a destination on the narrow relay gets the even smaller route budget.
+#[cfg(all(unix, feature = "relay"))]
+#[tokio::test]
+async fn two_peers_keep_independent_direct_and_relay_packet_sizes() {
+    use crate::engine::packet_flow::PacketFlow;
+    use gotatun::{packet::PacketBufPool, tun::IpRecv};
+    use std::sync::Arc;
+
+    let mut policy = config(TrafficPolicy::All, TrafficPolicy::All);
+    let mut direct = policy.peers[&NodeId(2)].clone();
+    direct.peer.key = PublicKey([3; 32]);
+    direct.peer.addresses.ipv4 = OTHER_PEER4;
+    direct.peer.addresses.ipv6 = "fd01::3".parse().expect("fixture IPv6");
+    policy.peers.insert(NodeId(3), direct);
+    let filter =
+        Arc::new(PacketFilter::new(&policy, MeshProxyIngress::default()).expect("packet policy"));
+    filter.set_relay_mtus(BTreeMap::from([(IpAddr::V4(PEER4), 1104)]));
+    let (flow, _tx, mut rx) = PacketFlow::pair(1280, filter);
+    let mut relay = icmp4(LOCAL4, PEER4, 8, 1);
+    relay.resize(1260, 0);
+    relay[2..4].copy_from_slice(&1260_u16.to_be_bytes());
+    let mut direct = relay.clone();
+    direct[16..20].copy_from_slice(&OTHER_PEER4.octets());
+    flow.submit_batch(vec![relay, direct.clone()])
+        .await
+        .expect("submit both");
+    let mut pool = PacketBufPool::new(4);
+    let sent = tokio::time::timeout(Duration::from_secs(1), rx.recv(&mut pool))
+        .await
+        .expect("direct payload arrives")
+        .expect("read outbound packet")
+        .next()
+        .expect("one direct packet")
+        .into_bytes();
+    assert_eq!(sent.as_ref(), direct.as_slice());
+}
+
 /// Build a minimal IPv4 TCP packet with a valid TCP checksum.
 fn tcp4(
     source: Ipv4Addr,

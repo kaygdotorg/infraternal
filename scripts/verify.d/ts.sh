@@ -6,6 +6,12 @@ ts_verify_units() {
     (cd -- "$repo_dir/apps/tracer" && bun install --frozen-lockfile && bun test src)
 }
 
+# Run the shared UI unit suite as its own row in both the iterate and fast gates.
+ui_verify_units() {
+    local repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+    (cd -- "$repo_dir/packages/ui" && bun test src)
+}
+
 ts_verify_fast() {
     local protocol_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../packages/protocol" && pwd)"
     local repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -14,6 +20,9 @@ ts_verify_fast() {
         printf 'required TypeScript test tool is missing: bun\n' >&2
         return 1
     fi
+
+    printf '\n==> Shared UI unit tests\n'
+    ui_verify_units || return $?
 
     printf '\n==> Compiler metadata generator checks\n'
     (cd -- "$repo_dir" && bun test scripts/release/build-metadata.test.ts) || return $?

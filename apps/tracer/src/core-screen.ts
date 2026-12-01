@@ -1,5 +1,6 @@
 /** Mounts the authenticated terminal shell, theme controls, host tree, and mobile key tray. */
 import { rankByTitle } from "./palette-rank";
+import { paletteSearchDocument, paletteSearchMatches, paletteSearchWords, type PaletteSearchDocument } from "./palette-search";
 import { bindInputToolbar } from "../../../packages/ui/src/input-toolbar";
 import { branchedMenu, type BranchSection, type BranchedMenu, type BranchedOptions } from "../../../packages/ui/src/branched";
 import { applyTheme, DEFAULT_CARD, DEFAULT_WINDOW, LEVEL_NAMES, terminalTheme, THEMES, type Theme } from "../../../packages/ui/src/themes";
@@ -135,7 +136,7 @@ export interface CoreScreen {
    * `themed` (`act("bg:themed")`), which shows the canvas backdrop like `mesh` does but never runs the mesh painter, because the
    * theme draws its own gradient in plain CSS.
    */
-  setBackdrop(image: string): void;
+  setBackdrop(image: string, terminalPalette?: Theme): void;
   /** Renders a shared panel after its action-only code has loaded; the returned function stops its listeners and DOM. */
   settingsPanels: { render(id: SettingsPanelId, container: HTMLElement): () => void };
   /** The row that shows now. */
@@ -185,7 +186,7 @@ const SVG = {
 
 /** The markup of the core screen: top bar with the capsule and pills, sidebar, palette with its scrim, key tray and terminal stage. */
 const SCREEN = `
-  <section class="terminal-screen" id="terminal-screen" aria-label="Terminal">
+  <section class="terminal-screen" id="terminal-screen" aria-label="Console">
     <div class="backdrop" aria-hidden="true"></div>
     <div class="panes" id="panes">
       <section class="ui-window pane-card" aria-label="Current terminal pane">
@@ -458,6 +459,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   // theme mesh. The dots sit on all three. `themed` (D322, #323) is a Theme's own background: it looks like mesh to the stylesheets, but the image is
   // CSS written by `setBackdrop`, so the mesh painter (WebGL) never runs for it.
   const validBackground = (v: string | null): v is "none" | "soft" | "mesh" | "themed" => v === "none" || v === "soft" || v === "mesh" || v === "themed";
+  let backdropPalette: Theme | undefined;
   let background: string = validBackground(params.get("bg")) ? params.get("bg")! : !options.accountId && validBackground(readLocal("tracer.background")) ? readLocal("tracer.background")! : "none";
   /** The terminal paints no background of its own where a window shows the canvas through it (and over the mesh). */
   const translucentTerminal = (): boolean => background === "mesh" || background === "themed" || windowLevel > 1;
@@ -470,6 +472,19 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   let terminalFocusTarget: HTMLElement | null = null;
   let resizeTimer = 0;
   let keyboardOpen = false;
+  /** The glass palette and terminal opacity in force at the time a terminal paints. */
+  const currentTerminalTheme = (): ITheme => terminalTheme(background === "themed" && backdropPalette ? backdropPalette : THEMES[currentThemeId]!, translucentTerminal());
+  let pendingTerminalTheme = false;
+  /** Coalesces the look and backdrop updates before repainting retained terminal rows. */
+  const repaintTerminals = (): void => {
+    if (pendingTerminalTheme) return;
+    pendingTerminalTheme = true;
+    window.setTimeout(() => {
+      pendingTerminalTheme = false;
+      const colors = currentTerminalTheme();
+      for (const client of clients) client.setTheme(colors);
+    }, 0);
+  };
   let meshKey = "";
   let backdropModule: Promise<typeof import("../../../packages/ui/src/backdrop")> | undefined;
 
@@ -518,8 +533,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     // The terminal's own recolour (every retained row is redrawn) is the heaviest part of a theme
     // switch. It runs in its own task, right after the tokens above, so the interface answers at once
     // and no single task is long (work stays under the 50 ms long-task line at 4x CPU).
-    const terminal = terminalTheme(active, translucentTerminal());
-    window.setTimeout(() => { for (const c of clients) c.setTheme(terminal); }, 0);
+    repaintTerminals();
     if (background === "mesh") return paintMesh();
     // `themed`: the theme owns the image (`setBackdrop`); only the mesh painter's memory is let go, its sheet is left alone.
     if (background === "themed") { meshKey = ""; void backdropModule?.then((renderer) => renderer.releaseBackdrop()); return Promise.resolve(); }
@@ -596,7 +610,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   // lookup tables are rebuilt each time the palette opens; typing only filters them.
   const providers = new Set<() => PaletteEntry[]>();
   const entries: PaletteEntry[] = [];
-  const paletteSearchText = new Map<PaletteEntry, string>();
+  const paletteSearchText = new Map<PaletteEntry, PaletteSearchDocument>();
   const paletteOptionIds = new Map<PaletteEntry, string>();
   const paletteGroupIds = new Map<string, string>();
   // The fixed rows are built, indexed and given their DOM rows once; only the rows a provider computes from
@@ -605,7 +619,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   const indexEntry = (entry: PaletteEntry, index: number): void => {
     // A row without a title throws in preview builds; in production the repaired title is what is searched and shown.
     const { label } = titled(entry, STRICT_ROWS);
-    paletteSearchText.set(entry, `${entry.group} ${label} ${entry.search ?? entry.hint}`.toLocaleLowerCase());
+    paletteSearchText.set(entry, paletteSearchDocument(`${entry.group} ${label} ${entry.search ?? entry.hint}`));
     // Normalize IDs once so typing never sanitizes every matching result.
     paletteOptionIds.set(entry, `palette-option-${entry.action?.replaceAll(/[^a-z0-9_-]/gi, "-") ?? `entry-${index}`}`);
     if (!paletteGroupIds.has(entry.group)) paletteGroupIds.set(entry.group, `palette-group-${entry.group.toLocaleLowerCase().replaceAll(" ", "-")}`);
@@ -656,7 +670,9 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     }
   };
 
-  const selectPaletteOption = (nextIndex: number): void => {
+  /** Moves the active descendant. Keyboard travel paints at once even with a pointer resting over the list. */
+  const selectPaletteOption = (nextIndex: number, keyboard = true): void => {
+    paletteResults.toggleAttribute("data-keyboard-tint", keyboard);
     if (!visibleOptions.length) return;
     const boundedIndex = Math.max(0, Math.min(visibleOptions.length - 1, nextIndex));
     const previousOption = visibleOptions[selected];
@@ -709,12 +725,14 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     });
   };
   const renderPalette = (query = "", preserveAction?: string): void => {
-    const needle = query.trim().toLocaleLowerCase();
-    const found = (scopedEntries ?? entries).filter((entry) => (needle !== "" || !entry.queryOnly) && (paletteSearchText.get(entry)?.includes(needle) ?? false));
+    const queryWords = paletteSearchWords(query);
+    const needle = queryWords.join(" ");
+    const hasQuery = queryWords.length > 0;
+    const found = (scopedEntries ?? entries).filter((entry) => (hasQuery || !entry.queryOnly) && (paletteSearchMatches(paletteSearchText.get(entry)!, queryWords)));
     // A group with a row named by what was typed comes first (palette-rank.ts); nothing else is reordered.
-    visibleEntries = needle === "" ? found : rankByTitle(found, needle);
+    visibleEntries = hasQuery ? rankByTitle(found, needle) : found;
     // Rows a search added come last, so a title or heading match always lists above a match in the text; a row that is already listed is not repeated.
-    if (needle !== "" && !scopedEntries && extraRows.length > 0) {
+    if (hasQuery && !scopedEntries && extraRows.length > 0) {
       const listed = new Set(visibleEntries.map((entry) => entry.action));
       visibleEntries = [...visibleEntries, ...extraRows.filter((entry) => !listed.has(entry.action))];
     }
@@ -902,7 +920,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   const sidebarClick = (event: MouseEvent): void => setSidebar(Boolean(sidebar.hidden), event.detail === 0);
   // The `?` view: the capsule morphs into the shortcut list. Sections come from the registry; the
   // canvas registers its own, and a future container or cluster area registers its sections the same way.
-  // The panel lists the area it was opened in first: from a focused terminal the Terminal section leads (D160).
+  // The panel lists the area it was opened in first: from a focused terminal the Console section leads (D160).
   let shortcutsFromTerminal = false;
   const shortcuts = mountShortcutsView({
     pill: capsule,
@@ -910,7 +928,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     areas: () => stage.dataset.canvas !== "on" ? ["terminal"] : shortcutsFromTerminal ? ["terminal", "canvas"] : ["canvas", "terminal"],
   });
   const removeShortcuts = [
-    registerShortcuts({ id: "terminal", title: "Terminal", area: "terminal", shortcuts: [
+    registerShortcuts({ id: "terminal", title: "Console", area: "terminal", shortcuts: [
       { id: "tray", label: "Focus the key tray", keys: "F6" },
       { id: "back", label: "Back to the terminal", keys: "Shift+F6" },
       { id: "focus-resend-actions", label: "Focus saved typing actions", keys: { mac: "⌘⇧Space", other: "Ctrl+Shift+Space" }, combo: platformCombo({ code: "Space", mod: true, shift: true }, { code: "Space", mod: true, shift: true }) },
@@ -1041,7 +1059,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     if (!(target instanceof Element)) return;
     const result = target.closest<HTMLButtonElement>(".result");
     const index = result ? visibleOptions.indexOf(result) : -1;
-    if (index >= 0 && index !== selected) selectPaletteOption(index);
+    if (index >= 0 && (index !== selected || paletteResults.hasAttribute("data-keyboard-tint"))) selectPaletteOption(index, false);
   });
   // Hover intent: the face of a font row is fetched and decoded as soon as the pointer rests on it
   // (the long part of a cold font switch is the fetch and decode, not the apply), so choosing it is warm.
@@ -1184,7 +1202,11 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       });
     } else if (button.dataset.cv) {
       const item = canvasItems.get(button.dataset.cv);
-      if (item && !item.disabled) item.onSelect();
+      if (item && !item.disabled) {
+        // Search moves focus into its own input; do not return it to the terminal that owned the toolbar tap.
+        if (button.dataset.cv === "search") terminalFocusTarget = null;
+        item.onSelect();
+      }
     }
     // A key activated from the keyboard (F6 into the tray, Enter) hands the focus back to the terminal it came from.
     if (event.detail === 0 && !terminalFocusTarget && keytray.contains(document.activeElement)) client?.focus();
@@ -1707,7 +1729,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     terminalHost,
     status,
     probePanel,
-    theme: () => terminalTheme(THEMES[currentThemeId]!, translucentTerminal()),
+    theme: currentTerminalTheme,
     font: () => committedFont,
     bindTerminal(value) {
       api.registerTerminal(value);
@@ -1716,7 +1738,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     registerTerminal(value) {
       clients.add(value);
       value.setFont(shownFont);
-      value.setTheme(terminalTheme(THEMES[currentThemeId]!, translucentTerminal()));
+      value.setTheme(currentTerminalTheme());
       return () => { clients.delete(value); if (client === value) client = undefined; };
     },
     releaseSurface() { for (const c of clients) c.releaseSurface(); },
@@ -1745,7 +1767,12 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     inboxMount,
     act(action) { runAction(action, "pointer"); },
     appearance: () => ({ theme: currentThemeId, font: committedFont.id, card: cardLevel, windows: windowLevel, background }),
-    setBackdrop(image) { setMeshImages(image || "none", "none"); },
+    setBackdrop(image, palette) {
+      setMeshImages(image || "none", "none");
+      if (backdropPalette === palette) return;
+      backdropPalette = palette;
+      repaintTerminals();
+    },
     settingsPanels: { render: renderSettingsPanel },
     toolbarRow: () => (rowIndex === 0 ? "canvas" : "keys"),
     lockToolbarRow(row) { rowLock = row; autoRow(); },

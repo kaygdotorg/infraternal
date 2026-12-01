@@ -180,6 +180,9 @@ test("the real tree builds from the real folder, in the sections of D317", async
     // The front page has its own text and the list of sections, so it has contents like every other page.
     expect(index.find((entry) => entry.slug === INDEX_SLUG)!.headings.map((heading) => heading.id)).toEqual(["finding-your-way", "sections"]);
     expect(await readFile(resolve(out, "docs", "index.html"), "utf8")).toContain('<nav class="toc"');
+    const themeCss = await readFile(resolve(out, "docs", "docs-theme.css"), "utf8");
+    expect(themeCss).toContain("--docs-glass-secondary:");
+    expect(themeCss).toContain("--ui-text-secondary: color-mix(in oklab, var(--fg) 80%, var(--bg))");
     // The page script is a file of its own: small, and referenced (deferred) by every standalone page.
     const script = await readFile(resolve(out, "docs", "doc.js"), "utf8");
     expect(script.length, "doc.js stays small").toBeLessThan(12_000);
@@ -253,7 +256,7 @@ test("a former slug line leaves a redirect page that keeps the heading, and may 
   expect(formerSlugsOf("<!-- SPDX -->\n<!-- Former slugs: multiplexer, old/place -->\n# T")).toEqual(["multiplexer", "old/place"]);
   expect(formerSlugsOf("# T")).toEqual([]);
   const f = await fixture({
-    "10-terminal/index.md": page("Terminal", "Sessions.", "## A\n\ntext\n"),
+    "10-terminal/index.md": page("Console", "Sessions.", "## A\n\ntext\n"),
     "10-terminal/10-multiplexer.md": `<!-- Former slugs: multiplexer -->\n${page("The Multiplexer", "Sessions that survive.", "## A\n\ntext\n\n## B\n\ntext\n")}`,
   });
   try {
@@ -273,7 +276,7 @@ test("a former slug line leaves a redirect page that keeps the heading, and may 
 
 test("a link between pages, or a \"?\" in the app, that leads nowhere stops the build and says where", async () => {
   const f = await fixture({
-    "10-terminal/index.md": page("Terminal", "Sessions.", "## A\n\ntext\n"),
+    "10-terminal/index.md": page("Console", "Sessions.", "## A\n\ntext\n"),
     "10-terminal/10-multiplexer.md": `<!-- Former slugs: multiplexer -->\n${page("The Multiplexer", "Sessions that survive.", "## Question\n\ntext\n\n## B\n\n[Back](/docs/terminal/#a)\n")}`,
   });
   const app = join(f.out, "..", "app");

@@ -5,7 +5,7 @@ import { GLOBAL_AREA, keyCaps, registerShortcuts, shortcutSections } from "../..
 test("current areas come first in the order given, then the global ones; other areas stay out", () => {
   const removers = [
     registerShortcuts({ id: "t-global", title: "Everywhere", area: GLOBAL_AREA, shortcuts: [] }),
-    registerShortcuts({ id: "t-terminal", title: "Terminal", area: "terminal", shortcuts: [] }),
+    registerShortcuts({ id: "t-terminal", title: "Console", area: "terminal", shortcuts: [] }),
     registerShortcuts({ id: "t-canvas", title: "Canvas", area: "canvas", shortcuts: [] }),
     registerShortcuts({ id: "t-lxc", title: "LXC", area: "lxc", shortcuts: [] }),
   ];

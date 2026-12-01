@@ -18,14 +18,7 @@ use infraternal_protocol::{
     desktop::{Delivery, Message},
     encode_frame_into,
 };
-use std::{
-    fs,
-    io::Write,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{fs, io::Write, os::unix::fs::DirBuilderExt, path::PathBuf, sync::Arc, time::Duration};
 
 struct Lane(tokio::sync::Notify);
 impl WireLane for Lane {
@@ -43,48 +36,6 @@ impl WireLane for Lane {
     }
     fn retire(&self) {}
 }
-
-/// The helper answers Start once, then keeps the solicited Status silent.
-const SILENT_HELPER: &str = concat!(
-    "#!/usr/bin/env python3\n",
-    include_str!("fixtures/atomic_marker.py"),
-    include_str!("fixtures/launcher_peer.py"),
-    r#"# Role: starts real framed capture, then records a solicited status without sending a reply.
-import json, os, socket, struct, sys
-launcher_token = read_launcher_token()
-os.umask(0o077)
-base = sys.argv[sys.argv.index("--companion-runtime") + 1]
-listener = socket.socket(socket.AF_UNIX)
-listener.bind(os.path.join(sys.argv[1], "desktop.sock"))
-listener.listen(1)
-connection, _ = listener.accept()
-listener.close()
-connection.sendall(launcher_token)
-source = connection.makefile("rb", buffering=0)
-def exact(n):
-    data = b""
-    while len(data) < n:
-        part = source.read(n - len(data))
-        if not part: return None
-        data += part
-    return data
-def send(kind, body):
-    connection.sendall(struct.pack(">IBB", len(body)+2, 1, kind)+body)
-while True:
-    header = exact(6)
-    if header is None: break
-    length, version, kind = struct.unpack(">IBB", header)
-    assert version == 1 and 2 <= length <= 65536
-    if exact(length-2) is None: break
-    if kind == 2:
-        send(66, b'{"capture_rect":{"x":0,"y":0,"width":960,"height":600}}')
-        send(70, struct.pack(">Q", 1)+b'\x01\x00\x00\x00\x01\x65'+bytes(100))
-    elif kind == 6:
-        body = json.dumps({"kind":kind,"pid":os.getpid()}).encode()
-        publish_marker(os.path.join(base, "received"), body)
-connection.close()
-"#,
-);
 
 /// Wait for a fixture marker to contain complete JSON, retrying while its writer is publishing.
 /// `on_incomplete` runs after each missing or partial read so tests can coordinate a paused writer.
@@ -132,10 +83,11 @@ async fn active_helper_silent_status_retires_after_control_deadline() {
     fs::create_dir_all(&target).unwrap();
     let runtime = target.join(format!("ac-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
-    let executable = runtime.join("silent-status.py");
-    fs::write(&executable, SILENT_HELPER).unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o500)).unwrap();
-    let mut bridge = SourceBridge::new(runtime.clone(), fs::canonicalize(executable).unwrap(), 1);
+    let executable = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/silent-surface-status.py"
+    ));
+    let mut bridge = SourceBridge::new(runtime.clone(), executable, 1);
     bridge.set_enabled(true).await.unwrap();
     let id = uuid::Uuid::from_u128(146);
     bridge

@@ -52,6 +52,23 @@ impl ProviderStore {
         write_json(&root.join("relays.json"), relays)
     }
 
+    /// Restore the client relay list under the same lease as the node snapshot.
+    /// # Errors
+    /// Reports an unreadable list or rejects a list carrying server-role material.
+    pub fn load_relays(root: &Path) -> io::Result<Option<crate::relay_list::RelayList>> {
+        let relays: Option<crate::relay_list::RelayList> = read_json(
+            &root.join("relays.json"),
+            infraternal_plugin_api::MAX_ACTION_BYTES as u64,
+        )?;
+        if relays
+            .as_ref()
+            .is_some_and(|list| list.serve.is_some() || !list.valid())
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(relays)
+    }
+
     /// Resolve the accepted configuration beside the owner-only key and its journal.
     #[must_use]
     pub fn snapshot(root: &Path) -> PathBuf {
@@ -401,6 +418,42 @@ mod tests {
         let (_, restored) = ProviderStore::open_private(&fixture.0)?;
         assert_eq!(restored, key);
         assert_eq!(reopened.recorded_interface()?, Some(key));
+        Ok(())
+    }
+
+    /// A provider restores bounded client coordinates and refuses server-role material.
+    #[test]
+    fn provider_restores_only_client_relay_lists() -> io::Result<()> {
+        use crate::relay_list::{RelayEntry, RelayList, ServeRelay};
+
+        let fixture = fixture()?;
+        let _lease = ProviderStore::open(&fixture.0)?;
+        assert!(ProviderStore::load_relays(&fixture.0)?.is_none());
+        let mut list = RelayList {
+            relays: vec![RelayEntry {
+                name: "localhost".into(),
+                port: 443,
+                addresses: Vec::new(),
+                websocket: true,
+            }],
+            serve: None,
+        };
+        ProviderStore::save_relays(&fixture.0, &list)?;
+        assert_eq!(ProviderStore::load_relays(&fixture.0)?, Some(list.clone()));
+        list.relays[0].port = 0;
+        write_json(&fixture.0.join("relays.json"), &list)?;
+        assert!(ProviderStore::load_relays(&fixture.0).is_err());
+        list.relays[0].port = 443;
+        list.serve = Some(ServeRelay {
+            name: "localhost".into(),
+            port: 443,
+            websocket: true,
+            leaf: "unused fixture leaf".into(),
+            roots: vec!["unused fixture root".into()],
+            revoked: Vec::new(),
+        });
+        write_json(&fixture.0.join("relays.json"), &list)?;
+        assert!(ProviderStore::load_relays(&fixture.0).is_err());
         Ok(())
     }
 

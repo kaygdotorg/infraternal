@@ -1,10 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** D365 is a gate: every text colour in every scheme passes, and palette repair only moves lightness. */
 import { expect, test } from "bun:test";
-import { hexToOklab } from "./color";
-import { auditTheme, cardSurface, contrast, luminance, repair, rolesOf } from "./theme-audit";
+import { hexToOklab, oklabToHex } from "./color";
+import { docsThemeCss } from "./docs-theme";
+import { glassFills, glassFor, glassRoles, themedBackdrop } from "./glass-rules.on-demand";
+import { hexToRgb, worstRatio } from "./glass-contrast";
+import { DEFAULT_CARD, glassTint } from "./themes";
+import { auditTheme, cardSurface, contrast, repair, rolesOf } from "./theme-audit";
 import { THEMES } from "./themes";
-import { gradientsFor, sampleGradientBackdrop, toned } from "../../../apps/tracer/src/canvas/themes/gradients";
+import { gradientGlass, isTerminalRole } from "../../../apps/tracer/src/canvas/themes/gradient-glass";
+import { gradientsFor, horizonBase, sampleGradientBackdrop, toned } from "../../../apps/tracer/src/canvas/themes/gradients";
+
+/** The rounded Oklab blend the shared secondary-text token asks the browser to paint. */
+const oklabMix = (foreground: string, background: string, foregroundWeight: number): string => {
+  const fg = hexToOklab(foreground), bg = hexToOklab(background);
+  return oklabToHex(fg.map((value, index) => value * foregroundWeight + bg[index]! * (1 - foregroundWeight)) as [number, number, number]);
+};
+
+/** The sRGB result of a translucent foreground fill painted over one theme surface. */
+const compositeHex = (foreground: string, background: string, alpha: number): string => {
+  const channels = [1, 3, 5].map((index) => Math.round(parseInt(foreground.slice(index, index + 2), 16) * alpha + parseInt(background.slice(index, index + 2), 16) * (1 - alpha)));
+  return `#${channels.map((channel) => channel.toString(16).padStart(2, "0")).join("")}`;
+};
 
 test("every colour scheme passes the D365 contrast audit", () => {
   for (const [id, theme] of Object.entries(THEMES)) {
@@ -19,31 +36,44 @@ test("the built-in gradient sampler covers each recipe and its rendered endpoint
   const aurora = sampleGradientBackdrop(theme, "aurora", 100);
   expect(aurora.find(({ xPercent, yPercent }) => xPercent === 15 && yPercent === 20)?.colour).toBe(toned(theme, theme.accent));
   const horizon = sampleGradientBackdrop(theme, "horizon", 100);
-  expect(horizon[0]?.colour).toBe(theme.bg);
+  expect(horizon[0]?.colour).toBe(horizonBase(theme));
   expect(horizon.at(-1)?.colour).toBe(toned(theme, theme.accent));
 });
 
-test("every text role reaches its D365 contrast line at the worst sampled point of every built-in gradient", () => {
+test("Medium gradients keep glass and meet D365 for every scheme, recipe and text role", () => {
   const failures: string[] = [];
+  const report: string[] = [];
   for (const [id, theme] of Object.entries(THEMES)) {
-    for (const { id: gradientId } of gradientsFor(theme)) {
-      const samples = sampleGradientBackdrop(theme, gradientId);
-      const backgrounds = samples.map((sample) => ({ sample, luminance: luminance(sample.colour) }));
-      for (const { role, colour: foreground, need } of rolesOf(theme)) {
-        const foregroundLuminance = luminance(foreground);
-        let worst = { ratio: Number.POSITIVE_INFINITY, colour: "", xPercent: 0, yPercent: 0 };
-        for (const { sample, luminance: backgroundLuminance } of backgrounds) {
-          const high = Math.max(foregroundLuminance, backgroundLuminance), low = Math.min(foregroundLuminance, backgroundLuminance);
-          const ratio = (high + 0.05) / (low + 0.05);
-          if (ratio < worst.ratio) worst = { ratio, colour: sample.colour, xPercent: sample.xPercent, yPercent: sample.yPercent };
+    let windowWorst = Infinity, overlayWorst = Infinity, low = 100, high = 0;
+    for (const { id: gradient } of gradientsFor(theme)) {
+      for (const tint of [50, 75]) {
+        const glass = gradientGlass(theme, gradient, tint)!;
+        if (glass.window.alpha >= 1 || glass.overlay.alpha >= 1) failures.push(`${id} ${gradient} ${tint}: opaque material`);
+        for (const { role, need } of [...rolesOf(theme), { role: "secondary", need: 4.5 }]) {
+          const colour = glass.window.colours[role]!;
+          const surface = hexToRgb(theme.bg);
+          const plain = worstRatio(colour, surface, glass.window.alpha, glass.range);
+          if (plain < need) failures.push(`${id} ${gradient} ${tint}: window ${role} ${plain.toFixed(3)} < ${need}`);
+          const ratio = isTerminalRole(role) ? plain : worstRatio(colour, surface, glass.window.alpha, glass.range, glassFills(theme));
+          windowWorst = Math.min(windowWorst, ratio);
+          if (ratio < 4.5) failures.push(`${id} ${gradient} ${tint}: filled window ${role} ${ratio.toFixed(3)} < 4.5`);
         }
-        if (worst.ratio < need) failures.push(`${id}: ${role} ${foreground} over ${gradientId} at ${worst.xPercent}%,${worst.yPercent}% ${worst.colour} ${worst.ratio.toFixed(2)}<${need}`);
+        for (const { role } of glassRoles(theme)) {
+          const ratio = worstRatio(glass.overlay.colours[role]!, hexToRgb(glassTint(theme)), glass.overlay.alpha, glass.range, glassFills(theme));
+          overlayWorst = Math.min(overlayWorst, ratio);
+          if (ratio < 4.5) failures.push(`${id} ${gradient} ${tint}: overlay ${role} ${ratio.toFixed(3)} < 4.5`);
+        }
+        low = Math.min(low, glass.window.alpha);
+        high = Math.max(high, glass.window.alpha);
       }
     }
+    report.push(`${id} | ${windowWorst.toFixed(3)} | ${overlayWorst.toFixed(3)} | ${Math.round(low * 100)}–${Math.round(high * 100)}%`);
   }
-  expect({ count: failures.length, examples: failures.slice(0, 8) }).toEqual({ count: 0, examples: [] });
-  // Every scheme x gradient x role x sample point is scored: about 2 s alone, over 12 s when the gate runs many files at once.
-}, 60_000);
+  console.log(`Medium gradient contrast
+Theme | Window min | Overlay min | Window tint range
+${report.join("\n")}`);
+  expect(failures).toEqual([]);
+});
 
 test("every text token reaches 4.5:1 on its theme surface, and primary text keeps 7:1", () => {
   const failures: string[] = [];
@@ -66,6 +96,73 @@ test("every text token reaches 4.5:1 on its theme surface, and primary text keep
     }
   }
   expect(failures).toEqual([]);
+});
+
+test("shared secondary and disabled text tokens pass on page, card, and default glass surfaces", () => {
+  const report: string[] = [];
+  const addRatio = (theme: string, surface: string, role: string, ratio: number): void => {
+    report.push(`${theme} | ${surface} | ${role} | ${ratio.toFixed(2)}:1`);
+  };
+  for (const [id, theme] of Object.entries(THEMES)) {
+    const surfaces = [["page", theme.bg], ["card", cardSurface(theme)]] as const;
+    const secondary = oklabMix(theme.fg, theme.bg, 0.8);
+    const disabledFill = oklabMix(theme.fg, theme.bg, 0.12);
+    for (const [surfaceName, surface] of surfaces) {
+      const secondaryRatio = contrast(secondary, surface);
+      expect(secondaryRatio, `${id}: --ui-text-secondary on ${surface}`).toBeGreaterThanOrEqual(4.5);
+      if (id === "ink" || id === "paper") addRatio(id, `${surfaceName} ${surface}`, "secondary token", secondaryRatio);
+      // These surfaces carry Settings and docs text, not terminal ANSI slots. The theme audit above keeps the terminal palette's own line.
+      for (const { role, colour, need } of rolesOf(theme).filter(({ role }) => !role.startsWith("ansi ") && !role.startsWith("bright "))) {
+        const ratio = contrast(colour, surface);
+        expect(ratio, `${id}: ${role} on ${surface}`).toBeGreaterThanOrEqual(need);
+        if (id === "ink" || id === "paper") addRatio(id, `${surfaceName} ${surface}`, role, ratio);
+      }
+      const secondaryFill = compositeHex(theme.fg, surface, 0.06);
+      // The shared button pair uses `--fg` for this label, so measure that rendered token over its 6% fill.
+      const secondaryButtonRatio = contrast(theme.fg, secondaryFill);
+      expect(secondaryButtonRatio, `${id}: secondary button text on its 6% fill over ${surface}`).toBeGreaterThanOrEqual(4.5);
+      if (id === "ink" || id === "paper") addRatio(id, `${surfaceName} button fill ${secondaryFill}`, "secondary button label", secondaryButtonRatio);
+    }
+    const disabledRatio = contrast(theme.fg, disabledFill);
+    expect(disabledRatio, `${id}: disabled text on its shared 12% fill`).toBeGreaterThanOrEqual(4.5);
+    if (id === "ink" || id === "paper") addRatio(id, `disabled fill ${disabledFill}`, "disabled label", disabledRatio);
+  }
+  for (const id of ["ink", "paper"] as const) {
+    const theme = THEMES[id]!;
+    const glass = glassFor(theme, DEFAULT_CARD);
+    const backdrop = themedBackdrop(theme);
+    const disabledFill = oklabMix(glass.colours.fg!, theme.bg, 0.12);
+    const disabledRatio = contrast(glass.colours.fg!, disabledFill);
+    expect(disabledRatio, `${id}: disabled text on glass`).toBeGreaterThanOrEqual(4.5);
+    addRatio(id, "disabled button fill over glass", "disabled label", disabledRatio);
+    for (const { role, need = 4.5 } of glassRoles(theme)) {
+      // The disabled button's 11% foreground wash is the same fill state as `chip` in glassFills.
+      const colour = glass.colours[role]!;
+      const ratio = worstRatio(colour, hexToRgb(glassTint(theme)), glass.alpha, backdrop, glassFills(theme));
+      expect(ratio, `${id}: ${role} glass token`).toBeGreaterThanOrEqual(need);
+      addRatio(id, "glass over themed backdrop and control fills", role, ratio);
+    }
+    expect(glass.solid, `${id}: the default docs header stays translucent`).toBe(false);
+    expect(backdrop.dark).toBeDefined();
+  }
+  console.log(`J1434 WCAG contrast ratios\nTheme | surface | text role | ratio\n${report.join("\n")}`);
+});
+
+test("the standalone docs sheet carries the shared Ink and Paper text and glass tokens", () => {
+  const css = docsThemeCss();
+  for (const id of ["ink", "paper"] as const) {
+    const theme = THEMES[id]!;
+    const glass = glassFor(theme, DEFAULT_CARD);
+    expect(css).toContain(`--bg: ${theme.bg}`);
+    expect(css).toContain(`--fg: ${theme.fg}`);
+    expect(css).toContain(`--fg-2: ${theme.fg2}`);
+    expect(css).toContain(`--fg-3: ${theme.fg3}`);
+    expect(css).toContain(`--docs-glass-fg-2: ${glass.colours.fg2}`);
+    expect(css).toContain(`--docs-glass-secondary: ${glass.colours.secondary}`);
+    expect(css).toContain("--ui-text-secondary: color-mix(in oklab, var(--fg) 80%, var(--bg))");
+    expect(glass.solid, `${id}: docs keeps its default header glass`).toBe(false);
+    expect(glass.alpha).toBeGreaterThan(0.5);
+  }
 });
 
 test("every scheme has the eight ANSI colours twice, #rrggbb everywhere, and a name that is its own", () => {

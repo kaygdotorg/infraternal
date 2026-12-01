@@ -249,8 +249,13 @@ const reply = (socket: WebSocket, callId: number, ok: boolean, json: unknown): v
 
 /** Handles a `desktop.*` call. Returns false for any other action. */
 export function appwinCall(socket: WebSocket, callId: number, action: string, input: Record<string, unknown>): boolean {
-  if (!appwinEnabled || !action.startsWith("desktop.")) return false;
   const hostOk = input.host_id === MAC_HOST_ID;
+  // The Mac's own facts: the words that name a System Settings pane read its version from them.
+  if (appwinEnabled && action === "remote.host.facts" && hostOk) {
+    reply(socket, callId, true, { os: "macOS", version: "27.2", kernel: "26.2.0", architecture: "arm64", logicalCpus: 8, executionUid: 501, mode: "remote", engines: [] });
+    return true;
+  }
+  if (!appwinEnabled || !action.startsWith("desktop.")) return false;
   switch (action) {
     case "desktop.windows": {
       if (!hostOk) { reply(socket, callId, false, { error: "unavailable" }); return true; }

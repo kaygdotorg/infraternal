@@ -66,6 +66,39 @@ struct Underlay: Equatable {
     let interface: String?
 }
 
+/// Track which physical path the relay has already seen in this provider run.
+struct RelayUnderlayState {
+    /// The last report sent to the relay.
+    private var current: Underlay?
+    /// The relay stays paused while the system suspends this provider.
+    private var sleeping = false
+
+    /// Send changes while awake. A repeated report cannot restart the relay.
+    mutating func observe(_ path: Underlay) -> Bool? {
+        guard !sleeping, current != path else { return nil }
+        current = path
+        return path.isUsable
+    }
+
+    /// Forget a stopped run's path and sleep state before the provider starts again.
+    mutating func reset() {
+        self = Self()
+    }
+
+    /// Ignore physical path reports until the system wakes the provider.
+    mutating func suspend() {
+        current = nil
+        sleeping = true
+    }
+
+    /// Report the current path on wake, even if the interface stayed the same.
+    mutating func resume(on path: Underlay?) -> Bool? {
+        reset()
+        guard let path else { return nil }
+        return observe(path)
+    }
+}
+
 /// One binary message transport, as the ciphertext bridge sees it.
 protocol MessageSocket: AnyObject {
     /// The next binary message, or nil for a message of any other kind.
@@ -151,6 +184,7 @@ final class CiphertextBridge: @unchecked Sendable {
                     do {
                         try await socket.sendData(bytes)
                     } catch {
+                        guard halfOpenLimit > .zero else { return }
                         deadline = Task {
                             do { try await Task.sleep(for: halfOpenLimit) } catch { return }
                             guard !inputEnded.happened else { return }
@@ -172,6 +206,71 @@ final class CiphertextBridge: @unchecked Sendable {
     }
 
     /// Retires the pumps with their owner.
+    deinit { close() }
+}
+
+/// A WebSocket that can ask the remote end to prove it is still present.
+protocol RelayPingSocket: MessageSocket {
+    /// Ask for a Pong, reporting whether it arrived.
+    func probe(_ completion: @escaping @Sendable (Bool) -> Void)
+}
+
+/// A Pong received during one bounded probe window.
+private final class RelayPong: @unchecked Sendable {
+    /// Orders the URLSession callback against the deadline.
+    private let lock = NSLock()
+    /// Set only when the peer replies.
+    private var received = false
+
+    /// Record the reply.
+    func mark() { lock.withLock { received = true } }
+
+    /// Check the reply after the probe window ends.
+    var answered: Bool { lock.withLock { received } }
+}
+
+/// Own a relay socket for exactly one Rust carrier.
+final class RelaySocketKeeper: @unchecked Sendable {
+    /// Moves bounded ciphertext and closes immediately on a failed send.
+    private let bridge: CiphertextBridge
+    /// Keep one Pong deadline so a silent TCP connection cannot hold the relay.
+    private let liveness: Task<Void, Never>
+
+    /// Start both pumps and test the live socket at a low rate.
+    init(socket: RelayPingSocket, carrier: CiphertextCarrier,
+         pingInterval: Duration = .seconds(15), pongDeadline: Duration = .seconds(5)) {
+        bridge = CiphertextBridge(socket: socket, carrier: carrier, halfOpenLimit: .zero)
+        liveness = Task {
+            while !Task.isCancelled {
+                // sleep: rate-limit probes on an otherwise idle relay.
+                do { try await Task.sleep(for: pingInterval) } catch { return }
+                let pong = RelayPong()
+                socket.probe { answered in
+                    if answered {
+                        pong.mark()
+                    } else {
+                        carrier.close()
+                        socket.shut()
+                    }
+                }
+                // sleep: allow one bounded round trip for the Pong.
+                do { try await Task.sleep(for: pongDeadline) } catch { return }
+                guard pong.answered else {
+                    carrier.close()
+                    socket.shut()
+                    return
+                }
+            }
+        }
+    }
+
+    /// Cancel any pending probe and both byte pumps.
+    func close() {
+        liveness.cancel()
+        bridge.close()
+    }
+
+    /// Close this socket if its owner goes away before the carrier does.
     deinit { close() }
 }
 

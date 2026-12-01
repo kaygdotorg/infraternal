@@ -12,7 +12,7 @@ fi
 
 out="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-tunnel-test.XXXXXX")"
 trap 'rm -rf -- "$out"' EXIT
-xcrun --sdk macosx swiftc -swift-version 5 -o "$out/tunnel-tests" \
+xcrun --sdk macosx swiftc -swift-version 5 -D INFRATERNAL_RELAY_DIAGNOSTICS -o "$out/tunnel-tests" \
     "$repo/ios/Shared/TunnelEnd.swift" \
     "$repo/ios/Shared/TunnelStart.swift" \
     "$repo/ios/Shared/DeviceName.swift" \

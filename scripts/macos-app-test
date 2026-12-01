@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Run the Mac app's tests, type-check the whole app and check that its shared
+# SwiftUI also builds for the iPhone, on a Mac (#580).
+# They need only the Swift compiler: no Rust build, signing or network.
+set -euo pipefail
+
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+[[ "$(uname -s)" = Darwin ]] || { printf 'macos-app-test needs a Mac with the Swift compiler\n' >&2; exit 2; }
+# Inside `nix develop`, Nix points at an SDK without Swift; use Apple's toolchain.
+unset DEVELOPER_DIR TOOLCHAINS SDKROOT
+
+out="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-app-test.XXXXXX")"
+trap 'rm -rf -- "$out"' EXIT
+core=("$repo"/apps/macos/Core/*.swift "$repo/ios/Shared/DeviceName.swift")
+/usr/bin/xcrun --sdk macosx swiftc -swift-version 5 -o "$out/app-tests" \
+    "${core[@]}" "$repo/apps/macos/Shared/Platform.swift" "$repo"/apps/macos/App/Mac*.swift \
+    "$repo"/apps/macos/Tests/*.swift
+# Each test model keeps its preferences in a domain named after this run.
+run="$$-$(date +%s)"
+# This run's preference domains that macOS still knows, in memory or on disk.
+test_domains() {
+    {
+        /usr/bin/defaults domains | tr ',' '\n' | sed 's/^ *//'
+        for file in "$HOME/Library/Preferences/infraternal-app-test-$run-"*.plist; do
+            [[ ! -e "$file" ]] || basename "$file" .plist
+        done
+    } | grep "^infraternal-app-test-$run-" | sort -u || true
+}
+# Removes them, also when a test run fails or is interrupted.
+remove_test_preferences() {
+    local domain
+    for domain in $(test_domains); do
+        /usr/bin/defaults delete "$domain" >/dev/null 2>&1 || true
+        rm -f -- "$HOME/Library/Preferences/$domain.plist"
+    done
+}
+trap 'remove_test_preferences; rm -rf -- "$out"' EXIT
+INFRATERNAL_TEST_RUN="$run" "$out/app-tests"
+remove_test_preferences
+left="$(test_domains)"
+[[ -z "$left" ]] || { printf 'macos-app-test left %s preference entries behind\n' "$(wc -l <<<"$left" | tr -d ' ')" >&2; exit 1; }
+/usr/bin/xcrun --sdk macosx swiftc -swift-version 5 -typecheck -parse-as-library \
+    -target arm64-apple-macos14.0 "${core[@]}" "$repo"/apps/macos/Shared/*.swift "$repo"/apps/macos/App/*.swift
+"$repo/scripts/macos-app-portability"
+/usr/bin/python3 -I "$repo/scripts/macos-app-doc-check"
+printf 'macos-app-test: PASS\n'

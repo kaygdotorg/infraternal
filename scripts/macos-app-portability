@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Check that the app's shared SwiftUI stays usable on the iPhone (D238, #580).
+#
+# 1. `apps/macos/Shared` type-checks against the iOS SDK.
+# 2. Only the platform layer and the Mac system files name Mac-only frameworks.
+set -euo pipefail
+
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+[[ "$(uname -s)" = Darwin ]] || { printf 'macos-app-portability needs a Mac with the Swift compiler\n' >&2; exit 2; }
+unset DEVELOPER_DIR TOOLCHAINS SDKROOT
+cd "$repo/apps/macos"
+failed=0
+
+shopt -s nullglob
+sources=(App/*.swift Core/*.swift Shared/*.swift)
+if mac_only="$(grep -n -E '^import AppKit|\bNS(Color|Workspace|Pasteboard|App|Cursor|AppleScript)\b|\.pointerStyle\(' \
+    "${sources[@]}" |
+    grep -v -E '^(App/MacSystem\.swift|App/MacAppDelegate\.swift|Shared/Platform\.swift):')"; then
+    printf 'Mac-only code outside the platform layer:\n%s\n' "$mac_only" >&2
+    failed=1
+fi
+
+shared=(Shared/*.swift)
+if [[ "${#shared[@]}" -gt 0 ]]; then
+    /usr/bin/xcrun --sdk iphonesimulator swiftc -swift-version 5 -typecheck -parse-as-library \
+        -target arm64-apple-ios17.0-simulator "${shared[@]}" || failed=1
+else
+    printf 'there is no shared SwiftUI to check\n' >&2
+    failed=1
+fi
+
+[[ "$failed" -eq 0 ]] || exit 1
+printf 'macos-app-portability: PASS\n'

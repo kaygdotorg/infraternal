@@ -172,10 +172,10 @@ test("a desktop or phone column is never drawn wider than its viewport and the s
 
 test("a desktop default window is as many times wider as the UI is bigger", () => {
   const at = (scale: number): number => metricsFor(1440, 900, false, DEFAULT_SIZES, scale).colW;
-  expect(at(1)).toBe(472); // a third of the canvas, less the gaps
-  expect(at(1.1)).toBe(519); // the new default size
-  expect(at(1.65)).toBe(779); // 150 % on top of the 1.1 base
-  expect(at(0.55)).toBe(260); // 50 %
+  expect(at(1)).toBe(472); // the new desktop default: a third of the canvas, less the gaps
+  expect(at(1.1)).toBe(519); // 110 % of the new base
+  expect(at(1.5)).toBe(708); // the slider's 150 % end
+  expect(at(0.5)).toBe(236); // the slider's 50 % end
   expect(metricsFor(1440, 900, false, DEFAULT_SIZES, 1.1).scale).toBe(1.1);
 });
 
