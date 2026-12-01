@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Reopening the node vault preserves the key and its exact approved destination.
+/// Reopening the node vault preserves the key and its approved hosts.
 #[test]
 fn reopens_a_node_key_and_keeps_its_destination_binding() {
     let scratch = tempfile::tempdir().unwrap();
@@ -17,16 +17,7 @@ fn reopens_a_node_key_and_keeps_its_destination_binding() {
     let allowed = endpoint("GET", "https://api.example.com/status");
     let vault = ProxyVault::new(location.clone(), id.clone(), key.clone()).unwrap();
     vault
-        .add(
-            "release",
-            &KeyPolicy {
-                destinations: vec![allowed.clone()],
-                injection: Injection::Bearer,
-                host_policy: Default::default(),
-            },
-            &value,
-            100,
-        )
+        .add("release", &key_policy(Some("api.example.com")), &value, 100)
         .unwrap();
     drop(vault);
 
@@ -58,11 +49,7 @@ fn an_existing_name_cannot_be_reassigned() {
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         key.as_bytes(),
     ));
-    let policy = KeyPolicy {
-        destinations: vec![endpoint("GET", "https://api.example.com/status")],
-        injection: Injection::Bearer,
-        host_policy: Default::default(),
-    };
+    let policy = key_policy(Some("api.example.com"));
     vault.add("release", &policy, &value, 100).unwrap();
     assert_eq!(
         vault.add("release", &policy, &value, 101),
@@ -70,7 +57,19 @@ fn an_existing_name_cannot_be_reassigned() {
     );
 }
 
-/// A policy stores the method and exact HTTPS path alongside the credential.
+/// Configure the approved host for a synthetic key.
+fn key_policy(host: Option<&str>) -> KeyPolicy {
+    let mut host_policy = HostPolicy::default();
+    if let Some(host) = host {
+        host_policy.hosts.insert(host.to_owned(), true);
+    }
+    KeyPolicy {
+        injection: Injection::Bearer,
+        host_policy,
+    }
+}
+
+/// Construct a request URL without opening an upstream connection.
 fn endpoint(method: &str, url: &str) -> Destination {
     Destination {
         method: method.to_owned(),
@@ -91,19 +90,9 @@ fn once_is_durable_without_trusting_the_hosts_replies() {
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         key_value.as_bytes(),
     ));
-    let stored = endpoint("GET", "https://api.example.com/status");
     let fresh = endpoint("GET", "https://new.example.com/status");
     vault
-        .add(
-            "release",
-            &KeyPolicy {
-                destinations: vec![stored],
-                injection: Injection::Bearer,
-                host_policy: HostPolicy::default(),
-            },
-            &value,
-            100,
-        )
+        .add("release", &key_policy(Some("api.example.com")), &value, 100)
         .unwrap();
     assert!(matches!(
         vault.for_destination("release", &fresh, None, 101),
@@ -139,9 +128,9 @@ fn once_is_durable_without_trusting_the_hosts_replies() {
     );
 }
 
-/// The global mode applies to the key after the independent grant and endpoint checks.
+/// The key rejects an unrestricted mode and can deny every approved host.
 #[test]
-fn any_and_deny_all_are_per_key_even_for_stored_hosts() {
+fn deny_all_overrides_stored_hosts_and_any_fails_closed() {
     let scratch = tempfile::tempdir().unwrap();
     let vault = ProxyVault::new(
         scratch.path().join("vaults"),
@@ -157,24 +146,16 @@ fn any_and_deny_all_are_per_key_even_for_stored_hosts() {
     let stored = endpoint("GET", "https://api.example.com/status");
     let other = endpoint("GET", "https://other.example.com/status");
     vault
-        .add(
-            "release",
-            &KeyPolicy {
-                destinations: vec![stored.clone()],
-                injection: Injection::Bearer,
-                host_policy: HostPolicy::default(),
-            },
-            &value,
-            100,
-        )
+        .add("release", &key_policy(Some("api.example.com")), &value, 100)
         .unwrap();
-    vault.set_mode("release", HostMode::Any, 101).unwrap();
-    assert!(
-        !vault
-            .for_destination("release", &other, None, 102)
-            .unwrap()
-            .pass_response
+    assert_eq!(
+        vault.set_mode("release", HostMode::Any, 101),
+        Err(VaultFailure::HostDenied)
     );
+    assert!(matches!(
+        vault.for_destination("release", &other, None, 102),
+        Err(VaultFailure::HostApprovalRequired)
+    ));
     assert!(
         vault
             .for_destination("release", &stored, None, 102)
@@ -215,16 +196,7 @@ fn applying_a_denial_closes_the_pending_host_without_a_retry() {
     ));
     let fresh = endpoint("GET", "https://new.example.com/status");
     vault
-        .add(
-            "release",
-            &KeyPolicy {
-                destinations: Vec::new(),
-                injection: Injection::Bearer,
-                host_policy: HostPolicy::default(),
-            },
-            &value,
-            100,
-        )
+        .add("release", &key_policy(None), &value, 100)
         .unwrap();
     assert!(matches!(
         vault.for_destination("release", &fresh, None, 101),

@@ -6,7 +6,6 @@
 
 use crate::{
     VaultId, VaultKey,
-    proxy_http::ReviewedEndpoint,
     proxy_policy::{Assignment, Credential, Destination, Grant, GrantScope, MeshPeer, RenewalKey},
     proxy_service::{AuditRow, CredentialProxy, Use},
     proxy_vault::{HostMode, KeyPolicy, ProxyVault, VaultFailure},
@@ -42,20 +41,16 @@ pub const PORT: u16 = 7445;
 const CONNECTION_LIMIT: usize = 32;
 /// Total time for one inbound connection, including request and upstream delivery.
 const CONNECTION_TTL: Duration = Duration::from_secs(25);
-/// A program can submit a small request body to a reviewed API.
+/// A program can submit a small request body to an approved HTTPS service.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// Local root-only state directory within the installed node state directory.
 const DIRECTORY: &str = "credential-proxy";
-/// Independent review list supplied by the operator on this node.
-const REVIEW_LIST: &str = "reviewed-endpoints.json";
 /// Persisted role marker. The listener also needs a fresh coordinator snapshot.
 const ROLE_MARKER: &str = "assigned";
 /// Private file holding a random ID and the KDBX key.
 const VAULT_IDENTITY: &str = "vault.identity";
 /// Use metadata kept on the proxy node.
 const AUDIT: &str = "audit.jsonl";
-/// Limit the locally reviewed list before parsing a configuration file.
-const MAX_REVIEW_BYTES: u64 = 256 * 1024;
 
 /// Private node state shared by the CLI and listener.
 struct State {
@@ -171,23 +166,6 @@ impl State {
         ProxyVault::new(self.directory.join("vaults"), id, VaultKey::from_bytes(key))
             .map_err(vault_error)
     }
-
-    /// Read the independent endpoint review before serving a key.
-    fn reviewed(&self) -> io::Result<Vec<ReviewedEndpoint>> {
-        let path = self.directory.join(REVIEW_LIST);
-        let file = private_options().read(true).open(path)?;
-        checked_file(&file)?;
-        let mut body = Vec::new();
-        file.take(MAX_REVIEW_BYTES + 1).read_to_end(&mut body)?;
-        if body.len() as u64 > MAX_REVIEW_BYTES {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let rules: Vec<Destination> = serde_json::from_slice(&body)?;
-        rules
-            .into_iter()
-            .map(|rule| ReviewedEndpoint::new(rule).ok_or(io::ErrorKind::InvalidData.into()))
-            .collect()
-    }
 }
 
 /// Add a key through the local root operator surface on an assigned node.
@@ -198,14 +176,6 @@ pub fn add_local_key(node: &Path, name: &str, policy: &KeyPolicy, secret: &str) 
     let state = State::open(node)?;
     let _guard = state.guard()?;
     let node_id = state.require_assignment()?;
-    let reviewed = state.reviewed()?;
-    if policy
-        .destinations
-        .iter()
-        .any(|rule| !reviewed.iter().any(|entry| &entry.destination == rule))
-    {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
     let vault = state.vault()?;
     let now = crate::proxy_service::now().map_err(|_| io::ErrorKind::Other)?;
     let add = || vault.add(name, policy, secret, now).map_err(vault_error);
@@ -231,6 +201,9 @@ pub fn add_local_key(node: &Path, name: &str, policy: &KeyPolicy, secret: &str) 
 pub fn set_local_mode(node: &Path, name: &str, mode: HostMode) -> io::Result<()> {
     if !crate::auth::is_safe_identifier(name) {
         return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if mode == HostMode::Any {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
     let state = State::open(node)?;
     let _guard = state.guard()?;
@@ -359,11 +332,9 @@ impl NodeProxy {
         state.set_assigned(assignment.node, true)?;
         let guard = state.guard()?;
         let vault = state.vault()?;
-        let reviewed = state.reviewed()?;
         let proxy = Arc::new(CredentialProxy::new(
             mesh.node,
             vault,
-            reviewed,
             state.directory.join(AUDIT),
         )?);
         drop(guard);
@@ -617,12 +588,10 @@ mod tests {
             program: crate::proxy_policy::Program {
                 node: 1,
                 uid: [4; 16],
+                name: "ci-bot".into(),
+                node_name: "build-01".into(),
             },
             key_name: "test".into(),
-            destinations: vec![Destination {
-                method: "GET".into(),
-                url: "https://api.example.com/status".into(),
-            }],
             expires_at: None,
             renewal_verifier: RenewalKey::generate().verifier(),
             host_approval: None,

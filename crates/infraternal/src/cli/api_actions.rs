@@ -311,8 +311,13 @@ fn proxy_input(action: &str, matches: &ArgMatches) -> Result<Value, ActionFailur
         if scope_json.len() > 16 * 1024 {
             return Err(invalid());
         }
-        let scope: infraternal_plugin_secrets::proxy_policy::GrantScope =
+        let mut scope: infraternal_plugin_secrets::proxy_policy::GrantScope =
             serde_json::from_slice(&scope_json).map_err(|_| invalid())?;
+        scope.program.name = matches
+            .get_one::<String>("program_name")
+            .ok_or_else(invalid)?
+            .clone();
+        scope.program.node_name.clear();
         return serde_json::to_value(scope).map_err(|_| invalid());
     }
     if action == "secrets.proxy.grant.revoke" {

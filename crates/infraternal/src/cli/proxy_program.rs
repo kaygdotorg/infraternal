@@ -134,7 +134,7 @@ fn read_proof(path: &Path) -> io::Result<RenewalKey> {
 /// Renew and call over the selected mesh address. Request bodies come from stdin.
 #[cfg(feature = "remote")]
 fn request(matches: &ArgMatches) -> io::Result<Value> {
-    use infraternal_plugin_secrets::{proxy_http::ReviewedEndpoint, proxy_policy::Destination};
+    use infraternal_plugin_secrets::{proxy_http::HttpsEndpoint, proxy_policy::Destination};
     use std::{
         io::IsTerminal as _,
         net::{IpAddr, SocketAddr},
@@ -153,7 +153,7 @@ fn request(matches: &ArgMatches) -> io::Result<Value> {
     let proof = read_proof(Path::new(input("proof_file")?))?;
     let method = input("method")?;
     let url = input("url")?;
-    if ReviewedEndpoint::new(Destination {
+    if HttpsEndpoint::new(Destination {
         method: method.to_owned(),
         url: url.to_owned(),
     })

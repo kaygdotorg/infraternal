@@ -1,7 +1,7 @@
-//! Runs one credential proxy request after live program, vault and endpoint checks (D415).
+//! Runs one request after checking the program grant and the key's host policy (D415).
 
 use crate::{
-    proxy_http::{Client, Outcome, ReviewedEndpoint},
+    proxy_http::{Client, HttpsEndpoint, Outcome},
     proxy_policy::{
         Authority, Credential, Destination, Grant, HostChoice, MeshPeer, Refusal, RenewalKey,
     },
@@ -33,9 +33,9 @@ pub struct Use<'a> {
     pub caller: MeshPeer,
     /// Short program credential presented over the authenticated channel.
     pub credential: &'a Credential,
-    /// The requested method and endpoint, which must also be granted and reviewed.
+    /// The requested method and HTTPS URL, checked against the local key policy.
     pub destination: &'a Destination,
-    /// Only the body crosses to the reviewed HTTP service.
+    /// Only the body crosses to the approved HTTPS service.
     pub body: Bytes,
 }
 
@@ -47,7 +47,7 @@ pub enum UseResult {
     Refused,
     /// Admission was committed to disk before the key was used.
     Started,
-    /// Acknowledged by the reviewed service.
+    /// Acknowledged by the upstream service.
     Acknowledged,
     /// The local vault or the upstream failed, or the grant was cancelled.
     Failed,
@@ -84,11 +84,17 @@ pub struct AuditRow {
     pub request: [u8; 16],
     /// The program named by the selected grant.
     pub program: [u8; 16],
+    /// Human name chosen at the grant request.
+    #[serde(default)]
+    pub program_name: String,
+    /// Mesh inventory name captured when the grant was requested.
+    #[serde(default)]
+    pub node_name: String,
     /// Authenticated requesting mesh node.
     pub node: u64,
     /// The key name approved in the app.
     pub key_name: String,
-    /// Host name from the local review list, when the endpoint matched one.
+    /// Parsed HTTPS hostname, with no path, query or request body.
     pub host: Option<String>,
     /// Recording time in UTC seconds.
     pub time: i64,
@@ -208,8 +214,6 @@ pub struct CredentialProxy {
     authority: Authority,
     /// Private key store and key-specific destination policies.
     vault: Arc<ProxyVault>,
-    /// Locally reviewed HTTPS destinations, independent of the app's grants.
-    reviewed: Vec<ReviewedEndpoint>,
     /// HTTP transport with public certificate verification.
     client: Client,
     /// Durable use records.
@@ -217,21 +221,15 @@ pub struct CredentialProxy {
 }
 
 impl CredentialProxy {
-    /// Open a proxy using the node's private state and reviewed endpoint list.
+    /// Open a proxy using the node's private vault and audit log.
     ///
     /// # Errors
     /// Returns an I/O error if public TLS or the private audit log cannot open.
-    pub fn new(
-        node: u64,
-        vault: ProxyVault,
-        reviewed: Vec<ReviewedEndpoint>,
-        audit_path: PathBuf,
-    ) -> io::Result<Self> {
+    pub fn new(node: u64, vault: ProxyVault, audit_path: PathBuf) -> io::Result<Self> {
         Ok(Self {
             node,
             authority: Authority::new(),
             vault: Arc::new(vault),
-            reviewed,
             client: Client::new().map_err(|_| io::Error::other("proxy TLS unavailable"))?,
             audit: Arc::new(Audit::open(audit_path)?),
         })
@@ -266,36 +264,29 @@ impl CredentialProxy {
         Ok(credential)
     }
 
-    /// Deliver one allowed request, returning only a locally generated status.
+    /// Deliver one authorized request and filter the upstream reply.
     pub async fn execute(&self, grant: &Grant, request: Use<'_>) -> Response<Full<Bytes>> {
         let Ok(time) = now() else {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         };
-        let reviewed = self
-            .reviewed
-            .iter()
-            .find(|entry| &entry.destination == request.destination);
+        let endpoint = HttpsEndpoint::new(request.destination.clone());
         let mut audit = AuditRow {
             request: rand::random(),
             program: grant.program().uid,
+            program_name: grant.program().name.clone(),
+            node_name: grant.program().node_name.clone(),
             node: request.caller.node,
             key_name: grant.key_name().to_owned(),
-            host: reviewed.map(|entry| entry.host().to_owned()),
+            host: endpoint.as_ref().map(|entry| entry.host().to_owned()),
             time,
             result: UseResult::Refused,
         };
         let mut revoked = grant.revocations();
         let key_name = self.check_grant(grant).and_then(|()| {
-            self.authority.authorize(
-                grant,
-                request.caller,
-                request.credential,
-                reviewed.map_or(&[], |entry| std::slice::from_ref(&entry.destination)),
-                request.destination,
-                time,
-            )
+            self.authority
+                .authorize(grant, request.caller, request.credential, time)
         });
-        let (Some(endpoint), Ok(key_name)) = (reviewed, key_name) else {
+        let (Some(endpoint), Ok(key_name)) = (endpoint, key_name) else {
             return self.record(&audit, StatusCode::FORBIDDEN).await;
         };
         if request.body.len() > MAX_BODY {
@@ -351,7 +342,7 @@ impl CredentialProxy {
                     biased;
                     _ = revoked.wait_for(|closed| *closed) => Reply::fixed(Outcome::UpstreamFailure),
                     _ = tokio::time::sleep(timeout) => Reply::fixed(Outcome::UpstreamFailure),
-                    outcome = self.client.send(endpoint, key, request.body) => outcome,
+                    outcome = self.client.send(&endpoint, key, request.body) => outcome,
                 }
             }
             _ => Reply::fixed(Outcome::UpstreamFailure),
@@ -418,6 +409,8 @@ pub(crate) fn audit_mode_change(
     let mut row = AuditRow {
         request: rand::random(),
         program: [0; 16],
+        program_name: "operator".to_owned(),
+        node_name: String::new(),
         node,
         key_name: name.to_owned(),
         host: None,

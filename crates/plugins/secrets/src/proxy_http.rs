@@ -1,4 +1,4 @@
-//! Sends one authenticated HTTP request to a reviewed HTTPS endpoint.
+//! Sends one authenticated HTTP request to a host authorized by its vault key.
 //!
 //! The response goes through the key's trusted-host policy before any upstream
 //! bytes reach the caller.
@@ -23,23 +23,23 @@ use zeroize::Zeroizing;
 /// Bound DNS, connect, TLS and delivery together so a service cannot keep a request open.
 const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// One path and method from the proxy operator's reviewed list.
-pub struct ReviewedEndpoint {
-    /// Canonical rule that must also appear in the app grant and the vault entry.
+/// Parsed HTTPS request that still needs authorization from the key policy.
+pub struct HttpsEndpoint {
+    /// Requested method and URL, checked before any key is opened.
     pub(crate) destination: Destination,
     /// Parsed canonical URL. The caller never controls connection settings.
     url: Url,
 }
 
-impl ReviewedEndpoint {
+impl HttpsEndpoint {
     /// Accept an exact HTTPS URL and method, with no query, user info or fragment.
     #[must_use]
     pub fn new(destination: Destination) -> Option<Self> {
-        let url = destination.reviewed_url()?;
+        let url = destination.https_url()?;
         Some(Self { destination, url })
     }
 
-    /// The host name from reviewed configuration, suitable for audit records.
+    /// The parsed hostname compared with the vault's policy.
     pub(crate) fn host(&self) -> &str {
         &self.url[Position::BeforeHost..Position::AfterHost]
     }
@@ -56,7 +56,7 @@ pub enum Outcome {
 
 /// HTTPS client using the same protected operating system root store as release downloads.
 pub(crate) struct Client(
-    /// TLS policy shared for requests to reviewed public HTTPS endpoints.
+    /// TLS policy shared for requests to approved HTTPS hosts.
     pub(crate) SslConnector,
 );
 
@@ -78,7 +78,7 @@ impl Client {
     /// Open one verified connection and send one request. A redirect ends this operation.
     pub(crate) async fn send(
         &self,
-        endpoint: &ReviewedEndpoint,
+        endpoint: &HttpsEndpoint,
         key: StoredKey,
         body: Bytes,
     ) -> Reply {
@@ -89,10 +89,10 @@ impl Client {
             .unwrap_or_else(|| Reply::fixed(Outcome::UpstreamFailure))
     }
 
-    /// The request credential reaches the wire only after TLS has verified the reviewed host.
+    /// The request credential reaches the wire only after TLS has verified the authorized host.
     async fn exchange(
         &self,
-        endpoint: &ReviewedEndpoint,
+        endpoint: &HttpsEndpoint,
         key: StoredKey,
         body: Bytes,
     ) -> Option<Reply> {
@@ -124,7 +124,7 @@ impl Drop for AbortConnection {
     }
 }
 
-/// Use the reviewed origin and path instead of copying any inbound header or URI.
+/// Use the parsed HTTPS origin and path instead of copying any inbound header or URI.
 fn request(url: &Url, method: &str, key: &StoredKey, body: Bytes) -> Option<Request<Full<Bytes>>> {
     let (name, value) = authorization_header(key)?;
     Request::builder()

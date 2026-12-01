@@ -36,11 +36,6 @@ impl Auth {
         let proxy_node = checked_node(scope.proxy_node)?;
         let program_node = checked_node(scope.program.node)?;
         let expires_at = scope.expires_at;
-        let scope_json = serde_json::to_string(&scope)?;
-        if scope_json.len() > infraternal_plugin_api::MAX_ACTION_BYTES - 256 {
-            return Err(Error::Invalid);
-        }
-        Grant::from_approval(scope).map_err(|_| Error::Invalid)?;
         if expires_at.is_some_and(|expiry| expiry <= now) {
             return Err(Error::Invalid);
         }
@@ -48,6 +43,16 @@ impl Auth {
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
         let person = self.proxy_operator(&mut tx, &key).await?;
         require_separate_nodes(&mut tx, proxy_node, program_node).await?;
+        // The node label comes from enrolled inventory. Only its numeric ID authorizes a request.
+        scope.program.node_name = sqlx::query_scalar("SELECT name FROM mesh_nodes WHERE id=?")
+            .bind(program_node)
+            .fetch_one(&mut *tx)
+            .await?;
+        let scope_json = serde_json::to_string(&scope)?;
+        if scope_json.len() > infraternal_plugin_api::MAX_ACTION_BYTES - 256 {
+            return Err(Error::Invalid);
+        }
+        Grant::from_approval(scope).map_err(|_| Error::Invalid)?;
         sqlx::query("DELETE FROM credential_proxy_grants WHERE approved_at IS NULL AND request_deadline<=MAX(?,unixepoch())")
             .bind(now).execute(&mut *tx).await?;
         let pending: i64 = sqlx::query_scalar(
@@ -142,6 +147,7 @@ impl Auth {
         require_separate_nodes(&mut tx, row.get("proxy_node"), row.get("program_node")).await?;
         let mut scope: GrantScope = serde_json::from_str(row.get("scope_json"))?;
         scope.host_approval = host_approval.clone();
+        let detail = program_detail(&scope);
         let serialized_scope = serde_json::to_string(&scope)?;
         Grant::from_approval(scope).map_err(|_| Error::Invalid)?;
         let active_bytes: i64 = sqlx::query_scalar(
@@ -178,22 +184,33 @@ impl Auth {
             .execute(&mut *tx)
             .await?;
         bump_generation(&mut tx, row.get("proxy_node")).await?;
-        write_audit(&mut tx, &session.user_id, "secrets.proxy.approve", id, now).await?;
+        write_audit(
+            &mut tx,
+            &session.user_id,
+            "secrets.proxy.approve",
+            id,
+            now,
+            &detail,
+        )
+        .await?;
         if let Some(approval) = host_approval {
-            sqlx::query(
-                "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
-                 VALUES (?,'secrets.proxy.host_decision',?,0,MAX(?,unixepoch()),?)",
+            let mut host_detail = detail.clone();
+            host_detail["host_approval"] = serde_json::to_value(approval)?;
+            write_audit(
+                &mut tx,
+                &session.user_id,
+                "secrets.proxy.host_decision",
+                id,
+                now,
+                &host_detail,
             )
-            .bind(&session.user_id)
-            .bind(id)
-            .bind(now)
-            .bind(serde_json::to_string(&approval)?)
-            .execute(&mut *tx)
             .await?;
         }
         tx.commit().await?;
         infraternal_plugin_secrets::proxy_policy::coordinator_changed();
-        Ok(json!({"grant": id}))
+        let mut receipt = detail;
+        receipt["grant"] = json!(id);
+        Ok(receipt)
     }
 
     /// Let the initiating key check its request. No new credential is sent with the receipt.
@@ -208,7 +225,7 @@ impl Auth {
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
         let person = self.proxy_operator(&mut tx, &key).await?;
         let row = sqlx::query(
-            "SELECT id,approved_at FROM credential_proxy_grants
+            "SELECT id,approved_at,scope_json FROM credential_proxy_grants
              WHERE request_hash=? AND requester=? AND requester_key_hash=?
                AND request_deadline>MAX(?,unixepoch())",
         )
@@ -220,11 +237,15 @@ impl Auth {
         .await?
         .ok_or(Error::Denied)?;
         tx.commit().await?;
+        let scope: GrantScope = serde_json::from_str(row.get("scope_json"))?;
+        let mut receipt = program_detail(&scope);
         if row.get::<Option<i64>, _>("approved_at").is_some() {
-            Ok(json!({"state":"done","grant":row.get::<&str, _>("id")}))
+            receipt["state"] = json!("done");
+            receipt["grant"] = json!(row.get::<&str, _>("id"));
         } else {
-            Ok(json!({"state":"pending"}))
+            receipt["state"] = json!("pending");
         }
+        Ok(receipt)
     }
 
     /// Revoke from a currently scoped operator key. New use of this record fails immediately.
@@ -237,17 +258,27 @@ impl Auth {
         let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?.to_string();
         let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
         let actor = self.proxy_operator(&mut tx, &hash(bearer)).await?;
-        let node: Option<i64> = sqlx::query_scalar(
+        let revoked: Option<(i64, String)> = sqlx::query_as(
             "UPDATE credential_proxy_grants SET revoked_at=MAX(?,unixepoch())
-             WHERE id=? AND approved_at IS NOT NULL AND revoked_at IS NULL RETURNING proxy_node",
+             WHERE id=? AND approved_at IS NOT NULL AND revoked_at IS NULL RETURNING proxy_node,scope_json",
         )
         .bind(now)
         .bind(&id)
         .fetch_optional(&mut *tx)
         .await?;
-        let applied_target = if let Some(node) = node {
+        let applied_target = if let Some((node, scope)) = &revoked {
+            let scope: GrantScope = serde_json::from_str(scope)?;
+            let node = *node;
             let version = bump_generation(&mut tx, node).await?;
-            write_audit(&mut tx, &actor, "secrets.proxy.revoke", &id, now).await?;
+            write_audit(
+                &mut tx,
+                &actor,
+                "secrets.proxy.revoke",
+                &id,
+                now,
+                &program_detail(&scope),
+            )
+            .await?;
             Some((node, version))
         } else {
             sqlx::query_as::<_, (i64, i64)>(
@@ -264,7 +295,7 @@ impl Auth {
             |(node, version)| json!({"revoked": true, "node": node, "generation": version}),
         );
         tx.commit().await?;
-        if node.is_some() {
+        if revoked.is_some() {
             infraternal_plugin_secrets::proxy_policy::coordinator_changed();
         }
         Ok(receipt)
@@ -327,7 +358,7 @@ impl Auth {
             } else {
                 "secrets.proxy.unmark"
             };
-            write_audit(&mut tx, &actor, action, &node.to_string(), now).await?;
+            write_audit(&mut tx, &actor, action, &node.to_string(), now, &json!({})).await?;
         }
         tx.commit().await?;
         if changed != 0 {
@@ -392,6 +423,16 @@ async fn bump_generation(tx: &mut Transaction<'_, Sqlite>, node: i64) -> Result<
     ).bind(node).fetch_one(&mut **tx).await?)
 }
 
+/// Public identity shared by approval receipts and audit events.
+fn program_detail(scope: &GrantScope) -> Value {
+    json!({
+        "program_name": scope.program.name,
+        "node_name": scope.program.node_name,
+        "program_node": scope.program.node,
+        "key_name": scope.key_name,
+    })
+}
+
 /// Record the authority change alongside the state change, with no proof or credentials.
 async fn write_audit(
     tx: &mut Transaction<'_, Sqlite>,
@@ -399,15 +440,17 @@ async fn write_audit(
     action: &str,
     id: &str,
     now: i64,
+    detail: &Value,
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
-         VALUES (?,?,?,0,MAX(?,unixepoch()),'{}')",
+         VALUES (?,?,?,0,MAX(?,unixepoch()),?)",
     )
     .bind(actor)
     .bind(action)
     .bind(id)
     .bind(now)
+    .bind(detail.to_string())
     .execute(&mut **tx)
     .await?;
     Ok(())

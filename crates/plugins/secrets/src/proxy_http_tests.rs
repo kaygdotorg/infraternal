@@ -87,7 +87,7 @@ fn review_requires_a_canonical_https_target() {
         ("GET", "https://127.0.0.1/v1"),
     ] {
         assert!(
-            ReviewedEndpoint::new(Destination {
+            HttpsEndpoint::new(Destination {
                 method: method.into(),
                 url: url.into()
             })
@@ -95,7 +95,7 @@ fn review_requires_a_canonical_https_target() {
         );
     }
     assert!(
-        ReviewedEndpoint::new(Destination {
+        HttpsEndpoint::new(Destination {
             method: "POST".into(),
             url: "https://api.example.com/v1".into(),
         })

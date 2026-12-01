@@ -1,8 +1,8 @@
 //! Credential proxy grant and program credential checks (D415).
 //!
 //! The app's approval service supplies live grant records. The request
-//! transport supplies the authenticated mesh node. Neither identity nor the
-//! proxy's local destination review can be taken from HTTP request headers.
+//! transport supplies the authenticated mesh node. The local key's vault
+//! entry owns the one host policy.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::Rng as _;
@@ -73,12 +73,18 @@ pub async fn await_applied(node: u64, generation: i64) -> bool {
 }
 
 /// One program registered on a mesh node.
-#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Program {
     /// Authenticated mesh node.
     pub node: u64,
     /// Program identifier within the node.
     pub uid: [u8; 16],
+    /// Human name chosen when the CLI requests the grant.
+    #[serde(default)]
+    pub name: String,
+    /// Display name copied from coordinator inventory, never used as identity.
+    #[serde(default)]
+    pub node_name: String,
 }
 
 /// Source and role supplied by the authenticated mesh transport and control plane.
@@ -144,19 +150,19 @@ impl RenewalKey {
 /// The renewal verifier cannot be reused as a MAC for a different product purpose.
 const RENEWAL_DOMAIN: &[u8] = b"infraternal/credential-proxy/renewal-verifier/v1";
 
-/// One exact allowed method and HTTPS URL.
+/// One requested method and canonical HTTPS URL.
 #[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Destination {
     /// Case-sensitive HTTP method.
     pub method: String,
-    /// Full HTTPS URL from local endpoint review.
+    /// The HTTPS URL whose host the vault must authorize.
     pub url: String,
 }
 
 impl Destination {
-    /// Check an exact reviewed HTTPS target and refuse tunnel and header-echo methods.
-    pub(crate) fn reviewed_url(&self) -> Option<url::Url> {
+    /// Parse a canonical HTTPS target and refuse tunnel and header-echo methods.
+    pub(crate) fn https_url(&self) -> Option<url::Url> {
         if self.url.len() > 2048 {
             return None;
         }
@@ -221,19 +227,6 @@ impl HostApproval {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
     }
-
-    /// The choice may affect only a host already present in the immutable grant.
-    #[must_use]
-    pub fn covers(&self, destinations: &[Destination]) -> bool {
-        self.valid()
-            && destinations.iter().any(|destination| {
-                destination
-                    .reviewed_url()
-                    .and_then(|url| url.domain().map(str::to_owned))
-                    .as_deref()
-                    == Some(self.host.as_str())
-            })
-    }
 }
 
 /// Immutable request fields covered by the app approval.
@@ -249,8 +242,6 @@ pub struct GrantScope {
     pub program: Program,
     /// Vault entry named by the approver.
     pub key_name: String,
-    /// Methods and exact HTTPS endpoints named by the approver.
-    pub destinations: Vec<Destination>,
     /// Exclusive deadline in UTC seconds, or no deadline for a standing grant.
     pub expires_at: Option<i64>,
     /// Public verifier for the program's private renewal proof.
@@ -272,22 +263,18 @@ impl Grant {
     /// Materialize a grant after the app approval has been verified and persisted.
     ///
     /// # Errors
-    /// Refuses malformed scopes, unreviewable HTTPS destinations and local programs.
+    /// Refuses malformed scopes and programs on the proxy node.
     pub fn from_approval(scope: GrantScope) -> Result<Self, Refusal> {
         if scope.program.node == scope.proxy_node {
             return Err(Refusal::Identity);
         }
         if !crate::auth::is_safe_identifier(&scope.key_name)
-            || scope.destinations.is_empty()
-            || scope.destinations.len() > 32
+            || scope.program.name.len() > 64
+            || !crate::auth::is_safe_identifier(&scope.program.name)
             || scope
                 .host_approval
                 .as_ref()
-                .is_some_and(|approval| !approval.covers(&scope.destinations))
-            || scope
-                .destinations
-                .iter()
-                .any(|destination| destination.reviewed_url().is_none())
+                .is_some_and(|approval| !approval.valid())
         {
             return Err(Refusal::Destination);
         }
@@ -322,8 +309,8 @@ impl Grant {
     }
 
     /// The program named in the grant, for the trusted audit writer.
-    pub(crate) fn program(&self) -> Program {
-        self.scope.program
+    pub(crate) fn program(&self) -> &Program {
+        &self.scope.program
     }
 
     /// The local vault name that the app approved.
@@ -378,6 +365,7 @@ impl Grant {
         claims.extend_from_slice(&self.scope.program.node.to_be_bytes());
         claims.extend_from_slice(&self.scope.program.uid);
         claims.extend_from_slice(&expires_at.to_be_bytes());
+        claims.extend_from_slice(self.scope.key_name.as_bytes());
         claims
     }
 }
@@ -387,7 +375,7 @@ impl Grant {
 pub enum Refusal {
     /// The node or program did not match the grant.
     Identity,
-    /// Required destination or method approval was absent.
+    /// A grant contains malformed key or host approval metadata.
     Destination,
     /// The credential or grant deadline has passed.
     Expired,
@@ -503,17 +491,15 @@ impl Authority {
         Ok(Credential { expires_at, tag })
     }
 
-    /// Check access under both the live grant and the proxy's reviewed destination list.
+    /// Authenticate the program and resolve its key under the current grant.
     ///
     /// # Errors
-    /// Refuses a wrong node or credential, inactive grant or credential, or unapproved destination.
+    /// Refuses a wrong node or credential, or a grant that has expired or been revoked.
     pub fn authorize<'a>(
         &self,
         grant: &'a Grant,
         caller: MeshPeer,
         credential: &Credential,
-        reviewed: &[Destination],
-        destination: &Destination,
         now: i64,
     ) -> Result<&'a str, Refusal> {
         grant.check_peer(caller)?;
@@ -526,9 +512,6 @@ impl Authority {
         grant.check_active(now)?;
         if now >= credential.expires_at {
             return Err(Refusal::Expired);
-        }
-        if !reviewed.contains(destination) || !grant.scope.destinations.contains(destination) {
-            return Err(Refusal::Destination);
         }
         Ok(&grant.scope.key_name)
     }

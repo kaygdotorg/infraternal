@@ -437,7 +437,7 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
             ["secrets", "key", "add"],
             "Add a key to this node's credential proxy vault.",
             "Run as root on an assigned proxy node.",
-            ["Pipe the key on standard input. The policy file contains only reviewed destination and header settings."],
+            ["Pipe the key on standard input. The policy file contains only approved hosts and header settings."],
             JsonSchema::object(
                 vec![
                     ("name".to_owned(), JsonSchema::string("A unique local key name.")),
@@ -491,14 +491,11 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
             ["secrets", "key", "mode"],
             "Set the audited global host policy for this key.",
             "Run as root on the assigned credential proxy node.",
-            ["Use listed, any, or deny-all. The program grant and reviewed endpoints still apply."],
+            ["Use listed to follow the key's approved hosts, or deny-all to block every host."],
             JsonSchema::object(
                 vec![
                     ("name".to_owned(), JsonSchema::string("Local key name.")),
-                    (
-                        "mode".to_owned(),
-                        JsonSchema::string("listed, any, or deny-all."),
-                    ),
+                    ("mode".to_owned(), JsonSchema::string("listed or deny-all.")),
                 ],
                 vec!["name".to_owned(), "mode".to_owned()],
             ),
@@ -524,7 +521,7 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
                 ("grant", "Approved grant ID."),
                 ("proof_file", "Private program identity file."),
                 ("method", "HTTP method saved in the grant."),
-                ("url", "Exact reviewed HTTPS destination."),
+                ("url", "The HTTPS URL on an approved host."),
             ].into_iter().map(|(name, description)| (name.to_owned(), JsonSchema::string(description))).collect(),
             ["proxy", "grant", "proof_file", "method", "url"].into_iter().map(str::to_owned).collect(),
         ),
@@ -587,15 +584,17 @@ fn proxy_commands() -> impl Iterator<Item = ActionDefinition> {
         definition.effect = infraternal_plugin_api::Effect::Write;
         definition.input = infraternal_plugin_api::SchemaRef("SecretsProxyCommand");
         definition.output = infraternal_plugin_api::SchemaRef("SecretsProxyReceipt");
-        hosted_action(
-            definition,
-            command,
-            JsonSchema::object(
-                vec![(argument.to_owned(), JsonSchema::string(label))],
-                vec![argument.to_owned()],
-            ),
-        )
-        .with_cli_positionals([argument])
+        let mut fields = vec![(argument.to_owned(), JsonSchema::string(label))];
+        let mut required = vec![argument.to_owned()];
+        if id == "secrets.proxy.grant.request" {
+            fields.push((
+                "program_name".to_owned(),
+                JsonSchema::string("A name for the AI program, such as claude or ci-bot."),
+            ));
+            required.push("program_name".to_owned());
+        }
+        hosted_action(definition, command, JsonSchema::object(fields, required))
+            .with_cli_positionals([argument])
     })
 }
 

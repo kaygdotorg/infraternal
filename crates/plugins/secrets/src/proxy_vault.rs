@@ -24,8 +24,8 @@ use zeroize::Zeroizing;
 const MAX_KEYS: usize = 128;
 /// Long bearer credentials still fit within one request header.
 const MAX_KEY_BYTES: usize = 4096;
-/// A single key can cover a short list of reviewed service endpoints.
-const MAX_DESTINATIONS: usize = 32;
+/// Bound the initial host policy for one small key entry.
+const MAX_HOSTS: usize = 128;
 
 /// How a vault key is added to the approved request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,14 +45,14 @@ pub enum Injection {
     },
 }
 
-/// Per-key exception applied only after the program grant and reviewed endpoint checks.
+/// Global switch applied after the program grant is verified.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostMode {
     /// Unknown hosts ask for an app approval.
     #[default]
     Listed,
-    /// Permit any otherwise reviewed and granted host.
+    /// A legacy value which still requires proof for each unknown host.
     Any,
     /// Refuse every use of this key.
     DenyAll,
@@ -67,7 +67,7 @@ pub struct HostPolicy {
     pub mode: HostMode,
     /// True allows and trusts normal replies. False retains a denial.
     #[serde(default)]
-    hosts: BTreeMap<String, bool>,
+    pub hosts: BTreeMap<String, bool>,
     /// Existing review requests, one per key and host while a decision is pending.
     #[serde(default)]
     pending: BTreeSet<String>,
@@ -80,11 +80,9 @@ pub struct HostPolicy {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyPolicy {
-    /// Exact method and URL pairs on which this value may be used.
-    pub destinations: Vec<Destination>,
     /// The approved authentication header.
     pub injection: Injection,
-    /// Stored per-key host decisions and the global exception.
+    /// The key’s approved hosts, denied hosts and global switch.
     #[serde(default)]
     pub host_policy: HostPolicy,
 }
@@ -173,11 +171,15 @@ impl ProxyVault {
             || value.is_empty()
             || value.len() > MAX_KEY_BYTES
             || !value.bytes().all(|byte| byte.is_ascii_graphic())
-            || policy.destinations.len() > MAX_DESTINATIONS
-            || policy
-                .destinations
-                .iter()
-                .any(|destination| destination.reviewed_url().is_none())
+            || policy.host_policy.mode == HostMode::Any
+            || policy.host_policy.hosts.len() > MAX_HOSTS
+            || policy.host_policy.hosts.keys().any(|host| {
+                !crate::proxy_policy::HostApproval {
+                    host: host.clone(),
+                    choice: HostChoice::Always,
+                }
+                .valid()
+            })
             || !policy.injection.valid()
         {
             return Err(VaultFailure::Invalid);
@@ -203,12 +205,16 @@ impl ProxyVault {
     }
 
     /// Change the per-key global mode through the node's operator path.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn set_mode(
         &self,
         name: &str,
         mode: HostMode,
         now: i64,
     ) -> Result<(), VaultFailure> {
+        if mode == HostMode::Any {
+            return Err(VaultFailure::HostDenied);
+        }
         let _guard = self.edit_guard()?;
         let (mut db, generation) = self.load(now)?;
         let (entry, mut policy) = Self::entry_policy(&db, name)?;
@@ -263,7 +269,7 @@ impl ProxyVault {
         now: i64,
     ) -> Result<StoredKey, VaultFailure> {
         let host = destination
-            .reviewed_url()
+            .https_url()
             .and_then(|url| url.domain().map(str::to_owned))
             .ok_or(VaultFailure::Invalid)?;
         // Stored hosts need only a read. Unknown hosts and app choices retry
@@ -455,18 +461,9 @@ impl KeyPolicy {
         }
     }
 
-    /// Resolve prior app decisions and the immutable initial operator host list.
+    /// Read the key's sole persistent list of allowed and denied hosts.
     fn stored_host(&self, host: &str) -> Option<bool> {
-        self.host_policy.hosts.get(host).copied().or_else(|| {
-            self.destinations
-                .iter()
-                .any(|destination| {
-                    destination
-                        .reviewed_url()
-                        .is_some_and(|url| url.domain() == Some(host))
-                })
-                .then_some(true)
-        })
+        self.host_policy.hosts.get(host).copied()
     }
 
     /// Resolve the same key host for all grants while keeping once choices independent.
@@ -497,7 +494,6 @@ impl KeyPolicy {
             Some((id, HostChoice::Once)) if self.host_policy.spent.insert(id) => {
                 Ok((false, Some(HostChoice::Once)))
             }
-            _ if self.host_policy.mode == HostMode::Any => Ok((false, None)),
             _ if self.host_policy.pending.contains(host) => Err(VaultFailure::HostApprovalPending),
             _ => Err(VaultFailure::HostApprovalRequired),
         }

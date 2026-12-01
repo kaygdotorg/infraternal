@@ -2,7 +2,7 @@
 
 use super::*;
 use infraternal_plugin_secrets::proxy_policy::{
-    Destination, GrantScope, HostApproval, HostChoice, Program, RenewalKey,
+    GrantScope, HostApproval, HostChoice, Program, RenewalKey,
 };
 
 /// A scoped CLI key can stage, but only the app's exact tap can approve a standing grant.
@@ -36,12 +36,10 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
                 program: Program {
                     node: 101,
                     uid: [4; 16],
+                    name: "ci-bot".into(),
+                    node_name: "untrusted label".into(),
                 },
                 key_name: "release".into(),
-                destinations: vec![Destination {
-                    method: "GET".into(),
-                    url: "https://api.example.com/status".into(),
-                }],
                 expires_at: None,
                 renewal_verifier: RenewalKey::generate().verifier(),
                 host_approval: None,
@@ -65,6 +63,10 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
         .await
         .unwrap();
     assert!(shown["scope"]["expires_at"].is_null());
+    assert_eq!(shown["scope"]["program"]["name"], "ci-bot");
+    assert_eq!(shown["scope"]["program"]["node_name"], "program");
+    assert_eq!(pending["program_name"], "ci-bot");
+    assert_eq!(pending["node_name"], "program");
     let host_approval = HostApproval {
         host: "api.example.com".into(),
         choice: HostChoice::Once,

@@ -1,9 +1,23 @@
 //! Tests that refusals on the service entry point are audited and never dial upstream.
 
 use super::*;
-use crate::{VaultId, VaultKey, proxy_policy::Program};
+use crate::{
+    VaultId, VaultKey,
+    proxy_policy::Program,
+    proxy_vault::{HostPolicy, Injection, KeyPolicy},
+};
 
-/// Revoked or unreviewed work is refused before reading a vault or opening a socket.
+/// Configure the sole host list for the synthetic key.
+fn key_policy(host: &str) -> KeyPolicy {
+    let mut host_policy = HostPolicy::default();
+    host_policy.hosts.insert(host.to_owned(), true);
+    KeyPolicy {
+        injection: Injection::Bearer,
+        host_policy,
+    }
+}
+
+/// A new host waits for approval, and revocation blocks the same program.
 #[tokio::test]
 async fn admission_audits_refusals_with_only_configured_metadata() {
     let scratch = tempfile::tempdir().unwrap();
@@ -17,9 +31,10 @@ async fn admission_audits_refusals_with_only_configured_metadata() {
         program: Program {
             node: 1,
             uid: [4; 16],
+            name: "ci-bot".into(),
+            node_name: "build-01".into(),
         },
         key_name: "release".into(),
-        destinations: vec![destination.clone()],
         expires_at: None,
         renewal_verifier: RenewalKey::from_bytes([3; 32]).verifier(),
         host_approval: None,
@@ -31,7 +46,15 @@ async fn admission_audits_refusals_with_only_configured_metadata() {
         VaultKey::generate(),
     )
     .unwrap();
-    let proxy = CredentialProxy::new(7, vault, vec![], scratch.path().join("audit.jsonl")).unwrap();
+    let value = VaultKey::generate();
+    let value = zeroize::Zeroizing::new(base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        value.as_bytes(),
+    ));
+    vault
+        .add("release", &key_policy("stored.example.com"), &value, 100)
+        .unwrap();
+    let proxy = CredentialProxy::new(7, vault, scratch.path().join("audit.jsonl")).unwrap();
     let caller = MeshPeer {
         node: 1,
         credential_proxy: false,
@@ -47,7 +70,7 @@ async fn admission_audits_refusals_with_only_configured_metadata() {
     };
     assert_eq!(
         proxy.execute(&approved, request).await.status(),
-        StatusCode::FORBIDDEN
+        StatusCode::PRECONDITION_REQUIRED
     );
     approved.revoke();
     let request = Use {
@@ -61,18 +84,23 @@ async fn admission_audits_refusals_with_only_configured_metadata() {
         StatusCode::FORBIDDEN
     );
     let rows = proxy.recent_uses().unwrap();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].result, UseResult::Refused);
-    assert_eq!(rows[1].result, UseResult::Refused);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].result, UseResult::Started);
+    assert_eq!(rows[1].result, UseResult::HostReviewRequired);
+    assert_eq!(rows[2].result, UseResult::Refused);
     assert_eq!(rows[0].node, 1);
     assert_eq!(rows[0].key_name, "release");
-    assert!(rows.iter().all(|row| row.host.is_none()));
+    assert!(
+        rows.iter()
+            .all(|row| row.host.as_deref() == Some("api.example.com")
+                && row.program_name == "ci-bot"
+                && row.node_name == "build-01")
+    );
 }
 
 /// The HTTPS service receives the key, while the caller receives an empty proxy response.
 #[tokio::test]
 async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
-    use crate::proxy_vault::{Injection, KeyPolicy};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use hyper::header::{AUTHORIZATION, LOCATION};
     use hyper_util::rt::TokioIo;
@@ -126,16 +154,7 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
     )
     .unwrap();
     vault
-        .add(
-            "release",
-            &KeyPolicy {
-                destinations: vec![destination.clone()],
-                injection: Injection::Bearer,
-                host_policy: Default::default(),
-            },
-            &value,
-            now().unwrap(),
-        )
+        .add("release", &key_policy("localhost"), &value, now().unwrap())
         .unwrap();
     let program_key = RenewalKey::generate();
     let grant = Grant::from_approval(GrantScope {
@@ -144,21 +163,16 @@ async fn https_uses_the_vault_key_and_drops_echoes_from_the_response() {
         program: Program {
             node: 1,
             uid: [4; 16],
+            name: "ci-bot".into(),
+            node_name: "build-01".into(),
         },
         key_name: "release".into(),
-        destinations: vec![destination.clone()],
         expires_at: None,
         renewal_verifier: program_key.verifier(),
         host_approval: None,
     })
     .unwrap();
-    let mut proxy = CredentialProxy::new(
-        7,
-        vault,
-        vec![ReviewedEndpoint::new(destination.clone()).unwrap()],
-        scratch.path().join("audit.jsonl"),
-    )
-    .unwrap();
+    let mut proxy = CredentialProxy::new(7, vault, scratch.path().join("audit.jsonl")).unwrap();
     proxy.client = client;
     let caller = MeshPeer {
         node: 1,
@@ -251,7 +265,7 @@ fn tls_fixture() -> (openssl::ssl::SslAcceptor, Client) {
 #[tokio::test]
 #[ignore = "latency measurement, run explicitly on the performance host"]
 async fn request_latency_fixture() {
-    use crate::proxy_vault::{Injection, KeyPolicy, StoredKey};
+    use crate::proxy_vault::StoredKey;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use hyper_util::rt::TokioIo;
     use std::{convert::Infallible, pin::Pin, time::Instant};
@@ -292,16 +306,7 @@ async fn request_latency_fixture() {
     )
     .unwrap();
     vault
-        .add(
-            "latency",
-            &KeyPolicy {
-                destinations: vec![destination.clone()],
-                injection: Injection::Bearer,
-                host_policy: Default::default(),
-            },
-            &value,
-            now().unwrap(),
-        )
+        .add("latency", &key_policy("localhost"), &value, now().unwrap())
         .unwrap();
     let enrollment = RenewalKey::generate();
     let grant = Grant::from_approval(GrantScope {
@@ -310,27 +315,23 @@ async fn request_latency_fixture() {
         program: Program {
             node: 1,
             uid: [4; 16],
+            name: "ci-bot".into(),
+            node_name: "build-01".into(),
         },
         key_name: "latency".into(),
-        destinations: vec![destination.clone()],
         expires_at: None,
         renewal_verifier: enrollment.verifier(),
         host_approval: None,
     })
     .unwrap();
-    let mut proxy = CredentialProxy::new(
-        7,
-        vault,
-        vec![ReviewedEndpoint::new(destination.clone()).unwrap()],
-        scratch.path().join("audit.jsonl"),
-    )
-    .unwrap();
+    let mut proxy = CredentialProxy::new(7, vault, scratch.path().join("audit.jsonl")).unwrap();
     proxy.client = client;
     let peer = MeshPeer {
         node: 1,
         credential_proxy: false,
     };
     let credential = proxy.renew(&grant, peer, &enrollment).unwrap();
+    let endpoint = HttpsEndpoint::new(destination.clone()).unwrap();
     let mut direct = Vec::new();
     let mut proxied = Vec::new();
     let mut added = Vec::new();
@@ -342,10 +343,7 @@ async fn request_latency_fixture() {
             pass_response: true,
             applied: None,
         };
-        let outcome = proxy
-            .client
-            .send(&proxy.reviewed[0], key, Bytes::new())
-            .await;
+        let outcome = proxy.client.send(&endpoint, key, Bytes::new()).await;
         let base = start.elapsed().as_micros();
         assert_eq!(outcome.outcome, Outcome::Acknowledged);
         let start = Instant::now();

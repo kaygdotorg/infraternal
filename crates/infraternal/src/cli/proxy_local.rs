@@ -57,7 +57,7 @@ pub fn run(command: &str, matches: &ArgMatches, json_output: bool) -> ExitCode {
                 ),
                 io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound => (
                     Exit::NotAllowed,
-                    "Run as root on an assigned credential proxy node. Check the local reviewed endpoints.",
+                    "Run as root on an assigned credential proxy node.",
                 ),
                 _ => (
                     Exit::Failed,
@@ -109,7 +109,6 @@ fn key_mode(state: &Path, matches: &ArgMatches) -> io::Result<()> {
         .ok_or(io::ErrorKind::InvalidInput)?;
     let mode = match matches.get_one::<String>("mode").map(String::as_str) {
         Some("listed") => HostMode::Listed,
-        Some("any") => HostMode::Any,
         Some("deny-all") => HostMode::DenyAll,
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
@@ -133,15 +132,20 @@ fn answer(
         use std::fmt::Write as _;
         let mut lines = String::new();
         for row in rows {
-            let program = serde_json::from_value::<[u8; 16]>(row["program"].clone()).map_or_else(
-                |_| "unknown".to_owned(),
-                |id| uuid::Uuid::from_bytes(id).to_string(),
-            );
+            let program = match row["program_name"].as_str().filter(|name| !name.is_empty()) {
+                Some(name) => name.to_owned(),
+                None => serde_json::from_value::<[u8; 16]>(row["program"].clone()).map_or_else(
+                    |_| "unknown".to_owned(),
+                    |id| uuid::Uuid::from_bytes(id).to_string(),
+                ),
+            };
+            let node = row["node_name"].as_str().filter(|name| !name.is_empty());
+            let label = node.map_or_else(|| program.clone(), |node| format!("{program} on {node}"));
             let _ = writeln!(
                 lines,
                 "{}  {}  {}  {}  {}",
                 row["time"].as_i64().unwrap_or(0),
-                program,
+                label,
                 row["key_name"].as_str().unwrap_or("-"),
                 row["host"].as_str().unwrap_or("-"),
                 row["result"]
