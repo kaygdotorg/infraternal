@@ -5730,8 +5730,15 @@ access (#341 B19).
      - **Heading size.** One H1 per window: 20 px desktop, 22 px phone.
      - **Row heights.** One-line rows are 32 px, two-line rows are 44 px
        (D372 points here).
-     - **Phone tab bar.** Four tabs the person chooses plus More (a scrolling
-       variant is compared on a real phone before final).
+     - **Phone tab bar.** ~~Four tabs the person chooses plus More~~ *(Amended
+       2026-12-01/02 below)* (a scrolling variant is compared on a real phone
+       before final).
+       - *Amended (owner, 2026-12-01/02, #691):* No "More" tab on the phone
+         tab bar ("we don't need the more thing on the tab bar, that should
+         be in settings"). The tab bar holds the top-level items only; the
+         rest is reached from Settings and search. The phone tab bar is a
+         floating rounded capsule ("we just need the shape and aesthetics"
+         of a liquid-glass bar, not the glass effect).
      - **Phone search.** A fixed Search button on the bottom bar; pull-down
        only as an extra on lists.
      - **Desktop sidebar.** Three scroll blocks (Workspaces, sections, Inbox)
