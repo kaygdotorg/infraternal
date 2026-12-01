@@ -329,13 +329,20 @@ fn serve_control(data: &Path) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// An owner, a member, a second member, and two rootful Linux nodes under different tags.
+/// An owner, an administrator, a member, a second member, and two rootful Linux nodes under
+/// different tags.
 async fn seed(pool: &SqlitePool) {
-    for (id, owner) in [("owner", 1), ("member", 0), ("other", 0)] {
-        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,?,?,'fixture',?,?)")
+    for (id, owner, admin) in [
+        ("owner", 1, 0),
+        ("admin", 0, 1),
+        ("member", 0, 0),
+        ("other", 0, 0),
+    ] {
+        sqlx::query("INSERT INTO users(id,name,owner,admin,recovery_hash,username,display_name) VALUES(?,?,?,?,'fixture',?,?)")
             .bind(id)
             .bind(id)
             .bind(owner)
+            .bind(admin)
             .bind(id)
             .bind(id)
             .execute(pool)
@@ -831,6 +838,15 @@ impl Server {
         }
     }
 
+    /// Everyone the audit names for calls from `surface`.
+    async fn recorded_people(&self, surface: &str) -> Vec<String> {
+        sqlx::query_scalar("SELECT DISTINCT COALESCE(person_id,'') FROM action_audit WHERE surface=? ORDER BY 1")
+            .bind(surface)
+            .fetch_all(&self.pool)
+            .await
+            .expect("recorded people")
+    }
+
     /// The changes recorded for `surface`: `(action, target, state, result)`, oldest first.
     async fn changes(&self, surface: &str) -> Vec<(String, String, String, String)> {
         sqlx::query_as("SELECT action_id,COALESCE(target_id,''),state,result FROM action_audit WHERE surface=? AND minute IS NULL ORDER BY id")
@@ -1099,6 +1115,12 @@ fn settled(state: &Value) -> Value {
     })
 }
 
+/// The account a call by `person` is recorded for: the local operator's calls are the owner's
+/// (D400), whoever the test holds credentials of.
+fn recorded_for(surface: &str, person: &str) -> String {
+    if surface == "local" { "owner" } else { person }.to_owned()
+}
+
 /// One audit row as [`Server::changes`] reads it.
 fn row(action: &str, target: &str, state: &str, result: &str) -> (String, String, String, String) {
     (action.into(), target.into(), state.into(), result.into())
@@ -1109,10 +1131,23 @@ fn row(action: &str, target: &str, state: &str, result: &str) -> (String, String
 /// once with its surface, target and outcome.
 #[tokio::test]
 async fn the_update_actions_have_the_same_effect_on_all_five_surfaces() {
+    update_parity("owner").await;
+}
+
+/// D410, #643: an administrator holds the same grant as the owner, with their own session and
+/// key, so the whole parity holds for them too. The server machine's operator is nobody's role.
+#[tokio::test]
+async fn an_administrator_runs_every_update_action_on_all_five_surfaces() {
+    update_parity("admin").await;
+}
+
+/// Run the update sequence on every surface with `person`'s credentials and compare the answers,
+/// the effects and the audit.
+async fn update_parity(person: &str) {
     let server = server().await;
     let mut seen = Vec::new();
     for surface in SURFACES {
-        let held = server.held("owner").await;
+        let held = server.held(person).await;
         let before = server.channel.applied.seen().len();
         let go = |action: &'static str, input: Value| server.run(surface, &held, action, input);
         let status = go("release.update.status", json!({})).await.unwrap();
@@ -1195,6 +1230,11 @@ async fn the_update_actions_have_the_same_effect_on_all_five_surfaces() {
                 "{surface} {action}"
             );
         }
+        assert_eq!(
+            server.recorded_people(surface).await,
+            [recorded_for(surface, person)],
+            "{surface}"
+        );
     }
     assert_eq!(seen[0]["check"][0], "staged");
     assert_eq!(seen[0]["set"]["automatic"], false);
@@ -1210,6 +1250,18 @@ async fn the_update_actions_have_the_same_effect_on_all_five_surfaces() {
 /// assignment, and every surface then answers that there is no such node.
 #[tokio::test]
 async fn the_publish_assignment_has_the_same_effect_on_all_five_surfaces() {
+    publish_parity("owner").await;
+}
+
+/// D410, #643: an administrator with no Mesh role marks, unmarks and lists publish nodes on
+/// every surface, as the owner does.
+#[tokio::test]
+async fn an_administrator_assigns_publish_nodes_on_all_five_surfaces() {
+    publish_parity("admin").await;
+}
+
+/// Run the publish assignment sequence on every surface with `person`'s credentials.
+async fn publish_parity(person: &str) {
     let server = server().await;
     // A rootless host is not eligible.
     let rootless = uuid::Uuid::from_u128(900);
@@ -1224,7 +1276,7 @@ async fn the_publish_assignment_has_the_same_effect_on_all_five_surfaces() {
         .await
         .unwrap();
     for surface in SURFACES {
-        let held = server.held("owner").await;
+        let held = server.held(person).await;
         let go = |action: &'static str, input: Value| server.run(surface, &held, action, input);
         let covered = json!({"node": format!("node-{COVERED}")});
         let marked = go(PUBLISH_MARK, covered.clone()).await.unwrap();
@@ -1271,18 +1323,20 @@ async fn the_publish_assignment_has_the_same_effect_on_all_five_surfaces() {
             .fetch_all(&server.pool)
             .await
             .unwrap();
+        let actor = recorded_for(surface, person);
         assert_eq!(
             ledger,
             [
-                (PUBLISH_MARK.to_owned(), "owner".to_owned()),
-                (PUBLISH_UNMARK.to_owned(), "owner".to_owned()),
+                (PUBLISH_MARK.to_owned(), actor.clone()),
+                (PUBLISH_UNMARK.to_owned(), actor.clone()),
             ],
             "{surface}"
         );
+        assert_eq!(server.recorded_people(surface).await, [actor], "{surface}");
     }
     // Two assigned nodes leave: one by retiring its host, which removes the node in the same
     // transaction (#173), one by removing the node row.
-    let held = server.held("owner").await;
+    let held = server.held(person).await;
     for node in ["node-101", "node-102"] {
         server
             .run("web", &held, PUBLISH_MARK, json!({ "node": node }))
@@ -1304,7 +1358,7 @@ async fn the_publish_assignment_has_the_same_effect_on_all_five_surfaces() {
         .await
         .unwrap();
     for surface in SURFACES {
-        let held = server.held("owner").await;
+        let held = server.held(person).await;
         for node in ["node-101", "node-102"] {
             for action in [PUBLISH_MARK, PUBLISH_UNMARK] {
                 assert_eq!(
@@ -1424,6 +1478,58 @@ async fn a_missing_or_ended_authority_is_refused_and_recorded_on_every_remote_su
         .unwrap()["automatic"]
         .clone();
     assert_eq!(automatic, true);
+}
+
+/// D410, #643: a member and a removed account are refused every governed action on every remote
+/// surface, each refusal is on record and nothing changes. The removed account here keeps its
+/// role, session and key, so the grant itself refuses it, whatever else removal erases.
+#[tokio::test]
+async fn a_member_and_a_removed_administrator_are_refused_every_governed_action() {
+    let server = server().await;
+    let node = json!({"node": COVERED.to_string()});
+    let attempts = [
+        ("release.update.status", json!({})),
+        ("release.update.check", json!({"version": OLDER})),
+        ("release.update.apply", json!({})),
+        ("release.update.rollback", json!({"version": OLDER})),
+        ("release.update.cancel", json!({})),
+        ("release.update.history", json!({})),
+        ("release.update.settings", json!({"automatic": false})),
+        (PUBLISH_LIST, json!({})),
+        (PUBLISH_MARK, node.clone()),
+        (PUBLISH_UNMARK, node),
+    ];
+    let member = server.held("member").await;
+    let removed = server.held("admin").await;
+    sqlx::query("UPDATE users SET removed_at=? WHERE id='admin'")
+        .bind(now())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    for (person, held) in [("member", &member), ("admin", &removed)] {
+        for surface in &SURFACES[1..] {
+            for (action, input) in &attempts {
+                assert_eq!(
+                    server.run(surface, held, action, input.clone()).await,
+                    Err("not permitted".to_owned()),
+                    "{person} {surface} {action}"
+                );
+            }
+            let (denied, other): (i64, i64) = sqlx::query_as("SELECT COALESCE(SUM(calls) FILTER (WHERE state='denied'),0),COALESCE(SUM(calls) FILTER (WHERE state<>'denied'),0) FROM action_audit WHERE surface=? AND person_id=?")
+                .bind(surface)
+                .bind(person)
+                .fetch_one(&server.pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                (denied, other),
+                (i64::try_from(attempts.len()).unwrap(), 0),
+                "{person} {surface}"
+            );
+        }
+    }
+    assert!(!server.assigned(COVERED).await);
+    assert_eq!(server.channel.applied.seen(), Vec::<String>::new());
 }
 
 /// A release that changed between the check one surface saw and the apply it asks for is refused,
@@ -1574,7 +1680,8 @@ async fn every_refused_http_action_reads_not_permitted() {
 }
 
 /// The Mac release check and its cancel (#685) pass the same check as every governed action: the
-/// owner's browser needs no tap for them, anyone else is refused, and each call is on record.
+/// browser of the owner or an administrator needs no tap for them, a member and a removed account
+/// are refused, and each call is on record.
 #[tokio::test]
 async fn the_mac_release_check_passes_the_one_authority_check() {
     let server = server().await;
@@ -1582,14 +1689,24 @@ async fn the_mac_release_check_passes_the_one_authority_check() {
     let cancel = json!({"request": "124c343d-e54e-43cb-be54-d02f84b7f294"});
     // The owner's tap is an hour old: a read does not need the admin window.
     let owner = server.session("owner", 3600).await;
+    let admin = server.session("admin", 3600).await;
     let member = server.session("member", 0).await;
+    let (_, answer) = server.web(&admin, "release.latest", macos.clone()).await;
+    assert_ne!(answer["error"], "not permitted", "{answer}");
+    let (ok, answer) = server
+        .web(&admin, "release.latest.cancel", cancel.clone())
+        .await;
+    assert!(ok, "{answer}");
     let (_, answer) = server.web(&owner, "release.latest", macos.clone()).await;
     assert_ne!(answer["error"], "not permitted", "{answer}");
     let (ok, answer) = server
         .web(&owner, "release.latest.cancel", cancel.clone())
         .await;
     assert!(ok, "{answer}");
-    for (action, input) in [("release.latest", macos), ("release.latest.cancel", cancel)] {
+    for (action, input) in [
+        ("release.latest", macos.clone()),
+        ("release.latest.cancel", cancel.clone()),
+    ] {
         let (ok, answer) = server.web(&member, action, input).await;
         assert!(!ok, "{action} {answer}");
         assert_eq!(answer["error"], "not permitted", "{action}");
@@ -1611,10 +1728,22 @@ async fn the_mac_release_check_passes_the_one_authority_check() {
     assert_eq!(
         rows,
         [
+            row("admin", "release.latest", false),
             row("member", "release.latest", true),
             row("owner", "release.latest", false),
+            row("admin", "release.latest.cancel", false),
             row("member", "release.latest.cancel", true),
             row("owner", "release.latest.cancel", false),
         ]
     );
+    sqlx::query("UPDATE users SET removed_at=? WHERE id='admin'")
+        .bind(now())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    for (action, input) in [("release.latest", macos), ("release.latest.cancel", cancel)] {
+        let (ok, answer) = server.web(&admin, action, input).await;
+        assert!(!ok, "removed: {action} {answer}");
+        assert_eq!(answer["error"], "not permitted", "removed: {action}");
+    }
 }
