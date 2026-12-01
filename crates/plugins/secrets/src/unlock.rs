@@ -24,6 +24,9 @@
 //!    trusted device encrypt `AccountDek` under the SAS-authenticated ECDH key.
 //!    The server sees only ciphertext and has at most one `1 / 2^33` guess.
 
+/// Unlocking a signed-in device by scanning its QR code with an unlocked one.
+pub mod qr;
+
 use crate::envelope::{
     VaultEnvelope, VaultId, VaultKey, account_key_binding, verify_and_open_vault_envelope,
 };
@@ -132,6 +135,18 @@ pub enum UnlockError {
     /// Underlying cryptographic primitive failed unexpectedly.
     #[error("cryptographic operation failed")]
     CryptoFailed,
+    /// The scanned text is not an unlock code of this app.
+    #[error("this is not an unlock code")]
+    InvalidQrCode,
+    /// The session already holds the account key, so there is nothing to ask for.
+    #[error("vault is already unlocked")]
+    AlreadyUnlocked,
+    /// The unlock code was made by the app of another server.
+    #[error("the unlock code belongs to another server")]
+    WrongServer,
+    /// This device already approved the code.
+    #[error("the unlock code was already used")]
+    AlreadyUsed,
     /// Vault envelope verification failed after unwrapping the vault key.
     #[error("vault envelope verification failed: {0}")]
     Envelope(#[from] crate::envelope::EnvelopeError),
@@ -1270,6 +1285,9 @@ pub struct VaultUnlockSession {
     user_id: String,
     device_id: String,
     state: VaultSessionState,
+    /// Checks and approves other devices' QR requests. It outlives locking, so a
+    /// code stays used.
+    qr_approver: qr::QrApprover,
 }
 
 /// Observable non-secret lock state of a [`VaultUnlockSession`].
@@ -1293,6 +1311,8 @@ enum VaultSessionState {
     LockedNoPrf,
     /// Waiting for a trusted device to approve `pending`.
     WaitingForApproval(Box<PendingUnlockClient>),
+    /// Showing a QR code and waiting for the phone that scans it.
+    WaitingForQr(Box<qr::QrNewDevice>),
     /// Holds the unlocked [`AccountDek`] in memory.
     Unlocked(AccountDek),
 }
@@ -1304,7 +1324,7 @@ impl std::fmt::Debug for VaultUnlockSession {
             .field("user_id", &self.user_id)
             .field("device_id", &self.device_id)
             .field("state", &self.lock_state())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -1320,6 +1340,7 @@ impl VaultUnlockSession {
             user_id: user_id.to_owned(),
             device_id: device_id.to_owned(),
             state: VaultSessionState::LockedAwaitingPasskey,
+            qr_approver: qr::QrApprover::new(user_id, device_id)?,
         })
     }
 
@@ -1329,7 +1350,9 @@ impl VaultUnlockSession {
         match &self.state {
             VaultSessionState::LockedAwaitingPasskey => VaultLockState::LockedAwaitingPasskey,
             VaultSessionState::LockedNoPrf => VaultLockState::LockedNoPrf,
-            VaultSessionState::WaitingForApproval(_) => VaultLockState::WaitingForApproval,
+            VaultSessionState::WaitingForApproval(_) | VaultSessionState::WaitingForQr(_) => {
+                VaultLockState::WaitingForApproval
+            }
             VaultSessionState::Unlocked(_) => VaultLockState::Unlocked,
         }
     }
@@ -1464,7 +1487,7 @@ impl VaultUnlockSession {
         pending.confirm_match_words(confirmed_words)
     }
 
-    /// Cancels or handles denial of an in-flight trusted-device approval request, staying locked.
+    /// Cancels or handles denial of a waiting approval or QR request, staying locked.
     pub fn cancel_or_deny_approval(&mut self) {
         self.state = VaultSessionState::LockedNoPrf;
     }
@@ -1510,6 +1533,102 @@ impl VaultUnlockSession {
         let seal = seal_account_dek_to_device(device_key, &dek, &self.user_id, &self.device_id)?;
         self.state = VaultSessionState::Unlocked(dek);
         Ok(seal)
+    }
+
+    /// Starts unlocking this device by QR code. Returns the message for the server.
+    ///
+    /// # Errors
+    /// Returns [`UnlockError`] if the session is already unlocked or the device
+    /// name is malformed.
+    pub fn start_qr_unlock(
+        &mut self,
+        device_name: &str,
+        now: i64,
+    ) -> Result<qr::QrStart, UnlockError> {
+        if matches!(self.state, VaultSessionState::Unlocked(_)) {
+            return Err(UnlockError::AlreadyUnlocked);
+        }
+        let pending = qr::QrNewDevice::start(&self.user_id, &self.device_id, device_name, now)?;
+        let message = pending.message().clone();
+        self.state = VaultSessionState::WaitingForQr(Box::new(pending));
+        Ok(message)
+    }
+
+    /// The text of the QR code to show while waiting.
+    ///
+    /// # Errors
+    /// Returns [`UnlockError::Locked`] if no QR request is waiting.
+    pub fn qr_unlock_text(&self, origin: &str) -> Result<Zeroizing<String>, UnlockError> {
+        let VaultSessionState::WaitingForQr(ref pending) = self.state else {
+            return Err(UnlockError::Locked);
+        };
+        pending.qr_text(origin)
+    }
+
+    /// Takes the server's record of the waiting QR request.
+    ///
+    /// # Errors
+    /// Returns [`UnlockError`] and ends the request if the record is not its own.
+    pub fn accept_qr_record(&mut self, record: &qr::QrRequest) -> Result<(), UnlockError> {
+        let VaultSessionState::WaitingForQr(ref mut pending) = self.state else {
+            return Err(UnlockError::Locked);
+        };
+        let result = pending.accept_record(record);
+        if result.is_err() {
+            self.state = VaultSessionState::LockedNoPrf;
+        }
+        result
+    }
+
+    /// Ends the waiting QR request with the server's answer. The account key stays
+    /// in memory only: after a lock or a restart the device asks again.
+    ///
+    /// # Errors
+    /// Returns [`UnlockError`] and stays locked if the answer does not open.
+    pub fn finish_qr_unlock(&mut self, answer: &qr::QrAnswer, now: i64) -> Result<(), UnlockError> {
+        if !matches!(self.state, VaultSessionState::WaitingForQr(_)) {
+            return Err(UnlockError::Locked);
+        }
+        let waiting = std::mem::replace(&mut self.state, VaultSessionState::LockedNoPrf);
+        let VaultSessionState::WaitingForQr(pending) = waiting else {
+            return Err(UnlockError::Locked);
+        };
+        self.state = VaultSessionState::Unlocked((*pending).open(answer, now)?);
+        Ok(())
+    }
+
+    /// Checks another device's QR request from this unlocked device.
+    ///
+    /// # Errors
+    /// Returns [`UnlockError::Locked`] if this device is not unlocked, or any
+    /// error from [`qr::QrApprover::review`].
+    pub fn review_qr_unlock(
+        &self,
+        scan: qr::QrScan,
+        record: &qr::QrRequest,
+        now: i64,
+    ) -> Result<qr::QrReview, UnlockError> {
+        let VaultSessionState::Unlocked(_) = self.state else {
+            return Err(UnlockError::Locked);
+        };
+        self.qr_approver.review(scan, record, now)
+    }
+
+    /// Seals the account key for a reviewed QR request, after the confirmation and
+    /// the passkey tap.
+    ///
+    /// # Errors
+    /// Returns [`UnlockError::Locked`] if this device is not unlocked, or any
+    /// error from [`qr::QrApprover::approve`].
+    pub fn approve_qr_unlock(
+        &mut self,
+        review: qr::QrReview,
+        now: i64,
+    ) -> Result<qr::QrApproval, UnlockError> {
+        let VaultSessionState::Unlocked(ref dek) = self.state else {
+            return Err(UnlockError::Locked);
+        };
+        self.qr_approver.approve(review, dek, now)
     }
 
     /// Locks the session immediately and zeroizes the in-memory [`AccountDek`].
