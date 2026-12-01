@@ -308,10 +308,12 @@ impl NetworkChangeReceiver {
     }
 }
 
+/// Unit tests for [`NetworkChanges`] generation, lag recovery and monotonic windows.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Publishing increments generation, updates latest snapshots, and delivers to all subscribers.
     #[tokio::test]
     async fn publish_increments_generation_and_notifies_subscribers() {
         let bus = NetworkChanges::new();
@@ -351,6 +353,7 @@ mod tests {
         assert_eq!(rx_b.recv().await, Some(src));
     }
 
+    /// A receiver that falls behind more than the channel capacity skips the lost prefix and keeps reading.
     #[tokio::test]
     async fn lagged_receiver_recovers_to_latest_buffered_events() {
         let bus = NetworkChanges::new();
@@ -372,6 +375,7 @@ mod tests {
         assert_eq!(seen, last);
     }
 
+    /// `changed_within` checks only recovery-triggering events against the monotonic window.
     #[test]
     fn changed_within_uses_monotonic_window() {
         let bus = NetworkChanges::new();

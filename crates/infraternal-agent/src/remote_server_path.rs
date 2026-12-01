@@ -1056,6 +1056,7 @@ pub(super) async fn run_observed(
                         }
                     }
                     tokio::select! {
+                        // sleep: bounded retry backoff between reconnect attempts, woken on network change.
                         () = tokio::time::sleep(retry_delay(backoff, attempt_started.elapsed())) => {
                             backoff = (backoff * 2).min(MAX_BACKOFF);
                         }
@@ -1166,6 +1167,7 @@ pub(super) async fn run_observed(
                         attempt_started.elapsed()
                     };
                     tokio::select! {
+                        // sleep: bounded retry backoff between fallback reconnects, woken on network change.
                         () = tokio::time::sleep(retry_delay(backoff, elapsed)) => {
                             backoff = (backoff * 2).min(MAX_BACKOFF);
                         }
@@ -1230,6 +1232,7 @@ async fn run_https(
             HttpsOutcome::Unreachable => {}
         }
         tokio::select! {
+            // sleep: bounded retry backoff between HTTPS reconnects, woken on network change.
             () = tokio::time::sleep(retry_delay(backoff, started.elapsed())) => {
                 backoff = (backoff * 2).min(MAX_BACKOFF);
             }

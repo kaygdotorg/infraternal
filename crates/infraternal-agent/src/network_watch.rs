@@ -95,6 +95,7 @@ struct BurstCoalescer {
     pending: Option<PendingBurst>,
 }
 
+/// One pending coalesced burst: its quiet deadline, hard cap, and merged source flag.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 struct PendingBurst {
     deadline: tokio::time::Instant,
@@ -140,32 +141,45 @@ mod linux_filter {
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
     };
 
-    /// Netlink message types we inspect.
+    /// Netlink message type for link additions and flag updates.
     pub(super) const RTM_NEWLINK: u16 = 16;
+    /// Netlink message type for link removals.
     pub(super) const RTM_DELLINK: u16 = 17;
+    /// Netlink message type for interface address additions and refreshes.
     pub(super) const RTM_NEWADDR: u16 = 20;
+    /// Netlink message type for interface address removals.
     pub(super) const RTM_DELADDR: u16 = 21;
+    /// Netlink message type for route additions and replacements.
     pub(super) const RTM_NEWROUTE: u16 = 24;
+    /// Netlink message type for route removals.
     pub(super) const RTM_DELROUTE: u16 = 25;
 
-    /// Interface flags of interest (loopback is ignored; UP|RUNNING are tracked).
+    /// Interface is administratively up.
     const IFF_UP: u32 = 0x1;
+    /// Loopback interface flag (ignored by the watcher).
     const IFF_LOOPBACK: u32 = 0x8;
+    /// Interface carrier is running.
     const IFF_RUNNING: u32 = 0x40;
+    /// Bitmask of link flags whose transitions indicate a real link state change.
     const TRACKED_LINK_FLAGS: u32 = IFF_UP | IFF_RUNNING;
 
-    /// `ifaddrmsg` attribute types.
+    /// `ifaddrmsg` attribute carrying the peer/interface address.
     const IFA_ADDRESS: u16 = 1;
+    /// `ifaddrmsg` attribute carrying the local interface address.
     const IFA_LOCAL: u16 = 2;
 
-    /// `rtmsg` constants: protocol 250 is our own mesh peer-route protocol.
+    /// `rtmsg` protocol 250 is our own mesh peer-route protocol (ignored).
     const MESH_ROUTE_PROTOCOL: u8 = 250;
+    /// Kernel local routing table (ignored).
     const RT_TABLE_LOCAL: u8 = 255;
+    /// Unicast route type; non-unicast routes are ignored.
     const RTN_UNICAST: u8 = 1;
+    /// Cloned route cache flag (ignored).
     const RTM_F_CLONED: u32 = 0x200;
 
-    /// Address families.
+    /// IPv4 address family constant.
     const AF_INET: u8 = 2;
+    /// IPv6 address family constant.
     const AF_INET6: u8 = 10;
 
     /// Minimal state used to suppress duplicate link flags and address lifetime
@@ -320,6 +334,7 @@ mod linux_filter {
     }
 }
 
+/// Linux `NETLINK_ROUTE` async socket task.
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{BurstCoalescer, NetworkChangeKind, NetworkChanges, linux_filter};
@@ -412,6 +427,7 @@ mod linux {
     }
 }
 
+/// macOS `PF_ROUTE` async socket task.
 #[cfg(target_os = "macos")]
 mod macos {
     use super::{BurstCoalescer, NetworkChangeKind, NetworkChanges};
@@ -518,11 +534,13 @@ mod macos {
     }
 }
 
+/// Unit tests for Linux netlink message filtering and burst coalescing.
 #[cfg(test)]
 mod tests {
     use super::{BurstCoalescer, COALESCE_MAX_DELAY, COALESCE_QUIET, linux_filter};
     use std::time::Duration;
 
+    /// Build a synthetic aligned netlink message header + payload.
     fn nlmsg(nlmsg_type: u16, payload: &[u8]) -> Vec<u8> {
         let len = (16 + payload.len()) as u32;
         let mut out = Vec::with_capacity(len as usize);
@@ -535,6 +553,7 @@ mod tests {
         out
     }
 
+    /// Build a synthetic `ifinfomsg` payload for link tests.
     fn ifinfomsg(ifindex: i32, flags: u32) -> Vec<u8> {
         let mut p = vec![0u8; 16];
         p[4..8].copy_from_slice(&ifindex.to_ne_bytes());
@@ -542,6 +561,7 @@ mod tests {
         p
     }
 
+    /// Build a synthetic IPv4 `ifaddrmsg` payload with an `IFA_LOCAL` attribute.
     fn ifaddrmsg_v4(ifindex: u32, prefixlen: u8, ip: [u8; 4]) -> Vec<u8> {
         let mut p = vec![0u8; 8];
         p[0] = 2; // AF_INET
@@ -554,6 +574,7 @@ mod tests {
         p
     }
 
+    /// Build a synthetic `rtmsg` payload for route filtering tests.
     fn rtmsg(table: u8, protocol: u8, rtm_type: u8, flags: u32) -> Vec<u8> {
         let mut p = vec![0u8; 12];
         p[0] = 2; // AF_INET
@@ -564,6 +585,8 @@ mod tests {
         p
     }
 
+    /// Loopback, mesh peer routes, local table routes and address refreshes are ignored;
+    /// real unicast routes and address adds/removals are classified accurately.
     #[test]
     fn linux_filter_ignores_loopback_mesh_routes_and_refreshes() {
         let mut state = linux_filter::WatchState::default();
@@ -620,6 +643,7 @@ mod tests {
         assert_eq!(linux_filter::classify_datagram(&add_new, &mut state), None);
     }
 
+    /// Rapid kernel events merge into one burst, preserve `source_changed`, and never exceed `COALESCE_MAX_DELAY`.
     #[tokio::test(start_paused = true)]
     async fn burst_coalescer_merges_and_preserves_source_changed_up_to_cap() {
         let mut coalescer = BurstCoalescer::default();
