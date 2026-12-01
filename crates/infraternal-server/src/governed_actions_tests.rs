@@ -1534,6 +1534,40 @@ async fn a_member_and_a_removed_administrator_are_refused_every_governed_action(
     assert_eq!(server.channel.applied.seen(), Vec::<String>::new());
 }
 
+/// #643, #686 (J1557 probe 1): a removed holder of a Mesh role that was left behind, with a live
+/// session and key, lists and marks nothing on any remote surface. Removal deletes all three in one
+/// transaction, so this needs a hand-made database; the refusal is defence in depth.
+#[tokio::test]
+async fn a_removed_mesh_role_holder_is_refused_on_every_remote_surface() {
+    let server = server().await;
+    server.mesh_role("member", None).await;
+    let held = server.held("member").await;
+    for surface in &SURFACES[1..] {
+        server
+            .run(surface, &held, PUBLISH_LIST, json!({}))
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE users SET removed_at=? WHERE id='member'")
+        .bind(now())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    for surface in &SURFACES[1..] {
+        for (action, input) in [
+            (PUBLISH_LIST, json!({})),
+            (PUBLISH_MARK, json!({"node": COVERED.to_string()})),
+        ] {
+            assert_eq!(
+                server.run(surface, &held, action, input).await,
+                Err("not permitted".to_owned()),
+                "{surface} {action}"
+            );
+        }
+    }
+    assert!(!server.assigned(COVERED).await);
+}
+
 /// A release that changed between the check one surface saw and the apply it asks for is refused,
 /// whichever surface staged the other one.
 #[tokio::test]

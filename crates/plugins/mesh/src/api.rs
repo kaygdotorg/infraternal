@@ -1911,11 +1911,27 @@ struct ViewAccess {
     tags: BTreeSet<String>,
 }
 
+/// Whether `person` is an account that has not been removed. A removed account holds no role,
+/// whatever rows it left behind (#643, #686).
+async fn account_active(
+    tx: &mut Transaction<'_, Sqlite>,
+    person: &str,
+) -> Result<bool, MeshApiError> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND removed_at IS NULL)")
+        .bind(person)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|error| map_sql_error(error))
+}
+
 /// Derive view visibility from the current server or mesh role.
 async fn view_access(
     tx: &mut Transaction<'_, Sqlite>,
     actor: &str,
 ) -> Result<ViewAccess, MeshApiError> {
+    if !account_active(tx, actor).await? {
+        return Err(MeshApiError::Denied);
+    }
     let owner: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
     )
@@ -1959,6 +1975,9 @@ async fn authorize(
     action: &str,
     required_scopes: &[Vec<String>],
 ) -> Result<(), MeshApiError> {
+    if !account_active(tx, actor).await? {
+        return Err(MeshApiError::Denied);
+    }
     let owner: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
     )
@@ -2002,7 +2021,7 @@ pub(crate) async fn manages_any_node(
     tx: &mut Transaction<'_, Sqlite>,
     person: &str,
 ) -> Result<bool, MeshApiError> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND (owner=1 OR admin=1) AND removed_at IS NULL) OR EXISTS(SELECT 1 FROM mesh_user_roles AS ur JOIN mesh_role_actions AS ra ON ra.role_name=ur.role_name WHERE ur.user_id=?1 AND ra.action=?2)")
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND removed_at IS NULL AND (owner=1 OR admin=1 OR EXISTS(SELECT 1 FROM mesh_user_roles AS ur JOIN mesh_role_actions AS ra ON ra.role_name=ur.role_name WHERE ur.user_id=?1 AND ra.action=?2)))")
         .bind(person)
         .bind(MANAGE_NODES)
         .fetch_one(&mut **tx)

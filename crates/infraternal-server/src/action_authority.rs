@@ -277,8 +277,9 @@ impl Gate {
                     .fetch_one(&mut **tx)
                     .await
                     .map_err(unavailable)?;
-                // The grant is asked before the proof: a tap cannot help a person without one.
-                if !live || !grant.held(tx, person).await? {
+                // The grant is asked before the proof: a tap cannot help a person without one. A removed
+                // account holds nothing, even if its session was left behind.
+                if !live || !active(tx, person).await? || !grant.held(tx, person).await? {
                     return Err(Refusal::NotPermitted);
                 }
                 match action.proof() {
@@ -309,7 +310,10 @@ impl Gate {
                     .api_authorize_key_hash_tx(tx, key_hash, scope, None)
                     .await
                     .map_err(|_| Refusal::Unavailable)?;
-                if holder.as_deref() != Some(person.as_str()) || !grant.held(tx, person).await? {
+                if holder.as_deref() != Some(person.as_str())
+                    || !active(tx, person).await?
+                    || !grant.held(tx, person).await?
+                {
                     return Err(Refusal::NotPermitted);
                 }
                 Ok(Some(person.clone()))
@@ -642,6 +646,17 @@ fn now() -> Result<i64, Refusal> {
 /// Every storage failure of the check refuses without detail.
 fn unavailable(_: sqlx::Error) -> Refusal {
     Refusal::Unavailable
+}
+
+/// Whether `person` is an account that has not been removed. Removal ends a person's sessions,
+/// keys and roles in one transaction; this asks again at every check, so a credential or role that
+/// was left behind (or ended after the call was admitted) still opens nothing (#643, #686).
+async fn active(tx: &mut Transaction<'static, Sqlite>, person: &str) -> Result<bool, Refusal> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND removed_at IS NULL)")
+        .bind(person)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(unavailable)
 }
 
 /// The check on its own, against the shipped schema.

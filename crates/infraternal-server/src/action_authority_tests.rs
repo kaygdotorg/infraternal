@@ -195,6 +195,66 @@ async fn a_browser_needs_the_grant_and_for_a_change_the_admin_window() {
     assert_eq!(admit(&fresh, READ).await.err(), Some(Refusal::NotPermitted));
 }
 
+/// A grant every person holds, so that a test sees only the check's own rules about the caller.
+struct Anyone;
+
+impl Grant for Anyone {
+    fn held<'a>(
+        &'a self,
+        _: &'a mut sqlx::Transaction<'static, sqlx::Sqlite>,
+        _: &'a str,
+    ) -> infraternal_plugin_api::Operation<'a, Result<bool, Refusal>> {
+        Box::pin(async { Ok(true) })
+    }
+}
+
+/// Ask the gate to admit `action` for a caller whose person holds every grant.
+async fn admit_anyone(gate: &Gate, action: ActionDef) -> Result<Arc<dyn Admission>, Refusal> {
+    gate.admit(&ActionCall {
+        action,
+        target: None,
+        grant: &Anyone,
+    })
+    .await
+}
+
+/// #643, #686: a removed account opens nothing, whatever it holds: its session and its key are
+/// refused by the check itself, even when every grant would say yes. Removal deletes both; this
+/// pins the check for a database where it did not, or where removal lands after the call began.
+#[tokio::test]
+async fn a_removed_account_is_refused_with_its_session_and_key_left_behind() {
+    let (pool, auth) = fixture().await;
+    let browser = session(&pool, "member", "browser", 0).await;
+    let cli = key(
+        &pool,
+        &auth,
+        "member",
+        "member",
+        "key",
+        "[\"settings:write\",\"settings:read\"]",
+    )
+    .await;
+    for gate in [&browser, &cli] {
+        for action in [READ, CHANGE] {
+            admit_anyone(gate, action).await.unwrap().finish(Ok(())).await;
+        }
+    }
+    sqlx::query("UPDATE users SET removed_at=unixepoch() WHERE id='member'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for gate in [&browser, &cli] {
+        for action in [READ, CHANGE] {
+            assert_eq!(
+                admit_anyone(gate, action).await.err(),
+                Some(Refusal::NotPermitted),
+                "{}",
+                action.id
+            );
+        }
+    }
+}
+
 /// D333 for keys: the scope, a live key of the claimed person and the grant; no tap; never a
 /// tap-each-time or unscoped action.
 #[tokio::test]

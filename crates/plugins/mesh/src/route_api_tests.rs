@@ -859,3 +859,72 @@ async fn publish_assignment_follows_the_node_management_grant() {
         );
     }
 }
+
+/// #643, #686: a removed account holds no node grant, whatever its role rows say. This is defence
+/// in depth: removal deletes the person's mesh roles, sessions and keys in one transaction, so the
+/// first case needs a hand-made database, and the second is a race inside one request. A holder of
+/// a Mesh role and an administrator are both refused at the point the grant is asked, a list
+/// included, and a person who is not removed still passes.
+#[tokio::test]
+async fn a_removed_account_holds_no_node_grant() {
+    use crate::publish_node_api::{LIST, MARK, run};
+    use crate::test_caller::Caller;
+
+    let (_, [_, node, _], pool) = mesh().await;
+    let host = uuid::Uuid::from_u128(u128::from(node.0) + 100);
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)")
+        .bind(host.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,linux_at_enrollment) VALUES(?,'root@fixture',1)")
+        .bind(host.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE mesh_nodes SET dataplane_host=? WHERE id=?")
+        .bind(host.to_string())
+        .bind(i64::try_from(node.0).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO users(id,name,owner,admin,recovery_hash,username,display_name) VALUES('boss','boss',0,1,'fixture','boss','Boss')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql("INSERT INTO mesh_roles(name,created_at) VALUES('nodes',1); INSERT INTO mesh_role_actions(role_name,action,scope_tag) VALUES('nodes','mesh.manage_nodes',NULL); INSERT INTO mesh_user_roles(user_id,role_name) VALUES('alice','nodes');")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let alice = Caller::web(pool.clone(), "alice");
+    let boss = Caller::web(pool.clone(), "boss");
+    let of = serde_json::to_vec(&json!({"node": node.0.to_string()})).unwrap();
+    for caller in [&alice, &boss] {
+        run(&pool, caller, LIST, b"{}", 1000).await.unwrap();
+    }
+
+    sqlx::query("UPDATE users SET removed_at=1 WHERE id IN ('alice','boss')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (who, caller) in [("role holder", &alice), ("administrator", &boss)] {
+        for (action, input) in [(LIST, b"{}".to_vec()), (MARK, of.clone())] {
+            assert_eq!(
+                run(&pool, caller, action, &input, 1000).await,
+                Err(MeshApiError::NotPermitted),
+                "{who} {action}"
+            );
+        }
+    }
+    // The grant asked again inside the writer transaction, after the call was admitted, refuses
+    // the same account: the commit of a mark by an administrator removed meanwhile.
+    let mut tx = infraternal_plugin_api::storage::begin_immediate(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::api::authorize_node_manager(&mut tx, "boss", i64::try_from(node.0).unwrap()).await,
+        Err(MeshApiError::Denied)
+    );
+    drop(tx);
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT publish_assigned FROM mesh_nodes WHERE id=?")
+            .bind(i64::try_from(node.0).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+}
