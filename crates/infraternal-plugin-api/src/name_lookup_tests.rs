@@ -198,7 +198,11 @@ async fn an_older_attempts_answer_does_not_replace_a_newer_one() {
 /// thread, and a caller that gives up does not free the way for another thread.
 #[tokio::test]
 async fn a_question_under_way_is_not_asked_again() {
-    let flight = SingleFlight::default();
+    // However slow the host runs this test, the question stays young enough to join.
+    let flight = SingleFlight {
+        join_for: Duration::from_secs(600),
+        ..SingleFlight::default()
+    };
     let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let (release, held) = std::sync::mpsc::channel::<()>();
     let held = Arc::new(Mutex::new(held));
@@ -234,6 +238,85 @@ async fn a_question_under_way_is_not_asked_again() {
     release.send(()).unwrap();
     assert_eq!(ask().await.unwrap(), addresses(&[V4]));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// J1487: a question that has run longer than the join time is asked again, since it may
+/// hang on a network that is gone. With two threads under way the next caller joins the
+/// newer one, so no question holds more.
+#[tokio::test]
+async fn an_old_question_is_asked_again_on_at_most_two_threads() {
+    let flight = SingleFlight {
+        join_for: Duration::from_millis(50),
+        ..SingleFlight::default()
+    };
+    let key = ("w.example".to_owned(), 443, Some(Family::V4));
+    // Each caller brings a thread that answers once its gate opens; only a caller that
+    // gets a thread of its own uses it.
+    let ask = |gate: std::sync::mpsc::Receiver<()>| {
+        flight.join(key.clone(), move || {
+            gate.recv().unwrap();
+            Ok(vec![V4.parse().unwrap()])
+        })
+    };
+    let threads = || flight.lock().get(&key).map_or(0, Vec::len);
+    let give_up = Duration::from_millis(10);
+    let (open_first, first) = std::sync::mpsc::channel();
+    assert!(tokio::time::timeout(give_up, ask(first)).await.is_err());
+    assert_eq!(threads(), 1);
+    // sleep: until the first question is older than the join time.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (open_second, second) = std::sync::mpsc::channel();
+    assert!(tokio::time::timeout(give_up, ask(second)).await.is_err());
+    assert_eq!(threads(), 2);
+    // sleep: the second is old too now, and a third thread is not allowed.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (_unused, third) = std::sync::mpsc::channel();
+    let joined = ask(third);
+    tokio::pin!(joined);
+    assert!(tokio::time::timeout(give_up, &mut joined).await.is_err());
+    assert_eq!(threads(), 2);
+    open_second.send(()).unwrap();
+    // The caller gets the newer thread's answer while the first one still hangs.
+    assert_eq!(joined.await.unwrap(), addresses(&[V4]));
+    assert_eq!(threads(), 1);
+    // Let the first thread end.
+    open_first.send(()).unwrap();
+}
+
+/// Poll `work` once; it must still be waiting.
+async fn begin<T>(work: &mut (impl Future<Output = T> + Unpin)) {
+    tokio::select! {
+        biased;
+        _ = work => panic!("still waiting"),
+        () = std::future::ready(()) => {}
+    }
+}
+
+/// J1495-7: the process's questions are joined for one second and asked again after it.
+#[tokio::test]
+async fn a_question_is_joined_for_one_second_by_default() {
+    let flight = SingleFlight::default();
+    tokio::time::pause();
+    let key = ("w.example".to_owned(), 443, None);
+    let ask = || {
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let asked = Box::pin(flight.join(key.clone(), move || {
+            let _ = gate.recv();
+            Ok(Vec::new())
+        }));
+        (asked, open)
+    };
+    let threads = || flight.lock().get(&key).map_or(0, Vec::len);
+    let (mut first, _first_gate) = ask();
+    begin(&mut first).await;
+    tokio::time::advance(Duration::from_millis(900)).await;
+    let (mut second, _second_gate) = ask();
+    begin(&mut second).await;
+    assert_eq!(threads(), 1);
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let (mut third, _third_gate) = ask();
+    begin(&mut third).await;
+    assert_eq!(threads(), 2);
 }
 
 /// J1495-7: lookups of this process share their questions: two at once ask the resolver

@@ -23,8 +23,10 @@
 //! [`ATTEMPT_DELAY`] while the earlier ones go on, keeps the first that connects, and
 //! asks both families again for further addresses.
 //!
-//! A question already under way is joined rather than asked again, so a resolver that
-//! answers nothing holds at most one thread per question.
+//! A question under way for less than [`JOIN_FOR`] is joined rather than asked again.
+//! An older one may hang on a network that is gone, so the next caller asks anew. A
+//! resolver that answers nothing holds at most [`THREADS_PER_QUESTION`] threads per
+//! question.
 //!
 //! The system resolver still answers every question, so VPN resolvers, split DNS and the
 //! hosts file behave as for any other program. This is the only module that calls the
@@ -281,7 +283,7 @@ fn literal(host: &str, port: u16) -> Option<SocketAddr> {
         .map(|address| SocketAddr::new(address, port))
 }
 
-/// Ask the system resolver one question, on Tokio's blocking threads. One already
+/// Ask the system resolver one question, on Tokio's blocking threads. A recent one
 /// under way is joined, not asked again.
 async fn blocking(host: String, port: u16, which: Which) -> Answer {
     let key = (host.clone(), port, which);
@@ -291,49 +293,97 @@ async fn blocking(host: String, port: u16, which: Which) -> Answer {
 /// What a joined question gets: the answer, or the failure's kind and message.
 type Shared = Result<Vec<SocketAddr>, (io::ErrorKind, String)>;
 
+/// How long a question under way is still joined. A call that has run longer may wait
+/// for a resolver of a network that is gone, and would hold up every dial after a change.
+const JOIN_FOR: Duration = Duration::from_secs(1);
+
+/// The most threads one question holds, stuck ones included.
+const THREADS_PER_QUESTION: usize = 2;
+
 /// A question's name, port and what it asks for.
 type Question = (String, u16, Which);
 
-/// The questions under way.
-type Questions = BTreeMap<Question, tokio::sync::watch::Receiver<Option<Shared>>>;
+/// One thread asking a question.
+struct UnderWay {
+    /// When it was asked.
+    began: Instant,
+    /// Its answer, once there is one.
+    answer: tokio::sync::watch::Receiver<Option<Shared>>,
+}
 
-/// At most one blocking thread per question. The system call cannot be cancelled, so
-/// with a resolver that answers nothing, callers that gave up and ask again would
-/// otherwise pile up threads until the pool is full.
-#[derive(Clone, Default)]
-struct SingleFlight(Arc<Mutex<Questions>>);
+/// The threads asking each question, the newest last.
+type Questions = BTreeMap<Question, Vec<UnderWay>>;
+
+/// Few blocking threads per question. The system call cannot be cancelled, so with a
+/// resolver that answers nothing, callers that gave up and ask again would otherwise
+/// pile up threads until the pool is full.
+#[derive(Clone)]
+struct SingleFlight {
+    /// The threads under way.
+    questions: Arc<Mutex<Questions>>,
+    /// How long one is joined; [`JOIN_FOR`] outside tests.
+    join_for: Duration,
+}
+
+impl Default for SingleFlight {
+    fn default() -> Self {
+        Self {
+            questions: Arc::default(),
+            join_for: JOIN_FOR,
+        }
+    }
+}
 
 /// The questions of this process.
 static ASKING: LazyLock<SingleFlight> = LazyLock::new(SingleFlight::default);
 
-/// Takes a question out of the map when its thread ends, however it ends.
+/// Takes a thread's question out of the map when the thread ends, however it ends.
 struct Asked {
     /// The map the question is in.
     flight: SingleFlight,
     /// Which question the thread asks.
     key: Question,
+    /// The thread's answer channel, which tells its entry from the others.
+    answer: tokio::sync::watch::Receiver<Option<Shared>>,
 }
 
 impl Drop for Asked {
     fn drop(&mut self) {
-        self.flight.lock().remove(&self.key);
+        let mut questions = self.flight.lock();
+        if let Some(under_way) = questions.get_mut(&self.key) {
+            under_way.retain(|thread| !thread.answer.same_channel(&self.answer));
+            if under_way.is_empty() {
+                questions.remove(&self.key);
+            }
+        }
     }
 }
 
 impl SingleFlight {
-    /// The answer of the question `key`: of the one under way, or else of `work`, run
-    /// on a blocking thread.
+    /// The answer of the question `key`: of the newest thread asking it, if that one is
+    /// recent or no further thread is allowed, or else of `work`, run on a new blocking
+    /// thread.
     async fn join(&self, key: Question, work: impl FnOnce() -> Answer + Send + 'static) -> Answer {
         let mut answer = {
             let mut questions = self.lock();
-            if let Some(under_way) = questions.get(&key) {
-                under_way.clone()
+            let under_way = questions.entry(key.clone()).or_default();
+            let full = under_way.len() >= THREADS_PER_QUESTION;
+            let joined = under_way
+                .last()
+                .filter(|newest| full || newest.began.elapsed() < self.join_for)
+                .map(|newest| newest.answer.clone());
+            if let Some(joined) = joined {
+                joined
             } else {
                 let (done, answer) = tokio::sync::watch::channel(None);
-                questions.insert(key.clone(), answer.clone());
+                under_way.push(UnderWay {
+                    began: Instant::now(),
+                    answer: answer.clone(),
+                });
                 let asked = Asked {
                     flight: self.clone(),
                     key,
+                    answer: answer.clone(),
                 };
                 // The lock is free before the thread can end.
                 drop(questions);
@@ -359,7 +409,9 @@ impl SingleFlight {
 
     /// The map; a panic elsewhere leaves it usable.
     fn lock(&self) -> std::sync::MutexGuard<'_, Questions> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.questions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
