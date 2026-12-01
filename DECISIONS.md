@@ -5364,6 +5364,15 @@ access (#341 B19).
      - **Route expiry.** D406 sets the public route lease.
        [Publish grill](docs/design/publish-grill.md)
 
+404. **Measure the KDBX library first (owner, 2026-11-29, #609):**
+     - The first task of Secrets slice 1 is to measure `keepass-rs`.
+       Check KDBX round-trip correctness, malformed input, peak memory
+       and CPU per open, and open time.
+     - Use `keepass-rs` if it works and performs well. Otherwise write
+       our own KDBX implementation. Record the measurements and the
+       result before adding the library to the product. The owner
+       approves the slice 1 plan before work starts.
+
 405. **Fork `keepass-rs` 0.17.0, fix its measured defects, and upstream the fixes (owner, 2026-11-29, #609; resolves D404):**
      - **Context:** Task 1 of Secrets slice 1 measured `keepass-rs` 0.17.0
        against `keepassxc-cli` 2.8.0 and `pykeepass` 4.2.0. Open latency and
@@ -5398,6 +5407,9 @@ access (#341 B19).
        CPace on P-256, and only after an independent review of that crate. No
        key-exchange crate is added now. D152 does not list a typed code, so
        building it amends D152.
+     - **D24 (noted 2026-12-01, #609):** D24 ("No passwords") will need an
+       amendment if the owner approves a per-vault password. D24 is unchanged
+       until then.
 
 406. **A public route has a 30 s lease (owner, 2026-11-29, #640, follows
      D403):**
