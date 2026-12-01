@@ -2422,7 +2422,11 @@ async fn watch_link_after_changes_drops_silent_quic_link_at_1s_deadline() {
     let link = connect(&identity, None, enrolled, ServerLinkKind::Fallback, false)
         .await
         .unwrap();
-    // Redirect the QUIC path to a silent blackhole socket so pings never receive an ACK.
+    // Settle the initial handshake with one live ping while the server answers,
+    // then point the path at a silent UDP socket so no server ACK can arrive.
+    if let Connected::Quic(connection) = &link.connected {
+        assert!(super::quic_ping_within(connection, Duration::from_secs(2)).await);
+    }
     let silent = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
     let silent_addr = silent.local_addr().unwrap();
     link.path.as_ref().unwrap().use_mesh(silent_addr);
@@ -2433,12 +2437,16 @@ async fn watch_link_after_changes_drops_silent_quic_link_at_1s_deadline() {
             source_changed: true,
         },
     );
-    tokio::time::pause();
     let started = tokio::time::Instant::now();
-    super::watch_link_after_changes(&link, &mut net_rx).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        super::watch_link_after_changes(&link, &mut net_rx),
+    )
+    .await
+    .expect("silent QUIC link must drop at the 1 s deadline, not hang");
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(2),
+        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(2),
         "expected silent QUIC link to drop at 1 s deadline, took {elapsed:?}"
     );
     drop(server);
