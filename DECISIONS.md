@@ -2784,6 +2784,8 @@ access (#341 B19).
        stays on the machine and is fetched on demand. Results state their
        coverage ("searched 12 of 14 machines"). A machine can be pinned to
        send everything when outage-time completeness matters.
+       - *Amended (owner, 2026-12-01, #580):* the log summary moves to a logs
+         node; without one, the coordinator's machine has that role (see D416).
      - **Engine:** SQLite FTS5 (SQLite already ships) goes to a production
        spike first; our own small index stays a challenger for hot recent
        data. Tantivy is not used (+3.6 MB, new lines searchable too slowly).
@@ -5672,7 +5674,7 @@ access (#341 B19).
      - **Grants.** Grants come from the app only (D410, no exception).
 
 416. **The server becomes the coordinator role (owner, 2026-12-01, #580;
-     extends D163, D197, D402; amends D10, D128, D186; opens HA work under D19, D136):**
+     extends D163, D197, D402; amends D10, D128, D186, D260; opens HA work under D19, D136):**
      - **Coordinator role only.** The server becomes the coordinator role. It
        only coordinates; other duties are node roles (logs, canvas/UI,
        publish, relay, Secrets, credential proxy, backup): "the server should
@@ -5705,6 +5707,9 @@ access (#341 B19).
        of D128 and D186 for recording).
      - **CA after takeover.** After a takeover the CA stays locked until one
        passkey tap (owner, 2026-12-01, agreed; consistent with D168).
+     - **Log summary.** The log summary (D260) moves to a logs node; without
+       one, the coordinator's machine has that role (owner, 2026-12-01,
+       agreed).
 
 417. **Design foundations for the new app shell (owner, 2026-12-01, #691;
      amends D372):** owner replied "agreed" to all 8 recommendations in
