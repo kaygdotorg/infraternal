@@ -5813,3 +5813,12 @@ access (#341 B19).
        on the coordinators end-to-end encrypted.
      - **Rollout order.** Console ships first on web and Mac after the mockup
        is approved.
+     - **Headings and numbers fonts (owner, 2026-12-01/02).** Victor Mono is
+       the default headings font and applies to every heading level. Numbers
+       have a separate font setting.
+     - **Frame-rate meter.** The frame-rate meter lives in Settings →
+       Developer.
+     - **Focus rings.** Focus rings show only for Tab navigation.
+     - **Horizontal scrollbars.** Horizontal scrollbars are hidden.
+     - **Active window accent in lines mode.** The active window's accent is
+       drawn on its title pill in lines mode.
