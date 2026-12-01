@@ -528,7 +528,7 @@ mod macos {
 /// Unit tests for Linux netlink message filtering and burst coalescing.
 #[cfg(test)]
 mod tests {
-    use super::{BurstCoalescer, COALESCE_MAX_DELAY, COALESCE_QUIET, linux_filter};
+    use super::{BurstCoalescer, linux_filter};
     use std::time::Duration;
 
     /// Build a synthetic aligned netlink message header + payload.
@@ -634,23 +634,23 @@ mod tests {
         assert_eq!(linux_filter::classify_datagram(&add_new, &mut state), None);
     }
 
-    /// Rapid kernel events merge into one burst, preserve `source_changed`, and never exceed `COALESCE_MAX_DELAY`.
+    /// Rapid kernel events merge into one burst, preserve `source_changed`, and never exceed 50 ms.
     #[tokio::test(start_paused = true)]
     async fn burst_coalescer_merges_and_preserves_source_changed_up_to_cap() {
         let mut coalescer = BurstCoalescer::default();
         let t0 = tokio::time::Instant::now();
         coalescer.record(t0, false);
-        assert_eq!(coalescer.deadline(), Some(t0 + COALESCE_QUIET));
+        assert_eq!(coalescer.deadline(), Some(t0 + Duration::from_millis(25)));
 
-        // Second event 10 ms later extends deadline and upgrades source_changed.
+        // Second event 10 ms later extends deadline by 25 ms and upgrades source_changed.
         let t1 = t0 + Duration::from_millis(10);
         coalescer.record(t1, true);
-        assert_eq!(coalescer.deadline(), Some(t1 + COALESCE_QUIET));
+        assert_eq!(coalescer.deadline(), Some(t1 + Duration::from_millis(25)));
 
-        // Continuous events cannot push the deadline past COALESCE_MAX_DELAY.
+        // Continuous events cannot push the deadline past the 50 ms cap.
         let t2 = t0 + Duration::from_millis(40);
         coalescer.record(t2, false);
-        assert_eq!(coalescer.deadline(), Some(t0 + COALESCE_MAX_DELAY));
+        assert_eq!(coalescer.deadline(), Some(t0 + Duration::from_millis(50)));
         assert_eq!(coalescer.take(), Some(true));
         assert_eq!(coalescer.deadline(), None);
     }

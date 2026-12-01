@@ -2385,3 +2385,53 @@ async fn https_link_advice_keeps_its_own_window() {
         .unwrap();
     assert!(line.contains("HTTPS server link: 1 more"));
 }
+
+/// J1552 P1-2: `watch_https_after_changes` drops an unanswered HTTPS link at
+/// the concrete 1 s `NETWORK_CHANGE_PING_DEADLINE` (fails if raised to 60 s).
+#[tokio::test(start_paused = true)]
+async fn watch_https_after_changes_drops_silent_link_at_1s_deadline() {
+    let changes = infraternal_plugin_api::network_change::NetworkChanges::new();
+    let mut net_rx = changes.subscribe();
+    let probe = crate::remote_websocket::WebSocketProbe::default();
+    changes.publish(infraternal_plugin_api::network_change::NetworkChangeKind::Address);
+    let started = tokio::time::Instant::now();
+    super::watch_https_after_changes(&probe, &mut net_rx).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(2),
+        "expected silent HTTPS link to drop at 1 s deadline, took {elapsed:?}"
+    );
+}
+
+/// J1552 P1-2: `watch_link_after_changes` drops an unanswered QUIC link at the
+/// concrete 1 s `NETWORK_CHANGE_PING_DEADLINE` (fails if raised to 60 s).
+#[tokio::test]
+async fn watch_link_after_changes_drops_silent_quic_link_at_1s_deadline() {
+    let ca = root();
+    let server = Server::new(
+        &leaf(&ca, true),
+        std::slice::from_ref(&ca.certificate),
+        "127.0.0.1:0".parse().unwrap(),
+    );
+    let enrolled = server.endpoint.local_addr().unwrap();
+    let identity = identity(&ca, enrolled);
+    let link = connect(&identity, None, enrolled, ServerLinkKind::Fallback, false)
+        .await
+        .unwrap();
+    // Redirect the QUIC path to a silent blackhole socket so pings never receive an ACK.
+    let silent = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    link.path.as_ref().unwrap().use_mesh(silent_addr);
+    let changes = infraternal_plugin_api::network_change::NetworkChanges::new();
+    let mut net_rx = changes.subscribe();
+    changes.publish(infraternal_plugin_api::network_change::NetworkChangeKind::Address);
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    super::watch_link_after_changes(&link, &mut net_rx).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(2),
+        "expected silent QUIC link to drop at 1 s deadline, took {elapsed:?}"
+    );
+    drop(server);
+}

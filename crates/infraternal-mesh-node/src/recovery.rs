@@ -769,8 +769,9 @@ mod tests {
         rounds.request(now, false);
         assert!(rounds.due.unwrap() > now + Duration::from_secs(1));
 
-        // A new source address pulls the scheduled round forward to `now` at once.
-        for i in 0..SOURCE_BURST {
+        // A new source address pulls the scheduled round forward to `now` at once
+        // up to the concrete 3-round new-source burst allowance (J1552 P1-2).
+        for i in 0..3u32 {
             let t = now + Duration::from_millis(u64::from(i) * 50);
             rounds.request_new_source(t);
             assert_eq!(rounds.due, Some(t), "source change {i} must run at once");
