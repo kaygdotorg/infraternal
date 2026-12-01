@@ -205,7 +205,7 @@ async function main(host: string): Promise<void> {
     if (!session || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(session)) throw new Error("Missing session");
     await socket.attach(session);
     // The marker is split in the command so echoing the typed command cannot satisfy the output check.
-    await socket.type("NATIVE_PROBE=attached; printf '%s%s\\n' 'native-' "$NATIVE_PROBE"", /\nnative-attached\r?\n/);
+    await socket.type("NATIVE_PROBE=attached; printf '%s%s\\n' 'native-' \"$NATIVE_PROBE\"", /\nnative-attached\r?\n/);
     await socket.resize();
     console.log("PASS open, attach, input, output, resize");
 
@@ -213,7 +213,7 @@ async function main(host: string): Promise<void> {
     await socket.close();
     socket = new TerminalProbe(cookie, socket);
     await socket.attach(session);
-    await socket.type("printf '%s%s\\n' 'resumed-' "$NATIVE_PROBE"", /\nresumed-attached\r?\n/);
+    await socket.type("printf '%s%s\\n' 'resumed-' \"$NATIVE_PROBE\"", /\nresumed-attached\r?\n/);
     if (!socket.tail.includes("native-attached")) throw new Error("Missing retained transcript");
     await socket.end();
     session = undefined;
