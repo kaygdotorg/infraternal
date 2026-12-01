@@ -374,10 +374,11 @@ async fn lost_uninstall_answer_is_asked_again_on_the_next_reconnect() {
     drop(removed);
 }
 
-/// A host that answers no still gives its receipt: the entry retires, and the
-/// removal records that the install stayed (`unreachable`).
+/// #715, D134: a host that answers no is not retired. The removal records that the
+/// install stayed (`unreachable`), asks again on the next reconnect, and the entry
+/// goes only when the host accepts.
 #[tokio::test]
-async fn refused_uninstall_retires_with_the_install_recorded_as_left() {
+async fn refused_uninstall_stays_pending_until_the_host_accepts() {
     let removed = removed().await;
     let mut socket = removed.reconnect().await;
     receipt(&mut socket).await;
@@ -392,7 +393,21 @@ async fn refused_uninstall_retires_with_the_install_recorded_as_left() {
         },
     )
     .await;
-    removed.settles((true, true, "unreachable")).await;
+    removed.settles((false, false, "unreachable")).await;
+    drop(socket);
+    let mut socket = removed.reconnect_until_receipt().await;
+    let (call_id, action, _) = next_call(&mut socket).await;
+    assert_eq!(action, infraternal_plugin_remote::UNINSTALL.id);
+    send(
+        &mut socket,
+        &Frame::Result {
+            call_id,
+            ok: true,
+            json: br#"{"state":"accepted","cleanup":"pending","left":[]}"#,
+        },
+    )
+    .await;
+    removed.settles((true, true, "requested")).await;
     drop(removed);
 }
 

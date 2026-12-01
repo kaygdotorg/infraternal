@@ -330,6 +330,21 @@ impl EnrollmentStore {
             .await?)
     }
 
+    /// Record that the host refused to uninstall, leaving its cleanup receipt outstanding
+    /// (#715): the entry stays listed and the next reconnect asks again.
+    pub(crate) async fn record_uninstall_refused(
+        &self,
+        host: Uuid,
+        person: Uuid,
+    ) -> Result<(), EnrollmentError> {
+        sqlx::query("UPDATE remote_host_removals SET host_cleanup='unreachable' WHERE host_id=? AND uninstall=1 AND host_cleanup='pending' AND EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=remote_host_removals.host_id AND q.person_id=? AND q.confirmed=0)")
+            .bind(host.as_bytes().as_slice())
+            .bind(person.to_string())
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
     /// [`Self::confirm_login_cleanup`], also recording how the host answered
     /// its removal's uninstall request (`host_cleanup`) and the server-known
     /// kernel objects it leaves (`retained`, #409), in the same

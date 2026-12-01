@@ -495,11 +495,14 @@ The removal outbox delivers the rest on the host's cleanup-only reconnect: at on
 after the cut for a connected host, on its return for an offline one. In order:
 `terminal.login.revoke` and its durable receipt (D352); then, if the removal asked
 for it and the host has not accepted yet, `remote.host.uninstall`; then one
-transaction records the answer (`host_cleanup` `requested` or, when the host
-refused, `unreachable`; `retained`, the server-known kernel objects the host left
-in place), confirms the receipt, retires the host and deletes its bootstrap
-inventory. An answer that never arrives confirms nothing, and the next reconnect
-asks again. `requested` means the host accepted, not that its helper finished.
+transaction records the acceptance (`host_cleanup` `requested`; `retained`, the
+server-known kernel objects the host left in place), confirms the receipt,
+retires the host and deletes its bootstrap inventory. An answer that never
+arrives confirms nothing, and the next reconnect asks again. A refusal confirms
+nothing either (#715): `host_cleanup` becomes `unreachable`, the host stays
+listed as removal pending and is asked again until it accepts or the owner uses
+Forget (D369). `requested` means the host accepted, not that its helper
+finished.
 When the host was connected at the click, the removal waits up to five seconds,
 after its commit, for that transaction and then answers `removed` with the host's
 `host_cleanup` and `left` objects; otherwise it answers `pending` with the
@@ -507,7 +510,11 @@ ownership-checked manual command. Legacy non-person owners have no outbox and ge
 one immediate attempt inside the removal instead.
 
 The internal `remote.host.uninstall` action is absent from the browser action
-catalogue. Only a checked managed remote installation registers its handler.
+catalogue. Only a checked managed remote installation registers its handler: an
+SSH-installed service, a Mac install, or the root service `infraternal up`
+installed on Linux (#715). The `up` handler checks the committed install journal
+and the host id, and its transient unit runs the journaled removal of
+`infraternal uninstall --system`, restarting until it completes.
 Its input contains the exact host identity and a dry-run flag; paths never come
 from the action. It revalidates the owned root, marker, launcher, unit, enable
 link and absence of an in-progress bootstrap. A generic `after_write` plugin
