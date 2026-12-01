@@ -467,3 +467,40 @@ fn a_shortened_large_value_has_no_lasting_cost() {
     node.save(&mut db, 3).unwrap();
     others.assert_history_intact(&node.stored(4));
 }
+
+/// A sealed update says which items lose old versions, before anything changes.
+#[test]
+fn a_sealed_update_reports_the_versions_it_drops() {
+    let key = VaultKey::generate();
+    let mut db = new_kdbx_database();
+    let many = login(&mut db, "many");
+    for round in 0..300 {
+        edit(&mut db, many, EditableField::Password, &format!("p{round}"));
+    }
+    let large = login(&mut db, "large");
+    for round in 0..30 {
+        let note = format!("{round}{}", "n".repeat(100 * 1024));
+        edit(&mut db, large, EditableField::Notes, &note);
+    }
+    let few = login(&mut db, "few");
+    edit(&mut db, few, EditableField::Notes, "once");
+
+    let sealed = seal_kdbx_update(&mut db, &VaultId::generate(), 0, &key, "req-count").unwrap();
+    let dropped = sealed.dropped_versions().to_vec();
+    drop(sealed);
+    assert_eq!(
+        history_len(&db.entry(many).unwrap()),
+        300,
+        "nothing changed"
+    );
+    assert_eq!(dropped.len(), 2, "{dropped:?}");
+    assert!(dropped.contains(&(many, 200)), "{dropped:?}");
+    assert!(dropped.contains(&(large, 25)), "{dropped:?}");
+
+    let sealed = seal_kdbx_update(&mut db, &VaultId::generate(), 0, &key, "req-count").unwrap();
+    sealed.adopt();
+    assert_eq!(history_len(&db.entry(many).unwrap()), 100);
+    assert_eq!(history_len(&db.entry(large).unwrap()), 5);
+    let again = seal_kdbx_update(&mut db, &VaultId::generate(), 0, &key, "req-count").unwrap();
+    assert_eq!(again.dropped_versions(), &[]);
+}

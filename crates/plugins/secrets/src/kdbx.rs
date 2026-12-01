@@ -580,11 +580,21 @@ pub struct SealedKdbxUpdate<'db> {
     pub envelope: VaultEnvelope,
     /// The database this was sealed from.
     source: &'db mut Database,
-    /// The database as sealed, when the history limits dropped something.
+    /// The database as sealed, when it differs from the source.
     trimmed: Option<Database>,
+    /// Items that lose old versions, with how many.
+    dropped: Vec<(EntryId, usize)>,
 }
 
 impl SealedKdbxUpdate<'_> {
+    /// Returns every item that loses old versions in this save, with how many, in
+    /// no particular order. Empty when the save drops nothing. A caller can show
+    /// this, and drop the update instead of adopting it.
+    #[must_use]
+    pub fn dropped_versions(&self) -> &[(EntryId, usize)] {
+        &self.dropped
+    }
+
     /// Makes the source database match the sealed file. Call it once the storage
     /// node has the file, and only then: until that point every old version stays.
     pub fn adopt(self) {
@@ -636,7 +646,11 @@ fn seal_with_full_vault_choice<'db>(
     request_id: &str,
     drop_newest_when_full: bool,
 ) -> Result<SealedKdbxUpdate<'db>, KdbxError> {
-    let (trimmed, kdbx_bytes) = trim_and_serialize(db, vault_key, drop_newest_when_full)?;
+    let Written {
+        copy: trimmed,
+        dropped,
+        bytes: kdbx_bytes,
+    } = trim_and_serialize(db, vault_key, drop_newest_when_full)?;
     let next_generation = expected_generation
         .checked_add(1)
         .ok_or(KdbxError::SaveFailed)?;
@@ -651,6 +665,7 @@ fn seal_with_full_vault_choice<'db>(
         envelope,
         source: db,
         trimmed,
+        dropped,
     })
 }
 
@@ -680,13 +695,22 @@ pub fn commit_kdbx_update(
     Ok(receipt)
 }
 
-/// Plans what a save drops and returns the database as written (when it differs
-/// from `db`) with its proven-openable bytes.
+/// A database trimmed and serialized for one save.
+struct Written {
+    /// The database as written, when it differs from the source.
+    copy: Option<Database>,
+    /// Items that lose old versions, with how many.
+    dropped: Vec<(EntryId, usize)>,
+    /// The proven-openable file.
+    bytes: Vec<u8>,
+}
+
+/// Plans what a save drops and serializes the result, proving it opens.
 fn trim_and_serialize(
     db: &Database,
     vault_key: &VaultKey,
     drop_newest_when_full: bool,
-) -> Result<(Option<Database>, Vec<u8>), KdbxError> {
+) -> Result<Written, KdbxError> {
     let mut plan = trim::SavePlan::new(db);
     plan.drop_to_history_budget(false);
     let mut copy = plan.sealed_copy();
@@ -702,7 +726,11 @@ fn trim_and_serialize(
         copy = plan.sealed_copy();
         bytes = save_reopenable_kdbx_bytes(copy.as_ref().unwrap_or(db), vault_key);
     }
-    Ok((copy, bytes?))
+    Ok(Written {
+        copy,
+        dropped: plan.dropped(),
+        bytes: bytes?,
+    })
 }
 
 /// Marks `entry` as edited since the last save.

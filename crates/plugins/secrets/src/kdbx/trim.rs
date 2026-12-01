@@ -320,6 +320,17 @@ impl<'db> SavePlan<'db> {
         dropped
     }
 
+    /// Returns every item that loses old versions, with how many.
+    pub(super) fn dropped(&self) -> Vec<(EntryId, usize)> {
+        self.items
+            .iter()
+            .filter_map(|item| {
+                let count = item.versions.iter().filter(|version| !version.kept).count();
+                (count > 0).then_some((item.id, count))
+            })
+            .collect()
+    }
+
     /// Returns a copy of the database as it should be written: without the versions
     /// the plan drops, the files only they used, and the unsaved-edit marks.
     /// Returns `None`, copying nothing, when the database can be written as it is.
