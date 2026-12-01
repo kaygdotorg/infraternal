@@ -28,7 +28,8 @@ struct Current {
 pub(crate) struct GrantKeys(Arc<RwLock<Option<Current>>>);
 
 /// A signed permission and what the client needs beside it.
-#[cfg_attr(not(test), allow(dead_code))] // `session.permit` follows in the next commit.
+// A build without the mesh has no node to permit.
+#[cfg_attr(not(any(feature = "mesh", test)), allow(dead_code))]
 pub(crate) struct Signed {
     /// The permission bytes (contracts/node-service.md §2).
     pub(crate) bytes: Vec<u8>,
@@ -48,7 +49,7 @@ impl GrantKeys {
     /// Sign `permission`, first shortening its expiry to the grant key
     /// certificate's own end. `None` when there is no key a node would accept at
     /// the permission's issue time, or the permission would already be over.
-    #[cfg_attr(not(test), allow(dead_code))] // `session.permit` follows in the next commit.
+    #[cfg_attr(not(any(feature = "mesh", test)), allow(dead_code))]
     pub(crate) fn sign(&self, mut permission: Permission) -> Option<Signed> {
         let current = self.0.read().unwrap_or_else(PoisonError::into_inner);
         let current = current.as_ref()?;

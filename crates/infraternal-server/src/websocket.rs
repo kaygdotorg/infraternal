@@ -1217,6 +1217,10 @@ pub(super) async fn while_authorized(
     .await
 }
 
+/// The coordinator's permission to reach a node directly (D416, #580).
+#[cfg(all(feature = "remote", feature = "mesh"))]
+mod session_permit;
+
 #[cfg(feature = "ssh")]
 mod login_preparation;
 
@@ -2262,6 +2266,34 @@ where
                 encode,
             )
             .await
+        }
+        #[cfg(all(feature = "remote", feature = "mesh"))]
+        Frame::Call {
+            call_id,
+            action_id: "session.permit",
+            input_json,
+        } if stream_id == CONTROL_STREAM
+            && input_json.len() <= 8192
+            && pending_plugin_calls.has_room() =>
+        {
+            // A new session is recorded here too, so an update switch must not
+            // miss it (J1085).
+            if crate::update_activity::frozen() {
+                return Err(());
+            }
+            let state = state.clone();
+            let user = user_id.to_owned();
+            let token = session_token.to_owned();
+            let input = input_json.to_vec();
+            pending_plugin_calls.submit(true, async move {
+                let result = while_authorized_value(&state, &user, &token, false, async {
+                    Ok(session_permit::permit(&state, &user, &token, &input).await)
+                })
+                .await
+                .unwrap_or(Err(AgentError::Unavailable));
+                (call_id, result)
+            });
+            Ok(())
         }
         Frame::Call {
             call_id,

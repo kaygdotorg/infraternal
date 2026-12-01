@@ -1,0 +1,222 @@
+//! `session.permit`: the coordinator allows a signed-in person's client to open or
+//! attach a terminal directly on a node [D10 amended, D416], #580.
+//!
+//! The contract is contracts/node-service.md §5. The checks are those of a
+//! terminal open on the server path (ownership, upgrade admission, a fresh login
+//! grant, the preferred account); only the bytes then go around the server. A
+//! refusal is not an error for the person: the client uses the server path.
+//!
+//! It runs on the signed-in browser socket only. API keys cannot open terminals,
+//! so they cannot ask either.
+
+use super::{WebSocketState, owns_remote_host, session_gone, session_host_id, unix_seconds};
+use crate::embedded::AgentError;
+use infraternal_plugin_api::admission::OpenRefusal;
+use infraternal_plugin_api::login_access::LoginGrant;
+use infraternal_plugin_remote::{
+    node_permission::{Grant, MAX_LIFETIME, Permission, Scope, Subject},
+    node_transport,
+};
+use serde::Deserialize;
+use serde_json::json;
+use uuid::Uuid;
+
+/// What the client asks for.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    /// The machine to reach.
+    host_id: Uuid,
+    /// The terminal to attach; absent or null asks for a new shell.
+    #[serde(default)]
+    session_id: Option<Uuid>,
+    /// The client's Ed25519 public key, 64 hexadecimal characters.
+    client_key: String,
+}
+
+/// The one refusal a person may see; it does not say which check failed.
+const fn unavailable() -> AgentError {
+    AgentError::OpenRefused(OpenRefusal::Unavailable)
+}
+
+/// Read exactly 32 bytes of hexadecimal text.
+fn client_key(text: &str) -> Option<[u8; 32]> {
+    let mut key = [0; 32];
+    (text.len() == 64 && base16ct::mixed::decode(text.as_bytes(), &mut key).is_ok()).then_some(key)
+}
+
+/// Check the request as a terminal open would be checked, record a new session,
+/// and answer with the signed permission and where to present it.
+///
+/// The caller holds the socket's sign-in authority for the whole call.
+///
+/// # Errors
+/// Refuses a malformed request, and answers every other failed check with the
+/// ordinary unavailable refusal.
+pub(super) async fn permit(
+    state: &WebSocketState,
+    user: &str,
+    token: &str,
+    input: &[u8],
+) -> Result<Vec<u8>, AgentError> {
+    let invalid = || AgentError::OpenRefused(OpenRefusal::Invalid);
+    let request: Request = serde_json::from_slice(input).map_err(|_| invalid())?;
+    let key = client_key(&request.client_key).ok_or_else(invalid)?;
+    let person = Uuid::parse_str(user).map_err(|_| invalid())?;
+    let host = request.host_id;
+    // Ownership first, as on the server path: nobody learns about another
+    // person's machine.
+    owns_remote_host(state, user, host)
+        .await
+        .map_err(|()| unavailable())?;
+    // The node's listener needs the mesh, which needs a root infraternal agent.
+    let rootful: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND mode='rootful' AND revoked_at IS NULL)",
+    )
+    .bind(host.as_bytes().as_slice())
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| unavailable())?;
+    if !rootful {
+        return Err(unavailable());
+    }
+    let mesh = infraternal_plugin_mesh::store::Store::new(state.pool.clone());
+    let node = mesh
+        .node_for_host(&host.to_string())
+        .await
+        .ok_or_else(unavailable)?;
+    let addresses = mesh
+        .config(node)
+        .await
+        .map_err(|_| unavailable())?
+        .addresses;
+    // Held until the new session is recorded, so a root upgrade cannot start in
+    // between (D393).
+    let _admission = state
+        .remote_hosts
+        .admit_terminal_open(host)
+        .map_err(|refused| {
+            AgentError::OpenRefused(match refused {
+                crate::remote_runtime::AdmissionRefused::Upgrading => OpenRefusal::HostUpgrading,
+                crate::remote_runtime::AdmissionRefused::Unavailable => OpenRefusal::Unavailable,
+            })
+        })?;
+    // Login access (D235 Q14), fresh for every permission: a person who lost
+    // it gets no new one.
+    let login = crate::login_access::grant(&state.pool, user, Some(host))
+        .await
+        .map_err(|_| unavailable())?;
+    if login == LoginGrant::default() {
+        return Err(AgentError::OpenRefused(OpenRefusal::Permission));
+    }
+    let grant = if let Some(session) = request.session_id {
+        let id = session.into_bytes();
+        if session_host_id(&state.pool, user, &id).await != Ok(Some(Some(host)))
+            || session_gone(&state.pool, user, &id).await != Ok(false)
+        {
+            return Err(unavailable());
+        }
+        Grant::TerminalAttach { session }
+    } else {
+        #[cfg(feature = "ssh")]
+        let account = crate::preferred_accounts::resolve(
+            &state.pool,
+            user,
+            &crate::auth::hash(token),
+            Some(host),
+        )
+        .await
+        .map_err(|_| unavailable())?;
+        #[cfg(not(feature = "ssh"))]
+        let account = None;
+        Grant::TerminalOpen {
+            session: Uuid::new_v4(),
+            account,
+            login,
+        }
+    };
+    let session = match &grant {
+        Grant::TerminalOpen { session, .. } | Grant::TerminalAttach { session } => *session,
+    };
+    let now = unix_seconds().map_err(|()| unavailable())?;
+    // A permission never outlives the sign-in session that asked for it.
+    let signed_in_until: i64 = sqlx::query_scalar(
+        "SELECT expires FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>?",
+    )
+    .bind(crate::auth::hash(token))
+    .bind(user)
+    .bind(now)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(unavailable)?;
+    let issued_at = u64::try_from(now).map_err(|_| unavailable())?;
+    let expires_at = u64::try_from(signed_in_until)
+        .map_err(|_| unavailable())?
+        .min(issued_at.saturating_add(MAX_LIFETIME));
+    let opens = matches!(grant, Grant::TerminalOpen { .. });
+    // Sign before recording: a locked server that never held a grant key must
+    // leave no session row behind.
+    let signed = state
+        .remote_hosts
+        .grant_keys()
+        .sign(Permission::new(
+            Subject::Person(person),
+            host,
+            grant,
+            vec![Scope::Read, Scope::Write],
+            key,
+            issued_at,
+            expires_at,
+        ))
+        .ok_or_else(unavailable)?;
+    let roots = signed
+        .roots
+        .iter()
+        .map(|root| {
+            root.to_der()
+                .map(|der| format!("{:x}", base16ct::HexDisplay(&der)))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| unavailable())?;
+    if opens {
+        // Recorded before the node creates it, so the server path can attach to
+        // it too. It is listed once the node's census reports its shell.
+        let recorded = crate::terminal_session_record::record(
+            &state.auth,
+            &state.pool,
+            crate::terminal_session_record::NewSession {
+                session_id: session.into_bytes(),
+                user_id: user,
+                host: Some(host.as_bytes().to_vec()),
+                session_token: token,
+                now,
+            },
+        )
+        .await;
+        if !recorded {
+            return Err(unavailable());
+        }
+        state.sessions_changed();
+    }
+    serde_json::to_vec(&json!({
+        "session_id": session,
+        "permission": format!("{:x}", base16ct::HexDisplay(&signed.bytes)),
+        "expires_at": signed.expires_at,
+        "node": {
+            "host_id": host,
+            "addresses": [
+                std::net::IpAddr::V4(addresses.ipv4),
+                std::net::IpAddr::V6(addresses.ipv6),
+            ],
+            "port": node_transport::PORT,
+            "roots": roots,
+        },
+    }))
+    .map_err(|_| AgentError::Unavailable)
+}
+
+/// Tests of `session.permit`.
+#[cfg(test)]
+#[path = "session_permit_tests.rs"]
+mod tests;

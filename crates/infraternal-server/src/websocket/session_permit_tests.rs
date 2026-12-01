@@ -1,0 +1,310 @@
+//! `session.permit` allows exactly what a terminal open on the server path
+//! allows, and signs it for one node (contracts/node-service.md §5).
+use super::*;
+use crate::{auth::Auth, embedded::EmbeddedAgent, remote_runtime::RemoteHosts};
+use infraternal_agent::remote_tls::Identity;
+use infraternal_plugin_remote::node_permission;
+use openssl::pkey::PKey;
+use serde_json::Value;
+use sqlx::{
+    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
+
+/// The sign-in session token of the fixture's owner.
+const TOKEN: &str = "permit-session-token";
+
+/// A signed-in owner with one mesh machine, and a server holding a grant key.
+struct Fixture {
+    state: WebSocketState,
+    pool: SqlitePool,
+    hosts: RemoteHosts,
+    person: Uuid,
+    host: Uuid,
+    roots: Vec<openssl::x509::X509>,
+    grant: Identity,
+    _peer: tokio::net::UnixStream,
+}
+
+/// Unix seconds now.
+fn now() -> u64 {
+    u64::try_from(crate::runtime::unix_seconds().unwrap()).unwrap()
+}
+
+/// Add `host` of `owner` with `mode`.
+async fn add_host(pool: &SqlitePool, host: Uuid, owner: Uuid, mode: &str) {
+    // The schema pins a rootful host to uid 0 and a rootless one to another.
+    let uid = if mode == "rootful" { 0 } else { 1000 };
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES (?,?,?,?,unixepoch())")
+        .bind(host.as_bytes().as_slice())
+        .bind(owner.to_string())
+        .bind(mode)
+        .bind(uid)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Join `host` (`server` for the server's own) to the mesh.
+async fn join_mesh(pool: &SqlitePool, host: &str, key: u8) {
+    infraternal_plugin_mesh::store::Store::new(pool.clone())
+        .attach(
+            host,
+            infraternal_plugin_mesh::policy::model::PublicKey([key; 32]),
+            None,
+            host == "server",
+        )
+        .await
+        .unwrap();
+}
+
+impl Fixture {
+    /// A signed-in owner with one rootful mesh machine and a server that has no grant key yet.
+    async fn new() -> Self {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                // sqlx's own in-memory name, which `Auth` recognises as one.
+                "sqlite::memory:"
+                    .parse::<SqliteConnectOptions>()
+                    .unwrap()
+                    .foreign_keys(true),
+            )
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let person = Uuid::new_v4();
+        sqlx::query("INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,'kayg','kayg',1,'t')")
+            .bind(person.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,?,'d',unixepoch()+60,unixepoch(),1)")
+            .bind(crate::auth::hash(TOKEN))
+            .bind(person.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        crate::login_access::add_owner_defaults(&mut connection, &person.to_string())
+            .await
+            .unwrap();
+        drop(connection);
+        let host = Uuid::new_v4();
+        add_host(&pool, host, person, "rootful").await;
+        join_mesh(&pool, "server", 1).await;
+        join_mesh(&pool, &host.to_string(), 2).await;
+        let material = crate::ca::tests::test_material();
+        let authority = crate::ca::CertificateAuthority::from_material(material.clone()).unwrap();
+        let key = PKey::generate_ed25519().unwrap();
+        let at = i64::try_from(now()).unwrap();
+        let grant = Identity {
+            certificate: authority.sign_grant_key(&key, at - 60, at + 3_600).unwrap(),
+            key,
+        };
+        let roots = vec![material.issuer().clone()];
+        let hosts = RemoteHosts::default();
+        let auth = Auth::new(
+            pool.clone(),
+            "login.example.test",
+            "https://login.example.test",
+        )
+        .await
+        .unwrap();
+        let (local, peer) = tokio::net::UnixStream::pair().unwrap();
+        let state = WebSocketState::new_with_hosts(
+            auth,
+            pool.clone(),
+            EmbeddedAgent::from_test_socket(local),
+            hosts.clone(),
+        )
+        .await
+        .unwrap();
+        Self {
+            state,
+            pool,
+            hosts,
+            person,
+            host,
+            roots,
+            grant,
+            _peer: peer,
+        }
+    }
+
+    /// Give the server its grant key.
+    fn unlock(&self) {
+        self.hosts.grant_keys().install(
+            Identity {
+                certificate: self.grant.certificate.clone(),
+                key: self.grant.key.clone(),
+            },
+            self.roots.clone(),
+        );
+    }
+
+    /// Ask for a permission for `host`, to attach `session` or to open a new shell.
+    async fn ask(&self, host: Uuid, session: Option<Uuid>) -> Result<Value, AgentError> {
+        let input = serde_json::to_vec(&json!({
+            "host_id": host,
+            "session_id": session,
+            "client_key": "ab".repeat(32),
+        }))
+        .unwrap();
+        permit(&self.state, &self.person.to_string(), TOKEN, &input)
+            .await
+            .map(|reply| serde_json::from_slice(&reply).unwrap())
+    }
+
+    /// The signed permission in `reply`, as the node checks it.
+    fn checked(&self, reply: &Value) -> Permission {
+        let text = reply["permission"].as_str().unwrap();
+        let mut bytes = vec![0; text.len() / 2];
+        base16ct::mixed::decode(text.as_bytes(), &mut bytes).unwrap();
+        node_permission::verify(&bytes, &self.roots, self.host, now()).unwrap()
+    }
+
+    /// The terminal rows recorded for this person on the machine.
+    async fn rows(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM terminal_sessions WHERE user_id=? AND remote_host_id=?",
+        )
+        .bind(self.person.to_string())
+        .bind(self.host.as_bytes().as_slice())
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+}
+
+/// A new shell is recorded and signed for that machine only.
+#[tokio::test]
+async fn a_new_shell_is_recorded_and_signed_for_that_machine_only() {
+    let fixture = Fixture::new().await;
+    fixture.unlock();
+    let reply = fixture.ask(fixture.host, None).await.unwrap();
+    let permission = fixture.checked(&reply);
+    assert_eq!(permission.subject, Subject::Person(fixture.person));
+    assert_eq!(permission.client_key, [0xab; 32]);
+    assert_eq!(permission.scopes, vec![Scope::Read, Scope::Write]);
+    let Grant::TerminalOpen { session, login, .. } = &permission.grant else {
+        panic!("a new shell is an open grant");
+    };
+    assert_ne!(*login, LoginGrant::default());
+    assert_eq!(reply["session_id"], json!(session));
+    // The permission ends with the sign-in session, here in a minute.
+    assert!(permission.expires_at <= now() + 60);
+    assert_eq!(reply["expires_at"], json!(permission.expires_at));
+    assert_eq!(reply["node"]["host_id"], json!(fixture.host));
+    assert_eq!(reply["node"]["port"], json!(7445));
+    assert_eq!(reply["node"]["addresses"].as_array().unwrap().len(), 2);
+    assert_eq!(reply["node"]["roots"].as_array().unwrap().len(), 1);
+    assert_eq!(fixture.rows().await, 1);
+
+    // The same session can then be attached, which records nothing more.
+    let attach = fixture.ask(fixture.host, Some(*session)).await.unwrap();
+    assert_eq!(
+        fixture.checked(&attach).grant,
+        Grant::TerminalAttach { session: *session }
+    );
+    assert_eq!(fixture.rows().await, 1);
+}
+
+/// Nothing is signed or recorded without the right to open there.
+#[tokio::test]
+async fn nothing_is_signed_or_recorded_without_the_right_to_open_there() {
+    let fixture = Fixture::new().await;
+    // No grant key yet (a server that was never unlocked).
+    assert!(fixture.ask(fixture.host, None).await.is_err());
+    assert_eq!(fixture.rows().await, 0);
+    fixture.unlock();
+    // Another person's machine, an unknown one and a rootless one.
+    let other = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,'bob','bob',0,'t')",
+    )
+    .bind(other.to_string())
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let theirs = Uuid::new_v4();
+    add_host(&fixture.pool, theirs, other, "rootful").await;
+    join_mesh(&fixture.pool, &theirs.to_string(), 3).await;
+    let rootless = Uuid::new_v4();
+    add_host(&fixture.pool, rootless, fixture.person, "rootless").await;
+    // A machine that never joined the mesh has no address to give.
+    let unjoined = Uuid::new_v4();
+    add_host(&fixture.pool, unjoined, fixture.person, "rootful").await;
+    for host in [theirs, Uuid::new_v4(), rootless, unjoined] {
+        assert!(fixture.ask(host, None).await.is_err());
+    }
+    // A session that is not this person's, or not on this machine.
+    assert!(
+        fixture
+            .ask(fixture.host, Some(Uuid::new_v4()))
+            .await
+            .is_err()
+    );
+    // No login access.
+    sqlx::query("DELETE FROM login_rules")
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        fixture.ask(fixture.host, None).await,
+        Err(AgentError::OpenRefused(OpenRefusal::Permission))
+    ));
+    assert_eq!(fixture.rows().await, 0);
+}
+
+/// A closed session, a removed machine and an upgrade are refused.
+#[tokio::test]
+async fn a_closed_session_a_removed_machine_and_an_upgrade_are_refused() {
+    let fixture = Fixture::new().await;
+    fixture.unlock();
+    let reply = fixture.ask(fixture.host, None).await.unwrap();
+    let session: Uuid = serde_json::from_value(reply["session_id"].clone()).unwrap();
+    sqlx::query("UPDATE terminal_sessions SET closed_at=unixepoch() WHERE id=?")
+        .bind(session.as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(fixture.ask(fixture.host, Some(session)).await.is_err());
+    // A root upgrade closes admission while it runs.
+    let upgrade = fixture
+        .hosts
+        .block_terminal_opens(fixture.host)
+        .await
+        .unwrap();
+    assert!(matches!(
+        fixture.ask(fixture.host, None).await,
+        Err(AgentError::OpenRefused(OpenRefusal::HostUpgrading))
+    ));
+    drop(upgrade);
+    sqlx::query("UPDATE remote_hosts SET revoked_at=unixepoch() WHERE id=?")
+        .bind(fixture.host.as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(fixture.ask(fixture.host, None).await.is_err());
+}
+
+/// A malformed request is invalid.
+#[tokio::test]
+async fn a_malformed_request_is_invalid() {
+    let fixture = Fixture::new().await;
+    fixture.unlock();
+    let person = fixture.person.to_string();
+    for input in [
+        json!({}),
+        json!({"host_id": fixture.host, "client_key": "ab"}),
+        json!({"host_id": fixture.host, "client_key": "zz".repeat(32)}),
+        json!({"host_id": fixture.host, "client_key": "ab".repeat(32), "scopes": ["write"]}),
+    ] {
+        let input = serde_json::to_vec(&input).unwrap();
+        assert!(matches!(
+            permit(&fixture.state, &person, TOKEN, &input).await,
+            Err(AgentError::OpenRefused(OpenRefusal::Invalid))
+        ));
+    }
+}
