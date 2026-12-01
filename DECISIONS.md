@@ -5713,6 +5713,10 @@ access (#341 B19).
      - **Command and role names.** The command name stays `infraternal server`
        (owner, 2026-12-01: "let's keep using the name server"); "coordinator"
        is the role name in docs.
+     - **Relay role on server nodes.** Every server node is marked as a relay
+       node and runs relays the same way as any other relay node (owner,
+       2026-12-01): "every server node should just be marked as a relay node
+       and it should run relays in the same fashion as any other relay node".
 
 417. **Design foundations for the new app shell (owner, 2026-12-01, #691;
      amends D372):** owner replied "agreed" to all 8 recommendations in
