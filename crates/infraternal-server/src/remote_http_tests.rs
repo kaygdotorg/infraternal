@@ -1672,6 +1672,69 @@ async fn start_join(app: &Router, body: Value) -> Response {
     .await
 }
 
+/// #716: a machine join stores the name it asked with, so the machine list never shows
+/// `<os>-<id>` for a machine that said what it is called. `localhost` says nothing, so it
+/// stores no name and the D339 fallback applies.
+#[tokio::test]
+async fn a_machine_join_stores_the_name_the_machine_asked_with() {
+    let (app, auth, pool, _store, token) = device_app().await;
+    let now = super::now().unwrap();
+    auth.set_test_http_time(now);
+    for (mode, uid, asked, stored) in [
+        ("system", 0, "build-01.lan", Some("build-01")),
+        (
+            "user",
+            501,
+            "Kaygs-MacBook-Air.local",
+            Some("kaygs-macbook-air"),
+        ),
+        ("user", 501, "localhost", None),
+    ] {
+        let host = Uuid::new_v4();
+        let start = start_join(
+            &app,
+            json!({"host_id": host, "hostname": asked, "mode": mode, "execution_uid": uid,
+                   "key_fingerprint": RingDevice::new().fingerprint()}),
+        )
+        .await;
+        assert_eq!(start.status(), StatusCode::OK, "{asked}");
+        let approval: Value =
+            serde_json::from_slice(&start.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let inspected = request(
+            &app,
+            "/auth/device-inspect",
+            json!({"code":approval["user_code"]}),
+            Some(&token),
+            "https://auth.example.test",
+        )
+        .await;
+        assert_eq!(inspected.status(), StatusCode::OK, "{asked}");
+        auth.approve_without_passkey_for_tests(
+            &token,
+            approval["user_code"].as_str().unwrap(),
+            now,
+        )
+        .await
+        .unwrap();
+        let redeemed = request(
+            &app,
+            "/auth/device-redeem",
+            json!({"token": approval["poll_token"]}),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(redeemed.status(), StatusCode::OK, "{asked}");
+        let name: Option<String> =
+            sqlx::query_scalar("SELECT hostname FROM remote_hosts WHERE id=?")
+                .bind(host.as_bytes().as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(name.as_deref(), stored, "{asked}");
+    }
+}
+
 /// #580 P5, end to end: an iPhone's P-256 key joins as a `device`. The owner's approval
 /// binds the key, redemption publishes a host row with no uid, the ring-signed CSR is
 /// admitted and certified, and the certificate admits the device as a device and as nothing

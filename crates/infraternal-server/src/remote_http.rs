@@ -783,6 +783,14 @@ async fn issue_invitation(
     Ok(invitation)
 }
 
+/// The host name to store for an approved join, from the name the machine asked with.
+fn approved_name(mode: Mode, asked: &str) -> Option<String> {
+    if mode == Mode::Device {
+        return (asked.len() <= 63).then(|| asked.to_owned());
+    }
+    infraternal_plugin_api::host_name::machine_name(asked)
+}
+
 /// Publish the host and exact-key receipt together for a live owner approval.
 async fn issue_approved_machine_join(
     api: Api,
@@ -845,9 +853,12 @@ async fn issue_approved_machine_join(
     .bind(mode.as_str())
     .bind(execution_uid.map(i64::from))
     .bind(approval.issued_at)
-    // A device has no link to report its name later, so the name it asked to
-    // join with (ASCII, checked at approval) is the one the owner reads.
-    .bind((mode == Mode::Device && request.hostname.len() <= 63).then_some(request.hostname.as_str()))
+    // The name the machine asked to join with (ASCII, checked at approval) is
+    // its name from the first moment (#716, D339). A device has no link to report
+    // one later, so it keeps exactly what it asked. A machine's name is reduced to
+    // its label, as its own facts will report it later; `localhost` and addresses
+    // give no name, and the D339 fallback applies until facts arrive.
+    .bind(approved_name(mode, &request.hostname))
     .bind(&approval.session_hash)
     .bind(&approval.user_id)
     .bind(now)
