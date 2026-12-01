@@ -752,11 +752,12 @@ impl Removal {
         let up_install = matches!(installation, Some(Installation::Mac(_) | Installation::Up));
         // A host's id is the durable key for its one removal request. A repeat
         // observes that outbox entry under the writer lock, preserving the
-        // original uninstall choice and avoiding another cleanup attempt.
+        // original uninstall choice and avoiding another cleanup attempt. A host
+        // that refused (`unreachable`) is still that same waiting request (#715).
         let existing_cleanup: Option<String> = sqlx::query_scalar(
             "SELECT r.host_cleanup FROM remote_host_removals r
              JOIN remote_login_cleanup q ON q.host_id=r.host_id AND q.person_id=r.owner_id
-             WHERE r.host_id=? AND r.owner_id=? AND r.host_cleanup='pending' AND q.confirmed=0",
+             WHERE r.host_id=? AND r.owner_id=? AND r.host_cleanup IN ('pending','unreachable') AND q.confirmed=0",
         )
         .bind(entry.host.as_bytes().as_slice())
         .bind(&entry.user)

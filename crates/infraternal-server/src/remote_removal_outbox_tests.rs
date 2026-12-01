@@ -411,6 +411,39 @@ async fn refused_uninstall_stays_pending_until_the_host_accepts() {
     drop(removed);
 }
 
+/// #715: Remove again answers with the waiting request, both while it is pending and
+/// after the host refused it. A second request is never inserted.
+#[tokio::test]
+async fn remove_again_answers_while_pending_and_after_a_refusal() {
+    let removed = removed().await;
+    let (service, token, now, _) = owner_removal(&removed).await;
+    for state in ["pending", "unreachable"] {
+        if state == "unreachable" {
+            let mut socket = removed.reconnect_until_receipt().await;
+            let (call_id, action, _) = next_call(&mut socket).await;
+            assert_eq!(action, infraternal_plugin_remote::UNINSTALL.id);
+            let refusal = Frame::Result {
+                call_id,
+                ok: false,
+                json: b"{}",
+            };
+            send(&mut socket, &refusal).await;
+            removed.settles((false, false, "unreachable")).await;
+            drop(socket);
+        }
+        let review = service.start(token, removed.host, true, now).await.unwrap();
+        let review = review["review"].as_str().unwrap().to_owned();
+        let again = service
+            .finish_host(token, removed.host, &review, now)
+            .await
+            .unwrap_or_else(|error| panic!("Remove again while {state}: {error:?}"));
+        assert_eq!(
+            (again["state"].as_str(), again["host_cleanup"].as_str()),
+            (Some("pending"), Some(state))
+        );
+    }
+}
+
 /// Give the fixture's host owner a live admin window for the removal service.
 async fn owner_removal(
     removed: &Removed,
