@@ -32,6 +32,8 @@ enum ProofMode {
     /// Proof blocks until released with a result, so tests can trigger a network change
     /// or return to relay while a proof is in flight (J1487-1).
     Gated(Arc<(Mutex<Option<bool>>, Condvar)>),
+    /// Direct move itself fails before a proof starts (P2-7).
+    Error,
 }
 
 /// Where each end was told to move its engine's endpoint for the peer, and how its
@@ -48,9 +50,12 @@ impl EndpointUpdater for Moves {
         let (moves, to) = (self.0.clone(), peer.endpoint.unwrap());
         Ok(Some(Arc::new(move || {
             lock(&moves).push(to);
+            if matches!(mode, ProofMode::Error) {
+                return Err(io::Error::other("simulated direct move failure"));
+            }
             let mode = mode.clone();
             let proof: DirectProof = Box::new(move || match mode {
-                ProofMode::None => true,
+                ProofMode::None | ProofMode::Error => true,
                 ProofMode::Immediate(proven) => proven,
                 ProofMode::Gated(gate) => {
                     let (state, wake) = &*gate;
@@ -577,4 +582,103 @@ async fn network_change_bus_clears_backoff_and_ignores_sleep() {
     }
     paths.shutdown(false).await;
     relay.close().await;
+}
+
+/// P1-3: redirecting a pair that is currently on direct to empty direct addresses
+/// (`endpoint = None`, `candidates = []`) leaves direct, clears `PairDirectState`, and settles
+/// the pair back onto its relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redirect_to_empty_addresses_leaves_direct_and_settles_back_to_relay() {
+    let mut pair = Restarted::start(ProofMode::Immediate(true), Listed::Other).await;
+    let both = |ends: &[Running]| ends.iter().all(|end| end.direct);
+    pair.stream(Duration::from_secs(40), both).await;
+    assert!(both(&pair.ends), "both ends move off the relay");
+
+    let host = HostId([2 - node(0); 16]);
+    let mut empty_peer = pair.ends[0].peer.clone();
+    empty_peer.endpoint = None;
+    empty_peer.candidates.clear();
+    let end = &mut pair.ends[0];
+    end.paths
+        .redirect(&mut end.moves, host, &empty_peer)
+        .await
+        .expect("redirect with empty direct addresses");
+
+    let shim = read(&end.paths.shared.peers)
+        .get(&host)
+        .cloned()
+        .expect("peer shim");
+    assert!(
+        lock(&shim.state).direct.is_none(),
+        "stale PairDirectState must be cleared on empty redirect"
+    );
+    assert!(
+        read(&shim.active).is_some(),
+        "pair must settle back onto its relay when all direct addresses are removed"
+    );
+    pair.close().await;
+}
+
+/// P1-3: redirecting a relayed pair to empty direct addresses clears `PairDirectState` so the
+/// removed address is never probed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redirect_to_empty_addresses_clears_stale_direct_state_while_relayed() {
+    let mut pair = Restarted::start(ProofMode::Immediate(false), Listed::Other).await;
+    let host = HostId([2 - node(0); 16]);
+    let mut empty_peer = pair.ends[0].peer.clone();
+    empty_peer.endpoint = None;
+    empty_peer.candidates.clear();
+    let end = &mut pair.ends[0];
+    end.paths
+        .redirect(&mut end.moves, host, &empty_peer)
+        .await
+        .expect("redirect with empty direct addresses");
+
+    let shim = read(&end.paths.shared.peers)
+        .get(&host)
+        .cloned()
+        .expect("peer shim");
+    let state = lock(&shim.state);
+    assert!(state.direct.is_none());
+    assert_eq!(
+        state.probe_targets(end.paths.shared.now()),
+        Vec::<SocketAddr>::new()
+    );
+    drop(state);
+    pair.close().await;
+}
+
+/// P2-7: when `use_direct()` returns `Err` during `publish`, the pair leaves direct, enters
+/// back-off, and settles back onto its relay instead of stalling in `on = true, active = None`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_move_error_leaves_direct_and_settles_back_to_relay() {
+    let mut pair = Restarted::start(ProofMode::Error, Listed::Other).await;
+    let tried = |end: &Running| {
+        lock(&end.moves.0)
+            .iter()
+            .filter(|to| **to == end.other)
+            .count()
+    };
+    let settled = |ends: &[Running]| {
+        ends.iter().enumerate().all(|(index, end)| {
+            if tried(end) == 0 {
+                return false;
+            }
+            let host = HostId([2 - node(index); 16]);
+            let Some(shim) = read(&end.paths.shared.peers).get(&host).cloned() else {
+                return false;
+            };
+            let on_relay = read(&shim.active).is_some();
+            let backed_off = lock(&shim.state).direct.as_ref().is_some_and(|direct| {
+                !direct.on() && direct.is_backed_off(end.other, end.paths.shared.now())
+            });
+            on_relay && backed_off
+        })
+    };
+    pair.stream(Duration::from_secs(40), settled).await;
+    assert!(
+        settled(&pair.ends),
+        "each end must leave direct, enter back-off, and settle back onto relay after use_direct() Err"
+    );
+    pair.close().await;
 }

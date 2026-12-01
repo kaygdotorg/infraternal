@@ -667,9 +667,14 @@ impl PeerState {
 
     /// Replace the peer's direct addresses without restarting its relay. Returns `true`
     /// if the pair left the direct path and needs `settle`.
+    ///
+    /// When `addresses` is empty, any active direct path is left and `self.direct` is cleared
+    /// so removed addresses are never probed or selected again (#580, P1-3).
     fn readdress(&mut self, addresses: &[SocketAddr]) -> bool {
         let Some((first, others)) = addresses.split_first() else {
-            return false;
+            let left = self.leave_direct();
+            self.direct = None;
+            return left;
         };
         if let Some(direct) = self.direct.as_mut() {
             let left = direct.readdress(addresses);
@@ -1160,6 +1165,7 @@ pub fn source_toward(target: SocketAddr) -> Option<std::net::IpAddr> {
 /// on `port`: a peer may list an address this node has too, as two private networks often
 /// do (#580). Connecting a socket to one of its own addresses sends from that address.
 fn is_own_address(address: SocketAddr, port: u16) -> bool {
+    let address = direct_probe::canonical(address);
     address.port() == port && source_toward(address) == Some(address.ip())
 }
 
@@ -1860,6 +1866,35 @@ impl RelayPaths {
         read(&self.shared.peers).contains_key(&peer) || lock(&self.shims).contains_key(&peer)
     }
 
+    /// Force a failed direct handshake proof for `peer` so its active direct address enters
+    /// back-off; available only to relay tests.
+    #[cfg(feature = "test-support")]
+    pub fn fail_direct_proof_for_test(&self, peer: HostId) -> bool {
+        let Some(shim) = read(&self.shared.peers).get(&peer).cloned() else {
+            return false;
+        };
+        let mut state = lock(&shim.state);
+        let Some(direct) = state.direct.as_mut() else {
+            return false;
+        };
+        let token = direct.enter_direct();
+        let _ = direct.finish_proof(token, false, self.shared.now());
+        true
+    }
+
+    /// Whether `address` is currently backed off for `peer`; available only to relay tests.
+    #[cfg(feature = "test-support")]
+    pub fn is_direct_backed_off_for_test(&self, peer: HostId, address: SocketAddr) -> bool {
+        let Some(shim) = read(&self.shared.peers).get(&peer).cloned() else {
+            return false;
+        };
+        let state = lock(&shim.state);
+        state
+            .direct
+            .as_ref()
+            .is_some_and(|direct| direct.is_backed_off(address, self.shared.now()))
+    }
+
     /// Stop every task and close every relay connection.
     pub async fn close(self) {
         self.shutdown(false).await;
@@ -2201,10 +2236,13 @@ fn probe_round(shared: &Arc<Shared>, peer: &Arc<Peer>) {
         if moved {
             advance_generation(peer);
         }
-        let mut targets = state.probe_targets(now);
-        targets.retain(|target| !is_own_address(*target, shared.wg_port));
+        let targets = state.probe_targets(now);
         (probes, targets, moved)
     };
+    let direct_ping: Vec<SocketAddr> = direct_ping
+        .into_iter()
+        .filter(|target| !is_own_address(*target, shared.wg_port))
+        .collect();
     if let Some(direct_probes) = shared.probes.get() {
         for endpoint in direct_ping {
             let direct_probes = direct_probes.clone();
@@ -2649,15 +2687,27 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
                     .iter()
                     .find(|(address, _)| *address == token.address)
                     .map(|(_, use_direct)| use_direct.clone());
-                if let Some(use_direct) = use_direct {
+                let failed = if let Some(use_direct) = use_direct {
                     match tokio::task::spawn_blocking(move || use_direct()).await {
-                        Ok(Ok(Some(proof))) => await_proof(shared, peer, token, proof),
-                        Ok(Ok(None)) => {}
+                        Ok(Ok(Some(proof))) => {
+                            await_proof(shared, peer, token, proof);
+                            false
+                        }
+                        Ok(Ok(None)) => false,
                         _ => {
                             tracing::warn!(
                                 "Could not move the engine endpoint back to the direct path"
                             );
+                            true
                         }
+                    }
+                } else {
+                    true
+                };
+                if failed {
+                    let outcome = lock(&peer.state).finish_proof(token, false, shared.now());
+                    if matches!(outcome, ProofOutcome::Rejected { left_direct: true }) {
+                        Box::pin(settle(shared, peer)).await;
                     }
                 }
             }

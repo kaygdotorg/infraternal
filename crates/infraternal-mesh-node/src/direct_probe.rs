@@ -627,6 +627,41 @@ mod tests {
         assert_eq!(node.probes.counts().matched, 120);
     }
 
+    /// J1481 / P2-7: `in_flight` stays bounded at `MAX_OUTSTANDING` (4,096) by evicting the
+    /// oldest outstanding tokens once more than 4,096 pings are sent without answers.
+    #[tokio::test]
+    async fn outstanding_pings_cap_at_max_outstanding() {
+        let node = Node::start(0x12).await;
+        let far = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let to = far.local_addr().expect("address");
+        let extra = 64_usize;
+        let total = super::MAX_OUTSTANDING + extra;
+        for _ in 0..total {
+            node.probes.ping(to).await.expect("ping");
+        }
+        let (len, oldest_kept) = {
+            let state = node
+                .probes
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let oldest = *state.in_flight.keys().next().expect("non-empty in_flight");
+            (state.in_flight.len(), oldest)
+        };
+        assert_eq!(len, super::MAX_OUTSTANDING);
+        // The oldest `extra` tokens were evicted: answering one does not match.
+        let evicted = oldest_kept.saturating_sub(1);
+        node.probes
+            .handle(&frame(PONG, evicted), to, false)
+            .await;
+        assert_eq!(node.probes.counts().matched, 0);
+        // Answering the oldest retained token still matches.
+        node.probes
+            .handle(&frame(PONG, oldest_kept), to, false)
+            .await;
+        assert_eq!(node.probes.counts().matched, 1);
+    }
+
     /// Slice D probe-load check: even when a burst of pings from known peers arrives in
     /// one second, the responder caps its replies at `PONGS_PER_SECOND` (64/s).
     #[tokio::test]

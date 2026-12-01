@@ -50,6 +50,7 @@ Every timer in `pair_path.rs` names the engine timer it depends on:
 | Any | `finish_proof(token, _, now)` | `token.epoch != epoch` | Unchanged | Ignored (`ProofOutcome::Stale`). No back-off recorded, no path change. |
 | Direct | `leave_direct()` (path rule chose relay, or explicit `leave_direct`) | `on == true` | Relayed | `on = false`, `samples` cleared, `epoch += 1`. Caller resets selector and settles onto relay. |
 | Any | `network_changed()` | — | Same mode | `epoch += 1`, `backoff.clear()`. Any in-flight proof from the old network becomes stale and is ignored; previously failing addresses are tried again immediately. |
+| Any | `readdress(addresses)` | `addresses.is_empty()` | Relayed (no direct) | If `on`, leaves direct (`on = false`, `epoch += 1`, caller resets selector and settles back to relay). Clears `PeerState.direct = None` so removed addresses are never probed or selected again. |
 | Any | `readdress(addresses)` | `on && addresses.contains(&endpoint)` | Direct | Prunes `backoff` entries not in `addresses`; updates `others`. `endpoint` and `epoch` stay intact. |
 | Any | `readdress(addresses)` | `!on` or `!addresses.contains(&endpoint)` | Relayed | Prunes `backoff` entries not in `addresses`. If `on`, leaves direct (`on = false`, `epoch += 1`, caller resets selector). Sets `endpoint = addresses[0]`, resets `samples`/`answered`/`heard`, updates `others`. |
 
