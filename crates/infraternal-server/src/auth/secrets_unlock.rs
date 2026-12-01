@@ -1,29 +1,35 @@
 //! QR unlock between two signed-in browsers: the server's part (#609, D152, D418).
 //!
 //! The new device starts a request and waits; a phone signed in to the same
-//! account reads it and can refuse it. The table of open requests is
+//! account reads it, then approves it with a passkey tap bound to that request
+//! and that approval, or refuses it. The tap is its own ceremony, started for one
+//! session, one request and one approval digest and spent once (D336, like key
+//! approval, #263): it makes no new sign-in, so the phone's session, which the
+//! sealed key names, stays the same. The table of open requests is
 //! [`infraternal_plugin_secrets::unlock::relay::UnlockRelay`]; this module gives
 //! it the account, session and address that the server authenticated, writes the
 //! audit row of an answer and wakes the waiting device. Requests live in memory:
 //! a restart drops them.
 //!
 //! Only a signed-in browser reaches these routes: they take the session cookie,
-//! so no API key or command line can use them. The server never receives the QR
-//! secret or a key.
+//! so no API key or command line can start or approve an unlock. The server
+//! never receives the QR secret or a key.
 
-use super::{Auth, Error, Result, Session, http::current_time};
+use super::{
+    Auth, CEREMONY, Error, Result, Session, hash, http::current_time, require_live_session_tx,
+};
 use axum::{
     Json,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use infraternal_plugin_secrets::unlock::{
-    qr::{QrRequest, QrStart},
+    qr::{QrApproval, QrRequest, QrStart},
     relay::{RelayCaller, RelayError, RelayOutcome, UnlockRelay},
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::IpAddr,
     sync::{Arc, Mutex as StdMutex, PoisonError},
     time::Duration,
@@ -37,12 +43,29 @@ pub(super) struct SecretsUnlock(Arc<Shared>);
 
 /// What [`SecretsUnlock`] shares.
 struct Shared {
-    /// The open requests.
+    /// The open requests. Held across the audit write of an approval, so a
+    /// request is answered once.
     relay: Mutex<UnlockRelay>,
     /// Marked on every answer and cancel, to wake waiting devices.
     answered: watch::Sender<()>,
     /// Requests a device is waiting for right now: one wait per request.
     waiting: StdMutex<HashSet<String>>,
+    /// The approval ceremony of a request, by request ID: the newest one only.
+    ceremonies: Mutex<HashMap<String, Ceremony>>,
+}
+
+/// One passkey ceremony for approving one request from one session.
+struct Ceremony {
+    /// The ceremony's ID, as the browser names it.
+    id: String,
+    /// Hash of the cookie of the session that started it.
+    session_hash: String,
+    /// The session's account.
+    user_id: String,
+    /// Digest of the one approval the tap is for.
+    approval_digest: String,
+    /// When the ceremony ends.
+    expires: i64,
 }
 
 impl Default for SecretsUnlock {
@@ -51,6 +74,7 @@ impl Default for SecretsUnlock {
             relay: Mutex::default(),
             answered: watch::channel(()).0,
             waiting: StdMutex::default(),
+            ceremonies: Mutex::default(),
         }))
     }
 }
@@ -197,6 +221,121 @@ impl SecretsUnlock {
             .read(caller(&session), request_id, now)
             .map_err(Error::SecretsUnlock)?;
         Ok(serde_json::to_value(record)?)
+    }
+
+    /// Starts the passkey ceremony that approves one request from this session
+    /// with the approval whose digest is `approval_digest`; returns the options
+    /// for the browser. A second start replaces the first.
+    pub(super) async fn approve_start(
+        &self,
+        auth: &Auth,
+        token: &str,
+        request_id: &str,
+        approval_digest: &str,
+        now: i64,
+    ) -> Result<Value> {
+        // 32 bytes in base64url.
+        if approval_digest.len() != 43 {
+            return Err(Error::Invalid);
+        }
+        let session = auth.session(token, now).await?;
+        // Only for a request this session could approve now.
+        self.0
+            .relay
+            .lock()
+            .await
+            .read(caller(&session), request_id, now)
+            .map_err(Error::SecretsUnlock)?;
+        let mut ceremonies = self.0.ceremonies.lock().await;
+        ceremonies.retain(|_, ceremony| ceremony.expires > now);
+        if let Some(replaced) = ceremonies.remove(request_id) {
+            auth.pending.lock().await.logins.remove(&replaced.id);
+        }
+        let start = auth.login_start(&session.user_id, now).await?;
+        let id = start["ceremony"].as_str().ok_or(Error::Denied)?.to_owned();
+        ceremonies.insert(
+            request_id.to_owned(),
+            Ceremony {
+                id,
+                session_hash: hash(token),
+                user_id: session.user_id,
+                approval_digest: approval_digest.to_owned(),
+                expires: now + CEREMONY,
+            },
+        );
+        Ok(start)
+    }
+
+    /// Approves a request with the passkey proof of the ceremony started for this
+    /// session, this request and this approval. The ceremony is spent by this
+    /// call; the audit row is written before the new device can collect the
+    /// answer.
+    pub(super) async fn approve_finish(
+        &self,
+        auth: &Auth,
+        token: &str,
+        ceremony: &str,
+        proof: Value,
+        approval: QrApproval,
+        now: i64,
+    ) -> Result<Value> {
+        let session = auth.session(token, now).await?;
+        let bound = {
+            let mut ceremonies = self.0.ceremonies.lock().await;
+            let bound = ceremonies.get(&approval.request_id).ok_or(Error::Denied)?;
+            // Another session, request or approval cannot spend this ceremony,
+            // and a mismatch leaves it for the page that started it.
+            if bound.id != ceremony
+                || bound.session_hash != hash(token)
+                || bound.approval_digest != approval.digest()
+            {
+                return Err(Error::Denied);
+            }
+            ceremonies
+                .remove(&approval.request_id)
+                .ok_or(Error::Denied)?
+        };
+        if bound.expires <= now {
+            return Err(Error::Denied);
+        }
+        let verified = auth.verify_passkey(&bound.id, proof, now).await?;
+        if verified.user() != bound.user_id {
+            return Err(Error::Denied);
+        }
+        let credential = verified.credential().to_owned();
+        let (service, auth) = (self.clone(), auth.clone());
+        let session_hash = bound.session_hash;
+        // Its own task: an approval and its audit row finish even if the phone's
+        // browser goes away in the middle.
+        finished(tokio::spawn(async move {
+            // Held across the writes, so a request is answered once.
+            let mut relay = service.0.relay.lock().await;
+            let request = relay
+                .check_approval(caller(&session), &approval, now)
+                .map_err(Error::SecretsUnlock)?
+                .clone();
+            let mut tx = infraternal_plugin_api::storage::begin_immediate(&auth.pool).await?;
+            require_live_session_tx(&mut tx, &session_hash, &session.user_id, now).await?;
+            let registered: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM passkeys WHERE id=? AND user_id=?)",
+            )
+            .bind(&credential)
+            .bind(&session.user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !registered {
+                return Err(Error::Denied);
+            }
+            audit(&mut tx, &session, "secrets.unlock.approve", &request, now).await?;
+            tx.commit().await?;
+            relay
+                .approve(caller(&session), &approval, now)
+                .map_err(Error::SecretsUnlock)?;
+            drop(relay);
+            service.0.answered.send_replace(());
+            Ok(json!({"ok":true}))
+        }))
+        .await
     }
 
     /// Refuses a request from the phone, with an audit row, or cancels it from

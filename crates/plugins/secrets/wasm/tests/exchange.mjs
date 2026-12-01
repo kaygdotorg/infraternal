@@ -48,7 +48,7 @@ for (const entry of WebAssembly.Module.imports(new WebAssembly.Module(bytes))) {
 /** The generated loader and its session class. */
 const loader = await import(pathToFileURL(join(out, "infraternal_secrets_wasm.js")).href);
 const { memory } = await loader.default({ module_or_path: bytes });
-const { Session } = loader;
+const { Session, approvalDigest } = loader;
 
 /** AES-256-GCM, returning the ciphertext followed by its tag. */
 function seal(key, nonce, aad, plaintext) {
@@ -90,6 +90,9 @@ function approved() {
     expect(phone.scanQr(code, ORIGIN) === start.request_id, "the phone reads the request ID");
     phone.reviewQr(record, now());
     const approval = JSON.parse(phone.approveQr(now()));
+    const fields = ["request_id", "public_key", "nonce", "ciphertext"].map((name) => `${approval[name]}|`).join("");
+    const digest = b64(createHash("sha256").update("infraternal/secrets/qr/v1/approval\0").update(fields).digest());
+    expect(approvalDigest(JSON.stringify(approval)) === digest, "the approval digest is the contract's");
     const answer = { ...approval, approver_device_id: "phone", expires_at: JSON.parse(record).expires_at };
     expect(!JSON.stringify([start, record, approval]).includes(code.split("&s=")[1]), "no message holds the QR secret");
     return { laptop, phone, code, record, answer };

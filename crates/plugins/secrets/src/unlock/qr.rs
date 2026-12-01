@@ -17,8 +17,8 @@
 //!    server's record to [`QrNewDevice::accept_record`], show
 //!    [`QrNewDevice::qr_text`].
 //! 2. Phone: [`QrScan::parse`], fetch the record by [`QrScan::request_id`],
-//!    [`QrApprover::review`], show the confirmation, take the passkey tap,
-//!    [`QrApprover::approve`], send the approval.
+//!    [`QrApprover::review`], show the confirmation, [`QrApprover::approve`],
+//!    take a passkey tap bound to [`QrApproval::digest`], send the approval.
 //! 3. New device: [`QrNewDevice::open`] with the server's answer.
 //!
 //! Nothing here reads a clock; callers pass the current Unix time.
@@ -755,8 +755,9 @@ impl QrApprover {
     }
 
     /// Seals `account_dek` for the reviewed request. Call it only after the user
-    /// confirmed and tapped a passkey. The request counts as used from here on,
-    /// even if sealing fails.
+    /// confirmed, and send the approval only with the passkey proof bound to its
+    /// [`QrApproval::digest`]. The request counts as used from here on, even if
+    /// sealing fails.
     ///
     /// # Errors
     /// Returns [`UnlockError::RequestMismatch`] for a review of another account's

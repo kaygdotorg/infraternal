@@ -3,7 +3,10 @@
 
 use super::super::secrets_unlock::SecretsUnlock;
 use super::*;
-use infraternal_plugin_secrets::unlock::qr::{QrNewDevice, QrRequest};
+use infraternal_plugin_secrets::unlock::{
+    AccountDek,
+    qr::{QrAnswer, QrApproval, QrApprover, QrNewDevice, QrRequest, QrScan},
+};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use tower::ServiceExt;
@@ -186,6 +189,7 @@ async fn only_a_signed_in_browser_reaches_the_routes() {
         "secrets-unlock-read",
         "secrets-unlock-refuse",
         "secrets-unlock-wait",
+        "secrets-unlock-approve-start",
     ] {
         for (label, headers) in [
             ("no cookie", vec![("origin", ORIGIN.to_owned())]),
@@ -212,7 +216,12 @@ async fn only_a_signed_in_browser_reaches_the_routes() {
                 ],
             ),
         ] {
-            let (status, _) = send(&b.app, action, &headers, &body).await;
+            // Starting a tap names the approval it is for as well.
+            let mut sent = body.clone();
+            if action == "secrets-unlock-approve-start" {
+                sent["approval_digest"] = json!("A".repeat(43));
+            }
+            let (status, _) = send(&b.app, action, &headers, &sent).await;
             assert_eq!(status, 401, "{action}: {label}");
         }
     }
@@ -405,4 +414,312 @@ async fn a_session_that_ended_while_waiting_receives_nothing() {
         .expect("the answer wakes the wait")
         .unwrap();
     assert!(matches!(reply, Err(Error::Denied)), "{reply:?}");
+}
+
+/// What the phone's page seals for `device`'s request with the account key.
+fn sealed(b: &Browsers, device: &QrNewDevice, record: &QrRequest, phone_id: &str) -> QrApproval {
+    let text = device.qr_text(ORIGIN).unwrap();
+    let mut approver = QrApprover::new(&b.f.user, phone_id).unwrap();
+    let scan = QrScan::parse(&text, ORIGIN).unwrap();
+    let review = approver.review(scan, record, NOW).unwrap();
+    approver
+        .approve(review, &AccountDek::from_bytes(b.f.dek), NOW)
+        .unwrap()
+}
+
+/// The session label the server calls `token`'s device.
+async fn session_label(auth: &Auth, token: &str) -> String {
+    auth.session(token, NOW).await.unwrap().session_incarnation
+}
+
+/// The body that starts a ceremony for `approval` of `record`.
+fn tap_body(record: &QrRequest, approval: &QrApproval) -> Value {
+    json!({"request_id": record.request_id, "approval_digest": approval.digest()})
+}
+
+/// Starts the approval ceremony for `approval` of `record` on the phone.
+async fn ceremony(b: &Browsers, record: &QrRequest, approval: &QrApproval) -> Value {
+    let body = tap_body(record, approval);
+    let (status, start) = call(&b.app, "secrets-unlock-approve-start", &b.phone, &body).await;
+    assert_eq!(status, 200, "{start}");
+    start
+}
+
+/// The body that finishes `start` with `proof` and `approval`.
+fn finish_body(start: &Value, proof: &Value, approval: &QrApproval) -> Value {
+    json!({
+        "ceremony": start["ceremony"],
+        "proof": proof,
+        "approval": approval,
+    })
+}
+
+/// One passkey tap approves one request once: the new device opens the account
+/// key, the approval is audited, and no new sign-in session is made.
+#[tokio::test]
+async fn a_passkey_tap_approves_once_and_the_new_device_opens_the_key() {
+    let _guard = SERIAL.lock().await;
+    let mut b = browsers().await;
+    let (device, record) = started(&b).await;
+    let phone_id = session_label(&b.f.auth, &b.phone).await;
+    let approval = sealed(&b, &device, &record, &phone_id);
+    let sessions = "SELECT count(*) FROM sessions";
+    let before: i64 = sqlx::query_scalar(sessions)
+        .fetch_one(&b.f.auth.pool)
+        .await
+        .unwrap();
+    let start = ceremony(&b, &record, &approval).await;
+    let proof = b.f.software.login(&start, ORIGIN, true);
+    let body = finish_body(&start, &proof, &approval);
+    let (status, reply) = call(&b.app, "secrets-unlock-approve-finish", &b.phone, &body).await;
+    assert_eq!(status, 200, "{reply}");
+    let after: i64 = sqlx::query_scalar(sessions)
+        .fetch_one(&b.f.auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, before, "an approval signs nobody in");
+    // The same ceremony does nothing a second time.
+    let (status, _) = call(&b.app, "secrets-unlock-approve-finish", &b.phone, &body).await;
+    assert_eq!(status, 401);
+
+    let (_, reply) = call(&b.app, "secrets-unlock-wait", &b.laptop, &named(&record)).await;
+    assert_eq!(reply["state"], "approved", "{reply}");
+    let answer: QrAnswer = serde_json::from_value(reply["answer"].clone()).unwrap();
+    assert_eq!(answer.approver_device_id, phone_id);
+    let key = device.open(&answer, NOW).unwrap();
+    assert_eq!(key.as_bytes(), &b.f.dek);
+
+    let rows = audit_rows(&b.f.auth).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "secrets.unlock.approve");
+    assert_eq!(rows[0].1, record.request_id);
+    assert_eq!(rows[0].2["answering_session"], phone_id.as_str());
+    assert_eq!(rows[0].2["asking_session"], b.laptop_id.as_str());
+}
+
+/// A ceremony serves only the session and the request it was started for, and a
+/// wrong use leaves it for the right one.
+#[tokio::test]
+async fn a_ceremony_serves_only_its_session_and_request() {
+    let _guard = SERIAL.lock().await;
+    let mut b = browsers().await;
+    let (device, record) = started(&b).await;
+    let (other_device, other_record) = started(&b).await;
+    let phone_id = session_label(&b.f.auth, &b.phone).await;
+    let approval = sealed(&b, &device, &record, &phone_id);
+    let other_approval = sealed(&b, &other_device, &other_record, &phone_id);
+    let start = ceremony(&b, &record, &approval).await;
+    let proof = b.f.software.login(&start, ORIGIN, true);
+    let tablet = session_for(&b.f.auth, &b.f.user).await;
+    let action = "secrets-unlock-approve-finish";
+    let (status, _) = call(
+        &b.app,
+        action,
+        &b.phone,
+        &finish_body(&start, &proof, &other_approval),
+    )
+    .await;
+    assert_eq!(status, 401, "another request");
+    let (status, _) = call(
+        &b.app,
+        action,
+        &tablet,
+        &finish_body(&start, &proof, &approval),
+    )
+    .await;
+    assert_eq!(status, 401, "another session");
+    assert_eq!(audit_rows(&b.f.auth).await, Vec::new());
+    let (status, reply) = call(
+        &b.app,
+        action,
+        &b.phone,
+        &finish_body(&start, &proof, &approval),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+}
+
+/// Without a passkey proof nothing is approved: a made-up ceremony, a sign-in
+/// ceremony and a proof from an unknown passkey are all refused, and a ceremony
+/// that saw a bad proof is spent.
+#[tokio::test]
+async fn nothing_is_approved_without_the_account_passkey() {
+    let _guard = SERIAL.lock().await;
+    let mut b = browsers().await;
+    let (device, record) = started(&b).await;
+    let phone_id = session_label(&b.f.auth, &b.phone).await;
+    let approval = sealed(&b, &device, &record, &phone_id);
+    let action = "secrets-unlock-approve-finish";
+
+    // A sign-in ceremony is not an approval of anything.
+    let sign_in = b.f.auth.login_start(&b.f.user, NOW).await.unwrap();
+    let proof = b.f.software.login(&sign_in, ORIGIN, true);
+    let (status, _) = call(
+        &b.app,
+        action,
+        &b.phone,
+        &finish_body(&sign_in, &proof, &approval),
+    )
+    .await;
+    assert_eq!(status, 401, "a sign-in ceremony");
+
+    let start = ceremony(&b, &record, &approval).await;
+    let mut stranger = Software::new();
+    let wrong = stranger.login(&start, ORIGIN, true);
+    let (status, _) = call(
+        &b.app,
+        action,
+        &b.phone,
+        &finish_body(&start, &wrong, &approval),
+    )
+    .await;
+    assert_eq!(status, 401, "another passkey");
+    let right = b.f.software.login(&start, ORIGIN, true);
+    let (status, _) = call(
+        &b.app,
+        action,
+        &b.phone,
+        &finish_body(&start, &right, &approval),
+    )
+    .await;
+    assert_eq!(status, 401, "the ceremony was spent");
+    assert_eq!(audit_rows(&b.f.auth).await, Vec::new());
+    let (status, _) = call(&b.app, "secrets-unlock-read", &b.phone, &named(&record)).await;
+    assert_eq!(status, 200, "the request is still open");
+}
+
+/// Starting again replaces the earlier ceremony of the same request.
+#[tokio::test]
+async fn a_new_ceremony_replaces_the_old_one() {
+    let _guard = SERIAL.lock().await;
+    let mut b = browsers().await;
+    let (device, record) = started(&b).await;
+    let phone_id = session_label(&b.f.auth, &b.phone).await;
+    let approval = sealed(&b, &device, &record, &phone_id);
+    let first = ceremony(&b, &record, &approval).await;
+    let first_proof = b.f.software.login(&first, ORIGIN, true);
+    let second = ceremony(&b, &record, &approval).await;
+    let action = "secrets-unlock-approve-finish";
+    let (status, _) = call(
+        &b.app,
+        action,
+        &b.phone,
+        &finish_body(&first, &first_proof, &approval),
+    )
+    .await;
+    assert_eq!(status, 401);
+    let proof = b.f.software.login(&second, ORIGIN, true);
+    let (status, reply) = call(
+        &b.app,
+        action,
+        &b.phone,
+        &finish_body(&second, &proof, &approval),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+}
+
+/// No approval starts for a request that is the caller's own, ended, answered or
+/// another account's, and none finishes after the request ended.
+#[tokio::test]
+async fn only_an_open_request_of_another_session_is_approved() {
+    let _guard = SERIAL.lock().await;
+    let mut b = browsers().await;
+    let (device, record) = started(&b).await;
+    let start_action = "secrets-unlock-approve-start";
+    let phone_id = session_label(&b.f.auth, &b.phone).await;
+    let approval = sealed(&b, &device, &record, &phone_id);
+    let tap = tap_body(&record, &approval);
+    let (status, reply) = call(&b.app, start_action, &b.laptop, &tap).await;
+    assert_eq!(
+        (status, reply["code"].as_str()),
+        (409, Some("secrets_unlock_own"))
+    );
+    let start = ceremony(&b, &record, &approval).await;
+    let proof = b.f.software.login(&start, ORIGIN, true);
+    b.f.auth.set_test_http_time(NOW + 61);
+    let (status, _) = call(
+        &b.app,
+        "secrets-unlock-approve-finish",
+        &b.phone,
+        &finish_body(&start, &proof, &approval),
+    )
+    .await;
+    assert_eq!(status, 404, "ended before the tap came back");
+    let (status, _) = call(&b.app, start_action, &b.phone, &tap).await;
+    assert_eq!(status, 404);
+    assert_eq!(audit_rows(&b.f.auth).await, Vec::new());
+
+    b.f.auth.set_test_http_time(NOW);
+    let (_, record) = started(&b).await;
+    let (status, _) = call(&b.app, "secrets-unlock-refuse", &b.phone, &named(&record)).await;
+    assert_eq!(status, 200);
+    let tap = tap_body(&record, &approval);
+    let (status, reply) = call(&b.app, start_action, &b.phone, &tap).await;
+    assert_eq!(
+        (status, reply["code"].as_str()),
+        (409, Some("secrets_unlock_answered"))
+    );
+}
+
+/// A phone that was signed out between the two steps approves nothing.
+#[tokio::test]
+async fn a_signed_out_phone_approves_nothing() {
+    let _guard = SERIAL.lock().await;
+    let mut b = browsers().await;
+    let (device, record) = started(&b).await;
+    let phone_id = session_label(&b.f.auth, &b.phone).await;
+    let approval = sealed(&b, &device, &record, &phone_id);
+    let start = ceremony(&b, &record, &approval).await;
+    let proof = b.f.software.login(&start, ORIGIN, true);
+    sqlx::query("DELETE FROM sessions WHERE token_hash=?")
+        .bind(hash(&b.phone))
+        .execute(&b.f.auth.pool)
+        .await
+        .unwrap();
+    let (status, _) = call(
+        &b.app,
+        "secrets-unlock-approve-finish",
+        &b.phone,
+        &finish_body(&start, &proof, &approval),
+    )
+    .await;
+    assert_eq!(status, 401);
+    assert_eq!(audit_rows(&b.f.auth).await, Vec::new());
+}
+
+/// The tap is for one exact approval: another one, even for the same request, is
+/// refused and leaves the ceremony for the right one. A malformed digest starts
+/// no ceremony.
+#[tokio::test]
+async fn a_tap_serves_only_the_approval_it_was_started_for() {
+    let _guard = SERIAL.lock().await;
+    let mut b = browsers().await;
+    let (device, record) = started(&b).await;
+    let phone_id = session_label(&b.f.auth, &b.phone).await;
+    let approval = sealed(&b, &device, &record, &phone_id);
+    let other = sealed(&b, &device, &record, &phone_id);
+    assert_ne!(approval, other);
+    let bad = json!({"request_id": record.request_id, "approval_digest": "short"});
+    let (status, _) = call(&b.app, "secrets-unlock-approve-start", &b.phone, &bad).await;
+    assert_eq!(status, 400);
+    let start = ceremony(&b, &record, &approval).await;
+    let proof = b.f.software.login(&start, ORIGIN, true);
+    let action = "secrets-unlock-approve-finish";
+    let (status, _) = call(
+        &b.app,
+        action,
+        &b.phone,
+        &finish_body(&start, &proof, &other),
+    )
+    .await;
+    assert_eq!(status, 401);
+    let (status, reply) = call(
+        &b.app,
+        action,
+        &b.phone,
+        &finish_body(&start, &proof, &approval),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
 }

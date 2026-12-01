@@ -177,6 +177,23 @@ struct RecoveryRotation {
 struct UnlockRequest {
     request_id: String,
 }
+/// The request and the approval digest a phone asks to tap for.
+#[cfg(feature = "secrets")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnlockCeremony {
+    request_id: String,
+    approval_digest: String,
+}
+/// The phone's approval with the passkey proof of its ceremony.
+#[cfg(feature = "secrets")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnlockApproval {
+    ceremony: String,
+    proof: Value,
+    approval: infraternal_plugin_secrets::unlock::qr::QrApproval,
+}
 /// A request bearing one opaque capability.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -445,6 +462,8 @@ async fn dispatch(
                 | "people-command-review"
                 | "people-command-approve"
                 | "registration-finish"
+                | "secrets-unlock-approve-start"
+                | "secrets-unlock-approve-finish"
         )
     {
         // Only these fixed action names are logged. Request data stays private.
@@ -664,6 +683,35 @@ async fn execute(
             state
                 .unlock
                 .refuse(auth, cookie(headers)?, &b.request_id, now)
+                .await?
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-approve-start" => {
+            let b: UnlockCeremony = body(value)?;
+            state
+                .unlock
+                .approve_start(
+                    auth,
+                    cookie(headers)?,
+                    &b.request_id,
+                    &b.approval_digest,
+                    now,
+                )
+                .await?
+        }
+        #[cfg(feature = "secrets")]
+        "secrets-unlock-approve-finish" => {
+            let b: UnlockApproval = body(value)?;
+            state
+                .unlock
+                .approve_finish(
+                    auth,
+                    cookie(headers)?,
+                    &b.ceremony,
+                    b.proof,
+                    b.approval,
+                    now,
+                )
                 .await?
         }
         #[cfg(feature = "secrets")]

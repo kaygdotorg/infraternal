@@ -1648,8 +1648,8 @@ impl VaultUnlockSession {
         self.qr_approver.review(scan, record, now)
     }
 
-    /// Seals the account key for a reviewed QR request, after the confirmation and
-    /// the passkey tap.
+    /// Seals the account key for a reviewed QR request, after the confirmation.
+    /// Send the approval only with the passkey proof bound to its digest.
     ///
     /// # Errors
     /// Returns [`UnlockError::Locked`] if this device is not unlocked, or any
