@@ -365,7 +365,11 @@ final class NativeConsoleModel: NSObject, ObservableObject {
 
     /// Remove all state belonging to the ended session, even if Keychain reports an error.
     private func clearSession() {
-        socket?.cancel(with: .goingAway, reason: nil)
+        let previousSocket = socket
+        socket = nil
+        outbox?.finish()
+        outbox = nil
+        previousSocket?.cancel(with: .goingAway, reason: nil)
         person = nil
         identity = nil
         hasCredential = false
