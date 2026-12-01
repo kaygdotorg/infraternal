@@ -1075,4 +1075,34 @@ mod tests {
             "the full vault was trimmed"
         );
     }
+
+    /// A restore replaces a version too, so the full-vault choice spares it.
+    #[test]
+    fn choice_on_keeps_the_version_a_restore_replaced() {
+        let mut db = new_kdbx_database();
+        let others: Vec<_> = (0..140)
+            .map(|index| saved_item(&mut db, &format!("o{index}"), 60 * 1024, 1990))
+            .collect();
+        // Saved before this session, and older than everything else.
+        let restored = saved_item(&mut db, "restored", 60 * 1024, 1971);
+        restore_entry_version(&mut db, restored, 0, "member", "2026-12-01T02:00:00Z").unwrap();
+        save_with_choice_on(&mut db).unwrap();
+        let entry = db.entry(restored).unwrap();
+        assert!(
+            entry
+                .history
+                .as_ref()
+                .unwrap()
+                .get_entries()
+                .iter()
+                .any(|version| version
+                    .get(fields::NOTES)
+                    .is_some_and(|notes| notes.starts_with('m'))),
+            "the version the restore replaced is gone"
+        );
+        assert!(
+            old_versions(&db, &others) < 140,
+            "the full vault was trimmed"
+        );
+    }
 }
