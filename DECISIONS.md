@@ -4681,6 +4681,8 @@ access (#341 B19).
        round.
      - Controls and settings rows share one height token (32 px desktop);
        list rows (28 px) and pills (38 px) stay.
+       - *Pointer (owner, 2026-12-01, #691):* see D417 for row heights
+         (one-line rows 32 px, two-line rows 44 px).
      - A 14 px small-icon token; hard-coded 16 px icons read the icon token,
        so they grow on touch.
      - Three durations: 120 ms press, 180 ms popover, 240 ms panel (keyboard
@@ -5686,3 +5688,20 @@ access (#341 B19).
      - **Host setup over SSH.** SSH for setting up a new host runs on the
        person's own device (app or CLI) by default; a jump node they pick
        when the device cannot reach the host (owner, 2026-12-01: "correct!").
+
+417. **Design foundations for the new app shell (owner, 2026-12-01, #691;
+     amends D372):** owner replied "agreed" to all 8 recommendations in
+     `docs/design/design-foundations.md` (commit `665d4dedc` on
+     `j1524-design-foundations`; Q1 is recorded under D174):
+     - **Icon line weight.** Icon lines are 1.5 px on screen.
+     - **Selected row.** The selected row is a soft tint plus an
+       accent-coloured row icon.
+     - **Heading size.** One H1 per window: 20 px desktop, 22 px phone.
+     - **Row heights.** One-line rows are 32 px, two-line rows are 44 px
+       (D372 points here).
+     - **Phone tab bar.** Four tabs the person chooses plus More (a scrolling
+       variant is compared on a real phone before final).
+     - **Phone search.** A fixed Search button on the bottom bar; pull-down
+       only as an extra on lists.
+     - **Desktop sidebar.** Three scroll blocks (Workspaces, sections, Inbox)
+       when the window is at least about 560 px high; one scroll otherwise.
