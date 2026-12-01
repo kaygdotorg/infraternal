@@ -1089,7 +1089,7 @@ fn fail(json_output: bool, failure: Failure) -> ExitCode {
         Failure::InvalidScope => (
             CommandState::Refused,
             "That API-key scope is not supported.",
-            "Choose a supported scope: hosts:write, settings:read, settings:write, mesh:read, mesh:write, terminal:connect or actions:dry-run.",
+            "Choose a supported scope: hosts:write, people:read, people:write, settings:read, settings:write, mesh:read, mesh:write, terminal:connect or actions:dry-run.",
         ),
         Failure::Dns => (
             CommandState::Unknown,

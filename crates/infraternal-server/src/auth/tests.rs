@@ -940,6 +940,8 @@ async fn device_keys_accept_declared_action_scopes_without_broadening_to_unknown
         "status:read",
         "terminal:connect",
         "actions:dry-run",
+        "people:read",
+        "people:write",
         "settings:read",
         "settings:write",
         "mesh:read",

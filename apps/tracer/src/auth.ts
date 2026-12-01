@@ -137,6 +137,8 @@ const DEVICE_APPROVAL_SCOPES = new Set([
   "status:read",
   "terminal:connect",
   "actions:dry-run",
+  "people:read",
+  "people:write",
   "settings:read",
   "settings:write",
   "mesh:read",
