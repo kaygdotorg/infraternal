@@ -451,19 +451,37 @@ struct IdentityResponse {
 impl AgentPlugin for MeshNodePlugin {
     fn preferred_server(&self) -> Option<std::net::IpAddr> {
         let mut owner = self.owner.lock().ok()?;
+        // The first call restores the node from its own saved state, with no
+        // coordinator involved: observers must learn what it restored, or a node
+        // that restarts while the coordinator is away serves nothing that follows
+        // the mesh (D416).
+        let restoring = owner.node.is_none();
         let node = owner.node().ok()?;
-        if !node.enabled() || !node.active() {
-            return None;
+        let running = node.enabled() && node.active();
+        let restored = (restoring && self.configuration_observer.is_some()).then(|| {
+            (
+                running.then(|| node.config().cloned()).flatten(),
+                access_enforcement(node) == "userspace",
+            )
+        });
+        let server = running.then(|| node.config()).flatten().and_then(|config| {
+            let server = config.server?;
+            if server == config.node {
+                return None;
+            }
+            config
+                .peers
+                .get(&server)
+                .map(|peer| std::net::IpAddr::from(peer.peer.addresses.ipv4))
+        });
+        drop(owner);
+        if let Some((config, userspace_filter)) = restored
+            && let Some(observer) = &self.configuration_observer
+            && let Err(error) = observer(config, userspace_filter)
+        {
+            eprintln!("Mesh node: the restored configuration could not be published ({error})");
         }
-        let config = node.config()?;
-        let server = config.server?;
-        if server == config.node {
-            return None;
-        }
-        config
-            .peers
-            .get(&server)
-            .map(|peer| peer.peer.addresses.ipv4.into())
+        server
     }
     fn set_server_link(&mut self, link: &infraternal_plugin_api::server_path::ServerLink) {
         self.server_link = link.clone();
