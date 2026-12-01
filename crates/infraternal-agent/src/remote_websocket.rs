@@ -451,30 +451,35 @@ async fn upgraded(
     let connector = https_connector(root, system_roots).map_err(|_| PreflightFailure::Tls)?;
     // The address reached last stands in while the resolver cannot say, as right after a
     // wake (#580).
-    let name = host.clone();
+    // A URL writes an IPv6 literal in brackets; the lookup takes it without.
+    let name = host.trim_matches(['[', ']']).to_owned();
     let addresses = LAST_ADDRESSES
         .resolve(
             &host,
             port,
+            // One family at a time: a slow answer for one must not hold up the dial.
             async move {
-                tokio::net::lookup_host((name, port))
+                infraternal_plugin_api::name_lookup::lookup(&name, port)
                     .await
-                    .map(Vec::from_iter)
                     .map(Vec::into_iter)
             },
             HANDSHAKE,
         )
         .await
         .ok_or(PreflightFailure::Dns)?;
-    let stream = tokio::time::timeout(HANDSHAKE, TcpStream::connect(addresses.as_slice()))
+    // One address may stay silent, and the family that was late for the lookup may be
+    // the one that answers.
+    let name = host.trim_matches(['[', ']']);
+    let dial = infraternal_plugin_api::name_lookup::connect(name, port, &addresses);
+    let (stream, address) = tokio::time::timeout(HANDSHAKE, dial)
         .await
         .map_err(|_| PreflightFailure::Connect)?
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::ConnectionRefused {
-                LAST_ADDRESSES.failed(&host, port, &addresses);
-            }
+        .map_err(|failure| {
+            LAST_ADDRESSES.failed(&host, port, &failure.refused);
             PreflightFailure::Connect
         })?;
+    // From here on only the address that connected is judged.
+    let addresses = [address];
     stream
         .set_nodelay(true)
         .map_err(|_| PreflightFailure::Connect)?;
@@ -516,8 +521,49 @@ mod tests {
     //! The byte carrier over a real in-memory WebSocket pair.
     use super::*;
     use futures_util::{SinkExt, StreamExt};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::protocol::Role;
+
+    /// J1495-7: the dial asks each address family on its own, and when no address that
+    /// came in time accepts, it connects over the family that came late.
+    #[tokio::test]
+    async fn the_dial_reaches_the_family_that_came_late() {
+        use infraternal_plugin_api::name_lookup::test_names;
+        let host = "late4.websocket.names.test";
+        let both = [Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()];
+        test_names::answer_for(host, &both, Duration::from_millis(400), Duration::ZERO);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("https://{host}:{}/", listener.local_addr().unwrap().port());
+        let serve = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
+        let ca = crate::remote_tls::tests::root();
+        let ran = upgraded(&origin, "/remote/agent", Some(&ca.certificate), false).await;
+        // Past the TCP connect: the server answered and was no TLS server.
+        assert!(matches!(ran, Err(PreflightFailure::Tls)), "{ran:?}");
+        serve.await.unwrap();
+    }
+
+    /// J1495-7: an address that refuses the connection is forgotten.
+    #[tokio::test]
+    async fn the_dial_forgets_an_address_that_refuses() {
+        use infraternal_plugin_api::name_lookup::test_names;
+        let host = "refused.websocket.names.test";
+        test_names::answer_for(host, &[], Duration::ZERO, Duration::ZERO);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refusing = listener.local_addr().unwrap();
+        drop(listener);
+        let port = refusing.port();
+        LAST_ADDRESSES.reached(host, port, &[refusing]);
+        let origin = format!("https://{host}:{port}/");
+        let ca = crate::remote_tls::tests::root();
+        let ran = upgraded(&origin, "/remote/agent", Some(&ca.certificate), false).await;
+        assert!(matches!(ran, Err(PreflightFailure::Connect)), "{ran:?}");
+        let failing = std::future::ready(Err::<std::vec::IntoIter<_>, _>(io::Error::from(
+            io::ErrorKind::NotFound,
+        )));
+        let kept = LAST_ADDRESSES.resolve(host, port, failing, HANDSHAKE).await;
+        assert_eq!(kept, None);
+    }
 
     /// A connected client/server WebSocket pair over an in-memory pipe.
     async fn pair() -> (

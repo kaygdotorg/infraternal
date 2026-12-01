@@ -76,6 +76,9 @@ gotatun = { version = "0.10.3", git = "https://github.com/kaygdotorg/gotatun", r
 # Secrets plugin KDBX 4.1 engine pinned to our hardened fork (D405, #609).
 keepass = { version = "=0.0.0-placeholder-version", git = "https://github.com/kaygdotorg/keepass-rs", rev = "1fd574f6b2e4a79f3e202d5267e3d1558b7c6f5a", features = ["save_kdbx4"] }
 hickory-proto = { version = "=0.26.3", default-features = false, features = ["std"] }
+# One `getaddrinfo` call with hints, for lookups of one address family (#580). Pinned:
+# it is only glue around the system resolver, which stays in charge.
+dns-lookup = "=4.0.2"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 webauthn-rs = { version = "=0.5.5", default-features = false, features = ["conditional-ui"] }

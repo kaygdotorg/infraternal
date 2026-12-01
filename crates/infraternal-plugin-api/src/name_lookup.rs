@@ -1,0 +1,431 @@
+//! Looks a host name up one address family at a time beside the system's combined
+//! question, so a dial waits for the first family that answers and not for the slowest,
+//! and dials the addresses without letting one that stays silent use up its time (#580).
+//!
+//! The system's combined lookup returns only when both the IPv4 and the IPv6 question
+//! have an answer. A resolver that takes a second over one of them, even to say there is
+//! no such address, then holds the dial up by that second: on a test Mac about one agent
+//! restart in ten waited 1.05 s for the answer that the name has no IPv6 address. Here
+//! each family is also asked on its own, and once one has an address this host has a
+//! route to, the rest gets [`RESOLUTION_DELAY`] (RFC 8305, section 3).
+//!
+//! **Order.** When the combined question answers within the attempt, its addresses are
+//! used in its order: the system's own preference, which an administrator may set.
+//! Otherwise only what the families said is at hand, in the order it arrived.
+//!
+//! **Late answers.** A family's answer that comes after its attempt went on is kept for
+//! [`KEPT_FOR`] and joins an attempt in which that family is late again, after the fresh
+//! addresses. The answer of an older attempt never replaces that of a newer one.
+//!
+//! **Dials.** No order can say which address answers: one may stay silent, and the
+//! family that came too late for the attempt may be the only one that works. A TCP dial
+//! therefore goes through [`connect`], which starts the next address after
+//! [`ATTEMPT_DELAY`] while the earlier ones go on, keeps the first that connects, and
+//! asks both families again for further addresses.
+//!
+//! The system resolver still answers every question, so VPN resolvers, split DNS and the
+//! hosts file behave as for any other program. This is the only module that calls the
+//! system for one family; the standard library cannot ask for one.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    future::Future,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    sync::{
+        Arc, LazyLock, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{net::TcpStream, sync::mpsc, task::JoinSet, time::Instant};
+
+/// Names the tests make up, answered in place of the system resolver.
+#[cfg(any(test, feature = "test-resolver"))]
+pub mod test_names;
+
+/// How long the rest of a lookup may take after one family answered with addresses
+/// (RFC 8305, section 3).
+pub const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
+
+/// How long a whole lookup may take. The system call runs on a blocking thread and cannot
+/// be cancelled: after this the caller goes on and the thread finishes by itself.
+pub const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long [`connect`] gives an address before it starts the next one beside it
+/// (RFC 8305, section 5).
+pub const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
+/// How long [`connect`] waits for further addresses once every address it has failed.
+const FURTHER_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a late answer is kept. Longer, and it would lead a dial on another network.
+const KEPT_FOR: Duration = Duration::from_secs(5);
+
+/// How many names may have a late answer kept; a host dials only a handful.
+const KEPT_NAMES: usize = 64;
+
+/// An address family to ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Family {
+    /// IPv4 addresses (the `A` question).
+    V4,
+    /// IPv6 addresses (the `AAAA` question).
+    V6,
+}
+
+impl Family {
+    /// Whether `address` belongs to this family.
+    fn holds(self, address: &SocketAddr) -> bool {
+        (self == Self::V4) == address.is_ipv4()
+    }
+}
+
+/// What a question asks for: one family, or `None` for both at once.
+type Which = Option<Family>;
+
+/// What one question answered.
+type Answer = io::Result<Vec<SocketAddr>>;
+
+/// What is kept of one family of a name.
+#[derive(Default)]
+struct Kept {
+    /// The newest attempt this was heard for; older ones no longer count.
+    attempt: u64,
+    /// A late answer and when it arrived.
+    answer: Option<(Instant, Vec<SocketAddr>)>,
+}
+
+/// What is kept, by host name, port and family.
+type KeptNames = BTreeMap<(String, u16, Family), Kept>;
+
+/// The answers that arrived after their attempt had gone on, for the next ones.
+#[derive(Clone, Default)]
+struct LateAnswers {
+    /// The answers.
+    kept: Arc<Mutex<KeptNames>>,
+    /// How many attempts have begun.
+    attempts: Arc<AtomicU64>,
+}
+
+impl LateAnswers {
+    /// A new attempt's number, higher than every earlier one's.
+    fn begin(&self) -> u64 {
+        self.attempts.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Replace what is kept of `family` for `name` with what `attempt` heard (no address
+    /// forgets it), unless a newer attempt has been heard from.
+    fn keep(&self, name: &(String, u16), family: Family, attempt: u64, addresses: &[SocketAddr]) {
+        let key = (name.0.clone(), name.1, family);
+        let mut kept = self.lock();
+        if kept.len() >= 2 * KEPT_NAMES && !kept.contains_key(&key) {
+            kept.clear();
+        }
+        let entry = kept.entry(key).or_default();
+        if attempt >= entry.attempt {
+            entry.attempt = attempt;
+            entry.answer = (!addresses.is_empty()).then(|| (Instant::now(), addresses.to_vec()));
+        }
+    }
+
+    /// What is kept of `family` for `name` and still young enough to try.
+    fn of(&self, name: &(String, u16), family: Family) -> Vec<SocketAddr> {
+        self.lock()
+            .get(&(name.0.clone(), name.1, family))
+            .and_then(|kept| kept.answer.as_ref())
+            .filter(|(arrived, _)| arrived.elapsed() < KEPT_FOR)
+            .map_or_else(Vec::new, |(_, addresses)| addresses.clone())
+    }
+
+    /// The map; a panic elsewhere leaves it usable.
+    fn lock(&self) -> std::sync::MutexGuard<'_, KeptNames> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The late answers of this process.
+static LATE: LazyLock<LateAnswers> = LazyLock::new(LateAnswers::default);
+
+/// The addresses of `host` with `port`, in the order to dial them. A host that is an
+/// address literal is returned as it is.
+/// # Errors
+/// The name has no address, or [`LOOKUP_TIMEOUT`] passed. Must run inside a Tokio
+/// runtime.
+pub async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    if let Some(literal) = literal(host, port) {
+        return Ok(vec![literal]);
+    }
+    let name = host.to_owned();
+    let ask = move |which| blocking(name.clone(), port, which);
+    tokio::time::timeout(
+        LOOKUP_TIMEOUT,
+        lookup_with((host.to_owned(), port), &LATE, ask, routable),
+    )
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+/// Why [`connect`] has no connection.
+#[derive(Debug)]
+pub struct ConnectError {
+    /// The first failure.
+    pub error: io::Error,
+    /// The addresses that refused the connection. The others only did not answer, or
+    /// could not be reached.
+    pub refused: Vec<SocketAddr>,
+}
+
+/// Connect over TCP to `host` and `port`: to `first`, the addresses a [`lookup`] gave or
+/// a memory kept, in their order, each [`ATTEMPT_DELAY`] after the one before or at once
+/// when that one failed. When all of them have been started and none has connected, the
+/// name is asked again for each family and what the answers add is tried the same way.
+/// Returns the first connection with its address. The caller bounds the whole dial.
+/// # Errors
+/// No address connected and no further one came within 2 s of the last failure. Must run
+/// inside a Tokio runtime.
+pub async fn connect(
+    host: &str,
+    port: u16,
+    first: &[SocketAddr],
+) -> Result<(TcpStream, SocketAddr), ConnectError> {
+    // A literal has no further address.
+    let name = literal(host, port).is_none().then(|| host.to_owned());
+    connect_or_ask(first, move || {
+        let (answered, answers) = mpsc::channel(2);
+        for (family, name) in [Family::V6, Family::V4]
+            .into_iter()
+            .filter_map(|family| Some((family, name.clone()?)))
+        {
+            let answered = answered.clone();
+            tokio::spawn(async move {
+                // Unheard once the dial has ended, which is fine.
+                let _ = answered
+                    .send(blocking(name, port, Some(family)).await)
+                    .await;
+            });
+        }
+        answers
+    })
+    .await
+}
+
+/// [`connect`] with the further questions handed in.
+async fn connect_or_ask(
+    first: &[SocketAddr],
+    ask: impl FnOnce() -> mpsc::Receiver<Answer>,
+) -> Result<(TcpStream, SocketAddr), ConnectError> {
+    let mut known = first.to_vec();
+    let mut waiting: VecDeque<SocketAddr> = first.iter().copied().collect();
+    let mut attempts = JoinSet::new();
+    let mut ask = Some(ask);
+    let mut further: Option<mpsc::Receiver<Answer>> = None;
+    let mut failure = None;
+    let mut refused = Vec::new();
+    // When the next address may start beside those still trying.
+    let mut next = Instant::now();
+    loop {
+        let due = attempts.is_empty() || Instant::now() >= next;
+        if due && let Some(address) = waiting.pop_front() {
+            attempts.spawn(async move { (address, TcpStream::connect(address).await) });
+            next = Instant::now() + ATTEMPT_DELAY;
+        } else if due && let Some(ask) = ask.take() {
+            further = Some(ask());
+        }
+        let idle = attempts.is_empty() && waiting.is_empty();
+        if idle && ask.is_none() && further.is_none() {
+            break;
+        }
+        tokio::select! {
+            Some(done) = attempts.join_next(), if !attempts.is_empty() => match done {
+                Ok((address, Ok(stream))) => return Ok((stream, address)),
+                Ok((address, Err(error))) => {
+                    if error.kind() == io::ErrorKind::ConnectionRefused {
+                        refused.push(address);
+                    }
+                    failure.get_or_insert(error);
+                    next = Instant::now();
+                }
+                Err(_) => {}
+            },
+            Some(answer) = async { Some(further.as_mut()?.recv().await) } => match answer {
+                Some(addresses) => {
+                    for address in addresses.unwrap_or_default() {
+                        if !known.contains(&address) {
+                            known.push(address);
+                            waiting.push_back(address);
+                        }
+                    }
+                }
+                None => further = None,
+            },
+            // sleep: until the next address, or the further question, is due.
+            () = tokio::time::sleep_until(next), if !waiting.is_empty() || ask.is_some() => {}
+            // sleep: the last wait for a further address, with nothing else to try.
+            () = tokio::time::sleep(FURTHER_WAIT), if idle && ask.is_none() => break,
+        }
+    }
+    Err(ConnectError {
+        error: failure.unwrap_or_else(|| io::ErrorKind::NotFound.into()),
+        refused,
+    })
+}
+
+/// `host` as an address, if it is one.
+fn literal(host: &str, port: u16) -> Option<SocketAddr> {
+    host.parse::<IpAddr>()
+        .ok()
+        .map(|address| SocketAddr::new(address, port))
+}
+
+/// Ask the system resolver one question, on Tokio's blocking threads.
+async fn blocking(host: String, port: u16, which: Which) -> Answer {
+    tokio::task::spawn_blocking(move || system(&host, port, which))
+        .await
+        .map_err(io::Error::other)?
+}
+
+/// One `getaddrinfo` call for the stream addresses `which` asks for, in the system's
+/// order.
+fn system(host: &str, port: u16, which: Which) -> Answer {
+    #[cfg(any(test, feature = "test-resolver"))]
+    if let Some(answer) = test_names::answer(host, port, which) {
+        return answer;
+    }
+    let hints = dns_lookup::AddrInfoHints {
+        address: match which {
+            Some(Family::V4) => dns_lookup::AddrFamily::Inet.into(),
+            Some(Family::V6) => dns_lookup::AddrFamily::Inet6.into(),
+            None => 0,
+        },
+        socktype: dns_lookup::SockType::Stream.into(),
+        ..dns_lookup::AddrInfoHints::default()
+    };
+    let mut found = Vec::new();
+    let answers =
+        dns_lookup::getaddrinfo(Some(host), None, Some(hints)).map_err(io::Error::from)?;
+    for answer in answers {
+        let mut address = answer?.sockaddr;
+        address.set_port(port);
+        if which.is_none_or(|family| family.holds(&address)) && !found.contains(&address) {
+            found.push(address);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether this host has a route and a source address for `address`. Connecting a
+/// datagram socket asks the kernel for both and sends nothing.
+fn routable(address: &SocketAddr) -> bool {
+    let any: IpAddr = match address {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    UdpSocket::bind((any, 0))
+        .and_then(|socket| socket.connect(address))
+        .is_ok()
+}
+
+/// [`lookup`] with the questions, the memory and the route check handed in.
+///
+/// Each question runs as its own task, so a family's that outlives the attempt still
+/// finishes and leaves its answer in `late`.
+async fn lookup_with<A, F>(
+    name: (String, u16),
+    late: &LateAnswers,
+    ask: A,
+    routable: impl Fn(&SocketAddr) -> bool,
+) -> Answer
+where
+    A: Fn(Which) -> F,
+    F: Future<Output = Answer> + Send + 'static,
+{
+    let attempt = late.begin();
+    let (answered, mut answers) = mpsc::channel::<(Which, Answer)>(3);
+    for which in [Some(Family::V6), Some(Family::V4), None] {
+        let question = ask(which);
+        let (answered, late, name) = (answered.clone(), late.clone(), name.clone());
+        tokio::spawn(async move {
+            let answer = question.await;
+            // The attempt went on without this family: keep its answer for the next one.
+            if let Err(unsent) = answered.send((which, answer)).await
+                && let (Some(family), answer) = unsent.0
+            {
+                late.keep(&name, family, attempt, &answer.unwrap_or_default());
+            }
+        });
+    }
+    drop(answered);
+    let mut arrived = Vec::with_capacity(3);
+    // Wait for the whole answer, or for a family this host can reach and then a little.
+    let mut deadline = None;
+    loop {
+        let next = match deadline {
+            None => answers.recv().await,
+            Some(deadline) => tokio::time::timeout_at(deadline, answers.recv())
+                .await
+                .unwrap_or(None),
+        };
+        let Some((which, answer)) = next else {
+            break;
+        };
+        // An address this host has no route to is no reason to stop waiting: on a host
+        // with IPv4 only, an IPv6 answer may come first, and the other way round behind
+        // an IPv6-only network.
+        let usable = matches!(&answer, Ok(found) if found.iter().any(&routable));
+        let whole = which.is_none() && matches!(&answer, Ok(found) if !found.is_empty());
+        arrived.push((which, answer));
+        if whole {
+            break;
+        }
+        if usable && deadline.is_none() {
+            deadline = Some(Instant::now() + RESOLUTION_DELAY);
+        }
+    }
+    // Anything already in the channel is in time; after this a send fails.
+    answers.close();
+    while let Ok(answer) = answers.try_recv() {
+        arrived.push(answer);
+    }
+    let mut whole = None;
+    let mut families = Vec::new();
+    let mut found = Vec::new();
+    let mut failure = None;
+    for (which, answer) in arrived {
+        match (which, answer) {
+            (None, Ok(addresses)) if !addresses.is_empty() => whole = Some(addresses),
+            (None, Ok(_)) => {}
+            (Some(family), answer) => {
+                // This family answered in time: what was kept of it is stale.
+                late.keep(&name, family, attempt, &[]);
+                families.push(family);
+                match answer {
+                    Ok(addresses) => found.extend(addresses),
+                    Err(error) => failure = Some(error),
+                }
+            }
+            (None, Err(error)) => failure = Some(error),
+        }
+    }
+    if let Some(whole) = whole {
+        for family in [Family::V6, Family::V4] {
+            late.keep(&name, family, attempt, &[]);
+        }
+        return Ok(whole);
+    }
+    // After the fresh addresses, those of a family that is late again.
+    for family in [Family::V6, Family::V4] {
+        if !families.contains(&family) {
+            found.extend(late.of(&name, family));
+        }
+    }
+    if found.is_empty() {
+        return Err(failure.unwrap_or_else(|| io::ErrorKind::NotFound.into()));
+    }
+    Ok(found)
+}
+
+/// Which addresses an attempt gets, and when, and how a dial goes through them.
+#[cfg(test)]
+#[path = "name_lookup_tests.rs"]
+mod tests;
