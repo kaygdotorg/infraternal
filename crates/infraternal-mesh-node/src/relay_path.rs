@@ -2705,7 +2705,7 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
                     true
                 };
                 if failed {
-                    let outcome = lock(&peer.state).finish_proof(token, false, shared.now());
+                    let outcome = lock(&peer.state).finish_direct_proof(token, false, shared.now());
                     if matches!(outcome, ProofOutcome::Rejected { left_direct: true }) {
                         Box::pin(settle(shared, peer)).await;
                     }
