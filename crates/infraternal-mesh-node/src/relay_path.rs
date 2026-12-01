@@ -1645,17 +1645,43 @@ impl RelayPaths {
     /// Handle a host network change or wake (#580, J1487-1): advance every pair's direct
     /// proof epoch so in-flight proofs from the old network are ignored, and clear
     /// direct-address back-offs so every direct address is probed again on the new network.
-    pub fn network_changed(&self, _woke: bool) {
-        let peers: Vec<Arc<Peer>> = read(&self.shared.peers).values().cloned().collect();
-        for peer in &peers {
-            if let Some(direct) = lock(&peer.state).direct.as_mut() {
-                direct.network_changed();
+    pub fn network_changed(&self, woke: bool) {
+        apply_network_change(&self.shared, woke);
+    }
+
+    /// Subscribe these relay paths to Slice B's host [`NetworkChanges`] bus (#580).
+    ///
+    /// Every wake or network-change event (`kind.is_recovery_trigger()`) advances each
+    /// pair's direct proof epoch and clears direct-address back-offs; `Sleep` events are
+    /// ignored.
+    #[must_use]
+    pub fn with_network_changes(
+        mut self,
+        changes: infraternal_plugin_api::network_change::NetworkChanges,
+    ) -> Self {
+        let shared = self.shared.clone();
+        let mut receiver = changes.subscribe();
+        self.drivers.push(tokio::spawn(async move {
+            loop {
+                match receiver.recv().await {
+                    Ok(event) if event.kind.is_recovery_trigger() => {
+                        let woke = matches!(
+                            event.kind,
+                            infraternal_plugin_api::network_change::NetworkChangeKind::Wake
+                        );
+                        apply_network_change(&shared, woke);
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // A lagged subscriber missed one or more changes: invalidate
+                        // in-flight proofs and clear back-offs conservatively.
+                        apply_network_change(&shared, false);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
             }
-            peer.next_round_ms.store(0, Ordering::Relaxed);
-        }
-        if let Some(probes) = self.shared.probes.get() {
-            probes.want_round_in(Duration::ZERO);
-        }
+        }));
+        self
     }
 
     /// Stop relaying `peer`: withdraw its requests and close its shim socket.
@@ -2673,6 +2699,20 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
             relay: active.map(|(index, _)| index),
         },
     );
+}
+
+/// Apply a host network change or wake to every peer's direct-path state (#580, J1487-1).
+fn apply_network_change(shared: &Arc<Shared>, _woke: bool) {
+    let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
+    for peer in &peers {
+        if let Some(direct) = lock(&peer.state).direct.as_mut() {
+            direct.network_changed();
+        }
+        peer.next_round_ms.store(0, Ordering::Relaxed);
+    }
+    if let Some(probes) = shared.probes.get() {
+        probes.want_round_in(Duration::ZERO);
+    }
 }
 
 /// Wait for the handshake over the direct path `peer` just moved to, and apply its
