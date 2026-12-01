@@ -247,6 +247,16 @@ impl EndpointUpdater for OwnerUpdater {
     }
 }
 
+/// Source of host wake and network-change notifications forwarded to [`RelayManager`].
+///
+/// Slice B's shared network-change event bus plugs into this trait once merged: each
+/// recovery-triggering event yields `Some(true)` for a wake from sleep and `Some(false)`
+/// for a route, address, or link change, and `None` once the source stops.
+pub(crate) trait NetworkChangeSource: Send + 'static {
+    /// Wait for the next network-change event; returns `Some(woke)` or `None` when closed.
+    fn next_change(&mut self) -> impl std::future::Future<Output = Option<bool>> + Send;
+}
+
 impl RelayManager {
     /// A manager for `owner`'s node that starts from the relay list saved last (D285).
     pub(super) fn new(owner: Arc<Mutex<Owner>>, saved: &RelayList) -> Self {
@@ -345,6 +355,31 @@ impl RelayManager {
         if let Some(paths) = paths {
             self.spawn(async move { paths.shutdown(false).await });
         }
+    }
+
+    /// Forward a host wake or network-change event to the active relay paths, if running.
+    pub(crate) fn network_changed(&self, woke: bool) {
+        let paths = lock(&self.state)
+            .paths
+            .as_ref()
+            .map(|paths| paths.running.clone());
+        if let Some(paths) = paths {
+            paths.network_changed(woke);
+        }
+    }
+
+    /// Forward every event from `source` into [`Self::network_changed`] until `source` closes.
+    #[allow(dead_code)] // Wired to Slice B's network-change bus once B lands on dev (#580).
+    pub(crate) fn watch_network_changes<S: NetworkChangeSource>(&self, mut source: S) {
+        let state = self.state.clone();
+        self.spawn(async move {
+            while let Some(woke) = source.next_change().await {
+                let paths = lock(&state).paths.as_ref().map(|paths| paths.running.clone());
+                if let Some(paths) = paths {
+                    paths.network_changed(woke);
+                }
+            }
+        });
     }
 
     /// Rebuild pair tokens from the node's newly committed mesh identity.
@@ -1313,5 +1348,88 @@ mod stale_relay_path_review_tests {
                 "relay-4.internal",
             ]
         );
+    }
+
+    /// A [`NetworkChangeSource`] wired to [`RelayManager::watch_network_changes`] forwards
+    /// wake events to the running [`RelayPaths`] and replaces its relay connection.
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn network_change_source_replaces_relay_on_wake() {
+        use infraternal_plugin_relay::{
+            relay::{Limits, Relay},
+            testing::{Authority, Purpose},
+            wire::HostId,
+        };
+
+        struct ChannelSource(tokio::sync::mpsc::Receiver<bool>);
+        impl NetworkChangeSource for ChannelSource {
+            async fn next_change(&mut self) -> Option<bool> {
+                self.0.recv().await
+            }
+        }
+
+        let mut authority = Authority::new();
+        let relay = Relay::start(
+            "127.0.0.1:0".parse().unwrap(),
+            authority.issue(Purpose::Relay("relay.example.org")),
+            Limits::default(),
+            Arc::new(|_| true),
+        )
+        .unwrap();
+        let (events_tx, mut events) = tokio::sync::mpsc::channel(32);
+        let paths = Arc::new(
+            RelayPaths::start(
+                relay_path::PairSecret::from_private(&[77; 32]).unwrap(),
+                9,
+                vec![RelaySpec {
+                    address: Some(relay.local_addr().unwrap()),
+                    websocket: false,
+                    name: "relay.example.org".into(),
+                }],
+                authority.issue(Purpose::Host(HostId([7; 16]))),
+                events_tx,
+            )
+            .unwrap(),
+        );
+        let owner = Arc::new(Mutex::new(Owner {
+            node: None,
+            path: None,
+            restore_failed: false,
+        }));
+        let manager = RelayManager::new(owner, &RelayList::default());
+        {
+            let mut state = lock(&manager.state);
+            state.paths = Some(Paths {
+                running: paths.clone(),
+                specs: Vec::new(),
+            });
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap(),
+            Some(Event::RelayUp { relay: 0 })
+        );
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        manager.watch_network_changes(ChannelSource(rx));
+        tx.send(true).await.unwrap();
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap(),
+            Some(Event::RelayDown { relay: 0 })
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap(),
+            Some(Event::RelayUp { relay: 0 })
+        );
+
+        drop(tx);
+        paths.shutdown(false).await;
+        relay.close().await;
     }
 }
