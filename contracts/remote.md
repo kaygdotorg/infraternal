@@ -518,7 +518,9 @@ and the host id, and installs `infraternal-uninstall.service`: enabled at boot,
 restarted after every failure without a start limit, and run from a second link to
 the installed program. After the reply is written the journal records the removal.
 The unit then runs the journaled removal of `infraternal uninstall --system` until
-it completes, across reboots, and removes itself last.
+it completes, across reboots, and removes itself last. That removal keeps nothing,
+so `infraternal uninstall --system --keep` stops and removes the unit before it
+records its own removal.
 Its input contains the exact host identity and a dry-run flag; paths never come
 from the action. It revalidates the owned root, marker, launcher, unit, enable
 link and absence of an in-progress bootstrap. A generic `after_write` plugin

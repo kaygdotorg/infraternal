@@ -17,9 +17,10 @@
 //! rules and unit, files, and the journal last. A reboot, a failure or a stop at any point
 //! leaves the unit and the record, and the next run continues. The unit removes itself only
 //! when nothing is left, and removes its program link before its own file, so a run that
-//! finds no program only deletes the unit.
+//! finds no program only deletes the unit. `uninstall --system --keep` stops and removes
+//! the unit before it records anything, because the unit's removal keeps nothing.
 
-use super::{journal::Journal, uninstall};
+use super::{existing, journal::Journal, uninstall};
 use crate::up::{SERVICE_BINARY, SYSTEMCTL_CANDIDATES, run_systemctl};
 use infraternal_plugin_api::{ActionReply, AgentPlugin, PluginDescriptor, PluginError};
 use infraternal_plugin_remote::{
@@ -131,6 +132,18 @@ pub(super) fn remove_unit(
         manager(&["daemon-reload"])?;
     }
     Ok(())
+}
+
+/// Stop the removal unit, then remove it, so that it does not run again. Does nothing
+/// when there is no unit.
+pub(super) fn retire_unit(
+    root: &Path,
+    manager: impl Fn(&[&str]) -> io::Result<()>,
+) -> io::Result<()> {
+    if existing(&root.join(UNIT))?.is_some() {
+        manager(&["stop", UNIT_NAME])?;
+    }
+    remove_unit(root, manager)
 }
 
 impl Removal {
@@ -451,6 +464,20 @@ mod tests {
             (result, ran.get())
         }
 
+        /// The journal's identity, which a removal must name.
+        fn anchor(&self) -> String {
+            let journal = fs::symlink_metadata(self.root.join(".infraternal-up.journal")).unwrap();
+            format!("{}:{}", journal.dev(), journal.ino())
+        }
+
+        /// Whether the install journal records a removal.
+        fn recorded(&self) -> bool {
+            super::super::journal::inspect(&self.root, self.owner)
+                .unwrap()
+                .uninstalling
+                .is_some()
+        }
+
         /// Assert that nothing of the installation or of the removal unit is left.
         fn assert_gone(&self) {
             for gone in [
@@ -583,6 +610,59 @@ mod tests {
         let (again, ran) = fixture.run(false);
         again.unwrap();
         assert!(!ran);
+    }
+
+    /// `uninstall --system --keep` stops and removes the unit before it records the
+    /// removal, whether the server's request left the unit idle or already recorded. A
+    /// removal that then stops partway has nothing left that would delete the data.
+    #[test]
+    fn keep_removes_the_unit_before_it_records_the_removal() {
+        for recorded in [false, true] {
+            let fixture = Installed::new();
+            let reply = fixture
+                .handler(true)
+                .call_with_reply(UNINSTALL.id, &Installed::request(fixture.host, false))
+                .unwrap();
+            if recorded {
+                (reply.after_write.unwrap())();
+            }
+            let calls = std::cell::RefCell::new(Vec::new());
+            let stopped = uninstall::remove_at(
+                &fixture.root,
+                fixture.owner,
+                fixture.host,
+                true,
+                &fixture.anchor(),
+                |arguments| {
+                    calls.borrow_mut().push(arguments.join(" "));
+                    if arguments == ["stop", UNIT_NAME] {
+                        assert_eq!(fixture.recorded(), recorded, "recorded before the stop");
+                    }
+                    if arguments == ["stop", SERVICE_NAME] {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    Ok(())
+                },
+                |_, _| Ok((Vec::new(), false)),
+            );
+            assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(
+                calls.into_inner(),
+                [
+                    format!("stop {UNIT_NAME}"),
+                    "daemon-reload".to_owned(),
+                    format!("stop {SERVICE_NAME}"),
+                ]
+            );
+            for gone in [UNIT, WANTS, FOLDER] {
+                assert!(
+                    fixture.root.join(gone).symlink_metadata().is_err(),
+                    "{gone}"
+                );
+            }
+            let identity = "var/lib/infraternal/agent/identity.json";
+            assert!(fixture.root.join(identity).is_file());
+        }
     }
 
     /// Cut off after the journal is gone and before the unit is: the next run removes only

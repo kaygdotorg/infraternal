@@ -204,6 +204,12 @@ pub(super) fn remove_at(
     manager: impl Fn(&[&str]) -> io::Result<()>,
     retire: impl FnOnce(&Path, &Snapshot) -> io::Result<(Vec<String>, bool)>,
 ) -> io::Result<Vec<String>> {
+    // The unit a server's Remove set up deletes the data. With `--keep` it goes before
+    // this removal is recorded, so it can never finish a removal that stops partway. Its
+    // running helper also holds the journal, so this comes before the journal is opened.
+    if keep {
+        super::remote_uninstall::retire_unit(root, &manager)?;
+    }
     let (mut journal, state) = Journal::open_removal(root, owner)?;
     let current = fs::symlink_metadata(root.join(journal::NAME))?;
     if format!("{}:{}", current.dev(), current.ino()) != anchor
