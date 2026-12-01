@@ -372,24 +372,28 @@ mod tests {
         assert_eq!(seen, last);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn changed_within_uses_monotonic_window() {
+    #[test]
+    fn changed_within_uses_monotonic_window() {
         let bus = NetworkChanges::new();
         let start = Instant::now();
+        let wall = SystemTime::now();
         assert!(!bus.changed_within(start, Duration::from_secs(30)));
 
-        bus.publish(NetworkChangeKind::Sleep);
-        assert!(!bus.changed_within(Instant::now(), Duration::from_secs(30)));
+        bus.publish_at(NetworkChangeKind::Sleep, start, wall);
+        assert!(!bus.changed_within(start, Duration::from_secs(30)));
 
-        bus.publish(NetworkChangeKind::NetworkChange {
-            source_changed: false,
-        });
-        assert!(bus.changed_within(Instant::now(), Duration::from_secs(30)));
-
-        tokio::time::advance(Duration::from_secs(30)).await;
-        assert!(bus.changed_within(Instant::now(), Duration::from_secs(30)));
-
-        tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(!bus.changed_within(Instant::now(), Duration::from_secs(30)));
+        bus.publish_at(
+            NetworkChangeKind::NetworkChange {
+                source_changed: false,
+            },
+            start,
+            wall,
+        );
+        assert!(bus.changed_within(start, Duration::from_secs(30)));
+        assert!(bus.changed_within(start + Duration::from_secs(30), Duration::from_secs(30)));
+        assert!(!bus.changed_within(
+            start + Duration::from_secs(30) + Duration::from_millis(1),
+            Duration::from_secs(30)
+        ));
     }
 }
