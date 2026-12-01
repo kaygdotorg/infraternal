@@ -240,7 +240,7 @@ impl TerminalClient {
         let mut result = Ok(());
         let framing = decoder.feed(&message, |stream, frame| {
             if result.is_ok() {
-                result = state.receive(stream, frame, &mut output);
+                result = state.receive(stream, &frame, &mut output);
             }
         });
         if result.is_err() || framing.is_err() {
@@ -467,10 +467,10 @@ impl State {
     fn receive(
         &mut self,
         stream: u32,
-        frame: Frame<'_>,
+        frame: &Frame<'_>,
         update: &mut TerminalUpdate,
     ) -> Result<(), TerminalError> {
-        if let Frame::Ping { nonce, sent_us } = frame {
+        if let Frame::Ping { nonce, sent_us } = *frame {
             return update.push(stream, &Frame::Pong { nonce, sent_us });
         }
         if stream == 0 {
@@ -498,10 +498,10 @@ impl State {
     /// Apply handshake, action replies and inventory events.
     fn control(
         &mut self,
-        frame: Frame<'_>,
+        frame: &Frame<'_>,
         update: &mut TerminalUpdate,
     ) -> Result<(), TerminalError> {
-        match frame {
+        match *frame {
             Frame::Hello { version: 1, .. } if !self.welcomed => {}
             Frame::Welcome {
                 connection_id,
@@ -655,11 +655,11 @@ impl Attachment {
     /// Deliver output, release confirmed input and handle the replay fence.
     fn receive(
         &mut self,
-        frame: Frame<'_>,
+        frame: &Frame<'_>,
         grid: Option<Grid>,
         update: &mut TerminalUpdate,
     ) -> Result<bool, TerminalError> {
-        match frame {
+        match *frame {
             Frame::Ack { in_seq_acked } => {
                 let count = in_seq_acked
                     .checked_sub(self.ack)
@@ -694,7 +694,7 @@ impl Attachment {
                 sub_id: 0,
                 event_json,
             } if event_json.len() <= 1024 => {
-                return self.notice(parse(event_json)?, grid, update);
+                return self.notice(&parse(event_json)?, grid, update);
             }
             Frame::Close { .. } => {
                 self.ready = false;
@@ -717,7 +717,7 @@ impl Attachment {
     /// Only the matching replay fence enables terminal input.
     fn notice(
         &mut self,
-        notice: Notice,
+        notice: &Notice,
         grid: Option<Grid>,
         update: &mut TerminalUpdate,
     ) -> Result<bool, TerminalError> {
@@ -951,6 +951,6 @@ mod tests {
                 ..
             }
         ));
-        assert!(fence(&client, 5).messages.is_empty());
+        assert_eq!(fence(&client, 5).messages, [] as [Vec<u8>; 0]);
     }
 }

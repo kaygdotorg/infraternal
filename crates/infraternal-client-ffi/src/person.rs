@@ -196,6 +196,7 @@ impl PersonSession {
     ///
     /// # Errors
     /// Returns an error if the server refuses the session or the reply is invalid.
+    #[allow(clippy::unused_self)] // Pairs with this object's origin-bound refresh request in Swift.
     pub fn refresh_result(&self, response: HttpResponse) -> Result<PersonIdentity, ClientError> {
         let identity: PersonIdentity = decode_response(&response)?;
         uuid::Uuid::parse_str(&identity.user_id).map_err(|_| ClientError::InvalidInput)?;
