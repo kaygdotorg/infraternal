@@ -104,7 +104,8 @@ access (#341 B19).
     Proxmox. The server ships as a static binary with a systemd unit, and also
     as a container image.
     - *Later (owner, 2026-12-01, #580):* the owner has opened HA work for
-      coordinators (see D416).
+      coordinators (see D416). All HA is Enterprise, including the manual
+      standby; D19 stays for Community.
 20. **Platforms.** Agents first for linux x86_64 and aarch64. armv7 comes when
     CI is cheap, then macOS (host stats for Macs). FreeBSD only on demand. The
     server runs on linux x86_64 and aarch64.
@@ -790,8 +791,9 @@ access (#341 B19).
      the open product.
      - *Later (owner, 2026-11-21, #557):* commercial code is not an ee/ directory: it lives in kayg/infraternal-enterprise (D277).
      - *Later (owner, 2026-12-01, #580):* the owner has opened HA work for
-       coordinators (see D416). Who gets HA (open vs. Enterprise) is unchanged
-       here; question 8 in `docs/design/coordination-role.md` is still open.
+       coordinators (see D416). All HA is Enterprise, including the manual
+       standby ("all ha in ent"), consistent with this decision; D19 stays
+       for Community.
 137. **Transport proof before UI (T7):** the orchestrator enrolls o1, o2 and
      minipc01 with the operator join command and runs chaos tests
      (NetBird/Tailscale restarts, agent restarts, network loss, a 300 ms+
@@ -5683,7 +5685,9 @@ access (#341 B19).
      - **HA.** Active/active coordinators with an odd number (3) later; the
        first slice is one active and one standby that the owner promotes. The
        replication library is a foundation choice brought to the owner with
-       measurements.
+       measurements. All HA is Enterprise, including the manual standby
+       (owner, 2026-12-01: "all ha in ent"; consistent with D136; D19 stays
+       for Community).
      - **Grant key.** Session permissions are signed by a separate
        short-lived grant key that the CA certifies (owner, 2026-12-01,
        agreed).
