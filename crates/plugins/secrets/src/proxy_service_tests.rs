@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     VaultId, VaultKey,
-    proxy_policy::Program,
+    proxy_policy::{GrantScope, Program},
     proxy_vault::{HostPolicy, Injection, KeyPolicy},
 };
 

@@ -520,7 +520,7 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
                 ("proxy", "Assigned proxy node's mesh address."),
                 ("grant", "Approved grant ID."),
                 ("proof_file", "Private program identity file."),
-                ("method", "HTTP method saved in the grant."),
+                ("method", "HTTP method for the upstream request."),
                 ("url", "The HTTPS URL on an approved host."),
             ].into_iter().map(|(name, description)| (name.to_owned(), JsonSchema::string(description))).collect(),
             ["proxy", "grant", "proof_file", "method", "url"].into_iter().map(str::to_owned).collect(),
