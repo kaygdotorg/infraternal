@@ -407,12 +407,12 @@ impl<K: Ord + Copy> RoundMemory<K> {
         for (peer, last) in peers {
             if let Some(last_at) = last {
                 self.heard.insert(peer);
-                // If the peer answered since we last asked it, reset its repeat backoff.
-                if self
-                    .asked_at
-                    .get(&peer)
-                    .is_some_and(|asked_at| last_at >= *asked_at)
-                {
+                // If the peer answered since we last asked it (allowing for handshake
+                // timestamp rounding slack), reset its repeat backoff.
+                if self.asked_at.get(&peer).is_some_and(|asked_at| {
+                    let threshold = asked_at.checked_sub(HANDSHAKE_SLACK).unwrap_or(*asked_at);
+                    last_at >= threshold
+                }) {
                     self.episode_asks.remove(&peer);
                 }
             }
@@ -986,9 +986,10 @@ mod tests {
         }
         assert_eq!(asked.len(), 1_100);
         // A peer whose handshake time is gone is still one that answered; a stranger is not.
+        // Wait past the per-peer repeat backoff window (J1487-8) before asking peer 0 again.
         let gone = [(0, None), (count, None)];
         assert_eq!(
-            memory.round(3, Some(since), false, now + ASK_AGAIN, gone),
+            memory.round(3, Some(since), false, now + ASK_AGAIN_MAX, gone),
             vec![0]
         );
     }
