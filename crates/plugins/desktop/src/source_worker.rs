@@ -1,6 +1,6 @@
 //! Multiplexes one source helper's control replies and bounded media while keeping native input independent of video writes [D200,D203,D232].
 //!
-//! [`run`] is the task behind one served data lane. It starts a private helper,
+//! [`run`] owns one capture across attached relay lanes. It starts a private helper,
 //! sends it the session's `Start` request, and then runs two cooperating loops:
 //!
 //! - The pump reads from the lane and the helper. Commands from the server
@@ -15,7 +15,7 @@
 //!   about 100 ms behind loses them, and then a keyframe is requested, because
 //!   a delta frame after a gap cannot be decoded.
 //!
-//! When the task ends for any reason, the helper is stopped and its cleanup
+//! When the capture ends, the helper is stopped and its cleanup
 //! result is reported separately from the session's own result.
 use crate::{
     backlog::{Admission, Backlog},
@@ -38,32 +38,57 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc, oneshot, watch};
 use uuid::Uuid;
 
-/// Everything a worker needs to serve one lane.
-pub(super) struct Leg {
+/// One admitted relay lane. The slot stays held until its input is released.
+pub(super) struct Attachment {
+    lane: Arc<dyn WireLane>,
+    delivery: Delivery,
+    done: oneshot::Sender<Result<(), ()>>,
+    slot: OwnedSemaphorePermit,
+}
+impl Attachment {
+    /// Builds a lane lease whose caller waits on `done`.
+    pub(super) fn new(
+        lane: Arc<dyn WireLane>,
+        delivery: Delivery,
+        done: oneshot::Sender<Result<(), ()>>,
+        slot: OwnedSemaphorePermit,
+    ) -> Self {
+        Self {
+            lane,
+            delivery,
+            done,
+            slot,
+        }
+    }
+    /// Makes the slot available before waking the caller.
+    fn finish(self, result: Result<(), ()>) {
+        self.lane.retire();
+        drop(self.slot);
+        let _ = self.done.send(result);
+    }
+}
+
+/// Everything the node needs to run one native capture.
+pub(super) struct Capture {
     /// The session id, used to tag datagram fragments.
     pub id: Uuid,
     /// The session's shared size and sequence counter.
     pub metadata: Arc<Metadata>,
-    pub lane: Arc<dyn WireLane>,
-    /// Reliable frames or datagram fragments.
-    pub delivery: Delivery,
-    /// Becomes true when the worker should stop.
+    /// At most one admitted replacement lane.
+    pub incoming: mpsc::Receiver<Attachment>,
+    /// Becomes true when the capture should stop.
     pub cancelled: watch::Receiver<bool>,
     /// Requests from elsewhere in the plugin (such as a clock query).
     pub requests: mpsc::Receiver<Control>,
     /// Lets the video sender queue keyframe and congestion requests.
     pub repair: mpsc::Sender<Control>,
 }
-/// Retires the lane when dropped, however the worker ends.
-struct Lease(Arc<dyn WireLane>);
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.0.retire();
-    }
-}
+
+/// Keeps a disconnected capture alive through a brief relay interruption.
+const REATTACH_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 // A solicited reply owns one fixed send+reply deadline; video never renews it.
 const CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// A command sent to the helper whose reply has not arrived yet.
@@ -129,20 +154,25 @@ impl Drop for PendingVideo {
         self.waiting.ready.notify_one();
     }
 }
-/// Runs one lane to completion: starts a helper, opens the capture, pumps until
-/// the lane ends or `leg.cancelled` is set, and stops the helper.
+/// Starts the capture on the first lane and keeps it until explicit stop,
+/// helper failure, or the reattach grace period ends.
 ///
 /// The returned [`Outcome`] has two parts. `output` is `Ok` for a normal or
 /// cancelled end and an error if something failed. `cleanup` says whether the
 /// helper was confirmed stopped.
-pub(super) async fn run(config: Config, mut leg: Leg) -> Outcome {
-    let _lease = Lease(leg.lane.clone());
+pub(super) async fn run(config: Config, mut leg: Capture) -> Outcome {
     if *leg.cancelled.borrow() {
         return Outcome {
             output: Ok(Value::Null),
             cleanup: Ok(()),
         };
     }
+    let Some(mut attachment) = leg.incoming.recv().await else {
+        return Outcome {
+            output: Ok(Value::Null),
+            cleanup: Ok(()),
+        };
+    };
     // A root agent's helper runs as the person at the screen. With nobody
     // logged in, wait (idle, nothing started) instead of failing at once,
     // which would only make the server attach again in a tight loop.
@@ -154,6 +184,7 @@ pub(super) async fn run(config: Config, mut leg: Leg) -> Outcome {
                     cleanup: Ok(()),
                 };
             }
+            () = attachment.done.closed() => return Outcome { output: Ok(Value::Null), cleanup: Ok(()) },
             () = crate::cross_user::someone_at_screen() => {}
         }
     }
@@ -166,7 +197,14 @@ pub(super) async fn run(config: Config, mut leg: Leg) -> Outcome {
     if !leg.metadata.bind_console(helper.console_uid()) {
         return Outcome::failed(helper.stop().await.map_err(|_| PluginError::Rejected));
     }
+    let mut attachment = Some(attachment);
     let result = async {
+        if attachment
+            .as_ref()
+            .is_some_and(|lane| lane.done.is_closed())
+        {
+            return Ok(());
+        }
         let start = leg
             .metadata
             .start
@@ -195,12 +233,19 @@ pub(super) async fn run(config: Config, mut leg: Leg) -> Outcome {
         if *leg.cancelled.borrow() {
             Ok(())
         } else {
-            pump(&mut helper, &mut leg).await
+            serve_attachments(&mut helper, &mut leg, &mut attachment).await
         }
     }
     .await;
     let cancelled = *leg.cancelled.borrow();
     let cleanup = helper.stop().await.map_err(|_| PluginError::Rejected);
+    if let Some(attachment) = attachment {
+        attachment.finish(if cleanup.is_ok() && (cancelled || result.is_ok()) {
+            Ok(())
+        } else {
+            Err(())
+        });
+    }
     Outcome {
         output: if cancelled {
             Ok(Value::Null)
@@ -211,87 +256,221 @@ pub(super) async fn run(config: Config, mut leg: Leg) -> Outcome {
     }
 }
 
-/// The main loop once the helper is capturing; see the module docs.
-///
-/// At most 64 commands may await replies at a time. It fails if a reply is
-/// overdue, arrives out of order, or is an error, if the helper sends something
-/// unexpected, or if the video sender fails. It returns `Ok` when cancelled or
-/// when the request channel closes. On the way out the lane is retired and the
-/// video sender is stopped.
-async fn pump(helper: &mut Helper, leg: &mut Leg) -> Result<(), PluginError> {
+/// Runs the relay lanes in order without restarting the native capture.
+async fn serve_attachments(
+    helper: &mut Helper,
+    leg: &mut Capture,
+    attachment: &mut Option<Attachment>,
+) -> Result<(), PluginError> {
+    let mut pending = VecDeque::new();
+    loop {
+        let lane = attachment.as_ref().ok_or(PluginError::Rejected)?;
+        if pump(helper, leg, lane, &mut pending).await? {
+            return Ok(());
+        }
+        // Turn off the indicator and release held keys and buttons. Its reply
+        // also fences input and size changes already sent on the old lane.
+        forward(
+            helper,
+            &mut pending,
+            Kind::Control,
+            br#"{"active":false}"#,
+            None,
+        )
+        .await?;
+        let deadline = tokio::time::Instant::now() + REATTACH_GRACE;
+        if !matches!(
+            detached(helper, leg, &mut pending, deadline, false).await?,
+            Detached::Ready
+        ) {
+            return Ok(());
+        }
+        attachment
+            .take()
+            .ok_or(PluginError::Rejected)?
+            .finish(Err(()));
+        let Detached::Attached(next) = detached(helper, leg, &mut pending, deadline, true).await?
+        else {
+            return Ok(());
+        };
+        *attachment = Some(next);
+        // No delta from the detached interval can be decoded on the replacement lane.
+        forward(helper, &mut pending, Kind::Keyframe, b"{}", None).await?;
+    }
+}
+
+/// The outcome of waiting without an active relay sender.
+enum Detached {
+    /// All old commands, including release, have been acknowledged.
+    Ready,
+    /// The replacement lane can start.
+    Attached(Attachment),
+    /// Explicit stop or no replacement arrived in time.
+    Ended,
+}
+
+/// Drains native video while detached. The companion retains pixels and can
+/// produce a keyframe even when nothing on the screen has changed.
+async fn detached(
+    helper: &mut Helper,
+    leg: &mut Capture,
+    pending: &mut VecDeque<Pending>,
+    deadline: tokio::time::Instant,
+    wait_for_lane: bool,
+) -> Result<Detached, PluginError> {
+    let mut console = helper.console_watch();
+    loop {
+        if *leg.cancelled.borrow() {
+            return Ok(Detached::Ended);
+        }
+        if !wait_for_lane && pending.is_empty() {
+            return Ok(Detached::Ready);
+        }
+        tokio::select! { biased;
+            _ = leg.cancelled.changed() => return Ok(Detached::Ended),
+            () = console.changed() => {
+                leg.metadata.console_changed();
+                return Err(PluginError::Rejected);
+            }
+            () = reply_deadline(pending) => return Err(PluginError::Rejected),
+            () = tokio::time::sleep_until(deadline) => return Ok(Detached::Ended),
+            incoming = leg.incoming.recv(), if wait_for_lane => {
+                return Ok(incoming.map_or(Detached::Ended, Detached::Attached));
+            }
+            Some(request) = leg.requests.recv(), if wait_for_lane && pending.len() < 64 => {
+                forward(helper, pending, request.kind, b"{}", request.reply).await?;
+            }
+            message = helper.receive() => {
+                let (kind, body) = message.map_err(|_| PluginError::Rejected)?;
+                if kind != Kind::Video {
+                    receive_reply(&leg.metadata, pending, kind, &body)?;
+                }
+            }
+        }
+    }
+}
+
+/// Sends a command within the earlier of its own budget or the oldest
+/// unanswered command's deadline.
+async fn forward(
+    helper: &mut Helper,
+    pending: &mut VecDeque<Pending>,
+    kind: Kind,
+    body: &[u8],
+    reply: Option<oneshot::Sender<Result<Value, PluginError>>>,
+) -> Result<(), PluginError> {
+    let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
+    let send_deadline = pending
+        .front()
+        .map_or(deadline, |response| response.deadline.min(deadline));
+    tokio::time::timeout_at(send_deadline, helper.send(kind, body))
+        .await
+        .map_err(|_| PluginError::Rejected)?
+        .map_err(|_| PluginError::Rejected)?;
+    pending.push_back(Pending {
+        deadline,
+        expected: reply_kind(kind),
+        reply,
+    });
+    Ok(())
+}
+
+/// Resolves a solicited native reply, or records a terminal native failure.
+fn receive_reply(
+    metadata: &Metadata,
+    pending: &mut VecDeque<Pending>,
+    kind: Kind,
+    body: &[u8],
+) -> Result<(), PluginError> {
+    if kind == Kind::Error {
+        remember_closed_window(metadata, body);
+        remember_missing_permission(metadata, body);
+        return Err(PluginError::Rejected);
+    }
+    if pending
+        .front()
+        .is_some_and(|response| response.expected == kind)
+    {
+        if kind == Kind::InputResult {
+            note_input_result(metadata, body);
+        }
+        crate::measurement::control("source_control_ack", kind);
+        let response = pending.pop_front().ok_or(PluginError::Rejected)?;
+        if let Some(reply) = response.reply {
+            let value = serde_json::from_slice(body).map_err(|_| PluginError::Rejected);
+            let _ = reply.send(value);
+        }
+    } else if kind != Kind::Geometry {
+        return Err(PluginError::Rejected);
+    }
+    Ok(())
+}
+
+/// Arms no timer while the helper owes no replies.
+async fn reply_deadline(pending: &VecDeque<Pending>) {
+    match pending.front() {
+        Some(response) => tokio::time::sleep_until(response.deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Pumps one lane. True means the capture was stopped, false means only the
+/// relay lane failed, and an error means native state cannot be reused.
+async fn pump(
+    helper: &mut Helper,
+    leg: &mut Capture,
+    attachment: &Attachment,
+    pending: &mut VecDeque<Pending>,
+) -> Result<bool, PluginError> {
     let (send, receive) = pending_video();
-    let lane = leg.lane.clone();
+    let lane = attachment.lane.clone();
     let repair = leg.repair.clone();
     let id = leg.id;
-    let mode = leg.delivery;
+    let mode = attachment.delivery;
     let mut sender = tokio::spawn(async move { send_video(lane, mode, id, receive, repair).await });
-    let mut pending = VecDeque::<Pending>::new();
-    // A keyframe request for an overflowed backlog could not be queued yet.
     let mut repair_owed = false;
-    // A root agent's helper runs as the person at the screen. When that person
-    // changes, the session ends for good (`gone`), whole-screen ones included.
     let mut console = helper.console_watch();
     let result = async {
         loop {
-            if *leg.cancelled.borrow() { return Ok(()); }
+            if *leg.cancelled.borrow() { return Ok(true); }
             tokio::select! { biased;
-                _ = leg.cancelled.changed() => return Ok(()),
+                _ = leg.cancelled.changed() => return Ok(true),
                 () = console.changed() => {
                     leg.metadata.console_changed();
                     return Err(PluginError::Rejected);
                 }
-                // No deadline exists while video is idle and no control reply is owed.
-                () = async { match pending.front() { Some(response) => tokio::time::sleep_until(response.deadline).await, None => std::future::pending().await } } => return Err(PluginError::Rejected),
-                result = &mut sender => return result.map_err(|_| PluginError::Rejected).and_then(|result| result),
-                packet = leg.lane.receive(), if pending.len() < 64 => {
-                    let packet = packet.map_err(|()| PluginError::Rejected)?;
+                () = reply_deadline(pending) => return Err(PluginError::Rejected),
+                _ = &mut sender => return Ok(false),
+                packet = attachment.lane.receive(), if pending.len() < 64 => {
+                    let Ok(packet) = packet else { return Ok(false); };
                     let (kind, body) = command(&packet, &leg.metadata)?;
                     crate::measurement::control("source_control_receive", kind);
-                    let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
-                    let send_deadline = pending.front().map_or(deadline, |response| response.deadline.min(deadline));
-                    tokio::time::timeout_at(send_deadline, helper.send(kind, &body)).await.map_err(|_| PluginError::Rejected)?.map_err(|_| PluginError::Rejected)?;
+                    forward(helper, pending, kind, &body, None).await?;
                     crate::measurement::control("source_control_sent", kind);
-                    pending.push_back(Pending { deadline, expected: reply_kind(kind), reply: None });
                 },
                 request = leg.requests.recv(), if pending.len() < 64 => {
-                    let Some(request) = request else { return Ok(()); };
-                    let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
-                    let send_deadline = pending.front().map_or(deadline, |response| response.deadline.min(deadline));
-                    tokio::time::timeout_at(send_deadline, helper.send(request.kind, b"{}")).await.map_err(|_| PluginError::Rejected)?.map_err(|_| PluginError::Rejected)?;
-                    pending.push_back(Pending { deadline, expected: reply_kind(request.kind), reply: request.reply });
+                    let Some(request) = request else { return Ok(true); };
+                    forward(helper, pending, request.kind, b"{}", request.reply).await?;
                 },
                 message = helper.receive() => {
                     let (kind, body) = message.map_err(|_| PluginError::Rejected)?;
                     if kind == Kind::Video {
                         let video = video(&body, &leg.metadata)?;
                         crate::measurement::frame("source_helper_read", &video);
-                        // The sender fell beyond the backlog's bound: only an IDR can
-                        // follow. Ask once per overflow; retry on later sealed deltas
-                        // only while the bounded repair queue had no room.
                         let admission = send.publish(video);
                         if admission == Admission::Overflowed || (admission == Admission::Sealed && repair_owed) {
                             repair_owed = leg.repair.try_send(Control { kind: Kind::Keyframe, reply: None }).is_err();
                         }
-                    } else if kind == Kind::Error {
-                        remember_closed_window(&leg.metadata, &body);
-                        remember_missing_permission(&leg.metadata, &body);
-                        return Err(PluginError::Rejected);
+                    } else {
+                        receive_reply(&leg.metadata, pending, kind, &body)?;
                     }
-                    else if pending.front().is_some_and(|response| response.expected == kind) {
-                        if kind == Kind::InputResult {
-                            note_input_result(&leg.metadata, &body);
-                        }
-                        crate::measurement::control("source_control_ack", kind);
-                        let response = pending.pop_front().ok_or(PluginError::Rejected)?;
-                        if let Some(reply) = response.reply { let value = serde_json::from_slice(&body).map_err(|_| PluginError::Rejected); let _ = reply.send(value); }
-                    } else if kind != Kind::Geometry { return Err(PluginError::Rejected); }
                 },
             }
         }
     }.await;
     // A cancelled provider operation never detaches its video writer. Closing
     // this native lease cancels pending writes before joining the owned task.
-    leg.lane.retire();
+    attachment.lane.retire();
     if !sender.is_finished() {
         sender.abort();
         let _ = sender.await;

@@ -1,12 +1,12 @@
-//! Prepared UUIDs own desktop metadata while each admitted native leg owns one private helper and joined worker [D198,D203,D232].
+//! Prepared desktop sessions own their native helper across relay reattach [D104,D198,D203,D232,D416].
 //!
 //! [`SourceBridge`] is the plugin the infraternal agent runs on a host that has
 //! windows to share. The server first "prepares" a session: the bridge records
 //! the target, size and a video sequence counter under the session's UUID, and
 //! starts nothing. Only when the server then opens a data lane for that UUID
 //! does the bridge start one private helper process and one worker task, which
-//! pump video out and input in until the lane ends, the session is stopped, or
-//! the plugin is switched off.
+//! pump video out and input in. A short relay interruption releases input
+//! and leaves the helper available for a replacement lane.
 //!
 //! It also answers one-off questions (window inventory, status, clock) by
 //! starting a short-lived helper, and pages large inventories with
@@ -45,7 +45,7 @@ use std::{
     },
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 use uuid::Uuid;
@@ -221,8 +221,10 @@ pub(super) struct Control {
 pub(super) struct Worker {
     /// Set to true to ask the task to wind down.
     stop: watch::Sender<bool>,
-    /// The data lane, held so cancelling can retire it at once.
-    lane: Mutex<Option<Arc<dyn WireLane>>>,
+    /// Offers replacement relay lanes to a live capture.
+    attachment: Option<mpsc::Sender<crate::source_worker::Attachment>>,
+    /// Admits one relay lane at a time, including its input cleanup.
+    slot: Arc<Semaphore>,
     /// Channel for [`Control`] requests; `None` for inventory helpers.
     pub control: Option<mpsc::Sender<Control>>,
     join: tokio::sync::Mutex<Job>,
@@ -254,16 +256,17 @@ struct Job {
     result: Option<Outcome>,
 }
 impl Worker {
-    /// Wraps a spawned task with its cancel handle, lane and control channel.
+    /// Wraps a spawned task with its cancellation and message channels.
     fn new(
         stop: watch::Sender<bool>,
-        lane: Option<Arc<dyn WireLane>>,
+        attachment: Option<mpsc::Sender<crate::source_worker::Attachment>>,
         control: Option<mpsc::Sender<Control>>,
         handle: JoinHandle<Outcome>,
     ) -> Arc<Self> {
         Arc::new(Self {
             stop,
-            lane: Mutex::new(lane),
+            attachment,
+            slot: Arc::new(Semaphore::new(1)),
             control,
             join: tokio::sync::Mutex::new(Job {
                 handle: Some(handle),
@@ -271,15 +274,26 @@ impl Worker {
             }),
         })
     }
-    /// Asks the task to stop and retires its lane. Does not wait; use
-    /// [`Worker::retire`] for that. Safe to call repeatedly.
+    /// Asks the task to release its lane and stop. Use [`Worker::retire`] to join it.
     fn cancel(&self) {
         self.stop.send_replace(true);
-        if let Ok(mut lane) = self.lane.lock()
-            && let Some(lane) = lane.take()
-        {
-            lane.retire();
-        }
+    }
+    /// Offers a lane without replacing an active or retiring attachment.
+    fn attach(
+        &self,
+        lane: Arc<dyn WireLane>,
+        delivery: Delivery,
+    ) -> Result<oneshot::Receiver<Result<(), ()>>, ()> {
+        let slot = self.slot.clone().try_acquire_owned().map_err(|_| ())?;
+        let (done, finished) = oneshot::channel();
+        self.attachment
+            .as_ref()
+            .ok_or(())?
+            .try_send(crate::source_worker::Attachment::new(
+                lane, delivery, done, slot,
+            ))
+            .map_err(|_| ())?;
+        Ok(finished)
     }
     /// True if the task has ended (or is being joined by someone else right now,
     /// in which case this returns false). Never blocks.
@@ -782,8 +796,8 @@ impl SourceBridge {
             }
         }
     }
-    /// Before a new lane for session `id`: fails if the previous worker is still
-    /// running, and otherwise joins it so its helper is known to be retired.
+    /// Joins a finished worker before a replacement may create a new helper.
+    /// A live worker can take a replacement lane without restarting capture.
     async fn retire_previous(&self, id: Uuid) -> Result<(), ()> {
         let previous = self
             .0
@@ -795,23 +809,20 @@ impl SourceBridge {
             .ok_or(())?
             .worker
             .clone();
-        if previous.as_ref().is_some_and(|worker| !worker.finished()) {
-            return Err(());
-        }
         // Completion alone does not prove the owned process group retired.
         // Preserve a failed cleanup as an admission fence until joined stop/off.
-        if let Some(previous) = previous {
+        if let Some(previous) = previous.filter(|worker| worker.finished()) {
             previous.retire().await.map_err(|_| ())?;
         }
         Ok(())
     }
     /// Serves one data lane: checks the lane and its opening `Attach` packet,
-    /// then starts a worker for the prepared session and waits for it to end.
+    /// then attaches it to the prepared capture until this lane ends.
     ///
     /// The lane is retired and an error returned for a wrong stream definition,
     /// a malformed or trailing-bytes opening, a datagram request on a lane
     /// without datagrams, an unknown or stopping session, a disabled bridge, or a
-    /// session whose previous worker is still running.
+    /// session with an active lane.
     async fn serve_leg(
         &self,
         definition: &'static WireStreamDef,
@@ -842,59 +853,66 @@ impl SourceBridge {
         }
         let id = Uuid::from_bytes(*session_id);
         self.retire_previous(id).await?;
-        let worker = {
+        let finished = {
             let mut state = self.0.state.lock().map_err(|_| ())?;
             if !state.enabled
                 || state
                     .native_caps
                     .is_some_and(|caps| caps & WIRE.capability == 0)
             {
-                lane.retire();
                 return Err(());
             }
             let record = state.prepared.get_mut(&id).ok_or(())?;
-            if record.stopping
-                || record.metadata.gone.load(Ordering::Acquire)
-                || record
-                    .worker
-                    .as_ref()
-                    .is_some_and(|worker| !worker.finished())
-            {
-                lane.retire();
+            if record.stopping || record.metadata.gone.load(Ordering::Acquire) {
                 return Err(());
             }
-            let (stop, cancelled) = watch::channel(false);
-            let (commands, requests) = mpsc::channel(4);
-            let config = self.0.config.clone();
-            let metadata = record.metadata.clone();
-            let owned_lane = lane.clone();
-            let repair = commands.clone();
-            let task = tokio::spawn(async move {
-                crate::source_worker::run(
-                    config,
-                    crate::source_worker::Leg {
-                        id,
-                        metadata,
-                        lane: owned_lane,
-                        delivery,
-                        cancelled,
-                        requests,
-                        repair,
-                    },
-                )
-                .await
-            });
-            let worker = Worker::new(stop, Some(lane), Some(commands), task);
-            record.worker = Some(worker.clone());
-            worker
+            if let Some(worker) = &record.worker
+                && !worker.finished()
+            {
+                worker.attach(lane, delivery)?
+            } else {
+                // A finished worker may have ended after the first join check.
+                // Do not replace it until a later open can confirm its cleanup.
+                if record.worker.as_ref().is_some_and(|worker| {
+                    worker
+                        .join
+                        .try_lock()
+                        .map_or(true, |job| job.handle.is_some())
+                }) {
+                    return Err(());
+                }
+                let (stop, cancelled) = watch::channel(false);
+                let (commands, requests) = mpsc::channel(4);
+                let (attachment, incoming) = mpsc::channel(1);
+                let config = self.0.config.clone();
+                let metadata = record.metadata.clone();
+                let repair = commands.clone();
+                let task = tokio::spawn(async move {
+                    crate::source_worker::run(
+                        config,
+                        crate::source_worker::Capture {
+                            id,
+                            metadata,
+                            incoming,
+                            cancelled,
+                            requests,
+                            repair,
+                        },
+                    )
+                    .await
+                });
+                let worker = Worker::new(stop, Some(attachment), Some(commands), task);
+                let finished = worker.attach(lane, delivery);
+                record.worker = Some(worker);
+                finished?
+            }
         };
-        let wait = Wait(worker);
-        wait.0.join().await.map(|_| ()).map_err(|_| ())
+        finished.await.map_err(|_| ())?
     }
 }
 impl AgentPlugin for SourceBridge {
-    /// Records what the connection to the server supports. If desktop lanes are
-    /// not supported, running workers are cancelled but prepared sessions are kept.
+    /// Records what the relay supports. Link loss closes its lanes. The capture
+    /// worker releases their input and can take a new lane during its grace period.
     ///
     /// When the server offers desktop lanes on this connection, the source also
     /// switches itself on (#146, D349): the server advertises the capability
@@ -916,14 +934,6 @@ impl AgentPlugin for SourceBridge {
         }
         if let Ok(mut state) = self.0.state.lock() {
             state.native_caps = Some(capabilities);
-            if capabilities & WIRE.capability == 0 {
-                // Losing the leg withdraws its workers, not their prepared UUIDs.
-                for record in state.prepared.values() {
-                    if let Some(worker) = &record.worker {
-                        worker.cancel();
-                    }
-                }
-            }
         }
     }
     fn descriptor(&self) -> &'static PluginDescriptor {

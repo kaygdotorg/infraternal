@@ -383,8 +383,9 @@ async fn fresh_source_resumes_above_sequence_floor_and_keeps_higher_local_sequen
     worker.await.unwrap().unwrap();
 }
 
+/// Relay loss releases input and reattaches to the same native capture [D104,D416].
 #[tokio::test]
-async fn known_session_reconnect_keeps_resize_sequence_and_input_clock_routing() {
+async fn known_session_reconnect_keeps_capture_resize_sequence_and_input_clock_routing() {
     let fixture = Fixture::new();
     fixture.bridge.set_enabled(true).await.unwrap();
     let id = Uuid::from_u128(1);
@@ -453,8 +454,16 @@ async fn known_session_reconnect_keeps_resize_sequence_and_input_clock_routing()
     serving.await.unwrap().unwrap();
     let events = fixture.events();
     let starts: Vec<_> = events.iter().filter(|event| event["kind"] == 2).collect();
-    assert_eq!(starts.len(), 2);
-    assert_eq!(starts[1]["body"]["size"]["width"], 1280);
+    assert_eq!(starts.len(), 1, "reattach started a second native capture");
+    let release = events
+        .iter()
+        .position(|event| event["kind"] == 10 && event["body"]["active"] == false)
+        .expect("the detached controller must release native input");
+    let repair = events
+        .iter()
+        .position(|event| event["kind"] == 7)
+        .expect("the new lane needs a decodable picture");
+    assert!(release < repair, "input must be released before reattach");
     assert!(events.iter().any(|event| event["kind"] == 4
         && event["body"]["x"] == 640.0
         && event["body"]["y"] == 360.0));
