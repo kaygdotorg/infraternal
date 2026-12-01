@@ -340,7 +340,7 @@ mod tests {
 
     /// The offsets match the kernel's real layout: a utun this process opens is found among
     /// its own descriptors under the name the kernel gives it. Needs root to open a utun.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "agent", target_os = "macos"))]
     #[test]
     #[ignore = "Run on the macOS VM with system service privileges: opens a utun."]
     fn this_process_finds_its_own_utun() {

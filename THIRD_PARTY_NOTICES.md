@@ -140,6 +140,6 @@ Attribution and complete licence texts ship with the production build.
 - `keepass` (Rust crate, KDBX 4.1 vault parser and writer in `crates/plugins/secrets`, D405):
   - Licence: MIT. Built from our fork at
     <https://github.com/kaygdotorg/keepass-rs> at commit
-    `17dbee399c9951e38c5af2f50c688d99f0b710a2`, pinned in `Cargo.toml`.
+    `3a1a0337ab1937ec894fc0088218147f2936a627`, pinned in `Cargo.toml`.
     Upstream repository: <https://github.com/sseemayer/keepass-rs> (v0.17.0,
     Stefan Seemayer and contributors; full MIT licence text in `LICENSE` there).

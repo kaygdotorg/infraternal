@@ -5364,6 +5364,15 @@ access (#341 B19).
      - **Route expiry.** D406 sets the public route lease.
        [Publish grill](docs/design/publish-grill.md)
 
+404. **Measure the KDBX library first (owner, 2026-11-29, #609):**
+     - The first task of Secrets slice 1 is to measure `keepass-rs`.
+       Check KDBX round-trip correctness, malformed input, peak memory
+       and CPU per open, and open time.
+     - Use `keepass-rs` if it works and performs well. Otherwise write
+       our own KDBX implementation. Record the measurements and the
+       result before adding the library to the product. The owner
+       approves the slice 1 plan before work starts.
+
 405. **Fork `keepass-rs` 0.17.0, fix its measured defects, and upstream the fixes (owner, 2026-11-29, #609; resolves D404):**
      - **Context:** Task 1 of Secrets slice 1 measured `keepass-rs` 0.17.0
        against `keepassxc-cli` 2.8.0 and `pykeepass` 4.2.0. Open latency and
@@ -5398,6 +5407,9 @@ access (#341 B19).
        CPace on P-256, and only after an independent review of that crate. No
        key-exchange crate is added now. D152 does not list a typed code, so
        building it amends D152.
+     - **D24 (noted 2026-12-01, #609):** D24 ("No passwords") will need an
+       amendment if the owner approves a per-vault password. D24 is unchanged
+       until then.
 
 406. **A public route has a 30 s lease (owner, 2026-11-29, #640, follows
      D403):**
@@ -5409,6 +5421,16 @@ access (#341 B19).
        missed authenticated renewal deadline as loss of contact and
        closes sign-in routes. The public lease continues to run from the
        last accepted renewal. Recovery requires fresh approved policy.
+     - **Answer deadline (owner, 2026-12-01, #640).** In the first slice,
+       allow 3 s from sending a renewal request to accepting its
+       authenticated reply. The owner wants faster recovery in a later
+       slice. The J1469 WAN fixture through Traefik recorded zero misses
+       across 8,928 steady renewals at four deadlines. One valid reply
+       under 10% packet loss took 2.323 s. With the 3 s deadline, the
+       fixture detected every cut in 3.17–7.75 s and fit five retries
+       before lease expiry during the 37 s cuts. All 10 s and 20 s cuts
+       recovered within the lease.
+       [WAN measurements](research/publish-lease-wan/REPORT.md)
      - **Verification.** When the Publish slice is built, test renewal, loss
        detection, expiry, and recovery through Traefik. Include a 10 s
        packet drop and a drop that lasts beyond the lease. Check new
@@ -5511,3 +5533,13 @@ access (#341 B19).
        guest vCPU count, RAM size and virtual disk capacity.
        [Mac resource limits](docs/design/microvm-macos-grill.md#are-these-full-vms-and-what-can-we-limit)
        [Virtual Machines grill](docs/design/microvm-grill.md)
+
+413. **Link edits apply without review and keep item history (owner,
+     2026-11-29, #609):**
+     - Apply valid link edits without a review queue.
+     - Each changed field shows the link ID and time.
+     - Keep encrypted item versions and let a vault editor restore an
+       earlier version in one click.
+     - Recorded 2026-12-01 from the owner answers in
+       `docs/design/secrets-access-grill-v5.md`, commit `99362cfba` on
+       `j1375-secrets-one-product`.

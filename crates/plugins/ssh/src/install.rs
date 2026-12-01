@@ -2431,6 +2431,8 @@ mod tests {
     /// failed root upgrade then keeps its root install (proven as root on
     /// compute01 with uid 65534 holding `flock -s`: root's guard exited 73).
     /// This fixture reproduces the root layout: a 0755 parent the test owns.
+    /// Linux only: the guard runs on Linux hosts and the test reads `/proc`.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_setup_guard_locks_nothing_another_account_can_open() {
         use std::os::unix::fs::PermissionsExt as _;

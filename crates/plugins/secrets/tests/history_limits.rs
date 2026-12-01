@@ -112,7 +112,7 @@ fn edit(db: &mut Database, id: EntryId, field: EditableField, value: &str) {
 
 /// Adds a login whose password is `original`.
 fn login(db: &mut Database, title: &str) -> EntryId {
-    add_login_entry(db, title, "https://x.example", "u", "original")
+    add_login_entry(db, title, "https://x.example", "u", "original").unwrap()
 }
 
 /// Other people's items: 20 logins with 10 old versions each, one login whose
@@ -190,9 +190,8 @@ fn nine_mib_value_over_two_edits_costs_other_items_no_history() {
     others.assert_history_intact(&node.stored(2));
 }
 
-/// One 14.7 MB value costs other items no history: the edit limit refuses it.
+/// One 14.7 MB value costs other items no history, with or without a value limit.
 #[test]
-#[ignore = "passes once the owner sets MAX_EDITED_VALUE_BYTES (#609)"]
 fn one_14_mb_value_costs_other_items_no_history() {
     let node = Node::new();
     let mut db = new_kdbx_database();
@@ -438,4 +437,263 @@ fn sealing_for_a_remote_node_applies_the_same_checks() {
         seal_kdbx_update(&mut db, &vault_id, 1, &key, "req-remote-2"),
         Err(KdbxError::SaveWouldNotOpen)
     ));
+}
+
+/// A large value that was shortened again costs other items nothing, in that save
+/// or any later one.
+#[test]
+fn a_shortened_large_value_has_no_lasting_cost() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    let others = bystanders(&mut db);
+    node.save(&mut db, 0).unwrap();
+    let large = "x".repeat(14_700_000);
+    let _ = apply_field_edit(
+        &mut db,
+        others.spare,
+        EditableField::Notes,
+        &large,
+        "link 1",
+        "2026-11-30T02:00:00Z",
+        ChangeKind::Link,
+    );
+    node.save(&mut db, 1).unwrap();
+    others.assert_history_intact(&node.stored(2));
+    edit(&mut db, others.spare, EditableField::Notes, "short");
+    node.save(&mut db, 2).unwrap();
+    others.assert_history_intact(&node.stored(3));
+    // A second edit makes the large version droppable: it goes, not the others.
+    edit(&mut db, others.spare, EditableField::Notes, "short again");
+    node.save(&mut db, 3).unwrap();
+    others.assert_history_intact(&node.stored(4));
+}
+
+/// A sealed update says which items lose old versions, before anything changes.
+#[test]
+fn a_sealed_update_reports_the_versions_it_drops() {
+    let key = VaultKey::generate();
+    let mut db = new_kdbx_database();
+    let many = login(&mut db, "many");
+    for round in 0..300 {
+        edit(&mut db, many, EditableField::Password, &format!("p{round}"));
+    }
+    let large = login(&mut db, "large");
+    for round in 0..30 {
+        let note = format!("{round}{}", "n".repeat(100 * 1024));
+        edit(&mut db, large, EditableField::Notes, &note);
+    }
+    let few = login(&mut db, "few");
+    edit(&mut db, few, EditableField::Notes, "once");
+
+    let sealed = seal_kdbx_update(&mut db, &VaultId::generate(), 0, &key, "req-count").unwrap();
+    let dropped = sealed.dropped_versions().to_vec();
+    drop(sealed);
+    assert_eq!(
+        history_len(&db.entry(many).unwrap()),
+        300,
+        "nothing changed"
+    );
+    assert_eq!(dropped.len(), 2, "{dropped:?}");
+    assert!(dropped.contains(&(many, 200)), "{dropped:?}");
+    assert!(dropped.contains(&(large, 25)), "{dropped:?}");
+
+    let sealed = seal_kdbx_update(&mut db, &VaultId::generate(), 0, &key, "req-count").unwrap();
+    sealed.adopt();
+    assert_eq!(history_len(&db.entry(many).unwrap()), 100);
+    assert_eq!(history_len(&db.entry(large).unwrap()), 5);
+    let again = seal_kdbx_update(&mut db, &VaultId::generate(), 0, &key, "req-count").unwrap();
+    assert_eq!(again.dropped_versions(), &[]);
+}
+
+/// Removing a file after an edit saves, and the old version keeps its own file.
+#[test]
+fn a_removed_file_stays_with_the_old_version_through_a_save() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    let id = login(&mut db, "attached");
+    let _ = db
+        .entry_mut(id)
+        .unwrap()
+        .add_attachment("a.bin", Value::unprotected(b"AAAA".to_vec()));
+    edit(&mut db, id, EditableField::Notes, "snap");
+    db.entry_mut(id).unwrap().remove_attachment_by_name("a.bin");
+    let other = login(&mut db, "other");
+    let _ = db
+        .entry_mut(other)
+        .unwrap()
+        .add_attachment("b.bin", Value::unprotected(b"BBBB-OTHER-ITEM".to_vec()));
+    node.save(&mut db, 0).unwrap();
+    let stored = node.stored(1);
+    let entry = stored.entry(id).unwrap();
+    let old = entry.historical(0).unwrap();
+    assert_eq!(old.attachment_by_name("a.bin").unwrap().data.get(), b"AAAA");
+}
+
+/// Notes of only spaces or line breaks are saved as they are.
+#[test]
+fn blank_notes_survive_a_save() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    let id = login(&mut db, "blank");
+    edit(&mut db, id, EditableField::Notes, "  \n ");
+    node.save(&mut db, 0).unwrap();
+    assert_eq!(
+        node.stored(1).entry(id).unwrap().get("Notes"),
+        Some("  \n ")
+    );
+}
+
+/// Sealing after a file was removed from an edited item neither panics nor fails.
+#[test]
+fn a_save_after_removing_a_file_succeeds() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    let id = login(&mut db, "attached");
+    let _ = db
+        .entry_mut(id)
+        .unwrap()
+        .add_attachment("a.bin", Value::unprotected(b"AAAA".to_vec()));
+    edit(&mut db, id, EditableField::Notes, "snap");
+    db.entry_mut(id).unwrap().remove_attachment_by_name("a.bin");
+    node.save(&mut db, 0).unwrap();
+    assert_eq!(node.stored(1).num_attachments(), 1);
+}
+
+/// A save the node refuses as stale drops nothing, even when the vault needs trimming.
+#[test]
+fn a_stale_save_keeps_all_history() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    node.save(&mut db, 0).unwrap();
+    keep_one_version(&mut db);
+    let id = login(&mut db, "trimmed");
+    edit(&mut db, id, EditableField::Notes, "one");
+    edit(&mut db, id, EditableField::Notes, "two");
+    assert!(node.save(&mut db, 0).is_err(), "generation 0 is stale");
+    assert_eq!(history_len(&db.entry(id).unwrap()), 2);
+}
+
+/// The version at position 0 stays even when another version is later and the
+/// item is over its limit.
+#[test]
+fn position_zero_stays_when_it_is_not_the_latest() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    keep_one_version(&mut db);
+    let id = login(&mut db, "skewed");
+    {
+        let mut entry = db.entry_mut(id).unwrap();
+        let mut first = entry.clone();
+        first.set_unprotected("Notes", "position-0");
+        first.times.last_modification = Some(Times::epoch());
+        let mut second = entry.clone();
+        second.set_unprotected("Notes", "later");
+        second.times.last_modification = Some(Times::epoch().replace_year(2025).unwrap());
+        let mut history = History::default();
+        history.add_entry(second);
+        history.add_entry(first);
+        entry.history = Some(history);
+    }
+    node.save(&mut db, 0).unwrap();
+    let stored = node.stored(1);
+    let entry = stored.entry(id).unwrap();
+    let kept: Vec<_> = entry
+        .history
+        .as_ref()
+        .unwrap()
+        .get_entries()
+        .iter()
+        .map(|version| version.get("Notes").unwrap_or_default())
+        .collect();
+    assert_eq!(kept, ["position-0", "later"]);
+}
+
+/// While the owner keeps the full-vault choice off, a vault whose current items
+/// and protected versions do not fit is refused, and nothing is dropped.
+#[test]
+fn a_full_vault_is_refused() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    node.save(&mut db, 0).unwrap();
+    // Versions saved earlier (no edit since): the choice, if on, would drop them.
+    let ids: Vec<_> = (0..150)
+        .map(|index| {
+            let id = login(&mut db, &format!("full{index}"));
+            let mut entry = db.entry_mut(id).unwrap();
+            let mut version = entry.clone();
+            version.set_unprotected("Notes", "n".repeat(60 * 1024));
+            let mut history = History::default();
+            history.add_entry(version);
+            entry.history = Some(history);
+            entry.set_unprotected("Notes", "m".repeat(60 * 1024));
+            id
+        })
+        .collect();
+    assert!(matches!(
+        node.save(&mut db, 1),
+        Err(KdbxError::SaveWouldNotOpen)
+    ));
+    assert!(
+        ids.iter()
+            .all(|&id| history_len(&db.entry(id).unwrap()) == 1)
+    );
+}
+
+/// The unsaved-edit mark reaches neither the sealed file nor any old version in it.
+#[test]
+fn a_sealed_vault_carries_no_unsaved_edit_mark() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    let id = login(&mut db, "edited");
+    edit(&mut db, id, EditableField::Notes, "one");
+    edit(&mut db, id, EditableField::Notes, "two");
+    node.save(&mut db, 0).unwrap();
+    for (label, vault) in [("stored", node.stored(1)), ("caller", db)] {
+        let entry = vault.entry(id).unwrap();
+        let versions = entry.history.as_ref().unwrap().get_entries();
+        for version in std::iter::once(&*entry).chain(versions) {
+            assert!(
+                !version.custom_data.contains_key("infraternal.unsaved"),
+                "{label}: a mark survived the save"
+            );
+        }
+    }
+}
+
+/// A version too large for the history limit on its own goes first, so it costs
+/// no older version.
+#[test]
+fn a_version_too_large_for_the_history_limit_costs_no_older_version() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    // Other items' versions are older than the large one.
+    let items: Vec<_> = (0..20)
+        .map(|index| {
+            let id = login(&mut db, &format!("old{index}"));
+            for round in 0..10 {
+                db.entry_mut(id).unwrap().times.last_modification = Some(Times::epoch());
+                edit(&mut db, id, EditableField::Password, &format!("pw{round}"));
+            }
+            id
+        })
+        .collect();
+    let id = login(&mut db, "attached");
+    let _ = db
+        .entry_mut(id)
+        .unwrap()
+        .add_attachment("large.bin", Value::unprotected(vec![3; 9 * 1024 * 1024]));
+    edit(&mut db, id, EditableField::Notes, "with file");
+    db.entry_mut(id)
+        .unwrap()
+        .remove_attachment_by_name("large.bin");
+    // Two more edits leave the version with the file unprotected.
+    edit(&mut db, id, EditableField::Notes, "later");
+    edit(&mut db, id, EditableField::Notes, "latest");
+    node.save(&mut db, 0).unwrap();
+    let stored = node.stored(1);
+    let kept: usize = items
+        .iter()
+        .map(|&id| history_len(&stored.entry(id).unwrap()))
+        .sum();
+    assert_eq!(kept, 200);
 }

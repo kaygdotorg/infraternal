@@ -64,7 +64,7 @@ export function toolbarSection(model: ToolbarSettingsModel): SettingsSection {
         for (const row of model.rows()) {
           const section = document.createElement("section");
           section.className = "ui-ts-row";
-          section.innerHTML = `<h3 class="ui-ts-title"></h3><ul class="ui-ts-list"></ul>`;
+          section.innerHTML = `<h3 class="ui-ts-title"></h3><ul class="ui-ts-list ui-row-card"></ul>`;
           (section.querySelector(".ui-ts-title") as HTMLElement).textContent = row.title;
           const list = section.querySelector<HTMLElement>(".ui-ts-list")!;
           const commit = (): void => {
@@ -74,7 +74,7 @@ export function toolbarSection(model: ToolbarSettingsModel): SettingsSection {
           };
           for (const control of row.controls) {
             const li = document.createElement("li");
-            li.className = "ui-ts-item";
+            li.className = "ui-ts-item ui-list-tint";
             li.dataset.id = control.id;
             li.innerHTML = `<button class="ui-ts-grip" type="button" aria-label="Move" data-tip="Drag to reorder"><svg viewBox="0 0 24 24" aria-hidden="true">${GRIP}</svg></button>
               <span class="ui-ts-icon"><svg viewBox="0 0 24 24" aria-hidden="true">${control.icon}</svg></span><span class="ui-ts-label"></span>

@@ -16,6 +16,7 @@ import { hostIconMarkup } from "../../../../../packages/ui/src/host-icons";
 import { entityTile } from "../../../../../packages/ui/src/entity-chip";
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import { createSpinner } from "../../../../../packages/ui/src/spinner";
+import { fitPairedRows } from "../../../../../packages/ui/src/paired-row";
 import type { Ctx } from "../context";
 import { el, reduced } from "../dom";
 import type { HostEntry } from "../sessions/adapter";
@@ -83,6 +84,7 @@ export class Picker {
   readonly popover: AnchoredPopover;
   private readonly scroll: HTMLElement;
   private readonly input: HTMLInputElement;
+  private readonly stopPairedRows: () => void;
   private readonly life = new AbortController();
   private readonly stopPoll: () => void;
   private readonly rowEls = new Map<string, HTMLElement>();
@@ -102,6 +104,7 @@ export class Picker {
     this.input.value = initialQuery;
     this.query = initialQuery;
     this.scroll = root.querySelector<HTMLElement>(".aw-list")!;
+    this.stopPairedRows = fitPairedRows(this.scroll);
     this.input.addEventListener("input", () => { this.query = this.input.value; this.active = undefined; this.render(); });
     this.input.addEventListener("keydown", (e) => this.key(e));
     this.scroll.addEventListener("click", (e) => {
@@ -121,7 +124,8 @@ export class Picker {
 
   /** Closes the popover; `source` says whether the pointer or the keyboard caused it, so focus returns sensibly. */
   close(): void { this.popover.close(); }
-  private dispose(): void { this.life.abort(); this.stopPoll(); }
+  /** Stops listeners and polling when the picker closes. */
+  private dispose(): void { this.life.abort(); this.stopPoll(); this.stopPairedRows(); }
 
   private find(id: string): Row | undefined { return this.all().find((r) => r.id === id); }
   private all(): Row[] { return this.cx.adapters.sessions.hosts().flatMap((m) => rowsOf(m, this.machines)); }
@@ -183,8 +187,9 @@ export class Picker {
     return mark;
   }
 
+  /** Builds one accessible app or shell option in the picker. */
   private rowEl(row: Row): HTMLElement {
-    const node = el("button", "cl-sx-main aw-row");
+    const node = el("button", "cl-sx-main aw-row ui-list-tint");
     node.type = "button";
     node.dataset.row = row.id;
     node.id = `aw-${row.id}`;
@@ -192,8 +197,8 @@ export class Picker {
     node.tabIndex = -1;
     node.setAttribute("aria-label", `${row.name}${row.sub ? `, ${row.sub}` : ""}, on ${row.choice.machine.name}`);
     node.append(this.markFor(row));
-    const text = el("span", "cl-sx-text");
-    text.append(el("span", "cl-sx-line aw-name", row.name), el("span", "cl-sx-sub-line aw-sub", row.sub || " "));
+    const text = el("span", "cl-sx-text ui-row-paired");
+    text.append(el("span", "cl-sx-line aw-name ui-row-pair-label", row.name), el("span", "cl-sx-sub-line aw-sub ui-row-pair-value", row.sub || " "));
     const meta = el("span", "cl-sx-meta", row.meta);
     node.append(text, meta);
     node.addEventListener("pointermove", () => { if (this.active !== row.id) this.setActive(row.id, false); });
@@ -220,7 +225,7 @@ export class Picker {
       head.innerHTML = machine.os ? hostIconMarkup(machine.os, "ui-host-mark") : "";
       head.append(el("span", "", machine.name));
       group.append(head);
-      const ul = el("div", "cl-sx-list");
+      const ul = el("div", "cl-sx-list ui-row-card");
       for (const row of rows) {
         let node = this.rowEls.get(row.id);
         const fresh = !node;

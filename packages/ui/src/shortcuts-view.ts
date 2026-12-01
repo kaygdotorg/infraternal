@@ -103,10 +103,10 @@ export function mountShortcutsView(options: ShortcutsViewOptions): ShortcutsView
       title.className = "ui-shortcuts-title";
       title.textContent = section.title;
       const list = document.createElement("ul");
-      list.className = "ui-shortcuts-list";
+      list.className = "ui-shortcuts-list ui-row-card";
       for (const shortcut of section.shortcuts) {
         const row = document.createElement("li");
-        row.className = "ui-shortcuts-row";
+        row.className = "ui-shortcuts-row ui-list-tint";
         const label = document.createElement("span");
         label.className = "ui-shortcuts-label";
         label.textContent = shortcut.label;

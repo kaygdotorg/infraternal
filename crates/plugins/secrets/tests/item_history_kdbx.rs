@@ -4,13 +4,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use infraternal_plugin_secrets::test_support::save_kdbx_bytes;
 use infraternal_plugin_secrets::{
     auth::{TransferAction, TransferAuthority},
     envelope::{VaultId, VaultKey, verify_and_open_vault_envelope},
     kdbx::{
         ChangeKind, EditableField, KdbxError, add_login_entry, apply_field_edit,
         commit_kdbx_update, history_len, new_kdbx_database, open_kdbx_bytes, read_entry_field,
-        read_field_change_marker, restore_entry_version, save_kdbx_bytes, seal_kdbx_update,
+        read_field_change_marker, restore_entry_version, seal_kdbx_update,
     },
     store::{SecretsNodeStore, StorageError, WriteReceipt},
 };
@@ -55,7 +56,8 @@ fn synthetic_link_edit_and_one_click_restore_in_single_conditional_writes() {
         "https://account.example",
         "household",
         "initial-pw-1",
-    );
+    )
+    .unwrap();
     let write_g1 = authority
         .issue(
             "node-secrets-1",
@@ -276,7 +278,7 @@ fn malformed_kdbx_or_wrong_key_fails_closed() {
     let key_a = VaultKey::generate();
     let key_b = VaultKey::generate();
     let mut db = new_kdbx_database();
-    let _ = add_login_entry(&mut db, "Mail", "https://mail.example", "robin", "pw-123");
+    let _ = add_login_entry(&mut db, "Mail", "https://mail.example", "robin", "pw-123").unwrap();
     let valid_bytes = save_kdbx_bytes(&db, &key_a).unwrap();
 
     // Wrong vault key fails closed.
@@ -309,7 +311,8 @@ fn measure_version_history_growth_and_latency() {
         "https://service.example",
         "user-v0",
         "secret-v0",
-    );
+    )
+    .unwrap();
     for idx in 1..100 {
         let _ = add_login_entry(
             &mut db,
@@ -317,7 +320,8 @@ fn measure_version_history_growth_and_latency() {
             &format!("https://svc-{idx}.example"),
             &format!("acct-{idx}"),
             &format!("pw-{idx}-0123456789abcdef"),
-        );
+        )
+        .unwrap();
     }
 
     let mut applied = 0usize;
@@ -394,7 +398,7 @@ fn history_cap_prunes_oldest_by_version_count_and_bytes() {
             max_bytes_per_entry: 512 * 1024,
         },
     );
-    let id = add_login_entry(&mut db, "Cap", "https://cap.example", "u0", "p0");
+    let id = add_login_entry(&mut db, "Cap", "https://cap.example", "u0", "p0").unwrap();
     for i in 1..=5 {
         apply_field_edit(
             &mut db,
@@ -423,7 +427,7 @@ fn history_cap_prunes_oldest_by_version_count_and_bytes() {
             max_bytes_per_entry: 16 * 1024,
         },
     );
-    let note_id = add_login_entry(&mut db, "BigNote", "https://note.example", "u", "p");
+    let note_id = add_login_entry(&mut db, "BigNote", "https://note.example", "u", "p").unwrap();
     for i in 0..8 {
         let big_note = format!("v{i}-{}", "x".repeat(6 * 1024));
         apply_field_edit(
@@ -447,7 +451,7 @@ fn history_cap_prunes_oldest_by_version_count_and_bytes() {
 #[test]
 fn change_marker_rejects_invalid_timestamps() {
     let mut db = new_kdbx_database();
-    let id = add_login_entry(&mut db, "Ts", "https://ts.example", "u", "p");
+    let id = add_login_entry(&mut db, "Ts", "https://ts.example", "u", "p").unwrap();
     for bad in [
         "not-a-date",
         "2026-02-30T12:00:00Z",
@@ -487,7 +491,7 @@ fn change_marker_rejects_invalid_timestamps() {
 #[test]
 fn restore_updates_mtime_enforces_protected_and_skips_noop() {
     let mut db = new_kdbx_database();
-    let id = add_login_entry(&mut db, "Restore", "https://r.example", "u1", "p1");
+    let id = add_login_entry(&mut db, "Restore", "https://r.example", "u1", "p1").unwrap();
     apply_field_edit(
         &mut db,
         id,
@@ -571,7 +575,7 @@ fn safe_open_limits_rejects_hostile_kdbx_files() {
 
     // 2. Outer gzip bomb: 17 MiB repeated note compresses to ~20 KiB, exceeds 16 MiB open limit.
     let mut bomb_db = new_kdbx_database();
-    let bomb_id = add_login_entry(&mut bomb_db, "Bomb", "https://bomb.example", "u", "p");
+    let bomb_id = add_login_entry(&mut bomb_db, "Bomb", "https://bomb.example", "u", "p").unwrap();
     let big_note = "A".repeat(17 * 1024 * 1024);
     bomb_db
         .entry_mut(bomb_id)
@@ -604,7 +608,7 @@ fn safe_open_limits_rejects_hostile_kdbx_files() {
 
     // 4. Excessive <History> entries on one entry (> MAX_OPEN_HISTORY_PER_ENTRY = 500): rejected.
     let mut hist_db = new_kdbx_database();
-    let hid = add_login_entry(&mut hist_db, "HistBomb", "https://h.example", "u0", "p");
+    let hid = add_login_entry(&mut hist_db, "HistBomb", "https://h.example", "u0", "p").unwrap();
     {
         let mut entry = hist_db.entry_mut(hid).unwrap();
         let snap = entry.clone();
@@ -682,7 +686,7 @@ fn history_policy_clamps_untrusted_meta_and_restore_works_at_cap() {
             max_bytes_per_entry: 512 * 1024,
         },
     );
-    let id = add_login_entry(&mut db, "AtCap", "https://cap.example", "u0", "p0");
+    let id = add_login_entry(&mut db, "AtCap", "https://cap.example", "u0", "p0").unwrap();
     for i in 1..=3 {
         apply_field_edit(
             &mut db,
@@ -756,7 +760,8 @@ fn kdbx41_interop_opens_pykeepass_fixture_with_history() {
         "https://app.example",
         "bob-v1",
         "pw-v1",
-    );
+    )
+    .unwrap();
     apply_field_edit(
         &mut out_db,
         eid,
@@ -793,7 +798,7 @@ fn untrusted_meta_cannot_turn_history_off() {
         (Some(0), Some(0)),
     ] {
         let mut db = new_kdbx_database();
-        let id = add_login_entry(&mut db, "Keep", "https://keep.example", "before", "p0");
+        let id = add_login_entry(&mut db, "Keep", "https://keep.example", "before", "p0").unwrap();
         db.meta.history_max_items = items;
         db.meta.history_max_size = size;
         assert_eq!(history_policy(&db), HistoryPolicy::default());
@@ -907,7 +912,7 @@ impl SaveFixture {
 fn save_that_cannot_be_opened_again_is_refused() {
     let fixture = SaveFixture::new();
     let mut db = new_kdbx_database();
-    let good = add_login_entry(&mut db, "Good", "https://good.example", "u", "p");
+    let good = add_login_entry(&mut db, "Good", "https://good.example", "u", "p").unwrap();
     for note in ["first", "second", "third"] {
         edit_notes(&mut db, good, note);
     }
@@ -915,7 +920,8 @@ fn save_that_cannot_be_opened_again_is_refused() {
 
     // 300 current notes of 60 KiB are about 18 MiB, over the 16 MiB reader limit.
     for index in 0..300 {
-        let id = add_login_entry(&mut db, &format!("n{index}"), "https://n.example", "u", "p");
+        let id =
+            add_login_entry(&mut db, &format!("n{index}"), "https://n.example", "u", "p").unwrap();
         db.entry_mut(id)
             .unwrap()
             .set_unprotected("Notes", "x".repeat(60 * 1024));
@@ -968,7 +974,7 @@ fn newest_old_version_survives_a_byte_limit_smaller_than_it() {
             max_bytes_per_entry: 16 * 1024,
         },
     );
-    let id = add_login_entry(&mut db, "Large", "https://large.example", "u", "p");
+    let id = add_login_entry(&mut db, "Large", "https://large.example", "u", "p").unwrap();
     let large = "L".repeat(64 * 1024);
     edit_notes(&mut db, id, &large);
     edit_notes(&mut db, id, "short");
@@ -1008,7 +1014,7 @@ fn item_history_drops_the_oldest_time_first_and_stamps_edits() {
             max_bytes_per_entry: 512 * 1024,
         },
     );
-    let id = add_login_entry(&mut db, "Order", "https://order.example", "u", "p");
+    let id = add_login_entry(&mut db, "Order", "https://order.example", "u", "p").unwrap();
     {
         let mut entry = db.entry_mut(id).unwrap();
         let mut older = entry.clone();
@@ -1048,7 +1054,8 @@ fn add_edited_items(
 ) -> Vec<keepass::db::EntryId> {
     (0..count)
         .map(|index| {
-            let id = add_login_entry(db, &format!("i{index}"), "https://i.example", "u", "p");
+            let id =
+                add_login_entry(db, &format!("i{index}"), "https://i.example", "u", "p").unwrap();
             for round in 0..edits {
                 if stale {
                     db.entry_mut(id).unwrap().times.last_modification =

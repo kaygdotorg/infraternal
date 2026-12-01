@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The inside of one Settings window (issue #304): the settings of one group as rows (default, allowed range, Reset, one line of
- * help, a refusal when a value is out of range), then its fact lists and key list, or an existing Settings panel reused as it
+ * The inside of one Settings window (issue #304): settings rows (default, allowed range, Reset, help, and a refusal when a value is
+ * out of range), then its fact lists and key list, or an existing Settings panel reused as it
  * is (Shortcuts, About, the signed-in devices, a block or two of Appearance, …). The window's own pill names the group and
  * the breadcrumb names the component, so the body repeats neither (TASTE: never repeat the heading in the rows below it). The
  * "?" that opens the group's docs is the first button of the window's action group (`docs/docs-adapter.ts`), not part of the body.
@@ -41,11 +41,11 @@ const KEY_ICON = '<circle cx="8.5" cy="12" r="3.5"/><path d="M12 12h9M18 12v3M15
 
 /** The command-line and AI-tool keys: name, kind, last used, when it runs out, and Revoke (with the compact confirmation). */
 function renderKeys(pane: HTMLElement, keys: readonly KeyDef[]): () => void {
-  const list = el("ul", "ui-sp-devices cl-keys");
+  const list = el("ul", "ui-sp-devices ui-row-card cl-keys");
   const paint = (): void => {
     list.replaceChildren();
     for (const key of keys.filter((k) => !revoked.has(k.id))) {
-      const li = el("li", "ui-sp-device");
+      const li = el("li", "ui-sp-device ui-list-tint");
       li.dataset.id = key.id;
       li.innerHTML = `<span class="ui-sp-kind" aria-hidden="true"><svg viewBox="0 0 24 24">${KEY_ICON}</svg></span><span class="ui-sp-names"><span class="ui-sp-name-row"><span class="ui-sp-name"></span></span><span class="ui-sp-sub"></span></span><span class="ui-sp-actions"></span>`;
       li.querySelector<HTMLElement>(".ui-sp-name")!.textContent = key.name;
@@ -63,7 +63,7 @@ function renderKeys(pane: HTMLElement, keys: readonly KeyDef[]): () => void {
       li.querySelector(".ui-sp-actions")!.append(revoke);
       list.append(li);
     }
-    if (!list.children.length) list.append(el("li", "cl-settings-later", "No keys. Make one from the command line."));
+    if (!list.children.length) list.append(el("li", "ui-sp-device ui-list-tint cl-settings-later", "No keys. Make one from the command line."));
   };
   paint();
   pane.append(list);
@@ -84,26 +84,31 @@ export function renderGroup(cx: Ctx, pane: HTMLElement, windowId: string, { comp
   // Settings with a store get a row; the rest get nothing (no control that saves nowhere).
   const backed = (group.settings ?? []).filter((id) => source.backing?.(id)).map((id) => SETTING_DEFS[id]!);
   if (backed.length) {
-    const list = el("div", "ui-setting-list");
+    const list = el("div", group.rowCard ? "ui-setting-list ui-row-card" : "ui-setting-list");
+    // Inline row help and ranges share one footer outside the card, below all its controls.
+    const footer = group.rowCard ? el("div", "ui-row-card-note") : undefined;
     // Draws one setting. A failed read (a dropped connection, a store that is down) leaves a note with a Try again button in
     // the row's place; the button draws the row again, so a retry that works gives the person the control back.
     const mount = (def: SettingDef): void => {
       const backing = source.backing!(def.id)!;
-      const row = createSettingRow({ id: def.id, title: def.title, explain: def.explain, spec: def.spec, onSave: (v) => backing.write(v) });
+      const row = createSettingRow({ id: def.id, title: def.title, explain: def.explain, spec: def.spec, ...(group.rowCard ? { layout: "inline" as const } : {}), onSave: (v) => backing.write(v) });
+      if (group.rowCard) row.root.classList.add("ui-list-tint");
       mine.set(def.id, row);
       list.append(row.root);
+      if (row.note && footer) { footer.append(row.note); footer.hidden = false; }
       disposers.push(() => row.dispose());
       // The row is drawn at once with the default; the stored value arrives when the store has answered.
       let gone = false;
       disposers.push(() => { gone = true; });
       void backing.read().then((v) => {
         if (gone) return;
-        if (v === undefined) { row.dispose(); mine.delete(def.id); if (!list.children.length) list.remove(); note("Only the owner can change this."); }
+        if (v === undefined) { row.dispose(); mine.delete(def.id); if (footer) footer.hidden = footer.childElementCount === 0; if (!list.children.length) list.remove(); note("Only the owner can change this."); }
         else row.set(v);
       }, () => {
         if (gone) return;
         row.dispose();
         mine.delete(def.id);
+        if (footer) footer.hidden = footer.childElementCount === 0;
         const line = note("Couldn't load this setting.");
         const retry = el("button", "ui-button");
         retry.type = "button";
@@ -115,13 +120,14 @@ export function renderGroup(cx: Ctx, pane: HTMLElement, windowId: string, { comp
           retry.remove();
           // The list leaves the pane when every row was owner-only; a retry that brings a row back puts it back.
           if (!pane.isConnected) return;
-          if (!list.isConnected) pane.append(list);
+          if (!list.isConnected) pane.insertBefore(list, footer?.isConnected ? footer : null);
           mount(def);
         }, { once: true });
       });
     };
     for (const def of backed) mount(def);
     pane.append(list);
+    if (footer) { footer.hidden = footer.childElementCount === 0; pane.append(footer); }
   }
   // The Machines Updates window: the owner's controls, when a source exists. The example facts the double also holds for this window give way to it.
   const updates = group.updates ? updatesSource() : undefined;

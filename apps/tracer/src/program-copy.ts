@@ -1,5 +1,5 @@
 /**
- * "Programs can copy to your clipboard" (Settings -> Terminal -> Hosts, D373): whether a copy that a program in the
+ * "Allow programs to copy" (Settings -> Terminal -> Hosts, D373): whether a copy that a program in the
  * terminal asks for (OSC 52, for example from a remote editor or a multiplexer) may land on the clipboard by itself
  * when its terminal is the one in use. On by default. When off, every such copy is offered behind a Copy action instead.
  * A device-local preference, stored like the other client preferences (`local-pref.ts`); the terminal reads it at the

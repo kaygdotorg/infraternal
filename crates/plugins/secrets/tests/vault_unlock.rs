@@ -5,8 +5,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use infraternal_plugin_secrets::test_support::seal_vault_envelope;
 use infraternal_plugin_secrets::{
-    envelope::{VaultId, VaultKey, account_key_binding, seal_vault_envelope},
+    envelope::{VaultId, VaultKey, account_key_binding},
     unlock::{
         AccountDek, AccountWrapKind, DeviceBoundKey, UNLOCK_APPROVAL_LIFETIME_SECS, UnlockError,
         VaultLockState, VaultUnlockSession, prepare_unlock_approval, wrap_account_dek,
