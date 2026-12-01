@@ -383,7 +383,7 @@ async fn channel_reads_at_fifty_concurrent_callers() {
 #[tokio::test]
 async fn update_actions_run_only_for_an_admitted_caller() {
     let (service, _) = fixture().await;
-    sqlx::query("INSERT INTO users VALUES('owner',1)")
+    sqlx::query("INSERT INTO users(id,owner) VALUES('owner',1)")
         .execute(&service.pool)
         .await
         .unwrap();
@@ -513,7 +513,7 @@ impl crate::latest::ReleaseEngine for NoEngine {
 async fn the_mac_check_is_admitted_by_the_authority_check_before_it_starts() {
     let (service, lookup) = fixture().await;
     // Under the older owner test this caller would pass; only the authority check refuses it.
-    sqlx::query("INSERT INTO users VALUES('owner',1)")
+    sqlx::query("INSERT INTO users(id,owner) VALUES('owner',1)")
         .execute(&service.pool)
         .await
         .unwrap();
