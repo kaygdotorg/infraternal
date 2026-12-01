@@ -9,9 +9,11 @@
 #
 # The record is one JSON line in
 #   ${INFRATERNAL_GATE_RESULTS:-${XDG_STATE_HOME:-$HOME/.local/state}/infraternal/gates}/<commit>.json
-# with the commit, its tree, the exit status and the finish time. A release runner reads these
-# records; `exit` 0 is the only value that makes a commit releasable. A later run for the same
-# commit replaces the record, so the newest result counts.
+# with the commit, its tree, the exit status and the finish time. A later run for the same
+# commit replaces the record, so the newest result counts. A release runner counts a record only
+# when its own gate job signed it (the job points INFRATERNAL_GATE_RESULTS at a folder of its
+# own and signs what appears there), and `exit` 0 is the only value that makes a commit
+# releasable.
 #
 # A record is a claim about one exact source tree, so none is written when that claim could be
 # false: uncommitted or untracked files before the run, or a changed HEAD or tracked file after it.

@@ -99,8 +99,9 @@ Definition of Done (it is in every job prompt):
    at milestones and always on the branch head before you report done, hand
    off to review, push for integration or merge; its output is quoted
    verbatim on the issue. Start that final run with `scripts/gate`: it runs
-   `scripts/verify fast` and records the result for the commit, which is what
-   makes a dev commit releasable (docs/operations/release.md, D23). Both modes run the `tracer unit suite` row with
+   `scripts/verify fast` and records the result for the commit. The release
+   runner counts only the records its own gate job signs
+   (docs/operations/release.md, D23). Both modes run the `tracer unit suite` row with
    `cd apps/tracer && bun test src` in one process, so module mocks and browser
    globals leaking between source test files cannot hide behind separate runs
    or a hand-picked file list (#503). A green `iterate` run is never quoted as the final

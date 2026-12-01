@@ -367,34 +367,62 @@ It writes nothing for uncommitted or untracked source, a moved HEAD, a tracked
 file changed by the run, or an interrupted run. The newest run of a commit wins.
 
 An unattended release runner may release a commit of `origin/dev` only when it
-is on the first-parent line after the current release, and a record with `exit`
-0 names that commit, or names the identical source tree (a merge that added
-nothing to the gated branch head). The newest record counts. When no commit
-after the release has such a record, the runner starts `scripts/gate` for the
-newest one on its gate host, in a target of its own and outside that host's
-nightly measurement window, and releases it only after `VERIFY_EXIT=0`.
+is on the first-parent line after the current release, and a gate record with
+`exit` 0 names that commit, or names the identical source tree (a merge that
+added nothing to the gated branch head). The newest record counts.
+
+The runner counts only records that its own gate job produced: the job runs
+`scripts/gate` and signs the record with a key made on that gate host. A record
+of a manual run is not signed and releases nothing. When no commit after the
+release has a passing record, the runner starts the gate of the newest one on
+its gate host, or on a second host when the first is short of disk, in a
+checkout and target of its own, and ends it before that host's nightly
+measurement window. A gate that did not pass is not repeated for that commit.
+Any job running under the same account as the gate on that host can read its
+key; only a separate account for gate jobs would prevent that.
 
 The runner is operator-owned and holds the host names, so it is not in this
-repository. It uses the same scripts as a manual release, and nothing is public
-before the test server has run it:
+repository. Nothing is public before the test server has run it:
 
-1. notarized macOS handoff with `scripts/release/macos-signed`;
-2. Linux bundle with `scripts/release/build` in a build slot;
-3. deploy of those exact bytes to the test server and its health check (web,
-   administrator sign-in, and every row of the host and mesh check). If this
-   fails, nothing is published, the commit is blocked and the test server gets
-   its previous build and data back;
-4. `scripts/release/publish` of the tested bytes, then `scripts/release/verify`,
-   and a comparison of the public signed list with the tested files. If this
-   fails after the channel pointer moved, the runner moves the pointer back
-   through the signer's rollback route and restores the test server.
+1. checks: the commit names the signer, release site and release keys the
+   runner pins; the signer accepts its tokens (an empty request, which changes
+   nothing); the current release, which is the rollback target, verifies;
+2. notarized macOS handoff with `scripts/release/macos-signed`, whose checksums
+   the runner reads from the Mac itself;
+3. Linux bundle with `scripts/release/build` in a build slot;
+4. a health check of the running test server, then deploy of those exact bytes
+   and the same check (web, administrator sign-in, and every row of the host and
+   mesh check). If the new build fails it, nothing is published and the commit
+   is blocked;
+5. `scripts/release/publish` of the tested bytes;
+6. verification by the runner itself: the signature, every public file, and the
+   public list against the tested files.
 
-It leaves the test server alone when the build there is not part of the commit
-being released: a branch build or a newer commit means someone else is using it.
+No script from the candidate commit runs on the control host before step 4 has
+passed. The service runs there in a sandbox: a read-only system, a home that
+shows only the files it needs, and write access to its own state.
 
-It holds one lock, resumes an unfinished attempt, publishes at most one release
-in six hours, and stops at the first failure. Before it builds, it proves that
-the signer accepts its tokens with an empty request, which changes nothing.
+**Stopping.** HOLD, HALT and the blocked list are read when a run starts and
+again right before the test switch and right before publication.
+
+**Failures.** Only a failed check of the new build, or a bad publication, blocks
+a commit. Other failures are retried by later runs; after three the runner halts
+and asks. If a bad release reached the channel, the runner moves the pointer
+back through the signer's rollback route and restores test; an incomplete
+rollback is kept and retried by every run until it is done. A public site that
+cannot be read is no verdict: the runner halts and asks, and rolls nothing back.
+A newer release on the channel supersedes the runner's own. Comments that do not
+reach the issue are sent again.
+
+**Test server.** The runner leaves it alone when the build there is not part of
+the commit being released: a branch build or a newer commit means someone else
+is using it. A switch copies the data first. A restore copies the current data
+aside before replacing it, replaces nothing when someone else moved the server
+since, and is followed by the health check. Old release folders of the runner
+are removed, and free disk is required, before anything is copied there.
+
+It holds one lock, resumes an unfinished attempt and publishes at most one
+release in six hours.
 
 D23 lists every credential the runner uses. It never uses an SSH key that the
 product stores (D148), and only the owner deploys the signer Worker (D224).
