@@ -13,8 +13,8 @@
 //! having a large one.
 
 use super::{
-    HistoryPolicy, MAX_OPEN_DECOMPRESSED_BYTES, VAULT_HISTORY_BUDGET_BYTES, history_policy,
-    replace_history,
+    HistoryPolicy, MAX_OPEN_DECOMPRESSED_BYTES, UNSAVED_EDIT_KEY, VAULT_HISTORY_BUDGET_BYTES,
+    history_policy, replace_history,
 };
 use keepass::{
     Database,
@@ -51,9 +51,8 @@ struct Version {
 /// One item that has history.
 struct Item {
     id: EntryId,
-    /// When the current version was written: the latest value marks the item
-    /// whose position-0 version was replaced most recently.
-    current_modified: Option<i64>,
+    /// Whether a version here was replaced since the last save.
+    edited: bool,
     versions: Vec<Version>,
 }
 
@@ -111,169 +110,216 @@ impl Item {
     }
 }
 
-/// Returns a copy of `db` with the old versions a save must drop removed, and the
-/// files only they used. Returns `None`, copying nothing, when nothing must go.
-///
-/// With `drop_newest_when_full`, protected versions are dropped too (oldest
-/// first, never the one replaced most recently) if current items and protected
-/// versions alone do not fit. Without it they stay, and the save's reopen check
-/// refuses a vault that cannot be opened.
-pub(super) fn trimmed_for_save(db: &Database, drop_newest_when_full: bool) -> Option<Database> {
-    let policy = history_policy(db);
-    let mut items = Vec::new();
-    // Files used by something that cannot be dropped.
-    let mut fixed_files = HashSet::new();
-    let mut fixed_bytes = vault_bytes(db);
-    for entry in db.iter_all_entries() {
-        fixed_bytes = fixed_bytes.saturating_add(entry_bytes(&entry));
-        fixed_files.extend(entry.attachments().map(|file| file.id()));
-        let Some(history) = entry.history.as_ref() else {
-            continue;
-        };
-        let versions = (0..history.get_entries().len())
-            .filter_map(|index| entry.historical(index))
-            .map(|version| Version {
-                modified: modified_at(&version),
-                content_bytes: content_bytes(&version),
-                xml_bytes: entry_bytes(&version),
-                files: version.attachments().map(|file| file.id()).collect(),
-                kept: true,
-            })
-            .collect();
-        let mut item = Item {
-            id: entry.id(),
-            current_modified: modified_at(&entry),
-            versions,
-        };
-        item.apply_item_limits(policy);
-        items.push(item);
-    }
-    apply_vault_budget(
-        db,
-        &mut items,
-        fixed_bytes,
-        fixed_files,
-        drop_newest_when_full,
-    );
-    apply_removals(db, &items)
+/// What one save would drop, planned on the caller's database without changing it.
+pub(super) struct SavePlan<'db> {
+    db: &'db Database,
+    items: Vec<Item>,
+    /// Estimated XML of everything outside item histories.
+    current_bytes: usize,
+    /// Files the current versions use.
+    current_files: HashSet<AttachmentId>,
+    file_bytes: HashMap<AttachmentId, usize>,
 }
 
-/// Drops old versions across items until they fit the history budget.
-fn apply_vault_budget(
-    db: &Database,
-    items: &mut [Item],
-    mut fixed_bytes: usize,
-    mut fixed_files: HashSet<AttachmentId>,
-    drop_newest_when_full: bool,
-) {
-    // (time, position from newest, item) of every version the budget may drop.
-    let mut droppable = Vec::new();
-    for (item_index, item) in items.iter().enumerate() {
-        let protected = item.protected();
-        for (index, version) in item.versions.iter().enumerate() {
-            if !version.kept {
+impl<'db> SavePlan<'db> {
+    /// Plans a save of `db` with each item's own history limits applied.
+    pub(super) fn new(db: &'db Database) -> Self {
+        let policy = history_policy(db);
+        let mut items = Vec::new();
+        let mut current_files = HashSet::new();
+        let mut current_bytes = vault_bytes(db);
+        for entry in db.iter_all_entries() {
+            current_bytes = current_bytes.saturating_add(entry_bytes(&entry));
+            current_files.extend(entry.attachments().map(|file| file.id()));
+            let Some(history) = entry.history.as_ref() else {
                 continue;
-            }
-            if protected[index] {
-                fixed_bytes = fixed_bytes.saturating_add(version.xml_bytes);
-                fixed_files.extend(version.files.iter().copied());
-            } else {
-                droppable.push((version.modified, index, item_index));
-            }
+            };
+            let versions = (0..history.get_entries().len())
+                .filter_map(|index| entry.historical(index))
+                .map(|version| Version {
+                    modified: modified_at(&version),
+                    content_bytes: content_bytes(&version),
+                    xml_bytes: entry_bytes(&version),
+                    files: version.attachments().map(|file| file.id()).collect(),
+                    kept: true,
+                })
+                .collect();
+            let mut item = Item {
+                id: entry.id(),
+                edited: entry.custom_data.contains_key(UNSAVED_EDIT_KEY),
+                versions,
+            };
+            item.apply_item_limits(policy);
+            items.push(item);
         }
-    }
-    // Oldest time first; among equal times, the version furthest from the newest.
-    droppable.sort_by(|left, right| left.0.cmp(&right.0).then(right.1.cmp(&left.1)));
-
-    let file_bytes: HashMap<AttachmentId, usize> = db
-        .iter_all_attachments()
-        .map(|file| (file.id(), file.data.get().len()))
-        .collect();
-    for file in &fixed_files {
-        fixed_bytes = fixed_bytes.saturating_add(file_bytes.get(file).copied().unwrap_or(0));
-    }
-    // A file only old versions use is charged to the newest of them: it is freed
-    // exactly when that one, dropped last, goes.
-    let mut charged = fixed_files;
-    for &(_, index, item_index) in droppable.iter().rev() {
-        let version = &mut items[item_index].versions[index];
-        for file in &version.files {
-            if charged.insert(*file) {
-                version.xml_bytes = version
-                    .xml_bytes
-                    .saturating_add(file_bytes.get(file).copied().unwrap_or(0));
-            }
-        }
-    }
-
-    let mut history_bytes: usize = droppable
-        .iter()
-        .map(|&(_, index, item_index)| items[item_index].versions[index].xml_bytes)
-        .sum();
-    let budget = VAULT_HISTORY_BUDGET_BYTES.min(VAULT_XML_TARGET_BYTES.saturating_sub(fixed_bytes));
-    for (_, index, item_index) in droppable {
-        if history_bytes <= budget {
-            break;
-        }
-        let version = &mut items[item_index].versions[index];
-        version.kept = false;
-        history_bytes = history_bytes.saturating_sub(version.xml_bytes);
-    }
-    if drop_newest_when_full {
-        drop_protected_until_it_fits(items, fixed_bytes.saturating_add(history_bytes));
-    }
-}
-
-/// Drops protected versions, oldest first, until `total_bytes` fits the vault
-/// target. Position 0 of the most recently edited items is never dropped.
-fn drop_protected_until_it_fits(items: &mut [Item], mut total_bytes: usize) {
-    let latest_edit = items.iter().map(|item| item.current_modified).max();
-    let mut candidates = Vec::new();
-    for (item_index, item) in items.iter().enumerate() {
-        let protected = item.protected();
-        for (index, version) in item.versions.iter().enumerate() {
-            let just_replaced = index == 0 && Some(item.current_modified) == latest_edit;
-            if version.kept && protected[index] && !just_replaced {
-                candidates.push((version.modified, index, item_index));
-            }
-        }
-    }
-    candidates.sort_by(|left, right| left.0.cmp(&right.0).then(right.1.cmp(&left.1)));
-    for (_, index, item_index) in candidates {
-        if total_bytes <= VAULT_XML_TARGET_BYTES {
-            break;
-        }
-        let version = &mut items[item_index].versions[index];
-        version.kept = false;
-        total_bytes = total_bytes.saturating_sub(version.xml_bytes);
-    }
-}
-
-/// Copies `db` and removes every version the plan did not keep, then the files
-/// no remaining version uses.
-fn apply_removals(db: &Database, items: &[Item]) -> Option<Database> {
-    let changed = |item: &&Item| item.versions.iter().any(|version| !version.kept);
-    items.iter().find(changed)?;
-    let mut trimmed = db.clone();
-    for item in items.iter().filter(changed) {
-        let Some(mut entry) = trimmed.entry_mut(item.id) else {
-            continue;
-        };
-        let Some(history) = entry.history.as_ref() else {
-            continue;
-        };
-        let kept = history
-            .get_entries()
-            .iter()
-            .zip(&item.versions)
-            .filter(|(_, plan)| plan.kept)
-            .map(|(version, _)| version.clone())
+        let file_bytes = db
+            .iter_all_attachments()
+            .map(|file| (file.id(), file.data.get().len()))
             .collect();
-        replace_history(&mut entry, kept);
+        Self {
+            db,
+            items,
+            current_bytes,
+            current_files,
+            file_bytes,
+        }
     }
-    // Also repairs the library's file references for the new history positions.
-    trimmed.remove_unused_attachments();
-    Some(trimmed)
+
+    /// Drops unprotected versions, oldest first, until they fit the history budget:
+    /// [`VAULT_HISTORY_BUDGET_BYTES`], or less when current items and protected
+    /// versions leave less room under the vault target.
+    pub(super) fn apply_history_budget(&mut self) {
+        let mut fixed_bytes = self.current_bytes;
+        let mut fixed_files = self.current_files.clone();
+        // (time, position from newest, item) of every version the budget may drop.
+        let mut droppable = Vec::new();
+        for (item_index, item) in self.items.iter().enumerate() {
+            let protected = item.protected();
+            for (index, version) in item.versions.iter().enumerate() {
+                if !version.kept {
+                    continue;
+                }
+                if protected[index] {
+                    fixed_bytes = fixed_bytes.saturating_add(version.xml_bytes);
+                    fixed_files.extend(version.files.iter().copied());
+                } else {
+                    droppable.push((version.modified, index, item_index));
+                }
+            }
+        }
+        // Oldest time first; among equal times, the version furthest from the newest.
+        droppable.sort_by(|left, right| left.0.cmp(&right.0).then(right.1.cmp(&left.1)));
+        for file in &fixed_files {
+            fixed_bytes = fixed_bytes.saturating_add(self.size_of(*file));
+        }
+        // A file only old versions use is charged to the newest of them: it is freed
+        // exactly when that one, dropped last, goes.
+        let mut charged = fixed_files;
+        let mut costs = vec![0usize; droppable.len()];
+        for (cost, &(_, index, item_index)) in costs.iter_mut().zip(&droppable).rev() {
+            let version = &self.items[item_index].versions[index];
+            *cost = version.xml_bytes;
+            for file in &version.files {
+                if charged.insert(*file) {
+                    *cost = cost.saturating_add(self.size_of(*file));
+                }
+            }
+        }
+        let mut history_bytes: usize = costs.iter().sum();
+        let budget =
+            VAULT_HISTORY_BUDGET_BYTES.min(VAULT_XML_TARGET_BYTES.saturating_sub(fixed_bytes));
+        for ((_, index, item_index), cost) in droppable.into_iter().zip(costs) {
+            if history_bytes <= budget {
+                break;
+            }
+            self.items[item_index].versions[index].kept = false;
+            history_bytes = history_bytes.saturating_sub(cost);
+        }
+    }
+
+    /// Drops protected versions, oldest first, until the estimate fits the vault
+    /// target, counting the files each drop frees. The version at position 0 of an
+    /// item edited since the last save is never dropped. Returns whether anything
+    /// more was dropped.
+    ///
+    /// Only for a vault that does not open without it.
+    pub(super) fn drop_protected_to_target(&mut self) -> bool {
+        // How many kept old versions use each file, and the total as it stands.
+        let mut users: HashMap<AttachmentId, usize> = HashMap::new();
+        let mut total_bytes = self.current_bytes;
+        let mut candidates = Vec::new();
+        for (item_index, item) in self.items.iter().enumerate() {
+            let protected = item.protected();
+            for (index, version) in item.versions.iter().enumerate() {
+                if !version.kept {
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(version.xml_bytes);
+                for file in &version.files {
+                    *users.entry(*file).or_default() += 1;
+                }
+                if protected[index] && !(index == 0 && item.edited) {
+                    candidates.push((version.modified, index, item_index));
+                }
+            }
+        }
+        let used: HashSet<AttachmentId> =
+            users.keys().chain(&self.current_files).copied().collect();
+        for file in used {
+            total_bytes = total_bytes.saturating_add(self.size_of(file));
+        }
+        candidates.sort_by(|left, right| left.0.cmp(&right.0).then(right.1.cmp(&left.1)));
+        let mut dropped = false;
+        for (_, index, item_index) in candidates {
+            if total_bytes <= VAULT_XML_TARGET_BYTES {
+                break;
+            }
+            let version = &mut self.items[item_index].versions[index];
+            version.kept = false;
+            dropped = true;
+            total_bytes = total_bytes.saturating_sub(version.xml_bytes);
+            for file in &version.files {
+                let Some(count) = users.get_mut(file) else {
+                    continue;
+                };
+                *count -= 1;
+                if *count == 0 && !self.current_files.contains(file) {
+                    total_bytes =
+                        total_bytes.saturating_sub(self.file_bytes.get(file).copied().unwrap_or(0));
+                }
+            }
+        }
+        dropped
+    }
+
+    /// Returns a copy of the database as it should be written: without the versions
+    /// the plan drops, the files only they used, and the unsaved-edit marks.
+    /// Returns `None`, copying nothing, when the database can be written as it is.
+    pub(super) fn sealed_copy(&self) -> Option<Database> {
+        let changed = |item: &&Item| item.versions.iter().any(|version| !version.kept);
+        let marked: Vec<EntryId> = self
+            .db
+            .iter_all_entries()
+            .filter(|entry| entry.custom_data.contains_key(UNSAVED_EDIT_KEY))
+            .map(|entry| entry.id())
+            .collect();
+        let drops = self.items.iter().any(|item| changed(&item));
+        if !drops && marked.is_empty() {
+            return None;
+        }
+        let mut copy = self.db.clone();
+        for id in marked {
+            if let Some(mut entry) = copy.entry_mut(id) {
+                entry.custom_data.remove(UNSAVED_EDIT_KEY);
+            }
+        }
+        for item in self.items.iter().filter(changed) {
+            let Some(mut entry) = copy.entry_mut(item.id) else {
+                continue;
+            };
+            let Some(history) = entry.history.as_ref() else {
+                continue;
+            };
+            let kept = history
+                .get_entries()
+                .iter()
+                .zip(&item.versions)
+                .filter(|(_, plan)| plan.kept)
+                .map(|(version, _)| version.clone())
+                .collect();
+            replace_history(&mut entry, kept);
+        }
+        if drops {
+            // Also repairs the library's file references for the new history positions.
+            copy.remove_unused_attachments();
+        }
+        Some(copy)
+    }
+
+    /// Returns the size of a file's data.
+    fn size_of(&self, file: AttachmentId) -> usize {
+        self.file_bytes.get(&file).copied().unwrap_or(0)
+    }
 }
 
 /// Returns when `entry`'s content was last written, in Unix seconds.
@@ -428,77 +474,4 @@ fn escaped_xml_len(text: &str) -> usize {
 /// Returns the length of `bytes` bytes encoded as padded base64.
 const fn base64_len(bytes: usize) -> usize {
     bytes.div_ceil(3) * 4
-}
-
-/// Unit tests for the full-vault choice, which waits for the owner.
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::kdbx::{
-        ChangeKind, EditableField, add_login_entry, apply_field_edit, history_len,
-        new_kdbx_database,
-    };
-    use keepass::db::Times;
-
-    /// Builds a vault whose current notes and newest old versions alone exceed
-    /// the target: item `i` was last edited `i` years after 1971.
-    fn full_vault() -> (Database, Vec<EntryId>) {
-        let mut db = new_kdbx_database();
-        let ids = (0..140)
-            .map(|index| {
-                let id = add_login_entry(&mut db, &format!("n{index}"), "u", "u", "p");
-                db.entry_mut(id)
-                    .unwrap()
-                    .set_unprotected("Notes", "n".repeat(60 * 1024));
-                let year = 1971 + index;
-                db.entry_mut(id).unwrap().times.last_modification =
-                    Some(Times::epoch().replace_year(year).unwrap());
-                apply_field_edit(
-                    &mut db,
-                    id,
-                    EditableField::Notes,
-                    &"m".repeat(60 * 1024),
-                    "link 1",
-                    "2026-11-30T02:00:00Z",
-                    ChangeKind::Link,
-                )
-                .unwrap();
-                // The last item was edited most recently.
-                db.entry_mut(id).unwrap().times.last_modification =
-                    Some(Times::epoch().replace_year(year).unwrap());
-                id
-            })
-            .collect();
-        (db, ids)
-    }
-
-    /// While the owner has not chosen otherwise, a full vault keeps every newest
-    /// old version, so the plan drops nothing.
-    #[test]
-    fn a_full_vault_keeps_every_newest_old_version_by_default() {
-        let (db, _) = full_vault();
-        assert!(trimmed_for_save(&db, false).is_none());
-    }
-
-    /// With the choice switched on, the oldest newest-old versions go until the
-    /// vault fits, and never the one replaced most recently.
-    #[test]
-    fn a_full_vault_can_drop_the_oldest_newest_versions_but_not_the_last_replaced() {
-        let (mut db, ids) = full_vault();
-        // Make the just-replaced version the oldest of all: it must still stay.
-        let last = ids[ids.len() - 1];
-        {
-            let mut entry = db.entry_mut(last).unwrap();
-            let mut version = entry.history.as_ref().unwrap().get_entries()[0].clone();
-            version.times.last_modification = Some(Times::epoch());
-            replace_history(&mut entry, vec![version]);
-        }
-        let trimmed = trimmed_for_save(&db, true).expect("something must go");
-        let kept = |id: &EntryId| history_len(&trimmed.entry(*id).unwrap());
-        assert_eq!(kept(&last), 1, "the version just replaced stays");
-        assert_eq!(kept(&ids[0]), 0, "the oldest goes first");
-        assert_eq!(kept(&ids[ids.len() - 2]), 1, "newer ones stay");
-        let remaining: usize = ids.iter().map(kept).sum();
-        assert!((90..140).contains(&remaining), "kept {remaining}");
-    }
 }
