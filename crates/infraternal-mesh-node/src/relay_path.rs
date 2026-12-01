@@ -4372,6 +4372,7 @@ mod mobile_retry_tests {
     }
 }
 
+/// Relayed recovery tests covering carry-again handshakes, replaced connections, and TCP counting.
 #[cfg(all(test, feature = "test-support"))]
 #[path = "relay_path_carry_tests.rs"]
 mod carry_tests;
