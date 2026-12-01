@@ -5476,9 +5476,7 @@ access (#341 B19).
        CPace on P-256, and only after an independent review of that crate. No
        key-exchange crate is added now. D152 does not list a typed code, so
        building it amends D152.
-     - **D24 (noted 2026-12-01, #609):** D24 ("No passwords") will need an
-       amendment if the owner approves a per-vault password. D24 is unchanged
-       until then.
+     - D24 now has the owner's per-vault password exception (2026-12-01).
 
 406. **A public route has a 30 s lease (owner, 2026-11-29, #640, follows
      D403):**
