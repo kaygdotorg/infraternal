@@ -80,7 +80,7 @@ describe("guideFor", () => {
 
   test("each failure kind names its fix", () => {
     const f = (kind: FailureKind, extra = {}) => guideFor("h", { kind, message: "m", log_tail: [], ...extra });
-    expect(f("unreachable").fix).toBe("install-command");
+    expect(f("unreachable").fix).toBe("retry");
     expect(f("mesh-policy").fix).toBe("retry");
     expect(f("host-key", { fingerprints: ["SHA256:abc"] }).fix).toBe("host-key");
     expect(f("host-key").fix).toBe("retry");

@@ -163,7 +163,19 @@ export function stagesOf(view: TargetView): StageView[] {
 }
 
 /** What fixes a failure; the wizard shows the matching page or button. */
-export type FixAction = "choose-method" | "host-key" | "install-command" | "join-command" | "retry" | "start-fresh" | "replace-stuck-install" | "take-over" | "retire-install" | "unlock" | "none";
+export type FixAction = "choose-method" | "host-key" | "retry" | "start-fresh" | "replace-stuck-install" | "take-over" | "retire-install" | "unlock" | "none";
+
+/**
+ * Builds the public web install wizard URL for Way 3 (`infraternal.com/install/`), pre-filling
+ * `server` only when `origin` is a valid `https://` origin (#720).
+ */
+export function webInstallWizardUrl(origin: string): string {
+  const trimmed = origin.trim();
+  if (/^https:\/\/[^\s/]+$/.test(trimmed)) {
+    return `https://infraternal.com/install/?mode=join&server=${encodeURIComponent(trimmed)}`;
+  }
+  return "https://infraternal.com/install/?mode=join";
+}
 
 /**
  * `tone` is the news, not the severity: "info" for a host that needs a decision or a wait (leftovers, a setup still
@@ -192,21 +204,21 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
   if (failure?.ssh_server === "netbird") return {
     title: `Couldn't add ${name} over SSH`,
     happened: "This address answers with NetBird's SSH server, which only accepts NetBird sign-ins.",
-    next: "Use the machine's own SSH (on macOS: Remote Login) at its LAN address, or run infraternal up on the machine.",
-    fix: "join-command", tone: "danger",
+    next: "Use the machine's own SSH (on macOS: Remote Login) at its LAN address, or run the app or CLI on that machine.",
+    fix: "none", tone: "danger",
   };
   if (failure?.join_locally === "macos") return {
     title: `Add ${name} from the Mac`,
-    happened: "Macs join from their own terminal.",
-    next: `On ${name}, run:`,
-    fix: "join-command", tone: "info",
+    happened: "This server doesn't set up Macs over SSH yet.",
+    next: `Open the Infraternal app or run the CLI on ${name} to sign in and approve it with your passkey.`,
+    fix: "none", tone: "info",
   };
   switch (failure?.kind) {
     case "unreachable": return {
       title: `${name} isn't answering`,
       happened: `We couldn't reach ${name} to sign in.`,
-      next: "Check that it is turned on and on the network, then try again. If this server can't reach it, install from the host instead.",
-      fix: "install-command", tone: "danger",
+      next: "Check that it is turned on and on the network, then try again.",
+      fix: "retry", tone: "danger",
     };
     case "mesh-policy": return {
       title: `This server can't connect to ${name}`,
