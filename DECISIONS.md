@@ -5464,6 +5464,7 @@ access (#341 B19).
        versions and 512 KiB of history by default, oldest dropped first, both
        changeable in settings. History cannot be switched off: a stored value
        of 0 means the default (Q18).
+     - Owner, 2026-12-01 (#609): the full-vault drop rule stays off.
      - **Save cost (measured 2026-11-30, #609):** the check that a saved vault
        opens again before it replaces the stored copy takes one save from
        36.9 to 55.6 ms (500 items) and from 107 to 232 ms (500 items with 5
