@@ -370,14 +370,18 @@ mod linux {
                 if let Some(deadline) = coalescer.deadline() {
                     tokio::select! {
                         biased;
-                        ready = async_fd.readable() => {
-                            let Ok(mut guard) = ready else { return; };
-                            drain(&async_fd, &mut buffer, &mut state, &mut coalescer);
-                            guard.clear_ready();
-                        }
+                        // Poll the coalescing deadline before socket readability so a
+                        // sustained route burst cannot starve the 50 ms cap (J1552 P2-4).
                         () = tokio::time::sleep_until(deadline) => {
                             if let Some(source_changed) = coalescer.take() {
                                 bus.publish(NetworkChangeKind::NetworkChange { source_changed });
+                            }
+                        }
+                        ready = async_fd.readable() => {
+                            let Ok(mut guard) = ready else { return; };
+                            let hit_cap = drain(&async_fd, &mut buffer, &mut state, &mut coalescer);
+                            if !hit_cap {
+                                guard.clear_ready();
                             }
                         }
                     }
@@ -385,36 +389,47 @@ mod linux {
                     let Ok(mut guard) = async_fd.readable().await else {
                         return;
                     };
-                    drain(&async_fd, &mut buffer, &mut state, &mut coalescer);
-                    guard.clear_ready();
+                    let hit_cap = drain(&async_fd, &mut buffer, &mut state, &mut coalescer);
+                    if !hit_cap {
+                        guard.clear_ready();
+                    }
                 }
             }
         }))
     }
 
-    /// Drain all immediately available datagrams from the netlink socket.
+    /// Drain immediately available datagrams from the netlink socket, stopping
+    /// early if the coalescing deadline has already been reached.
     fn drain(
         async_fd: &AsyncFd<OwnedFd>,
         buffer: &mut [u8],
         state: &mut linux_filter::WatchState,
         coalescer: &mut BurstCoalescer,
-    ) {
+    ) -> bool {
         let raw = async_fd.get_ref().as_raw_fd();
         loop {
             match recv(raw, buffer, MsgFlags::MSG_DONTWAIT) {
                 Ok(len @ 1..) => {
+                    let now = tokio::time::Instant::now();
                     if let Some(source_changed) =
                         linux_filter::classify_datagram(&buffer[..len], state)
                     {
-                        coalescer.record(tokio::time::Instant::now(), source_changed);
+                        coalescer.record(now, source_changed);
+                    }
+                    if coalescer.deadline().is_some_and(|deadline| now >= deadline) {
+                        return true;
                     }
                 }
                 Err(nix::errno::Errno::ENOBUFS) => {
+                    let now = tokio::time::Instant::now();
                     state.clear();
-                    coalescer.record(tokio::time::Instant::now(), true);
+                    coalescer.record(now, true);
+                    if coalescer.deadline().is_some_and(|deadline| now >= deadline) {
+                        return true;
+                    }
                 }
                 Err(nix::errno::Errno::EINTR) => {}
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => return false,
             }
         }
     }
@@ -486,14 +501,18 @@ mod macos {
                 if let Some(deadline) = coalescer.deadline() {
                     tokio::select! {
                         biased;
-                        ready = async_fd.readable() => {
-                            let Ok(mut guard) = ready else { return; };
-                            drain(&async_fd, &mut buffer, &mut coalescer);
-                            guard.clear_ready();
-                        }
+                        // Poll the coalescing deadline before socket readability so a
+                        // sustained route burst cannot starve the 50 ms cap (J1552 P2-4).
                         () = tokio::time::sleep_until(deadline) => {
                             if let Some(source_changed) = coalescer.take() {
                                 bus.publish(NetworkChangeKind::NetworkChange { source_changed });
+                            }
+                        }
+                        ready = async_fd.readable() => {
+                            let Ok(mut guard) = ready else { return; };
+                            let hit_cap = drain(&async_fd, &mut buffer, &mut coalescer);
+                            if !hit_cap {
+                                guard.clear_ready();
                             }
                         }
                     }
@@ -501,25 +520,32 @@ mod macos {
                     let Ok(mut guard) = async_fd.readable().await else {
                         return;
                     };
-                    drain(&async_fd, &mut buffer, &mut coalescer);
-                    guard.clear_ready();
+                    let hit_cap = drain(&async_fd, &mut buffer, &mut coalescer);
+                    if !hit_cap {
+                        guard.clear_ready();
+                    }
                 }
             }
         }))
     }
 
-    /// Drain all immediately available routing messages from the socket.
-    fn drain(async_fd: &AsyncFd<OwnedFd>, buffer: &mut [u8], coalescer: &mut BurstCoalescer) {
+    /// Drain immediately available routing messages from the socket, stopping
+    /// early if the coalescing deadline has already been reached.
+    fn drain(async_fd: &AsyncFd<OwnedFd>, buffer: &mut [u8], coalescer: &mut BurstCoalescer) -> bool {
         let raw = async_fd.get_ref().as_raw_fd();
         loop {
             match recv(raw, buffer, MsgFlags::MSG_DONTWAIT) {
                 Ok(len @ 1..) => {
+                    let now = tokio::time::Instant::now();
                     if let Some(source_changed) = classify_route_message(&buffer[..len]) {
-                        coalescer.record(tokio::time::Instant::now(), source_changed);
+                        coalescer.record(now, source_changed);
+                    }
+                    if coalescer.deadline().is_some_and(|deadline| now >= deadline) {
+                        return true;
                     }
                 }
                 Err(nix::errno::Errno::EINTR) => {}
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => return false,
             }
         }
     }
