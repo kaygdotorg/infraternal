@@ -1000,14 +1000,16 @@ pub(super) async fn run_observed(
             let attempt_gen = network_changes.generation();
             // A direct dial that stays silent does not hold the HTTPS link back (#580).
             let direct = || available(identity, renewal, &registry, force_fallback);
-            let mut https_net_rx = network_changes.subscribe();
             let https = identity.public_origin.is_some().then(|| {
                 let state = &state;
                 let registry = &registry;
                 let connected = &connected;
                 let https_notes = &https_notes;
-                let https_net_rx = &mut https_net_rx;
+                let network_changes = &network_changes;
                 async move {
+                    // Subscribe when HTTPS actually starts (after HEAD_START) so a
+                    // network-change event from before this dial never cancels it.
+                    let mut https_net_rx = network_changes.subscribe();
                     https_once(
                         identity,
                         state,
@@ -1015,7 +1017,7 @@ pub(super) async fn run_observed(
                         registry,
                         connected,
                         https_notes,
-                        https_net_rx,
+                        &mut https_net_rx,
                     )
                     .await
                     .map(|outcome| outcome != HttpsOutcome::Unreachable)
