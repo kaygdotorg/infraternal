@@ -199,6 +199,9 @@ impl Registry {
         mode: crate::plugins::ExecutionMode,
         installation: Option<crate::plugins::Installation>,
         mesh_state: Option<PathBuf>,
+        #[cfg(feature = "remote")] network_changes: Option<
+            infraternal_plugin_api::network_change::NetworkChanges,
+        >,
     ) -> Self {
         #[cfg(test)]
         if let Ok(factory) = TEST_FACTORY.try_with(std::sync::Arc::clone) {
@@ -215,6 +218,8 @@ impl Registry {
                     Some(&state),
                     mesh_state.as_deref(),
                     installation.as_ref(),
+                    #[cfg(feature = "remote")]
+                    network_changes,
                 )
             }))
         });
@@ -551,6 +556,31 @@ impl Service {
             None,
             #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
             None,
+            #[cfg(feature = "remote")]
+            None,
+            #[cfg(any(test, feature = "native-streams"))]
+            None,
+        )
+        .await
+    }
+    /// Start a remote plugin service with the shared host network-change bus
+    /// so plugins (Mesh / Slice R / macOS wake helper) share one event stream
+    /// (J1552 P2-5, #580).
+    /// # Errors
+    /// Returns an error if the state directory or its local control socket cannot be opened.
+    #[cfg(all(feature = "remote", not(target_os = "linux")))]
+    pub(crate) async fn start_with_network_changes(
+        state: &Path,
+        mode: crate::plugins::ExecutionMode,
+        installation: Option<&crate::plugins::Installation>,
+        network_changes: infraternal_plugin_api::network_change::NetworkChanges,
+    ) -> io::Result<Self> {
+        Self::start_inner(
+            state,
+            mode,
+            installation,
+            None,
+            Some(network_changes),
             #[cfg(any(test, feature = "native-streams"))]
             None,
         )
@@ -569,6 +599,8 @@ impl Service {
             None,
             #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
             None,
+            #[cfg(feature = "remote")]
+            None,
             #[cfg(any(test, feature = "native-streams"))]
             None,
         )
@@ -583,6 +615,7 @@ impl Service {
         installation: Option<&crate::plugins::Installation>,
         lifetime: &mut Option<std::sync::Arc<std::fs::File>>,
         #[cfg(feature = "mesh")] enrolment: infraternal_plugin_mesh::node::Enrolment,
+        network_changes: infraternal_plugin_api::network_change::NetworkChanges,
     ) -> io::Result<Self> {
         let service = Self::start_inner(
             state,
@@ -592,6 +625,7 @@ impl Service {
             lifetime.clone(),
             #[cfg(feature = "mesh")]
             Some(enrolment),
+            Some(network_changes),
             #[cfg(any(test, feature = "native-streams"))]
             None,
         )
@@ -618,6 +652,9 @@ impl Service {
         >,
         #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))] enrolment: Option<
             infraternal_plugin_mesh::node::Enrolment,
+        >,
+        #[cfg(feature = "remote")] network_changes: Option<
+            infraternal_plugin_api::network_change::NetworkChanges,
         >,
         #[cfg(any(test, feature = "native-streams"))] supplied: Option<Registry>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Self>> + Send + 'a>> {
@@ -688,10 +725,24 @@ impl Service {
             let installation = installation.copied();
             #[cfg(any(test, feature = "native-streams"))]
             let registry = supplied.unwrap_or_else(|| {
-                Registry::for_mode(state.to_owned(), mode, installation, mesh_state)
+                Registry::for_mode(
+                    state.to_owned(),
+                    mode,
+                    installation,
+                    mesh_state,
+                    #[cfg(feature = "remote")]
+                    network_changes,
+                )
             });
             #[cfg(not(any(test, feature = "native-streams")))]
-            let registry = Registry::for_mode(state.to_owned(), mode, installation, mesh_state);
+            let registry = Registry::for_mode(
+                state.to_owned(),
+                mode,
+                installation,
+                mesh_state,
+                #[cfg(feature = "remote")]
+                network_changes,
+            );
             // Listener tasks and synchronous workers retain the same ownership even
             // when cancellation has been requested but their work has not stopped.
             #[cfg(all(feature = "remote", target_os = "linux"))]
@@ -728,6 +779,8 @@ impl Service {
             #[cfg(all(feature = "remote", target_os = "linux"))]
             None,
             #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+            None,
+            #[cfg(feature = "remote")]
             None,
             Some(registry),
         )
@@ -1188,6 +1241,7 @@ mod tests {
                         #[cfg(feature = "mesh")]
                         None,
                         None,
+                        None,
                     )
                     .await;
                 }
@@ -1590,6 +1644,8 @@ mod tests {
             PathBuf::from("unused-empty-catalog-state"),
             crate::plugins::ExecutionMode::Remote,
             None,
+            None,
+            #[cfg(feature = "remote")]
             None,
         );
         let mut events = registry.subscribe();

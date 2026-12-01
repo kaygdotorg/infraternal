@@ -13,9 +13,9 @@
 //!   down a healthy server link.
 //! - **macOS:** one `PF_ROUTE` routing socket (`RTM_NEWADDR`, `RTM_DELADDR`,
 //!   `RTM_ADD`, `RTM_DELETE`, `RTM_CHANGE`, `RTM_IFINFO`, ignoring lookups,
-//!   misses, failed requests, and ARP/cloned routes), plus the
-//!   `infraternal-power-events` helper (`sleep`, `wake`, `path`) when present
-//!   beside the running agent binary.
+//!   misses, failed requests, and ARP/cloned routes). Sleep, wake, and path
+//!   notices from `infraternal-power-events` are published onto the same
+//!   [`NetworkChanges`] bus by `infraternal_plugin_mesh::macos_node::underlay`.
 //!
 //! Rapid kernel bursts (for example `ip link set up` followed milliseconds
 //! later by `ip addr add` and a connected route) are coalesced over a short

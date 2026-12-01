@@ -537,8 +537,10 @@ impl UnderlayAnnouncer {
             tokio::select! {
                 () = self.waiter.next() => return,
                 // A wake or a new path counts even with no routing message; the worker
-                // sees the sleep on its own clocks.
+                // sees the sleep on its own clocks. Also publish onto the shared
+                // NetworkChanges bus so server links and relay paths see silent wakes.
                 event = next_event(self.power.as_mut()) => {
+                    publish_power_event(event);
                     if event != power::PowerEvent::Sleep {
                         self.announce.changed();
                     }
@@ -564,6 +566,43 @@ impl UnderlayAnnouncer {
     #[cfg(test)]
     pub(super) fn is_listening(&self) -> bool {
         self.monitor.is_some()
+    }
+}
+
+/// Shared host network-change bus installed by the infraternal agent so macOS
+/// sleep, wake, and path notices from `infraternal-power-events` reach both the
+/// server link and Slice R relay paths (J1552 P2-5, #580).
+static NETWORK_CHANGES: std::sync::Mutex<
+    Option<infraternal_plugin_api::network_change::NetworkChanges>,
+> = std::sync::Mutex::new(None);
+
+/// Install the shared [`infraternal_plugin_api::network_change::NetworkChanges`]
+/// bus that macOS power events publish onto (J1552 P2-5, #580).
+pub(crate) fn set_network_changes(
+    changes: infraternal_plugin_api::network_change::NetworkChanges,
+) {
+    *NETWORK_CHANGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(changes);
+}
+
+/// Publish one macOS power or path event onto the shared network-change bus, if
+/// installed (J1552 P2-5, #580).
+fn publish_power_event(event: power::PowerEvent) {
+    use infraternal_plugin_api::network_change::NetworkChangeKind;
+    let bus = NETWORK_CHANGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(bus) = bus {
+        let kind = match event {
+            power::PowerEvent::Sleep => NetworkChangeKind::Sleep,
+            power::PowerEvent::Wake => NetworkChangeKind::Wake,
+            power::PowerEvent::Path => NetworkChangeKind::NetworkChange {
+                source_changed: true,
+            },
+        };
+        bus.publish(kind);
     }
 }
 
