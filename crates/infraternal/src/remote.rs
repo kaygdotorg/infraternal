@@ -1453,25 +1453,142 @@ pub(crate) fn enable_fixture_relay_websocket() {
     }
 }
 
-/// Send a bounded, host-signed retirement request before stopping the local service.
-/// A false result means the caller should offer the server's Remove and Forget path.
+/// What the server knows after a local installation asked it to retire the host (#717).
 #[cfg(machine_up)]
-pub(crate) fn retire_for_local_uninstall(data: &Path, host: &str) -> bool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LocalRetirement {
+    /// The server no longer lists this host.
+    Complete,
+    /// The server recorded the removal and still lists the host as removal pending.
+    Pending,
+    /// No answer shows the server recorded anything.
+    Unconfirmed,
+}
+
+/// How long uninstall waits for the running service to give the server its cleanup receipt.
+/// A host that cannot reach the server's direct port needs one failed dial before HTTPS.
+#[cfg(machine_up)]
+const RETIREMENT_WAIT: Duration = Duration::from_secs(30);
+/// The pause between two questions while the receipt is on its way.
+#[cfg(machine_up)]
+const RETIREMENT_POLL: Duration = Duration::from_secs(1);
+
+/// Send bounded, host-signed retirement requests before stopping the local service, until
+/// the server has completed the removal or waiting cannot help.
+#[cfg(machine_up)]
+pub(crate) fn retire_for_local_uninstall(data: &Path, host: &str) -> LocalRetirement {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .is_ok_and(|runtime| {
-            runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(8), request_local_retirement(data, host))
-                    .await
-                    .is_ok_and(|result| result.is_ok())
-            })
+        .map_or(LocalRetirement::Unconfirmed, |runtime| {
+            runtime.block_on(await_retirement(|| retirement_answer(data, host, false)))
         })
+}
+
+/// Ask until the answer is final. `204` is complete, `202` means the receipt is on its way,
+/// `200` and a server-side timeout mean the removal is recorded and waits. A server from
+/// before #717 answers only `204` or `408`, so it is never asked twice.
+#[cfg(machine_up)]
+async fn await_retirement<Answer>(mut ask: impl FnMut() -> Answer) -> LocalRetirement
+where
+    Answer: std::future::Future<Output = Option<StatusCode>>,
+{
+    let mut recorded = false;
+    let answered = tokio::time::timeout(RETIREMENT_WAIT, async {
+        loop {
+            match ask().await {
+                Some(StatusCode::NO_CONTENT) => return LocalRetirement::Complete,
+                Some(StatusCode::ACCEPTED) => recorded = true,
+                Some(StatusCode::OK | StatusCode::REQUEST_TIMEOUT) => {
+                    return LocalRetirement::Pending;
+                }
+                _ if recorded => {}
+                _ => return LocalRetirement::Unconfirmed,
+            }
+            tokio::time::sleep(RETIREMENT_POLL).await;
+        }
+    })
+    .await;
+    answered.unwrap_or(if recorded {
+        LocalRetirement::Pending
+    } else {
+        LocalRetirement::Unconfirmed
+    })
+}
+
+/// Ask the server to drop the record of a join whose service never started (#713).
+///
+/// The server completes such a removal at once. A server that does not know the unfinished
+/// form refuses it; the ordinary request then at least revokes the access, and the record
+/// waits for a person to forget it, so the answer is still false.
+#[cfg(all(machine_up, target_os = "linux"))]
+pub(crate) async fn retire_unfinished_install(data: &Path, host: &str) -> bool {
+    if retirement_answer(data, host, true).await == Some(StatusCode::NO_CONTENT) {
+        return true;
+    }
+    retirement_answer(data, host, false).await;
+    false
+}
+
+/// One retirement request under its deadline; `None` when nothing came back.
+#[cfg(machine_up)]
+async fn retirement_answer(data: &Path, host: &str, unfinished: bool) -> Option<StatusCode> {
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        request_local_retirement(data, host, unfinished),
+    )
+    .await
+    .ok()?
+    .ok()
+}
+
+/// #717: uninstall keeps asking while the receipt is on its way and stops as soon as the
+/// answer is final.
+#[cfg(all(test, machine_up))]
+#[tokio::test(start_paused = true)]
+async fn uninstall_asks_until_the_server_has_completed_the_removal() {
+    use LocalRetirement::{Complete, Pending, Unconfirmed};
+    let accepted = Some(StatusCode::ACCEPTED);
+    for (answers, outcome, asked) in [
+        (
+            vec![accepted, accepted, Some(StatusCode::NO_CONTENT)],
+            Complete,
+            3,
+        ),
+        (vec![Some(StatusCode::OK)], Pending, 1),
+        (vec![Some(StatusCode::REQUEST_TIMEOUT)], Pending, 1),
+        (
+            vec![accepted, None, Some(StatusCode::NO_CONTENT)],
+            Complete,
+            3,
+        ),
+        (vec![None], Unconfirmed, 1),
+        (vec![Some(StatusCode::FORBIDDEN)], Unconfirmed, 1),
+    ] {
+        let mut next = answers.iter().copied();
+        let mut count = 0;
+        let result = await_retirement(|| {
+            count += 1;
+            std::future::ready(next.next().flatten())
+        })
+        .await;
+        assert_eq!((result, count), (outcome, asked), "{answers:?}");
+    }
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        await_retirement(|| std::future::ready(accepted)).await,
+        Pending
+    );
+    assert!(started.elapsed() >= RETIREMENT_WAIT);
 }
 
 /// Authenticate the HTTPS origin and send proof only for the reviewed host.
 #[cfg(machine_up)]
-async fn request_local_retirement(data: &Path, host: &str) -> io::Result<()> {
+async fn request_local_retirement(
+    data: &Path,
+    host: &str,
+    unfinished: bool,
+) -> io::Result<StatusCode> {
     use infraternal_plugin_remote::local_retirement::{self, Request};
     let (stored, _) = load_snapshot(data)?;
     if stored.host_id.simple().to_string() != host
@@ -1496,6 +1613,7 @@ async fn request_local_retirement(data: &Path, host: &str) -> io::Result<()> {
         fingerprint: openssl::sha::sha256(&certificate),
         signed_at,
         signature: Vec::new(),
+        unfinished,
     };
     let key_der = decode_candidate_key(&stored.key_der)?;
     let key = PKey::private_key_from_pkcs8(&key_der).map_err(|_| refused())?;
@@ -1510,14 +1628,11 @@ async fn request_local_retirement(data: &Path, host: &str) -> io::Result<()> {
         root.as_ref(),
         256,
         &mut false,
-        None,
+        Some(local_retirement::ASKS_AGAIN),
     )
     .await
     .map_err(|_| refused())?;
-    if response.status != StatusCode::NO_CONTENT {
-        return Err(refused());
-    }
-    Ok(())
+    Ok(response.status)
 }
 
 /// Load the same public HTTPS trust the enrollment uses when dialing its server.

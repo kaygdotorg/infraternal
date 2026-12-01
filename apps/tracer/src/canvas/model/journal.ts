@@ -3,7 +3,8 @@ import { randomUuid } from "../../identifiers";
 import { documentWindows as windows, parseDocument, type CanvasDocument } from "./schema";
 import { edits, reduce, type Intent, type LayoutEdit } from "./operations";
 export interface Pending { op_id: string; base_revision: number; intent: Intent; revision?: number; sent?: boolean; held?: boolean }
-export interface Migration { op_id: string; document: CanvasDocument; revision?: number }
+/** The import of a legacy local layout: sent once, and kept on disk until a receipt confirms it. */
+export interface Migration { op_id: string; document: CanvasDocument; revision?: number; sent?: boolean }
 export interface JournalState { canonical: CanvasDocument; pending: Pending[]; unresolved: Set<string>; migration?: Migration }
 /** Backpressure is explicit; the tab never silently drops an unconfirmed identity. */
 export class LayoutQueueFull extends Error {}
@@ -72,8 +73,19 @@ export class LayoutJournal {
       if (op && op.intent.type === "look.set" && this.pending.some((p) => p !== op && p.intent.type === "look.set" && p.revision === undefined && this.#inflight.has(p.op_id))) return undefined;
       entry = op;
     }
-    if (entry) { if ("intent" in entry) entry.sent = true; this.#inflight.add(entry.op_id); }
+    if (entry) { entry.sent = true; this.#inflight.add(entry.op_id); }
     return entry;
+  }
+  /** Drops every edit that left the tab and has no receipt, because it must not be sent a second time (#706): the server's
+   * receipt covers the account lifetime the edit was first sent under, so a copy sent under another one is refused even
+   * when the first was saved. Returns whether anything was dropped; each dropped edit may or may not have been saved, and
+   * the next snapshot shows which. The drawn document is left alone until that snapshot arrives. */
+  dropUnconfirmed(): boolean {
+    const count = this.pending.length;
+    this.#retain((p) => !p.sent || p.revision !== undefined);
+    let dropped = this.pending.length !== count;
+    if (this.migration?.sent && this.migration.revision === undefined) { this.migration = undefined; dropped = true; }
+    return dropped;
   }
   release(entry: Pending | Migration, epoch: number): boolean {
     if (epoch !== this.epoch) return false;

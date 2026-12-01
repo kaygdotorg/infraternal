@@ -68,6 +68,18 @@ pub(super) fn refresh_existing_as_root(source: &Path) -> io::Result<bool> {
     }
     let lock = MachineLock::acquire()?;
     validate_installation()?;
+    // Every system refresh must come from code whose signature we can verify.
+    // An unsigned development build may install a fresh system service, but it
+    // must not replace an existing service without checking the release signer.
+    let cli_requirement = infraternal_shim::code_identity::own_signer()
+        .map(|signer| infraternal_shim::code_identity::signed_by(&signer))
+        .map_err(|_| {
+            io::Error::new(
+                ErrorKind::PermissionDenied,
+                "Refreshing a system install requires a signed Mac release.",
+            )
+        })?;
+    super::verify_signature(source, &cli_requirement)?;
     let binary = Path::new(MACHINE_BINARY);
     let bin = binary
         .parent()
@@ -118,13 +130,7 @@ pub(super) fn refresh_existing_as_root(source: &Path) -> io::Result<bool> {
 
     let mut replacements = Vec::new();
     let staged = (|| {
-        #[cfg(feature = "desktop")]
-        let cli_requirement = artifacts
-            .as_ref()
-            .map(|artifacts| infraternal_shim::code_identity::signed_by(&artifacts.signer));
-        #[cfg(not(feature = "desktop"))]
-        let cli_requirement: Option<String> = None;
-        replacements.push(stage_binary(source, binary, cli_requirement.as_deref())?);
+        replacements.push(stage_binary(source, binary, &cli_requirement)?);
 
         #[cfg(feature = "desktop")]
         if let Some(artifacts) = &artifacts {
@@ -136,7 +142,7 @@ pub(super) fn refresh_existing_as_root(source: &Path) -> io::Result<bool> {
             replacements.push(stage_binary(
                 &artifacts.helper,
                 &helper,
-                Some(&helper_requirement),
+                &helper_requirement,
             )?);
 
             let app = bin.join(super::CAPTURE_APP);
@@ -184,11 +190,7 @@ fn validate_installation() -> io::Result<()> {
 }
 
 /// Stage and verify one executable before any installed path is changed.
-fn stage_binary(
-    source: &Path,
-    destination: &Path,
-    requirement: Option<&str>,
-) -> io::Result<Replacement> {
+fn stage_binary(source: &Path, destination: &Path, requirement: &str) -> io::Result<Replacement> {
     let staging = destination.with_file_name(format!(
         ".infraternal-update-{}.pending",
         uuid::Uuid::new_v4().simple()
@@ -208,9 +210,7 @@ fn stage_binary(
             .custom_flags(nix::libc::O_NOFOLLOW)
             .open(&staging)?;
         super::stage_binary(&mut input, output, &staging)?;
-        if let Some(requirement) = requirement {
-            super::verify_signature(&staging, requirement)?;
-        }
+        super::verify_signature(&staging, requirement)?;
         Ok(())
     })();
     if let Err(error) = result {
