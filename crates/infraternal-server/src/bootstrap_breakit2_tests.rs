@@ -96,6 +96,15 @@ struct FixturePayloads {
     session: Option<PathBuf>,
 }
 impl infraternal_plugin_ssh::install::PayloadSource for FixturePayloads {
+    /// This stub's programs are fixtures with no release signature.
+    fn trust(
+        &self,
+    ) -> infraternal_plugin_ssh::transport::Operation<
+        '_,
+        infraternal_plugin_ssh::release_check::HostTrust,
+    > {
+        Box::pin(async { Ok(infraternal_plugin_ssh::release_check::HostTrust::Unsigned) })
+    }
     fn get(
         &self,
         architecture: infraternal_plugin_ssh::probe::Architecture,

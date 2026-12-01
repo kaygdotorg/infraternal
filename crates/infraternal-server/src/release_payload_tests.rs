@@ -377,6 +377,68 @@ impl Release {
     }
 }
 #[tokio::test]
+/// A release build gives hosts its signed list after one fetch of the metadata, then from the cache (#721).
+async fn a_release_build_hands_hosts_its_verified_signed_list() {
+    let release = Release::new(1024);
+    let bucket = Bucket::new(release.files.clone());
+    let resolver = release.resolver(bucket.origin.clone(), "trust", false);
+    for _ in 0..2 {
+        assert!(matches!(
+            resolver.trust().await.unwrap(),
+            HostTrust::Release(_)
+        ));
+    }
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+/// A list that already came with a downloaded program is reused without another request (#721).
+async fn a_downloaded_program_supplies_the_signed_list_offline() {
+    let release = Release::new(1024);
+    let bucket = Bucket::new(release.files.clone());
+    let resolver = release.resolver(bucket.origin.clone(), "trust-held", false);
+    resolver.resolve(remote_arch()).await.unwrap();
+    let downloaded = bucket.requests.load(Ordering::Relaxed);
+    assert!(matches!(
+        resolver.trust().await.unwrap(),
+        HostTrust::Release(_)
+    ));
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), downloaded);
+}
+
+#[tokio::test]
+/// An unsigned, changed or missing list refuses the install and publishes nothing (#721).
+async fn an_unverifiable_signed_list_is_refused_for_hosts() {
+    let release = Release::new(1024);
+    let mut files = release.files.clone();
+    files
+        .get_mut("/releases/0.1.0/SHA256SUMS")
+        .unwrap()
+        .extend_from_slice(
+            format!("{}  infraternal-x86_64-session-musl\n", "0".repeat(64)).as_bytes(),
+        );
+    for (name, files) in [("changed", files), ("missing", HashMap::new())] {
+        let bucket = Bucket::new(files);
+        let resolver = release.resolver(bucket.origin.clone(), name, false);
+        assert!(resolver.trust().await.is_err(), "{name}");
+        assert!(!resolver.cache.join("0.1.0/list").exists(), "{name}");
+    }
+}
+
+#[tokio::test]
+/// A development build is not published: it asks the host for no signature and fetches nothing [225].
+async fn a_development_build_asks_for_no_signature() {
+    let release = Release::new(1024);
+    let bucket = Bucket::new(release.files.clone());
+    let resolver = release.resolver(bucket.origin.clone(), "trust-development", true);
+    assert!(matches!(
+        resolver.trust().await.unwrap(),
+        HostTrust::Unsigned
+    ));
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn signed_download_cache_hit_offline_and_tampered_cache() {
     let release = Release::new(1024);
     let bucket = Bucket::new(release.files.clone());

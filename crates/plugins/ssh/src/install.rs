@@ -3,6 +3,7 @@
 use crate::{
     model::{Failure, InstallMode, InstallStep, Target},
     probe::Architecture,
+    release_check::HostTrust,
     transport::{Input, PayloadInput, Secret, SshSession, TransferChoice, shell_quote},
 };
 use std::fmt::Write as _;
@@ -73,6 +74,10 @@ impl BinaryPaths {
 pub trait PayloadSource: Send + Sync {
     fn get(&self, architecture: Architecture) -> crate::transport::Operation<'_, PathBuf>;
 
+    /// What a host must check before it runs a program from this source (#721). Every source
+    /// answers this itself, so none can skip the signature check by leaving it out.
+    fn trust(&self) -> crate::transport::Operation<'_, HostTrust>;
+
     /// Observe real acquisition bytes, including a shared download this caller awaits.
     /// Sources without a byte stream keep a short bounded resolution exchange.
     fn progress(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
@@ -92,6 +97,10 @@ impl PayloadSource for BinaryPaths {
     fn get(&self, architecture: Architecture) -> crate::transport::Operation<'_, PathBuf> {
         Box::pin(async move { Ok(BinaryPaths::get(self, architecture).to_owned()) })
     }
+    /// Files an operator placed next to a development build carry no release signature.
+    fn trust(&self) -> crate::transport::Operation<'_, HostTrust> {
+        Box::pin(async { Ok(HostTrust::Unsigned) })
+    }
 }
 
 /// One-time capability and pin are produced by trusted enrollment, never serialized by bootstrap.
@@ -109,6 +118,8 @@ pub struct Installation {
     host: uuid::Uuid,
     transaction: uuid::Uuid,
     mode: InstallMode,
+    /// What the host checks before it runs a program this installation uploads (#721).
+    trust: HostTrust,
     // Cloned retries share at most the original session image and the full
     // exact-version image. Neither digest comes from the target or its journal.
     images: Arc<[std::sync::OnceLock<Arc<str>>; 2]>,
@@ -143,6 +154,7 @@ impl Installation {
             host: self.host,
             transaction: self.transaction,
             mode: self.mode,
+            trust: self.trust.clone(),
             images: self.images.clone(),
             alias_skipped: self.alias_skipped.clone(),
             committed: self.committed.clone(),
@@ -186,6 +198,8 @@ impl PreparedPayload {
 /// Negotiated sources share the existing bounded compressor and digest cache.
 struct Transfer {
     body: String,
+    /// The release check that must pass before this program is staged (#721).
+    admission: String,
     digest: Arc<str>,
     raw_size: u64,
     gzip: Option<Arc<[u8]>>,
@@ -202,7 +216,7 @@ impl Transfer {
         // failed output), so the exact size completes the proof. A reused
         // cache entry is read back and hashed as before.
         format!(
-            r#"{reader}
+            r#"{admission}{reader}
 {PAYLOAD_CACHE}
 validate_cache
 {selection}
@@ -222,6 +236,7 @@ if [ "$choice" != reuse ]; then
 {PUBLISH_PAYLOAD_CACHE}
 fi"#,
             digest = self.digest,
+            admission = self.admission,
             reader = crate::transfer_progress::READER,
             zstd_size = self.zstd.as_ref().map_or(0, |bytes| bytes.len()),
             gzip_size = self.gzip.as_ref().map_or(0, |bytes| bytes.len()),
@@ -390,6 +405,7 @@ impl Installation {
             host: cleanup.host,
             transaction: cleanup.transaction,
             mode: cleanup.mode,
+            trust: HostTrust::NoPrograms,
             images: Arc::default(),
             alias_skipped: Arc::default(),
             committed: Arc::default(),
@@ -402,6 +418,7 @@ impl Installation {
         session: Arc<dyn SshSession>,
         target: &Target,
         join: &JoinMaterial,
+        trust: HostTrust,
     ) -> Result<Self, Failure> {
         target.validate()?;
         let url = url::Url::parse(&join.url)
@@ -422,6 +439,7 @@ impl Installation {
             host: join.host,
             transaction: uuid::Uuid::new_v4(),
             mode: target.mode,
+            trust,
             images: Arc::default(),
             alias_skipped: Arc::default(),
             committed: Arc::default(),
@@ -435,6 +453,7 @@ impl Installation {
         session: Arc<dyn SshSession>,
         target: &Target,
         host: uuid::Uuid,
+        trust: HostTrust,
     ) -> Result<Self, Failure> {
         target.validate()?;
         Ok(Self {
@@ -442,6 +461,7 @@ impl Installation {
             host,
             transaction: uuid::Uuid::new_v4(),
             mode: target.mode,
+            trust,
             images: Arc::default(),
             alias_skipped: Arc::default(),
             committed: Arc::default(),
@@ -530,7 +550,7 @@ start_setup_lease
                 "The enrollment invitation belongs to another host.",
             ));
         }
-        let transfer = Self::negotiated_payload(binary).await?;
+        let transfer = self.negotiated_payload(binary).await?;
         self.pin_image(1, &transfer.digest)?;
         let mut upload = String::new();
         if let Some(cleanup) = cleanup {
@@ -583,7 +603,8 @@ start_setup_lease
         Ok(linger)
     }
 
-    async fn negotiated_payload(binary: &Path) -> Result<Transfer, Failure> {
+    /// Hash and compress `binary` once, and build the staging program that checks it first.
+    async fn negotiated_payload(&self, binary: &Path) -> Result<Transfer, Failure> {
         let digest = crate::payload::digest(binary)
             .await
             .map_err(|error| error.at(InstallStep::Upload))?;
@@ -604,6 +625,7 @@ start_setup_lease
         );
         let mut transfer = Transfer {
             body: String::new(),
+            admission: self.trust.admission(&digest),
             digest,
             raw_size,
             gzip,
@@ -704,7 +726,7 @@ start_setup_lease
         binary: &Path,
         checked: Option<Checked>,
     ) -> Result<(uuid::Uuid, crate::duplex::Duplex), Failure> {
-        let transfer = Self::negotiated_payload(binary).await?;
+        let transfer = self.negotiated_payload(binary).await?;
         self.pin_image(0, &transfer.digest)?;
         // A declared encoding lets the payload follow the setup script at once.
         // Root mode keeps selection under sudo, where its own cache is visible.
@@ -893,8 +915,9 @@ start_setup_lease
         };
         let publish = if reuse { "" } else { PUBLISH_PAYLOAD_CACHE };
         let runtime_handoff = if runtime_handoff { RUNTIME_HANDOFF } else { "" };
+        let admission = self.trust.admission(&digest);
         let body = format!(
-            "{}\n{PAYLOAD_CACHE}\n{STAGE_TRANSACTION}\n{transfer}\nprintf '%s  %s\\n' {} \"$stage/payload\" | sha256sum -c - >/dev/null\nchmod 700 \"$stage/payload\"\n{publish}\n{runtime_handoff}",
+            "{admission}{}\n{PAYLOAD_CACHE}\n{STAGE_TRANSACTION}\n{transfer}\nprintf '%s  %s\\n' {} \"$stage/payload\" | sha256sum -c - >/dev/null\nchmod 700 \"$stage/payload\"\n{publish}\n{runtime_handoff}",
             crate::transfer_progress::READER,
             shell_quote(&digest)
         );
@@ -916,6 +939,7 @@ start_setup_lease
         session: &'a dyn SshSession,
         target: &'a Target,
         binary: &'a Path,
+        trust: HostTrust,
     ) -> crate::transport::Operation<'a, ()> {
         // Share the recovery poller through the existing operation boundary.
         // Its temporary allocation is confined to migration of an earlier cache [243].
@@ -926,8 +950,9 @@ start_setup_lease
                 .await
                 .map_err(|_| invalid_setup())?
                 .len();
+            let admission = trust.admission(&digest);
             let body = format!(
-                r#"{reader}
+                r#"{admission}{reader}
 {SETUP_GUARD}
 setup_guard
 {PAYLOAD_CACHE}
@@ -956,7 +981,8 @@ fi
                     &Self::script_for(target.mode, uuid::Uuid::nil(), uuid::Uuid::new_v4(), &body),
                     Input::Transfer(PayloadInput::File { path: binary, size }),
                 )
-                .await?;
+                .await
+                .map_err(|error| error.at(InstallStep::Upload).in_mode(target.mode))?;
             Ok(())
         })
     }

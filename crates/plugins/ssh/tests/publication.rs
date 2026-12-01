@@ -156,6 +156,15 @@ struct DeferredPayload {
     release: tokio::sync::Semaphore,
 }
 impl infraternal_plugin_ssh::install::PayloadSource for DeferredPayload {
+    /// This stub's programs are fixtures with no release signature.
+    fn trust(
+        &self,
+    ) -> infraternal_plugin_ssh::transport::Operation<
+        '_,
+        infraternal_plugin_ssh::release_check::HostTrust,
+    > {
+        Box::pin(async { Ok(infraternal_plugin_ssh::release_check::HostTrust::Unsigned) })
+    }
     fn session(
         &self,
         _: infraternal_plugin_ssh::probe::Architecture,
@@ -349,6 +358,15 @@ struct RetryOncePayload {
     full_calls: std::sync::atomic::AtomicUsize,
 }
 impl infraternal_plugin_ssh::install::PayloadSource for RetryOncePayload {
+    /// This stub's programs are fixtures with no release signature.
+    fn trust(
+        &self,
+    ) -> infraternal_plugin_ssh::transport::Operation<
+        '_,
+        infraternal_plugin_ssh::release_check::HostTrust,
+    > {
+        Box::pin(async { Ok(infraternal_plugin_ssh::release_check::HostTrust::Unsigned) })
+    }
     fn session(
         &self,
         _: infraternal_plugin_ssh::probe::Architecture,
@@ -708,6 +726,15 @@ struct WarmPayload {
     full: std::sync::atomic::AtomicUsize,
 }
 impl infraternal_plugin_ssh::install::PayloadSource for WarmPayload {
+    /// This stub's programs are fixtures with no release signature.
+    fn trust(
+        &self,
+    ) -> infraternal_plugin_ssh::transport::Operation<
+        '_,
+        infraternal_plugin_ssh::release_check::HostTrust,
+    > {
+        Box::pin(async { Ok(infraternal_plugin_ssh::release_check::HostTrust::Unsigned) })
+    }
     fn session(
         &self,
         _: infraternal_plugin_ssh::probe::Architecture,
