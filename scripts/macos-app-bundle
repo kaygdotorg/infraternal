@@ -36,8 +36,9 @@ console="$(mktemp -d "${TMPDIR:-/tmp}/infraternal-console.XXXXXX")"
 trap 'rm -rf -- "$console"' EXIT
 sdk="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
 env SDKROOT="$sdk" MACOSX_DEPLOYMENT_TARGET="$minimum" CARGO_TARGET_DIR="$target" \
-    cargo build --locked --release -p infraternal-client-ffi --features bindgen
-ffi="$target/release"
+    cargo build --manifest-path "$root/Cargo.toml" --locked --release \
+    --target aarch64-apple-darwin -p infraternal-client-ffi --features bindgen
+ffi="$target/aarch64-apple-darwin/release"
 "$ffi/client-uniffi-bindgen" generate --library "$ffi/libinfraternal_client_ffi.dylib" \
     --language swift --out-dir "$console"
 cp "$root/ios/Native/NativeTerminal.h" "$console/"

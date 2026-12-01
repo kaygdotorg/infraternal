@@ -83,9 +83,9 @@ if [[ ! -f "$client_dylib" || ! -f "$tunnel_dylib" ]]; then
 fi
 
 printf '==> generated Swift bindings\n'
-"$target_dir/aarch64-apple-darwin/release/client-uniffi-bindgen" \
+nix_run "$target_dir/aarch64-apple-darwin/release/client-uniffi-bindgen" \
     generate --library "$client_dylib" --language swift --out-dir "$out/generated/client"
-"$target_dir/aarch64-apple-darwin/release/tunnel-uniffi-bindgen" \
+nix_run "$target_dir/aarch64-apple-darwin/release/tunnel-uniffi-bindgen" \
     generate --library "$tunnel_dylib" --language swift --out-dir "$out/generated/tunnel"
 
 client_swift="$(find "$out/generated/client" -maxdepth 1 -name '*.swift' -print -quit)"
