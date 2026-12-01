@@ -2452,18 +2452,10 @@ async fn flap_burst_during_https_ping_does_not_replay_stale_pings() {
     use tokio_tungstenite::tungstenite::{Message, protocol::Role};
 
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let client_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
-        client_io,
-        Role::Client,
-        None,
-    )
-    .await;
-    let mut server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
-        server_io,
-        Role::Server,
-        None,
-    )
-    .await;
+    let client_ws =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+    let mut server_ws =
+        tokio_tungstenite::WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
     let probe = crate::remote_websocket::WebSocketProbe::default();
     let mut carrier = crate::remote_websocket::WebSocketCarrier::without_keepalive(client_ws)
         .with_probe(probe.clone());

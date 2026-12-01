@@ -578,9 +578,7 @@ static NETWORK_CHANGES: std::sync::Mutex<
 
 /// Install the shared [`infraternal_plugin_api::network_change::NetworkChanges`]
 /// bus that macOS power events publish onto (J1552 P2-5, #580).
-pub(crate) fn set_network_changes(
-    changes: infraternal_plugin_api::network_change::NetworkChanges,
-) {
+pub(crate) fn set_network_changes(changes: infraternal_plugin_api::network_change::NetworkChanges) {
     *NETWORK_CHANGES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(changes);

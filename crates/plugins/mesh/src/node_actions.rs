@@ -303,7 +303,9 @@ impl MeshNodePlugin {
     /// Return the attached host network-change bus, if one was provided
     /// (J1552 P2-5, #580).
     #[must_use]
-    pub fn network_changes(&self) -> Option<&infraternal_plugin_api::network_change::NetworkChanges> {
+    pub fn network_changes(
+        &self,
+    ) -> Option<&infraternal_plugin_api::network_change::NetworkChanges> {
         self.network_changes.as_ref()
     }
 
@@ -366,9 +368,7 @@ impl Default for MeshNodePlugin {
 /// bus for macOS power-event publication before restoring the Mac mesh node
 /// (J1552 P2-5, #580).
 #[cfg(target_os = "macos")]
-pub fn set_macos_network_changes(
-    changes: infraternal_plugin_api::network_change::NetworkChanges,
-) {
+pub fn set_macos_network_changes(changes: infraternal_plugin_api::network_change::NetworkChanges) {
     crate::macos_node::underlay::set_network_changes(changes);
 }
 /// A refusal reply the local CLI shows as a failed command with `message` (D303 error codes).

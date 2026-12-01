@@ -544,7 +544,11 @@ mod macos {
 
     /// Drain immediately available routing messages from the socket, stopping
     /// early if the coalescing deadline has already been reached.
-    fn drain(async_fd: &AsyncFd<OwnedFd>, buffer: &mut [u8], coalescer: &mut BurstCoalescer) -> bool {
+    fn drain(
+        async_fd: &AsyncFd<OwnedFd>,
+        buffer: &mut [u8],
+        coalescer: &mut BurstCoalescer,
+    ) -> bool {
         let raw = async_fd.get_ref().as_raw_fd();
         loop {
             match recv(raw, buffer, MsgFlags::MSG_DONTWAIT) {
