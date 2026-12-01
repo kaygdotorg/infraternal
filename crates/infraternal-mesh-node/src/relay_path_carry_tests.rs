@@ -447,10 +447,10 @@ async fn an_arrival_within_one_second_of_a_start_waits_then_starts() {
 /// so carrying again after a network change starts fresh handshakes there too (J1487-7).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tcp_relay_that_carries_again_starts_the_handshake() {
-    let mut authority = Authority::new();
+    let authority = Arc::new(Mutex::new(Authority::new()));
     let relay = Relay::start(
         "127.0.0.1:0".parse().unwrap(),
-        authority.issue(Purpose::Relay("relay.example.org")),
+        lock(&authority).issue(Purpose::Relay("relay.example.org")),
         Limits::default(),
         Arc::new(|_| true),
     )
@@ -467,7 +467,7 @@ async fn a_tcp_relay_that_carries_again_starts_the_handshake() {
         let (underlay_tx, underlay_rx) = watch::channel(true);
         underlay_txs.push(underlay_tx);
         let label = u8::try_from(index + 1).unwrap();
-        let creds = authority.issue(Purpose::Host(HostId([label; 16])));
+        let authority = authority.clone();
         let acceptor = acceptor.clone();
         let carrier = TcpFallback {
             open: Arc::new(move || {
@@ -479,10 +479,14 @@ async fn a_tcp_relay_that_carries_again_starts_the_handshake() {
                             .serve(server_half, Ipv4Addr::LOCALHOST.into())
                             .await;
                     });
-                    Ok(Box::new(client_half) as stream::Carrier)
+                    Ok(Box::new(client_half) as Box<dyn stream::Carrier>)
                 })
             }),
-            credentials: Arc::new(move || creds.clone().try_into()),
+            credentials: Arc::new(move || {
+                lock(&authority)
+                    .issue(Purpose::Host(HostId([label; 16])))
+                    .try_into()
+            }),
         };
         let paths = RelayPaths::start_stream(
             PairSecret::from_private(&secrets[index]).unwrap(),
