@@ -5409,6 +5409,16 @@ access (#341 B19).
        missed authenticated renewal deadline as loss of contact and
        closes sign-in routes. The public lease continues to run from the
        last accepted renewal. Recovery requires fresh approved policy.
+     - **Answer deadline (owner, 2026-12-01, #640).** In the first slice,
+       allow 3 s from sending a renewal request to accepting its
+       authenticated reply. The owner wants faster recovery in a later
+       slice. The J1469 WAN fixture through Traefik recorded zero misses
+       across 8,928 steady renewals at four deadlines. One valid reply
+       under 10% packet loss took 2.323 s. With the 3 s deadline, the
+       fixture detected every cut in 3.17–7.75 s and fit five retries
+       before lease expiry during the 37 s cuts. All 10 s and 20 s cuts
+       recovered within the lease.
+       [WAN measurements](research/publish-lease-wan/REPORT.md)
      - **Verification.** When the Publish slice is built, test renewal, loss
        detection, expiry, and recovery through Traefik. Include a 10 s
        packet drop and a drop that lasts beyond the lease. Check new
