@@ -516,7 +516,7 @@ SSH-installed service, a Mac install, or the root service `infraternal up`
 installed on Linux (#715). The `up` handler checks the committed install journal
 and the host id, and installs `infraternal-uninstall.service`: enabled at boot,
 restarted after every failure without a start limit, and run from a second link to
-the installed program. After the reply is written the journal records the removal.
+the installed program (a private copy where a link cannot cross filesystems). After the reply is written the journal records the removal.
 The unit then runs the journaled removal of `infraternal uninstall --system` until
 it completes, across reboots, and removes itself last. That removal keeps nothing,
 so `infraternal uninstall --system --keep` stops and removes the unit before it

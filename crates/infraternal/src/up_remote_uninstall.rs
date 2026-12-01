@@ -8,8 +8,8 @@
 //! the service manager would end the work with it. The server also drops its record when the
 //! host accepts, so nothing outside the host will ask again. The handler therefore installs
 //! a unit of its own, enabled for every boot and restarted after every failure without a
-//! limit, and runs it from a second link to the installed program, which outlives the
-//! removal of the installed one.
+//! limit, and runs it from a second link to the installed program, or from a copy where a
+//! link cannot cross filesystems. Either outlives the removal of the installed one.
 //!
 //! The order is what makes it safe. Nothing is removed until the reply is written; then the
 //! install journal records the removal, durably. From that record the unit runs the same
@@ -48,10 +48,15 @@ const UNIT: &str = "etc/systemd/system/infraternal-uninstall.service";
 const WANTS: &str = "etc/systemd/system/multi-user.target.wants/infraternal-uninstall.service";
 /// The folder of the removal's own program link, outside everything the removal deletes.
 const FOLDER: &str = "var/lib/infraternal-removal";
-/// The second link to the installed program that the unit runs.
+/// The unit's own link to, or copy of, the installed program.
 const PROGRAM: &str = "var/lib/infraternal-removal/infraternal";
+/// Where that program is prepared before it takes its name.
+const PENDING: &str = "var/lib/infraternal-removal/.infraternal.pending";
 /// How long one run waits for the removal to be recorded before it does nothing.
 const RECORD_WAIT: Duration = Duration::from_secs(60);
+
+/// Make a second name for the installed program.
+type Link = fn(&Path, &Path) -> io::Result<()>;
 
 /// Name the kernel objects the installation would leave, changing nothing.
 type Inspect = fn(&Path) -> io::Result<Vec<&'static str>>;
@@ -68,6 +73,8 @@ struct Removal {
     runtime: PathBuf,
     /// The kernel-object check of the build that created them.
     inspect: Inspect,
+    /// How the unit's program is linked; tests refuse it.
+    link: Link,
 }
 
 /// The handler for this process, when it is the service `up` installed.
@@ -86,15 +93,17 @@ pub(crate) fn handler() -> Option<Box<dyn AgentPlugin>> {
         systemctl: crate::trusted_program::trusted_program(&SYSTEMCTL_CANDIDATES, 0).ok()?,
         runtime: infraternal_agent::sessions::state_path(None).ok()?,
         inspect: infraternal_agent::plugins::KERNEL.inspect,
+        link: |installed, name| fs::hard_link(installed, name),
     }))
 }
 
-/// The unit's text. Its shell runs the removal while the program link exists, and otherwise
-/// only deletes the unit, which is what an interrupted final cleanup leaves to do.
+/// The unit's text. Its shell runs the removal while its program exists, and otherwise
+/// only deletes the unit, which is what an interrupted final cleanup leaves to do. As for
+/// the agent's unit, a copied program is labelled so that `SELinux` lets it run.
 /// `StartLimitIntervalSec=0` keeps the restarts coming however often the removal fails.
 fn unit_text(host: &str, systemctl: &Path) -> String {
     format!(
-        "[Unit]\nDescription=Finish removing infraternal\nStartLimitIntervalSec=0\n\n[Service]\nType=simple\nExecStart=/bin/sh -c 'test -x /{PROGRAM} && exec /{PROGRAM} {HELPER} {host}; rm -f /{WANTS} /{UNIT}; exec {} daemon-reload'\nRestart=on-failure\nRestartSec=15\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=Finish removing infraternal\nStartLimitIntervalSec=0\n\n[Service]\nType=simple\nExecStartPre=-+/bin/sh -c \"[ ! -e /sys/fs/selinux/enforce ] || chcon -t bin_t /{PROGRAM}\"\nExecStart=/bin/sh -c 'test -x /{PROGRAM} && exec /{PROGRAM} {HELPER} {host}; rm -f /{WANTS} /{UNIT}; exec {} daemon-reload'\nRestart=on-failure\nRestartSec=15\n\n[Install]\nWantedBy=multi-user.target\n",
         systemctl.display()
     )
 }
@@ -113,15 +122,16 @@ fn sync_folder(path: &Path) -> io::Result<()> {
     fs::File::open(path)?.sync_all()
 }
 
-/// Remove the removal unit and its program link. Safe to repeat and when neither exists.
+/// Remove the removal unit and its program. Safe to repeat and when neither exists.
 ///
-/// The program link goes first: if this is cut off before the unit file is gone, the unit's
+/// The program goes first: if this is cut off before the unit file is gone, the unit's
 /// next run finds no program and deletes the file itself.
 pub(super) fn remove_unit(
     root: &Path,
     manager: impl Fn(&[&str]) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut changed = delete(&root.join(PROGRAM))?;
+    delete(&root.join(PENDING))?;
     match fs::remove_dir(root.join(FOLDER)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
@@ -146,8 +156,46 @@ pub(super) fn retire_unit(
     remove_unit(root, manager)
 }
 
+/// Put a private, executable and durable copy of the program `installed` at `name`.
+fn copy_program(installed: &Path, name: &Path) -> io::Result<()> {
+    let mut source = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(installed)?;
+    let mut copy = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(name)?;
+    io::copy(&mut source, &mut copy)?;
+    copy.set_permissions(fs::Permissions::from_mode(0o700))?;
+    copy.sync_all()
+}
+
 impl Removal {
-    /// Publish the program link and the enabled unit, replacing what an earlier request left,
+    /// Give the unit its own name for the installed program, which outlives the removal of
+    /// the installed one. A link cannot cross filesystems, as when `/var/lib/infraternal`
+    /// is a mount or a subvolume of its own; the unit then runs a copy. The new file takes
+    /// the old one's place in one step, so a request that fails here leaves the program of
+    /// a removal already under way.
+    fn place_program(&self) -> io::Result<()> {
+        let installed = self.root.join(SERVICE_BINARY.trim_start_matches('/'));
+        let pending = self.root.join(PENDING);
+        delete(&pending)?;
+        if let Err(error) = (self.link)(&installed, &pending) {
+            if error.kind() != io::ErrorKind::CrossesDevices {
+                return Err(error);
+            }
+            copy_program(&installed, &pending)?;
+        }
+        fs::rename(&pending, self.root.join(PROGRAM))?;
+        // Renaming one name of a file onto another name of it keeps both.
+        delete(&pending)?;
+        Ok(())
+    }
+
+    /// Publish the unit's program and the enabled unit, replacing what an earlier request left,
     /// and start the unit.
     fn install_unit(&self, host: &str) -> io::Result<()> {
         let folder = self.root.join(FOLDER);
@@ -159,12 +207,7 @@ impl Removal {
         if !metadata.is_dir() || metadata.uid() != self.owner || metadata.mode() & 0o022 != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let program = self.root.join(PROGRAM);
-        delete(&program)?;
-        fs::hard_link(
-            self.root.join(SERVICE_BINARY.trim_start_matches('/')),
-            &program,
-        )?;
+        self.place_program()?;
         sync_folder(&folder)?;
 
         let unit = self.root.join(UNIT);
@@ -416,6 +459,7 @@ mod tests {
                 systemctl,
                 runtime: self.root.join("runtime"),
                 inspect: |_| Ok(vec!["infraternal0"]),
+                link: |installed, name| fs::hard_link(installed, name),
             }
         }
 
@@ -662,6 +706,53 @@ mod tests {
             }
             let identity = "var/lib/infraternal/agent/identity.json";
             assert!(fixture.root.join(identity).is_file());
+        }
+    }
+
+    /// Where a link cannot cross filesystems the unit runs a private copy of the program.
+    /// Any other link failure is not accepted.
+    #[test]
+    fn the_removal_unit_copies_the_program_across_filesystems() {
+        let fixture = Installed::new();
+        let request = Installed::request(fixture.host, false);
+        let mut handler = fixture.handler(true);
+        handler.link = |_, _| Err(io::ErrorKind::PermissionDenied.into());
+        let refused = handler.call_with_reply(UNINSTALL.id, &request).unwrap();
+        assert_eq!(
+            refused.json,
+            br#"{"state":"failed","cleanup":"not-started"}"#
+        );
+        assert!(fixture.root.join(FOLDER).symlink_metadata().is_err());
+        handler.link = |_, _| Err(io::Error::from_raw_os_error(nix::libc::EXDEV));
+        let accepted = handler.call_with_reply(UNINSTALL.id, &request).unwrap();
+        let installed = fixture.root.join("var/lib/infraternal/bin/infraternal");
+        let program = fixture.root.join(PROGRAM);
+        assert_eq!(fs::read(&program).unwrap(), fs::read(&installed).unwrap());
+        let copy = fs::metadata(&program).unwrap();
+        assert_ne!(copy.ino(), fs::metadata(&installed).unwrap().ino());
+        assert_eq!(copy.mode() & 0o7777, 0o700);
+        assert!(fixture.root.join(PENDING).symlink_metadata().is_err());
+        (accepted.after_write.unwrap())();
+        let (result, ran) = fixture.run(false);
+        result.unwrap();
+        assert!(ran);
+        fixture.assert_gone();
+    }
+
+    /// A repeat that finds no installed program leaves the unit its own, so a removal
+    /// under way can still finish.
+    #[test]
+    fn a_repeat_without_the_installed_program_keeps_the_units_own() {
+        let fixture = Installed::new();
+        fixture.accept();
+        fs::remove_file(fixture.root.join("var/lib/infraternal/bin/infraternal")).unwrap();
+        let reply = fixture
+            .handler(true)
+            .call_with_reply(UNINSTALL.id, &Installed::request(fixture.host, false))
+            .unwrap();
+        assert_eq!(reply.json, br#"{"state":"failed","cleanup":"not-started"}"#);
+        for kept in [UNIT, WANTS, PROGRAM] {
+            assert!(fixture.root.join(kept).symlink_metadata().is_ok(), "{kept}");
         }
     }
 
