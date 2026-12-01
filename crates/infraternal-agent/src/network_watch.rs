@@ -359,6 +359,9 @@ mod linux {
     /// Spawn the Linux netlink watcher task on the current Tokio runtime.
     pub(super) fn spawn(bus: NetworkChanges) -> Option<JoinHandle<()>> {
         let fd = open_socket().ok()?;
+        // `infraternal-agent` denies `unsafe_code`; `OwnedFd` keeps the descriptor
+        // open until `AsyncFd` deregisters and drops it.
+        #[allow(deprecated)]
         let async_fd = AsyncFd::new(fd).ok()?;
         Some(tokio::spawn(async move {
             let mut state = linux_filter::WatchState::default();
@@ -481,6 +484,9 @@ mod macos {
     /// Spawn the macOS `PF_ROUTE` watcher task on the current Tokio runtime.
     pub(super) fn spawn(bus: NetworkChanges) -> Option<JoinHandle<()>> {
         let fd = open_route_socket().ok()?;
+        // `infraternal-agent` denies `unsafe_code`; `OwnedFd` keeps the descriptor
+        // open until `AsyncFd` deregisters and drops it.
+        #[allow(deprecated)]
         let async_fd = AsyncFd::new(fd).ok()?;
         Some(tokio::spawn(async move {
             let mut coalescer = BurstCoalescer::default();
