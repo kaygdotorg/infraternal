@@ -51,6 +51,50 @@ a sentence or a table. Color does not replace the state word or the state mark.
 | Addresses | Teal `#21846c` | `36` / `96` | IP addresses and endpoints |
 | Paths | Amber `#a9652a` | `33` / `93` | files, directories, and sockets |
 
+Web CLI mockups use the same approved truecolor accents in both themes. This
+palette meets the contrast target on both black and white backgrounds. Copy
+these custom properties into the mock output container; set its foreground
+and background separately.
+
+| Role | CSS property | Light mock | Dark mock |
+| --- | --- | --- | --- |
+| Running, ready, connected | `--cli-running` | `#22882a` | `#22882a` |
+| Stopped, idle, unknown | `--cli-stopped` | `#23828a` | `#23828a` |
+| Waiting or needs attention | `--cli-waiting` | `#897422` | `#897422` |
+| Failed or refused | `--cli-failed` | `#da3636` | `#da3636` |
+| Names | `--cli-name` | `#3475cf` | `#3475cf` |
+| Sizes | `--cli-size` | `#b538de` | `#b538de` |
+| Addresses | `--cli-address` | `#21846c` | `#21846c` |
+| Paths | `--cli-path` | `#a9652a` | `#a9652a` |
+
+```css
+.cli-preview[data-theme="light"] {
+  --cli-running: #22882a;
+  --cli-stopped: #23828a;
+  --cli-waiting: #897422;
+  --cli-failed: #da3636;
+  --cli-name: #3475cf;
+  --cli-size: #b538de;
+  --cli-address: #21846c;
+  --cli-path: #a9652a;
+}
+
+.cli-preview[data-theme="dark"] {
+  --cli-running: #22882a;
+  --cli-stopped: #23828a;
+  --cli-waiting: #897422;
+  --cli-failed: #da3636;
+  --cli-name: #3475cf;
+  --cli-size: #b538de;
+  --cli-address: #21846c;
+  --cli-path: #a9652a;
+}
+```
+
+For example, render a state with `color: var(--cli-running)`. Use no color in
+plain-output examples. The terminal still selects its approved ANSI 16-color
+role when truecolor is unavailable.
+
 Use the balanced truecolor palette when `COLORTERM` is `truecolor` or `24bit`.
 Each listed color meets the WCAG 2.2 AA contrast minimum of 4.5:1 against black
 and white. Tests check every truecolor role against both backgrounds. Use the
