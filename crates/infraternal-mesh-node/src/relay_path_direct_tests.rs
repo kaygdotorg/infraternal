@@ -670,7 +670,7 @@ async fn direct_move_error_leaves_direct_and_settles_back_to_relay() {
             };
             let on_relay = read(&shim.active).is_some();
             let backed_off = lock(&shim.state).direct.as_ref().is_some_and(|direct| {
-                !direct.on() && direct.is_backed_off(end.other, end.paths.shared.now())
+                !direct.on_direct() && direct.is_backed_off(end.other, end.paths.shared.now())
             });
             on_relay && backed_off
         })

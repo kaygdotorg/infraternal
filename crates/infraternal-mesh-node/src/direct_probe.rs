@@ -640,13 +640,14 @@ mod tests {
             node.probes.ping(to).await.expect("ping");
         }
         let (len, oldest_kept) = {
-            let state = node
+            let in_flight = node
                 .probes
-                .state
+                .inner
+                .in_flight
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let oldest = *state.in_flight.keys().next().expect("non-empty in_flight");
-            (state.in_flight.len(), oldest)
+            let oldest = *in_flight.keys().next().expect("non-empty in_flight");
+            (in_flight.len(), oldest)
         };
         assert_eq!(len, super::MAX_OUTSTANDING);
         // The oldest `extra` tokens were evicted: answering one does not match.
