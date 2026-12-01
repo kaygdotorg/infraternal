@@ -366,7 +366,7 @@ async fn low_disk_space_prunes_older_releases_before_failing() {
         }
     }
     let settings: Settings = Arc::new(|| Box::pin(async { Ok((true, "edge".to_owned())) }));
-    let updater = Updater::new(
+    let checker = Updater::new(
         &scratch.0,
         "https://infraternal.com".to_owned(),
         "edge-20261106T000000Z".to_owned(),
@@ -376,7 +376,7 @@ async fn low_disk_space_prunes_older_releases_before_failing() {
     )
     .with_limits(u64::MAX, MAX_IMAGE);
 
-    let err = updater.ensure_free_space().await.unwrap_err();
+    let err = checker.ensure_free_space().await.unwrap_err();
     assert_eq!(
         err,
         Stop::Fault("there is not enough free disk space to stage the update")
