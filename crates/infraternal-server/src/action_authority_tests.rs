@@ -147,6 +147,8 @@ async fn only_the_local_operator_passes_without_a_grant_or_a_tap() {
         let admitted = admit(&local(&pool, me), action).await.unwrap();
         assert_eq!(admitted.person(), Some("owner"));
         assert_eq!(admitted.surface(), Surface::Local);
+        // Finished, so that no abandoned read is written behind the refusal checked below.
+        admitted.finish(Ok(())).await;
     }
     let other = if me == 0 { 1000 } else { me + 1 };
     assert_eq!(
@@ -483,4 +485,44 @@ impl infraternal_plugin_api::SocketHost for Host {
     ) -> Operation<'a, Result<Arc<dyn Admission>, Refusal>> {
         Box::pin(self.0.admit(call))
     }
+}
+
+/// A read that its caller cancels, or that ends with its connection, never reaches `finish`. It is
+/// still on record, once; a finished read is not counted again when it is dropped.
+#[tokio::test]
+async fn an_abandoned_read_is_still_on_record() {
+    let (pool, _) = fixture().await;
+    let gate = session(&pool, "owner", "gone", 0).await;
+    let done = admit(&gate, READ).await.unwrap();
+    done.finish(Ok(())).await;
+    drop(done);
+    drop(admit(&gate, READ).await.unwrap());
+    let counted = || async {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT state,result,SUM(calls) FROM action_audit GROUP BY state,result ORDER BY state",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        rows
+    };
+    let rows = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let rows = counted().await;
+            if rows.len() == 2 {
+                break rows;
+            }
+            // sleep: the entry is written by a task of its own; the timeout bounds this poll.
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the abandoned read is recorded");
+    assert_eq!(
+        rows,
+        [
+            ("complete".to_owned(), String::new(), 1),
+            ("failed".to_owned(), "abandoned".to_owned(), 1),
+        ]
+    );
 }

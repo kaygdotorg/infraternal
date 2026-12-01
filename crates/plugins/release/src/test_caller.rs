@@ -4,7 +4,7 @@ use infraternal_plugin_api::{
     Operation, SocketHost,
     authority::{ActionCall, Admission, Grant, Refusal, Surface},
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// A caller that passes every check, like the local operator.
 pub(crate) struct Operator;
@@ -62,5 +62,54 @@ impl SocketHost for Operator {
         _: &'a ActionCall<'_>,
     ) -> Operation<'a, Result<Arc<dyn Admission>, Refusal>> {
         Box::pin(async { Ok(Arc::new(Allowed) as Arc<dyn Admission>) })
+    }
+}
+
+/// A signed-in owner's socket that notes every action the authority check is asked about, and
+/// refuses the ones named in `refuse`. It admits nothing a test did not ask it to record.
+#[derive(Default)]
+pub(crate) struct Recorder {
+    /// The actions this host refuses.
+    pub(crate) refuse: Vec<&'static str>,
+    /// The id of every action the check was asked to admit, in order.
+    pub(crate) asked: Mutex<Vec<&'static str>>,
+}
+
+impl SocketHost for Recorder {
+    fn user_id(&self) -> &'static str {
+        "owner"
+    }
+    fn token_hash(&self) -> &'static str {
+        "fixture-session-hash"
+    }
+    fn authorized<'a>(
+        &'a self,
+        operation: Operation<'a, Result<(), ()>>,
+    ) -> Operation<'a, Result<(), ()>> {
+        operation
+    }
+    fn fresh(&self, _: i64) -> Operation<'_, bool> {
+        Box::pin(async { false })
+    }
+    fn live(&self) -> Operation<'_, bool> {
+        Box::pin(async { true })
+    }
+    fn may_configure(&self) -> Operation<'_, bool> {
+        Box::pin(async { true })
+    }
+    fn admit<'a>(
+        &'a self,
+        call: &'a ActionCall<'_>,
+    ) -> Operation<'a, Result<Arc<dyn Admission>, Refusal>> {
+        Box::pin(async move {
+            self.asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(call.action.id);
+            if self.refuse.contains(&call.action.id) {
+                return Err(Refusal::NotPermitted);
+            }
+            Ok(Arc::new(Allowed) as Arc<dyn Admission>)
+        })
     }
 }

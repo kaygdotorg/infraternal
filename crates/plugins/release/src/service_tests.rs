@@ -1,7 +1,7 @@
 //! Real SQLite tests ensure stable defaults, explicit edge opt-in and commit-time authority [226].
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
-use crate::test_caller::Operator;
+use crate::test_caller::{Operator, Recorder};
 use std::sync::atomic::{AtomicUsize, Ordering};
 struct Lookup(AtomicUsize);
 impl ReleaseLookup for Lookup {
@@ -65,7 +65,7 @@ async fn the_release_worker_can_serve_status_and_cancel_a_pending_mac_lookup() {
         std::sync::atomic::AtomicU64::new(0)
     }));
     let worker = tokio::spawn(plugin.run(
-        Arc::new(Host),
+        Arc::new(Recorder::default()),
         requests,
         ReplySender::new(replies, "release", 1),
         registry,
@@ -145,7 +145,7 @@ async fn changing_channel_invalidates_the_mac_lookup() {
     let lookup = Arc::new(HeldMacLookup::default());
     let service = ReleaseService::new(service.pool, lookup.clone());
     let (result, ()) = tokio::join!(
-        service.call(LATEST.id, br#"{"platform":"macos"}"#, None),
+        service.call(LATEST.id, br#"{"platform":"macos"}"#, Some(&Operator)),
         async {
             lookup.entered.notified().await;
             service
@@ -245,7 +245,7 @@ async fn latest_mac_lookup_does_not_accept_the_ordinary_latest_answer() {
     let (service, lookup) = fixture().await;
     assert_eq!(
         service
-            .call(LATEST.id, br#"{"platform":"macos"}"#, None)
+            .call(LATEST.id, br#"{"platform":"macos"}"#, Some(&Operator))
             .await,
         Err("Mac release checks are unavailable")
     );
@@ -501,4 +501,123 @@ impl crate::latest::ReleaseEngine for NoEngine {
     fn verify_version(&self, _: &std::fs::File, _: &[u8], _: &[u8]) -> Result<(), &'static str> {
         Err("unused")
     }
+}
+
+/// The Mac check goes through the authority check (D318, #685, #686): the caller is asked about
+/// before any lookup starts, a refused caller starts none, and a call without a caller is refused.
+#[tokio::test]
+async fn the_mac_check_is_admitted_by_the_authority_check_before_it_starts() {
+    let (service, lookup) = fixture().await;
+    // Under the older owner test this caller would pass; only the authority check refuses it.
+    sqlx::query("INSERT INTO users VALUES('owner',1)")
+        .execute(&service.pool)
+        .await
+        .unwrap();
+    let refusing = Recorder {
+        refuse: vec![LATEST.id],
+        ..Recorder::default()
+    };
+    for input in [br#"{"platform":"macos"}"#.as_slice(), b"{}"] {
+        assert_eq!(
+            service.call(LATEST.id, input, Some(&refusing)).await,
+            Err("not permitted")
+        );
+    }
+    assert_eq!(*refusing.asked.lock().unwrap(), [LATEST.id, LATEST.id]);
+    assert_eq!(
+        service
+            .call(LATEST.id, br#"{"platform":"macos"}"#, None)
+            .await,
+        Err("not permitted")
+    );
+    assert_eq!(lookup.0.load(Ordering::Relaxed), 0);
+
+    let admitting = Recorder::default();
+    service
+        .call(LATEST.id, b"{}", Some(&admitting))
+        .await
+        .unwrap();
+    assert_eq!(*admitting.asked.lock().unwrap(), [LATEST.id]);
+    assert_eq!(lookup.0.load(Ordering::Relaxed), 1);
+}
+
+/// Cancelling a Mac check is admitted too: a refused cancel ends nothing, and the check it named
+/// still answers.
+#[tokio::test]
+async fn a_refused_cancel_leaves_the_mac_check_running() {
+    use infraternal_plugin_api::{Plugin, ReplySender};
+    use infraternal_protocol::{Frame, decode_muxed_frame, encode_muxed_frame_into};
+    use std::time::Duration;
+    let (service, _) = fixture().await;
+    let lookup = Arc::new(HeldMacLookup::default());
+    let plugin = crate::ReleasePlugin(ReleaseService::new(service.pool, lookup.clone()));
+    let host = Arc::new(Recorder {
+        refuse: vec![crate::descriptor::LATEST_CANCEL.id],
+        ..Recorder::default()
+    });
+    let (input, requests) = tokio::sync::mpsc::channel(4);
+    let (replies, mut output) = tokio::sync::mpsc::channel(4);
+    let registry = Arc::new(std::array::from_fn(|_| {
+        std::sync::atomic::AtomicU64::new(0)
+    }));
+    let worker = tokio::spawn(plugin.run(
+        host.clone(),
+        requests,
+        ReplySender::new(replies, "release", 1),
+        registry,
+    ));
+    let call = |call_id, action_id, input_json| {
+        let mut wire = Vec::new();
+        encode_muxed_frame_into(
+            0,
+            &Frame::Call {
+                call_id,
+                action_id,
+                input_json,
+            },
+            &mut wire,
+        )
+        .unwrap();
+        wire.into()
+    };
+    let request = br#"{"platform":"macos","request":"124c343d-e54e-43cb-be54-d02f84b7f294"}"#;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        input.send(call(1, LATEST.id, request)).await.unwrap();
+        lookup.entered.notified().await;
+        input
+            .send(call(
+                2,
+                crate::descriptor::LATEST_CANCEL.id,
+                br#"{"request":"124c343d-e54e-43cb-be54-d02f84b7f294"}"#,
+            ))
+            .await
+            .unwrap();
+        let reply = output.recv().await.unwrap();
+        assert!(matches!(
+            decode_muxed_frame(&reply.wire).unwrap().frame,
+            Frame::Result {
+                call_id: 2,
+                ok: false,
+                ..
+            }
+        ));
+        lookup.finish.notify_one();
+        let reply = output.recv().await.unwrap();
+        assert!(matches!(
+            decode_muxed_frame(&reply.wire).unwrap().frame,
+            Frame::Result {
+                call_id: 1,
+                ok: true,
+                ..
+            }
+        ));
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *host.asked.lock().unwrap(),
+        [LATEST.id, crate::descriptor::LATEST_CANCEL.id]
+    );
+    drop(input);
+    worker.await.unwrap();
 }

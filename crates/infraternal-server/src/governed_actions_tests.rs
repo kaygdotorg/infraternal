@@ -1242,3 +1242,49 @@ async fn authority_that_ends_during_slow_work_changes_nothing() {
         ]
     );
 }
+
+/// The Mac release check and its cancel (#685) pass the same check as every governed action: the
+/// owner's browser needs no tap for them, anyone else is refused, and each call is on record.
+#[tokio::test]
+async fn the_mac_release_check_passes_the_one_authority_check() {
+    let server = server().await;
+    let macos = json!({"platform": "macos"});
+    let cancel = json!({"request": "124c343d-e54e-43cb-be54-d02f84b7f294"});
+    // The owner's tap is an hour old: a read does not need the admin window.
+    let owner = server.session("owner", 3600).await;
+    let member = server.session("member", 0).await;
+    let (_, answer) = server.web(&owner, "release.latest", macos.clone()).await;
+    assert_ne!(answer["error"], "not permitted", "{answer}");
+    let (ok, answer) = server
+        .web(&owner, "release.latest.cancel", cancel.clone())
+        .await;
+    assert!(ok, "{answer}");
+    for (action, input) in [("release.latest", macos), ("release.latest.cancel", cancel)] {
+        let (ok, answer) = server.web(&member, action, input).await;
+        assert!(!ok, "{action} {answer}");
+        assert_eq!(answer["error"], "not permitted", "{action}");
+    }
+    let rows: Vec<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT surface,COALESCE(person_id,''),action_id,state='denied' FROM action_audit WHERE action_id LIKE 'release.latest%' ORDER BY action_id,person_id",
+    )
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    let row = |person: &str, action: &str, denied: bool| {
+        (
+            "web".to_owned(),
+            person.to_owned(),
+            action.to_owned(),
+            denied,
+        )
+    };
+    assert_eq!(
+        rows,
+        [
+            row("member", "release.latest", true),
+            row("owner", "release.latest", false),
+            row("member", "release.latest.cancel", true),
+            row("owner", "release.latest.cancel", false),
+        ]
+    );
+}

@@ -21,7 +21,8 @@
 //! **Audit.** Every attempt leaves one entry in `action_audit`: the surface, the actor, the
 //! person, the action, the resolved target and the outcome. A change has its own row. Reads and
 //! refusals are counted per caller, action, outcome and minute, so repeating them cannot grow the
-//! table at the caller's request rate. Entries live [`AUDIT_RETENTION_SECONDS`]. Each outcome is
+//! table at the caller's request rate. A read that its caller cancels, or that ends with its
+//! connection, is counted as failed, `abandoned`. Entries live [`AUDIT_RETENTION_SECONDS`]. Each outcome is
 //! also logged, because rolling an update back restores the database copy taken before it (D295)
 //! and with it the audit as it was then.
 
@@ -36,7 +37,7 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 use std::{
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
 };
@@ -155,6 +156,7 @@ impl Gate {
                     unrecorded: true,
                     target: Mutex::new(call.target.clone()),
                     refused: Mutex::new(None),
+                    finished: AtomicBool::new(false),
                 }))
             }
             verdict => verdict,
@@ -201,6 +203,7 @@ impl Gate {
                     unrecorded: false,
                     target: Mutex::new(call.target.clone()),
                     refused: Mutex::new(None),
+                    finished: AtomicBool::new(false),
                 }))
             }
             Err(refusal) => {
@@ -320,6 +323,27 @@ impl Gate {
             .map(|_| ())
     }
 
+    /// Count one abandoned read, in a transaction of its own.
+    async fn count_abandoned(
+        &self,
+        action: &ActionDef,
+        person: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        let Ok(now) = now() else { return Ok(()) };
+        let mut tx = begin_immediate(&self.pool).await?;
+        self.count(
+            &mut tx,
+            action,
+            person,
+            target,
+            ("failed", "abandoned"),
+            now,
+        )
+        .await?;
+        tx.commit().await
+    }
+
     /// Log one outcome. The line survives a database restore; it names no secret and no input.
     fn log(&self, action: &ActionDef, state: &str, result: &str) {
         tracing::info!(
@@ -349,6 +373,43 @@ struct Admitted {
     target: Mutex<Option<String>>,
     /// Set when a later check refused, so the entry says denied rather than failed.
     refused: Mutex<Option<Refusal>>,
+    /// Set once [`Admission::finish`] has taken over the entry.
+    finished: AtomicBool,
+}
+
+impl Drop for Admitted {
+    /// A read has no row until it ends. One that was cancelled, or lost its connection, never
+    /// reaches [`Admission::finish`], so it is counted here. A change already has its open row,
+    /// which retention closes as `unfinished`.
+    fn drop(&mut self) {
+        if *self.finished.get_mut() || self.pending.is_some() || self.unrecorded {
+            return;
+        }
+        // Without a runtime the process is ending and there is nothing left to write with.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (gate, action) = (self.gate.clone(), self.action);
+        let person = self.person.take();
+        let target = self
+            .target
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        gate.log(&action, "failed", "abandoned");
+        runtime.spawn(async move {
+            if gate
+                .count_abandoned(&action, person.as_deref(), target.as_deref())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    action = action.id,
+                    "an action's audit entry could not be completed"
+                );
+            }
+        });
+    }
 }
 
 impl Admitted {
@@ -451,6 +512,7 @@ impl Admission for Admitted {
 
     fn finish(&self, outcome: Result<(), &'static str>) -> Operation<'_, ()> {
         Box::pin(async move {
+            self.finished.store(true, Ordering::Release);
             let refused = *self
                 .refused
                 .lock()

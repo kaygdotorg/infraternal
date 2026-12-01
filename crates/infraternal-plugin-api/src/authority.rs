@@ -237,7 +237,8 @@ pub trait Admission: Send + Sync {
 ///
 /// The host admits the call or nothing runs. `run` does the work with the admission. A read's
 /// answer is released only if the caller still passes the check afterwards. The outcome is recorded
-/// once. A cancelled call leaves its entry open, and retention later closes it as expired.
+/// once. A cancelled call never reaches [`Admission::finish`]; the host records it when the
+/// admission is dropped, or closes its open entry later.
 ///
 /// # Errors
 /// The refusal, or the handler's own error.

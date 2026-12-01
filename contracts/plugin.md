@@ -247,7 +247,11 @@ to re-enable compiled features.
 The server's update actions (`release.update.status`, `check`, `apply`,
 `rollback`, `cancel`, `history`, `settings`) and the publish node assignment
 (`mesh.publish.assignment.list`, `mark`, `unmark`) have one handler each and
-run only through one authority check (D318, D333, D400, D410).
+run only through one authority check (D318, D333, D400, D410). So do the
+signed-in browser's `release.latest` and `release.latest.cancel`, the Mac
+release check (#685): owner only, a read with no tap, one check at a time per
+connection, and no API scope. The `server release latest` command reads the
+private database itself and asks for no Mac check.
 
 **Declaration.** The `ActionDef` names the id, input schema, target, effect,
 permission and `api_scope` (`settings:read`/`settings:write`,
@@ -285,8 +289,9 @@ and 404 as for every key action.
 **Audit.** Each attempt leaves one `action_audit` entry: surface, actor kind
 and one-way id, person, action, resolved target, state (`pending`,
 `complete`, `denied`, `failed`) and a fixed result. A change has its own row.
-Reads and refusals are counted per caller, action, outcome and minute. Rows
-live 90 days; only counted reads also have a row cap. Calls refused before
+Reads and refusals are counted per caller, action, outcome and minute; a
+read that was cancelled or lost its connection counts as `failed`,
+`abandoned`. Rows live 90 days; only counted reads also have a row cap. Calls refused before
 the check (an unknown key, a key over its rate limit, a feature switched off)
 are recorded as before, not here.
 

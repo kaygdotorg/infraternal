@@ -1,8 +1,8 @@
 //! Persists release opt-in atomically and delegates bounded verified lookups without polling [198,226].
 use crate::applier::{Unavailable, UpdateApplier};
 use crate::descriptor::{
-    CHANNEL_GET, CHANNEL_SET, EDGE_WARNING, LATEST, UPDATE_ACTIONS, UPDATE_APPLY, UPDATE_CANCEL,
-    UPDATE_CHECK, UPDATE_HISTORY, UPDATE_ROLLBACK, UPDATE_SETTINGS, UPDATE_STATUS,
+    CHANNEL_GET, CHANNEL_SET, EDGE_WARNING, LATEST, LATEST_CANCEL, UPDATE_ACTIONS, UPDATE_APPLY,
+    UPDATE_CANCEL, UPDATE_CHECK, UPDATE_HISTORY, UPDATE_ROLLBACK, UPDATE_SETTINGS, UPDATE_STATUS,
 };
 use crate::update::{Admission, Outcome, Updater};
 use infraternal_plugin_api::{
@@ -65,6 +65,42 @@ enum LatestPlatform {
     Macos,
 }
 
+/// The cancellation identifier must match the check that owns it on this connection.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelMacCheck {
+    /// The identifier sent with the in-flight call.
+    request: uuid::Uuid,
+}
+
+/// `release.latest.cancel`: the caller is admitted by the authority check as the owner, like the
+/// check it ends (D318). Only then `stop` gets the request identifier, and ends that check if it
+/// belongs to the caller's connection.
+///
+/// # Errors
+/// The check's refusal, or invalid input.
+pub(crate) async fn cancel_latest(
+    input: &[u8],
+    host: &dyn SocketHost,
+    stop: impl FnOnce(uuid::Uuid) + Send,
+) -> Result<Value, &'static str> {
+    authority::dispatch(
+        host,
+        ActionCall {
+            action: LATEST_CANCEL,
+            target: None,
+            grant: &Owner,
+        },
+        |_| async move {
+            let CancelMacCheck { request } =
+                serde_json::from_slice(input).map_err(|_| "invalid input")?;
+            stop(request);
+            Ok(json!({}))
+        },
+    )
+    .await
+}
+
 /// Recognize a Mac request without repeating the release input grammar in the worker.
 pub(crate) fn mac_request(input: &[u8]) -> Option<LatestInput> {
     let parsed: LatestInput = serde_json::from_slice(input).ok()?;
@@ -96,8 +132,9 @@ pub fn settings_reader(pool: SqlitePool) -> crate::update::Settings {
         Box::pin(async move { settings(&pool).await })
     })
 }
-/// One stateless service serves every adapter. The `release.update.*` actions run only through
-/// the authority check ([`ReleaseService::call`] with a host that admits them).
+/// One stateless service serves every adapter. The `release.update.*` actions and the Mac
+/// release check run only through the authority check ([`ReleaseService::call`] with a host that
+/// admits them).
 #[derive(Clone)]
 pub struct ReleaseService {
     pool: SqlitePool,
@@ -174,11 +211,12 @@ impl ReleaseService {
     }
     /// Run one release action.
     ///
-    /// The seven update actions ([`UPDATE_ACTIONS`]) go through the single authority check
-    /// (D318): `host` must admit the call, so a call without a host reaches none of them. The
-    /// channel actions and `release.latest` keep their own rule: without a host they are the
-    /// local `server channel` command on the private database, and a host must be the owner, with
-    /// a fresh session rechecked at commit for a change.
+    /// The seven update actions ([`UPDATE_ACTIONS`]) and `release.latest` with a host go through
+    /// the single authority check (D318): `host` must admit the call, so a call without a host
+    /// reaches no update action and no Mac check. The channel actions and the plain
+    /// `release.latest` keep their own rule without a host: they are the local `server release`
+    /// and `server channel` commands on the private database. A host that changes the channel
+    /// must be the owner, with a fresh session rechecked at commit.
     /// # Errors
     /// Refuses disabled features, invalid input, unconfirmed edge, revoked authority and unverified releases.
     pub async fn call(
@@ -192,6 +230,9 @@ impl ReleaseService {
         }
         if let Some(definition) = UPDATE_ACTIONS.iter().find(|update| update.id == action) {
             return self.update(*definition, input, host).await;
+        }
+        if action == LATEST.id {
+            return self.latest_for(input, host).await;
         }
         if let Some(host) = host {
             let owner: bool =
@@ -258,9 +299,6 @@ impl ReleaseService {
             tx.commit().await.map_err(|_| "release unavailable")?;
             return Ok(json!({"channel":setting.channel}));
         }
-        if action == LATEST.id {
-            return self.latest(input).await;
-        }
         parse_empty(input).map_err(|_| "invalid input")?;
         let (enabled, channel) = settings(&self.pool).await?;
         if !enabled {
@@ -271,6 +309,34 @@ impl ReleaseService {
         } else {
             Err("invalid input")
         }
+    }
+
+    /// `release.latest` for its caller: the newest verified release, or whether a Mac can install
+    /// from the channel (#685). A caller with a host is admitted by the authority check as the
+    /// owner and checked again before the answer is released (D318); it reads, so it needs no
+    /// tap. A call without a host is the local `server release latest` command, which asks for
+    /// no Mac check.
+    async fn latest_for(
+        &self,
+        input: &[u8],
+        host: Option<&dyn SocketHost>,
+    ) -> Result<Value, &'static str> {
+        let Some(host) = host else {
+            if mac_request(input).is_some() {
+                return Err("not permitted");
+            }
+            return self.latest(input).await;
+        };
+        authority::dispatch(
+            host,
+            ActionCall {
+                action: LATEST,
+                target: None,
+                grant: &Owner,
+            },
+            |_| self.latest(input),
+        )
+        .await
     }
 
     /// Resolve the channel inside the same call that checks its metadata.
