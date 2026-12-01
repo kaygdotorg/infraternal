@@ -4,13 +4,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use infraternal_plugin_secrets::test_support::save_kdbx_bytes;
 use infraternal_plugin_secrets::{
     auth::{TransferAction, TransferAuthority},
     envelope::{VaultId, VaultKey, verify_and_open_vault_envelope},
     kdbx::{
         ChangeKind, EditableField, KdbxError, add_login_entry, apply_field_edit,
         commit_kdbx_update, history_len, new_kdbx_database, open_kdbx_bytes, read_entry_field,
-        read_field_change_marker, restore_entry_version, save_kdbx_bytes, seal_kdbx_update,
+        read_field_change_marker, restore_entry_version, seal_kdbx_update,
     },
     store::{SecretsNodeStore, StorageError, WriteReceipt},
 };

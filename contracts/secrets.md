@@ -58,7 +58,7 @@ Every edit and restore keeps the replaced version in KDBX `<History>`. The first
 - "Oldest" means the oldest modification time. Every edit and restore stamps the current version with the editing client's UTC clock.
 - Two choices wait for the owner, each one constant in `kdbx.rs`: `MAX_EDITED_VALUE_BYTES` (largest value one edit or new item may store; none today) and `DROP_NEWEST_OLD_VERSIONS_WHEN_VAULT_IS_FULL` (today `false`: when current items and the protected versions do not fit, the save is refused). If it becomes `true`, protected versions go only when the file does not open without that, oldest first, freed files counted; the version at position 0 of an item edited since the last save stays (items are marked in memory by custom data `infraternal.unsaved`, which no sealed file carries).
 
-A client never replaces the stored copy with a file it cannot read back. Every writer, local or remote, seals through `seal_kdbx_update`: it trims history on a copy, opens the new bytes under the same limits a reader uses (16 MiB decompressed among them), and refuses the save if that fails. The storage node sees only ciphertext and cannot make this check.
+A client never replaces the stored copy with a file it cannot read back. Every writer, local or remote, seals through `seal_kdbx_update`: it trims history on a copy, opens the new bytes under the same limits a reader uses (16 MiB decompressed among them), and refuses the save if that fails. The storage node sees only ciphertext and cannot make this check. The crate exposes no other way to turn a database into an envelope: the unchecked serializer and sealer exist only behind its `test-support` feature.
 
 ## 4. Transfer authorisation (`TransferGrant`)
 

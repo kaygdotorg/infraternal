@@ -2588,6 +2588,7 @@ dependencies = [
  "bip39",
  "hkdf",
  "infraternal-plugin-api",
+ "infraternal-plugin-secrets",
  "keepass",
  "rand 0.10.4",
  "ring",

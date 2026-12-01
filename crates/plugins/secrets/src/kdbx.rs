@@ -323,9 +323,12 @@ pub fn new_kdbx_database() -> Database {
 
 /// Serializes `db` into encrypted KDBX 4.1 bytes protected by `vault_key`.
 ///
+/// The result is not checked against the reader limits; writers seal through
+/// [`seal_kdbx_update`].
+///
 /// # Errors
 /// Returns [`KdbxError::SaveFailed`] if KDBX serialization fails.
-pub fn save_kdbx_bytes(db: &Database, vault_key: &VaultKey) -> Result<Vec<u8>, KdbxError> {
+pub(crate) fn save_kdbx_bytes(db: &Database, vault_key: &VaultKey) -> Result<Vec<u8>, KdbxError> {
     let db_key = database_key_from_vault_key(vault_key);
     let mut out = Vec::new();
     db.save(&mut out, db_key)
