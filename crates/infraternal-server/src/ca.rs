@@ -316,6 +316,81 @@ impl CertificateAuthority {
         self.sign_server_leaf(name, Some(relay), key, start, end)
     }
 
+    /// Issue the coordinator's grant key certificate over `key`, valid from
+    /// `start` to `end` (D416, contracts/node-service.md §1): an Ed25519 leaf
+    /// whose one name is the grant key URI and whose one extended usage is
+    /// document signing, so no TLS verifier accepts it and no other
+    /// certificate this CA signs can be taken for it. The finished certificate
+    /// passes the node's own check before it is returned.
+    /// # Errors
+    /// Refuses an inverted or negative window, a window the issuer does not
+    /// cover, or a certificate a node would refuse.
+    #[cfg(feature = "remote")]
+    pub(crate) fn sign_grant_key(
+        &self,
+        key: &PKey<Private>,
+        start: i64,
+        end: i64,
+    ) -> Result<X509, CaError> {
+        use infraternal_plugin_remote::node_permission;
+        if start < 0 || end <= start {
+            return Err(CaError);
+        }
+        let start_time = Asn1Time::from_unix(start).map_err(|_| CaError)?;
+        let end_time = Asn1Time::from_unix(end).map_err(|_| CaError)?;
+        if self.0.issuer.not_before() > start_time || self.0.issuer.not_after() < end_time {
+            return Err(CaError);
+        }
+        let leaf = self
+            .build_grant_key(key, &start_time, &end_time)
+            .map_err(|_| CaError)?;
+        let at = u64::try_from(start).map_err(|_| CaError)?;
+        node_permission::verify_grant_key(&leaf, std::slice::from_ref(&self.0.issuer), at)
+            .map_err(|_| CaError)?;
+        Ok(leaf)
+    }
+
+    /// Build and sign the certificate described in [`Self::sign_grant_key`].
+    #[cfg(feature = "remote")]
+    fn build_grant_key(
+        &self,
+        key: &PKey<Private>,
+        start: &Asn1Time,
+        end: &Asn1Time,
+    ) -> Result<X509, openssl::error::ErrorStack> {
+        use infraternal_plugin_remote::node_permission::{GRANT_KEY_URI, GRANT_KEY_USAGE_OID};
+        let mut subject = X509NameBuilder::new()?;
+        subject.append_entry_by_text("CN", "infraternal grant key")?;
+        let mut builder = X509::builder()?;
+        builder.set_version(2)?;
+        // Positive, unpredictable serials fit RFC5280's twenty-octet ceiling.
+        let mut serial = rand::random::<[u8; 20]>();
+        serial[0] = (serial[0] & 0x7f) | 1;
+        let serial = BigNum::from_slice(&serial)?.to_asn1_integer()?;
+        builder.set_serial_number(&serial)?;
+        builder.set_subject_name(&subject.build())?;
+        builder.set_issuer_name(self.0.issuer.subject_name())?;
+        builder.set_pubkey(key)?;
+        builder.set_not_before(start)?;
+        builder.set_not_after(end)?;
+        builder.append_extension(BasicConstraints::new().critical().build()?)?;
+        builder.append_extension(KeyUsage::new().critical().digital_signature().build()?)?;
+        builder.append_extension(ExtendedKeyUsage::new().other(GRANT_KEY_USAGE_OID).build()?)?;
+        let names = SubjectAlternativeName::new()
+            .uri(GRANT_KEY_URI)
+            .build(&builder.x509v3_context(Some(&self.0.issuer), None))?;
+        builder.append_extension(names)?;
+        builder.sign(
+            &self.0.key,
+            if CA_KEY_ALGORITHM == CaAlgorithm::Ed25519 {
+                MessageDigest::null()
+            } else {
+                MessageDigest::sha256()
+            },
+        )?;
+        Ok(builder.build())
+    }
+
     /// Sign and verify a server-purpose leaf; `relay` adds the relay URI SAN.
     fn sign_server_leaf(
         &self,

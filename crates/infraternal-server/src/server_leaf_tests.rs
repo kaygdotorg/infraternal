@@ -222,7 +222,7 @@ fn start(
             source,
             directory: directory.to_owned(),
             name: "server.example.test".into(),
-            relay: None,
+            kind: Kind::LegB,
         },
         Some(current),
         move |identity| {
@@ -320,7 +320,7 @@ async fn a_leaf_that_cannot_be_stored_is_never_served() {
             source,
             directory: directory.0.clone(),
             name: "server.example.test".into(),
-            relay: None,
+            kind: Kind::LegB,
         },
         Some(retained.certificate),
         move |_| {
@@ -391,7 +391,7 @@ async fn a_first_relay_leaf_waits_for_the_unlock() {
             source: source.clone(),
             directory: directory.0.clone(),
             name: "server.example.test".into(),
-            relay: Some(id),
+            kind: Kind::Relay(id),
         },
         None,
         move |identity| {

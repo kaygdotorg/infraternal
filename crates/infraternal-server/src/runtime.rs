@@ -584,7 +584,7 @@ async fn remote_router(
                         source: administration.memory_source(),
                         directory,
                         name,
-                        relay: None,
+                        kind: crate::server_leaf::Kind::LegB,
                     })
             });
         let identity = remote
@@ -602,6 +602,13 @@ async fn remote_router(
         .await
         .map_err(ServerError::Listener)?;
         if let Some(rotation) = rotation {
+            // The grant key that signs node permissions rotates beside the leaf
+            // while the listeners live (D416).
+            listeners.keep_task(
+                hosts
+                    .grant_keys()
+                    .keep(rotation.clone(), remote.roots.clone()),
+            );
             listeners.rotate_server_leaf(rotation, identity.certificate);
         }
         // The server's node serves the relay role when asked to (D402 Q4); the task lives

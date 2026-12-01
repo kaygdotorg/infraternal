@@ -88,21 +88,22 @@ impl BootstrapRuntime {
         let mut started = RemoteListeners::start(
             self.config.address,
             &identity,
-            &[issuer],
+            std::slice::from_ref(&issuer),
             self.store.clone(),
             self.hosts.clone(),
         )
         .await
         .map_err(|_| CaError)?;
-        started.rotate_server_leaf(
-            crate::server_leaf::Rotation {
-                source: self.source.clone(),
-                directory,
-                name: self.config.name.clone(),
-                relay: None,
-            },
-            identity.certificate,
-        );
+        let rotation = crate::server_leaf::Rotation {
+            source: self.source.clone(),
+            directory,
+            name: self.config.name.clone(),
+            kind: crate::server_leaf::Kind::LegB,
+        };
+        // The grant key that signs node permissions rotates beside the leaf
+        // while the listeners live (D416).
+        started.keep_task(self.hosts.grant_keys().keep(rotation.clone(), vec![issuer]));
+        started.rotate_server_leaf(rotation, identity.certificate);
         *listeners = Some(started);
         Ok(())
     }

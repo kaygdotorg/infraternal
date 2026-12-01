@@ -151,6 +151,9 @@ pub mod remote_http;
 mod remote_inventory;
 #[cfg(feature = "remote")]
 pub use infraternal_plugin_remote::inventory::decode_list as decode_host_inventory;
+/// The grant key that signs node permissions (D416, #580).
+#[cfg(feature = "remote")]
+mod grant_key;
 /// Process-bound readiness for the local server relocation transaction.
 #[cfg(target_os = "linux")]
 pub mod move_health;

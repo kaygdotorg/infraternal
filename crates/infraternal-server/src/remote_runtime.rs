@@ -205,6 +205,8 @@ pub(crate) struct RemoteHosts(
     pub(crate) Arc<crate::remote_successor::Successors>,
     /// Short-lived per-host state that closes terminal admission during promotion.
     Arc<std::sync::Mutex<HashMap<Uuid, std::sync::Weak<TerminalAdmission>>>>,
+    /// The grant key that signs node permissions (D416).
+    crate::grant_key::GrantKeys,
 );
 
 /// Tracks one host's in-flight opens and whether a promotion has closed admission.
@@ -492,6 +494,10 @@ impl RemoteHosts {
             host.admission.clone(),
         )))
     }
+    /// The handle that signs node permissions; empty until a grant key is kept.
+    pub(crate) fn grant_keys(&self) -> &crate::grant_key::GrantKeys {
+        &self.9
+    }
     /// An empty registry whose enrollment signs with `source` (none: no CA yet).
     pub(crate) fn from_source(source: Option<Arc<dyn crate::ca::CaKeySource>>) -> Self {
         Self(
@@ -504,6 +510,7 @@ impl RemoteHosts {
             Arc::default(),
             Arc::default(),
             Arc::default(),
+            crate::grant_key::GrantKeys::default(),
         )
     }
     /// Classify the accepted destination, including a pre-existing wildcard listener.

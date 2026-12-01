@@ -37,7 +37,13 @@
 //! renewed at half-life while the CA is unlocked, like host leaves (D133). It
 //! is a separate key, so a stolen relay key never answers a leg-B dial (leg B
 //! refuses the relay URI) and the leg-B key never serves relay connections
-//! (relay clients require it). [`Rotation::relay`] selects it.
+//! (relay clients require it). [`Rotation::kind`] selects it.
+//!
+//! The coordinator's **grant key** (D416, contracts/node-service.md §1) is the
+//! third leaf kept this way, in `active/grant-key.pem`: an Ed25519 leaf that
+//! signs node permissions, valid [`GRANT_LIFETIME`] and renewed at half-life
+//! while the CA is unlocked. It sits on disk for the same reason the leg-B key
+//! does: a locked CA must not stop what already works.
 use crate::{
     ca::{CaError, CaKeySource, CaMaterial, CertificateAuthority},
     remote_startup::{private_directory, private_file},
@@ -77,6 +83,12 @@ const RELAY_FILE: &str = "relay-leaf.pem";
 /// How long one relay leaf is valid: 7 days from `notBefore`, renewed at half of it, the
 /// same rule as host leaves (D402 Q3, D133).
 pub(crate) const RELAY_LIFETIME: i64 = 7 * 86_400;
+/// The grant key file, beside the leg-B leaf in the CA's `active` directory.
+const GRANT_FILE: &str = "grant-key.pem";
+/// How long one grant key certificate is valid: 7 days from `notBefore`, renewed
+/// at half of it, the host leaf rule (D416, D168). A restart of a locked server
+/// leaves at least 3 days of permissions.
+pub(crate) const GRANT_LIFETIME: i64 = 7 * 86_400;
 /// Certificate file written by servers bootstrapped before #559.
 const LEGACY_CERTIFICATE: &str = "remote.pem";
 /// Key file written by servers bootstrapped before #559.
@@ -101,7 +113,7 @@ pub(crate) fn issue(
     previous: Option<&X509>,
     now: i64,
 ) -> Result<Identity, CaError> {
-    issue_leaf(material, name, None, previous, now)
+    issue_leaf(material, name, Kind::LegB, previous, now)
 }
 
 /// Issue a fresh relay key and relay leaf for `name` with relay id `relay`, by the same
@@ -117,14 +129,14 @@ pub(crate) fn issue_relay(
     previous: Option<&X509>,
     now: i64,
 ) -> Result<Identity, CaError> {
-    issue_leaf(material, name, Some(relay), previous, now)
+    issue_leaf(material, name, Kind::Relay(relay), previous, now)
 }
 
-/// [`issue`] for the leg-B leaf (`relay` is `None`) or a relay leaf.
+/// [`issue`] for a leaf of `kind`; the grant key carries no server `name`.
 fn issue_leaf(
     material: &CaMaterial,
     name: &str,
-    relay: Option<uuid::Uuid>,
+    kind: Kind,
     previous: Option<&X509>,
     now: i64,
 ) -> Result<Identity, CaError> {
@@ -140,10 +152,10 @@ fn issue_leaf(
     if start > now {
         return Err(CaError);
     }
-    let lifetime = if relay.is_some() {
-        RELAY_LIFETIME
-    } else {
-        LIFETIME
+    let lifetime = match kind {
+        Kind::LegB => LIFETIME,
+        Kind::Relay(_) => RELAY_LIFETIME,
+        Kind::Grant => GRANT_LIFETIME,
     };
     let end = start
         .checked_add(lifetime)
@@ -151,9 +163,10 @@ fn issue_leaf(
         .min(seconds(material.issuer().not_after())?);
     let key = PKey::generate_ed25519().map_err(|_| CaError)?;
     let authority = CertificateAuthority::from_material(material.clone())?;
-    let certificate = match relay {
-        Some(relay) => authority.sign_relay(name, relay, &key, start, end)?,
-        None => authority.sign_server(name, &key, start, end)?,
+    let certificate = match kind {
+        Kind::LegB => authority.sign_server(name, &key, start, end)?,
+        Kind::Relay(relay) => authority.sign_relay(name, relay, &key, start, end)?,
+        Kind::Grant => authority.sign_grant_key(&key, start, end)?,
     };
     Ok(Identity { certificate, key })
 }
@@ -284,6 +297,28 @@ pub(crate) fn relay_id(certificate: &X509) -> Option<uuid::Uuid> {
     (ids.len() == 1).then(|| ids.pop()).flatten()
 }
 
+/// Load the retained grant key, if one was ever published.
+/// # Errors
+/// Refuses an unsafe or malformed file and a key that does not match the leaf.
+/// Whether the leaf is a current grant key is the signer's check.
+pub(crate) fn load_grant(directory: &Path) -> Result<Option<Identity>, CaError> {
+    let path = directory.join(GRANT_FILE);
+    if path.symlink_metadata().is_err() {
+        return Ok(None);
+    }
+    let bytes = zeroize::Zeroizing::new(private_file(&path).map_err(|_| CaError)?);
+    let certificate = X509::from_pem(&bytes).map_err(|_| CaError)?;
+    let key = PKey::private_key_from_pem(&bytes).map_err(|_| CaError)?;
+    if !certificate
+        .public_key()
+        .map_err(|_| CaError)?
+        .public_eq(&key)
+    {
+        return Err(CaError);
+    }
+    Ok(Some(Identity { certificate, key }))
+}
+
 /// Write `identity` as the file `name` in `directory`, durably and atomically.
 fn publish_file(directory: &Path, name: &str, identity: &Identity) -> Result<(), CaError> {
     private_directory(directory).map_err(|_| CaError)?;
@@ -304,8 +339,20 @@ fn publish_file(directory: &Path, name: &str, identity: &Identity) -> Result<(),
     result.map_err(|_| CaError)
 }
 
+/// Which of the server's certificates a rotation keeps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Kind {
+    /// The leg-B TLS leaf.
+    LegB,
+    /// The server node's relay leaf with this relay id (D402).
+    Relay(uuid::Uuid),
+    /// The grant key that signs node permissions (D416).
+    Grant,
+}
+
 /// What the rotation task needs besides the listeners: the signer and where
 /// and for which name the leaf lives.
+#[derive(Clone)]
 pub(crate) struct Rotation {
     /// The CA key source; rotation only signs while it reports unlocked.
     pub(crate) source: Arc<dyn CaKeySource>,
@@ -313,8 +360,8 @@ pub(crate) struct Rotation {
     pub(crate) directory: PathBuf,
     /// The server name the leaf certifies (the public origin's host).
     pub(crate) name: String,
-    /// `Some(id)` keeps the relay leaf with relay id `id` instead of the leg-B leaf.
-    pub(crate) relay: Option<uuid::Uuid>,
+    /// Which certificate this rotation keeps.
+    pub(crate) kind: Kind,
 }
 
 /// Keep the served leaf fresh for as long as the listeners live.
@@ -415,8 +462,8 @@ async fn rotate(
     issue_and_serve(rotation, Some(current.clone()), now, serve).await
 }
 
-/// Issue the next leaf after `previous` (leg-B or relay, by `rotation.relay`), make it
-/// durable, then serve it; returns its certificate.
+/// Issue the next leaf of `rotation.kind` after `previous`, make it durable,
+/// then serve it; returns its certificate.
 async fn issue_and_serve(
     rotation: &Rotation,
     previous: Option<X509>,
@@ -426,14 +473,14 @@ async fn issue_and_serve(
     let material = rotation.source.load()?;
     let directory = rotation.directory.clone();
     let name = rotation.name.clone();
-    let relay = rotation.relay;
+    let kind = rotation.kind;
     // Key generation and two fsyncs: keep them off the async workers.
     let identity = tokio::task::spawn_blocking(move || {
-        let identity = issue_leaf(&material, &name, relay, previous.as_ref(), now)?;
-        if relay.is_some() {
-            publish_relay(&directory, &identity)?;
-        } else {
-            publish(&directory, &identity)?;
+        let identity = issue_leaf(&material, &name, kind, previous.as_ref(), now)?;
+        match kind {
+            Kind::LegB => publish(&directory, &identity)?,
+            Kind::Relay(_) => publish_relay(&directory, &identity)?,
+            Kind::Grant => publish_file(&directory, GRANT_FILE, &identity)?,
         }
         Ok::<_, CaError>(identity)
     })
@@ -446,7 +493,7 @@ async fn issue_and_serve(
 }
 
 /// An ASN.1 time as Unix seconds.
-fn seconds(time: &Asn1TimeRef) -> Result<i64, CaError> {
+pub(crate) fn seconds(time: &Asn1TimeRef) -> Result<i64, CaError> {
     let epoch = openssl::asn1::Asn1Time::from_unix(0).map_err(|_| CaError)?;
     let difference = epoch.diff(time).map_err(|_| CaError)?;
     i64::from(difference.days)
