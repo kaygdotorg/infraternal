@@ -3,9 +3,12 @@ import { expect, test } from "bun:test";
 import { loginWithPasskey } from "./auth";
 import { onSignedInAgain } from "./session-lifetime";
 
+/** The account the fake server signs in. */
 const USER = "11111111-1111-4111-8111-111111111111";
 
+/** The part of a passkey answer the sign-in sends to the server. */
 class Assertion { clientDataJSON = new Uint8Array(1); authenticatorData = new Uint8Array(1); signature = new Uint8Array(1); userHandle = null; }
+/** A passkey answer with no extension output, so the sign-in fails at its key step. */
 class Credential {
   id = "key"; type = "public-key"; rawId = new Uint8Array(16); response = new Assertion();
   getClientExtensionResults(): Record<string, unknown> { return {}; }

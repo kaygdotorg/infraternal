@@ -158,6 +158,7 @@ const sentEdit = async (receipt: boolean) => {
   if (receipt) { transport.receipts[0]!({ revision: 2 }); await Promise.resolve(); await Promise.resolve(); }
   return { transport, store, lost, uncertain: () => uncertain, next };
 };
+/** The page confirms with a passkey, and the connection comes back welcomed under the new lifetime. */
 const reconnectConfirmed = (transport: Transport): void => {
   transport.isWelcomed = false; confirm();
   transport.sessionIncarnation = "confirmed"; transport.isWelcomed = true; transport.open(); transport.snapshot();
