@@ -5822,3 +5822,10 @@ access (#341 B19).
      - **Horizontal scrollbars.** Horizontal scrollbars are hidden.
      - **Active window accent in lines mode.** The active window's accent is
        drawn on its title pill in lines mode.
+     - **Shared progressive-blur edge component (owner, 2026-12-01/02).**
+       Use one shared edge component with no solid bands and no blur bands:
+       progressive blur under the phone large title (~48 px), under window
+       headers (~32 px), mirrored behind the phone tab bar, and at the
+       sidebar top and bottom. Drive strength and height from tokens. Under
+       Reduce Transparency, switch to a soft fade. The effect must keep
+       120/60 fps or fall back to the fade.
