@@ -156,6 +156,14 @@ pub(crate) fn registry_at_with_mesh_state(
     let mesh_observer = mesh_service
         .as_ref()
         .map(|service| service.observer.clone());
+    // A remote node's listener follows the same applied mesh view (#580). The
+    // server's own host has no direct route in this slice.
+    #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+    let mesh_observer = if mode == ExecutionMode::Remote {
+        Some(publish_to_node_service(mesh_observer))
+    } else {
+        mesh_observer
+    };
     #[cfg(all(feature = "proxy", feature = "mesh", target_os = "linux"))]
     let mesh_plugin = connect_proxy_and_mesh(&proxy_plugin, mesh_plugin, mesh_observer)?;
     #[cfg(all(not(feature = "proxy"), feature = "mesh", target_os = "linux"))]
@@ -458,6 +466,17 @@ fn mesh_view(
             })
             .collect(),
     }
+}
+
+/// Hand each applied mesh view to the node listener, then to `next`.
+#[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+fn publish_to_node_service(next: Option<MeshObserver>) -> MeshObserver {
+    std::sync::Arc::new(move |view| {
+        crate::node_service::publish_mesh_view(view.clone());
+        if let Some(next) = &next {
+            next(view);
+        }
+    })
 }
 
 /// Without the proxy, the mesh service is the only configuration observer.

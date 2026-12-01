@@ -273,6 +273,59 @@ async fn ensure_service(
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
 }
 
+/// Start the node's direct listener once, and again only if the component
+/// registry it admits terminals through was replaced. Direct sessions need the
+/// mesh, which needs root.
+#[cfg(target_os = "linux")]
+async fn start_node_service(
+    direct: &Mutex<Option<crate::node_service::Running>>,
+    identity: &RemoteIdentity,
+    renewal: Option<&crate::remote_renewal::RenewalIdentity>,
+    state: &std::path::Path,
+    plugins: &crate::plugin_control::Registry,
+) {
+    if !nix::unistd::Uid::effective().is_root() {
+        return;
+    }
+    let mut direct = direct.lock().await;
+    if direct
+        .as_ref()
+        .is_some_and(|running| !running.plugins.ended())
+    {
+        return;
+    }
+    let Ok(executable) = std::env::current_exe() else {
+        eprintln!("Direct connections are unavailable: this program's path cannot be read");
+        return;
+    };
+    // The leaf renews while the process runs, so each connection reads it.
+    let current: Box<dyn Fn() -> io::Result<crate::remote_tls::Identity> + Send + Sync> =
+        if let Some(renewal) = renewal.cloned() {
+            Box::new(move || renewal.current())
+        } else {
+            let fixed = crate::remote_tls::Identity {
+                certificate: identity.identity.certificate.clone(),
+                key: identity.identity.key.clone(),
+            };
+            Box::new(move || {
+                Ok(crate::remote_tls::Identity {
+                    certificate: fixed.certificate.clone(),
+                    key: fixed.key.clone(),
+                })
+            })
+        };
+    *direct = Some(crate::node_service::start(
+        crate::node_service::Node {
+            host: identity.host_id,
+            roots: identity.roots.clone(),
+            identity: current,
+            state: state.to_owned(),
+        },
+        executable,
+        plugins.clone(),
+    ));
+}
+
 /// Run the remote client: check or recover the certificate, then serve the server path until it ends.
 async fn run_inner(
     identity: &RemoteIdentity,
@@ -305,12 +358,19 @@ async fn run_inner(
     let lifetime = Mutex::new(None::<std::sync::Arc<std::fs::File>>);
     let startup_notes =
         supervisor::LinkNotes::with_summary("Infraternal agent local runtime", "startup failures");
+    // The direct listener belongs to this process, not to a server link: it
+    // starts before the first dial and keeps serving while the server is away
+    // (D416). It ends with this function.
+    #[cfg(target_os = "linux")]
+    let direct = Mutex::new(None::<crate::node_service::Running>);
     // The retry loop owns large QUIC/TLS state; keep that frame off the caller's stack.
     Box::pin(supervisor::run(|connected| {
         let service = &service;
         let startup_notes = &startup_notes;
         #[cfg(target_os = "linux")]
         let lifetime = &lifetime;
+        #[cfg(target_os = "linux")]
+        let direct = &direct;
         let state = state.clone();
         #[cfg(any(test, feature = "native-streams"))]
         let supplied = supplied.clone();
@@ -370,6 +430,8 @@ async fn run_inner(
             )
             .await
             .inspect_err(report_startup)?;
+            #[cfg(target_os = "linux")]
+            start_node_service(direct, identity, renewal, &state, &plugins).await;
             #[cfg(any(test, feature = "native-streams"))]
             let _availability = Availability(plugins.clone());
             #[cfg(any(test, feature = "native-streams"))]

@@ -96,6 +96,13 @@ impl Terminals {
         }
     }
 
+    /// Pass every new shell through this host's component admission.
+    #[must_use]
+    pub(crate) fn with_plugins(mut self, plugins: crate::plugin_control::Registry) -> Self {
+        self.plugins = Some(plugins);
+        self
+    }
+
     /// The cell that serialises opens of `session` until `expires_at`.
     fn opening(&self, session: Uuid, expires_at: u64, now: u64) -> Arc<OnceCell<()>> {
         let mut opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);

@@ -50,7 +50,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, LazyLock, Mutex, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -179,6 +179,46 @@ impl Channel for Connection {
             }
         }
         self.tls.write(bytes).await
+    }
+}
+
+/// The newest applied mesh configuration of this process, for the listener.
+static MESH_VIEW: LazyLock<watch::Sender<Option<MeshView>>> =
+    LazyLock::new(|| watch::Sender::new(None));
+
+/// Record an applied mesh configuration, or the end of one.
+// Only a build with the mesh has configurations to publish.
+#[cfg_attr(not(feature = "mesh"), allow(dead_code))]
+pub(crate) fn publish_mesh_view(view: Option<MeshView>) {
+    MESH_VIEW.send_replace(view);
+}
+
+/// Follow this process's applied mesh configuration.
+#[must_use]
+pub(crate) fn mesh_views() -> watch::Receiver<Option<MeshView>> {
+    MESH_VIEW.subscribe()
+}
+
+/// The listener a remote infraternal agent runs while it lives.
+pub(crate) struct Running {
+    /// The component registry its terminal admission uses.
+    pub(crate) plugins: crate::plugin_control::Registry,
+    _task: Owned,
+}
+
+/// Start the listener with the terminal service for the node `node`, passing
+/// new shells through `plugins`. The returned handle stops it when dropped.
+pub(crate) fn start(
+    node: Node,
+    executable: PathBuf,
+    plugins: crate::plugin_control::Registry,
+) -> Running {
+    let terminals = crate::node_terminals::Terminals::new(node.state.clone(), executable)
+        .with_plugins(plugins.clone());
+    let service = NodeService::new(node, vec![Arc::new(terminals)]);
+    Running {
+        plugins,
+        _task: Owned(tokio::spawn(service.serve(mesh_views()))),
     }
 }
 
