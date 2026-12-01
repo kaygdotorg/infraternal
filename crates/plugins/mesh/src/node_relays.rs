@@ -374,7 +374,10 @@ impl RelayManager {
         let state = self.state.clone();
         self.spawn(async move {
             while let Some(woke) = source.next_change().await {
-                let paths = lock(&state).paths.as_ref().map(|paths| paths.running.clone());
+                let paths = lock(&state)
+                    .paths
+                    .as_ref()
+                    .map(|paths| paths.running.clone());
                 if let Some(paths) = paths {
                     paths.network_changed(woke);
                 }

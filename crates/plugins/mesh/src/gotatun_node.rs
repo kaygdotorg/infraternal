@@ -330,7 +330,9 @@ enum WorkerCommand {
         reply: sync::SyncSender<io::Result<()>>,
     },
     #[cfg(feature = "relay")]
-    Rehandshake { key: PublicKey },
+    Rehandshake {
+        key: PublicKey,
+    },
     Stop(sync::SyncSender<()>),
 }
 

@@ -47,7 +47,10 @@ impl EndpointUpdater for Recorder {
         Ok(Arc::new(|| Ok(())))
     }
 
-    fn handshake_starter(&self, _peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+    fn handshake_starter(
+        &self,
+        _peer: &dataplane::Peer,
+    ) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
         let starts = self.starts.clone();
         Ok(Arc::new(move || {
             starts.fetch_add(1, Ordering::SeqCst);
@@ -472,7 +475,9 @@ async fn a_tcp_relay_that_carries_again_starts_the_handshake() {
                 Box::pin(async move {
                     let (client_half, server_half) = tokio::io::duplex(64 * 1024);
                     tokio::spawn(async move {
-                        acceptor.serve(server_half, Ipv4Addr::LOCALHOST.into()).await;
+                        acceptor
+                            .serve(server_half, Ipv4Addr::LOCALHOST.into())
+                            .await;
                     });
                     Ok(Box::new(client_half) as stream::Carrier)
                 })
