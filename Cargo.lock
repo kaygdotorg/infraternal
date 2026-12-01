@@ -2588,6 +2588,7 @@ dependencies = [
  "bip39",
  "hkdf",
  "infraternal-plugin-api",
+ "infraternal-plugin-secrets",
  "keepass",
  "rand 0.10.4",
  "ring",
@@ -2938,7 +2939,7 @@ dependencies = [
 [[package]]
 name = "keepass"
 version = "0.0.0-placeholder-version"
-source = "git+https://github.com/kaygdotorg/keepass-rs?rev=17dbee399c9951e38c5af2f50c688d99f0b710a2#17dbee399c9951e38c5af2f50c688d99f0b710a2"
+source = "git+https://github.com/kaygdotorg/keepass-rs?rev=1fd574f6b2e4a79f3e202d5267e3d1558b7c6f5a#1fd574f6b2e4a79f3e202d5267e3d1558b7c6f5a"
 dependencies = [
  "aes",
  "base64 0.23.1",

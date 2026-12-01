@@ -11,10 +11,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use infraternal_plugin_api::{AgentPlugin as _, ComponentPlugin as _, PluginError, PluginState};
+use infraternal_plugin_secrets::test_support::seal_vault_envelope;
 use infraternal_plugin_secrets::{
     DESCRIPTOR, EnvelopeError, SecretsAgentPlugin, SecretsNodeStore, StorageError, TransferAction,
-    TransferAuthError, TransferAuthority, VaultId, VaultKey, seal_vault_envelope,
-    verify_and_open_vault_envelope,
+    TransferAuthError, TransferAuthority, VaultId, VaultKey, verify_and_open_vault_envelope,
 };
 use std::{fs, sync::Arc, thread};
 use tempfile::TempDir;

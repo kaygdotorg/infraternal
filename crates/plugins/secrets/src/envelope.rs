@@ -310,7 +310,7 @@ pub fn validate_envelope_structure(envelope: &VaultEnvelope) -> Result<Vec<u8>, 
 /// # Errors
 /// Returns an [`EnvelopeError`] if `generation` is zero, `request_id` is
 /// invalid, `payload` exceeds the size ceiling, or encryption fails.
-pub fn seal_vault_envelope(
+pub(crate) fn seal_vault_envelope(
     vault_id: &VaultId,
     generation: u64,
     vault_key: &VaultKey,
