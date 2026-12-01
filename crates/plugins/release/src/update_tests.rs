@@ -328,31 +328,21 @@ async fn low_disk_space_prunes_older_releases_before_failing() {
     /// Minimal engine stub; `ensure_free_space` never touches the network.
     struct NoopEngine;
     impl ReleaseEngine for NoopEngine {
-        fn fetch(
-            &self,
-            _url: &str,
-            _limit: u64,
-        ) -> infraternal_plugin_api::Operation<'_, Result<Vec<u8>, crate::latest::ReleaseError>>
+        fn download<'a>(
+            &'a self,
+            _address: &'a str,
+            _destination: &'a Path,
+            _max: u64,
+        ) -> infraternal_plugin_api::Operation<'a, Result<(), crate::latest::DownloadError>>
         {
             unreachable!()
         }
-        fn download(
+        fn verify_version(
             &self,
-            _url: &str,
-            _destination: &Path,
-            _limit: u64,
-        ) -> infraternal_plugin_api::Operation<'_, Result<(), crate::latest::ReleaseError>>
-        {
-            unreachable!()
-        }
-        fn verify_image(
-            &self,
-            _version: &std::fs::File,
-            _payload: &std::fs::File,
-            _filename: &str,
+            _file: &std::fs::File,
             _sums: &[u8],
             _signature: &[u8],
-        ) -> Result<String, &'static str> {
+        ) -> Result<(), &'static str> {
             unreachable!()
         }
     }
