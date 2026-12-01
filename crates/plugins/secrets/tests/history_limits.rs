@@ -638,3 +638,62 @@ fn a_full_vault_is_refused() {
             .all(|&id| history_len(&db.entry(id).unwrap()) == 1)
     );
 }
+
+/// The unsaved-edit mark reaches neither the sealed file nor any old version in it.
+#[test]
+fn a_sealed_vault_carries_no_unsaved_edit_mark() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    let id = login(&mut db, "edited");
+    edit(&mut db, id, EditableField::Notes, "one");
+    edit(&mut db, id, EditableField::Notes, "two");
+    node.save(&mut db, 0).unwrap();
+    for (label, vault) in [("stored", node.stored(1)), ("caller", db)] {
+        let entry = vault.entry(id).unwrap();
+        let versions = entry.history.as_ref().unwrap().get_entries();
+        for version in std::iter::once(&*entry).chain(versions) {
+            assert!(
+                !version.custom_data.contains_key("infraternal.unsaved"),
+                "{label}: a mark survived the save"
+            );
+        }
+    }
+}
+
+/// A version too large for the history limit on its own goes first, so it costs
+/// no older version.
+#[test]
+fn a_version_too_large_for_the_history_limit_costs_no_older_version() {
+    let node = Node::new();
+    let mut db = new_kdbx_database();
+    // Other items' versions are older than the large one.
+    let items: Vec<_> = (0..20)
+        .map(|index| {
+            let id = login(&mut db, &format!("old{index}"));
+            for round in 0..10 {
+                db.entry_mut(id).unwrap().times.last_modification = Some(Times::epoch());
+                edit(&mut db, id, EditableField::Password, &format!("pw{round}"));
+            }
+            id
+        })
+        .collect();
+    let id = login(&mut db, "attached");
+    let _ = db
+        .entry_mut(id)
+        .unwrap()
+        .add_attachment("large.bin", Value::unprotected(vec![3; 9 * 1024 * 1024]));
+    edit(&mut db, id, EditableField::Notes, "with file");
+    db.entry_mut(id)
+        .unwrap()
+        .remove_attachment_by_name("large.bin");
+    // Two more edits leave the version with the file unprotected.
+    edit(&mut db, id, EditableField::Notes, "later");
+    edit(&mut db, id, EditableField::Notes, "latest");
+    node.save(&mut db, 0).unwrap();
+    let stored = node.stored(1);
+    let kept: usize = items
+        .iter()
+        .map(|&id| history_len(&stored.entry(id).unwrap()))
+        .sum();
+    assert_eq!(kept, 200);
+}
