@@ -2633,6 +2633,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "infraternal-secrets-wasm"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "infraternal-plugin-secrets",
+ "ring",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "zeroize",
+]
+
+[[package]]
 name = "infraternal-server"
 version = "0.1.0"
 dependencies = [

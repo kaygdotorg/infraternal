@@ -137,7 +137,7 @@ Before decrypting or exposing any vault data, the client MUST verify all of the 
 
 ## 10. QR unlock of a signed-in device (D152, D153)
 
-A signed-in device that cannot unlock (the **new device**) shows a QR code. An unlocked device of the same account (the **phone**) scans it and seals the account key for it. The exchange is built in `crates/plugins/secrets/src/unlock/qr.rs`; the vector `contracts/vectors/secrets/qr-unlock-v1.json` fixes every derived value. The server relay and the passkey tap are not built yet. Signing a new device in by the same scan (the rest of D152) is a later part.
+A signed-in device that cannot unlock (the **new device**) shows a QR code. An unlocked device of the same account (the **phone**) scans it and seals the account key for it. The exchange is built in `crates/plugins/secrets/src/unlock/qr.rs`; the vector `contracts/vectors/secrets/qr-unlock-v1.json` fixes every derived value. The web app runs the same code as WebAssembly (`crates/plugins/secrets/wasm`, built by `scripts/build-secrets-wasm`; cost in `research/secrets-wasm/REPORT.md`). The server relay and the passkey tap are not built yet. Signing a new device in by the same scan (the rest of D152) is a later part.
 
 **QR text** (never sent to the server; a browser does not send the part after `#`):
 

@@ -390,6 +390,13 @@ rust_check_ios_dependency_guard() {
     return "$failed"
 }
 
+# The "browser core" row (#609). Lints the Secrets unlock core for WebAssembly,
+# so a change that breaks the browser build fails here. scripts/build-secrets-wasm
+# holds the C compiler setup and builds the module itself.
+rust_check_browser_core() {
+    scripts/build-secrets-wasm --check
+}
+
 # The shim's library tests under each shim feature set the product ships (#555).
 # Feature-only tests are compiled out of other builds, so a feature set that no
 # row runs can ship broken tests, and its `cfg(not(...))` tests never run at all.
@@ -556,6 +563,8 @@ rust_verify_fast() {
     # iPhone targets, type-checked from Linux, and what must stay out of their dependency graph (#580).
     rust_run_gate_skippable "iOS compile" rust_check_ios_compile
     rust_run_gate "iOS dependency guard" rust_check_ios_dependency_guard
+    # The Secrets core as the web app runs it (#609).
+    rust_run_gate "browser core" rust_check_browser_core
     rust_run_gate "SSH runtime test helper" cargo build --locked -p infraternal-plugin-ssh --example recovery-helper
     rust_run_gate "real-binary fixture paths" python3 scripts/test-agent-fixture.py
     rust_run_gate "latency report (D375)" python3 scripts/test-latency-report.py

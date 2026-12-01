@@ -35,12 +35,13 @@
           # The shell adds the arm64 macOS standard library on top, so the "macOS
           # compile" row in scripts/verify can type-check macOS code from Linux
           # (#260). The two iPhone targets (device and Simulator) come the same
-          # way, for the "iOS compile" row (#580). They stay out of
+          # way, for the "iOS compile" row (#580). The browser target is there for the
+          # "browser core" row and scripts/build-secrets-wasm (#609). They stay out of
           # rust-toolchain.toml: nix/package.nix builds the Linux release from
           # that file, and its inputs should not grow.
           pinned = builtins.fromTOML (builtins.readFile ./rust-toolchain.toml);
           rust = (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
-            targets = pinned.toolchain.targets ++ [ "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim" ];
+            targets = pinned.toolchain.targets ++ [ "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim" "wasm32-unknown-unknown" ];
           };
           # .cargo/rustc.sh asks `rustup which rustc` for the compiler. The
           # toolchain is already pinned by nix, so answer that one query and
@@ -99,6 +100,10 @@
           # The research kit builds a Go helper and tmux's yacc parser. Keep
           # those pinned tools out of the default shell to avoid widening it.
           head-to-head-kit = mkDevShell [ pkgs.go pkgs.bison ];
+          # Builds the Secrets core for the browser (#609). The bindgen version
+          # must equal the wasm-bindgen crate in Cargo.lock; binaryen shrinks the
+          # module and brotli sizes it.
+          wasm = mkDevShell [ pkgs.wasm-bindgen-cli pkgs.binaryen pkgs.brotli ];
         });
     };
 }
