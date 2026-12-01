@@ -232,11 +232,24 @@ fn prune_directory_with(
         }
     }
 
-    // Order valid release folders newest first so the newest `keep` real folders stay.
+    // Order valid release folders newest first. When a running release version is known,
+    // only releases on the running channel take the `keep` newest slots so old folders
+    // from another channel never hold all 3 places after a channel switch (P3-7);
+    // other-channel releases stay only while protected (for example as a D295 undo target).
+    let active_channel = protected
+        .running
+        .as_deref()
+        .and_then(infraternal_plugin_api::release_version::channel);
     releases.sort_by(|(a, _), (b, _)| compare_versions(b, a));
     let mut to_remove: Vec<(String, PathBuf)> = Vec::new();
-    for (index, (version, path)) in releases.into_iter().enumerate() {
-        if index < keep || protected.contains(&version) {
+    let mut channel_kept = 0usize;
+    for (version, path) in releases {
+        let on_active_channel = active_channel
+            .is_none_or(|ch| infraternal_plugin_api::release_version::channel(&version) == Some(ch));
+        if on_active_channel && channel_kept < keep {
+            channel_kept += 1;
+            report.kept.push(version);
+        } else if protected.contains(&version) {
             report.kept.push(version);
         } else {
             to_remove.push((version, path));

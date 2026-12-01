@@ -471,6 +471,42 @@ fn manual_roll_back_works_over_a_retained_previous_folder() {
     );
 }
 
+/// After an edge server switches to stable, the newest 3 stable releases hold the 3
+/// slots and old edge folders are removed instead of holding the slots forever (P3-7).
+#[test]
+fn channel_switch_to_stable_keeps_newest_three_stable_and_drops_old_edge() {
+    let data = Data::new();
+    for version in edges(3) {
+        release(&data.payloads(), &version);
+    }
+    for version in ["1.0.0", "1.1.0", "1.2.0", "1.3.0"] {
+        release(&data.payloads(), version);
+    }
+    let _ = prune_server(&data.0, "1.3.0", Some("1.2.0"));
+    assert_eq!(
+        names(&data.payloads()),
+        vec!["1.1.0".to_owned(), "1.2.0".to_owned(), "1.3.0".to_owned()]
+    );
+}
+
+/// Immediately after a channel switch from edge to stable, the old-channel undo target
+/// stays protected while other old-channel folders are removed (P3-7).
+#[test]
+fn channel_switch_keeps_protected_other_channel_undo_target() {
+    let data = Data::new();
+    let edge = edges(3);
+    for version in &edge {
+        release(&data.payloads(), version);
+    }
+    release(&data.payloads(), "1.3.0");
+    from_record(&data, &edge[2]);
+    let _ = prune_server(&data.0, "1.3.0", Some(&edge[2]));
+    assert_eq!(
+        names(&data.payloads()),
+        vec!["1.3.0".to_owned(), edge[2].clone()]
+    );
+}
+
 /// Time `commit` (the step that holds terminal admission) with real 100 MiB folders:
 /// the usual case (one old folder to remove) and production's first run (27).
 #[test]
