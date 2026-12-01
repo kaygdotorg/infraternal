@@ -20,8 +20,9 @@
 //!
 //! **Audit.** Every attempt leaves one entry in `action_audit`: the surface, the actor, the
 //! person, the action, the resolved target and the outcome. A change has its own row. Reads and
-//! refusals are counted per caller, action, outcome and minute, so repeating them cannot grow the
-//! table at the caller's request rate. A read that its caller cancels, or that ends with its
+//! refusals are counted per caller, action, target, outcome and minute, so repeating them cannot
+//! grow the table at the caller's request rate; past [`COUNTED_TARGETS_PER_MINUTE`] targets in a
+//! minute, further targets share the entry with an empty one. A read that its caller cancels, or that ends with its
 //! connection, is counted as failed, `abandoned`. Entries live [`AUDIT_RETENTION_SECONDS`]. Each outcome is
 //! also logged, because rolling an update back restores the database copy taken before it (D295)
 //! and with it the audit as it was then.
@@ -47,6 +48,9 @@ use std::{
 pub(crate) const ACTION_LIMIT: Duration = Duration::from_secs(150);
 /// Audit rows are kept for 90 days.
 pub(crate) const AUDIT_RETENTION_SECONDS: i64 = 90 * 86_400;
+/// Most distinct targets one caller's counted entries name in one minute. Further targets are
+/// counted under an empty target, so naming ever new ones cannot grow the audit.
+pub(crate) const COUNTED_TARGETS_PER_MINUTE: i64 = 16;
 /// Most counted-read rows kept. Changes and refusals are never evicted before their age.
 const COUNTED_READ_MAX_ROWS: i64 = 100_000;
 /// A change still `pending` after this never finished: the caller went away or the server
@@ -295,7 +299,7 @@ impl Gate {
         }
     }
 
-    /// Count one read or refusal in its row for this caller, action, outcome and minute.
+    /// Count one read or refusal in its row for this caller, action, target, outcome and minute.
     async fn count(
         &self,
         tx: &mut Transaction<'static, Sqlite>,
@@ -306,7 +310,24 @@ impl Gate {
         now: i64,
     ) -> Result<(), sqlx::Error> {
         let (actor, actor_id) = self.caller.actor();
-        sqlx::query("INSERT INTO action_audit(surface,actor,actor_id,person_id,action_id,target_id,state,result,occurred_at,completed_at,minute) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(actor,actor_id,surface,action_id,state,result,minute) WHERE minute IS NOT NULL DO UPDATE SET calls=calls+1,completed_at=excluded.completed_at")
+        let minute = now - now.rem_euclid(60);
+        // A target already counted this minute keeps its row; a new one only while there is room.
+        let target = match target {
+            Some(target) => sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM action_audit WHERE actor=? AND actor_id=? AND minute=? AND target_id=?) OR (SELECT COUNT(DISTINCT target_id) FROM action_audit WHERE actor=? AND actor_id=? AND minute=?)<?")
+                .bind(actor)
+                .bind(&actor_id)
+                .bind(minute)
+                .bind(target)
+                .bind(actor)
+                .bind(&actor_id)
+                .bind(minute)
+                .bind(COUNTED_TARGETS_PER_MINUTE)
+                .fetch_one(&mut **tx)
+                .await?
+                .then_some(target),
+            None => None,
+        };
+        sqlx::query("INSERT INTO action_audit(surface,actor,actor_id,person_id,action_id,target_id,state,result,occurred_at,completed_at,minute) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(actor,actor_id,minute,surface,action_id,COALESCE(target_id,''),state,result) WHERE minute IS NOT NULL DO UPDATE SET calls=calls+1,completed_at=excluded.completed_at")
             .bind(self.surface.label())
             .bind(actor)
             .bind(actor_id)
@@ -317,7 +338,7 @@ impl Gate {
             .bind(result)
             .bind(now)
             .bind(now)
-            .bind(now - now.rem_euclid(60))
+            .bind(minute)
             .execute(&mut **tx)
             .await
             .map(|_| ())

@@ -526,3 +526,49 @@ async fn an_abandoned_read_is_still_on_record() {
         ]
     );
 }
+
+/// Refusals on different targets are different entries: a caller cannot hide a later target
+/// behind the first. Naming ever new targets stops adding rows (J1494 B1).
+#[tokio::test]
+async fn refused_attempts_on_different_targets_are_counted_apart_and_bounded() {
+    let (pool, _) = fixture().await;
+    let gate = session(&pool, "member", "prober", 0).await;
+    let attempts = COUNTED_TARGETS_PER_MINUTE + 8;
+    for target in [101, 102, 101]
+        .into_iter()
+        .chain((0..attempts).map(|extra| 200 + extra))
+    {
+        let refused = gate
+            .admit(&ActionCall {
+                action: CHANGE,
+                target: Some(target.to_string()),
+                grant: &Owner,
+            })
+            .await;
+        assert_eq!(refused.err(), Some(Refusal::NotPermitted));
+    }
+    let named: Vec<(String, i64)> = sqlx::query_as("SELECT target_id,SUM(calls) FROM action_audit WHERE target_id IN ('101','102') GROUP BY target_id ORDER BY target_id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(named, [("101".to_owned(), 2), ("102".to_owned(), 1)]);
+    // Per minute, in case the attempts cross one: the targets are bounded and no call is lost.
+    let minutes: Vec<(i64, i64, i64, i64)> = sqlx::query_as("SELECT minute,COUNT(DISTINCT target_id),SUM(calls),COALESCE(SUM(calls) FILTER (WHERE target_id IS NULL),0) FROM action_audit GROUP BY minute")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    for (minute, targets, calls, unnamed) in &minutes {
+        assert!(*targets <= COUNTED_TARGETS_PER_MINUTE, "{minute}");
+        // An empty target appears only once the bound is reached.
+        assert!(
+            *unnamed == 0 || *targets == COUNTED_TARGETS_PER_MINUTE,
+            "{minute} {calls}"
+        );
+    }
+    assert_eq!(minutes.iter().map(|row| row.2).sum::<i64>(), attempts + 3);
+    if let [(_, targets, calls, unnamed)] = minutes.as_slice() {
+        assert_eq!(*targets, COUNTED_TARGETS_PER_MINUTE);
+        // 101 was counted twice under its own row.
+        assert_eq!(*unnamed, calls - COUNTED_TARGETS_PER_MINUTE - 1);
+    }
+}

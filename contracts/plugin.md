@@ -295,8 +295,9 @@ refusal by the handler. Every 403 on this route, for any action, is
 **Audit.** Each attempt leaves one `action_audit` entry: surface, actor kind
 and one-way id, person, action, resolved target, state (`pending`,
 `complete`, `denied`, `failed`) and a fixed result. A change has its own row.
-Reads and refusals are counted per caller, action, outcome and minute; a
-read that was cancelled or lost its connection counts as `failed`,
+Reads and refusals are counted per caller, action, target, outcome and
+minute (at most 16 distinct targets per caller and minute; further ones are
+counted with an empty target); a read that was cancelled or lost its connection counts as `failed`,
 `abandoned`. Rows live 90 days; only counted reads also have a row cap. Calls refused before
 the check (an unknown key, a key over its rate limit, a feature switched off)
 are recorded as before, not here.

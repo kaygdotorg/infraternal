@@ -1,9 +1,10 @@
 -- One audit entry per attempt at a governed action, from every surface (#686, D318, D410).
 --
 -- A change by a caller who passed the check has its own row: opened before the handler runs and
--- completed with its outcome. Reads and refused attempts are counted per caller, action, outcome
--- and minute (`minute` is set), so a caller who repeats them cannot grow the table at their
--- request rate. Only identifiers are stored: a key or session appears as its one-way hash, never
+-- completed with its outcome. Reads and refused attempts are counted per caller, action, target,
+-- outcome and minute (`minute` is set), so a caller who repeats them cannot grow the table at
+-- their request rate. A caller who names many targets in one minute has the further ones counted
+-- under an empty target (the server bounds the number). Only identifiers are stored: a key or session appears as its one-way hash, never
 -- as the secret, and no input is kept beyond a validated target id.
 CREATE TABLE action_audit (
     id INTEGER PRIMARY KEY,
@@ -23,8 +24,9 @@ CREATE TABLE action_audit (
     minute INTEGER
 );
 
+-- The caller and minute come first: the server also looks up a caller's targets of one minute.
 CREATE UNIQUE INDEX action_audit_counted
-    ON action_audit(actor, actor_id, surface, action_id, state, result, minute)
+    ON action_audit(actor, actor_id, minute, surface, action_id, COALESCE(target_id, ''), state, result)
     WHERE minute IS NOT NULL;
 -- Retention deletes by age; only counted reads also have a row cap, found by their minute.
 CREATE INDEX action_audit_time ON action_audit(occurred_at);
