@@ -1,0 +1,26 @@
+//! What moves a peer of this node to a direct address for the relay paths (#580), kept
+//! beside the node for the size of its file.
+
+use super::{EngineKind, Node, io};
+
+impl Node {
+    /// A callback that moves `peer` to the direct address in `peer.endpoint` and starts
+    /// a handshake there. The kernel engine cannot start one over a live session, so it
+    /// gives none and a move stands on the probes.
+    /// # Errors
+    /// Reports a stopped or unavailable data plane.
+    #[cfg(feature = "relay")]
+    pub(crate) fn relay_direct_move(
+        &self,
+        peer: &crate::dataplane::Peer,
+    ) -> io::Result<Option<infraternal_mesh_node::relay_path::DirectMove>> {
+        match self.engine_kind {
+            EngineKind::Kernel => Ok(None),
+            EngineKind::GotaTun => {
+                let endpoint = peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?;
+                let engine = self.gotatun.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+                Ok(Some(engine.direct_move(peer.key, endpoint)))
+            }
+        }
+    }
+}

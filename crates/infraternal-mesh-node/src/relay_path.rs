@@ -1071,6 +1071,13 @@ pub struct RelayPaths {
     stopped: AtomicBool,
 }
 
+/// Waits, blocking, for the handshake started over a new direct path; `false` when none
+/// completed within [`crate::pair_path::DIRECT_PROOF_WAIT`].
+pub type DirectProof = Box<dyn FnOnce() -> bool + Send>;
+
+/// Moves a peer to the direct address it was made for and starts a handshake there.
+pub type DirectMove = Arc<dyn Fn() -> io::Result<DirectProof> + Send + Sync>;
+
 /// The selected data plane's relay callbacks for one configured peer (see `settle`).
 pub trait EndpointUpdater {
     /// Return a callback that moves an established session to the peer's shim endpoint,
@@ -1090,6 +1097,18 @@ pub trait EndpointUpdater {
     /// Return a callback that writes this peer's route budget for a direct or relayed path.
     fn route_mtu_updater(&self, peer: &dataplane::Peer) -> RouteMtuUpdater;
 
+    /// Return a callback that moves the engine's endpoint for this peer to the direct
+    /// address `peer.endpoint`, without treating it as relayed, and starts a handshake
+    /// there. A pair stays on a direct path only if that handshake completes: probes
+    /// prove that something answers at an address, not that it is this peer. `None`
+    /// (the default) where the data plane cannot do this; the move then stands on the
+    /// probes alone.
+    /// # Errors
+    /// Reports a stopped or unavailable data plane.
+    fn direct_move(&self, _peer: &dataplane::Peer) -> io::Result<Option<DirectMove>> {
+        Ok(None)
+    }
+
     /// Return a callback that restores the configured peer after the relay shim stops.
     /// # Errors
     /// Reports a stopped or unavailable data plane.
@@ -1103,6 +1122,10 @@ pub trait EndpointUpdater {
 
 #[cfg(target_vendor = "apple")]
 impl<H: crate::engine::node::NodeHost> EndpointUpdater for crate::engine::node::Node<H> {
+    fn direct_move(&self, peer: &dataplane::Peer) -> io::Result<Option<DirectMove>> {
+        self.relay_direct_move(peer).map(Some)
+    }
+
     fn handshake_starter(&self, peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
         self.relay_handshake_starter(peer)
     }

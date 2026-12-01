@@ -441,6 +441,19 @@ pub enum WorkerCommand {
         /// Result of updating the endpoint and spawning the handshake.
         reply: sync::SyncSender<io::Result<()>>,
     },
+    /// Move `key` off any relay onto the direct address `endpoint` and start a handshake
+    /// there, even over a live session (#580).
+    #[cfg(feature = "relay")]
+    MoveDirect {
+        /// The peer to move.
+        key: PublicKey,
+        /// The direct address that answered its probes.
+        endpoint: SocketAddr,
+        /// Result of the move itself.
+        moved: sync::SyncSender<io::Result<()>>,
+        /// Whether the new handshake completed within [`crate::pair_path::DIRECT_PROOF_WAIT`].
+        answered: tokio::sync::oneshot::Sender<bool>,
+    },
     /// Check the current direct endpoints after the physical network changes.
     #[cfg(feature = "relay")]
     RecheckDirect {
@@ -887,6 +900,34 @@ impl Worker {
             {
                 let _ = result.recv();
             }
+        })
+    }
+
+    /// Return a relay callback that moves `key` to the direct address `endpoint`, not
+    /// relayed, and starts a handshake there; its proof says whether that completed.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn direct_move(
+        &self,
+        key: PublicKey,
+        endpoint: SocketAddr,
+    ) -> crate::relay_path::DirectMove {
+        let commands = self.commands.clone();
+        Arc::new(move || {
+            let (moved, result) = sync::sync_channel(1);
+            let (answered, proof) = tokio::sync::oneshot::channel();
+            commands
+                .send(WorkerCommand::MoveDirect {
+                    key,
+                    endpoint,
+                    moved,
+                    answered,
+                })
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            result.recv().map_err(|_| io::ErrorKind::BrokenPipe)??;
+            let proof: crate::relay_path::DirectProof =
+                Box::new(move || proof.blocking_recv().unwrap_or(false));
+            Ok(proof)
         })
     }
 
@@ -1524,6 +1565,35 @@ impl<H: HostNet> RuntimeState<H> {
         self.initiate(key)
     }
 
+    /// Take `key` off any relay and point it at the direct address `endpoint`. The next
+    /// configuration puts the peer's configured address back, as for any direct peer.
+    /// # Errors
+    /// Reports a stopped device, unknown peer, or rejected endpoint update.
+    #[cfg(feature = "relay")]
+    async fn move_direct(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
+        self.restore_peer(key).await?;
+        self.set_endpoint(key, endpoint, false).await
+    }
+
+    /// Start a handshake with `key` even over a live session, waiting up to
+    /// [`crate::pair_path::DIRECT_PROOF_WAIT`] (covering two `REKEY_TIMEOUT` attempts,
+    /// J1487-1), and report whether it completed without blocking the worker.
+    #[cfg(feature = "relay")]
+    fn prove_direct(&mut self, key: PublicKey, answered: tokio::sync::oneshot::Sender<bool>) {
+        let Some(device) = self.device.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let key = X25519PublicKey::from(key.0);
+        self.handshakes.spawn(async move {
+            let result = tokio::time::timeout(
+                crate::pair_path::DIRECT_PROOF_WAIT,
+                device.rehandshake(&key),
+            )
+            .await;
+            let _ = answered.send(matches!(result, Ok(Ok(()))));
+        });
+    }
+
     /// Send a handshake initiation to `key`'s current address without blocking the worker loop.
     #[cfg(feature = "relay")]
     fn initiate(&mut self, key: PublicKey) -> io::Result<()> {
@@ -1810,6 +1880,19 @@ pub async fn run_worker<H: HostNet>(
                     } => {
                         let result = state.force_handshake(key, endpoint).await;
                         let _ = reply.send(result);
+                    }
+                    #[cfg(feature = "relay")]
+                    WorkerCommand::MoveDirect {
+                        key,
+                        endpoint,
+                        moved,
+                        answered,
+                    } => {
+                        let result = state.move_direct(key, endpoint).await;
+                        if result.is_ok() {
+                            state.prove_direct(key, answered);
+                        }
+                        let _ = moved.send(result);
                     }
                     #[cfg(feature = "relay")]
                     WorkerCommand::RecheckDirect { key, answered } => state.recheck_direct(key, answered),

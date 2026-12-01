@@ -188,6 +188,12 @@ use peer_routes::{
     update_live_peer_endpoints, write_snapshot_routes,
 };
 
+/// The node's direct move for the relay paths, in its own file
+/// (`node_direct_move.rs`).
+#[cfg(feature = "relay")]
+#[path = "node_direct_move.rs"]
+mod direct_move;
+
 /// The route-repair worker and its inventory check, in their own file (`node_route_repair.rs`).
 #[path = "node_route_repair.rs"]
 mod route_repair;

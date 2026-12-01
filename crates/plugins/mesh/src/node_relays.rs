@@ -31,8 +31,8 @@ use crate::{
     policy::model::NodeId,
     relay_list::{RelayEntry, RelayList},
     relay_path::{
-        self, EndpointUpdater, Event, RelayPaths, RelaySpec, RouteMtuUpdater, TcpFallback,
-        resolve_relays as resolve,
+        self, DirectMove, EndpointUpdater, Event, RelayPaths, RelaySpec, RouteMtuUpdater,
+        TcpFallback, resolve_relays as resolve,
     },
 };
 #[cfg(test)]
@@ -187,11 +187,23 @@ impl Drop for RelayManager {
     }
 }
 
-/// Lock a mutex, taking the data of a poisoned one (no invariant spans a panic here).
+/// Recover a mutex lock, taking the data of a poisoned one (no invariant spans a panic here).
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The Mac node's way to move a peer to a direct address.
+#[cfg(target_os = "macos")]
+fn direct_move(node: &crate::node::Node, peer: &Peer) -> io::Result<Option<DirectMove>> {
+    node.relay_direct_move(peer).map(Some)
+}
+
+/// The Linux node's way to move a peer to a direct address, if its engine has one.
+#[cfg(target_os = "linux")]
+fn direct_move(node: &crate::node::Node, peer: &Peer) -> io::Result<Option<DirectMove>> {
+    node.relay_direct_move(peer)
 }
 
 /// Hands the relay paths the node's engine callbacks, taking the owner lock only for the
@@ -219,6 +231,10 @@ impl EndpointUpdater for OwnerUpdater {
 
     fn handshake_starter(&self, peer: &Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
         self.with_node(|node| node.relay_handshake_starter(peer))
+    }
+
+    fn direct_move(&self, peer: &Peer) -> io::Result<Option<DirectMove>> {
+        self.with_node(|node| direct_move(node, peer))
     }
 
     fn route_mtu_updater(&self, peer: &Peer) -> RouteMtuUpdater {

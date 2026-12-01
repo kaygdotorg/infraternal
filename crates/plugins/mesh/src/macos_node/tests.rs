@@ -370,6 +370,13 @@ fn recording_worker_with_replace_hook(
                 | WorkerCommand::SetRelayRouteMtu { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
+                #[cfg(feature = "relay")]
+                WorkerCommand::MoveDirect {
+                    moved, answered, ..
+                } => {
+                    let _ = moved.send(Ok(()));
+                    let _ = answered.send(true);
+                }
                 WorkerCommand::Stop(reply) => {
                     let _ = reply.send(Ok(()));
                     break;

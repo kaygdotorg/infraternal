@@ -329,6 +329,17 @@ enum WorkerCommand {
         endpoint: SocketAddr,
         reply: sync::SyncSender<io::Result<()>>,
     },
+    #[cfg(feature = "relay")]
+    MoveDirect {
+        /// The peer to move off its relay.
+        key: PublicKey,
+        /// The direct address that answered its probes.
+        endpoint: SocketAddr,
+        /// Result of the move itself.
+        moved: sync::SyncSender<io::Result<()>>,
+        /// Whether the handshake started there completed in time.
+        answered: tokio::sync::oneshot::Sender<bool>,
+    },
     Stop(sync::SyncSender<()>),
 }
 
@@ -680,6 +691,33 @@ impl Engine {
             {
                 let _ = result.recv();
             }
+        })
+    }
+
+    /// Return a relay callback that moves `key` to the direct address `endpoint`, not
+    /// relayed, and starts a handshake there; its proof says whether that completed.
+    #[cfg(feature = "relay")]
+    pub(crate) fn direct_move(
+        &self,
+        key: PublicKey,
+        endpoint: SocketAddr,
+    ) -> infraternal_mesh_node::relay_path::DirectMove {
+        let commands = self.commands.clone();
+        Arc::new(move || {
+            let (moved, result) = sync::sync_channel(1);
+            let (answered, proof) = tokio::sync::oneshot::channel();
+            commands
+                .send(WorkerCommand::MoveDirect {
+                    key,
+                    endpoint,
+                    moved,
+                    answered,
+                })
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            result.recv().map_err(|_| io::ErrorKind::BrokenPipe)??;
+            let proof: infraternal_mesh_node::relay_path::DirectProof =
+                Box::new(move || proof.blocking_recv().unwrap_or(false));
+            Ok(proof)
         })
     }
 
@@ -1064,6 +1102,14 @@ async fn run_worker(
                 #[cfg(feature = "relay")]
                 Some(WorkerCommand::ForceHandshake { key, endpoint, reply }) => {
                     let _ = reply.send(state.force_handshake(key, endpoint).await);
+                }
+                #[cfg(feature = "relay")]
+                Some(WorkerCommand::MoveDirect { key, endpoint, moved, answered }) => {
+                    let result = state.move_direct(key, endpoint).await;
+                    if result.is_ok() {
+                        state.prove_direct(key, answered);
+                    }
+                    let _ = moved.send(result);
                 }
                 Some(WorkerCommand::Stop(reply)) => {
                     state.stop().await;
@@ -1556,6 +1602,34 @@ impl RuntimeState {
             .write(async |device| device.add_or_update_peers(peers).await)
             .await
             .map_err(|_| io::Error::other("GotaTun relay peer could not be restored."))
+    }
+
+    /// Take `key` off any relay and point it at the direct address `endpoint`. The next
+    /// configuration puts the peer's configured address back, as for any direct peer.
+    #[cfg(feature = "relay")]
+    async fn move_direct(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
+        self.restore_peer(key).await?;
+        self.set_endpoint(key, endpoint, false).await
+    }
+
+    /// Start a handshake with `key` even over a live session, waiting up to
+    /// [`infraternal_mesh_node::pair_path::DIRECT_PROOF_WAIT`] (covering two
+    /// `REKEY_TIMEOUT` attempts, J1487-1), and say whether it completed without
+    /// blocking the worker.
+    #[cfg(feature = "relay")]
+    fn prove_direct(&mut self, key: PublicKey, answered: tokio::sync::oneshot::Sender<bool>) {
+        let Some(device) = self.device.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let key = X25519PublicKey::from(key.0);
+        self.handshakes.spawn(async move {
+            let proof = tokio::time::timeout(
+                infraternal_mesh_node::pair_path::DIRECT_PROOF_WAIT,
+                device.rehandshake(&key),
+            )
+            .await;
+            let _ = answered.send(matches!(proof, Ok(Ok(()))));
+        });
     }
 
     /// Point `key` at a relay `endpoint` and start a handshake through it at once.
