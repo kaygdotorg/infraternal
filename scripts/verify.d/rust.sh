@@ -206,6 +206,7 @@ rust_check_cli_plugin_compile_out() {
         infraternal-plugin-host-facts
         infraternal-plugin-mesh
         infraternal-plugin-relay
+        infraternal-plugin-secrets
         infraternal-plugin-ssh
         infraternal-server
         sqlx
