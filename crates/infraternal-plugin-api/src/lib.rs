@@ -37,6 +37,8 @@ pub mod datagrams;
 pub mod path;
 pub mod routing;
 pub mod server_path;
+/// When each step of this process's start first happened (#580).
+pub mod startup;
 pub mod stop_hook;
 #[cfg(feature = "socket-host")]
 pub mod storage;

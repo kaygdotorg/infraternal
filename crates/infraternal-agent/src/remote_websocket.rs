@@ -441,6 +441,7 @@ async fn upgraded(
     let (mut url, host, port) =
         origin(public_origin).map_err(|_| PreflightFailure::InvalidOrigin)?;
     let connector = https_connector(root, system_roots).map_err(|_| PreflightFailure::Tls)?;
+    infraternal_plugin_api::startup::mark(infraternal_plugin_api::startup::Step::ServerDial);
     let addresses = tokio::time::timeout(HANDSHAKE, tokio::net::lookup_host((host.as_str(), port)))
         .await
         .map_err(|_| PreflightFailure::Dns)?

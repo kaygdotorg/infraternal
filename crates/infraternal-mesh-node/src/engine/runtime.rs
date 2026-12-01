@@ -676,6 +676,8 @@ impl<H: HostNet> PendingWorker<H> {
                 return Err(error);
             }
         };
+        #[cfg(feature = "relay")]
+        infraternal_plugin_api::startup::mark(infraternal_plugin_api::startup::Step::EngineStarted);
         #[cfg(not(feature = "relay"))]
         let info = match info_rx.recv().map_err(|_| io::ErrorKind::BrokenPipe)? {
             Ok(info) => info,
