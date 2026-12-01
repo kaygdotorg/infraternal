@@ -882,6 +882,7 @@ async fn initialize(
         .transpose()?
         .unwrap_or_default();
     let admitted_peers = config.map(admitted_peer_keys).unwrap_or_default();
+    let probe_sources = config.map(probe_sources_for_config).unwrap_or_default();
     // GotaTun starts its packet workers only when the builder has peers.
     // Node::up precedes the coordinator's first snapshot, so the bound
     // transport and key wait for that first nonempty peer set; they also stay
@@ -896,6 +897,7 @@ async fn initialize(
                 port,
                 peers,
                 admitted_peers,
+                probe_sources,
                 tun.clone(),
             )
             .await?,
@@ -1715,6 +1717,7 @@ impl RuntimeState {
             self.info.port,
             peers,
             admitted_peer_keys(config),
+            probe_sources_for_config(config),
             tun,
         )
         .await?;
@@ -1900,13 +1903,7 @@ impl RuntimeState {
         guard.set_peers(admitted_peers);
         guard.set_configured_endpoints(configured_endpoints);
         // A peer that reaches this node from another listed address may probe it (#580).
-        guard.set_probe_sources(
-            config
-                .peers
-                .values()
-                .filter(|policy| policy.has_network_access())
-                .flat_map(|policy| policy.peer.candidates.iter().copied()),
-        );
+        guard.set_probe_sources(probe_sources_for_config(&config));
         drop(guard);
         for key in retired {
             self.installed_keys.remove(&key);
@@ -1981,10 +1978,21 @@ impl RuntimeState {
     }
 }
 
+/// Collect every direct candidate address belonging to a granted peer so the admission gate
+/// answers direct-path probes from those addresses from startup onward (#580).
+fn probe_sources_for_config(config: &Config) -> Vec<SocketAddr> {
+    config
+        .peers
+        .values()
+        .filter(|policy| policy.has_network_access())
+        .flat_map(|policy| policy.peer.candidates.iter().copied())
+        .collect()
+}
+
 /// Build a `GotaTun` device from a retained listener, identity, peers and TUN.
 ///
-/// Install the admission set before the device starts receiving, so its first initiation sees the
-/// same peers as the device configuration.
+/// Install the admission set and direct-probe sources before the device starts receiving, so its
+/// first initiation and first direct probe see the same peers as the device configuration (#580).
 /// # Errors
 /// Reports a failure to start `GotaTun` with these sockets, peers or TUN.
 async fn build_device(
@@ -1993,6 +2001,7 @@ async fn build_device(
     port: u16,
     peers: Vec<WireGuardPeer>,
     admitted_peers: BTreeSet<PublicKey>,
+    probe_sources: Vec<SocketAddr>,
     tun: LinuxPacketIo,
 ) -> io::Result<GotaDevice> {
     let admission = Arc::clone(&factory.admission);
@@ -2000,6 +2009,7 @@ async fn build_device(
         let mut admission = admission.write().await;
         admission.set_private_key(private_key.clone());
         admission.install(admitted_peers, &peers);
+        admission.set_probe_sources(probe_sources);
     }
     DeviceBuilder::new()
         .with_udp(factory)
@@ -2828,6 +2838,7 @@ mod tests {
             port,
             peers,
             admitted_peer_keys(&config),
+            probe_sources_for_config(&config),
             tun.clone(),
         )
         .await
@@ -2981,6 +2992,7 @@ mod tests {
             port,
             peers_for_config(&config).expect("peers"),
             admitted_peer_keys(&config),
+            probe_sources_for_config(&config),
             tun.clone(),
         )
         .await
@@ -3234,6 +3246,7 @@ mod tests {
                 port,
                 peers,
                 admitted_peer_keys(&config),
+                probe_sources_for_config(&config),
                 tun.clone(),
             )
             .await
@@ -3398,6 +3411,7 @@ mod tests {
             port,
             peers,
             admitted_peer_keys(&config),
+            probe_sources_for_config(&config),
             tun.clone(),
         )
         .await
@@ -3698,6 +3712,7 @@ mod tests {
             port,
             peers_for_config(&config).expect("peers"),
             admitted_peer_keys(&config),
+            probe_sources_for_config(&config),
             tun.clone(),
         )
         .await
@@ -3743,6 +3758,113 @@ mod tests {
                 .contains_key(&key),
             "revoked peer must not be re-inserted into GotaTun"
         );
+        state.stop().await;
+    }
+
+    /// A freshly started Linux `GotaTun` device (first `apply` from `device = None`) installs
+    /// candidate addresses into `PeerAdmission::answers_probe` immediately without waiting for a
+    /// second config update (#580, P1-2).
+    #[tokio::test]
+    async fn first_apply_installs_candidate_probe_sources() {
+        let private_key = StaticSecret::from([41_u8; 32]);
+        let peer_key = PublicKey(*gotatun::x25519::PublicKey::from(&StaticSecret::from([42_u8; 32])).as_bytes());
+        let primary: SocketAddr = "198.51.100.10:51820".parse().expect("primary endpoint");
+        let candidate: SocketAddr = "203.0.113.10:51820".parse().expect("candidate address");
+        let mut config = Config {
+            self_id: NodeId(1),
+            self_addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 1),
+                ipv6: Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 0, 1),
+            },
+            default_policy: DefaultPolicy::Allow,
+            peers: BTreeMap::new(),
+            #[cfg(feature = "mesh-dns")]
+            dns: None,
+        };
+        config.peers.insert(
+            NodeId(2),
+            PeerPolicy {
+                peer: Peer {
+                    key: peer_key,
+                    previous_key: None,
+                    previous_active: false,
+                    addresses: Addresses {
+                        ipv4: Ipv4Addr::new(10, 254, 0, 2),
+                        ipv6: Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 0, 2),
+                    },
+                    endpoint: Some(primary),
+                    candidates: vec![candidate],
+                    ipv4_only: false,
+                    side_port: false,
+                },
+                policy: TrafficPolicy::AllowAll,
+                networks: PeerNetworks::default(),
+            },
+        );
+        let filter = Arc::new(
+            PacketFilter::new(
+                &config,
+                infraternal_mesh::proxy_ports::MeshProxyIngress::default(),
+            )
+            .expect("filter"),
+        );
+        let (tun_fd, _peer_fd) = std::os::unix::net::UnixDatagram::pair().expect("socket pair");
+        tun_fd.set_nonblocking(true).expect("nonblocking");
+        let tun = LinuxPacketIo::new(
+            crate::gotatun_tun::LinuxTun::from_raw_for_test(tun_fd.into()),
+            filter,
+        );
+        let (factory, port) = bind_udp(
+            Request {
+                port: 0,
+                allow_fallback: true,
+            },
+            private_key.clone(),
+        )
+        .await
+        .expect("engine socket");
+        let admission = Arc::clone(&factory.admission);
+        let mut state = RuntimeState {
+            tun: Some(tun),
+            installed_keys: BTreeSet::new(),
+            device: None,
+            handshakes: tokio::task::JoinSet::new(),
+            pending: Some(PendingDevice {
+                factory,
+                private_key,
+            }),
+            config: None,
+            info: RuntimeInfo {
+                interface: "test-tun".to_owned(),
+                port,
+                thp_disabled: true,
+                offloads_enabled: true,
+                probes: None,
+            },
+            health: Arc::new(EngineHealth::default()),
+            restart_at: None,
+            walks: crate::candidate_walks::Walks::default(),
+            relayed: BTreeMap::new(),
+        };
+
+        state
+            .apply(
+                config,
+                infraternal_mesh::proxy_ports::MeshProxyIngress::default(),
+            )
+            .await
+            .expect("first apply starts device");
+
+        let guard = admission.read().await;
+        assert!(
+            guard.answers_probe(primary),
+            "configured primary endpoint answers probes on first start"
+        );
+        assert!(
+            guard.answers_probe(candidate),
+            "configured candidate address answers probes on first start"
+        );
+        drop(guard);
         state.stop().await;
     }
 }

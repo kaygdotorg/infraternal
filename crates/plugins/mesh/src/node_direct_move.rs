@@ -19,7 +19,9 @@ impl Node {
             EngineKind::GotaTun => {
                 let endpoint = peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?;
                 let engine = self.gotatun.as_ref().ok_or(io::ErrorKind::NotConnected)?;
-                Ok(Some(engine.direct_move(peer.key, endpoint)))
+                // During key-rotation overlap target the peer's active key, matching Apple (#580).
+                let key = crate::candidate_walks::active_peer_key(peer);
+                Ok(Some(engine.direct_move(key, endpoint)))
             }
         }
     }
