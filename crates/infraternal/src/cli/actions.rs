@@ -96,7 +96,7 @@ fn factories() -> &'static [PluginFactory] {
         #[cfg(feature = "plugin-secrets")]
         PluginFactory {
             id: infraternal_plugin_secrets::ID,
-            build: infraternal_plugin_secrets::cli_plugin,
+            build: secrets_plugin,
         },
         #[cfg(feature = "plugin-ssh")]
         PluginFactory {
@@ -399,6 +399,84 @@ fn hosted_server_actions() -> Vec<ActionDefinition> {
             JsonSchema::empty_object(),
         ),
     ]
+}
+
+/// Register the Secrets actions available in this binary.
+#[cfg(feature = "plugin-secrets")]
+fn secrets_plugin() -> PluginDefinition {
+    let plugin = infraternal_plugin_secrets::cli_plugin();
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
+    let plugin = PluginDefinition::new(
+        plugin.id,
+        "Manage encrypted vaults and credential proxy access.",
+        plugin.actions.into_iter().chain(proxy_commands()).collect(),
+    );
+    plugin
+}
+
+/// Stage and revoke proxy grants through the existing hosted CLI entry point.
+#[cfg(all(
+    feature = "plugin-secrets",
+    feature = "remote",
+    feature = "plugin-server"
+))]
+fn proxy_commands() -> impl Iterator<Item = ActionDefinition> {
+    [
+        (
+            &["secrets", "grant"][..],
+            "secrets.proxy.grant.request",
+            "Request a credential proxy grant.",
+            "scope_file",
+            "JSON file with the scope to show in the app.",
+        ),
+        (
+            &["secrets", "revoke"][..],
+            "secrets.proxy.grant.revoke",
+            "Revoke a credential proxy grant.",
+            "grant",
+            "The grant identifier from the app approval.",
+        ),
+        (
+            &["secrets", "proxy", "mark"][..],
+            "secrets.proxy.mark",
+            "Assign the credential proxy role.",
+            "node",
+            "Numeric ID of the enrolled mesh node.",
+        ),
+        (
+            &["secrets", "proxy", "unmark"][..],
+            "secrets.proxy.unmark",
+            "Remove the credential proxy role and revoke its grants.",
+            "node",
+            "Numeric ID of the enrolled mesh node.",
+        ),
+    ]
+    .into_iter()
+    .map(|(command, id, summary, argument, label)| {
+        let mut definition = infraternal_plugin_api::CORE_API_ACTIONS[2];
+        definition.id = id;
+        definition.summary = summary;
+        definition.instructions = if id == "secrets.proxy.grant.request" {
+            &["Open the approval link and confirm with your passkey."]
+        } else {
+            &["Use an approved proxy management key."]
+        };
+        definition.permission = infraternal_plugin_api::Permission::One("secrets.proxy");
+        definition.api_scope = Some(infraternal_sign_in::CREDENTIAL_PROXY_SCOPE);
+        definition.fresh_passkey = id == "secrets.proxy.grant.request";
+        definition.effect = infraternal_plugin_api::Effect::Write;
+        definition.input = infraternal_plugin_api::SchemaRef("SecretsProxyCommand");
+        definition.output = infraternal_plugin_api::SchemaRef("SecretsProxyReceipt");
+        hosted_action(
+            definition,
+            command,
+            JsonSchema::object(
+                vec![(argument.to_owned(), JsonSchema::string(label))],
+                vec![argument.to_owned()],
+            ),
+        )
+        .with_cli_positionals([argument])
+    })
 }
 
 /// Describe commands that ask the browser to approve a People change.

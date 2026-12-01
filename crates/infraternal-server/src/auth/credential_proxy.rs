@@ -11,7 +11,7 @@ use sqlx::{Row as _, Sqlite, Transaction};
 use uuid::Uuid;
 
 /// One permission for proxy management requests. It cannot issue a grant by itself.
-pub(super) const SCOPE: &str = "secrets:proxy";
+const SCOPE: &str = infraternal_sign_in::CREDENTIAL_PROXY_SCOPE;
 /// Drafts expire quickly even when the resulting grant will be open ended.
 const DRAFT_SECS: i64 = 600;
 
@@ -161,7 +161,7 @@ impl Auth {
     ) -> Result<Value> {
         crypto::valid_secret(code)?;
         let key = hash(bearer);
-        let mut tx = self.pool.begin().await?;
+        let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
         let person = self.proxy_operator(&mut tx, &key).await?;
         let row = sqlx::query(
             "SELECT id,approved_at FROM credential_proxy_grants

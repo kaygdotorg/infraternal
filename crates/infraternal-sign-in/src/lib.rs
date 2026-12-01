@@ -44,8 +44,10 @@ pub const ADDITIONAL_SCOPES: [&str; 6] = [
     "actions:dry-run",
     "people:read",
     "people:write",
-    "secrets:proxy",
+    CREDENTIAL_PROXY_SCOPE,
 ];
+/// Scope for requesting proxy management changes through a signed-in CLI.
+pub const CREDENTIAL_PROXY_SCOPE: &str = "secrets:proxy";
 /// How long the server keeps one approval, in seconds (the server's `APPROVAL_LIFETIME`).
 pub const APPROVAL_LIFETIME_SECONDS: u64 = 10 * 60;
 /// Length of a server-made poll token or API key (43 base64url characters, 256 bits).

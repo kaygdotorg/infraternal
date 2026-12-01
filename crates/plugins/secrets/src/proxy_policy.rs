@@ -116,6 +116,7 @@ impl Destination {
 #[serde(deny_unknown_fields)]
 pub struct GrantScope {
     /// Unique grant ID assigned by the approval store.
+    #[serde(default)]
     pub id: [u8; 16],
     /// Node hosting this proxy.
     pub proxy_node: u64,

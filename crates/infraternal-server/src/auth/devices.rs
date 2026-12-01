@@ -374,19 +374,9 @@ impl Auth {
         if !readable_label(device)
             || scopes.is_empty()
             || scopes.len() > 32
-            || scopes.iter().any(|s| {
-                !matches!(
-                    s.as_str(),
-                    "hosts:read"
-                        | "hosts:write"
-                        | "sessions:read"
-                        | "status:read"
-                        | "terminal:connect"
-                        | "actions:dry-run"
-                        | "people:read"
-                        | "people:write"
-                        | "secrets:proxy"
-                )
+            || scopes.iter().any(|scope| {
+                !infraternal_sign_in::SCOPES.contains(&scope.as_str())
+                    && !infraternal_sign_in::ADDITIONAL_SCOPES.contains(&scope.as_str())
             })
         {
             return Err(Error::Invalid);

@@ -1,0 +1,86 @@
+//! App proof and node separation tests for durable credential proxy grants.
+
+use super::*;
+use infraternal_plugin_secrets::proxy_policy::{Destination, GrantScope, Program, RenewalKey};
+
+/// A scoped CLI key can stage, but only the app's exact tap can approve a standing grant.
+#[tokio::test]
+async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let key = zeroize::Zeroizing::new(random());
+    sqlx::query(
+        "INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at)
+         VALUES(?,?,'proxy-test','[\"secrets:proxy\"]',?,?,?)",
+    )
+    .bind(hash(&key))
+    .bind(&f.user)
+    .bind(NOW)
+    .bind(NOW + 60)
+    .bind(NOW + 60)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO mesh_nodes(id,name,public_key) VALUES(101,'program',zeroblob(32)),(102,'proxy',randomblob(32))")
+        .execute(&f.auth.pool).await.unwrap();
+    f.auth.proxy_set_role(&key, 102, true, NOW).await.unwrap();
+    let request = f
+        .auth
+        .proxy_grant_start(
+            &key,
+            GrantScope {
+                id: [0; 16],
+                proxy_node: 102,
+                program: Program {
+                    node: 101,
+                    uid: [4; 16],
+                },
+                key_name: "release".into(),
+                destinations: vec![Destination {
+                    method: "GET".into(),
+                    url: "https://api.example.com/status".into(),
+                }],
+                expires_at: None,
+                renewal_verifier: RenewalKey::generate().verifier(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let code = str_field(&request, "request");
+    let pending = f.auth.proxy_grant_result(&key, code, NOW).await.unwrap();
+    assert_eq!(pending["state"], "pending");
+    assert!(matches!(
+        f.auth.proxy_grant_approve(&f.session, code, NOW).await,
+        Err(Error::Denied)
+    ));
+    let shown = f
+        .auth
+        .proxy_grant_review(&f.session, code, NOW)
+        .await
+        .unwrap();
+    assert!(shown["scope"]["expires_at"].is_null());
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"secrets.proxy.grant","request":shown["request"]}),
+        NOW,
+    )
+    .await;
+    let approval = f
+        .auth
+        .proxy_grant_approve(&f.session, code, NOW)
+        .await
+        .unwrap();
+    let approved = f.auth.proxy_grant_result(&key, code, NOW).await.unwrap();
+    assert_eq!(approved["grant"], approval["grant"]);
+    assert!(matches!(
+        f.auth.proxy_set_role(&key, 101, true, NOW).await,
+        Err(Error::Denied)
+    ));
+    f.auth
+        .proxy_grant_revoke(&key, str_field(&approval, "grant"), NOW)
+        .await
+        .unwrap();
+    assert!(f.auth.proxy_set_role(&key, 101, true, NOW).await.is_ok());
+}
