@@ -304,13 +304,18 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
             }
         }
         if let sample = screen.takeEchoTiming() {
+            let wire = 1000 * (sample.arrived - sample.key)
+            #if targetEnvironment(simulator)
+            Logger(subsystem: "org.infraternal", category: "terminal-latency")
+                .notice("key_to_pty_output_ms=\(wire, privacy: .public)")
+            #else
             drawable.addPresentedHandler { presented in
                 guard presented.presentedTime >= sample.arrived else { return }
-                let wire = 1000 * (sample.arrived - sample.key)
                 let total = 1000 * (presented.presentedTime - sample.key)
                 Logger(subsystem: "org.infraternal", category: "terminal-latency")
                     .notice("key_to_pty_output_ms=\(wire, privacy: .public) key_to_present_ms=\(total, privacy: .public)")
             }
+            #endif
         }
         command.present(drawable)
         command.commit()
