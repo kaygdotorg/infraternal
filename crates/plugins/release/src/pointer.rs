@@ -7,10 +7,9 @@ use serde::Deserialize;
 struct Pointer {
     /// The announced version; the only field this crate uses.
     version: String,
-    // The remaining fields are accepted so a complete pointer parses, but they
-    // are unsigned and so never read; the signed VERSION check is authoritative.
-    #[serde(default, rename = "channel")]
-    _channel: Option<String>,
+    // Required for fresh installs, which authenticate the exact channel and version.
+    #[serde(default)]
+    channel: Option<String>,
     #[serde(default, rename = "files")]
     _files: Option<Vec<String>>,
     #[serde(default, rename = "sums_sha256")]
@@ -27,11 +26,22 @@ struct Pointer {
 /// # Errors
 /// Refuses oversized, ambiguous, malformed or cross-channel pointers.
 pub fn parse(input: &[u8], channel: &str) -> Result<String, &'static str> {
+    parse_for(input, channel, false)
+}
+
+/// Check the explicit channel field as well as the version before verifying the installer transcript.
+pub(crate) fn parse_for(
+    input: &[u8],
+    channel: &str,
+    explicit_channel: bool,
+) -> Result<String, &'static str> {
     if input.len() > 65536 || input.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err("invalid release pointer");
     }
     let pointer: Pointer = serde_json::from_slice(input).map_err(|_| "invalid release pointer")?;
-    if infraternal_plugin_api::release_version::channel(&pointer.version) != Some(channel) {
+    if infraternal_plugin_api::release_version::channel(&pointer.version) != Some(channel)
+        || (explicit_channel && pointer.channel.as_deref() != Some(channel))
+    {
         return Err("release pointer belongs to another channel");
     }
     Ok(pointer.version)

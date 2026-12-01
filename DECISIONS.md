@@ -5364,6 +5364,41 @@ access (#341 B19).
      - **Route expiry.** D406 sets the public route lease.
        [Publish grill](docs/design/publish-grill.md)
 
+405. **Fork `keepass-rs` 0.17.0, fix its measured defects, and upstream the fixes (owner, 2026-11-29, #609; resolves D404):**
+     - **Context:** Task 1 of Secrets slice 1 measured `keepass-rs` 0.17.0
+       against `keepassxc-cli` 2.8.0 and `pykeepass` 4.2.0. Open latency and
+       memory on valid files fit the device budgets (1.05 ms / 7.4 MiB for
+       small 1 MiB KDF; 10.34 ms / 12.5 MiB for 500 entries on Apple M1;
+       15.65 ms on Ryzen 7 3700X), but testing uncovered five defects: three
+       slice-bounds panics on short fixed-width header fields, unbounded KDF
+       memory/iterations/rounds before authentication, unbounded gzip
+       decompression, missing HMAC block-stream terminator acceptance, and
+       rejection of valid non-contiguous KDBX XML elements.
+     - **Decision:** Fork `sseemayer/keepass-rs` at `v0.17.0` into
+       `kayg/keepass-rs` (mirrored to `kaygdotorg/keepass-rs` on GitHub), fix
+       every measured defect with unit tests and a `cargo-fuzz` target,
+       prepare an upstream PR patch series for the owner to submit, and pin
+       the fork by commit in Secrets slice 1 — the same model used for
+       GotaTun.
+     - **Rejected alternative:** Building an independent KDBX 4.1 parser and
+       writer from scratch in `crates/plugins/secrets`. Forking fixes the
+       measured gaps directly and shares the fixes with upstream.
+     - **Version history (owner, 2026-11-30, #609):** each item keeps 100
+       versions and 512 KiB of history by default, oldest dropped first, both
+       changeable in settings. History cannot be switched off: a stored value
+       of 0 means the default (Q18).
+     - **Save cost (measured 2026-11-30, #609):** the check that a saved vault
+       opens again before it replaces the stored copy takes one save from
+       36.9 to 55.6 ms (500 items) and from 107 to 232 ms (500 items with 5
+       old versions each; release build on a loaded x86 build host). The full
+       second open stays. Saving must stay off the interaction path, and its
+       cost must be measured on iPhone before any UI uses it.
+     - **Unlocking a second device (owner, 2026-11-30, #609, Q18):** QR unlock
+       (D152) and the recovery key ship now. A typed code comes later, with
+       CPace on P-256, and only after an independent review of that crate. No
+       key-exchange crate is added now. D152 does not list a typed code, so
+       building it amends D152.
+
 406. **A public route has a 30 s lease (owner, 2026-11-29, #640, follows
      D403):**
      - **Renewal.** The publish node requests a policy renewal every 5 s.
@@ -5440,3 +5475,31 @@ access (#341 B19).
        admin window. Release update writes and Publish node assignment
        are ordinary admin actions. D400 still allows the local operator
        to run updates without a passkey. Its remote proof follows D333.
+
+412. **Virtual Machines use Cloud Hypervisor on Linux and join the mesh by
+     default (owner, 2026-11-30, #673, refines D178 and extends D34):**
+     - **Scope and name.** Use Virtual Machines in the app and docs. Keep
+       `infraternal vm` for the CLI. A machine can run a long-lived
+       production service, a development workload or an AI workload.
+     - **Linux engine.** Use Cloud Hypervisor. In the 96 MiB fixture it reached
+       a shell in 369 ms, used 99.7 MiB idle PSS for one VM and captured and
+       restored state in 44 and 32 ms. At 50 boots the p50 was 372 ms.
+       Its live migration API gives a future option. The 39.51 ms result was
+       plain TCP loopback between two processes on one host with one shared
+       local disk file. Cross-host latency and guest pause remain unmeasured.
+       Version 55.0 removed TDX pending a new implementation.
+     - **Move.** Start with cold moves. Stop the guest, copy the disk over the
+       mesh, then start it on the destination. Show the direct or relayed path
+       and estimated time. Keep the old disk through the destination start
+       check and run the VM on the old host if the move fails.
+     - **Mesh.** In New machine, check Join the mesh by default. A person can
+       clear it during setup. Show the mesh name and address on a joined
+       machine's Running screen.
+     - **Host limits.** Refuse a start by default only if free memory or disk
+       falls short of the request after the host reserve.
+     - **Mac hosts (owner, 2026-11-30, Q16).** Use our own small signed
+       Apple Virtualization.framework helper in slice 2. Linux hosts and
+       Cloud Hypervisor stay in slice 1. Apple enforces the configured
+       guest vCPU count, RAM size and virtual disk capacity.
+       [Mac resource limits](docs/design/microvm-macos-grill.md#are-these-full-vms-and-what-can-we-limit)
+       [Virtual Machines grill](docs/design/microvm-grill.md)

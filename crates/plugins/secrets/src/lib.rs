@@ -1,0 +1,37 @@
+//! Secrets plugin: encrypted vault envelopes, scoped transfer grants, and explicit Secrets node storage (#609, D404, D405).
+//!
+//! Vault files live only on nodes explicitly marked with the `secrets` role
+//! (`default_enabled: false`). Storage nodes and the routing server see only
+//! opaque vault IDs, monotonic generation numbers, and authenticated ciphertext
+//! envelopes; plaintext vault contents and decryption keys stay on authorised
+//! clients.
+
+#![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+
+/// Scoped HMAC-SHA256 transfer authorisation tokens for Secrets nodes.
+pub mod auth;
+/// Opaque vault IDs, AES-256-GCM encrypted file envelopes, and client download verification.
+pub mod envelope;
+/// KDBX 4.1 vault encoding, item version history, external-change markers, and one-click restore.
+pub mod kdbx;
+/// Static plugin descriptor, node-role agent implementation, and CLI action metadata.
+pub mod plugin;
+/// Ciphertext-only persistent storage for explicit Secrets nodes, with conditional writes and backup/restore.
+pub mod store;
+/// Snapshot-isolated 64 KiB binary stream transfers for Secrets vaults.
+pub mod stream;
+/// Writers that skip the vault checks, for tests only.
+#[cfg(feature = "test-support")]
+pub mod test_support;
+/// Personal vault unlock via passkey PRF, recovery words, and trusted-device approval fallback.
+pub mod unlock;
+
+pub use auth::{TransferAction, TransferAuthError, TransferAuthority, TransferGrant};
+pub use envelope::{
+    ENVELOPE_VERSION_V1, EnvelopeError, MAX_VAULT_CIPHERTEXT_BYTES, VaultEnvelope, VaultId,
+    VaultKey, account_key_binding, validate_envelope_structure, verify_and_open_vault_envelope,
+};
+pub use plugin::{DESCRIPTOR, ID, SecretsAgentPlugin, cli_plugin};
+pub use store::{
+    BackupBundle, RestoreReport, SecretsNodeStore, StorageError, VaultHead, WriteReceipt,
+};

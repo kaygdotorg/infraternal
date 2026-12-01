@@ -119,7 +119,7 @@ export function createWindowCard(options: WindowCardOptions): WindowCard {
   pill.type = "button";
   pill.className = "ui-window-pill";
   pill.setAttribute("aria-haspopup", "dialog");
-  pill.innerHTML = `<span class="ui-window-mark"></span><span class="ui-window-title"><span class="ui-window-user"></span><span class="ui-window-host"></span></span><span class="ui-window-session"></span>`;
+  pill.innerHTML = `<span class="ui-window-caption"><span class="ui-window-mark-slot"><span class="ui-window-mark"></span></span><span class="ui-window-title"><span class="ui-window-user"></span><span class="ui-window-host"></span></span><span class="ui-window-session"></span></span>`;
   // One indicator per window, in the place the status dot had: the same small icon as the top pill, with its warm tooltip.
   const conn: ConnectionIndicator = createConnectionIndicator();
   conn.root.classList.add("ui-window-conn");
@@ -127,6 +127,7 @@ export function createWindowCard(options: WindowCardOptions): WindowCard {
   indicators.add(conn);
   conn.setRoundTrip(sharedRoundTrip);
   const mark = pill.querySelector<HTMLElement>(".ui-window-mark")!;
+  const markSlot = mark.parentElement!;
   const user = pill.querySelector<HTMLElement>(".ui-window-user")!;
   const host = pill.querySelector<HTMLElement>(".ui-window-host")!;
   const session = pill.querySelector<HTMLElement>(".ui-window-session")!;
@@ -250,7 +251,7 @@ export function createWindowCard(options: WindowCardOptions): WindowCard {
     const ring = mark.querySelector(":scope > .ui-setup-ring");
     mark.innerHTML = svg;
     if (ring) mark.append(ring);
-    mark.hidden = !svg;
+    markSlot.hidden = !svg;
   };
 
   setTitle(title);

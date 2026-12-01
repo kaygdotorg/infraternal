@@ -118,8 +118,8 @@ Attribution and complete licence texts ship with the production build.
   - Licence: MPL-2.0. infraternal builds it, unchanged, from our fork. Under MPL-2.0
     §3.2, its Source Code Form is available from
     <https://github.com/kaygdotorg/gotatun> at commit
-    `db9d51d023b6581e6f5255200ab4a6eaa91e3bdd`, the commit pinned in
-    `crates/plugins/mesh/Cargo.toml`. The licence text is the file `LICENSE`
+    `e662387100ac49bced8561a4b283d5c40cb26bcf`, the commit pinned in the
+    workspace `Cargo.toml`. The licence text is the file `LICENSE`
     there, and at <https://www.mozilla.org/MPL/2.0/>.
   - Code contributed before 5 March 2026 is also under the BSD 3-Clause licence
     (the file `LICENSE-CLOUDFLARE` there). Its notice, reproduced as that licence
@@ -136,3 +136,10 @@ Attribution and complete licence texts ship with the production build.
 
     THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
     ```
+
+- `keepass` (Rust crate, KDBX 4.1 vault parser and writer in `crates/plugins/secrets`, D405):
+  - Licence: MIT. Built from our fork at
+    <https://github.com/kaygdotorg/keepass-rs> at commit
+    `1fd574f6b2e4a79f3e202d5267e3d1558b7c6f5a`, pinned in `Cargo.toml`.
+    Upstream repository: <https://github.com/sseemayer/keepass-rs> (v0.17.0,
+    Stefan Seemayer and contributors; full MIT licence text in `LICENSE` there).

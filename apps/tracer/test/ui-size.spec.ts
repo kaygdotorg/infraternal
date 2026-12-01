@@ -1,7 +1,7 @@
 /**
  * The UI size slider (#283, TASTE "The size of the whole UI is the person's to set"): Settings → Appearance has a slider from
- * 50 % to 150 % in 5 % steps, relative to the UI's base: a desktop is drawn at 1.1 times a 16 px root (owner, 2026-11-01:
- * "110% should be the new 100% and default"), a touch screen at 1. It scales the whole UI live through the root font size (rem
+ * 50 % to 150 % in 5 % steps, relative to the UI's base: a desktop and a touch screen start at 1 times a 16 px root. A saved
+ * size from the previous 1.1 desktop base keeps the pixels it showed. It scales the whole UI live through the root font size (rem
  * tokens, never CSS zoom), is remembered in this browser, and at 100 % (the default) there is no custom property.
  * The terminal's own font size is not part of it.
  */
@@ -24,8 +24,8 @@ const showAppearance = async (page: Page): Promise<void> => {
 };
 const slider = (page: Page) => page.getByRole("slider", { name: "UI size" });
 const rootPx = (page: Page): Promise<number> => page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize));
-/** The desktop's base: 16 px x 1.1. */
-const BASE = 17.6;
+/** The desktop's base: 16 px x 1. */
+const BASE = 16;
 /** The layout height of a header pill on the canvas: a control sized by the rem tokens (not a rect: the camera's zoom is not part of it). */
 const pillHeight = (page: Page): Promise<number> => page.evaluate(() => document.querySelector<HTMLElement>(".ui-window-actions")!.offsetHeight);
 
@@ -43,15 +43,20 @@ test("the slider goes from 50 % to 150 % in 5 % steps and starts at 100 %", asyn
   expect(await page.evaluate(() => document.documentElement.style.getPropertyValue("--ui-scale"))).toBe("");
 });
 
-test("the default is 110 % of the old size on a desktop, and the migration keeps the pixels of an old stored size", async ({ page }) => {
+test("the default is 100 % on desktop, and saved sizes keep the pixels they showed before the base changed", async ({ page }) => {
   await open(page);
-  expect(await rootPx(page)).toBeCloseTo(17.6, 5);
-  // A size stored before the base existed (120 % of 16 px = 19.2 px) is 110 % of the new base: the same pixels.
-  await page.addInitScript(() => { if (!sessionStorage.getItem("seeded")) { sessionStorage.setItem("seeded", "1"); localStorage.setItem("tracer.ui-size", "120"); localStorage.removeItem("tracer.ui-size.v2"); } });
+  expect(await rootPx(page)).toBeCloseTo(16, 5);
+  await page.addInitScript(() => { if (!sessionStorage.getItem("seeded")) { sessionStorage.setItem("seeded", "1"); localStorage.setItem("tracer.ui-size.v2", "90"); localStorage.removeItem("tracer.ui-size.v3"); } });
   await page.reload();
   await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
-  expect(await rootPx(page)).toBeCloseTo(19.36, 5);
-  expect(await page.evaluate(() => [localStorage.getItem("tracer.ui-size"), localStorage.getItem("tracer.ui-size.v2")])).toEqual([null, "110"]);
+  expect(await rootPx(page)).toBeCloseTo(16, 5);
+  expect(await page.evaluate(() => [localStorage.getItem("tracer.ui-size.v2"), localStorage.getItem("tracer.ui-size.v3")])).toEqual([null, "100"]);
+
+  await page.evaluate(() => { localStorage.removeItem("tracer.ui-size.v3"); localStorage.setItem("tracer.ui-size.v2", "100"); });
+  await page.reload();
+  await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
+  expect(await rootPx(page)).toBeCloseTo(17.6, 5);
+  expect(await page.evaluate(() => localStorage.getItem("tracer.ui-size.v3"))).toBe("110");
 });
 
 test("it scales the whole UI live: the root font size, the controls and the type follow, and the readout says the percentage", async ({ page }) => {

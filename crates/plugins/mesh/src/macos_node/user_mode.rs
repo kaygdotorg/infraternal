@@ -8,14 +8,228 @@
 
 use super::{Config, MacUtun};
 use std::io;
+#[cfg(feature = "relay")]
+use std::{
+    collections::BTreeMap,
+    net::IpAddr,
+    os::fd::AsFd,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+#[cfg(feature = "relay")]
+use tokio::sync::watch;
 
 /// The helper requests that already took effect on one utun.
 #[derive(Default)]
 pub(super) struct HelperApplied {
-    /// The last `address` or `mtu` request.
+    /// The last address or interface MTU request.
     pub(super) interface: Option<crate::macos_user_mode::Request>,
-    /// The last `resolver` request.
+    /// The last resolver request.
     pub(super) resolver: Option<crate::macos_user_mode::Request>,
+}
+
+/// The current desired host-route metrics. Only the worker holds the applied copy.
+#[cfg(feature = "relay")]
+type RouteMetrics = BTreeMap<IpAddr, u16>;
+
+/// Coalesce relay route requests onto one worker for this utun.
+#[cfg(feature = "relay")]
+#[derive(Default)]
+pub(super) struct RelayHostRoutes(OnceLock<watch::Sender<RouteMetrics>>);
+
+#[cfg(feature = "relay")]
+impl RelayHostRoutes {
+    /// Publish the latest routes without waiting for the helper or its timeout.
+    pub(super) fn publish(&self, utun: &MacUtun, limits: &RouteMetrics) {
+        use crate::macos_user_mode::{MAX_MTU, MIN_MTU};
+        let desired = limits
+            .iter()
+            .map(|(&address, &budget)| {
+                let mtu = if address.is_ipv4() {
+                    budget.clamp(576, MIN_MTU)
+                } else {
+                    budget.clamp(MIN_MTU, MAX_MTU)
+                };
+                (address, mtu)
+            })
+            .collect();
+        let updates = self.0.get_or_init(|| {
+            let (send, receive) = watch::channel(RouteMetrics::new());
+            let socket = Arc::downgrade(&utun.fd);
+            tokio::spawn(maintain_relay_host_routes(receive, move |address, mtu| {
+                let socket = socket.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let socket = socket.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+                        let request =
+                            crate::macos_user_mode::Request::RelayHostRoute { address, mtu };
+                        crate::macos_helper::request(&request, Some(socket.get_ref().as_fd()))
+                            .map(|_| ())
+                    })
+                    .await
+                    .map_err(io::Error::other)?
+                }
+            }));
+            send
+        });
+        updates.send_if_modified(|current| {
+            if *current == desired {
+                return false;
+            }
+            *current = desired;
+            true
+        });
+    }
+}
+
+/// Retry additions and clears in one order. A new wanted set interrupts backoff.
+/// A failed write may have reached the helper before it lost the reply, so a removed
+/// address still gets a clear request if any earlier attempt may have set its metric.
+#[cfg(feature = "relay")]
+async fn maintain_relay_host_routes<F>(
+    mut updates: watch::Receiver<RouteMetrics>,
+    mut apply: impl FnMut(IpAddr, Option<u16>) -> F,
+) where
+    F: std::future::Future<Output = io::Result<()>>,
+{
+    let mut installed = BTreeMap::new();
+    let first_delay = Duration::from_millis(100);
+    let mut delay = first_delay;
+    loop {
+        let wanted = updates.borrow_and_update().clone();
+        let clears: Vec<_> = installed
+            .keys()
+            .filter(|address| !wanted.contains_key(address))
+            .copied()
+            .collect();
+        let changes: Vec<_> = wanted
+            .into_iter()
+            .filter(|(address, mtu)| installed.get(address) != Some(&Some(*mtu)))
+            .map(|(address, mtu)| (address, Some(mtu)))
+            .collect();
+        let mut failed = false;
+        for (address, mtu) in clears
+            .into_iter()
+            .map(|address| (address, None))
+            .chain(changes)
+        {
+            if updates.has_changed().unwrap_or(true) {
+                break;
+            }
+            match apply(address, mtu).await {
+                Ok(()) if mtu.is_none() => {
+                    installed.remove(&address);
+                }
+                Ok(()) => {
+                    installed.insert(address, mtu);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "mesh relay host-route metric update failed");
+                    installed.insert(address, None);
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {
+                    delay = delay.saturating_mul(2).min(Duration::from_secs(5));
+                }
+                notice = updates.changed() => {
+                    if notice.is_err() { return; }
+                    delay = first_delay;
+                }
+            }
+        } else {
+            if updates.changed().await.is_err() {
+                return;
+            }
+            delay = first_delay;
+        }
+    }
+}
+
+/// Exercise the same asynchronous queue with a helper that can refuse or stall.
+#[cfg(all(test, feature = "relay"))]
+mod relay_retry_tests {
+    use super::*;
+
+    /// Retry each refused update, including a clear, without a new publication.
+    #[tokio::test(start_paused = true)]
+    async fn failed_add_and_clear_are_retried() {
+        let address = IpAddr::from([10, 254, 0, 2]);
+        let (desired, wanted) = watch::channel(RouteMetrics::from([(address, 1104)]));
+        let (observed, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let mut attempts = 0;
+        let worker = tokio::spawn(maintain_relay_host_routes(wanted, move |address, mtu| {
+            observed.send((address, mtu)).unwrap();
+            attempts += 1;
+            std::future::ready(if attempts % 2 == 0 {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::WouldBlock.into())
+            })
+        }));
+        for expected in [Some(1104), Some(1104)] {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), calls.recv())
+                    .await
+                    .unwrap(),
+                Some((address, expected))
+            );
+        }
+        desired.send_replace(RouteMetrics::new());
+        for _ in 0..2 {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), calls.recv())
+                    .await
+                    .unwrap(),
+                Some((address, None))
+            );
+        }
+        drop(desired);
+        worker.await.unwrap();
+        assert!(calls.try_recv().is_err());
+    }
+
+    /// Publish two changes during a stalled write. Apply only the latest desired metric.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_add_reconciles_to_the_latest_routes() {
+        let address = IpAddr::from([10, 254, 0, 2]);
+        let (desired, wanted) = watch::channel(RouteMetrics::from([(address, 1104)]));
+        let (observed, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let mut first = Some(blocked);
+        let worker = tokio::spawn(maintain_relay_host_routes(wanted, move |address, mtu| {
+            let observed = observed.clone();
+            let blocked = first.take();
+            async move {
+                observed.send((address, mtu)).unwrap();
+                if let Some(wait) = blocked {
+                    wait.await.unwrap();
+                }
+                Ok(())
+            }
+        }));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), calls.recv())
+                .await
+                .unwrap(),
+            Some((address, Some(1104)))
+        );
+        desired.send_replace(RouteMetrics::from([(address, 1152)]));
+        desired.send_replace(RouteMetrics::new());
+        release.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), calls.recv())
+                .await
+                .unwrap(),
+            Some((address, None))
+        );
+        drop(desired);
+        worker.await.unwrap();
+        assert!(calls.try_recv().is_err());
+    }
 }
 
 /// Ask the user-mode helper to set the utun's MTU and, with a snapshot, its addresses and

@@ -7,17 +7,11 @@ use infraternal_plugin_desktop::protocol;
 #[path = "../src/native.rs"]
 mod native;
 
-// A sibling fork can inherit another test's still-open executable writer until
-// exec closes CLOEXEC descriptors. Publish and spawn under one lock, then release
-// it before exercising cancellation/deadlines so those operations stay parallel.
-static FIXTURE_PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// Cancellation must release native writes and reply waits before their worker joins.
 #[test]
 fn cancelled_capture_releases_native_write_and_reply_waits() {
     use std::{
         fs,
-        os::unix::fs::PermissionsExt,
         path::PathBuf,
         sync::{
             Arc,
@@ -29,29 +23,38 @@ fn cancelled_capture_releases_native_write_and_reply_waits() {
     let root =
         std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| PathBuf::from("target"), PathBuf::from);
     for mode in ["write", "reply", "clock"] {
-        let publication = FIXTURE_PUBLICATION.lock().unwrap();
         let dir = root.join(format!(
             "desktop-native-cancel-{mode}-{}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
-        let executable = dir.join("native-fixture.py");
-        let read = if mode == "write" {
-            "source.read(1)"
-        } else {
-            "length, = struct.unpack('>I', source.read(4))\nsource.read(length)"
-        };
-        fs::write(
+        // The alias selects the boundary and keeps each run's markers in its own directory.
+        let executable = dir.join(format!("{mode}.py"));
+        std::os::unix::fs::symlink(
+            std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/cancel-boundary.py"
+            )),
             &executable,
-            format!(
-                "#!/usr/bin/env python3\n{}# Role: block at a known native write or reply boundary.\nimport signal, struct, sys\nsource = sys.stdin.buffer\n{read}\npublish_marker(sys.argv[0] + '.ready', b'ready')\nsignal.pause()\n",
-                include_str!("fixtures/atomic_marker.py")
-            ),
         )
         .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let mut companion = native::Native::spawn(&executable).unwrap();
-        drop(publication);
+        // Wait for the Python interpreter to start before opening the timed
+        // encode/call worker. Under heavy CPU load interpreter startup can
+        // exceed the three-second product operation deadline and retire the
+        // companion before the fixture ever reaches its read boundary (#682).
+        let started_marker = executable.with_extension("py.started");
+        let start_deadline = Instant::now() + Duration::from_secs(60);
+        while !started_marker.exists() && Instant::now() < start_deadline {
+            // sleep: poll for the fixture's startup marker; the loop is bounded above.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let was_started = started_marker.exists();
+        if !was_started {
+            drop(companion);
+            fs::remove_dir_all(&dir).unwrap();
+            panic!("fixture did not start before {mode} boundary");
+        }
         let cancellation = Arc::new(AtomicBool::new(false));
         companion.cancel_on(Arc::clone(&cancellation));
         let (sent, received) = mpsc::channel();
@@ -66,11 +69,15 @@ fn cancelled_capture_releases_native_write_and_reply_waits() {
             sent.send(reply).unwrap();
         });
         let ready = executable.with_extension("py.ready");
-        // Event wait for the fixture to reach its blocking boundary. Interpreter
-        // start-up stretches under load, so the bound is generous; cancelling
-        // before the boundary would test a different state.
+        // Event wait for the fixture to reach its blocking boundary. Break
+        // early if the worker already returned so a failure does not wait 60 s.
         let deadline = Instant::now() + Duration::from_secs(60);
+        let mut early = None;
         while !ready.exists() && Instant::now() < deadline {
+            if let Ok(reply) = received.try_recv() {
+                early = Some(reply);
+                break;
+            }
             // sleep: poll for the fixture's ready marker; the loop is bounded above.
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -80,13 +87,19 @@ fn cancelled_capture_releases_native_write_and_reply_waits() {
         // cancellation would return `TimedOut` after the three-second deadline, which
         // the kind assertion below still rejects. The bound therefore only needs to
         // survive load, not to separate the two outcomes.
-        let completed = received.recv_timeout(Duration::from_secs(20));
+        let completed = match early {
+            Some(reply) => Ok(reply),
+            None => received.recv_timeout(Duration::from_secs(20)),
+        };
         // A failed assertion still joins after the ordinary three-second deadline
         // and native retirement, so this fixture cannot leave a worker behind.
         worker.join().unwrap();
         let was_ready = ready.exists();
         fs::remove_dir_all(&dir).unwrap();
-        assert!(was_ready, "fixture did not reach {mode} boundary");
+        assert!(
+            was_ready,
+            "fixture did not reach {mode} boundary (worker={completed:?})"
+        );
         assert!(
             completed.is_ok(),
             "{mode} cancellation did not retire the native worker: {:?}",
@@ -102,42 +115,16 @@ fn cancelled_capture_releases_native_write_and_reply_waits() {
 /// A slow control companion must share one bounded deadline across write and reply waits.
 #[test]
 fn slow_write_and_reply_share_one_operation_deadline() {
-    use std::{
-        fs,
-        os::unix::fs::PermissionsExt,
-        path::PathBuf,
-        time::{Duration, Instant},
-    };
-    let root =
-        std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| PathBuf::from("target"), PathBuf::from);
-    let publication = FIXTURE_PUBLICATION.lock().unwrap();
-    let dir = root.join(format!("desktop-native-budget-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    let executable = dir.join("native-fixture.py");
-    fs::write(
-        &executable,
-        r"#!/usr/bin/env python3
-# Role: delay both drain and reply; each delay alone fits the operation budget.
-import struct, sys, time
-time.sleep(1.7)
-source = sys.stdin.buffer
-length, = struct.unpack('>I', source.read(4))
-source.read(length)
-time.sleep(1.7)
-payload = bytes(8) + b'\x01e'
-sys.stdout.buffer.write(struct.pack('>IBB', len(payload)+2, 1, 70) + payload)
-sys.stdout.buffer.flush()
-",
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut companion = native::Native::spawn(&executable).unwrap();
-    drop(publication);
+    use std::time::{Duration, Instant};
+    let executable = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/shared-operation-deadline.py"
+    ));
+    let mut companion = native::Native::spawn(executable).unwrap();
     let started = Instant::now();
     let reply = companion.encode(&vec![0; 512 * 512 * 4], 512, 512, 1, true);
     let elapsed = started.elapsed();
     drop(companion);
-    fs::remove_dir_all(&dir).unwrap();
     assert_eq!(reply.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     assert!(
         elapsed < Duration::from_secs(4),
@@ -148,34 +135,21 @@ sys.stdout.buffer.flush()
 /// EOF cleanup must finish before the native control companion retires.
 #[test]
 fn timed_out_control_companion_gets_eof_cleanup_before_retirement() {
-    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+    use std::{fs, path::PathBuf};
     let root =
         std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| PathBuf::from("target"), PathBuf::from);
-    let publication = FIXTURE_PUBLICATION.lock().unwrap();
     let dir = root.join(format!("desktop-native-eof-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let executable = dir.join("native-fixture.py");
-    fs::write(
+    std::os::unix::fs::symlink(
+        std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/control-eof-cleanup.py"
+        )),
         &executable,
-        concat!(
-            "#!/usr/bin/env python3\n",
-            include_str!("fixtures/atomic_marker.py"),
-            r#"# Role: acknowledge cleanup only after the controller closes its input.
-import struct, sys
-# Tell the test the interpreter is up before the call's deadline starts.
-publish_marker(sys.argv[0] + '.ready', b'ready')
-source = sys.stdin.buffer
-length, = struct.unpack('>I', source.read(4))
-source.read(length)
-if source.read(4) == b'':
-    publish_marker(sys.argv[0] + '.restored', b'restored')
-"#,
-        ),
     )
     .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let mut companion = native::Native::spawn(&executable).unwrap();
-    drop(publication);
     // Event wait: interpreter start-up is load-stretched. The call below must
     // time out against a running companion, and retirement's three-second grace
     // for EOF cleanup must not also pay for the interpreter's start-up.

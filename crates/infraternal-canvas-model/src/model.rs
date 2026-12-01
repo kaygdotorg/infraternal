@@ -307,6 +307,7 @@ pub(crate) fn look(value: &Value) -> bool {
         &[
             "v",
             "selected",
+            "uiSizeBase",
             "uiFont",
             "basics",
             "themes",
@@ -316,6 +317,8 @@ pub(crate) fn look(value: &Value) -> bool {
         ],
     ) && value.get("v").and_then(Value::as_u64) == Some(1)
         && string(value, "selected").is_some()
+        // A missing marker is an older look; a present marker says its percentages use the current desktop base.
+        && value.get("uiSizeBase").is_none_or(|base| base.as_f64() == Some(1.0))
         && value
             .get("uiFont")
             .is_none_or(|font| matches!(font.as_str(), Some("mono" | "sans")))

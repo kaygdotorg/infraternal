@@ -27,7 +27,7 @@ const READ_FAILED = "Couldn't load this setting.";
 async function open(page: Page, query: string): Promise<void> {
   await page.goto(`${BASE}${query}`);
   await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
-  await expect(page.locator(".cl-crumbs:not([hidden])")).toBeVisible({ timeout: 20_000 });
+  await expect(page.locator("[data-view=settings] .ui-window[data-active] .ui-window-pill")).toBeInViewport({ timeout: 20_000 });
   // sleep: the window draws its rows after its on-demand chunks load, and the double settles a frame later; no element marks that moment.
   await page.waitForTimeout(1800);
 }

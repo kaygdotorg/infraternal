@@ -26,6 +26,24 @@ test("a document with a look is read whole, and one without a look is still a do
   expect(parseDocument(structuredClone(doc))).toEqual(doc);
 });
 
+test("an account look keeps its old desktop size once, then carries the new base", () => {
+  const old = structuredClone(look()) as unknown as {
+    uiSizeBase?: number;
+    basics: { uiSize: number };
+    themes: Array<{ uiSize: number }>;
+  };
+  delete old.uiSizeBase;
+  old.basics.uiSize = 90;
+  old.themes[0]!.uiSize = 100;
+  old.themes[1]!.uiSize = 90;
+
+  const migrated = parseLook(old);
+  expect(migrated?.uiSizeBase).toBe(1);
+  expect(migrated?.basics.uiSize).toBe(100);
+  expect(migrated?.themes.map((theme) => theme.uiSize)).toEqual([110, 100, 110]);
+  expect(parseLook(migrated)).toEqual(migrated);
+});
+
 test("a look out of the server's bounds makes the document unreadable, field by field", () => {
   const bad = (edit: (l: DocLook) => void): unknown => { const l = look(); edit(l); return parseDocument({ ...empty(), look: l }); };
   expect(bad((l) => { l.themes[0]!.tint = 101; })).toBeUndefined();

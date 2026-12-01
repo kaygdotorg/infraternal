@@ -9,6 +9,157 @@ impl ReleaseLookup for Lookup {
         Box::pin(async move { Ok(json!({"channel":channel})) })
     }
 }
+
+/// A Mac lookup held open so the test can switch channels during the request.
+#[derive(Default)]
+struct HeldMacLookup {
+    /// The lookup signals that it has started.
+    entered: tokio::sync::Notify,
+    /// The test lets an ordinary lookup complete through this signal.
+    finish: tokio::sync::Notify,
+    /// Dropping a lookup releases its resources before notifying this waiter.
+    dropped: tokio::sync::Notify,
+}
+
+/// Let a test observe that the worker dropped the pending lookup.
+struct NotifyOnDrop<'a>(&'a tokio::sync::Notify);
+
+impl Drop for NotifyOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+impl ReleaseLookup for HeldMacLookup {
+    fn latest<'a>(&'a self, _channel: &'a str) -> Operation<'a, Result<Value, &'static str>> {
+        Box::pin(async { Err("unexpected ordinary release check") })
+    }
+
+    fn latest_mac<'a>(&'a self, channel: &'a str) -> Operation<'a, Result<Value, &'static str>> {
+        Box::pin(async move {
+            let _drop_notice = NotifyOnDrop(&self.dropped);
+            self.entered.notify_one();
+            self.finish.notified().await;
+            Ok(json!({"channel": channel, "state": "verified"}))
+        })
+    }
+}
+
+/// A held Mac lookup must leave the release control stream responsive and cancel on request.
+#[tokio::test]
+async fn the_release_worker_can_serve_status_and_cancel_a_pending_mac_lookup() {
+    use infraternal_plugin_api::{Plugin, ReplySender};
+    use infraternal_protocol::{Frame, decode_muxed_frame, encode_muxed_frame_into};
+    use std::time::Duration;
+    let (service, _) = fixture().await;
+    sqlx::query("INSERT INTO users VALUES('owner',1)")
+        .execute(&service.pool)
+        .await
+        .unwrap();
+    let lookup = Arc::new(HeldMacLookup::default());
+    let plugin = crate::ReleasePlugin(ReleaseService::new(service.pool, lookup.clone()));
+    let (input, requests) = tokio::sync::mpsc::channel(4);
+    let (replies, mut output) = tokio::sync::mpsc::channel(4);
+    let registry = Arc::new(std::array::from_fn(|_| {
+        std::sync::atomic::AtomicU64::new(0)
+    }));
+    let worker = tokio::spawn(plugin.run(
+        Arc::new(Host),
+        requests,
+        ReplySender::new(replies, "release", 1),
+        registry,
+    ));
+    let call = |call_id, action_id, input_json| {
+        let mut wire = Vec::new();
+        encode_muxed_frame_into(
+            0,
+            &Frame::Call {
+                call_id,
+                action_id,
+                input_json,
+            },
+            &mut wire,
+        )
+        .unwrap();
+        wire.into()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        input
+            .send(call(
+                1,
+                LATEST.id,
+                br#"{"platform":"macos","request":"124c343d-e54e-43cb-be54-d02f84b7f294"}"#,
+            ))
+            .await
+            .unwrap();
+        lookup.entered.notified().await;
+        input.send(call(2, CHANNEL_GET.id, b"{}")).await.unwrap();
+        let reply = output.recv().await.unwrap();
+        assert!(matches!(
+            decode_muxed_frame(&reply.wire).unwrap().frame,
+            Frame::Result {
+                call_id: 2,
+                ok: true,
+                ..
+            }
+        ));
+        input
+            .send(call(
+                3,
+                crate::descriptor::LATEST_CANCEL.id,
+                br#"{"request":"124c343d-e54e-43cb-be54-d02f84b7f294"}"#,
+            ))
+            .await
+            .unwrap();
+        let reply = output.recv().await.unwrap();
+        assert!(matches!(
+            decode_muxed_frame(&reply.wire).unwrap().frame,
+            Frame::Result {
+                call_id: 1,
+                ok: false,
+                ..
+            }
+        ));
+        let reply = output.recv().await.unwrap();
+        assert!(matches!(
+            decode_muxed_frame(&reply.wire).unwrap().frame,
+            Frame::Result {
+                call_id: 3,
+                ok: true,
+                ..
+            }
+        ));
+        lookup.dropped.notified().await;
+    })
+    .await
+    .unwrap();
+    drop(input);
+    worker.await.unwrap();
+}
+
+/// An answer from the old channel cannot reach the install card after a channel change.
+#[tokio::test]
+async fn changing_channel_invalidates_the_mac_lookup() {
+    let (service, _) = fixture().await;
+    let lookup = Arc::new(HeldMacLookup::default());
+    let service = ReleaseService::new(service.pool, lookup.clone());
+    let (result, ()) = tokio::join!(
+        service.call(LATEST.id, br#"{"platform":"macos"}"#, None),
+        async {
+            lookup.entered.notified().await;
+            service
+                .call(
+                    CHANNEL_SET.id,
+                    br#"{"channel":"edge","confirmed":true}"#,
+                    None,
+                )
+                .await
+                .unwrap();
+            lookup.finish.notify_one();
+        }
+    );
+    assert_eq!(result, Err("the release channel changed during the check"));
+}
 async fn fixture() -> (ReleaseService, Arc<Lookup>) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
@@ -64,6 +215,7 @@ async fn default_stable_refuses_silent_edge_and_persists_explicit_opt_in() {
     );
     assert_eq!(lookup.0.load(Ordering::Relaxed), 1);
 }
+/// A disabled release plugin refuses settings actions and starts no release lookup.
 #[tokio::test]
 async fn disabled_feature_starts_no_lookup_and_rejects_settings() {
     let (service, lookup) = fixture().await;
@@ -83,6 +235,19 @@ async fn disabled_feature_starts_no_lookup_and_rejects_settings() {
             Err("release unavailable")
         );
     }
+    assert_eq!(lookup.0.load(Ordering::Relaxed), 0);
+}
+
+/// An installer lookup is distinct from a check for any signed server release.
+#[tokio::test]
+async fn latest_mac_lookup_does_not_accept_the_ordinary_latest_answer() {
+    let (service, lookup) = fixture().await;
+    assert_eq!(
+        service
+            .call(LATEST.id, br#"{"platform":"macos"}"#, None)
+            .await,
+        Err("Mac release checks are unavailable")
+    );
     assert_eq!(lookup.0.load(Ordering::Relaxed), 0);
 }
 struct Host;

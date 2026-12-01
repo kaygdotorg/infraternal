@@ -30,8 +30,8 @@ const SIDE = PAD * 2;
  */
 function bandTrack(h: number | undefined): string {
   // The floor is the window's own `min-height` (clusters.css, `.cl-group > .cl-col > .ui-window`: 10rem), so a row is never
-  // shorter than the window it holds. It was 160px, which equals 10rem only at a 16 px root; at the desktop base (#283: 110 %)
-  // the window drew 176 px in a 160 px row, and two bands split down in a group overlapped each other and the window below.
+  // shorter than the window it holds. At the 16 px desktop base, 10rem is 160 px and matches that floor. The old 1.1 base made
+  // the window 176 px tall inside a 160 px row, so two bands split down in a group could overlap each other and the window below.
   if (h === undefined) return "minmax(10rem, 1fr)";
   return `max(10rem, ${h <= 1 ? `calc(var(--clh) * ${h})` : `${h}px`})`;
 }

@@ -104,6 +104,111 @@ test("the toolbar button and the palette open the wizard", async ({ page }) => {
   await expect(wizard(page)).toBeVisible();
 });
 
+test("the Mac card shows one copyable command and Back returns to SSH", async ({ page, context }) => {
+  await open(page);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  for (const [width, height] of [[1440, 900], [393, 852], [375, 667]]) {
+    await page.setViewportSize({ width: width!, height: height! });
+    await openWizard(page);
+    await inWizard(page, "Mac").click();
+    const card = onScreen(page, "mac");
+    await expect(card.getByRole("heading", { name: "Add a Mac" })).toBeVisible();
+    const command = `curl -qfsSL --proto-redir =https https://infraternal.com/install | sh -s -- --channel stable --join '${new URL(page.url()).origin}'`;
+    await expect(card.locator("code")).toHaveText(command);
+    await card.getByRole("button", { name: "Copy command" }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
+    const layout = await card.evaluate((panel) => {
+      const code = panel.querySelector("code")!;
+      const command = panel.querySelector(".ah-local-command")!.getBoundingClientRect();
+      const button = panel.querySelector("[data-ah='copy-join-command']")!.getBoundingClientRect();
+      const hint = panel.querySelector(".ah-text")!.getBoundingClientRect();
+      const text = code.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(code);
+      code.scrollLeft = code.scrollWidth;
+      const copyAfterScroll = panel.querySelector("[data-ah='copy-join-command']")!.getBoundingClientRect();
+      return {
+        centreDelta: Math.abs(text.y + text.height / 2 - button.y - button.height / 2),
+        hintGap: hint.top - command.bottom,
+        lines: range.getClientRects().length,
+        scrollLeft: code.scrollLeft,
+        copyShift: Math.abs(button.x - copyAfterScroll.x),
+        outerOverflow: panel.scrollWidth - panel.clientWidth,
+      };
+    });
+    expect(layout.centreDelta).toBeLessThanOrEqual(0.5);
+    expect(layout.hintGap).toBeGreaterThan(0);
+    expect(layout.lines).toBe(1);
+    expect(layout.scrollLeft).toBeGreaterThan(0);
+    expect(layout.copyShift).toBeLessThanOrEqual(0.5);
+    expect(layout.outerOverflow).toBeLessThanOrEqual(1);
+    await inWizard(page, "Back").click();
+    await expect(onScreen(page, "discovery").getByRole("textbox", { name: "Hosts to add" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await gone(page);
+  }
+});
+
+test("the Mac card waits for the channel, and retries a failed check", async ({ page }) => {
+  await open(page);
+  let releaseAnswer!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseAnswer = resolve; });
+  let checks = 0;
+  await page.route("**/__mock/bootstrap/mac-release", async (route) => {
+    checks += 1;
+    if (checks === 1) {
+      await gate;
+      await route.fulfill({ status: 503 });
+    } else await route.fulfill({ json: { channel: "edge", state: "verified" } });
+  });
+  await openWizard(page);
+  await inWizard(page, "Mac").click();
+  const card = onScreen(page, "mac");
+  await expect(card.getByText("Checking for a signed Mac release…")).toBeVisible();
+  await expect(card.locator("code")).toHaveCount(0);
+  releaseAnswer();
+  await expect(card.getByText("Couldn't check for a signed Mac release.")).toBeVisible();
+  await expect(card.locator("code")).toHaveCount(0);
+  await card.getByRole("button", { name: "Retry" }).click();
+  await expect(card.locator("code")).toContainText("--channel edge");
+  expect(checks).toBe(2);
+});
+
+for (const channel of ["Edge", "Stable"]) {
+  test(`the Mac card hides Copy when ${channel} has no signed Mac release`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await open(page);
+    await page.route("**/__mock/bootstrap/mac-release", (route) =>
+      route.fulfill({ json: { channel: channel.toLowerCase(), state: "empty" } }));
+    for (const [size, width, height] of [["desktop", 1440, 900], ["phone", 393, 852]] as const) {
+      await page.setViewportSize({ width, height });
+      await openWizard(page);
+      await inWizard(page, "Mac").click();
+      const card = onScreen(page, "mac");
+      await expect(card.getByText(`No signed Mac release for ${channel}`)).toBeInViewport();
+      await expect(card.getByText("Wait for a signed Mac release on this channel, then retry.")).toBeVisible();
+      await expect(card.locator("code")).toHaveCount(0);
+      await expect(card.getByRole("button", { name: "Copy command" })).toHaveCount(0);
+      await expect(card.getByRole("button", { name: "Retry" })).toBeInViewport();
+      await expect(wizard(page).locator(".ah-page.is-leaving")).toHaveCount(0);
+      await page.screenshot({ path: tracerEvidencePath("addhost-mac-release", `missing-${channel.toLowerCase()}-${size}.png`) });
+      await page.keyboard.press("Escape");
+      await gone(page);
+    }
+  });
+}
+
+test("the Mac card explains why release checks are off without offering Retry", async ({ page }) => {
+  await open(page);
+  await page.route("**/__mock/bootstrap/mac-release", (route) => route.fulfill({ json: { state: "disabled" } }));
+  await openWizard(page);
+  await inWizard(page, "Mac").click();
+  const card = onScreen(page, "mac");
+  await expect(card.getByText("Release checks are off on this server.")).toBeVisible();
+  await expect(card.getByRole("button", { name: "Retry" })).toHaveCount(0);
+  await expect(card.locator("code")).toHaveCount(0);
+});
+
 test("network access: detected, shown by name, and the host lands in Console and the sidebar", async ({ page }) => {
   await open(page);
   await openWizard(page);
@@ -830,9 +935,9 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
     await addTyped(page, "mac-ssh.lab");
     const failure = onScreen(page, "failure");
     await expect(failure.getByRole("heading", { name: "Add mac-ssh.lab from the Mac" })).toBeVisible();
-    await expect(failure.locator(".ah-lede")).toHaveText("Macs join from their own terminal.");
-    await expect(failure.locator(".ah-text")).toHaveText("On mac-ssh.lab, run:");
-    const command = `infraternal up ${new URL(page.url()).origin}`;
+    await expect(failure.getByText("Macs join from their own terminal.", { exact: true })).toBeVisible();
+    await expect(failure.getByText("On mac-ssh.lab, run:", { exact: true })).toBeVisible();
+    const command = `curl -qfsSL --proto-redir =https https://infraternal.com/install | sh -s -- --channel stable --join '${new URL(page.url()).origin}'`;
     await expect(failure.locator("[data-join-command]")).toHaveText(command);
     const copy = failure.locator("[data-ah='copy-join-command']");
     await expect(copy).toBeVisible();
@@ -850,6 +955,22 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
   });
 }
+
+test("the SSH-found Mac hides the command when the check fails or Edge has no signed release", async ({ page }) => {
+  await open(page);
+  let checks = 0;
+  await page.route("**/__mock/bootstrap/mac-release", (route) => ++checks === 1
+    ? route.fulfill({ status: 500 })
+    : route.fulfill({ json: { channel: "edge", state: "empty" } }));
+  await openWizard(page);
+  await addTyped(page, "mac-ssh.lab");
+  const failure = onScreen(page, "failure");
+  await expect(failure.getByText("Couldn't check for a signed Mac release.")).toBeVisible();
+  await expect(failure.locator("[data-join-command]")).toHaveCount(0);
+  await failure.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(failure.getByText("No signed Mac release for Edge")).toBeVisible();
+  await expect(failure.locator("[data-join-command]")).toHaveCount(0);
+});
 
 // #394 (owner, production): a root add of minipc01 showed the exit-71 paragraph, and the progress row wrapped it in red.
 for (const viewport of [{ width: 1440, height: 900 }, { width: 393, height: 852 }, { width: 375, height: 667 }]) {

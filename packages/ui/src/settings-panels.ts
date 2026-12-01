@@ -15,7 +15,7 @@ import { createKeyValueList } from "./kv-list";
 import { enhanceSwitch } from "./switch";
 import { mountConfirmTip } from "./tooltip";
 
-/** One on/off preference: a titled row with a label, a quiet subtitle and a switch. */
+/** One on/off preference: a titled row with a label and switch, plus an optional note below the shared card. */
 export interface SwitchPref {
   id: string;
   title: string;
@@ -40,94 +40,69 @@ export function heading(text: string): HTMLElement {
 export interface ChoiceItem { id: string; label: string; hint?: string; swatch?: { bg: string; accent: string } }
 
 /**
- * Decides once per list, and again only when its width changes (a ResizeObserver on the list itself, the list being the
- * container: never the viewport, never per frame), how descriptions sit with their names. Beside: the name is left and
- * the description right-aligned at the end of the text column (see the CSS), the layout of every row that fits. Under:
- * when any row's name + gap + description is wider than the room the list's text column has, every row of the list puts
- * its description under its name as a subtitle instead. Each row is measured against its own two widths, not against the
- * widest name, because beside the names no longer share a column. Measured in the beside layout, where names and
- * descriptions are `nowrap` and report their natural widths. One decision per list keeps every row in the same mode (a
- * short row never stacks alone or stays beside while its siblings stack), and a stacked list does not jump when the
- * selection changes. A CSS container query cannot compare a container with the width of its own text, hence the observer.
- */
-function fitHints(list: HTMLElement): void {
-  let width = -1;
-  const decide = (): void => {
-    if (!list.isConnected) { observer.disconnect(); return; }
-    if (list.clientWidth === 0) return;
-    list.removeAttribute("data-stacked");
-    const hinted = [...list.querySelectorAll<HTMLElement>(".ui-sp-text")].filter((t) => t.querySelector<HTMLElement>(".ui-sp-hint")!.textContent !== "");
-    if (hinted.length === 0) return;
-    // The used widths, not rects: a rect carries every transform above it (the canvas camera's zoom), and a name measured
-    // at 0.8 would be judged to fit at 1. Rounded up so a fraction of a pixel never lets a name touch its description.
-    const used = (n: Element): number => Number.parseFloat(getComputedStyle(n).width) || 0;
-    const stack = hinted.some((t) => {
-      const gap = Number.parseFloat(getComputedStyle(t).columnGap) || 0;
-      return Math.ceil(used(t.querySelector(".ui-sp-label")!) + gap + used(t.querySelector(".ui-sp-hint")!)) > used(t);
-    });
-    if (stack) list.dataset.stacked = "";
-  };
-  const observer = new ResizeObserver(() => {
-    if (list.clientWidth === width) return;
-    width = list.clientWidth;
-    decide();
-  });
-  observer.observe(list);
-  void document.fonts?.ready.then(decide);
-}
-
-/**
- * A titled radio list of rows: a label on the left, an optional quiet description (the technical detail) on the right, and
- * a tick in its own column at the far right on the current one. The name never wraps and is never truncated. A list reads
- * as one: if any row cannot hold its name and description on one line, every row of the list puts its description under
- * its name as a subtitle (`data-stacked` on the list, see `fitHints`), so text never collides at any width (TASTE: "Text
- * never collides"). `reserveSwatch` keeps the swatch's place empty in a list without swatches whose window also has a list
- * with them (Settings → Appearance), so names line up across the window; a window without swatches reserves nothing.
+ * A titled radio card with a one-line label, a tick at the trailing edge, and the selected option's explanation below the
+ * card. The help never becomes a second row line, even when the card is narrow. `reserveSwatch` keeps the swatch's place
+ * empty in a list without swatches whose window also has a list with them (Settings → Appearance), so names line up across
+ * the window; a window without swatches reserves nothing.
  */
 export function choiceBlock(title: string, items: ChoiceItem[], kind: string, current: () => string, pick: (id: string) => void, reserveSwatch = false): HTMLElement {
   const block = document.createElement("section");
   block.append(heading(title));
   const list = document.createElement("div");
-  list.className = "ui-sp-list";
+  list.className = "ui-sp-list ui-row-card";
   list.setAttribute("role", "radiogroup");
   list.setAttribute("aria-label", title);
   for (const item of items) {
     const row = document.createElement("button");
     row.type = "button";
-    row.className = "ui-sp-row";
+    row.className = "ui-sp-row ui-list-tint";
     row.dataset.id = item.id;
+    row.dataset.label = item.label;
+    row.dataset.hint = item.hint ?? "";
     row.setAttribute("role", "radio");
     const lead = item.swatch ? '<span class="ui-sp-swatch" aria-hidden="true"></span>' : reserveSwatch ? '<span class="ui-sp-slot" aria-hidden="true"></span>' : "";
-    row.innerHTML = `${lead}<span class="ui-sp-text"><span class="ui-sp-label"></span><span class="ui-sp-hint"></span></span><svg class="ui-sp-tick" viewBox="0 0 24 24" aria-hidden="true">${CHECK}</svg>`;
+    row.innerHTML = `${lead}<span class="ui-sp-choice-text"><span class="ui-sp-label"></span></span><svg class="ui-sp-tick" viewBox="0 0 24 24" aria-hidden="true">${CHECK}</svg>`;
     (row.querySelector(".ui-sp-label") as HTMLElement).textContent = item.label;
-    (row.querySelector(".ui-sp-hint") as HTMLElement).textContent = item.hint ?? "";
     const sw = row.querySelector<HTMLElement>(".ui-sp-swatch");
     if (sw && item.swatch) { sw.style.background = item.swatch.bg; sw.style.setProperty("--dot", item.swatch.accent); }
     row.addEventListener("click", () => pick(item.id));
     list.append(row);
   }
   block.append(list);
-  fitHints(list);
+  if (items.some((item) => item.hint?.trim())) {
+    const note = document.createElement("p");
+    note.className = "ui-row-card-note";
+    block.append(note);
+  }
   block.dataset.kind = kind;
-  block.dataset.current = current();
+  paintChoice(block, current());
   return block;
 }
 
-/** A titled row with a switch for an on/off preference. */
+/** A titled card with one switch row and, when supplied, a note below the card. */
 function switchBlock(pref: SwitchPref): { block: HTMLElement; sync(): void; dispose(): void } {
   const block = document.createElement("section");
   block.dataset.kind = pref.id;
   block.append(heading(pref.title));
+  const card = document.createElement("div");
+  card.className = "ui-row-card";
   const row = document.createElement("label");
-  row.className = "ui-sp-row ui-sp-switch";
-  row.innerHTML = '<span class="ui-sp-names"><span class="ui-sp-label"></span><span class="ui-sp-hint"></span></span><input type="checkbox">';
+  row.className = "ui-sp-row ui-sp-switch ui-list-tint";
+  row.innerHTML = '<span class="ui-sp-names"><span class="ui-sp-label"></span></span><input type="checkbox">';
   (row.querySelector(".ui-sp-label") as HTMLElement).textContent = pref.label;
-  (row.querySelector(".ui-sp-hint") as HTMLElement).textContent = pref.hint ?? "";
   const input = row.querySelector<HTMLInputElement>("input")!;
   input.setAttribute("aria-label", pref.label);
   const toggle = enhanceSwitch(input);
   input.addEventListener("change", () => pref.set(input.checked));
-  block.append(row);
+  card.append(row);
+  block.append(card);
+  if (pref.hint?.trim()) {
+    // Keep the label and switch on one line; the help belongs to the group, below the card.
+    const note = document.createElement("p");
+    note.className = "ui-row-card-note";
+    note.textContent = pref.hint;
+    block.append(note);
+  }
   const off = pref.onChange(() => toggle.set(pref.get()));
   toggle.set(pref.get());
   return { block, sync: () => toggle.set(pref.get()), dispose: () => { off(); toggle.dispose(); } };
@@ -157,18 +132,23 @@ export interface HostsApi {
   statuses?: StatusActionPref[];
 }
 
-/** One titled group: a row of words and, at its end, a pill button that fades away when there is nothing to do. */
-function statusBlock(pref: StatusActionPref): { block: HTMLElement; dispose(): void } {
+/** One titled status group. `grouped` wraps its row in the shared card used by Hosts and Account. */
+function statusBlock(pref: StatusActionPref, grouped = false): { block: HTMLElement; dispose(): void } {
   const block = document.createElement("section");
   block.dataset.kind = pref.id;
   block.append(heading(pref.title));
   const row = document.createElement("div");
-  row.className = "ui-sp-row ui-sp-status";
+  row.className = `ui-sp-row ui-sp-status${grouped ? " ui-list-tint" : ""}`;
   row.innerHTML = '<span class="ui-sp-names"><span class="ui-sp-label"></span></span><button type="button" class="ui-ts-reset ui-sp-status-action"></button>';
   const label = row.querySelector<HTMLElement>(".ui-sp-label")!;
   const button = row.querySelector<HTMLButtonElement>("button")!;
   button.addEventListener("click", () => pref.act());
-  block.append(row);
+  if (grouped) {
+    const card = document.createElement("div");
+    card.className = "ui-row-card";
+    card.append(row);
+    block.append(card);
+  } else block.append(row);
   const paint = (): void => {
     const text = pref.text();
     block.hidden = text === undefined;
@@ -191,19 +171,28 @@ export function renderHosts(container: HTMLElement, api: HostsApi): () => void {
   root.className = "ui-sp";
   container.append(root);
   const blocks = api.switches.map(switchBlock);
-  const statuses = (api.statuses ?? []).map(statusBlock);
+  const statuses = (api.statuses ?? []).map((status) => statusBlock(status, true));
   root.append(...blocks.map((b) => b.block), ...statuses.map((b) => b.block));
   return () => { for (const b of blocks) b.dispose(); for (const b of statuses) b.dispose(); root.remove(); };
 }
 
 /** Ticks the row of `current` in a choice block. */
 export function paintChoice(block: HTMLElement, current: string): void {
+  let selected: HTMLElement | undefined;
   for (const row of block.querySelectorAll<HTMLElement>(".ui-sp-row")) {
     const on = row.dataset.id === current;
     // A key that changes the selection (a palette Font row, Enter on a row) ticks it at once; a click grows the tick in (#427).
     if (on !== row.hasAttribute("data-current")) markMotion(row.querySelector(".ui-sp-tick"));
     row.setAttribute("aria-checked", String(on));
     row.toggleAttribute("data-current", on);
+    if (on) selected = row;
+  }
+  block.dataset.current = current;
+  const note = block.querySelector<HTMLElement>(":scope > .ui-row-card-note");
+  if (note) {
+    const hint = selected?.dataset.hint?.trim() ?? "";
+    note.textContent = hint ? `${selected?.dataset.label ?? ""}: ${hint}` : "";
+    note.hidden = !hint;
   }
 }
 
@@ -255,14 +244,14 @@ export function renderDevices(container: HTMLElement, api: DevicesApi): () => vo
   const root = document.createElement("div");
   root.className = "ui-sp";
   const list = document.createElement("ul");
-  list.className = "ui-sp-devices";
+  list.className = "ui-sp-devices ui-row-card";
   container.append(root);
   root.append(list);
   const paint = (): void => {
     list.replaceChildren();
     for (const d of api.devices) {
       const li = document.createElement("li");
-      li.className = "ui-sp-device";
+      li.className = "ui-sp-device ui-list-tint";
       li.dataset.id = d.id;
       li.innerHTML = `<span class="ui-sp-kind" aria-hidden="true"><svg viewBox="0 0 24 24">${DEVICE_ICON[d.kind]}</svg><i class="ui-sp-dot" data-online="${d.online}"></i></span>
         <span class="ui-sp-names"><span class="ui-sp-name-row"><input class="ui-sp-name" type="text" spellcheck="false" autocomplete="off" maxlength="40"><span class="ui-sp-here"></span></span><span class="ui-sp-sub"></span></span><span class="ui-sp-actions"></span>`;
@@ -335,16 +324,15 @@ export function renderAccount(container: HTMLElement, api: AccountApi): () => vo
   root.className = "ui-sp";
   container.append(root);
   const lists = factSections(root, "Account", api.groups ?? []);
-  const statuses = (api.statuses ?? []).map(statusBlock);
+  const statuses = (api.statuses ?? []).map((status) => statusBlock(status, true));
   root.append(...statuses.map((status) => status.block));
   const block = document.createElement("section");
   block.dataset.kind = "this-device";
   block.append(heading("This device"));
   const row = document.createElement("div");
-  row.className = "ui-sp-row ui-sp-status";
-  row.innerHTML = '<span class="ui-sp-names"><span class="ui-sp-label"></span><span class="ui-sp-hint"></span></span>';
+  row.className = "ui-sp-row ui-sp-status ui-list-tint";
+  row.innerHTML = '<span class="ui-sp-names"><span class="ui-sp-label"></span></span>';
   (row.querySelector(".ui-sp-label") as HTMLElement).textContent = "Sign out of this device";
-  (row.querySelector(".ui-sp-hint") as HTMLElement).textContent = "You will need your passkey to sign in again";
   const button = document.createElement("button");
   button.type = "button";
   button.className = "ui-window-action";
@@ -354,7 +342,14 @@ export function renderAccount(container: HTMLElement, api: AccountApi): () => vo
   button.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS.signOut}</svg>`;
   button.addEventListener("click", () => api.signOut(button));
   row.append(button);
-  block.append(row);
+  const card = document.createElement("div");
+  card.className = "ui-row-card";
+  card.append(row);
+  block.append(card);
+  const note = document.createElement("p");
+  note.className = "ui-row-card-note";
+  note.textContent = "You will need your passkey to sign in again";
+  block.append(note);
   root.append(block);
   return () => { for (const l of lists) l.dispose(); for (const status of statuses) status.dispose(); root.remove(); };
 }
