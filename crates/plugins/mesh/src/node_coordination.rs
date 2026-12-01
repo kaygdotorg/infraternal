@@ -376,6 +376,7 @@ async fn push_credential_proxy(
     channel: &dyn NodeChannel,
     binding: Option<infraternal_mesh::model::NodeId>,
     installed: Option<&Snapshot>,
+    refresh: bool,
     sent: &mut Option<(infraternal_mesh::model::NodeId, u64, Vec<u8>)>,
 ) -> bool {
     use infraternal_plugin_secrets::proxy_policy::{ASSIGNMENT_ACTION, Assignment};
@@ -384,12 +385,16 @@ async fn push_credential_proxy(
     }
     let target = match binding {
         Some(node) => {
-            let Some(version) = installed
-                .and_then(|snapshot| snapshot.config(node).ok())
-                .map(|c| c.version)
-            else {
+            let Some(version) = installed.map(Snapshot::proxy_revision) else {
                 return true;
             };
+            if !refresh
+                && sent
+                    .as_ref()
+                    .is_some_and(|(id, known, _)| *id == node && *known == version)
+            {
+                return true;
+            }
             let Some(assignment) = store.credential_proxy_assignment(node).await else {
                 return false;
             };
@@ -465,6 +470,8 @@ pub async fn run(
     let mut proxy_updates: Option<tokio::sync::watch::Receiver<()>> = None;
     #[cfg(feature = "credential-proxy")]
     let mut proxy_sent = None;
+    #[cfg(feature = "credential-proxy")]
+    let mut proxy_refresh = true;
     let mut proxy_retry: Option<tokio::time::Instant> = None;
     let mut revisions = service.subscribe();
     let mut notices = channel.changes();
@@ -853,17 +860,21 @@ pub async fn run(
             }
         }
         #[cfg(feature = "credential-proxy")]
-        if proxy_retry.is_none()
-            && !push_credential_proxy(
+        if proxy_retry.is_none() {
+            if push_credential_proxy(
                 &store,
                 channel.as_ref(),
                 binding,
                 installed.as_ref(),
+                proxy_refresh,
                 &mut proxy_sent,
             )
             .await
-        {
-            proxy_retry = Some(tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY);
+            {
+                proxy_refresh = false;
+            } else {
+                proxy_retry = Some(tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY);
+            }
         }
         if binding.is_none() {
             // Local off and membership removal own listener teardown too.
@@ -934,7 +945,11 @@ pub async fn run(
             result=rotation_updates.changed()=>if result.is_err() {return;},
             result=relay_updates.changed()=>if result.is_err() {return;},
             () = watch_optional(serve_updates.as_mut()) => {},
-            () = watch_optional(proxy_updates.as_mut()) => { proxy_retry = None; },
+            () = watch_optional(proxy_updates.as_mut()) => {
+                proxy_retry = None;
+                #[cfg(feature = "credential-proxy")]
+                { proxy_refresh = true; }
+            },
             () = sleep_until_optional(proxy_retry) => { proxy_retry = None; },
             () = watch_optional(agent_restarts.as_mut()) => {
                 relays.reset();
@@ -945,6 +960,7 @@ pub async fn run(
                 {
                     proxy_sent = None;
                     proxy_retry = None;
+                    proxy_refresh = true;
                 }
             },
             () = sleep_until_optional(publish_retry) => { publish_retry = None; }

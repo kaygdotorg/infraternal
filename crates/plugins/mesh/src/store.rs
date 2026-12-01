@@ -117,6 +117,12 @@ pub(crate) struct Snapshot {
     control_plane: TrafficPolicy,
 }
 impl Snapshot {
+    /// The revision bound by the node's already acknowledged mesh configuration.
+    #[cfg(feature = "credential-proxy")]
+    pub(crate) fn proxy_revision(&self) -> u64 {
+        self.loaded.revision
+    }
+
     /// Read the operator's Publish assignment from the same coordinated view as this node.
     pub(crate) fn publish_assigned(&self, node: NodeId) -> bool {
         self.loaded.publish_nodes.contains(&node)
