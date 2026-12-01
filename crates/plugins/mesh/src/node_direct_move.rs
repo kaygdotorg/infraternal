@@ -25,4 +25,17 @@ impl Node {
             }
         }
     }
+
+    /// Build an in-memory node with a public identity and key store for relay-path tests.
+    #[cfg(all(test, feature = "relay"))]
+    pub(crate) fn with_identity_and_store_for_test(
+        identity: crate::dataplane::Identity,
+        store: crate::node_state::NodeStore,
+    ) -> Self {
+        Self {
+            identity: Some(identity),
+            store: Some(store),
+            ..Self::default()
+        }
+    }
 }
