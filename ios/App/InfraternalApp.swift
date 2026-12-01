@@ -836,6 +836,9 @@ private struct ContentView: View {
             if model.standing != .on {
                 Text(model.detail).font(.canvas(.footnote)).foregroundStyle(.secondary)
             }
+            if model.standing == .joining {
+                Button("Stop", role: .destructive, action: model.stop)
+            }
         }
 #if INFRATERNAL_RELAY_DIAGNOSTICS
         if model.standing == .on {
@@ -852,18 +855,20 @@ private struct ContentView: View {
         if model.standing == .on, let peers = model.report?.peers {
             peerSections(peers, exporting: exporting)
         }
-        Section {
-            switch model.standing {
-            case .notJoined:
-                Button("Join device", action: model.beginJoin)
-            case .joining:
-                Button("Stop", role: .destructive, action: model.stop)
-            case .off:
-                Button("Connect") { Task { await model.connect() } }
-            case .forgetting:
-                Button("Forgetting") {}.disabled(true)
-            case .on:
-                Button("Disconnect", action: model.disconnect)
+        if model.standing != .joining {
+            Section {
+                switch model.standing {
+                case .notJoined:
+                    Button("Join device", action: model.beginJoin)
+                case .joining:
+                    EmptyView()
+                case .off:
+                    Button("Connect") { Task { await model.connect() } }
+                case .forgetting:
+                    Button("Forgetting") {}.disabled(true)
+                case .on:
+                    Button("Disconnect", action: model.disconnect)
+                }
             }
         }
     }
@@ -1071,7 +1076,7 @@ private struct DeviceSettings: View {
         } else {
             Button(role: .destructive) { confirmingForget = true } label: {
                 Text("Forget this device")
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
             }
         }
