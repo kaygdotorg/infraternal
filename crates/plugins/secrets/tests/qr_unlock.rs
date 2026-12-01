@@ -593,3 +593,32 @@ fn only_an_unlocked_session_approves_and_an_unlocked_one_starts_nothing() {
         Err(UnlockError::Locked)
     ));
 }
+
+/// A review made by one approver is refused by an approver of another account and
+/// by the new device's own approver, although both hold a key; the refusal does
+/// not use up the code.
+#[test]
+fn approve_checks_the_account_and_the_device_again() {
+    let (_, record, text) = started();
+    let reviewed = || {
+        let scan = QrScan::parse(&text, ORIGIN).unwrap();
+        phone().review(scan, &record, NOW + 1).unwrap()
+    };
+    let key = AccountDek::from_bytes(DEK);
+    for (label, mut approver) in [
+        (
+            "another account",
+            QrApprover::new("another-account", PHONE).unwrap(),
+        ),
+        ("the new device", QrApprover::new(ACCOUNT, LAPTOP).unwrap()),
+    ] {
+        assert!(
+            matches!(
+                approver.approve(reviewed(), &key, NOW + 2),
+                Err(UnlockError::RequestMismatch)
+            ),
+            "{label}"
+        );
+    }
+    assert!(phone().approve(reviewed(), &key, NOW + 2).is_ok());
+}

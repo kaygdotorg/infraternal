@@ -729,9 +729,10 @@ impl QrApprover {
     /// even if sealing fails.
     ///
     /// # Errors
-    /// Returns [`UnlockError::Expired`] or [`UnlockError::AlreadyUsed`], or
-    /// [`UnlockError::InvalidPublicKey`] if the new device's key is not a point
-    /// on the curve.
+    /// Returns [`UnlockError::RequestMismatch`] for a review of another account's
+    /// request or of this device's own, [`UnlockError::Expired`] or
+    /// [`UnlockError::AlreadyUsed`], or [`UnlockError::InvalidPublicKey`] if the
+    /// new device's key is not a point on the curve.
     pub fn approve(
         &mut self,
         review: QrReview,
@@ -743,6 +744,10 @@ impl QrApprover {
             new_device_key,
             secret,
         } = review;
+        // Checked again here: the review may come from another approver.
+        if record.account_id != self.account_id || record.device_id == self.device_id {
+            return Err(UnlockError::RequestMismatch);
+        }
         self.refuse_used(&record.request_id, now)?;
         check_open(record.expires_at, now)?;
         self.used
