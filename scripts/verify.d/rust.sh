@@ -564,6 +564,8 @@ rust_verify_fast() {
     rust_run_gate "Traefik component manifest" python3 -m unittest discover -s scripts/release -p traefik_component_test.py
     rust_run_gate "release component publication" python3 scripts/release/test.py
     rust_run_gate "release signer" bun test scripts/release/worker.test.ts
+    # The Mac signing script runs here against stand-ins for Apple's tools (D321, #580).
+    rust_run_gate "staged Mac signing" python3 scripts/release/sign_staged_test.py
     rust_run_gate "test" rust_test_workspace
     rust_run_gate "tracer unit suite" ts_verify_units
     rust_run_gate "SSH inode reuse fixture" scripts/test-ssh-inode-reuse

@@ -167,6 +167,34 @@ building. The Worker requires both Mac downloads and the receipt before it
 signs and advances the channel. If notarization fails, the existing release
 stays current. Previously signed releases remain readable.
 
+### Build and signing as two steps
+
+A job that holds no signing credentials builds on the Mac, and whoever holds
+them signs that build (#580).
+
+```sh
+# On the Mac, in the checkout: build and assemble, unsigned.
+nix develop -c scripts/macos-release /absolute/stage --stage --app-dmg
+# From the control host: stream the certificate JSON shown above to the Mac.
+certificate-sender | netbird ssh user@build-mac \
+  'cd /path/to/checkout && scripts/release/macos-sign-staged /absolute/stage /absolute/output --asc-dir "$HOME/.config/asc"'
+```
+
+`scripts/release/macos-sign-staged` builds nothing and runs only Apple's tools.
+It reads the certificate and its password from standard input and the notary key
+from the key directory on the Mac. It signs with a temporary keychain, which is on
+the account's search list only while `codesign` runs, notarizes and staples the
+command set, the app and the disk image, and writes a ZIP, a disk image and
+`SHA256SUMS` to the output directory. An empty certificate password, or one with a
+space, quote or line break, is refused. The stage is not tied to a source digest:
+sign only a stage you saw being built. A killed process (`SIGKILL`) cannot clean
+up; delete `~/Library/Keychains/infraternal-signing-staged-*` and the
+`infraternal-sign*` folders in the temporary directory by hand. This path writes no
+release handoff, so it does not publish a release.
+
+`scripts/release/sign_staged_test.py` runs the script on Linux against stand-ins
+for Apple's tools; the gate row is "staged Mac signing".
+
 To add an Apple silicon Mac, open Add hosts, choose Mac, and copy the command
 into Terminal on that Mac. It downloads the verified bundle from the official
 release site and shows the server, exact version and service scope. Confirm
