@@ -2584,7 +2584,7 @@ mod relay_tests {
 
     /// `WorkerCommand::Rehandshake` sends a fresh WireGuard handshake initiation to the peer's
     /// current relay shim immediately, even while an earlier initiation is still unanswered.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn worker_rehandshaker_sends_a_fresh_initiation_over_one_in_flight() {
         use std::time::Duration;
         use tokio::net::UdpSocket;
