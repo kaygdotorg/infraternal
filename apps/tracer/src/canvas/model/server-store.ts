@@ -4,6 +4,7 @@ import { parseDocument, type CanvasDocument, type DocLook } from "./schema";
 import type { LayoutEdit } from "./operations";
 import { ActionRefused, type SubscriptionHandle } from "../../connection";
 import { registerAccountWork } from "../../account-lifetime";
+import { onSignedInAgain } from "../../session-lifetime";
 import { randomUuid } from "../../identifiers";
 import { LayoutJournal, LayoutQueueFull } from "./journal";
 import type { CanvasStore } from "./store";
@@ -35,6 +36,7 @@ export class ServerCanvasStore implements CanvasStore {
   #disposed = false;
   #paused = false;
   readonly #offAccount: () => void;
+  readonly #offSignedIn: () => void;
   #resyncing = false;
   #waiting = false;
   #off: SubscriptionHandle | undefined;
@@ -72,6 +74,8 @@ export class ServerCanvasStore implements CanvasStore {
   ) {
     this.#offAccount = registerAccountWork(account, { pause: (value) => { this.#paused = value; if (!value) this.#pump(); }, dispose: () => this.dispose() });
     this.#incarnation = transport.sessionIncarnation;
+    // A passkey confirmation this page makes for this account creates a new lifetime that the canvas continues on (#706).
+    this.#offSignedIn = onSignedInAgain((next) => { if (next.userId === account) this.#continueAs(next.incarnation); });
     this.#legacyKey = canvasKey(account);
     // Read only the shipped v1 import. Unconfirmed/unreadable journals remain untouched for explicit export/discard.
     const legacy = parseDocument(readStoredJson(this.#legacyKey));
@@ -96,12 +100,12 @@ export class ServerCanvasStore implements CanvasStore {
       this.#watch();
     });
   }
-  /** Continues on the lifetime this page's own passkey confirmation created for the same account (#706): the caller has
-   * checked the account. Only exactly that lifetime is accepted, and only by a canvas that already belongs to one; any other
-   * change still ends it (R250-02). Unconfirmed edits are then sent under the new lifetime.
-   * @param incarnation The lifetime the confirmation announced.
-   */
-  continueAs(incarnation: string): void {
+  /** The account lifetime this canvas belongs to, or is about to move to after this page's own confirmation (#706). */
+  get lifetime(): string | undefined { return this.#successor ?? this.#incarnation; }
+  /** Accepts the lifetime this page's own passkey confirmation created for the same account (#706). Only exactly that one is
+   * accepted, and only by a canvas that already belongs to one; any other change still ends it (R250-02). Unconfirmed edits
+   * are then sent under the new lifetime. */
+  #continueAs(incarnation: string): void {
     if (this.#incarnation !== undefined && !this.#revoked) this.#successor = incarnation;
   }
   #revokedWork(): RevokedWork {
@@ -234,7 +238,7 @@ export class ServerCanvasStore implements CanvasStore {
     if (this.#disposed) return;
     this.#disposed = true;
     clearTimeout(this.#retry); clearTimeout(this.#watchdog); clearTimeout(this.#notice);
-    this.#offAccount(); this.#offRtt?.(); this.#off?.(); this.#listeners.clear(); this.#status.clear();
+    this.#offAccount(); this.#offSignedIn(); this.#offRtt?.(); this.#off?.(); this.#listeners.clear(); this.#status.clear();
     this.#journal.clear();
     this.#loaded?.(); this.#loaded = undefined;
   }

@@ -31,7 +31,6 @@ import { CELL, boxOf } from "./layout/geometry";
 import { columnsFromDocument, viewFromDocument, docHasGroups, type DocTarget } from "./model/document";
 import { loadGroups } from "./layout/groups-handle";
 import { ServerCanvasStore, type RevokedWork } from "./model/server-store";
-import { onSignedInAgain } from "../session-lifetime";
 import { lookBridge } from "./themes/controller";
 import { reconcile } from "./model/reconcile";
 import type { ViewModel, WindowModel } from "./model/types";
@@ -220,14 +219,6 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     hide: () => { pendingNotice.dismiss(); },
   });
   const offPending = store.onPending?.(() => pendingWatch.update()); pendingWatch.update();
-  // The account lifetime this screen belongs to (R250-02). A passkey confirmation made on this page for the same account, as a
-  // Settings change asks for after 15 minutes, creates a new one; the screen moves to exactly that one (#706).
-  let lifetime = options.sessionIncarnation;
-  const offSignedIn = onSignedInAgain((next) => {
-    if (next.userId !== options.accountId) return;
-    lifetime = next.incarnation;
-    store.continueAs?.(next.incarnation);
-  });
 
   const details: DetailsSourceLoader = () => onDemand(() => import("./sessions/details-live.on-demand"))
     .then((m) => m.createLiveDetails({ host: embedded, connection, inventory, roundTrip: () => roundTrip }));
@@ -302,7 +293,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   /** Ends the takeover toast and its listeners (both teardown paths). */
   const disposeTakeover = (): void => { offTakeoverWelcome(); document.removeEventListener("visibilitychange", onTakeoverVisibility); takeover.dispose(); };
   if (options.isCurrent?.() === false) {
-    disposed = true; disposeTakeover(); offSignedIn(); offPending?.(); pendingWatch.dispose(); pendingNotice.dispose(); store.dispose?.(); offRoundTrip(); offSessionInventory(); offAuthorityWelcome(); authority.dispose(); disposeAccessLeft(); disposeWaiting(); addHost.dispose(); inventory.dispose(); sessions.dispose(); pool.dispose(); connection.dispose();
+    disposed = true; disposeTakeover(); offPending?.(); pendingWatch.dispose(); pendingNotice.dispose(); store.dispose?.(); offRoundTrip(); offSessionInventory(); offAuthorityWelcome(); authority.dispose(); disposeAccessLeft(); disposeWaiting(); addHost.dispose(); inventory.dispose(); sessions.dispose(); pool.dispose(); connection.dispose();
     throw Error("The signed-in screen changed while layout was loading.");
   }
   // Positions the person pinned in the Mesh graph come back from the canvas document (D180).
@@ -319,7 +310,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   let accountLoading: Promise<import("./account/session.on-demand").AccountSession> | undefined;
   const shellListeners = new Set<() => void>();
   const loadAccount = (): Promise<import("./account/session.on-demand").AccountSession> => accountLoading ??= onDemand(() => import("./account/session.on-demand")).then((module) => {
-    const session = module.createAccountSession({ person: person!, accountId: options.accountId, lifetime: () => lifetime, toast: core.toast });
+    const session = module.createAccountSession({ person: person!, accountId: options.accountId, lifetime: () => store.lifetime ?? options.sessionIncarnation, toast: core.toast });
     accountLoaded = session;
     // One subscription covers both rows: the model drives the text, and the passkey row's own busy state reports through it.
     session.statuses[0]?.onChange(() => { for (const listener of shellListeners) listener(); });
@@ -537,7 +528,6 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
       startupHints.dispose();
       offMeshView();
       offRoutes();
-      offSignedIn();
       addHost.dispose(); docs.dispose();
       canvas.dispose();
       appWindows.dispose();

@@ -1,9 +1,12 @@
 /** Pending edits stay with their original authenticated lifetime across reconnects (D312, R250-02). */
 import { expect, test } from "bun:test";
 import { ServerCanvasStore, type LayoutTransport } from "./server-store";
+import { announceSignedInAgain } from "../../session-lifetime";
 import type { CanvasDocument } from "./schema";
 
 const document = (name = "Saved"): CanvasDocument => ({ format: "infraternal.canvas", version: 1, revision: 1, views: [{ id: "console", kind: "console", name, cell: { x: 0, y: 0 }, layout: { type: "tiled", columns: [] } }] });
+/** This page's own passkey sign-in, as `auth.ts` announces it. */
+const confirm = (userId = "session-test"): void => announceSignedInAgain({ userId, incarnation: "confirmed" });
 const emptyDocument = (): CanvasDocument => ({ format: "infraternal.canvas", version: 1, revision: 0, views: [] });
 class Transport implements LayoutTransport {
   sessionIncarnation: string | undefined = "original";
@@ -84,7 +87,7 @@ for (const welcomed of ["confirmed", "replacement"]) test(`after this page's own
   try {
     transport.snapshot(); transport.isWelcomed = false;
     const next = document(); next.views[0]!.name = "Unconfirmed"; await store.save(next);
-    store.continueAs("confirmed");
+    confirm();
     transport.sessionIncarnation = welcomed; transport.isWelcomed = true; transport.open(); transport.snapshot();
     if (welcomed === "confirmed") {
       expect(lost).toEqual([]); expect(transport.calls).toHaveLength(1); expect(transport.calls[0]!.session_incarnation).toBe("confirmed"); expect(store.pending).toBe(true);
@@ -99,7 +102,7 @@ test("a reconnect before the confirmed session is used keeps the old lifetime, a
   const store = new ServerCanvasStore(transport, "session-test", () => {}, (work) => { lost.push(work); });
   try {
     transport.snapshot();
-    store.continueAs("confirmed");
+    confirm();
     transport.open(); transport.snapshot();
     transport.sessionIncarnation = "confirmed"; transport.open(); transport.snapshot();
     expect(lost).toEqual([]); expect(store.current()).toEqual(document());
@@ -113,7 +116,7 @@ test("a canvas with no lifetime of its own adopts none from a confirmation (#706
   try {
     transport.snapshot(); transport.isWelcomed = false;
     const next = document(); next.views[0]!.name = "Unbound edit"; await store.save(next);
-    store.continueAs("confirmed");
+    confirm();
     transport.sessionIncarnation = "confirmed"; transport.isWelcomed = true; transport.open();
     expect(lost).toEqual(["unsent"]); expect(transport.calls).toHaveLength(0);
   } finally { store.dispose(); }
@@ -143,4 +146,26 @@ test("R250-R3-01: a server-confirmed edit is never reported as lost on session r
 });
 test("a sent edit without a receipt is reported as uncertain, not lost", async () => {
   expect(await revokeAfter(false)).toEqual(["unconfirmed"]);
+});
+
+test("another account's confirmation changes nothing, so its lifetime still ends the canvas (#706)", async () => {
+  const transport = new Transport(); const lost: string[] = [];
+  const store = new ServerCanvasStore(transport, "session-test", () => {}, (work) => { lost.push(work); });
+  try {
+    transport.snapshot();
+    confirm("someone-else");
+    expect(store.lifetime).toBe("original");
+    transport.sessionIncarnation = "confirmed"; transport.open();
+    expect(lost).toEqual(["none"]); expect(store.current()).toEqual(emptyDocument());
+  } finally { store.dispose(); }
+});
+
+test("the canvas names the confirmed lifetime at once, and stops listening when it is disposed (#706)", () => {
+  const open = new ServerCanvasStore(new Transport(), "session-test");
+  const closed = new ServerCanvasStore(new Transport(), "session-test");
+  closed.dispose();
+  try {
+    confirm();
+    expect(open.lifetime).toBe("confirmed"); expect(closed.lifetime).toBe("original");
+  } finally { open.dispose(); }
 });
