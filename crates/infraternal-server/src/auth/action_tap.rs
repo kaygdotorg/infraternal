@@ -68,6 +68,13 @@ pub(crate) enum TapAction {
     /// Approve an immutable command submitted by a scoped CLI key.
     #[serde(rename = "people.command")]
     PeopleCommand { request: String },
+    /// Approve exactly the immutable scope named by this request.
+    #[cfg(feature = "credential-proxy")]
+    #[serde(rename = "secrets.proxy.grant")]
+    ProxyGrant {
+        /// Digest of the one draft reviewed in the app.
+        request: String,
+    },
 }
 
 impl TapAction {
@@ -81,6 +88,8 @@ impl TapAction {
                 Err(Error::PeopleUsernameInvalid)
             }
             Self::PeopleCommand { request } => super::crypto::valid_secret(request),
+            #[cfg(feature = "credential-proxy")]
+            Self::ProxyGrant { request } => super::crypto::valid_secret(request),
             Self::RotatePeopleInvite { id }
             | Self::CancelPeopleInvite { id }
             | Self::SetPersonRole { id, .. }
@@ -121,6 +130,10 @@ pub(crate) fn digest(action: &TapAction) -> String {
         TapAction::RemovePerson { id } => format!("infraternal/tap/v1|people.remove|{id}"),
         TapAction::PeopleCommand { request } => {
             format!("infraternal/tap/v1|people.command|{request}")
+        }
+        #[cfg(feature = "credential-proxy")]
+        TapAction::ProxyGrant { request } => {
+            format!("infraternal/tap/v1|secrets.proxy.grant|{request}")
         }
     })
 }

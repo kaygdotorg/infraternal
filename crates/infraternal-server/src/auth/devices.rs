@@ -385,6 +385,7 @@ impl Auth {
                         | "actions:dry-run"
                         | "people:read"
                         | "people:write"
+                        | "secrets:proxy"
                 )
             })
         {

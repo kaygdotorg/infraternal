@@ -21,6 +21,7 @@ staging-trust = []
 default = ["mesh", "proxy", "cli-plugin", "ssh", "release", "canvas"]
 canvas = ["dep:infraternal-plugin-canvas"]
 cli-plugin = []
+credential-proxy = ["dep:infraternal-plugin-secrets"]
 mesh = ["dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns"]
 proxy = ["infraternal-agent/proxy"]
 # Opt-in namespace proof compiles the existing node engine in this test process.
@@ -44,6 +45,7 @@ hyper-util = { workspace = true, optional = true }
 tokio-openssl = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 httpdate = "1.0.3"
+infraternal-plugin-secrets = { path = "../plugins/secrets", version = "0.1.0", optional = true }
 infraternal-plugin-ssh = { path = "../plugins/ssh", version = "0.1.0", optional = true }
 infraternal-plugin-api = { workspace = true, features = ["socket-host"] }
 infraternal-plugin-remote = { path = "../plugins/remote", version = "0.1.0", optional = true, default-features = false }

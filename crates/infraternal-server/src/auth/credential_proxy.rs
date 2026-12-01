@@ -1,0 +1,342 @@
+//! Coordinator records for the credential proxy and its app-only standing grants (D415).
+//!
+//! The CLI can submit a draft with a scoped key. The app spends a passkey tap
+//! for that exact immutable draft. The record excludes program proof bytes and
+//! the credential that the proxy will use upstream.
+
+use super::{Auth, Error, Result, TapAction, crypto, hash, random, require_tap_tx};
+use infraternal_plugin_secrets::proxy_policy::{Grant, GrantScope};
+use serde_json::{Value, json};
+use sqlx::{Row as _, Sqlite, Transaction};
+use uuid::Uuid;
+
+/// One permission for proxy management requests. It cannot issue a grant by itself.
+pub(super) const SCOPE: &str = "secrets:proxy";
+/// Drafts expire quickly even when the resulting grant will be open ended.
+const DRAFT_SECS: i64 = 600;
+
+/// Limit requests kept by one person to avoid unactionable stale approvals.
+const MAX_PENDING: i64 = 4;
+
+#[allow(clippy::missing_errors_doc)]
+impl Auth {
+    /// Stage a draft from a scoped request key and return the link for browser review.
+    pub(super) async fn proxy_grant_start(
+        &self,
+        bearer: &str,
+        mut scope: GrantScope,
+        now: i64,
+    ) -> Result<Value> {
+        let key = hash(bearer);
+        let id = Uuid::new_v4();
+        scope.id = *id.as_bytes();
+        let proxy_node = checked_node(scope.proxy_node)?;
+        let program_node = checked_node(scope.program.node)?;
+        let expires_at = scope.expires_at;
+        let scope_json = serde_json::to_string(&scope)?;
+        Grant::from_approval(scope).map_err(|_| Error::Invalid)?;
+        if expires_at.is_some_and(|expiry| expiry <= now) {
+            return Err(Error::Invalid);
+        }
+        let code = zeroize::Zeroizing::new(random());
+        let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
+        let person = self.proxy_operator(&mut tx, &key).await?;
+        require_separate_nodes(&mut tx, proxy_node, program_node).await?;
+        sqlx::query("DELETE FROM credential_proxy_grants WHERE approved_at IS NULL AND request_deadline<=MAX(?,unixepoch())")
+            .bind(now).execute(&mut *tx).await?;
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM credential_proxy_grants WHERE requester=? AND approved_at IS NULL",
+        ).bind(&person).fetch_one(&mut *tx).await?;
+        if pending >= MAX_PENDING {
+            return Err(Error::Throttled);
+        }
+        let deadline = now.saturating_add(DRAFT_SECS);
+        sqlx::query(
+            "INSERT INTO credential_proxy_grants
+             (id,request_hash,requester,requester_key_hash,request_deadline,proxy_node,program_node,scope_json,expires_at)
+             VALUES (?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(id.to_string()).bind(hash(&code)).bind(person).bind(key).bind(deadline)
+        .bind(proxy_node).bind(program_node).bind(scope_json).bind(expires_at)
+        .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(json!({
+            "request": code.as_str(),
+            "approval_url": format!("{}/#proxy-grant={}", self.origin(), code.as_str()),
+            "expires": deadline,
+        }))
+    }
+
+    /// Show the immutable scope to the person who started it, for the app passkey prompt.
+    pub(super) async fn proxy_grant_review(
+        &self,
+        cookie: &str,
+        code: &str,
+        now: i64,
+    ) -> Result<Value> {
+        crypto::valid_secret(code)?;
+        let session = self.session(cookie, now).await?;
+        if !session.people_admin {
+            return Err(Error::Denied);
+        }
+        let request = hash(code);
+        let scope: String = sqlx::query_scalar(
+            "SELECT scope_json FROM credential_proxy_grants
+             WHERE request_hash=? AND requester=? AND approved_at IS NULL
+               AND request_deadline>MAX(?,unixepoch())",
+        )
+        .bind(&request)
+        .bind(&session.user_id)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::Denied)?;
+        Ok(json!({
+            "request": request,
+            "user_id": session.user_id,
+            "scope": serde_json::from_str::<Value>(&scope)?,
+        }))
+    }
+
+    /// Approve only from a live app session and spend its exact tap in the writer transaction.
+    pub(super) async fn proxy_grant_approve(
+        &self,
+        cookie: &str,
+        code: &str,
+        now: i64,
+    ) -> Result<Value> {
+        crypto::valid_secret(code)?;
+        let session = self.session(cookie, now).await?;
+        if !session.people_admin {
+            return Err(Error::Denied);
+        }
+        let request = hash(code);
+        let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
+        let row = sqlx::query(
+            "SELECT id,requester_key_hash,proxy_node,program_node FROM credential_proxy_grants
+             WHERE request_hash=? AND requester=? AND approved_at IS NULL
+               AND request_deadline>MAX(?,unixepoch())
+               AND (expires_at IS NULL OR expires_at>MAX(?,unixepoch()))",
+        )
+        .bind(&request)
+        .bind(&session.user_id)
+        .bind(now)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Denied)?;
+        if self
+            .proxy_operator(&mut tx, row.get("requester_key_hash"))
+            .await?
+            != session.user_id
+        {
+            return Err(Error::Denied);
+        }
+        require_separate_nodes(&mut tx, row.get("proxy_node"), row.get("program_node")).await?;
+        require_tap_tx(
+            &mut tx,
+            &hash(cookie),
+            &session.user_id,
+            &TapAction::ProxyGrant { request },
+            now,
+        )
+        .await?;
+        let id: &str = row.get("id");
+        sqlx::query("UPDATE credential_proxy_grants SET approved_at=MAX(?,unixepoch()) WHERE id=?")
+            .bind(now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        write_audit(&mut tx, &session.user_id, "secrets.proxy.approve", id, now).await?;
+        tx.commit().await?;
+        Ok(json!({"grant": id}))
+    }
+
+    /// Let the initiating key check its request. No new credential is sent with the receipt.
+    pub(super) async fn proxy_grant_result(
+        &self,
+        bearer: &str,
+        code: &str,
+        now: i64,
+    ) -> Result<Value> {
+        crypto::valid_secret(code)?;
+        let key = hash(bearer);
+        let mut tx = self.pool.begin().await?;
+        let person = self.proxy_operator(&mut tx, &key).await?;
+        let row = sqlx::query(
+            "SELECT id,approved_at FROM credential_proxy_grants
+             WHERE request_hash=? AND requester=? AND requester_key_hash=?
+               AND request_deadline>MAX(?,unixepoch())",
+        )
+        .bind(hash(code))
+        .bind(person)
+        .bind(key)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Denied)?;
+        tx.commit().await?;
+        if row.get::<Option<i64>, _>("approved_at").is_some() {
+            Ok(json!({"state":"done","grant":row.get::<&str, _>("id")}))
+        } else {
+            Ok(json!({"state":"pending"}))
+        }
+    }
+
+    /// Revoke from a currently scoped operator key. New use of this record fails immediately.
+    pub(super) async fn proxy_grant_revoke(
+        &self,
+        bearer: &str,
+        id: &str,
+        now: i64,
+    ) -> Result<Value> {
+        let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?.to_string();
+        let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
+        let actor = self.proxy_operator(&mut tx, &hash(bearer)).await?;
+        let updated = sqlx::query(
+            "UPDATE credential_proxy_grants SET revoked_at=MAX(?,unixepoch())
+             WHERE id=? AND approved_at IS NOT NULL AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if updated != 0 {
+            write_audit(&mut tx, &actor, "secrets.proxy.revoke", &id, now).await?;
+        }
+        tx.commit().await?;
+        Ok(json!({"revoked":updated != 0}))
+    }
+
+    /// Assign or unassign the role with a scoped operator key (D410).
+    pub(super) async fn proxy_set_role(
+        &self,
+        bearer: &str,
+        node: u64,
+        assigned: bool,
+        now: i64,
+    ) -> Result<Value> {
+        let node = checked_node(node)?;
+        let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
+        let actor = self.proxy_operator(&mut tx, &hash(bearer)).await?;
+        let changed = if assigned {
+            let eligible: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM mesh_nodes n
+                 WHERE n.id=? AND NOT EXISTS (SELECT 1 FROM credential_proxy_grants g
+                   WHERE g.program_node=n.id AND g.approved_at IS NOT NULL AND g.revoked_at IS NULL
+                     AND (g.expires_at IS NULL OR g.expires_at>MAX(?,unixepoch()))))",
+            )
+            .bind(node)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !eligible {
+                return Err(Error::Denied);
+            }
+            sqlx::query("INSERT OR IGNORE INTO credential_proxy_nodes (node_id) VALUES (?)")
+                .bind(node)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+        } else {
+            sqlx::query("DELETE FROM credential_proxy_nodes WHERE node_id=?")
+                .bind(node)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+        };
+        if changed != 0 {
+            if !assigned {
+                // A later assignment starts with a new set of approvals.
+                sqlx::query(
+                    "UPDATE credential_proxy_grants SET revoked_at=MAX(?,unixepoch())
+                     WHERE proxy_node=? AND approved_at IS NOT NULL AND revoked_at IS NULL",
+                )
+                .bind(now)
+                .bind(node)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("DELETE FROM credential_proxy_grants WHERE proxy_node=? AND approved_at IS NULL")
+                    .bind(node).execute(&mut *tx).await?;
+            }
+            let action = if assigned {
+                "secrets.proxy.mark"
+            } else {
+                "secrets.proxy.unmark"
+            };
+            write_audit(&mut tx, &actor, action, &node.to_string(), now).await?;
+        }
+        tx.commit().await?;
+        Ok(json!({"assigned":assigned,"changed":changed != 0}))
+    }
+
+    /// Check the initiating scoped key and the operator's role in the same transaction.
+    async fn proxy_operator(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        key_hash: &str,
+    ) -> Result<String> {
+        let person = self
+            .api_authorize_key_hash_tx(tx, key_hash, SCOPE, None)
+            .await?
+            .ok_or(Error::Denied)?;
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND removed_at IS NULL AND (owner=1 OR admin=1))",
+        ).bind(&person).fetch_one(&mut **tx).await?;
+        if !allowed {
+            return Err(Error::Denied);
+        }
+        Ok(person)
+    }
+}
+
+/// Convert a live mesh ID without folding large input onto another node.
+fn checked_node(node: u64) -> Result<i64> {
+    i64::try_from(node)
+        .ok()
+        .filter(|node| *node > 0)
+        .ok_or(Error::Invalid)
+}
+
+/// Require an assigned target, and an existing caller that holds no proxy role.
+async fn require_separate_nodes(
+    tx: &mut Transaction<'_, Sqlite>,
+    proxy: i64,
+    program: i64,
+) -> Result<()> {
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM credential_proxy_nodes WHERE node_id=?)
+           AND EXISTS(SELECT 1 FROM mesh_nodes n WHERE n.id=? AND
+             NOT EXISTS(SELECT 1 FROM credential_proxy_nodes r WHERE r.node_id=n.id))",
+    )
+    .bind(proxy)
+    .bind(program)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !allowed {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+
+/// Record the authority change alongside the state change, with no proof or credentials.
+async fn write_audit(
+    tx: &mut Transaction<'_, Sqlite>,
+    actor: &str,
+    action: &str,
+    id: &str,
+    now: i64,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
+         VALUES (?,?,?,0,MAX(?,unixepoch()),'{}')",
+    )
+    .bind(actor)
+    .bind(action)
+    .bind(id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}

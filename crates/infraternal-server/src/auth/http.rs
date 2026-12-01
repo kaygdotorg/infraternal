@@ -182,6 +182,17 @@ struct PeopleRegistration {
     display_name: Option<String>,
 }
 
+/// Set a coordinator-owned proxy role assignment by stable mesh ID.
+#[cfg(feature = "credential-proxy")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProxyRole {
+    /// The node whose role is changed.
+    node: u64,
+    /// Whether this node should hold the credential proxy role.
+    assigned: bool,
+}
+
 /// Identify a roster item by its stable account or reservation ID.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -585,7 +596,7 @@ async fn execute(
                 .people_removal
                 .as_ref()
                 .ok_or(Error::RemoteUnavailable)?;
-            let key = people_command_bearer(headers)?;
+            let key = command_bearer(headers)?;
             state
                 .people_commands
                 .start(auth, key, body(value)?, now)
@@ -593,7 +604,7 @@ async fn execute(
         }
         #[cfg(feature = "remote")]
         "people-command-result" => {
-            let key = people_command_bearer(headers)?;
+            let key = command_bearer(headers)?;
             let b: Token = body(value)?;
             state
                 .people_commands
@@ -620,6 +631,46 @@ async fn execute(
                 .approve(auth, removal, cookie(headers)?, &b.token, now)
                 .await?;
             json!({"ok":true})
+        }
+        #[cfg(feature = "credential-proxy")]
+        "proxy-grant-start" => {
+            auth.proxy_grant_start(command_bearer(headers)?, body(value)?, now)
+                .await?
+        }
+        #[cfg(feature = "credential-proxy")]
+        "proxy-grant-review" => {
+            let request: Token = body(value)?;
+            auth.proxy_grant_review(cookie(headers)?, &request.token, now)
+                .await?
+        }
+        #[cfg(feature = "credential-proxy")]
+        "proxy-grant-approve" => {
+            let request: Token = body(value)?;
+            auth.proxy_grant_approve(cookie(headers)?, &request.token, now)
+                .await?
+        }
+        #[cfg(feature = "credential-proxy")]
+        "proxy-grant-result" => {
+            let request: Token = body(value)?;
+            auth.proxy_grant_result(command_bearer(headers)?, &request.token, now)
+                .await?
+        }
+        #[cfg(feature = "credential-proxy")]
+        "proxy-grant-revoke" => {
+            let request: PeopleId = body(value)?;
+            auth.proxy_grant_revoke(command_bearer(headers)?, &request.id, now)
+                .await?
+        }
+        #[cfg(feature = "credential-proxy")]
+        "proxy-set-role" => {
+            let request: ProxyRole = body(value)?;
+            auth.proxy_set_role(
+                command_bearer(headers)?,
+                request.node,
+                request.assigned,
+                now,
+            )
+            .await?
         }
         "people-invite" => {
             let b: PeopleInvite = body(value)?;
@@ -914,8 +965,8 @@ async fn require_signed_out(auth: &Auth, headers: &HeaderMap, now: i64) -> super
 }
 
 /// CLI request and receipt endpoints accept bearer authority alone.
-#[cfg(feature = "remote")]
-fn people_command_bearer(headers: &HeaderMap) -> super::Result<&str> {
+#[cfg(any(feature = "remote", feature = "credential-proxy"))]
+fn command_bearer(headers: &HeaderMap) -> super::Result<&str> {
     if headers.contains_key(header::COOKIE) {
         return Err(Error::Denied);
     }
@@ -1073,7 +1124,14 @@ async fn ingress(
     // CLI approval polling uses its own bearer capability, never a browser cookie.
     if !matches!(
         action,
-        "device-start" | "device-redeem" | "people-command-start" | "people-command-result"
+        "device-start"
+            | "device-redeem"
+            | "people-command-start"
+            | "people-command-result"
+            | "proxy-grant-start"
+            | "proxy-grant-result"
+            | "proxy-grant-revoke"
+            | "proxy-set-role"
     ) && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
     {
         return Err(Error::Denied);
