@@ -1627,7 +1627,7 @@ async fn request_local_retirement(
         root.as_ref(),
         256,
         &mut false,
-        None,
+        Some(local_retirement::ASKS_AGAIN),
     )
     .await
     .map_err(|_| refused())?;

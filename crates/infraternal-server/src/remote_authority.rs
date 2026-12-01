@@ -839,7 +839,8 @@ impl EnrollmentStore {
 
     /// Subscribe before reading so a concurrent durable receipt cannot be lost.
     /// No background waiter, polling timer or database connection is held idle.
-    async fn wait_login_cleanup(&self, host: Uuid) -> Result<(), EnrollmentError> {
+    /// The caller bounds the wait; dropping it changes nothing.
+    pub(crate) async fn wait_login_cleanup(&self, host: Uuid) -> Result<(), EnrollmentError> {
         let mut changed = self.2.subscribe();
         loop {
             let confirmed: bool =

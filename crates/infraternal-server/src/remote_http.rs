@@ -456,26 +456,43 @@ async fn revoke(
 
 /// Accept the exact installed host's signature and say how far its removal is.
 ///
-/// `204`: retired. `202`: recorded, and the linked host's cleanup receipt is on its way, so
-/// ask again. `200`: recorded, but the host is not linked, so waiting will not help. A
-/// client from before #717 reads anything but `204` as "the server may still list this host".
+/// `204`: retired. For a command that sends `Prefer: respond-async`, `202` means recorded,
+/// and the linked host's cleanup receipt is on its way, so ask again; `200` means recorded,
+/// but the host is not linked, so waiting will not help.
+///
+/// A command from before #717 asks once, removes the agent after any answer but `204` and
+/// so would end the receipt it waits for. Without the header the request therefore waits
+/// for the receipt, until the admission deadline answers `408`.
 async fn retire_local(
     State(api): State<Api>,
+    headers: HeaderMap,
     Json(request): Json<local_retirement::Request>,
 ) -> Result<StatusCode, StatusCode> {
     let now = now()?;
+    let refused = |error| match error {
+        crate::enrollment::EnrollmentError::Denied => StatusCode::FORBIDDEN,
+        crate::enrollment::EnrollmentError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+    };
     let retirement = api
         .store
         .retire_from_installation(&request, now)
         .await
-        .map_err(|error| match error {
-            crate::enrollment::EnrollmentError::Denied => StatusCode::FORBIDDEN,
-            crate::enrollment::EnrollmentError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
-        })?;
+        .map_err(refused)?;
+    let asks_again = headers
+        .get_all("prefer")
+        .iter()
+        .any(|value| value == local_retirement::ASKS_AGAIN);
     Ok(match retirement {
         Retirement::Complete => StatusCode::NO_CONTENT,
-        Retirement::Waiting => StatusCode::ACCEPTED,
-        Retirement::Unlinked => StatusCode::OK,
+        Retirement::Waiting if asks_again => StatusCode::ACCEPTED,
+        Retirement::Unlinked if asks_again => StatusCode::OK,
+        Retirement::Waiting | Retirement::Unlinked => {
+            api.store
+                .wait_login_cleanup(request.host_id)
+                .await
+                .map_err(refused)?;
+            StatusCode::NO_CONTENT
+        }
     })
 }
 

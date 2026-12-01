@@ -5,6 +5,11 @@ use uuid::Uuid;
 
 /// Public HTTPS endpoint used by the uninstall command.
 pub const PATH: &str = "/remote/local-retirement";
+/// The `Prefer` value of a command that asks again until the removal is complete (#717).
+///
+/// A server then answers at once with how far the removal is. Without it the server waits
+/// for the host's receipt inside the request, as an older command expects.
+pub const ASKS_AGAIN: &str = "respond-async";
 
 /// A short-lived statement signed by the installation's current host key.
 #[derive(Deserialize, Serialize)]

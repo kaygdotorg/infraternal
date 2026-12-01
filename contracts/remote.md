@@ -534,3 +534,11 @@ response names the service, binary and data that may remain for local removal.
 The CLI uses the same HTTPS start/finish routes, with session and passkey proof
 only on bounded private stdin. Its default output is organized human text;
 `--json` exposes the structured preview or result.
+
+A local uninstall on the host retires it with `POST /remote/local-retirement`,
+signed with the enrolled host key (#717). `204` means the host is retired. A
+command that sends `Prefer: respond-async` gets an answer at once: `202` means the
+linked host's receipt is on its way and the command asks again; `200` means the
+removal is recorded and the host is not linked. Without that header (a command
+from before #717, which asks once) the request waits for the receipt and answers
+`204`, or `408` at the five-second deadline.
