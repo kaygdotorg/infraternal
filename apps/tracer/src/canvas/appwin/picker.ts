@@ -124,6 +124,7 @@ export class Picker {
 
   /** Closes the popover; `source` says whether the pointer or the keyboard caused it, so focus returns sensibly. */
   close(): void { this.popover.close(); }
+  /** Stops listeners and polling when the picker closes. */
   private dispose(): void { this.life.abort(); this.stopPoll(); this.stopPairedRows(); }
 
   private find(id: string): Row | undefined { return this.all().find((r) => r.id === id); }
@@ -186,6 +187,7 @@ export class Picker {
     return mark;
   }
 
+  /** Builds one accessible app or shell option in the picker. */
   private rowEl(row: Row): HTMLElement {
     const node = el("button", "cl-sx-main aw-row ui-list-tint");
     node.type = "button";

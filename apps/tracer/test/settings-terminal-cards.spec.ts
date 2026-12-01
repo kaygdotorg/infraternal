@@ -5,11 +5,14 @@ import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
 import { expectInlineSettingCard } from "./settings-card-row-audit";
 
+/** Directory where this spec writes screenshots. */
 const captures = tracerEvidencePath("terminal-settings");
+/** Desktop and phone viewports checked for each theme. */
 const sizes = [
   { width: 1440, height: 900, touch: false, dpr: 2 },
   { width: 393, height: 852, touch: true, dpr: 3 },
 ] as const;
+/** Terminal Settings pages whose grouped controls this spec measures. */
 const pages = [
   { id: "scrollback", title: "Scrollback", setting: "scrollback-lines" },
   { id: "multiplexer", title: "Multiplexer", setting: "multiplexer-offer" },

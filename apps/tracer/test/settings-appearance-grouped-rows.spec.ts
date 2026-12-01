@@ -4,11 +4,14 @@ import { resolve } from "node:path";
 import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
 
+/** Directory where this spec writes screenshots. */
 const captures = tracerEvidencePath("appearance-settings");
+/** Desktop and phone viewports checked for each theme. */
 const sizes = [
   { width: 1440, height: 900, touch: false, dpr: 2 },
   { width: 393, height: 852, touch: true, dpr: 3 },
 ] as const;
+/** Appearance Settings pages whose rows this spec measures. */
 const pages = [
   { id: "themes", title: "Themes" },
   { id: "layout", title: "Layout" },

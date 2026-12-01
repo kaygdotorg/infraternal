@@ -5,7 +5,9 @@ import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
 import { expectInlineSettingCard } from "./settings-card-row-audit";
 
+/** Directory where this spec writes screenshots. */
 const captures = tracerEvidencePath("updates-settings-controls");
+/** Desktop and phone viewports checked for each theme. */
 const sizes = [
   { width: 1440, height: 900, touch: false, dpr: 2 },
   { width: 393, height: 852, touch: true, dpr: 3 },

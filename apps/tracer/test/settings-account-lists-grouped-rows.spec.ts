@@ -5,11 +5,14 @@ import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
 import { expectInlineSettingCard } from "./settings-card-row-audit";
 
+/** Directory where this spec writes screenshots. */
 const captures = tracerEvidencePath("account-settings-lists");
+/** Desktop and phone viewports checked for each theme. */
 const sizes = [
   { width: 1440, height: 900, touch: false, dpr: 2 },
   { width: 393, height: 852, touch: true, dpr: 3 },
 ] as const;
+/** Account Settings pages whose list rows this spec measures. */
 const pages = [
   { id: "apps", title: "Apps", window: "s-you-apps" },
   { id: "devices", title: "Devices", window: "s-you-devices" },

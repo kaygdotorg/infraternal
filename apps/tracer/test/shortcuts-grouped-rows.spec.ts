@@ -1,14 +1,34 @@
 /** The shared keyboard-shortcut view uses one inset card per area, with full-width rows and touch-sized targets. */
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
-import { expect, test } from "playwright/test";
+import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
 
+/** Directory where this spec writes screenshots. */
 const captures = tracerEvidencePath("shortcuts");
+/** Desktop and phone viewports checked for each theme. */
 const sizes = [
   { width: 1440, height: 900, touch: false, dpr: 2 },
   { width: 393, height: 852, touch: true, dpr: 3 },
 ] as const;
+
+/** Waits for the canvas camera to stop moving after a view change. */
+async function waitForCamera(page: Page): Promise<void> {
+  await page.evaluate(async () => {
+    const probe = (window as unknown as { __tracerClusters: { camera(): { cx: number; cy: number; z: number; tx: number; ty: number } } }).__tracerClusters;
+    const read = (): number[] => { const camera = probe.camera(); return [camera.cx, camera.cy, camera.z, camera.tx, camera.ty]; };
+    const frame = (): Promise<void> => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+    let previous = read(), still = 0;
+    for (let count = 0; count < 120; count++) {
+      await frame();
+      const next = read();
+      still = next.every((value, index) => Math.abs(value - previous[index]!) < 0.01) ? still + 1 : 0;
+      if (still >= 8) return;
+      previous = next;
+    }
+    throw new Error("Canvas camera did not settle after the view change");
+  });
+}
 
 for (const theme of ["ink", "paper"]) for (const size of sizes) {
   test(`Keyboard shortcuts uses grouped cards in ${theme} at ${size.width}x${size.height}`, async ({ browser }) => {
@@ -24,9 +44,12 @@ for (const theme of ["ink", "paper"]) for (const size of sizes) {
     try {
       await page.goto(`/?mock=1&proto=clusters&scene=1&theme=${theme}&bg=none&sessions=1`);
       await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
-      await page.waitForTimeout(1_200);
+      const consoleWindow = page.locator('.ui-window[data-window-id="console"]');
+      await expect(consoleWindow).toBeVisible();
       await page.evaluate(() => (window as unknown as { __tracerClusters: { flyView(id: string): void } }).__tracerClusters.flyView("console"));
-      await page.waitForTimeout(1_500);
+      await expect.poll(() => page.evaluate(() => (window as unknown as { __tracerClusters: { activeWindow(): string | undefined } }).__tracerClusters.activeWindow())).toBe("console");
+      await waitForCamera(page);
+      await expect(consoleWindow).toBeInViewport({ ratio: 0.5 });
       await page.keyboard.press("Control+Shift+Slash");
       const panel = page.locator(".ui-shortcuts");
       await expect(panel).toBeVisible();

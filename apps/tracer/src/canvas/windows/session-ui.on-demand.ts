@@ -373,6 +373,7 @@ export function createSessionUi(cx: Ctx): SessionUiPart {
       if (confirm) { confirm.close(false); confirm = undefined; }
     }
 
+    /** Rebuilds session groups from the current host inventory and status. */
     render(): void {
       this.swipes.splice(0).forEach((stop) => stop());
       const host = this.rec.model.host;
@@ -418,6 +419,7 @@ export function createSessionUi(cx: Ctx): SessionUiPart {
       return node;
     }
 
+    /** Builds one session row with its state, activity and current-window mark. */
     private row(host: string, s: SessionRecord): HTMLElement {
       const li = el("li", "cl-sx-row ui-list-tint");
       li.dataset.id = s.id;

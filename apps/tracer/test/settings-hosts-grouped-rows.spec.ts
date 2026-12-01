@@ -7,11 +7,14 @@ import { resolve } from "node:path";
 import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
 
+/** Directory where this spec writes screenshots. */
 const captures = tracerEvidencePath("hosts");
+/** Desktop and phone viewports checked for each theme. */
 const sizes = [
   { width: 1440, height: 900, touch: false, dpr: 2 },
   { width: 393, height: 852, touch: true, dpr: 3 },
 ] as const;
+/** Selector for the Terminal → Hosts Settings window. */
 const windowSelector = '.ui-window[data-window-id="s-terminal-hosts"]';
 
 /** Opens the supported Terminal → Hosts window and waits for the grouped rows to render. */

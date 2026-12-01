@@ -461,6 +461,7 @@ export class Wizard {
     this.refreshDiscovery(page);
   }
 
+  /** Rebuilds wizard rows and status copy from the latest discovery state. */
   private renderList(page: HTMLElement): void {
     const list = page.querySelector<HTMLElement>(".ah-list")!;
     const rows = this.listed();

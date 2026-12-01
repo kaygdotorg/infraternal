@@ -4,8 +4,11 @@ import { resolve } from "node:path";
 import { expect, test } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
 
+/** Directory where this spec writes screenshots. */
 const captures = tracerEvidencePath("appwin-picker-grouped-rows");
+/** Platform shortcut that opens the app and shell picker. */
 const paletteShortcut = process.platform === "darwin" ? "Meta+K" : "Control+Shift+K";
+/** Desktop and phone viewports checked for each theme. */
 const sizes = [
   { width: 1440, height: 900, touch: false, dpr: 2 },
   { width: 393, height: 852, touch: true, dpr: 3 },

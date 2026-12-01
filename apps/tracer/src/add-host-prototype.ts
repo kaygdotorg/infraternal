@@ -342,6 +342,7 @@ export async function mountAddHostPrototype(core: CoreScreen, canvas: CanvasCont
       </label>`;
     }
 
+    /** Builds the discovery step and its shared list of reachable hosts. */
     private renderDiscovery(page: HTMLElement): void {
       page.innerHTML = `<h1 class="ah-title">Add hosts</h1>
         <p class="ah-lede">Hosts this server can reach. Nothing logs in until you continue.</p>
@@ -415,6 +416,7 @@ export async function mountAddHostPrototype(core: CoreScreen, canvas: CanvasCont
       this.updateCount();
     }
 
+    /** Rebuilds host rows from the current discoveries, typed entries and filter. */
     private renderList(page: HTMLElement): void {
       const list = page.querySelector<HTMLElement>(".ah-list")!;
       list.innerHTML = `<label class="ah-row ah-candidate ui-list-tint" hidden>

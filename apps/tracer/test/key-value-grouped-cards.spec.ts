@@ -3,12 +3,16 @@ import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
+import { settled } from "./glass-settled";
 
+/** Directory where this spec writes screenshots. */
 const captures = tracerEvidencePath("key-value");
+/** Desktop and phone viewports checked for each theme. */
 const sizes = [
   { width: 1440, height: 900, touch: false, dpr: 2 },
   { width: 393, height: 852, touch: true, dpr: 3 },
 ] as const;
+/** Settings pages whose key/value rows this spec measures. */
 const pages = [
   { route: "you.passkeys", title: "Passkeys" },
   { route: "you.recovery", title: "Recovery" },
@@ -66,7 +70,8 @@ async function openDetails(page: Page, theme: string, size: typeof sizes[number]
   await expect(pill).toBeVisible();
   await pill.click();
   await expect(page.locator(".canvas-popover .ui-kv-row.ui-list-tint").first()).toBeVisible();
-  await page.waitForTimeout(350);
+  await expect(page.locator(".canvas-popover")).toHaveAttribute("data-glass-under", /./);
+  await settled(page, ".canvas-popover");
   await page.evaluate(() => document.fonts.ready);
   await page.addStyleTag({ content: ".test-double-badge, .cl-mockup, .perf-hud, .ui-toast { display: none !important; }" });
 }

@@ -5,11 +5,14 @@ import { expect, test, type Page } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
 import { expectInlineSettingCard } from "./settings-card-row-audit";
 
+/** Directory where this spec writes screenshots. */
 const captures = tracerEvidencePath("machine-settings-controls");
+/** Desktop and phone viewports checked for each theme. */
 const sizes = [
   { width: 1440, height: 900, touch: false, dpr: 2 },
   { width: 393, height: 852, touch: true, dpr: 3 },
 ] as const;
+/** Machine Settings pages whose rows this spec measures. */
 const pages = [
   { id: "new-machines", title: "New Machines", count: 5 },
   { id: "app-windows", title: "App Windows", count: 1 },

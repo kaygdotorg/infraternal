@@ -8,11 +8,14 @@ import { resolve } from "node:path";
 import { expect, test } from "playwright/test";
 import { tracerEvidencePath } from "./evidence-path";
 
+/** Directory where this spec writes screenshots. */
 const captures = tracerEvidencePath("typing");
+/** Desktop and phone viewports checked for each theme. */
 const sizes = [
   { width: 1440, height: 900, touch: false, dpr: 2 },
   { width: 393, height: 852, touch: true, dpr: 3 },
 ] as const;
+/** Selector for the Terminal → Typing Settings window. */
 const windowSelector = '.ui-window[data-window-id="s-terminal-typing"]';
 
 /** Opens the real Settings Typing window from its supported route and waits for both row groups to render. */
