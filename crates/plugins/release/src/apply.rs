@@ -955,11 +955,14 @@ fn remove_entry(lock: &Locked, path: &Path) -> Result<(), &'static str> {
     lock.sync()
 }
 
+/// Flush the folder `path` so renames and unlinks inside it survive a crash (D16).
+pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
 /// Flush the folder `path` so renames inside it survive a crash.
 fn sync(path: &Path) -> Result<(), ()> {
-    File::open(path)
-        .and_then(|folder| folder.sync_all())
-        .map_err(|_| ())
+    sync_dir(path).map_err(|_| ())
 }
 
 /// Unit tests for install, the marker, resume, commit and undo.

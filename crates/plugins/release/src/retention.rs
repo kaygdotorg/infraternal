@@ -1,4 +1,4 @@
-//! Retention of downloaded release folders on a server (#580; D251, D295).
+//! Retention of downloaded release folders on a server (#580; D251, D295, D414).
 //!
 //! A server downloads signed releases into two places under its data folder:
 //! - `<data>/updates/releases/<version>/` — installed server images and web builds
@@ -6,34 +6,40 @@
 //! - `<data>/releases/<version>/` — cached add-host payloads populated by the server's
 //!   release payload resolver.
 //!
-//! Without retention, both folders grow on every update. This module keeps the newest
-//! [`KEEP_RELEASES`] valid release folders (by version order) in each directory, plus
-//! any release that is currently protected:
+//! Without retention, both folders grow on every update. Under D414, this module keeps
+//! the newest [`KEEP_RELEASES`] valid release folders (by version order on the running
+//! channel) in each directory, plus any release that is currently protected:
 //! - the running release,
-//! - the staged release (if any), and
-//! - the release that a D295 undo would restore.
+//! - the staged release (if any),
+//! - the release recorded in `previous/from.json` for a D295 undo, and
+//! - the switch source (`trial.from_version`) when different from `previous/from.json`.
 //!
 //! Keeping protected releases may leave more than [`KEEP_RELEASES`] folders on disk when
-//! the running, staged or undo release is older than the newest three.
+//! a protected release is older than the newest three or belongs to a prior channel.
 //!
-//! **Crash safety (P7).** Each removed release is renamed to a hidden `.pruning-<uuid>`
-//! folder in the same directory, the parent directory is flushed, and only then is the
-//! hidden folder deleted. A crash between rename and delete never leaves a half-deleted
-//! release under a valid version name; the next pruning pass sweeps leftover
-//! `.pruning-<uuid>` folders.
+//! **Crash safety (P7).** Each removed release is checked for ownership, renamed to a
+//! hidden `.pruning-<uuid>` folder in the same directory, the parent directory is
+//! flushed, and only then is the hidden folder deleted. If the flush fails, deletion is
+//! skipped. A crash between rename and delete never leaves a half-deleted release under
+//! a valid version name; the next pruning pass sweeps leftover `.pruning-<uuid>` folders.
 //!
-//! **Non-fatal errors.** Retention runs only after a switch passes its health check and
-//! commits ([`crate::apply::commit`]). Any rename or delete error is logged and recorded
-//! in [`PruneReport::failed`] so it is retried next time, and never fails the update.
-use crate::update::{open_private, status_of};
+//! **Non-blocking and non-fatal.** After a warm switch commits and opens terminal
+//! admission, retention runs in its own blocking task under the updates lock
+//! ([`prune_server_locked`]). It also runs after `server update adopt` and before
+//! staging fails for lack of disk space. Any rename or delete error is logged and
+//! recorded in [`PruneReport::failed`] so it is retried next time, and never fails the
+//! update.
+use crate::{
+    apply::sync_dir,
+    update::{private_directory_owned_by, staged_version as disk_staged_version, status_of},
+};
 use std::{
     cmp::Ordering,
-    io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
-/// Number of newest release folders kept in each releases directory on a server (#580).
+/// Number of newest release folders kept in each releases directory on a server (#580, D414).
 pub const KEEP_RELEASES: usize = 3;
 
 /// Hidden prefix used when moving a release aside before deleting it.
@@ -42,9 +48,6 @@ pub const KEEP_RELEASES: usize = 3;
 /// [`infraternal_plugin_api::release_version::channel`] so no release reader treats an
 /// interrupted deletion as a valid release.
 pub(crate) const PRUNING_PREFIX: &str = ".pruning-";
-
-/// Largest `staged/VERSION` file read when discovering a staged release version.
-const MAX_VERSION_FILE: u64 = 128;
 
 /// Release versions that retention must never delete, even if keeping them leaves more
 /// than [`KEEP_RELEASES`] folders on disk (#580).
@@ -410,10 +413,10 @@ pub fn prune_server(
     (updates_report, payloads_report)
 }
 
-/// Read the currently staged release version from `updates/staged/VERSION` if present,
-/// falling back to `state.staged` when valid.
+/// Read the currently staged release version via [`crate::update::staged_version`],
+/// falling back to `state.staged` when valid (D16).
 fn staged_version(updates: &Path, state: &crate::update::UpdateState) -> Option<String> {
-    if let Some(version) = read_version_file(&updates.join("staged").join("VERSION")) {
+    if let Some(version) = disk_staged_version(updates) {
         return Some(version);
     }
     state
@@ -421,20 +424,6 @@ fn staged_version(updates: &Path, state: &crate::update::UpdateState) -> Option<
         .as_deref()
         .filter(|version| infraternal_plugin_api::release_version::channel(version).is_some())
         .map(str::to_owned)
-}
-
-/// Read and validate a private `VERSION` file; `None` if absent, unsafe or malformed.
-fn read_version_file(path: &Path) -> Option<String> {
-    let file = open_private(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(MAX_VERSION_FILE + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_VERSION_FILE {
-        return None;
-    }
-    let text = std::str::from_utf8(&bytes).ok()?.trim();
-    infraternal_plugin_api::release_version::channel(text).map(|_| text.to_owned())
 }
 
 /// Whether `name` is one of our `.pruning-<uuid>` hidden folders.
@@ -454,21 +443,16 @@ enum DirCheck {
     Ok,
 }
 
-/// Check without following symlinks that `path` is a private (0700) directory owned by `expected_uid`.
+/// Check without following symlinks that `path` is a private (0700) directory owned by
+/// `expected_uid`, reusing [`crate::update::private_directory_owned_by`] (D16).
 fn verify_private_dir(path: &Path, expected_uid: u32) -> DirCheck {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return DirCheck::Missing,
         Err(_) => return DirCheck::Unsafe("could not stat releases directory"),
     };
-    if !metadata.is_dir() {
-        return DirCheck::Unsafe("releases path is not a real directory");
-    }
-    if metadata.uid() != expected_uid {
-        return DirCheck::Unsafe("releases directory is not owned by the server user");
-    }
-    if metadata.mode() & 0o077 != 0 {
-        return DirCheck::Unsafe("releases directory has group or world permissions");
+    if !private_directory_owned_by(&metadata, expected_uid) {
+        return DirCheck::Unsafe("releases directory is not a private directory owned by the server user");
     }
     DirCheck::Ok
 }
@@ -492,11 +476,6 @@ fn delete_owned_entry(path: &Path, expected_uid: u32) -> std::io::Result<()> {
     } else {
         std::fs::remove_file(path)
     }
-}
-
-/// Flush `path` so renames and unlinks inside it survive a crash.
-fn sync_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::File::open(path)?.sync_all()
 }
 
 /// Unit tests for server release retention (#580).

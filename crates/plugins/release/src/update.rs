@@ -994,7 +994,7 @@ pub(crate) fn status_of(directory: &Path, current: &str) -> UpdateState {
 /// tests. Anything that acts on the staged release uses [`Updater::inspect_staged`].
 /// A `staged/` that is not a private directory of ours, or a VERSION that is not a
 /// private regular file, reads as `None`.
-fn staged_version(directory: &Path) -> Option<String> {
+pub(crate) fn staged_version(directory: &Path) -> Option<String> {
     use std::io::Read;
     let folder = directory.join("staged");
     if !std::fs::symlink_metadata(&folder).is_ok_and(|m| private_directory(&m)) {
@@ -1013,12 +1013,15 @@ fn staged_version(directory: &Path) -> Option<String> {
 
 /// Whether `metadata` (from `lstat`, so a symlink is never a directory) is a directory
 /// owned by this user with no group or other access.
-#[allow(clippy::verbose_bit_mask)]
 fn private_directory(metadata: &std::fs::Metadata) -> bool {
+    private_directory_owned_by(metadata, nix::unistd::geteuid().as_raw())
+}
+
+/// Whether `metadata` (from `lstat`, so a symlink is never a directory) is a directory
+/// owned by `expected_uid` with no group or other access.
+pub(crate) fn private_directory_owned_by(metadata: &std::fs::Metadata, expected_uid: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
-    metadata.is_dir()
-        && metadata.uid() == nix::unistd::geteuid().as_raw()
-        && metadata.mode() & 0o077 == 0
+    metadata.is_dir() && metadata.uid() == expected_uid && metadata.mode() & 0o077 == 0
 }
 
 /// Remove `staged/` under `lock` and record what was removed and why in `state`.

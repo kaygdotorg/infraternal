@@ -291,9 +291,7 @@ fn make_private(path: &Path) -> Result<(), &'static str> {
 
 /// Flush the folder `path` so the rename inside it survives a crash.
 fn sync(path: &Path) -> Result<(), &'static str> {
-    File::open(path)
-        .and_then(|folder| folder.sync_all())
-        .map_err(|_| "the release could not be saved")
+    crate::apply::sync_dir(path).map_err(|_| "the release could not be saved")
 }
 
 /// Unit checks for installing a release folder by hand.
