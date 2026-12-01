@@ -1307,6 +1307,49 @@ func aFailedEraseKeepsTheProfile() async {
     }
 }
 
+/// A dead extension cannot leave Forget waiting, and later replies cannot
+/// change the outcome. A new request can still complete.
+@MainActor
+func aMissingProviderReplyEnds() async {
+    let savedReply = Shared<(@Sendable (Result<Data, Error>) -> Void)?>(nil)
+    do {
+        _ = try await ProviderReplyWait.receive(timeout: .milliseconds(10)) { reply in
+            savedReply.update { $0 = reply }
+        }
+        report.expect(false, "a missing reply was accepted")
+    } catch {
+        report.expect(error is ProviderReplyWait.NoReply, "unexpected error: \(error)")
+    }
+    savedReply.value?(.success(Data([9])))
+
+    do {
+        let bytes = try await ProviderReplyWait.receive(timeout: .seconds(1)) { reply in
+            reply(.success(Data([1])))
+            reply(.success(Data([2])))
+        }
+        report.expect(bytes == Data([1]), "a duplicate reply replaced the first one")
+    } catch {
+        report.expect(false, "a retry with a reply failed: \(error)")
+    }
+}
+
+/// Stop can cancel a join while the extension still owns its pending callback.
+@MainActor
+func aCancelledProviderWaitEnds() async {
+    let started = Shared(false)
+    let request = Task {
+        try await ProviderReplyWait.receive { _ in started.update { $0 = true } }
+    }
+    let reachedProvider = await eventually { started.value }
+    report.expect(reachedProvider, "the request did not reach the provider")
+    request.cancel()
+    if case .failure(let error) = await request.result {
+        report.expect(error is CancellationError, "unexpected error: \(error)")
+    } else {
+        report.expect(false, "a cancelled request was accepted")
+    }
+}
+
 /// Erasing a join removes the saved record and the mesh node's key and state, also
 /// when there is nothing left.
 func erasingRemovesTheRecordAndTheMeshFiles() async {
@@ -1503,6 +1546,8 @@ let tests: [(String, () async -> Void)] = [
     ("Connect loads the saved profile", connectLoadsTheSavedProfile),
     ("Connect rejects a changed profile", connectRejectsAChangedProfile),
     ("forgetting erases in every state", forgettingErasesInEveryState),
+    ("a missing provider reply ends", aMissingProviderReplyEnds),
+    ("a cancelled provider wait ends", aCancelledProviderWaitEnds),
     ("a failed erase keeps the profile", aFailedEraseKeepsTheProfile),
     ("erasing removes the record and the mesh files", erasingRemovesTheRecordAndTheMeshFiles),
     ("a start reuses a saved join", aStartReusesASavedJoin),

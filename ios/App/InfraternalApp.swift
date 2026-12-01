@@ -67,6 +67,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     @Published var report: MeshReport?
     /// Whether the join is being erased.
     @Published var forgetting = false
+    /// Keeps the result of a failed Forget visible after the VPN changes status.
+    @Published private(set) var forgetFailure: String?
     /// Whether Connect is reading or saving the VPN settings.
     @Published private(set) var preparingConnect = false
 #if INFRATERNAL_RELAY_DIAGNOSTICS
@@ -303,12 +305,19 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         // One erase at a time: it stops and starts the tunnel itself.
         guard !forgetting, !preparingConnect else { return }
         forgetting = true
+        forgetFailure = nil
         waiting = nil
-        joinTask?.cancel()
+        let joining = joinTask
+        joining?.cancel()
         joinTask = nil
         authSession?.cancel()
         authSession = nil
-        Task { await forgetAndRemoveProfile() }
+        Task {
+            // A cancelled join may still be saving the profile. Let it finish
+            // that step before deciding which profile to erase.
+            await joining?.value
+            await forgetAndRemoveProfile()
+        }
     }
 
     /// Shows why the tunnel ended whenever the extension takes it down itself.
@@ -505,14 +514,16 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             detail = "This device's key is erased."
         } catch {
             status = "Not forgotten"
-            detail = String(describing: ForgetDevice.NotErased())
+            let message = String(describing: ForgetDevice.NotErased())
+            detail = message
+            forgetFailure = message
         }
         busy = false
     }
 
     /// Asks a running extension to erase its join.
     fileprivate func askToErase(_ session: NETunnelProviderSession) async -> Bool {
-        guard let bytes = try? await sendProviderMessage(session, command: "forget"),
+        guard let bytes = try? await sendProviderMessage(session, command: "forget", timeout: .seconds(10)),
               let reply = try? JSONDecoder().decode([String: Bool].self, from: bytes) else { return false }
         return reply["erased"] == true
     }
@@ -528,6 +539,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         deviceName: String
     ) async throws -> (session: NETunnelProviderSession, wasRunning: Bool) {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        try Task.checkCancellation()
         let manager = managers.first ?? NETunnelProviderManager()
         // A tunnel that already keeps a join is shown, never rewritten.
         if let running = manager.connection as? NETunnelProviderSession, running.status == .connected,
@@ -559,14 +571,15 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         manager.localizedDescription = "Infraternal"
         manager.isEnabled = true
         try await manager.saveToPreferences()
+        self.manager = manager
         try await manager.loadFromPreferences()
+        try Task.checkCancellation()
         guard let session = manager.connection as? NETunnelProviderSession else {
             throw JoinFlowError.extensionUnavailable
         }
         let wasRunning = session.status == .connected
         // Tell the extension this start is for a new join, not a resume.
         try session.startVPNTunnel(options: ["join": NSNumber(value: true)])
-        self.manager = manager
         try await waitUntilConnected(session)
         return (session, wasRunning)
     }
@@ -617,33 +630,23 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     private func sendProviderMessage(
         _ session: NETunnelProviderSession,
         command: String? = nil,
-        invitation: String? = nil
+        invitation: String? = nil,
+        timeout: Duration? = nil
     ) async throws -> Data {
         let message = ProviderMessage(command: command, invitation: invitation)
         let encoded = try JSONEncoder().encode(message)
-        return try await withCheckedThrowingContinuation { continuation in
-            do {
-                try session.sendProviderMessage(encoded) { response in
-                    guard let response else {
-                        continuation.resume(throwing: JoinFlowError.badResponse)
-                        return
-                    }
-                    if let envelope = try? JSONDecoder().decode(ProviderReply.self, from: response) {
-                        if let error = envelope.error {
-                            continuation.resume(throwing: JoinFlowError.provider(error))
-                        } else if let data = envelope.data {
-                            continuation.resume(returning: data)
-                        } else if let result = envelope.result {
-                            continuation.resume(returning: result)
-                        } else {
-                            continuation.resume(returning: response)
-                        }
-                    } else {
-                        continuation.resume(returning: response)
-                    }
+        return try await ProviderReplyWait.receive(timeout: timeout) { reply in
+            try session.sendProviderMessage(encoded) { response in
+                guard let response else {
+                    reply(.failure(JoinFlowError.badResponse))
+                    return
                 }
-            } catch {
-                continuation.resume(throwing: error)
+                let envelope = try? JSONDecoder().decode(ProviderReply.self, from: response)
+                if let error = envelope?.error {
+                    reply(.failure(JoinFlowError.provider(error)))
+                } else {
+                    reply(.success(envelope?.data ?? envelope?.result ?? response))
+                }
             }
         }
     }
@@ -892,7 +895,11 @@ private struct ContentView: View {
             Section {
                 switch model.standing {
                 case .notJoined:
-                    Button("Join device", action: model.beginJoin)
+                    if model.forgetFailure == nil {
+                        Button("Join device", action: model.beginJoin)
+                    } else {
+                        Button("Retry removal", role: .destructive, action: model.stop)
+                    }
                 case .joining:
                     EmptyView()
                 case .off:
@@ -1077,7 +1084,14 @@ private struct DeviceSettings: View {
                     NavigationLink("Font licence") { FontLicence() }
                 }
                 if model.standing == .off || model.standing == .on {
-                    Section { forgetRow.disabled(model.preparingConnect) }
+                    Section {
+                        forgetRow.disabled(model.preparingConnect)
+                        if let failure = model.forgetFailure {
+                            Text(failure).font(.canvas(.footnote)).foregroundStyle(.secondary)
+                        }
+                    }
+                } else if model.standing == .forgetting {
+                    Section { Text("Removing this iPhone…") }
                 }
             }
             .canvasTitle("Settings")
