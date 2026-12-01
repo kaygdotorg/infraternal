@@ -810,6 +810,16 @@ private struct ContentView: View {
                 NavigationStack(path: $meshPath) {
                     Form { meshSections(exporting: false) }
                         .canvasTitle("Mesh")
+                        .toolbar {
+                            if model.standing == .joining {
+                                ToolbarItem(placement: .topBarTrailing) {
+                                    // The approval form scrolls below the navigation
+                                    // bar. Keep its cancel action in reach throughout.
+                                    Button("Stop", role: .destructive, action: model.stop)
+                                        .font(.canvas())
+                                }
+                            }
+                        }
                         .navigationDestination(for: String.self) { address in
                             if let peer = model.report?.peers?.first(where: { $0.address == address }) {
                                 PeerDetails(peer: peer)
@@ -871,9 +881,6 @@ private struct ContentView: View {
             )
             if model.standing != .on {
                 Text(model.detail).font(.canvas(.footnote)).foregroundStyle(.secondary)
-            }
-            if model.standing == .joining {
-                Button("Stop", role: .destructive, action: model.stop)
             }
         }
 #if INFRATERNAL_RELAY_DIAGNOSTICS
@@ -1085,7 +1092,12 @@ private struct DeviceSettings: View {
                 }
                 if model.standing == .off || model.standing == .on {
                     Section {
-                        forgetRow.disabled(model.preparingConnect)
+                        Button(role: .destructive) { confirmingForget = true } label: {
+                            Text("Forget this device")
+                                .frame(maxWidth: .infinity)
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(model.preparingConnect)
                         if let failure = model.forgetFailure {
                             Text(failure).font(.canvas(.footnote)).foregroundStyle(.secondary)
                         }
@@ -1095,37 +1107,12 @@ private struct DeviceSettings: View {
                 }
             }
             .canvasTitle("Settings")
-        }
-    }
-
-    /// Ask in the action's own card, with the destructive choice last.
-    @ViewBuilder
-    private var forgetRow: some View {
-        if confirmingForget {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Forget this device?").font(.canvas(semibold: true))
+            // The system keeps both choices visible above the tab bar.
+            .alert("Forget this device?", isPresented: $confirmingForget) {
+                Button("Keep", role: .cancel) {}
+                Button("Forget", role: .destructive, action: model.stop)
+            } message: {
                 Text("This deletes the VPN profile and its key. Remove the device on the web to revoke its access.")
-                    .font(.canvas(.footnote))
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Spacer()
-                    Button("Keep") { confirmingForget = false }
-                        .buttonStyle(.borderless)
-                        .frame(minHeight: 44)
-                    Button("Forget", role: .destructive) {
-                        confirmingForget = false
-                        model.stop()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .frame(minHeight: 44)
-                }
-            }
-        } else {
-            Button(role: .destructive) { confirmingForget = true } label: {
-                Text("Forget this device")
-                    .frame(maxWidth: .infinity)
-                    .contentShape(Rectangle())
             }
         }
     }
