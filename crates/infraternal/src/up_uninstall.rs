@@ -162,7 +162,7 @@ pub(crate) fn remove(expected: Uuid, keep: bool, anchor: &str) -> io::Result<Vec
     let root = Path::new("/");
     let manager = crate::trusted_program::trusted_program(&SYSTEMCTL_CANDIDATES, 0)
         .map_err(|_| refused("Could not resolve the system service manager."))?;
-    remove_at(
+    let left = remove_at(
         root,
         0,
         expected,
@@ -188,7 +188,10 @@ pub(crate) fn remove(expected: Uuid, keep: bool, anchor: &str) -> io::Result<Vec
                 shared,
             ))
         },
-    )
+    )?;
+    // Last, once nothing is left to resume: the unit a server removal may have set up (#715).
+    super::remote_uninstall::remove_unit(root, |args| run_systemctl(&manager, args, None))?;
+    Ok(left)
 }
 
 /// Remove the reviewed join in restartable order. Callbacks keep fixtures off the real systemd and kernel.

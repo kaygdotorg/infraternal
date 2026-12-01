@@ -5,53 +5,52 @@
 //! handler, so it refused, only disabled its unit and left every file behind.
 //!
 //! The running infraternal agent cannot remove itself: the removal stops its service, and
-//! the service manager would end the work with it. So the handler checks the install,
-//! starts a separate transient unit and replies. The unit waits until the reply is written,
-//! then runs the same journaled removal as `infraternal uninstall --system`: shells, mesh
-//! interface, firewall rules and unit, files, and the journal last. The journal records the
-//! removal before the first deletion, so a unit that is restarted after a failure or a stop
-//! continues from where it was, and a repeat after the end finds nothing to do.
+//! the service manager would end the work with it. The server also drops its record when the
+//! host accepts, so nothing outside the host will ask again. The handler therefore installs
+//! a unit of its own, enabled for every boot and restarted after every failure without a
+//! limit, and runs it from a second link to the installed program, which outlives the
+//! removal of the installed one.
+//!
+//! The order is what makes it safe. Nothing is removed until the reply is written; then the
+//! install journal records the removal, durably. From that record the unit runs the same
+//! journaled removal as `infraternal uninstall --system`: shells, mesh interface, firewall
+//! rules and unit, files, and the journal last. A reboot, a failure or a stop at any point
+//! leaves the unit and the record, and the next run continues. The unit removes itself only
+//! when nothing is left, and removes its program link before its own file, so a run that
+//! finds no program only deletes the unit.
 
-use super::uninstall;
+use super::{journal::Journal, uninstall};
+use crate::up::{SERVICE_BINARY, SYSTEMCTL_CANDIDATES, run_systemctl};
 use infraternal_plugin_api::{ActionReply, AgentPlugin, PluginDescriptor, PluginError};
 use infraternal_plugin_remote::{
     NODE_DESCRIPTOR, UNINSTALL,
-    uninstall::{Handoff, launched, reply},
+    uninstall::{launched, reply},
     uninstall_request::decode_request,
 };
 use std::{
     fs, io,
-    os::unix::fs::MetadataExt,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
-/// The hidden command the transient unit runs, followed by the host id.
+/// The hidden command the removal unit runs, followed by the host id.
 const HELPER: &str = "__up-uninstall";
-/// The armed request, in the root-only runtime folder so a reboot forgets it.
-const PLAN: &str = "run/infraternal-uninstall.plan";
-/// The request before the reply that accepts it is written; the helper ignores it.
-const STAGED: &str = "run/infraternal-uninstall.plan.staged";
-/// One removal unit at a time: a second start under this name fails while one runs.
-const UNIT: &str = "infraternal-uninstall";
-/// The unit restarts after a failed attempt, a bounded number of times, and continues
-/// from the journal.
-const UNIT_PROPERTIES: [&str; 4] = [
-    "Restart=on-failure",
-    "RestartSec=5",
-    "StartLimitIntervalSec=300",
-    "StartLimitBurst=12",
-];
-/// How long the helper waits for the reply to be written before it does nothing.
-const ARM_WAIT: Duration = Duration::from_secs(10);
-/// Where distributions install the transient-unit starter.
-const SYSTEMD_RUN_CANDIDATES: [&str; 3] = [
-    "/usr/bin/systemd-run",
-    "/bin/systemd-run",
-    "/run/current-system/sw/bin/systemd-run",
-];
+/// The unit that finishes a removal.
+const UNIT_NAME: &str = "infraternal-uninstall.service";
+/// The unit's file, relative to the filesystem root.
+const UNIT: &str = "etc/systemd/system/infraternal-uninstall.service";
+/// The link that starts the unit at boot.
+const WANTS: &str = "etc/systemd/system/multi-user.target.wants/infraternal-uninstall.service";
+/// The folder of the removal's own program link, outside everything the removal deletes.
+const FOLDER: &str = "var/lib/infraternal-removal";
+/// The second link to the installed program that the unit runs.
+const PROGRAM: &str = "var/lib/infraternal-removal/infraternal";
+/// How long one run waits for the removal to be recorded before it does nothing.
+const RECORD_WAIT: Duration = Duration::from_secs(60);
 
 /// Name the kernel objects the installation would leave, changing nothing.
 type Inspect = fn(&Path) -> io::Result<Vec<&'static str>>;
@@ -62,10 +61,8 @@ struct Removal {
     root: PathBuf,
     /// The owner of every installed path: root outside tests.
     owner: u32,
-    /// The program that starts the transient unit.
-    launcher: PathBuf,
-    /// The installed binary the unit runs.
-    binary: PathBuf,
+    /// The service manager.
+    systemctl: PathBuf,
     /// The session runtime folder whose shells and kernel objects the removal retires.
     runtime: PathBuf,
     /// The kernel-object check of the build that created them.
@@ -77,18 +74,150 @@ struct Removal {
 /// It is registered when the service starts, while the installer may still hold its journal,
 /// so every request checks the journal and the enrollment again.
 pub(crate) fn handler() -> Option<Box<dyn AgentPlugin>> {
-    let binary = Path::new(crate::up::SERVICE_BINARY);
-    if !nix::unistd::Uid::effective().is_root() || std::env::current_exe().ok()? != binary {
+    if !nix::unistd::Uid::effective().is_root()
+        || std::env::current_exe().ok()? != Path::new(SERVICE_BINARY)
+    {
         return None;
     }
     Some(Box::new(Removal {
         root: "/".into(),
         owner: 0,
-        launcher: crate::trusted_program::trusted_program(&SYSTEMD_RUN_CANDIDATES, 0).ok()?,
-        binary: binary.to_owned(),
+        systemctl: crate::trusted_program::trusted_program(&SYSTEMCTL_CANDIDATES, 0).ok()?,
         runtime: infraternal_agent::sessions::state_path(None).ok()?,
         inspect: infraternal_agent::plugins::KERNEL.inspect,
     }))
+}
+
+/// The unit's text. Its shell runs the removal while the program link exists, and otherwise
+/// only deletes the unit, which is what an interrupted final cleanup leaves to do.
+/// `StartLimitIntervalSec=0` keeps the restarts coming however often the removal fails.
+fn unit_text(host: &str, systemctl: &Path) -> String {
+    format!(
+        "[Unit]\nDescription=Finish removing infraternal\nStartLimitIntervalSec=0\n\n[Service]\nType=simple\nExecStart=/bin/sh -c 'test -x /{PROGRAM} && exec /{PROGRAM} {HELPER} {host}; rm -f /{WANTS} /{UNIT}; exec {} daemon-reload'\nRestart=on-failure\nRestartSec=15\n\n[Install]\nWantedBy=multi-user.target\n",
+        systemctl.display()
+    )
+}
+
+/// Delete `path` if it exists; true when it did.
+fn delete(path: &Path) -> io::Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Make a folder's changes durable.
+fn sync_folder(path: &Path) -> io::Result<()> {
+    fs::File::open(path)?.sync_all()
+}
+
+/// Remove the removal unit and its program link. Safe to repeat and when neither exists.
+///
+/// The program link goes first: if this is cut off before the unit file is gone, the unit's
+/// next run finds no program and deletes the file itself.
+pub(super) fn remove_unit(
+    root: &Path,
+    manager: impl Fn(&[&str]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut changed = delete(&root.join(PROGRAM))?;
+    match fs::remove_dir(root.join(FOLDER)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    changed |= delete(&root.join(WANTS))?;
+    changed |= delete(&root.join(UNIT))?;
+    if changed {
+        manager(&["daemon-reload"])?;
+    }
+    Ok(())
+}
+
+impl Removal {
+    /// Publish the program link and the enabled unit, replacing what an earlier request left,
+    /// and start the unit.
+    fn install_unit(&self, host: &str) -> io::Result<()> {
+        let folder = self.root.join(FOLDER);
+        match fs::DirBuilder::new().mode(0o700).create(&folder) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+        let metadata = fs::symlink_metadata(&folder)?;
+        if !metadata.is_dir() || metadata.uid() != self.owner || metadata.mode() & 0o022 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let program = self.root.join(PROGRAM);
+        delete(&program)?;
+        fs::hard_link(
+            self.root.join(SERVICE_BINARY.trim_start_matches('/')),
+            &program,
+        )?;
+        sync_folder(&folder)?;
+
+        let unit = self.root.join(UNIT);
+        let units = unit.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let pending = units.join(".infraternal-uninstall.pending");
+        delete(&pending)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&pending)?;
+        file.write_all(unit_text(host, &self.systemctl).as_bytes())?;
+        file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        file.sync_all()?;
+        fs::rename(&pending, &unit)?;
+        sync_folder(units)?;
+
+        let wants = self.root.join(WANTS);
+        let wanted = wants.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        fs::create_dir_all(wanted)?;
+        delete(&wants)?;
+        std::os::unix::fs::symlink(Path::new("/").join(UNIT), &wants)?;
+        sync_folder(wanted)?;
+
+        // `--no-block`: the unit waits for the record that follows this reply.
+        for arguments in [
+            &["daemon-reload"][..],
+            &["start", "--no-block", UNIT_NAME][..],
+        ] {
+            let mut command = Command::new(&self.systemctl);
+            infraternal_shim::prepare_child(&mut command);
+            command
+                .args(arguments)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if !launched(&mut command) {
+                return Err(io::Error::other(
+                    "the service manager refused the removal unit",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Record in the install journal that this enrollment is being removed.
+///
+/// The removal unit may be reading the journal at this moment, so a busy journal is retried
+/// for a bounded time.
+fn record_removal(root: &Path, owner: u32, host: Uuid) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match Journal::open_removal(root, owner) {
+            Ok((mut journal, state)) => {
+                return if state.uninstalling.is_none() {
+                    journal.start_removal(host)
+                } else {
+                    Ok(())
+                };
+            }
+            Err(error) if Instant::now() >= deadline => return Err(error),
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
 }
 
 impl AgentPlugin for Removal {
@@ -102,9 +231,9 @@ impl AgentPlugin for Removal {
         Err(PluginError::Rejected)
     }
 
-    /// Accept a removal of exactly this journaled enrollment. The unit is started before
-    /// the reply, so a start that fails is reported instead of "accepted", and it is armed
-    /// only after the reply is written.
+    /// Accept a removal of exactly this journaled enrollment. The unit is installed and
+    /// started before the reply, so a start that fails is reported instead of "accepted",
+    /// and the removal is recorded only after the reply is written.
     fn call_with_reply(&mut self, action: &str, input: &[u8]) -> Result<ActionReply, PluginError> {
         let request = decode_request(input)?;
         if action != UNINSTALL.id {
@@ -112,9 +241,12 @@ impl AgentPlugin for Removal {
         }
         let review = uninstall::review_at(&self.root, self.owner, self.owner)
             .map_err(|_| PluginError::Rejected)?;
-        if review.host.map(|host| host.simple().to_string()) != Some(request.host.clone()) {
+        let Some(host) = review
+            .host
+            .filter(|host| host.simple().to_string() == request.host)
+        else {
             return Err(PluginError::Rejected);
-        }
+        };
         let left = (self.inspect)(&self.runtime).map_err(|_| PluginError::Rejected)?;
         if request.dry_run {
             return Ok(ActionReply {
@@ -122,33 +254,30 @@ impl AgentPlugin for Removal {
                 after_write: None,
             });
         }
-        let mut handoff = Handoff::stage(
-            self.root.join(STAGED),
-            self.root.join(PLAN),
-            request.host.as_bytes(),
-        )
-        .map_err(|_| PluginError::Rejected)?;
-        let mut command = Command::new(&self.launcher);
-        infraternal_shim::prepare_child(&mut command);
-        command.args(["--quiet", "--collect", "--unit", UNIT]);
-        for property in UNIT_PROPERTIES {
-            command.arg(format!("--property={property}"));
-        }
-        command
-            .arg(&self.binary)
-            .args([HELPER, &request.host])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if !launched(&mut command) {
+        if let Err(error) = self.install_unit(&request.host) {
+            eprintln!("infraternal uninstall: {error}");
+            let (root, systemctl) = (self.root.clone(), self.systemctl.clone());
+            // A removal already under way keeps its unit.
+            if !review.resuming {
+                let _ = remove_unit(&root, |arguments| {
+                    run_systemctl(&systemctl, arguments, None)
+                });
+            }
             return Ok(ActionReply {
                 json: br#"{"state":"failed","cleanup":"not-started"}"#.to_vec(),
                 after_write: None,
             });
         }
+        let (root, owner) = (self.root.clone(), self.owner);
         Ok(ActionReply {
             json: reply(r#"{"state":"accepted","cleanup":"pending","left":["#, &left),
-            after_write: Some(Box::new(move || handoff.arm())),
+            after_write: Some(Box::new(move || {
+                // One synced append, once in an installation's life. It stays on this
+                // thread: the agent may be told to stop as soon as the server has the reply.
+                if let Err(error) = record_removal(&root, owner, host) {
+                    eprintln!("infraternal uninstall: the removal was not recorded: {error}");
+                }
+            })),
         })
     }
 }
@@ -169,9 +298,20 @@ pub(crate) fn run_if_requested() -> Option<ExitCode> {
     if !nix::unistd::Uid::effective().is_root() {
         return Some(ExitCode::FAILURE);
     }
-    let removed = remove_when_armed(Path::new("/"), 0, host, ARM_WAIT, |anchor| {
-        uninstall::remove(host, false, anchor)
-    });
+    let removed = finish_removal(
+        Path::new("/"),
+        0,
+        host,
+        RECORD_WAIT,
+        |anchor| uninstall::remove(host, false, anchor),
+        || {
+            let systemctl = crate::trusted_program::trusted_program(&SYSTEMCTL_CANDIDATES, 0)
+                .map_err(|_| io::Error::other("the service manager is not trusted"))?;
+            remove_unit(Path::new("/"), |arguments| {
+                run_systemctl(&systemctl, arguments, None)
+            })
+        },
+    );
     Some(match removed {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -181,47 +321,38 @@ pub(crate) fn run_if_requested() -> Option<ExitCode> {
     })
 }
 
-/// Wait for the armed request, then run `remove` on the reviewed installation.
+/// One run of the removal unit: wait until the journal records the removal, run `remove` on
+/// the reviewed installation, then `cleanup` the unit.
 ///
-/// Success also means there is nothing to do: no installation, another enrollment, or a
-/// reply that was never written. A removal the journal already records goes on without
-/// waiting. An error leaves the request in place for the unit's next attempt.
-fn remove_when_armed(
+/// With nothing left to remove (no journal, or another enrollment's), only the unit is
+/// cleaned up. A removal that is never recorded, because the reply was never written, does
+/// nothing and leaves the unit idle until the server asks again. Every error leaves the unit
+/// and the record in place, and the service manager runs this again.
+fn finish_removal(
     root: &Path,
     owner: u32,
     host: Uuid,
     wait: Duration,
     remove: impl FnOnce(&str) -> io::Result<Vec<String>>,
+    cleanup: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let plan = root.join(PLAN);
-    let forget = || match fs::remove_file(&plan) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    };
-    let review = match uninstall::review_at(root, owner, owner) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return forget(),
-        review => review?,
-    };
-    if review.host != Some(host) {
-        return forget();
-    }
-    if !review.resuming {
-        let wanted = host.simple().to_string();
-        let deadline = Instant::now() + wait;
-        while !infraternal_plugin_remote::uninstall::read_service_unit(&plan, owner)
-            .is_ok_and(|armed| armed == wanted)
-        {
-            if Instant::now() >= deadline {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(10));
+    let deadline = Instant::now() + wait;
+    let review = loop {
+        match uninstall::review_at(root, owner, owner) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return cleanup(),
+            Err(error) if Instant::now() >= deadline => return Err(error),
+            Ok(review) if review.host != Some(host) => return cleanup(),
+            Ok(review) if review.resuming => break review,
+            Ok(_) if Instant::now() >= deadline => return Ok(()),
+            // Not yet recorded, or the journal is busy being written.
+            Ok(_) | Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
-    }
+    };
     let journal = fs::symlink_metadata(&review.anchor)?;
     for line in remove(&format!("{}:{}", journal.dev(), journal.ino()))? {
         eprintln!("{line}");
     }
-    forget()
+    cleanup()
 }
 
 /// The handler and the helper over a private installation tree with an inert service manager.
@@ -230,7 +361,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::up::SERVICE_NAME;
-    use std::{cell::Cell, os::unix::fs::DirBuilderExt};
+    use std::cell::Cell;
 
     /// A private tree holding the files and journal a finished `up` leaves, removed on drop.
     struct Installed {
@@ -247,21 +378,21 @@ mod tests {
         fn new() -> Self {
             let root = std::env::temp_dir().join(format!("ru-{}", Uuid::new_v4().simple()));
             fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-            fs::create_dir(root.join("run")).unwrap();
             let owner = nix::unistd::geteuid().as_raw();
             let host = Uuid::new_v4();
             uninstall::tests::installed(&root, owner, host);
             Self { root, owner, host }
         }
 
-        /// The handler over this tree, with a launcher that records its arguments.
+        /// The handler over this tree, with a service manager that records its arguments and
+        /// refuses `start` unless `starts`.
         fn handler(&self, starts: bool) -> Removal {
-            let launcher = self.root.join("systemd-run");
+            let systemctl = self.root.join("systemctl");
             crate::test_executable::write(
-                &launcher,
+                &systemctl,
                 format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit {}\n",
-                    self.root.join("launched").display(),
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = start ]; then exit {}; fi\n",
+                    self.root.join("calls").display(),
                     u8::from(!starts)
                 ),
                 0o700,
@@ -269,8 +400,7 @@ mod tests {
             Removal {
                 root: self.root.clone(),
                 owner: self.owner,
-                launcher,
-                binary: "/var/lib/infraternal/bin/infraternal".into(),
+                systemctl,
                 runtime: self.root.join("runtime"),
                 inspect: |_| Ok(vec!["infraternal0"]),
             }
@@ -281,10 +411,20 @@ mod tests {
             format!(r#"{{"host":"{}","dry_run":{dry_run}}}"#, host.simple()).into_bytes()
         }
 
-        /// Run the helper with a removal over this tree; `cut` stops it at one step.
-        fn help(&self, cut: Option<&str>) -> (io::Result<()>, bool) {
+        /// Accept the server's request and write its reply, as the agent does.
+        fn accept(&self) {
+            let reply = self
+                .handler(true)
+                .call_with_reply(UNINSTALL.id, &Self::request(self.host, false))
+                .unwrap();
+            (reply.after_write.unwrap())();
+        }
+
+        /// One run of the unit over this tree; `cut` stops the removal at its manager reload.
+        /// Returns whether the removal ran.
+        fn run(&self, cut: bool) -> (io::Result<()>, bool) {
             let ran = Cell::new(false);
-            let result = remove_when_armed(
+            let result = finish_removal(
                 &self.root,
                 self.owner,
                 self.host,
@@ -298,7 +438,7 @@ mod tests {
                         false,
                         anchor,
                         |arguments| {
-                            if cut == Some("daemon-reload") && arguments == ["daemon-reload"] {
+                            if cut && arguments == ["daemon-reload"] {
                                 return Err(io::ErrorKind::Interrupted.into());
                             }
                             Ok(())
@@ -306,8 +446,26 @@ mod tests {
                         |_, _| Ok((Vec::new(), false)),
                     )
                 },
+                || remove_unit(&self.root, |_| Ok(())),
             );
             (result, ran.get())
+        }
+
+        /// Assert that nothing of the installation or of the removal unit is left.
+        fn assert_gone(&self) {
+            for gone in [
+                "var/lib/infraternal",
+                ".infraternal-up.journal",
+                "etc/systemd/system/infraternal-firewall.service",
+                "usr/local/bin/infraternal",
+                UNIT,
+                WANTS,
+                FOLDER,
+            ] {
+                assert!(self.root.join(gone).symlink_metadata().is_err(), "{gone}");
+            }
+            let agent = self.root.join("etc/systemd/system").join(SERVICE_NAME);
+            assert!(!agent.exists());
         }
     }
 
@@ -318,13 +476,14 @@ mod tests {
         }
     }
 
-    /// #715: the handler accepts only its own enrollment, starts a separate unit with
-    /// restarts, and arms it only after the reply.
+    /// #715: the handler accepts only its own enrollment, installs an enabled unit with
+    /// unlimited restarts that runs a second link to the program, and records the removal
+    /// only after the reply.
     #[test]
-    fn the_up_handler_starts_a_separate_unit_and_arms_it_after_the_reply() {
+    fn the_up_handler_installs_a_persistent_unit_and_records_after_the_reply() {
         let fixture = Installed::new();
         let mut handler = fixture.handler(true);
-        let launches = || fs::read_to_string(fixture.root.join("launched")).unwrap_or_default();
+        let calls = || fs::read_to_string(fixture.root.join("calls")).unwrap_or_default();
         for (action, host) in [
             (UNINSTALL.id, Uuid::new_v4()),
             ("remote.other", fixture.host),
@@ -342,7 +501,8 @@ mod tests {
             ready.json,
             br#"{"state":"ready","owned":true,"left":["infraternal0"]}"#
         );
-        assert_eq!(launches(), "");
+        assert_eq!(calls(), "");
+        assert!(!fixture.root.join(UNIT).exists());
         let accepted = handler
             .call_with_reply(UNINSTALL.id, &Installed::request(fixture.host, false))
             .unwrap();
@@ -351,23 +511,40 @@ mod tests {
             br#"{"state":"accepted","cleanup":"pending","left":["infraternal0"]}"#
         );
         assert_eq!(
-            launches(),
-            format!(
-                "--quiet --collect --unit infraternal-uninstall --property=Restart=on-failure --property=RestartSec=5 --property=StartLimitIntervalSec=300 --property=StartLimitBurst=12 /var/lib/infraternal/bin/infraternal __up-uninstall {}\n",
-                fixture.host.simple()
-            )
+            calls(),
+            "daemon-reload\nstart --no-block infraternal-uninstall.service\n"
         );
-        // Until the reply is written the helper does nothing.
-        let (result, ran) = fixture.help(None);
+        let unit = fs::read_to_string(fixture.root.join(UNIT)).unwrap();
+        for line in [
+            "StartLimitIntervalSec=0".to_owned(),
+            "Restart=on-failure".to_owned(),
+            "WantedBy=multi-user.target".to_owned(),
+            format!(
+                "ExecStart=/bin/sh -c 'test -x /var/lib/infraternal-removal/infraternal && exec /var/lib/infraternal-removal/infraternal __up-uninstall {}; rm -f /etc/systemd/system/multi-user.target.wants/infraternal-uninstall.service /etc/systemd/system/infraternal-uninstall.service; exec {} daemon-reload'",
+                fixture.host.simple(),
+                fixture.root.join("systemctl").display()
+            ),
+        ] {
+            assert!(unit.lines().any(|found| found == line), "{line} in {unit}");
+        }
+        assert_eq!(
+            fs::read_link(fixture.root.join(WANTS)).unwrap(),
+            Path::new("/etc/systemd/system/infraternal-uninstall.service")
+        );
+        let inode = |path: &str| fs::metadata(fixture.root.join(path)).unwrap().ino();
+        assert_eq!(inode(PROGRAM), inode("var/lib/infraternal/bin/infraternal"));
+        // Until the reply is written nothing is recorded, and a run changes nothing.
+        let (result, ran) = fixture.run(false);
         result.unwrap();
-        assert!(!ran && fixture.root.join("var/lib/infraternal").exists());
+        assert!(!ran && fixture.root.join(UNIT).exists());
         (accepted.after_write.unwrap())();
-        let (result, ran) = fixture.help(None);
+        let (result, ran) = fixture.run(false);
         result.unwrap();
         assert!(ran);
+        fixture.assert_gone();
     }
 
-    /// A unit that cannot start is reported as not started and leaves no request behind.
+    /// A unit that cannot start is reported as not started and leaves nothing behind.
     #[test]
     fn a_unit_that_cannot_start_is_not_accepted() {
         let fixture = Installed::new();
@@ -377,39 +554,58 @@ mod tests {
             .unwrap();
         assert_eq!(reply.json, br#"{"state":"failed","cleanup":"not-started"}"#);
         assert!(reply.after_write.is_none());
-        assert!(!fixture.root.join(PLAN).exists() && !fixture.root.join(STAGED).exists());
+        for gone in [UNIT, WANTS, FOLDER] {
+            assert!(
+                fixture.root.join(gone).symlink_metadata().is_err(),
+                "{gone}"
+            );
+        }
     }
 
-    /// The removal takes everything the install published, continues after being stopped in
-    /// the middle, and a repeat after the end succeeds without doing anything.
+    /// The record and the unit are on disk, so a run after a reboot continues a removal that
+    /// failed many times, and a repeat after the end succeeds without doing anything.
     #[test]
-    fn the_up_removal_resumes_after_a_stop_and_repeats_harmlessly() {
+    fn the_removal_resumes_after_repeated_failures_and_a_reboot() {
         let fixture = Installed::new();
-        fs::write(fixture.root.join(PLAN), fixture.host.simple().to_string()).unwrap();
-        let (stopped, _) = fixture.help(Some("daemon-reload"));
-        assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
-        // A reboot forgets the request; the journal remembers the removal.
-        fs::remove_file(fixture.root.join(PLAN)).unwrap();
-        let (resumed, ran) = fixture.help(None);
+        fixture.accept();
+        // More failures than any start limit would allow. Each is a fresh run, as after a
+        // reboot: only files carry over.
+        for attempt in 0..20 {
+            let (stopped, ran) = fixture.run(true);
+            assert!(ran, "attempt {attempt}");
+            assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert!(fixture.root.join(UNIT).exists() && fixture.root.join(PROGRAM).exists());
+        }
+        let (resumed, ran) = fixture.run(false);
         resumed.unwrap();
         assert!(ran);
-        for gone in [
-            "var/lib/infraternal",
-            ".infraternal-up.journal",
-            "etc/systemd/system/infraternal-firewall.service",
-            "usr/local/bin/infraternal",
-        ] {
-            assert!(!fixture.root.join(gone).exists(), "{gone}");
-        }
-        assert!(
-            !fixture
-                .root
-                .join("etc/systemd/system")
-                .join(SERVICE_NAME)
-                .exists()
-        );
-        let (again, ran) = fixture.help(None);
+        fixture.assert_gone();
+        let (again, ran) = fixture.run(false);
         again.unwrap();
         assert!(!ran);
+    }
+
+    /// Cut off after the journal is gone and before the unit is: the next run removes only
+    /// the unit.
+    #[test]
+    fn a_removal_cut_off_before_its_cleanup_deletes_the_unit_next_run() {
+        let fixture = Installed::new();
+        fixture.accept();
+        let journal = fs::symlink_metadata(fixture.root.join(".infraternal-up.journal")).unwrap();
+        uninstall::remove_at(
+            &fixture.root,
+            fixture.owner,
+            fixture.host,
+            false,
+            &format!("{}:{}", journal.dev(), journal.ino()),
+            |_| Ok(()),
+            |_, _| Ok((Vec::new(), false)),
+        )
+        .unwrap();
+        assert!(fixture.root.join(UNIT).exists());
+        let (result, ran) = fixture.run(false);
+        result.unwrap();
+        assert!(!ran);
+        fixture.assert_gone();
     }
 }
