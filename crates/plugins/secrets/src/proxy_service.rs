@@ -341,7 +341,7 @@ impl CredentialProxy {
                 tokio::select! {
                     biased;
                     _ = revoked.wait_for(|closed| *closed) => Reply::fixed(Outcome::UpstreamFailure),
-                    _ = tokio::time::sleep(timeout) => Reply::fixed(Outcome::UpstreamFailure),
+                    () = tokio::time::sleep(timeout) => Reply::fixed(Outcome::UpstreamFailure),
                     outcome = self.client.send(&endpoint, key, request.body) => outcome,
                 }
             }
