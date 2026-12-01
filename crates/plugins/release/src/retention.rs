@@ -293,7 +293,8 @@ fn prune_directory_with(
             }
         }
         // Flush the directory before unlinking files inside the hidden folder so a power
-        // loss never exposes a half-deleted directory under a valid release name.
+        // loss never exposes a half-deleted directory under a valid release name. If the
+        // flush fails, skip deletion and let the next pass sweep the hidden folder (P3-6).
         if let Err(error) = (ops.sync)(releases_dir) {
             tracing::warn!(
                 directory = %releases_dir.display(),
@@ -301,6 +302,8 @@ fn prune_directory_with(
                 %error,
                 "release_retention_sync_failed"
             );
+            report.failed.push(version);
+            continue;
         }
         match delete_owned_entry(&hidden, ops.entry_uid) {
             Ok(()) => report.removed.push(version),

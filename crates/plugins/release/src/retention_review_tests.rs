@@ -412,6 +412,36 @@ fn folder_flush_runs_between_rename_and_delete() {
     assert!(sync_calls >= 2);
 }
 
+/// When flushing the releases directory fails after rename, deletion is skipped so a
+/// power loss cannot leave a half-deleted directory under the old version name (P3-6).
+#[test]
+fn failed_folder_flush_skips_deletion_and_keeps_hidden_folder() {
+    let data = Data::new();
+    let v = edges(4);
+    for version in &v {
+        release(&data.payloads(), version);
+    }
+    let uid = nix::unistd::geteuid().as_raw();
+    let report = prune_directory_with(
+        &data.payloads(),
+        KEEP_RELEASES,
+        &Protected::default(),
+        &mut PruneOps {
+            dir_uid: uid,
+            entry_uid: uid,
+            sync: &mut |_| Err(std::io::Error::other("simulated flush failure")),
+        },
+    );
+    assert_eq!(report.removed, Vec::<String>::new());
+    assert_eq!(report.failed, vec![v[0].clone()]);
+    let hidden: Vec<_> = names(&data.payloads())
+        .into_iter()
+        .filter(|name| name.starts_with(PRUNING_PREFIX))
+        .collect();
+    assert_eq!(hidden.len(), 1);
+    assert!(data.payloads().join(&hidden[0]).join("infraternal").exists());
+}
+
 /// After a commit keeps the previous release folder, the owner's manual roll back still
 /// works and points the boot pointer at it.
 #[test]
