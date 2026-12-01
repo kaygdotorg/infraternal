@@ -29,7 +29,7 @@ use zeroize::Zeroizing;
 mod trim;
 
 /// Custom-data key that counts the versions of an item replaced since the vault
-/// was last saved. A sealed file never carries it.
+/// was last saved. A sealed file never carries it, and opening a vault removes it.
 const UNSAVED_EDIT_KEY: &str = "infraternal.unsaved";
 
 /// Prefix for encrypted KDBX custom-data keys that store per-field change attribution.
@@ -338,10 +338,21 @@ pub(crate) fn save_kdbx_bytes(db: &Database, vault_key: &VaultKey) -> Result<Vec
 
 /// Opens encrypted KDBX 4.1 bytes with `vault_key`, enforcing [`safe_open_limits`].
 ///
+/// Unsaved-edit marks the file carries are removed from every item and old
+/// version: nothing has been edited here yet.
+///
 /// # Errors
 /// Returns [`KdbxError::OpenFailed`] if the bytes are malformed, exceed resource
 /// limits, or fail authentication with `vault_key`.
 pub fn open_kdbx_bytes(bytes: &[u8], vault_key: &VaultKey) -> Result<Database, KdbxError> {
+    let mut db = read_kdbx_bytes(bytes, vault_key)?;
+    remove_unsaved_marks(&mut db);
+    Ok(db)
+}
+
+/// Opens the bytes as they were written, under the same limits and with the same
+/// errors as [`open_kdbx_bytes`].
+pub(crate) fn read_kdbx_bytes(bytes: &[u8], vault_key: &VaultKey) -> Result<Database, KdbxError> {
     let db_key = database_key_from_vault_key(vault_key);
     let mut cursor = Cursor::new(bytes);
     Database::open_with_limits(&mut cursor, db_key, safe_open_limits())
@@ -761,10 +772,44 @@ fn unsaved_replacements(entry: &Entry) -> usize {
     }
 }
 
+/// Removes the unsaved-edit mark from every item and old version of `db`. A mark
+/// that arrives in a file describes no edit made here, and its count would keep
+/// versions from being dropped.
+fn remove_unsaved_marks(db: &mut Database) {
+    let marked: Vec<EntryId> = db
+        .iter_all_entries()
+        .filter(|entry| carries_unsaved_mark(entry))
+        .map(|entry| entry.id())
+        .collect();
+    for id in marked {
+        let Some(mut entry) = db.entry_mut(id) else {
+            continue;
+        };
+        entry.custom_data.remove(UNSAVED_EDIT_KEY);
+        let Some(history) = entry.history.as_ref() else {
+            continue;
+        };
+        let mut versions = history.get_entries().clone();
+        for version in &mut versions {
+            version.custom_data.remove(UNSAVED_EDIT_KEY);
+        }
+        // Same versions in the same order, so file references stay right.
+        replace_history(&mut entry, versions);
+    }
+}
+
+/// Whether `entry` or one of its old versions carries the unsaved-edit mark.
+fn carries_unsaved_mark(entry: &Entry) -> bool {
+    let versions = entry.history.iter().flat_map(History::get_entries);
+    std::iter::once(entry)
+        .chain(versions)
+        .any(|version| version.custom_data.contains_key(UNSAVED_EDIT_KEY))
+}
+
 /// Serializes `db` and proves a reader can open the result under [`safe_open_limits`].
 fn save_reopenable_kdbx_bytes(db: &Database, vault_key: &VaultKey) -> Result<Vec<u8>, KdbxError> {
     let bytes = save_kdbx_bytes(db, vault_key)?;
-    open_kdbx_bytes(&bytes, vault_key).map_err(|_| KdbxError::SaveWouldNotOpen)?;
+    read_kdbx_bytes(&bytes, vault_key).map_err(|_| KdbxError::SaveWouldNotOpen)?;
     Ok(bytes)
 }
 
@@ -1104,5 +1149,79 @@ mod tests {
             old_versions(&db, &others) < 140,
             "the full vault was trimmed"
         );
+    }
+
+    /// Returns an unsaved-edit mark holding `value`.
+    fn mark(value: &str) -> CustomDataItem {
+        CustomDataItem {
+            value: Some(CustomDataValue::String(value.to_owned())),
+            last_modification_time: None,
+        }
+    }
+
+    /// A file written elsewhere may carry the unsaved-edit mark. Opening removes it
+    /// from every item and old version, so it keeps no version in a full vault.
+    #[test]
+    fn a_mark_carried_by_a_file_is_removed_at_open_and_locks_no_version() {
+        let mut db = new_kdbx_database();
+        let ids: Vec<_> = (0..40)
+            .map(|index| {
+                let id = saved_item(&mut db, &format!("o{index}"), 60 * 1024, 1990);
+                let mut entry = db.entry_mut(id).unwrap();
+                let mut version = entry.history.as_ref().unwrap().get_entries()[0].clone();
+                version
+                    .custom_data
+                    .insert(UNSAVED_EDIT_KEY.to_owned(), mark("500"));
+                replace_history(&mut entry, vec![version; 3]);
+                // The first item has only marked old versions.
+                if index > 0 {
+                    let claim = if index == 1 { "many" } else { "500" };
+                    entry
+                        .custom_data
+                        .insert(UNSAVED_EDIT_KEY.to_owned(), mark(claim));
+                }
+                id
+            })
+            .collect();
+        let key = VaultKey::from_bytes([9; 32]);
+        let mut db = open_kdbx_bytes(&save_kdbx_bytes(&db, &key).unwrap(), &key).unwrap();
+        for &id in &ids {
+            let entry = db.entry(id).unwrap();
+            assert!(!carries_unsaved_mark(&entry), "a mark survived");
+        }
+        assert_eq!(old_versions(&db, &ids), 120);
+        // A large file makes the vault full.
+        let large = add_login_entry(&mut db, "large", "u", "u", "p").unwrap();
+        let _ = db.entry_mut(large).unwrap().add_attachment(
+            "large.bin",
+            keepass::db::Value::unprotected(vec![3; 9 * 1024 * 1024]),
+        );
+        save_with_choice_on(&mut db).unwrap();
+        assert!(old_versions(&db, &ids) < 120, "the full vault was trimmed");
+    }
+
+    /// A mark that holds no number stands for one replaced version.
+    #[test]
+    fn a_mark_that_is_not_a_number_counts_as_one_replaced_version() {
+        let mut db = new_kdbx_database();
+        let id = add_login_entry(&mut db, "t", "u", "u", "p").unwrap();
+        let mut entry = db.entry_mut(id).unwrap();
+        for value in [
+            Some(CustomDataValue::String("many".to_owned())),
+            Some(CustomDataValue::String("-3".to_owned())),
+            Some(CustomDataValue::Binary(vec![7])),
+            None,
+        ] {
+            entry.custom_data.insert(
+                UNSAVED_EDIT_KEY.to_owned(),
+                CustomDataItem {
+                    value,
+                    last_modification_time: None,
+                },
+            );
+            assert_eq!(unsaved_replacements(&entry), 1);
+        }
+        mark_unsaved_edit(&mut entry);
+        assert_eq!(unsaved_replacements(&entry), 2);
     }
 }
