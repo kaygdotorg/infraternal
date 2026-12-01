@@ -3272,9 +3272,9 @@ async fn native_passkey_code_cannot_act_as_a_cookie_or_cross_verifiers() {
         f.auth.native_redeem(redeem(verifier.clone()), NOW),
         f.auth.native_redeem(redeem(verifier), NOW),
     );
-    let token = match (first, second) {
-        (Ok(token), Err(Error::Denied)) | (Err(Error::Denied), Ok(token)) => token,
-        _ => panic!("the grant should be spent exactly once"),
+    let ((Ok(token), Err(Error::Denied)) | (Err(Error::Denied), Ok(token))) = (first, second)
+    else {
+        panic!("the grant should be spent exactly once");
     };
     assert_eq!(f.auth.session(&token, NOW).await.unwrap().user_id, f.user);
     assert!(f.auth.fresh_session(&token, NOW).await.is_err());
