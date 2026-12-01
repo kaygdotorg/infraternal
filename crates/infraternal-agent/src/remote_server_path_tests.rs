@@ -1681,6 +1681,225 @@ async fn component_down_proves_tcp_fallback_when_enrolled_udp_is_unavailable() {
     let _ = tcp.await;
 }
 
+/// J1481: an HTTPS session that ends takes what it could do with it, and the link is
+/// reported down again.
+#[test]
+fn an_ended_https_session_withdraws_what_it_offered() {
+    let registry = registry();
+    let (connected, seen) = tokio::sync::watch::channel(true);
+    registry.capabilities(7);
+    drop(Carrying {
+        registry: &registry,
+        connected: &connected,
+        disconnected: ServerLink::default(),
+    });
+    assert_eq!(registry.offered_capabilities(), 0);
+    assert!(!*seen.borrow());
+}
+
+/// A direct dial slower than the HTTPS head start opens the HTTPS link beside it, and the
+/// direct link takes over once it answers (#580).
+#[tokio::test]
+async fn a_slow_direct_dial_races_https_and_still_wins() {
+    let ca = root();
+    let server = leaf(&ca, true);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    // QUIC to the same port gets no answer, so only the TCP dial can win.
+    let _unanswered_udp = std::net::UdpSocket::bind(address).unwrap();
+    let acceptor =
+        remote_tls::server_config(&server, std::slice::from_ref(&ca.certificate)).unwrap();
+    let tcp = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        // sleep: the direct dial answers well after the head start.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let connection = remote_tls::accept(socket, &acceptor).await.unwrap();
+        let mut receive = Receive::default();
+        let first = receive.next(&connection.channel).await.unwrap();
+        assert!(matches!(first.frame, Frame::Hello { .. }));
+        let hello = Frame::Hello {
+            version: 1,
+            caps: 0,
+            client_info: "fixture",
+        };
+        Transmit::default()
+            .send(&connection.channel, 0, &hello)
+            .await
+            .unwrap();
+        while receive.next(&connection.channel).await.is_ok() {}
+    });
+    // An HTTPS origin that takes connections and never answers them.
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = origin.local_addr().unwrap().port();
+    let (seen, mut https_seen) = tokio::sync::mpsc::channel(4);
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = origin.accept().await {
+            held.push(socket);
+            let _ = seen.try_send(());
+        }
+    });
+    let mut identity = identity(&ca, address);
+    identity.public_origin = Some(format!("https://127.0.0.1:{port}"));
+    // A trust store, so the attempt reaches the origin.
+    identity.https_system_roots = true;
+    let registry = registry();
+    let (supervisor, _directory) = supervise(identity, &registry);
+
+    tokio::time::timeout(Duration::from_millis(700), https_seen.recv())
+        .await
+        .expect("HTTPS starts while the direct dial waits")
+        .unwrap();
+    let link = until(
+        &registry,
+        ServerLinkKind::Fallback,
+        ServerLinkReason::MeshUnavailable,
+    )
+    .await;
+    assert_eq!(link.endpoint, Some(address), "the direct link carries it");
+
+    supervisor.abort();
+    let _ = supervisor.await;
+    tcp.abort();
+    silent.abort();
+}
+
+/// An identity whose direct dials meet a silent UDP port and the returned TCP listener,
+/// and whose HTTPS origin is `port` on `localhost`.
+async fn beside_https(
+    ca: &remote_tls::Identity,
+    port: u16,
+) -> (RemoteIdentity, tokio::net::TcpListener, std::net::UdpSocket) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    // QUIC to the same port gets no answer.
+    let unanswered = std::net::UdpSocket::bind(address).unwrap();
+    let mut identity = identity(ca, address);
+    identity.public_origin = Some(format!("https://localhost:{port}"));
+    // A trust store, so the attempt reaches the origin.
+    identity.https_system_roots = true;
+    (identity, listener, unanswered)
+}
+
+/// Answer a link's Hello on `channel` and read until it closes.
+async fn serve_link<C: crate::channel::Channel>(channel: &C, admitted: impl FnOnce()) {
+    let mut receive = Receive::default();
+    let first = receive.next(channel).await.unwrap();
+    assert!(matches!(first.frame, Frame::Hello { .. }));
+    let hello = Frame::Hello {
+        version: 1,
+        caps: 0,
+        client_info: "fixture",
+    };
+    Transmit::default().send(channel, 0, &hello).await.unwrap();
+    admitted();
+    while receive.next(channel).await.is_ok() {}
+}
+
+/// An HTTPS session that carries the link is dropped when the direct dial answers, and
+/// the direct link takes over (#580).
+#[tokio::test]
+async fn an_https_session_gives_way_to_the_direct_link() {
+    let ca = root();
+    let server = leaf(&ca, true);
+    let roots = std::slice::from_ref(&ca.certificate);
+    let public_ca = root();
+    let public = leaf(&public_ca, true);
+    let mut outer =
+        openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls_server())
+            .unwrap();
+    outer.set_private_key(&public.key).unwrap();
+    outer.set_certificate(&public.certificate).unwrap();
+    let outer = outer.build();
+    let inner = remote_tls::server_config(&server, roots).unwrap();
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = origin.local_addr().unwrap().port();
+    let (admitted, mut https_admitted) = tokio::sync::mpsc::channel(1);
+    let (closed, mut https_closed) = tokio::sync::mpsc::channel(1);
+    let https = tokio::spawn(async move {
+        let (socket, _) = origin.accept().await.unwrap();
+        let ssl = openssl::ssl::Ssl::new(outer.context()).unwrap();
+        let mut tls = tokio_openssl::SslStream::new(ssl, socket).unwrap();
+        std::pin::Pin::new(&mut tls).accept().await.unwrap();
+        let socket = tokio_tungstenite::accept_async(tls).await.unwrap();
+        let carrier = crate::remote_websocket::WebSocketCarrier::new(socket).into_carrier();
+        let connection = remote_tls::accept_over(carrier, &inner).await.unwrap();
+        serve_link(&connection.channel, || admitted.try_send(()).unwrap()).await;
+        closed.send(()).await.unwrap();
+    });
+    let (mut identity, listener, _unanswered) = beside_https(&ca, port).await;
+    identity.https_root = Some(public_ca.certificate.clone());
+    identity.https_system_roots = false;
+    let address = identity.endpoint.unwrap();
+    let acceptor = remote_tls::server_config(&server, roots).unwrap();
+    let (answer, answered) = tokio::sync::oneshot::channel::<()>();
+    let direct = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        // The direct dial is answered only once the HTTPS session carries the link.
+        answered.await.unwrap();
+        let connection = remote_tls::accept(socket, &acceptor).await.unwrap();
+        serve_link(&connection.channel, || {}).await;
+    });
+    let registry = registry();
+    let (supervisor, _directory) = supervise(identity, &registry);
+    let soon = Duration::from_secs(3);
+    tokio::time::timeout(soon, https_admitted.recv())
+        .await
+        .expect("an HTTPS session starts while the direct dial waits")
+        .unwrap();
+    answer.send(()).unwrap();
+    tokio::time::timeout(soon, https_closed.recv())
+        .await
+        .expect("the direct link takes over and the HTTPS session ends")
+        .unwrap();
+    tokio::time::timeout(soon, async {
+        while status(&registry).await.endpoint != Some(address) {
+            // sleep: until the direct link is reported.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the direct link carries it");
+    supervisor.abort();
+    let _ = supervisor.await;
+    https.abort();
+    direct.abort();
+}
+
+/// J1495-7: an attempt at the server uses the HTTPS origin once, also when that fails
+/// while the direct dial is still waiting.
+#[tokio::test]
+async fn an_attempt_uses_the_https_origin_once() {
+    let ca = root();
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = origin.local_addr().unwrap().port();
+    let https_dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = https_dials.clone();
+    let https = tokio::spawn(async move {
+        while let Ok((socket, _)) = origin.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+    let (identity, listener, _unanswered) = beside_https(&ca, port).await;
+    let registry = registry();
+    let (supervisor, _directory) = supervise(identity, &registry);
+    // Each direct dial is taken and closed after the HTTPS attempt has ended.
+    let (first, _) = listener.accept().await.unwrap();
+    // sleep: longer than the HTTPS head start.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    drop(first);
+    let second = tokio::time::timeout(Duration::from_secs(20), listener.accept())
+        .await
+        .expect("a second direct dial follows")
+        .unwrap();
+    assert_eq!(https_dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+    drop(second);
+    supervisor.abort();
+    let _ = supervisor.await;
+    https.abort();
+}
+
 /// The mesh address stops answering without a close or an interface change,
 /// the silent case seen on a network change. Timing belongs to the perf VM.
 #[tokio::test]

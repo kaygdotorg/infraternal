@@ -24,6 +24,9 @@ pub mod login_access;
 pub mod mesh_publish;
 pub mod mesh_ssh_files;
 pub mod mesh_view;
+/// Name lookups one address family at a time, for dials that must not wait (#580).
+#[cfg(feature = "name-lookup")]
+pub mod name_lookup;
 /// Host network-change and power-state event bus (#580).
 pub mod network_change;
 pub mod node_channel;

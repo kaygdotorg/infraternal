@@ -727,7 +727,7 @@ const DNS_FAILURE: &str = "The infraternal agent on this host cannot resolve the
 /// DNS is its own boundary: retain only known public resolver diagnostics.
 async fn connect_enrollment(name: &str, port: u16) -> io::Result<tokio::net::TcpStream> {
     connect_enrollment_with(name, port, RESOLVE_TIMEOUT, |name, port| async move {
-        Ok(tokio::net::lookup_host((name, port)).await?.collect())
+        infraternal_plugin_api::name_lookup::lookup(&name, port).await
     })
     .await
 }
@@ -753,11 +753,12 @@ where
         .map_err(|error| Failure::Dns(DNS_FAILURE).error(error.kind()))?;
     tokio::time::timeout(
         Duration::from_secs(10),
-        tokio::net::TcpStream::connect(addresses.as_slice()),
+        infraternal_plugin_api::name_lookup::connect(name, port, &addresses),
     )
     .await
     .map_err(|_| Failure::Connect.error(io::ErrorKind::TimedOut))?
-    .map_err(|error| Failure::Connect.error(error.kind()))
+    .map(|(stream, _)| stream)
+    .map_err(|failure| Failure::Connect.error(failure.error.kind()))
 }
 
 /// Verify that the target can reach the enrolled public app listener before installation.

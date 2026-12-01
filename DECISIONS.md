@@ -39,6 +39,10 @@ access (#341 B19).
    (`infraternal agent --fd 3`) that speaks the same protocol as a remote agent.
 10. **Always relay.** Traffic goes browser → server → agent. The browser is only
     a viewer.
+    - *Amended (owner, 2026-12-01, #580):* terminal and window traffic goes
+      directly between the client and the node by default ("yes ofc!"); the
+      route through the server stays until every client has a direct path,
+      then it is removed.
 11. **Transport legs.**
     - Browser ↔ server: WebSocket only (changed on 2026-10-06, decision 63).
       One multiplexed binary protocol with sequence numbers, so streams resume
@@ -99,6 +103,8 @@ access (#341 B19).
     snapshot plus a restore command). No HA: HA comes from Kubernetes or
     Proxmox. The server ships as a static binary with a systemd unit, and also
     as a container image.
+    - *Later (owner, 2026-12-01, #580):* the owner has opened HA work for
+      coordinators (see D416).
 20. **Platforms.** Agents first for linux x86_64 and aarch64. armv7 comes when
     CI is cheap, then macOS (host stats for Macs). FreeBSD only on demand. The
     server runs on linux x86_64 and aarch64.
@@ -389,6 +395,9 @@ access (#341 B19).
     the same persistence and resume. Browsers, CLIs and apps only subscribe
     and send input. When you close every client, nothing changes:
     notifications still come from the server.
+    - *Later (owner, 2026-12-01, #580):* SSH for setting up a new host runs
+      on the person's own device (app or CLI) by default; a jump node they
+      pick when the device cannot reach the host (see D416).
 76. **Restore after a reboot.** When a host reboots, its sessions are gone.
     infraternal offers to reopen the same tabs in the same directories, and
     the old scrollback stays visible above them, read-only.
@@ -703,6 +712,10 @@ access (#341 B19).
        optional;
      - if the agent loses the server, direct sessions **fail closed** after
        a short lease (about 60 s); the shim keeps running;
+       - *Amended (owner, 2026-12-01, #580):* superseded for mesh connections
+         and open sessions by D416 — nothing that already works stops when
+         the coordinator is down; only new joins, new grants and changes need
+         a coordinator.
      - **audit mode** (per deployment, host group or role) relays all bytes
        through the server. Session recording is done by the **agent**
        (signed, uploaded to the server), which works on every path; the
@@ -773,6 +786,9 @@ access (#341 B19).
      availability is planned later as a commercial (`ee/`) feature, not in
      the open product.
      - *Later (owner, 2026-11-21, #557):* commercial code is not an ee/ directory: it lives in kayg/infraternal-enterprise (D277).
+     - *Later (owner, 2026-12-01, #580):* the owner has opened HA work for
+       coordinators (see D416). Who gets HA (open vs. Enterprise) is unchanged
+       here; question 8 in `docs/design/coordination-role.md` is still open.
 137. **Transport proof before UI (T7):** the orchestrator enrolls o1, o2 and
      minipc01 with the operator join command and runs chaos tests
      (NetBird/Tailscale restarts, agent restarts, network loss, a 300 ms+
@@ -1121,8 +1137,10 @@ access (#341 B19).
      node can be a mesh peer, a relay (D131) and/or a backup host (D147).
      - **Stages:** stage 1 joins nodes (the server and infraternal agents);
        stage 2 adds user devices as native clients, **macOS first, then
-       iOS**. A browser cannot be a mesh peer: it reaches mesh hosts
-       through infraternal (terminals, VNC). Mesh stays optional (N2).
+       iOS**. ~~A browser cannot be a mesh peer: it reaches mesh hosts
+       through infraternal (terminals, VNC).~~ *(Superseded 2026-12-01; see
+       the browser and extension peer amendment below.)* Mesh stays optional
+       (N2).
      - **Stage 1 platforms:** Linux only (D161 set), using **kernel
        WireGuard**. macOS and Windows nodes follow with a **userspace
        engine** chosen by the owner from measured candidates
@@ -1155,6 +1173,12 @@ access (#341 B19).
      kernel's. That gap is tracked work, not an accepted cost. A
      userspace engine lets mesh SSH and published services on the
      node's mesh address be answered in-process (#221 S4, #281).
+     **Browser and extension peers amended (owner, 2026-12-01, #580):** a
+     browser page and the Chromium/Firefox extension become real mesh peers
+     ("yes please"): our Rust engine runs as WebAssembly and sends its
+     encrypted packets over WebTransport or a WebSocket to a relay, since a
+     browser cannot send UDP. The WebAssembly peer in the browser is built
+     first; the extension follows.
 164. **Mesh membership and access:**
      - **Automatic join:** every infraternal agent joins the mesh.
      - **Deny by default:** a joined node reaches only the server until
@@ -5378,6 +5402,12 @@ access (#341 B19).
        zero and the anti-flap rule (D313 Q5) stays. Until anything is
        measured, the pair uses the lower host id's home relay, so both ends
        agree.
+     - **Q6/Q7 amendment (owner, 2026-12-01, #676):** On restart, wake, or a
+       network change, start the direct path and the relay path at once. Use
+       the first path that passes its checks. Later changes follow the existing
+       path choice and anti-flap rules. This replaces the direct-first rule and
+       its 5.5 s relay backstop for these three events. The owner wants recovery
+       to be “extremely fast and reliable.”
      - **Q8 privacy:** link requests carry opaque session tokens instead of
        host ids. No padding, cover traffic or second hop. Relays keep
        counters only, never per-pair logs.
@@ -5434,6 +5464,7 @@ access (#341 B19).
        versions and 512 KiB of history by default, oldest dropped first, both
        changeable in settings. History cannot be switched off: a stored value
        of 0 means the default (Q18).
+     - Owner, 2026-12-01 (#609): the full-vault drop rule stays off.
      - **Save cost (measured 2026-11-30, #609):** the check that a saved vault
        opens again before it replaces the stored copy takes one save from
        36.9 to 55.6 ms (500 items) and from 107 to 232 ms (500 items with 5
@@ -5445,9 +5476,7 @@ access (#341 B19).
        CPace on P-256, and only after an independent review of that crate. No
        key-exchange crate is added now. D152 does not list a typed code, so
        building it amends D152.
-     - **D24 (noted 2026-12-01, #609):** D24 ("No passwords") will need an
-       amendment if the owner approves a per-vault password. D24 is unchanged
-       until then.
+     - D24 now has the owner's per-vault password exception (2026-12-01).
 
 406. **A public route has a 30 s lease (owner, 2026-11-29, #640, follows
      D403):**
@@ -5615,3 +5644,31 @@ access (#341 B19).
      - **Node separation.** The AI agent's own machine may never hold the
        proxy role.
      - **Grants.** Grants come from the app only (D410, no exception).
+
+416. **The server becomes the coordinator role (owner, 2026-12-01, #580;
+     extends D163, D197, D402; amends D10, D128; opens HA work under D19, D136):**
+     - **Coordinator role only.** The server becomes the coordinator role. It
+       only coordinates; other duties are node roles (logs, canvas/UI,
+       publish, relay, Secrets, credential proxy, backup): "the server should
+       become a role coordinator and it should only do coordination while the
+       nodes marked as logs should do logs, marked as canvas should have
+       canvas/ui, marked as publish should be able to publish services".
+     - **Original canvas direction.** Detaching the canvas into the clients
+       was the original idea so that the server does not see the actual
+       traffic.
+     - **Trust model.** The server stays trusted (D8).
+     - **Order.** Less traffic through the server first, then HA.
+     - **HA.** Active/active coordinators with an odd number (3) later; the
+       first slice is one active and one standby that the owner promotes. The
+       replication library is a foundation choice brought to the owner with
+       measurements.
+     - **Grant key.** Session permissions are signed by a separate
+       short-lived grant key that the CA certifies (owner, 2026-12-01,
+       agreed).
+     - **Coordinator outage.** Nothing that already works stops when the
+       coordinator is down (owner, 2026-12-01): "the whole point of the mesh
+       is that learnt and discovered nodes and open connections continue to
+       work". Only new joins, new grants and changes need a coordinator.
+     - **Host setup over SSH.** SSH for setting up a new host runs on the
+       person's own device (app or CLI) by default; a jump node they pick
+       when the device cannot reach the host (owner, 2026-12-01: "correct!").

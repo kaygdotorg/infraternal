@@ -487,6 +487,20 @@ async fn join_dns_timeout_reports_resolution_failure() {
     assert_eq!(error.to_string(), DNS_FAILURE);
 }
 
+/// J1495-7: a join connects over the address family that came too late for the lookup.
+#[tokio::test]
+async fn join_connects_over_the_family_that_came_late() {
+    use infraternal_plugin_api::name_lookup::test_names;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let host = "late4.join.names.test";
+    let both = [Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()];
+    test_names::answer_for(host, &both, Duration::from_millis(400), Duration::ZERO);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stream = connect_enrollment(host, address.port()).await.unwrap();
+    assert_eq!(stream.peer_addr().unwrap(), address);
+}
+
 /// Make a long-lived self-signed certificate for tests of saved identity files.
 fn self_signed(key: &PKey<openssl::pkey::Private>) -> X509 {
     let mut certificate = X509::builder().unwrap();

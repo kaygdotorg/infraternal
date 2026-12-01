@@ -14,12 +14,17 @@ native-streams = ["native-wire", "global-work"]
 # Plugins retaining work beyond a socket opt in to synchronous withdrawal and joining.
 global-work = []
 native-wire = ["dep:bytes", "dep:tokio"]
+# Name lookups one address family at a time, for the dials that must not wait (#580).
+name-lookup = ["dep:tokio", "dep:dns-lookup"]
+# Lets a test make up names and how they answer; never in a shipped build.
+test-resolver = ["name-lookup"]
 socket-host = ["native-wire", "dep:sqlx"]
 # Also compile commands for components that are not built yet (hidden, D299 C5).
 placeholders = []
 
 [dependencies]
 bytes = { workspace = true, optional = true }
+dns-lookup = { workspace = true, optional = true }
 openssl = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -32,4 +37,4 @@ workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
