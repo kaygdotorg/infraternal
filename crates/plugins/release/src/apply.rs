@@ -554,10 +554,13 @@ pub fn in_flight(data: &Path) -> bool {
 }
 
 /// Make B the release that starts (its health check passed): point `current` at
-/// `releases/<B>`, drop other installed releases, remove the marker and record it.
+/// `releases/<B>`, remove the marker, record the outcome, and prune older releases
+/// beyond [`crate::retention::KEEP_RELEASES`] (#580).
 ///
 /// `previous/` (A and the database copy) is kept until the next update (D295), for a
-/// manual roll back.
+/// manual roll back. Retention never removes the running release, the staged release, or
+/// the D295 undo target, and a removal failure is logged and retried next time without
+/// failing the update.
 /// # Errors
 /// The marker no longer describes this trial, or the pointer could not be saved.
 pub fn commit(data: &Path, trial: &Pending) -> Result<(), &'static str> {
@@ -573,21 +576,17 @@ pub fn commit(data: &Path, trial: &Pending) -> Result<(), &'static str> {
         .map_err(|_| saved)?;
     std::fs::rename(&temporary, updates.join("current")).map_err(|_| saved)?;
     lock.sync()?;
-    let releases = updates.join("releases");
-    if let Ok(entries) = std::fs::read_dir(&releases) {
-        for entry in entries.flatten() {
-            if entry.file_name() != trial.to_version.as_str() {
-                remove_entry(&lock, &entry.path())?;
-            }
-        }
-    }
     remove_pending(&lock)?;
     let mut state = status_of(&updates, &trial.to_version);
     state.applied = Some(record(&trial.to_version, APPLIED, None));
     if state.paused.as_deref() == Some(trial.to_version.as_str()) {
         state.paused = None;
     }
-    lock.write_state(&state)
+    lock.write_state(&state)?;
+    // Retention runs only after the switch passes its health check and commits; any
+    // removal error is logged and retried next time, never failing the update (#580).
+    let _ = crate::retention::prune_server(data, &trial.to_version, Some(&trial.from_version));
+    Ok(())
 }
 
 /// What B needs to exec A again: the kept image, its expected SHA-256 and A's argv\[0\].
@@ -671,6 +670,11 @@ fn read_from(updates: &Path) -> Option<Previous> {
     file.take(MAX_PENDING + 1).read_to_end(&mut bytes).ok()?;
     let previous: Previous = serde_json::from_slice(&bytes).ok()?;
     infraternal_plugin_api::release_version::channel(&previous.version).map(|_| previous)
+}
+
+/// Read the D295 undo target version from `previous/from.json`, if present and valid.
+pub(crate) fn read_from_version(updates: &Path) -> Option<String> {
+    read_from(updates).map(|previous| previous.version)
 }
 
 /// What a manual roll back would restore: the previous version, and when its database copy was taken.

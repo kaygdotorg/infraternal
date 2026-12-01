@@ -146,18 +146,9 @@ pub fn guard(
     }
 }
 
-/// Order two versions of the same channel. Edge stamps are fixed-width UTC times, so
-/// they order as text. Stable versions order by their three numbers, compared as
-/// decimal strings so no number is too large and leading zeros do not matter.
+/// Order two versions of the same channel, delegating to [`crate::retention::compare_versions`].
 fn compare(a: &str, b: &str) -> Ordering {
-    if a.starts_with("edge-") {
-        return a.cmp(b);
-    }
-    let number = |part: &str| {
-        let digits = part.trim_start_matches('0');
-        (digits.len(), digits.to_owned())
-    };
-    a.split('.').map(number).cmp(b.split('.').map(number))
+    crate::retention::compare_versions(a, b)
 }
 
 /// The update state the server keeps and shows (S5's Updates row reads it).
