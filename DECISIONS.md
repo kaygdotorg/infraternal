@@ -39,6 +39,10 @@ access (#341 B19).
    (`infraternal agent --fd 3`) that speaks the same protocol as a remote agent.
 10. **Always relay.** Traffic goes browser → server → agent. The browser is only
     a viewer.
+    - *Amended (owner, 2026-12-01, #580):* terminal and window traffic goes
+      directly between the client and the node by default ("yes ofc!"); the
+      route through the server stays until every client has a direct path,
+      then it is removed.
 11. **Transport legs.**
     - Browser ↔ server: WebSocket only (changed on 2026-10-06, decision 63).
       One multiplexed binary protocol with sequence numbers, so streams resume
@@ -99,6 +103,8 @@ access (#341 B19).
     snapshot plus a restore command). No HA: HA comes from Kubernetes or
     Proxmox. The server ships as a static binary with a systemd unit, and also
     as a container image.
+    - *Later (owner, 2026-12-01, #580):* the owner has opened HA work for
+      coordinators (see D416).
 20. **Platforms.** Agents first for linux x86_64 and aarch64. armv7 comes when
     CI is cheap, then macOS (host stats for Macs). FreeBSD only on demand. The
     server runs on linux x86_64 and aarch64.
@@ -773,6 +779,9 @@ access (#341 B19).
      availability is planned later as a commercial (`ee/`) feature, not in
      the open product.
      - *Later (owner, 2026-11-21, #557):* commercial code is not an ee/ directory: it lives in kayg/infraternal-enterprise (D277).
+     - *Later (owner, 2026-12-01, #580):* the owner has opened HA work for
+       coordinators (see D416). Who gets HA (open vs. Enterprise) is unchanged
+       here; question 8 in `docs/design/coordination-role.md` is still open.
 137. **Transport proof before UI (T7):** the orchestrator enrolls o1, o2 and
      minipc01 with the operator join command and runs chaos tests
      (NetBird/Tailscale restarts, agent restarts, network loss, a 300 ms+
@@ -5621,3 +5630,21 @@ access (#341 B19).
      - **Node separation.** The AI agent's own machine may never hold the
        proxy role.
      - **Grants.** Grants come from the app only (D410, no exception).
+
+416. **The server becomes the coordinator role (owner, 2026-12-01, #580;
+     extends D163, D197, D402; amends D10; opens HA work under D19, D136):**
+     - **Coordinator role only.** The server becomes the coordinator role. It
+       only coordinates; other duties are node roles (logs, canvas/UI,
+       publish, relay, Secrets, credential proxy, backup): "the server should
+       become a role coordinator and it should only do coordination while the
+       nodes marked as logs should do logs, marked as canvas should have
+       canvas/ui, marked as publish should be able to publish services".
+     - **Original canvas direction.** Detaching the canvas into the clients
+       was the original idea so that the server does not see the actual
+       traffic.
+     - **Trust model.** The server stays trusted (D8).
+     - **Order.** Less traffic through the server first, then HA.
+     - **HA.** Active/active coordinators with an odd number (3) later; the
+       first slice is one active and one standby that the owner promotes. The
+       replication library is a foundation choice brought to the owner with
+       measurements.
