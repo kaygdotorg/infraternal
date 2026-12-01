@@ -229,7 +229,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   let provisioning: Promise<ProvisioningService> | undefined;
   const loadProvisioning = (): Promise<ProvisioningService> =>
     (provisioning ??= onDemand(() => import("./addhost/real.on-demand")).then((m) =>
-      m.createRealProvisioning((signal) => m.readMacRelease(connection, signal))).catch((e: unknown) => { provisioning = undefined; throw e; }));
+      m.createRealProvisioning()).catch((e: unknown) => { provisioning = undefined; throw e; }));
   // Adding a host is something the person chooses, so its glue is on demand (addhost/mount.on-demand.ts, D188): fetched when the
   // browser is idle after the canvas is up, and on the first tap if that has not happened. Its palette row appears when it arrives.
   let addHostMount: Promise<AddHost | undefined> | undefined;

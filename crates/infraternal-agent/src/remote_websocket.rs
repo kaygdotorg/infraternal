@@ -483,6 +483,7 @@ async fn upgraded(
     stream
         .set_nodelay(true)
         .map_err(|_| PreflightFailure::Connect)?;
+    remote_tls::bound_silence(&stream).map_err(|_| PreflightFailure::Connect)?;
     let ssl = connector
         .configure()
         .map_err(|_| PreflightFailure::Tls)?
@@ -608,6 +609,42 @@ mod tests {
         )));
         let kept = LAST_ADDRESSES.resolve(host, port, failing, HANDSHAKE).await;
         assert_eq!(kept, None);
+    }
+
+    /// The HTTPS link's socket has the same limits on silence as the direct TCP link, so
+    /// a link whose address went away does not wait for the kernel's retry limit (#580).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_https_link_bounds_its_silence() {
+        use crate::remote_tls::tests::{leaf, root};
+        use nix::sys::socket::{getsockopt, sockopt};
+        let ca = root();
+        let server = leaf(&ca, true);
+        let mut acceptor =
+            openssl::ssl::SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+        acceptor.set_private_key(&server.key).unwrap();
+        acceptor.set_certificate(&server.certificate).unwrap();
+        let acceptor = acceptor.build();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let ssl = openssl::ssl::Ssl::new(acceptor.context()).unwrap();
+            let mut tls = SslStream::new(ssl, socket).unwrap();
+            Pin::new(&mut tls).accept().await.unwrap();
+            tokio_tungstenite::accept_async(tls).await.unwrap()
+        });
+        let origin = format!("https://localhost:{port}/");
+        let link = upgraded(&origin, "/remote/agent", Some(&ca.certificate), false)
+            .await
+            .unwrap();
+        let socket = link.get_ref().get_ref();
+        assert!(getsockopt(socket, sockopt::KeepAlive).unwrap());
+        assert_eq!(getsockopt(socket, sockopt::TcpKeepIdle).unwrap(), 30);
+        assert_eq!(getsockopt(socket, sockopt::TcpKeepInterval).unwrap(), 10);
+        assert_eq!(getsockopt(socket, sockopt::TcpKeepCount).unwrap(), 3);
+        assert_eq!(getsockopt(socket, sockopt::TcpUserTimeout).unwrap(), 60_000);
+        serve.await.unwrap();
     }
 
     /// A connected client/server WebSocket pair over an in-memory pipe.

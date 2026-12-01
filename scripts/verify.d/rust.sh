@@ -305,6 +305,7 @@ rust_apple_check_env() {
 # native check there. It runs every check after a failure, so one log shows all.
 rust_check_macos_compile() {
     local failed=0
+    local default_check_started
     local release_macos_host_cargo_args release_macos_helper_cargo_args
     if [[ "$(uname -s)" != Linux ]]; then
         printf 'SKIP macOS compile: Linux cross-check only; use scripts/macos-build-check on a Mac\n'
@@ -320,6 +321,12 @@ rust_check_macos_compile() {
         --features infraternal-plugin-mesh/agent --lib --tests -- -D warnings || failed=1
     "${clippy[@]}" --package infraternal-agent --features mesh,desktop --lib --tests -- -D warnings || failed=1
     "${clippy[@]}" --package infraternal-plugin-desktop --features desktop --lib --bins --tests -- -D warnings || failed=1
+    # Cargo defaults are a supported Mac build too. Keep this arm64 check here
+    # because the shipping feature sets above do not compile that combination.
+    default_check_started=$SECONDS
+    env "${env[@]}" cargo check --locked --target aarch64-apple-darwin \
+        --package infraternal --bin infraternal || failed=1
+    printf '(default-feature macOS arm64 check: %ss)\n' "$((SECONDS - default_check_started))"
     return "$failed"
 }
 

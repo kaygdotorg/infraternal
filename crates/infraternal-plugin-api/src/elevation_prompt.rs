@@ -4,9 +4,9 @@
 //! privileges, it explains itself in three short parts right above `sudo`'s `Password:`
 //! line:
 //!
-//! 1. What the command will do as root (one concrete action per `→` line, taken from the
+//! 1. What the command will do as root (one concrete action per next-action line, taken from the
 //!    code that actually runs).
-//! 2. What the person gets if they grant it (one concrete benefit per `→` line).
+//! 2. What the person gets if they grant it (one concrete benefit per next-action line).
 //! 3. What they won't be able to do if they decline (one sentence).
 //!
 //! # Terminal, colour and `--json` rules
@@ -16,21 +16,12 @@
 //! - When `--json` is active on a terminal, the explanation is printed to stderr as plain
 //!   text (no ANSI escape sequences) so stdout remains valid JSON while the person still
 //!   sees why `sudo` is asking for a password.
-//! - UTF-8 terminals use the shared panel. Colour respects `NO_COLOR`, and `--json`
-//!   and terminals without Unicode use plain text.
+//! - UTF-8 terminals use the shared panel and glyph rules. The approved ASCII fallback
+//!   applies to `NO_COLOR`, `--json`, and terminals without UTF-8 support.
 
 use std::io::{self, IsTerminal, Write};
 
 use crate::present;
-
-/// Bold ANSI SGR prefix for section headings.
-const ANSI_BOLD: &str = "\u{1b}[1m";
-/// Cyan ANSI SGR prefix for the `→` marker on privileged actions.
-const ANSI_CYAN: &str = "\u{1b}[36m";
-/// Green ANSI SGR prefix for the `→` marker on user benefits.
-const ANSI_GREEN: &str = "\u{1b}[32m";
-/// ANSI SGR reset sequence.
-const ANSI_RESET: &str = "\u{1b}[0m";
 
 /// The shared opening line before the list of privileged actions.
 const OPENING_HEADING: &str =
@@ -80,24 +71,24 @@ pub struct PromptCopy {
 pub struct PromptOptions {
     /// Whether the destination stream (stderr) is an interactive terminal.
     pub terminal: bool,
-    /// Whether ANSI styling is allowed on that terminal.
-    pub color: bool,
+    /// Whether the approved UTF-8 symbols and panel can be shown.
+    pub unicode: bool,
 }
 
 impl PromptOptions {
-    /// Inspect stderr, `TERM`, `NO_COLOR`, and `json_output` to decide output options.
+    /// Inspect stderr, terminal settings, the locale, and `json_output` to choose the fallback.
     ///
     /// - Non-TTY stderr suppresses the prompt (`terminal: false, color: false`).
-    /// - `--json` on a TTY keeps the prompt as plain text (`terminal: true, color: false`).
-    /// - `TERM=dumb` or a non-empty `NO_COLOR` keeps plain text on a TTY.
+    /// - `--json` on a TTY keeps the prompt as plain ASCII (`terminal: true, unicode: false`).
+    /// - `TERM=dumb`, a non-UTF-8 locale, or non-empty `NO_COLOR` selects plain ASCII.
     #[must_use]
     pub fn detect(json_output: bool) -> Self {
-        Self::from_env(
-            io::stderr().is_terminal(),
-            json_output,
-            std::env::var_os("TERM").as_deref(),
-            std::env::var_os("NO_COLOR").as_deref(),
-        )
+        let terminal = io::stderr().is_terminal();
+        let style = present::OutputStyle::detect(terminal);
+        Self {
+            terminal,
+            unicode: !json_output && style.unicode,
+        }
     }
 
     /// Pure constructor for [`PromptOptions::detect`], accepting explicit environment values
@@ -108,18 +99,18 @@ impl PromptOptions {
         json_output: bool,
         term: Option<&std::ffi::OsStr>,
         no_color: Option<&std::ffi::OsStr>,
+        locale: Option<&std::ffi::OsStr>,
     ) -> Self {
-        if !stderr_is_terminal {
-            return Self {
-                terminal: false,
-                color: false,
-            };
-        }
-        let dumb_term = term.is_some_and(|value| value == "dumb");
-        let no_color_set = no_color.is_some_and(|value| !value.is_empty());
+        let environment = present::TerminalEnvironment {
+            term: term.map(std::ffi::OsStr::to_os_string),
+            no_color: no_color.map(std::ffi::OsStr::to_os_string),
+            locale: locale.map(std::ffi::OsStr::to_os_string),
+            ..present::TerminalEnvironment::default()
+        };
+        let style = present::OutputStyle::from_environment(stderr_is_terminal, &environment);
         Self {
-            terminal: true,
-            color: !json_output && !dumb_term && !no_color_set,
+            terminal: stderr_is_terminal,
+            unicode: !json_output && style.unicode,
         }
     }
 }
@@ -215,58 +206,39 @@ impl ElevationPrompt {
         }
     }
 
-    /// Format this prompt as a newline-terminated string, with optional ANSI styling.
+    /// Format this prompt with the shared next-action glyph and its ASCII fallback.
     ///
     /// Ends with a single newline (no trailing blank line) so `sudo`'s `Password:` line
     /// appears directly underneath.
     #[must_use]
-    pub fn render(self, color: bool) -> String {
+    pub fn render(self, unicode: bool) -> String {
+        self.render_at_width(100, unicode, false)
+    }
+
+    /// Format the copy at the width of either the plain output or the framed panel.
+    fn render_at_width(self, width: usize, unicode: bool, separate_sections: bool) -> String {
+        use std::fmt::Write as _;
+
         let copy = self.copy();
         let mut out = String::new();
-        if color {
-            out.push_str(ANSI_BOLD);
-            out.push_str(OPENING_HEADING);
-            out.push_str(ANSI_RESET);
-            out.push('\n');
-            for action in copy.actions {
-                out.push_str(ANSI_CYAN);
-                out.push('→');
-                out.push_str(ANSI_RESET);
-                out.push(' ');
-                out.push_str(action);
-                out.push('\n');
-            }
-            out.push_str(ANSI_BOLD);
-            out.push_str(BENEFIT_HEADING);
-            out.push_str(ANSI_RESET);
-            out.push('\n');
-            for benefit in copy.benefits {
-                out.push_str(ANSI_GREEN);
-                out.push('→');
-                out.push_str(ANSI_RESET);
-                out.push(' ');
-                out.push_str(benefit);
-                out.push('\n');
-            }
-        } else {
-            out.push_str(OPENING_HEADING);
-            out.push('\n');
-            for action in copy.actions {
-                out.push_str("→ ");
-                out.push_str(action);
-                out.push('\n');
-            }
-            out.push_str(BENEFIT_HEADING);
-            out.push('\n');
-            for benefit in copy.benefits {
-                out.push_str("→ ");
-                out.push_str(benefit);
-                out.push('\n');
-            }
+        for line in present::wrap(OPENING_HEADING, width) {
+            let _ = writeln!(out, "{line}");
         }
-        out.push_str("If you don't, you won't be able to ");
-        out.push_str(copy.loss);
-        out.push_str(".\n");
+        out.push_str(&action_lines(copy.actions, width, unicode));
+        if separate_sections {
+            out.push('\n');
+        }
+        for line in present::wrap(BENEFIT_HEADING, width) {
+            let _ = writeln!(out, "{line}");
+        }
+        out.push_str(&action_lines(copy.benefits, width, unicode));
+        if separate_sections {
+            out.push('\n');
+        }
+        let loss = format!("If you don't, you won't be able to {}.", copy.loss);
+        for line in present::wrap(&loss, width) {
+            let _ = writeln!(out, "{line}");
+        }
         out
     }
 
@@ -281,30 +253,16 @@ impl ElevationPrompt {
         if !options.terminal {
             return Ok(false);
         }
-        writer.write_all(self.render(options.color).as_bytes())?;
+        writer.write_all(self.render_panel(80, options.unicode).as_bytes())?;
         writer.flush()?;
         Ok(true)
     }
 
-    /// Lay out the existing copy with the shared bullets and frame.
+    /// Lay out the prompt with the shared next-action glyph and frame.
     #[must_use]
     pub fn render_panel(self, width: usize, unicode: bool) -> String {
-        use std::fmt::Write as _;
-
         let room = width.saturating_sub(if unicode { 4 } else { 0 });
-        let mut body = String::new();
-        for line in self.render(false).lines() {
-            if let Some(item) = line.strip_prefix("→ ") {
-                body.push_str(&present::bullets(&[item.to_owned()], 0, room, unicode));
-            } else {
-                if !body.is_empty() {
-                    body.push('\n');
-                }
-                for line in present::wrap(line, room) {
-                    let _ = writeln!(body, "{line}");
-                }
-            }
-        }
+        let body = self.render_at_width(room, unicode, true);
         present::panel(&body, 0, width, unicode)
     }
 
@@ -323,16 +281,17 @@ impl ElevationPrompt {
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(80)
             .clamp(20, 100);
-        let unicode = !json_output && present::supports_unicode(true);
-        let prompt = self.render_panel(width, unicode);
+        let prompt = self.render_panel(width, options.unicode);
         let mut stderr = io::stderr().lock();
-        let _ = if options.color && unicode {
-            write!(stderr, "{ANSI_CYAN}{prompt}{ANSI_RESET}")
-        } else {
-            stderr.write_all(prompt.as_bytes())
-        };
+        let _ = stderr.write_all(prompt.as_bytes());
         let _ = stderr.flush();
     }
+}
+
+/// Render one list of real actions with the shared next-action arrow.
+fn action_lines(items: &[&str], width: usize, unicode: bool) -> String {
+    let items: Vec<String> = items.iter().map(|item| (*item).to_owned()).collect();
+    present::next_steps(&items, 0, width, unicode)
 }
 
 /// Unit tests pinning every elevation prompt's copy, width, styling, and non-TTY silence.
@@ -360,7 +319,7 @@ mod tests {
     #[test]
     fn macos_user_helper_install_text_is_pinned() {
         assert_eq!(
-            ElevationPrompt::MacosUserHelperInstall.render(false),
+            ElevationPrompt::MacosUserHelperInstall.render(true),
             concat!(
                 "Infraternal needs administrator privileges just once for the following:\n",
                 "→ Install the on-demand mesh helper for your account\n",
@@ -378,7 +337,7 @@ mod tests {
     #[test]
     fn macos_user_helper_refresh_text_is_pinned() {
         assert_eq!(
-            ElevationPrompt::MacosUserHelperRefresh.render(false),
+            ElevationPrompt::MacosUserHelperRefresh.render(true),
             concat!(
                 "Infraternal needs administrator privileges just once for the following:\n",
                 "→ Update the on-demand mesh helper for your account\n",
@@ -398,7 +357,7 @@ mod tests {
             ElevationPrompt::LinuxSystemInstall {
                 host_firewall: true
             }
-            .render(false),
+            .render(true),
             concat!(
                 "Infraternal needs administrator privileges just once for the following:\n",
                 "→ Install the infraternal binary and commands under /usr/local/bin\n",
@@ -420,7 +379,7 @@ mod tests {
             ElevationPrompt::LinuxSystemInstall {
                 host_firewall: false
             }
-            .render(false),
+            .render(true),
             concat!(
                 "Infraternal needs administrator privileges just once for the following:\n",
                 "→ Install the infraternal binary and commands under /usr/local/bin\n",
@@ -438,7 +397,7 @@ mod tests {
     #[test]
     fn macos_system_install_text_is_pinned() {
         assert_eq!(
-            ElevationPrompt::MacosSystemInstall.render(false),
+            ElevationPrompt::MacosSystemInstall.render(true),
             concat!(
                 "Infraternal needs administrator privileges just once for the following:\n",
                 "→ Install the infraternal binary and commands under /usr/local/bin\n",
@@ -456,7 +415,7 @@ mod tests {
     #[test]
     fn macos_mesh_service_up_text_is_pinned() {
         assert_eq!(
-            ElevationPrompt::MacosMeshServiceUp.render(false),
+            ElevationPrompt::MacosMeshServiceUp.render(true),
             concat!(
                 "Infraternal needs administrator privileges just once for the following:\n",
                 "→ Write the system mesh service configuration\n",
@@ -473,7 +432,7 @@ mod tests {
     #[test]
     fn macos_mesh_service_down_text_is_pinned() {
         assert_eq!(
-            ElevationPrompt::MacosMeshServiceDown.render(false),
+            ElevationPrompt::MacosMeshServiceDown.render(true),
             concat!(
                 "Infraternal needs administrator privileges just once for the following:\n",
                 "→ Remove Infraternal's managed mesh DNS resolver files\n",
@@ -508,13 +467,13 @@ mod tests {
         }
     }
 
-    /// Verify colour mode applies ANSI bold/arrow styling while keeping the loss line readable.
+    /// Verify the terminal arrow uses the shared symbol without coloring headings or prose.
     #[test]
-    fn color_mode_adds_ansi_only_when_enabled_and_preserves_words() {
+    fn terminal_actions_use_the_shared_arrow_without_color() {
         let styled = ElevationPrompt::MacosUserHelperInstall.render(true);
-        assert!(styled.contains("\u{1b}[1mInfraternal needs administrator privileges"));
-        assert!(styled.contains("\u{1b}[36m→\u{1b}[0m Install the on-demand mesh helper"));
-        assert!(styled.contains("\u{1b}[32m→\u{1b}[0m This Mac joins your mesh"));
+        assert!(styled.contains("→ Install the on-demand mesh helper"));
+        assert!(styled.contains("→ This Mac joins your mesh"));
+        assert!(!styled.contains('\u{1b}'));
         assert!(
             styled.ends_with("If you don't, you won't be able to join this Mac to your mesh.\n")
         );
@@ -527,9 +486,10 @@ mod tests {
             let plain = prompt.render_panel(48, false);
             let framed = prompt.render_panel(48, true);
             assert!(plain.is_ascii());
-            assert!(plain.contains("- "));
+            assert!(plain.contains("-> "));
             assert!(framed.starts_with('┌'));
-            assert!(framed.contains("• "));
+            assert!(framed.contains("→ "));
+            assert!(!framed.contains('•'));
             for output in [plain, framed] {
                 assert!(output.lines().all(|line| line.chars().count() <= 48));
                 assert!(output.contains("If you grant it, you get:"));
@@ -541,13 +501,18 @@ mod tests {
     /// Verify non-TTY runs suppress the interactive prompt completely.
     #[test]
     fn non_tty_runs_do_not_print_any_prompt() {
-        let options =
-            PromptOptions::from_env(false, false, Some(OsStr::new("xterm-256color")), None);
+        let options = PromptOptions::from_env(
+            false,
+            false,
+            Some(OsStr::new("xterm-256color")),
+            None,
+            Some(OsStr::new("en_US.UTF-8")),
+        );
         assert_eq!(
             options,
             PromptOptions {
                 terminal: false,
-                color: false
+                unicode: false
             }
         );
         for prompt in ALL_PROMPTS {
@@ -561,22 +526,33 @@ mod tests {
     /// Verify `--json`, `TERM=dumb`, and non-empty `NO_COLOR` emit plain text on a TTY.
     #[test]
     fn json_dumb_term_and_no_color_keep_plain_text_on_tty() {
-        let json_tty =
-            PromptOptions::from_env(true, true, Some(OsStr::new("xterm-256color")), None);
+        let json_tty = PromptOptions::from_env(
+            true,
+            true,
+            Some(OsStr::new("xterm-256color")),
+            None,
+            Some(OsStr::new("en_US.UTF-8")),
+        );
         assert_eq!(
             json_tty,
             PromptOptions {
                 terminal: true,
-                color: false
+                unicode: false
             }
         );
 
-        let dumb_tty = PromptOptions::from_env(true, false, Some(OsStr::new("dumb")), None);
+        let dumb_tty = PromptOptions::from_env(
+            true,
+            false,
+            Some(OsStr::new("dumb")),
+            None,
+            Some(OsStr::new("en_US.UTF-8")),
+        );
         assert_eq!(
             dumb_tty,
             PromptOptions {
                 terminal: true,
-                color: false
+                unicode: false
             }
         );
 
@@ -585,12 +561,13 @@ mod tests {
             false,
             Some(OsStr::new("xterm-256color")),
             Some(OsStr::new("1")),
+            Some(OsStr::new("en_US.UTF-8")),
         );
         assert_eq!(
             no_color_tty,
             PromptOptions {
                 terminal: true,
-                color: false
+                unicode: false
             }
         );
 
@@ -599,12 +576,13 @@ mod tests {
             false,
             Some(OsStr::new("xterm-256color")),
             Some(OsStr::new("")),
+            Some(OsStr::new("en_US.UTF-8")),
         );
         assert_eq!(
             empty_no_color_tty,
             PromptOptions {
                 terminal: true,
-                color: true
+                unicode: true
             }
         );
 
@@ -615,6 +593,9 @@ mod tests {
         assert!(wrote);
         let text = String::from_utf8(buffer).unwrap();
         assert!(!text.contains('\u{1b}'));
-        assert_eq!(text, ElevationPrompt::MacosSystemInstall.render(false));
+        assert_eq!(
+            text,
+            ElevationPrompt::MacosSystemInstall.render_panel(80, false)
+        );
     }
 }
