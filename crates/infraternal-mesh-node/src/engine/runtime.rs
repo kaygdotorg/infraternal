@@ -292,7 +292,7 @@ pub fn installed_peers(config: &Config) -> impl Iterator<Item = &crate::dataplan
 }
 
 /// The other listed addresses of the installed peers, which may probe this node (#580).
-fn probe_sources(config: Option<&Config>) -> impl Iterator<Item = SocketAddr> + '_ {
+fn probe_sources(config: Option<&Config>) -> impl Iterator<Item = std::net::SocketAddr> + '_ {
     config
         .into_iter()
         .flat_map(installed_peers)

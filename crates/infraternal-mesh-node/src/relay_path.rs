@@ -1132,6 +1132,9 @@ pub struct RelayPaths {
 /// the proof of the move where the data plane can give one.
 type UseDirect = Arc<dyn Fn() -> io::Result<Option<DirectProof>> + Send + Sync>;
 
+/// Every direct address of a peer paired with the callback that moves the engine there.
+type DirectMoves = Vec<(SocketAddr, UseDirect)>;
+
 /// Waits, blocking, for the handshake started over a new direct path; `false` when none
 /// completed within [`crate::pair_path::DIRECT_PROOF_WAIT`].
 pub type DirectProof = Box<dyn FnOnce() -> bool + Send>;
@@ -1170,7 +1173,7 @@ fn direct_moves(
     endpoint_updater: &mut impl EndpointUpdater,
     kernel: &dataplane::Peer,
     restore: &Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
-) -> io::Result<(Vec<SocketAddr>, Vec<(SocketAddr, UseDirect)>)> {
+) -> io::Result<(Vec<SocketAddr>, DirectMoves)> {
     let mut addresses = Vec::new();
     for address in kernel
         .endpoint
@@ -1657,7 +1660,7 @@ impl RelayPaths {
     #[must_use]
     pub fn with_network_changes(
         mut self,
-        changes: infraternal_plugin_api::network_change::NetworkChanges,
+        changes: &infraternal_plugin_api::network_change::NetworkChanges,
     ) -> Self {
         let shared = self.shared.clone();
         let mut receiver = changes.subscribe();

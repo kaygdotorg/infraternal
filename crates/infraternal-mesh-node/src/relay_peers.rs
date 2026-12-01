@@ -250,7 +250,7 @@ mod tests {
         };
 
         let changes = schedule.apply(&config, now, now, None);
-        assert!(changes.released.is_empty());
+        assert_eq!(changes.released, Vec::<NodeId>::new());
         let redirected: Vec<_> = changes.redirected.iter().map(|(node, _)| *node).collect();
         assert_eq!(redirected, vec![NodeId(2)]);
         assert_eq!(

@@ -22,21 +22,16 @@ use std::sync::Condvar;
 use tokio::sync::RwLock as AsyncRwLock;
 
 /// Programmable proof outcome for direct moves in tests.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 enum ProofMode {
     /// Data plane does not prove direct moves (kernel engine).
+    #[default]
     None,
     /// Proof completes immediately with the given result.
     Immediate(bool),
     /// Proof blocks until released with a result, so tests can trigger a network change
     /// or return to relay while a proof is in flight (J1487-1).
     Gated(Arc<(Mutex<Option<bool>>, Condvar)>),
-}
-
-impl Default for ProofMode {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 /// Where each end was told to move its engine's endpoint for the peer, and how its
@@ -481,7 +476,7 @@ fn a_nodes_own_address_is_recognised() {
     assert!(!is_own_address(far, own.port()));
 }
 
-/// Slice B + D integration: a `NetworkChanges` bus event (Wake or NetworkChange) clears
+/// Slice B + D integration: a `NetworkChanges` bus event (`Wake` or `NetworkChange`) clears
 /// direct-address back-off and invalidates in-flight proofs; `Sleep` does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn network_change_bus_clears_backoff_and_ignores_sleep() {
@@ -510,7 +505,7 @@ async fn network_change_bus_clears_backoff_and_ignores_sleep() {
     )
     .unwrap()
     .with_direct_probes(end.probes.clone(), end.answers)
-    .with_network_changes(bus.clone());
+    .with_network_changes(&bus);
     let target: SocketAddr = "198.51.100.41:51820".parse().unwrap();
     let peer = dataplane::Peer {
         key: PairSecret::from_private(&[42_u8; 32]).unwrap().public(),

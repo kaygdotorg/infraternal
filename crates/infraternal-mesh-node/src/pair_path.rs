@@ -358,11 +358,13 @@ impl PairDirectState {
     }
 }
 
+/// Unit tests for [`PairDirectState`], back-off expiry, and stale-proof rejection.
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    /// Build a loopback socket address on `port`.
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from((Ipv4Addr::LOCALHOST, port))
     }
@@ -402,7 +404,8 @@ mod tests {
             assert!(state.is_backed_off(primary, now));
             assert!(!state.probe_targets(now).contains(&primary));
             // Still backed off 1 ms before expiry.
-            let just_before = now + Duration::from_secs(secs) - Duration::from_millis(1);
+            let just_before =
+                now + Duration::from_secs(secs).saturating_sub(Duration::from_millis(1));
             assert!(state.is_backed_off(primary, just_before));
             assert!(!state.probe_targets(just_before).contains(&primary));
             // Automatically eligible at expiry, with no network-change event.
