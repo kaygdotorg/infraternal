@@ -11,7 +11,7 @@
 //! publication or reports that an ingress listener is ready.
 
 use crate::{
-    api::{MeshApiError, authorize_node_manager, manages_any_node},
+    api::{MeshApiError, authorize_node_manager, manages_any_node, manages_every_node},
     descriptor::{PUBLISH_ACTIONS, PUBLISH_LIST, PUBLISH_MARK, PUBLISH_UNMARK},
     diagnostics::storage_sql_error,
     route_api::{self, Auditor},
@@ -131,6 +131,23 @@ impl Grant for NodeManager {
     }
 }
 
+/// The grant to be told that a name matches no node: the caller could see every node anyway.
+struct EveryNode;
+
+impl Grant for EveryNode {
+    fn held<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'static, Sqlite>,
+        person: &'a str,
+    ) -> Operation<'a, Result<bool, Refusal>> {
+        Box::pin(async move {
+            manages_every_node(tx, person)
+                .await
+                .map_err(|_| Refusal::Unavailable)
+        })
+    }
+}
+
 /// The node a request names, for the audit: only a bounded mesh name or node number, never other
 /// caller text. The handler replaces it with the resolved node number.
 fn named_node(input: &[u8]) -> Option<String> {
@@ -205,7 +222,16 @@ async fn execute(
             .map_err(storage_sql_error)?
             .ok_or(MeshApiError::NotPermitted)?,
     };
-    let node = resolve(&mut tx, &node).await?;
+    let node = match resolve(&mut tx, &node).await {
+        Ok(node) => node,
+        // A role limited to some tags must not learn which names exist: for such a caller an
+        // unknown or ambiguous name is refused exactly like a node outside the role.
+        Err(error @ (MeshApiError::NotFound | MeshApiError::InvalidInput)) => {
+            admission.check(&mut tx, &EveryNode).await?;
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     admission.name_target(node.node_id.to_string());
     let grant = NodeManager { node: node.node_id };
     admission.check(&mut tx, &grant).await?;
@@ -258,8 +284,8 @@ async fn list(
         .await
         .map_err(storage_sql_error)?;
     let person = admission.person().unwrap_or_default();
-    let every = admission.surface() == Surface::Local
-        || crate::api::manages_every_node(&mut tx, person).await?;
+    let every =
+        admission.surface() == Surface::Local || manages_every_node(&mut tx, person).await?;
     let sql = node_details_sql!(
         "WHERE n.publish_assigned=1 AND n.id>? AND (? OR (EXISTS(SELECT 1 FROM mesh_tag_members AS t WHERE t.node_id=n.id) AND NOT EXISTS(SELECT 1 FROM mesh_tag_members AS t WHERE t.node_id=n.id AND t.tag_name NOT IN (SELECT ra.scope_tag FROM mesh_user_roles AS ur JOIN mesh_role_actions AS ra ON ra.role_name=ur.role_name WHERE ur.user_id=? AND ra.action='mesh.manage_nodes' AND ra.scope_tag IS NOT NULL)))) ORDER BY n.id LIMIT ?"
     );

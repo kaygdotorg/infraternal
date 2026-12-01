@@ -185,7 +185,9 @@ the returned revision identifies the committed edit.
 
 The grant is the rule of other node edits (D29): the owner, or
 `mesh.manage_nodes` covering every current tag of the node; an untagged node
-needs an unscoped role. A list names only covered nodes. Only a Linux node
+needs an unscoped role. A list names only covered nodes, and a caller whose
+role is scoped to tags is refused an unknown name exactly like an uncovered
+node. Only a Linux node
 installed as root can be marked (`publish node ineligible` otherwise); an
 unmark needs no eligibility. A change advances the mesh revision and records
 its `mesh_audit` row with the surface in the same transaction. These actions

@@ -985,6 +985,50 @@ async fn a_key_roll_back_names_the_version_it_restores() {
     assert_eq!(server.channel.applied.seen(), ["rollback", "rollback"]);
 }
 
+/// A member whose role covers only some tags gets the same answer for a node that does not exist
+/// and for one outside the role, over HTTP and in the web app, so names cannot be probed. The owner
+/// is still told that there is no such node (J1494 N11).
+#[tokio::test]
+async fn a_tag_scoped_member_cannot_tell_an_unknown_node_from_an_uncovered_one() {
+    let server = server().await;
+    server.mesh_role("member", Some("web")).await;
+    let member = server.held("member").await;
+    for action in [PUBLISH_MARK, PUBLISH_UNMARK] {
+        let mut http = Vec::new();
+        let mut web = Vec::new();
+        for node in ["node-102", "nowhere", "999"] {
+            let input = json!({ "node": node });
+            http.push(
+                server
+                    .http(&member.key, Some("cli"), action, input.clone())
+                    .await,
+            );
+            web.push(server.web(&member.session, action, input).await);
+        }
+        assert_eq!(
+            http[0],
+            (StatusCode::FORBIDDEN, json!({"error": "not permitted"})),
+            "{action}"
+        );
+        assert!(
+            http.iter().all(|answer| *answer == http[0]),
+            "{action} {http:?}"
+        );
+        assert!(
+            web.iter().all(|answer| *answer == web[0]),
+            "{action} {web:?}"
+        );
+    }
+    let owner = server.held("owner").await;
+    assert_eq!(
+        server
+            .run("api", &owner, PUBLISH_MARK, json!({"node": "nowhere"}))
+            .await
+            .unwrap_err(),
+        "not found"
+    );
+}
+
 /// When the action audit cannot be written, the local operator's publish change still happens
 /// (D400) and is recorded for the owner; it is not refused as if the server had none (J1494 N9).
 #[tokio::test]
