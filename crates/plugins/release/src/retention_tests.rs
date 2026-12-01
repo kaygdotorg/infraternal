@@ -121,6 +121,7 @@ fn twenty_eight_releases_prune_to_newest_three() {
     let protected = Protected {
         running: Some(versions[27].clone()),
         staged: None,
+        switch_source: None,
         undo: Some(versions[26].clone()),
     };
     let report = prune_directory(&releases, KEEP_RELEASES, &protected);
@@ -154,6 +155,7 @@ fn running_and_undo_target_are_kept_when_old() {
     let protected = Protected {
         running: Some(versions[1].clone()),
         staged: None,
+        switch_source: None,
         undo: Some(versions[0].clone()),
     };
     let report = prune_directory(&releases, KEEP_RELEASES, &protected);
@@ -190,6 +192,7 @@ fn staged_release_is_never_removed() {
     let protected = Protected {
         running: Some(versions[7].clone()),
         staged: Some(versions[1].clone()),
+        switch_source: None,
         undo: Some(versions[6].clone()),
     };
     let report = prune_directory(&releases, KEEP_RELEASES, &protected);
@@ -223,6 +226,7 @@ fn crash_between_rename_and_delete_is_swept_on_next_run() {
     let protected = Protected {
         running: Some(versions[3].clone()),
         staged: None,
+        switch_source: None,
         undo: Some(versions[2].clone()),
     };
     let report = prune_directory(&releases, KEEP_RELEASES, &protected);
@@ -273,6 +277,7 @@ fn read_only_file_and_failed_removal_retry() {
     let protected = Protected {
         running: Some(versions[5].clone()),
         staged: None,
+        switch_source: None,
         undo: Some(versions[4].clone()),
     };
     let first = prune_directory(&releases, KEEP_RELEASES, &protected);
@@ -534,6 +539,7 @@ fn measure_pruning_twenty_eight_releases() {
     let protected = Protected {
         running: Some(versions[27].clone()),
         staged: None,
+        switch_source: None,
         undo: Some(versions[26].clone()),
     };
     let start = std::time::Instant::now();

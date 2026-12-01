@@ -116,6 +116,22 @@ fn trial(data: &Data, from: &str, to: &str) -> Pending {
     pending
 }
 
+/// The two undo records disagree: `from.json` names one release, the committed trial
+/// another. Neither may be deleted, because retention cannot know which is right (J1523 P3-3).
+#[test]
+fn finding_a_disagreeing_undo_record_still_protects_the_switch_source() {
+    let data = Data::new();
+    let v = edges(8);
+    for version in &v {
+        release(&data.payloads(), version);
+    }
+    from_record(&data, &v[0]);
+    let _ = prune_server(&data.0, &v[7], Some(&v[1]));
+    let left = names(&data.payloads());
+    assert!(left.contains(&v[0]), "from.json target removed: {left:?}");
+    assert!(left.contains(&v[1]), "switch source removed: {left:?}");
+}
+
 /// A trial must not wait for old releases to be deleted: `commit` is what opens the
 /// server to terminals, so `commit` must return before old releases are unlinked (J1523 P2-1).
 #[test]

@@ -54,17 +54,21 @@ pub struct Protected {
     pub running: Option<String>,
     /// The release version currently staged for a future switch, if any.
     pub staged: Option<String>,
-    /// The release version that a D295 undo would restore, if any.
+    /// The release version recorded in `previous/from.json` that a D295 undo would restore.
     pub undo: Option<String>,
+    /// The switch source version passed from a committed trial (`trial.from_version`),
+    /// protected alongside `undo` even if `previous/from.json` disagrees (#580, P3-3).
+    pub switch_source: Option<String>,
 }
 
 impl Protected {
-    /// Whether `version` is protected as the running, staged or undo target release.
+    /// Whether `version` is protected as the running, staged, undo or switch-source release.
     #[must_use]
     pub fn contains(&self, version: &str) -> bool {
         self.running.as_deref() == Some(version)
             || self.staged.as_deref() == Some(version)
             || self.undo.as_deref() == Some(version)
+            || self.switch_source.as_deref() == Some(version)
     }
 }
 
@@ -338,12 +342,16 @@ pub fn prune_server(
 ) -> (PruneReport, PruneReport) {
     let updates = data.join("updates");
     let state = status_of(&updates, running);
-    let undo = crate::apply::read_from_version(&updates).or_else(|| undo_hint.map(str::to_owned));
+    let undo = crate::apply::read_from_version(&updates);
+    let switch_source = undo_hint
+        .filter(|version| infraternal_plugin_api::release_version::channel(version).is_some())
+        .map(str::to_owned);
     let staged = staged_version(&updates, &state);
     let protected = Protected {
         running: Some(running.to_owned()),
         staged,
         undo,
+        switch_source,
     };
     let updates_report = prune_directory(&updates.join("releases"), KEEP_RELEASES, &protected);
     let payloads_report = prune_directory(&data.join("releases"), KEEP_RELEASES, &protected);
