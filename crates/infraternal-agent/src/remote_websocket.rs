@@ -26,7 +26,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Waker, ready},
     time::Duration,
@@ -34,7 +34,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
-    sync::Notify,
+    sync::watch,
     time::{Instant, Interval, MissedTickBehavior},
 };
 use tokio_openssl::SslStream;
@@ -101,34 +101,37 @@ pub struct WebSocketProbe {
 }
 
 /// Shared state between a [`WebSocketProbe`] and its [`WebSocketCarrier`].
-#[derive(Default)]
 struct ProbeState {
     /// Set when a caller requests one immediate WebSocket `Ping`.
     ping_requested: AtomicBool,
     /// Monotonic counter incremented when the carrier reads a `Pong` or `Binary` frame.
-    answered: AtomicU64,
+    ///
+    /// Stored in a `watch` channel so an answer arriving between snapshot and
+    /// await can never be lost across worker threads.
+    answered: watch::Sender<u64>,
     /// Waker of the carrier's `poll_read` task so a probe flushes even while idle.
     reader_waker: Mutex<Option<Waker>>,
-    /// Notified whenever `answered` advances.
-    answered_notify: Notify,
+}
+
+impl Default for ProbeState {
+    fn default() -> Self {
+        let (answered, _) = watch::channel(0);
+        Self {
+            ping_requested: AtomicBool::new(false),
+            answered,
+            reader_waker: Mutex::new(None),
+        }
+    }
 }
 
 impl WebSocketProbe {
     /// Send one WebSocket `Ping` on the carrier and return `true` if a `Pong` or
     /// any server data frame arrives within `deadline`.
     pub async fn ping_within(&self, deadline: Duration) -> bool {
-        let before = self.inner.answered.load(Ordering::Acquire);
-        let wait = async {
-            loop {
-                let notified = self.inner.answered_notify.notified();
-                if self.inner.answered.load(Ordering::Acquire) > before {
-                    return;
-                }
-                notified.await;
-            }
-        };
-        tokio::pin!(wait);
-        // Register interest before waking the carrier so a fast Pong is never missed.
+        let mut rx = self.inner.answered.subscribe();
+        let before = *rx.borrow_and_update();
+        // Subscribe and snapshot `before` before waking the carrier so a fast
+        // Pong arriving on another thread is stored in `watch` and never lost.
         self.inner.ping_requested.store(true, Ordering::Release);
         if let Some(waker) = self
             .inner
@@ -139,7 +142,9 @@ impl WebSocketProbe {
         {
             waker.wake();
         }
-        tokio::time::timeout(deadline, wait).await.is_ok()
+        tokio::time::timeout(deadline, rx.wait_for(|&count| count != before))
+            .await
+            .is_ok_and(|res| res.is_ok())
     }
 
     /// Record the carrier's current read waker so a future probe can wake it.
@@ -161,8 +166,9 @@ impl WebSocketProbe {
 
     /// Record that the server answered (a `Pong` or any `Binary` frame arrived).
     fn record_answer(&self) {
-        self.inner.answered.fetch_add(1, Ordering::Release);
-        self.inner.answered_notify.notify_waiters();
+        self.inner.answered.send_modify(|count| {
+            *count = count.wrapping_add(1);
+        });
     }
 }
 
@@ -946,5 +952,26 @@ mod tests {
         // Now the server is silent (never reads or answers): probe times out.
         assert!(!probe.ping_within(Duration::from_millis(80)).await);
         reader.abort();
+    }
+
+    /// J1552 P1-1: a Pong recorded concurrently on another worker thread must
+    /// never be lost between snapshot and await in `WebSocketProbe::ping_within`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn probe_ping_never_loses_concurrent_pong_on_multi_thread_runtime() {
+        let probe = WebSocketProbe::default();
+        for _ in 0..200 {
+            let responder_probe = probe.clone();
+            let responder = tokio::spawn(async move {
+                while !responder_probe.take_ping_request() {
+                    tokio::task::yield_now().await;
+                }
+                responder_probe.record_answer();
+            });
+            assert!(
+                probe.ping_within(Duration::from_millis(200)).await,
+                "concurrent Pong must wake ping_within without lost-wakeup timeout"
+            );
+            responder.await.unwrap();
+        }
     }
 }
