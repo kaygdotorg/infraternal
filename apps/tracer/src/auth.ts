@@ -130,8 +130,12 @@ export function keyLifetimeLabel(seconds: number): string {
   return `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`;
 }
 
-/** The key scopes an approval page may show; a request naming any other is refused. The server holds the same list. */
-const DEVICE_APPROVAL_SCOPES = new Set([
+/**
+ * The key scopes an approval page may show; a request naming any other is refused. The one list is
+ * `SCOPES` and `ADDITIONAL_SCOPES` of the sign-in crate, which the server and the command also use; `approval-scopes.test.ts`
+ * fails when this copy and that list differ in either direction.
+ */
+export const DEVICE_APPROVAL_SCOPES = new Set([
   "hosts:read",
   "hosts:write",
   "sessions:read",

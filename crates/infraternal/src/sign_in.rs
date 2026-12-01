@@ -30,6 +30,17 @@ mod tests {
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
+    /// The hint for an unsupported scope names every scope the sign-in crate lists, and no other.
+    #[test]
+    fn the_scope_hint_names_exactly_the_listed_scopes() {
+        let hint = super::scope_hint();
+        for scope in infraternal_sign_in::ADDITIONAL_SCOPES {
+            assert!(hint.contains(scope), "{scope} is missing from: {hint}");
+        }
+        let named = hint.matches(':').count() - 1;
+        assert_eq!(named, infraternal_sign_in::ADDITIONAL_SCOPES.len(), "{hint}");
+    }
+
     #[test]
     fn stored_key_selection_requires_one_server_or_an_explicit_origin() {
         let directory = TemporaryDirectory::new();
@@ -1078,19 +1089,32 @@ fn exit_for_failure(failure: Failure) -> Exit {
     }
 }
 
+/// The sentence that names every scope a sign-in can add, read from the one list the server and
+/// the browser's approval page also use, so it cannot fall behind them.
+fn scope_hint() -> String {
+    infraternal_sign_in::ADDITIONAL_SCOPES.split_last().map_or_else(
+        String::new,
+        |(last, rest)| format!("Choose a supported scope: {} or {last}.", rest.join(", ")),
+    )
+}
+
 /// Give sign-in failures a recovery step and preserve the machine result.
 fn fail(json_output: bool, failure: Failure) -> ExitCode {
+    let hint: String;
     let (state, message, next) = match failure {
         Failure::InvalidServer => (
             CommandState::Refused,
             "Use an HTTPS server origin, such as https://infra.example.org.",
             "Remove any path, credentials, query or fragment from the server address.",
         ),
-        Failure::InvalidScope => (
-            CommandState::Refused,
-            "That API-key scope is not supported.",
-            "Choose a supported scope: hosts:write, people:read, people:write, settings:read, settings:write, mesh:read, mesh:write, terminal:connect or actions:dry-run.",
-        ),
+        Failure::InvalidScope => {
+            hint = scope_hint();
+            (
+                CommandState::Refused,
+                "That API-key scope is not supported.",
+                hint.as_str(),
+            )
+        }
         Failure::Dns => (
             CommandState::Unknown,
             "Could not find this server's address.",
