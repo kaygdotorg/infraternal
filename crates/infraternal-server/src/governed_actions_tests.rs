@@ -985,6 +985,31 @@ async fn a_key_roll_back_names_the_version_it_restores() {
     assert_eq!(server.channel.applied.seen(), ["rollback", "rollback"]);
 }
 
+/// When the action audit cannot be written, the local operator's publish change still happens
+/// (D400) and is recorded for the owner; it is not refused as if the server had none (J1494 N9).
+#[tokio::test]
+async fn the_local_operator_publishes_when_the_audit_cannot_be_written() {
+    let server = server().await;
+    let held = server.held("owner").await;
+    sqlx::query("CREATE TRIGGER refuse_audit BEFORE INSERT ON action_audit BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    server
+        .run("local", &held, PUBLISH_MARK, json!({"node": "node-101"}))
+        .await
+        .unwrap();
+    assert!(server.assigned(COVERED).await);
+    // A remote caller whose attempt cannot be recorded changes nothing.
+    assert!(
+        server
+            .run("web", &held, PUBLISH_UNMARK, json!({"node": "node-101"}))
+            .await
+            .is_err()
+    );
+    assert!(server.assigned(COVERED).await);
+}
+
 /// Why the fixture's roll back fails when a test asks it to.
 const ROLLBACK_FAULT: &str = "the roll back could not be prepared";
 

@@ -194,11 +194,17 @@ async fn execute(
     let mut tx = infraternal_plugin_api::storage::begin_immediate(pool)
         .await
         .map_err(storage_sql_error)?;
-    // The change is recorded for a person; a server without an owner has none to name.
-    let person = admission
-        .person()
-        .ok_or(MeshApiError::NotPermitted)?
-        .to_owned();
+    let person = match admission.person() {
+        Some(person) => person.to_owned(),
+        // The local operator's call runs even when the database could not record it (D400), and
+        // then carries no account. The change is recorded for the owner, read here; only a server
+        // without an owner has nobody to name.
+        None => sqlx::query_scalar("SELECT id FROM users WHERE owner=1 ORDER BY id LIMIT 1")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage_sql_error)?
+            .ok_or(MeshApiError::NotPermitted)?,
+    };
     let node = resolve(&mut tx, &node).await?;
     admission.name_target(node.node_id.to_string());
     let grant = NodeManager { node: node.node_id };
