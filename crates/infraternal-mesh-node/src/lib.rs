@@ -50,6 +50,9 @@ pub mod underlay_announce;
 
 /// Relay wire messages and their validation.
 pub mod relay_list;
+/// Single owner of a peer pair's direct-path state, proof epochs, and expiring back-offs.
+#[cfg(all(unix, feature = "relay"))]
+pub mod pair_path;
 /// Select relay paths and carry encrypted mesh traffic through local shims.
 #[cfg(all(unix, feature = "relay"))]
 pub mod relay_path;
