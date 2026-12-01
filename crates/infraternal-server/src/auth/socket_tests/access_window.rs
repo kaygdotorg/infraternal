@@ -152,3 +152,83 @@ async fn widening_the_mesh_needs_the_admin_window() {
     }
     server.abort();
 }
+
+/// Login rule add, "names match" on and mesh SSH on follow the same window; the matching
+/// narrowing changes still work with an old tap, as before. Every change is audited.
+#[cfg(all(feature = "ssh", feature = "remote"))]
+#[tokio::test]
+async fn widening_login_access_needs_the_admin_window() {
+    let _guard = SERIAL.lock().await;
+    let (f, address, server) = socket_fixture().await;
+    tapped(
+        &f.auth.pool,
+        infraternal_plugin_api::ADMIN_WINDOW_SECONDS + 1,
+    )
+    .await;
+    let mut socket = browser(&f, address).await;
+    let widen = [
+        (
+            "mesh-ssh.login-rule-add",
+            json!({"subject":null,"account_kind":"named","account":"root","host":null}),
+        ),
+        (
+            "mesh-ssh.names-match",
+            json!({"host":"server","enabled":true}),
+        ),
+        ("mesh-ssh.set", json!({"host":"server","enabled":true})),
+    ];
+    let before = access_state(&f.auth.pool).await;
+    for (action, input) in &widen {
+        let (ok, result) = call(&mut socket, action, input).await;
+        assert!(!ok, "{action} ran without a recent passkey tap: {result}");
+        assert_eq!(
+            result["error"], "confirm with your passkey again",
+            "{action}"
+        );
+        assert_eq!(access_state(&f.auth.pool).await, before, "{action}");
+    }
+    tapped(&f.auth.pool, 0).await;
+    let mut rule = Value::Null;
+    for (action, input) in &widen {
+        let (ok, result) = call(&mut socket, action, input).await;
+        assert!(ok, "{action} after a new tap: {result}");
+        if *action == "mesh-ssh.login-rule-add" {
+            rule = result["id"].clone();
+        }
+    }
+    tapped(
+        &f.auth.pool,
+        infraternal_plugin_api::ADMIN_WINDOW_SECONDS + 1,
+    )
+    .await;
+    for (action, input) in [
+        ("mesh-ssh.login-rule-remove", json!({"id":rule})),
+        (
+            "mesh-ssh.names-match",
+            json!({"host":"server","enabled":false}),
+        ),
+        ("mesh-ssh.set", json!({"host":"server","enabled":false})),
+    ] {
+        let (ok, result) = call(&mut socket, action, &input).await;
+        assert!(ok, "narrowing {action} needs no new tap: {result}");
+    }
+    let audits: Vec<(String, String)> = sqlx::query_as(
+        "SELECT user_id,action FROM mesh_audit WHERE action LIKE 'mesh-ssh.%' ORDER BY id",
+    )
+    .fetch_all(&f.auth.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audits,
+        [
+            "mesh-ssh.login-rule-add",
+            "mesh-ssh.names-match",
+            "mesh-ssh.set",
+            "mesh-ssh.login-rule-remove",
+            "mesh-ssh.names-match",
+            "mesh-ssh.set",
+        ]
+        .map(|action| (f.user.clone(), action.to_owned()))
+    );
+    server.abort();
+}

@@ -19,6 +19,17 @@ async fn mesh_grant_create_refused_when_freshness_expires_during_writer_wait() {
     .await;
 }
 
+/// Neither can it for a new login access rule, which the mesh SSH plugin writes (#733).
+#[cfg(all(feature = "ssh", feature = "remote"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_rule_add_refused_when_freshness_expires_during_writer_wait() {
+    refused_when_freshness_expires_during_writer_wait(
+        "mesh-ssh.login-rule-add",
+        br#"{"subject":null,"account_kind":"named","account":"root","host":null}"#,
+    )
+    .await;
+}
+
 /// Send `action` while another writer holds the database, let the 15-minute window close during
 /// the wait, and require a refusal that leaves no node, revision, rule or audit change.
 async fn refused_when_freshness_expires_during_writer_wait(action: &str, input_json: &[u8]) {
