@@ -960,7 +960,15 @@ pub(super) async fn run_observed(
     #[cfg(any(test, feature = "native-streams"))] observer: Option<&super::FailureObserver<'_>>,
 ) -> io::Result<()> {
     if identity.endpoint.is_none() {
-        return run_https(identity, state, renewal, registry, connected, network_changes).await;
+        return run_https(
+            identity,
+            state,
+            renewal,
+            registry,
+            connected,
+            network_changes,
+        )
+        .await;
     }
     // No preference is valid; an error means the local worker is unavailable.
     // The retry owner replaces only a terminated worker before reconnecting.

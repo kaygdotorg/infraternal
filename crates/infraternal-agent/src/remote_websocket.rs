@@ -443,8 +443,14 @@ pub async fn connect(
     https_system_roots: bool,
     server: &ServerTrust<'_>,
 ) -> io::Result<TcpTls> {
-    let (channel, _) =
-        connect_probed(public_origin, identity, https_root, https_system_roots, server).await?;
+    let (channel, _) = connect_probed(
+        public_origin,
+        identity,
+        https_root,
+        https_system_roots,
+        server,
+    )
+    .await?;
     Ok(channel)
 }
 

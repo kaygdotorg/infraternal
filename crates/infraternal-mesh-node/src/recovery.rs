@@ -281,9 +281,7 @@ fn repeat_wait(asks_in_episode: u32) -> Duration {
         1 => ASK_AGAIN,
         n => {
             let shift = (n - 1).min(4);
-            ASK_AGAIN
-                .saturating_mul(1u32 << shift)
-                .min(ASK_AGAIN_MAX)
+            ASK_AGAIN.saturating_mul(1u32 << shift).min(ASK_AGAIN_MAX)
         }
     }
 }
@@ -798,11 +796,23 @@ mod tests {
         let mut memory = RoundMemory::default();
         assert_eq!(memory.round(1, None, false, since, silent()), [1]);
         assert_eq!(
-            memory.round(2, Some(since), false, since + Duration::from_millis(250), silent()),
+            memory.round(
+                2,
+                Some(since),
+                false,
+                since + Duration::from_millis(250),
+                silent()
+            ),
             Vec::<u32>::new()
         );
         assert_eq!(
-            memory.round(3, Some(since), false, since + Duration::from_millis(300), silent()),
+            memory.round(
+                3,
+                Some(since),
+                false,
+                since + Duration::from_millis(300),
+                silent()
+            ),
             [1]
         );
     }

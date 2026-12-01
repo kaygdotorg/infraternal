@@ -194,11 +194,9 @@ mod linux_filter {
         let mut changed = false;
         let mut source_changed = false;
         while offset + 16 <= datagram.len() {
-            let nlmsg_len = u32::from_ne_bytes(
-                datagram[offset..offset + 4]
-                    .try_into()
-                    .unwrap_or([0; 4]),
-            ) as usize;
+            let nlmsg_len =
+                u32::from_ne_bytes(datagram[offset..offset + 4].try_into().unwrap_or([0; 4]))
+                    as usize;
             if nlmsg_len < 16 || offset + nlmsg_len > datagram.len() {
                 break;
             }
@@ -219,20 +217,14 @@ mod linux_filter {
     }
 
     /// Classify one netlink message payload.
-    fn classify_message(
-        nlmsg_type: u16,
-        payload: &[u8],
-        state: &mut WatchState,
-    ) -> Option<bool> {
+    fn classify_message(nlmsg_type: u16, payload: &[u8], state: &mut WatchState) -> Option<bool> {
         match nlmsg_type {
             RTM_NEWLINK | RTM_DELLINK => {
                 if payload.len() < 16 {
                     return None;
                 }
-                let ifindex =
-                    i32::from_ne_bytes(payload[4..8].try_into().unwrap_or([0; 4]));
-                let flags =
-                    u32::from_ne_bytes(payload[8..12].try_into().unwrap_or([0; 4]));
+                let ifindex = i32::from_ne_bytes(payload[4..8].try_into().unwrap_or([0; 4]));
+                let flags = u32::from_ne_bytes(payload[8..12].try_into().unwrap_or([0; 4]));
                 if flags & IFF_LOOPBACK != 0 {
                     return None;
                 }
@@ -251,8 +243,7 @@ mod linux_filter {
                 }
                 let family = payload[0];
                 let prefixlen = payload[1];
-                let ifindex =
-                    u32::from_ne_bytes(payload[4..8].try_into().unwrap_or([0; 4]));
+                let ifindex = u32::from_ne_bytes(payload[4..8].try_into().unwrap_or([0; 4]));
                 let addr = extract_addr(family, &payload[8..])?;
                 if addr.is_loopback() || is_ipv6_link_local(addr) {
                     return None;
@@ -268,8 +259,7 @@ mod linux_filter {
                 let table = payload[4];
                 let protocol = payload[5];
                 let rtm_type = payload[7];
-                let flags =
-                    u32::from_ne_bytes(payload[8..12].try_into().unwrap_or([0; 4]));
+                let flags = u32::from_ne_bytes(payload[8..12].try_into().unwrap_or([0; 4]));
                 if protocol == MESH_ROUTE_PROTOCOL
                     || table == RT_TABLE_LOCAL
                     || rtm_type != RTN_UNICAST
@@ -288,15 +278,14 @@ mod linux_filter {
         let mut offset = 0usize;
         let mut fallback = None;
         while offset + 4 <= attrs.len() {
-            let rta_len = u16::from_ne_bytes(
-                attrs[offset..offset + 2].try_into().unwrap_or([0; 2]),
-            ) as usize;
+            let rta_len =
+                u16::from_ne_bytes(attrs[offset..offset + 2].try_into().unwrap_or([0; 2])) as usize;
             if rta_len < 4 || offset + rta_len > attrs.len() {
                 break;
             }
-            let rta_type = u16::from_ne_bytes(
-                attrs[offset + 2..offset + 4].try_into().unwrap_or([0; 2]),
-            ) & 0x3fff;
+            let rta_type =
+                u16::from_ne_bytes(attrs[offset + 2..offset + 4].try_into().unwrap_or([0; 2]))
+                    & 0x3fff;
             let value = &attrs[offset + 4..offset + rta_len];
             let parsed = match (family, value.len()) {
                 (AF_INET, 4) => Some(IpAddr::V4(Ipv4Addr::new(
@@ -436,12 +425,7 @@ mod macos {
 
     /// Open a non-blocking `PF_ROUTE` socket.
     fn open_route_socket() -> std::io::Result<OwnedFd> {
-        let fd = socket(
-            AddressFamily::Route,
-            SockType::Raw,
-            SockFlag::empty(),
-            None,
-        )?;
+        let fd = socket(AddressFamily::Route, SockType::Raw, SockFlag::empty(), None)?;
         fcntl(&fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
         let flags = fcntl(&fd, FcntlArg::F_GETFL)?;
         let mut oflags = OFlag::from_bits_truncate(flags);
@@ -470,9 +454,7 @@ mod macos {
                 }
                 let rtm_flags = i32::from_ne_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
                 let rtm_errno = i32::from_ne_bytes(bytes[16..20].try_into().unwrap_or([0; 4]));
-                if rtm_errno != 0
-                    || (rtm_flags & (libc::RTF_LLINFO | libc::RTF_WASCLONED)) != 0
-                {
+                if rtm_errno != 0 || (rtm_flags & (libc::RTF_LLINFO | libc::RTF_WASCLONED)) != 0 {
                     return None;
                 }
                 Some(false)
@@ -518,11 +500,7 @@ mod macos {
     }
 
     /// Drain all immediately available routing messages from the socket.
-    fn drain(
-        async_fd: &AsyncFd<OwnedFd>,
-        buffer: &mut [u8],
-        coalescer: &mut BurstCoalescer,
-    ) {
+    fn drain(async_fd: &AsyncFd<OwnedFd>, buffer: &mut [u8], coalescer: &mut BurstCoalescer) {
         let raw = async_fd.get_ref().as_raw_fd();
         loop {
             match recv(raw, buffer, MsgFlags::MSG_DONTWAIT) {
@@ -593,14 +571,23 @@ mod tests {
         // Loopback link and address are ignored.
         let lo_link = nlmsg(linux_filter::RTM_NEWLINK, &ifinfomsg(1, 0x1 | 0x8 | 0x40));
         assert_eq!(linux_filter::classify_datagram(&lo_link, &mut state), None);
-        let lo_addr = nlmsg(linux_filter::RTM_NEWADDR, &ifaddrmsg_v4(1, 8, [127, 0, 0, 1]));
+        let lo_addr = nlmsg(
+            linux_filter::RTM_NEWADDR,
+            &ifaddrmsg_v4(1, 8, [127, 0, 0, 1]),
+        );
         assert_eq!(linux_filter::classify_datagram(&lo_addr, &mut state), None);
 
         // Mesh peer routes (protocol 250) and local table routes (255) are ignored.
         let mesh_route = nlmsg(linux_filter::RTM_NEWROUTE, &rtmsg(254, 250, 1, 0));
-        assert_eq!(linux_filter::classify_datagram(&mesh_route, &mut state), None);
+        assert_eq!(
+            linux_filter::classify_datagram(&mesh_route, &mut state),
+            None
+        );
         let local_route = nlmsg(linux_filter::RTM_NEWROUTE, &rtmsg(255, 2, 1, 0));
-        assert_eq!(linux_filter::classify_datagram(&local_route, &mut state), None);
+        assert_eq!(
+            linux_filter::classify_datagram(&local_route, &mut state),
+            None
+        );
 
         // A real unicast route counts as a non-source change.
         let main_route = nlmsg(linux_filter::RTM_NEWROUTE, &rtmsg(254, 4, 1, 0));
