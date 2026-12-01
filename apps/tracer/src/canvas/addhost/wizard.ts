@@ -473,7 +473,7 @@ export class Wizard {
         const input = page.querySelector<HTMLInputElement>(`.ah-row[data-host="${CSS.escape(id)}"] input`);
         if (input && input.checked !== want) { input.checked = want; tick.set(want); }
         const row = page.querySelector<HTMLElement>(`.ah-row[data-host="${CSS.escape(id)}"]`);
-        if (row) { row.dataset.selected = String(want); row.style.backgroundColor = want ? "color-mix(in oklab, var(--accent) 16%, transparent)" : ""; }
+        if (row) row.dataset.selected = String(want);
       }
     }
     this.refreshDiscovery(page);
@@ -490,11 +490,6 @@ export class Wizard {
     list.innerHTML = `${rows.map(({ entry, added }) => this.rowOf(entry, added)).join("")}
       ${note}
       <p class="ah-none" hidden>No host matches.</p>`;
-    for (const row of list.querySelectorAll<HTMLElement>(".ah-row[data-host]")) {
-      const selected = row.querySelector<HTMLInputElement>("input")?.checked ?? false;
-      row.dataset.selected = String(selected);
-      row.style.backgroundColor = selected ? "color-mix(in oklab, var(--accent) 16%, transparent)" : "";
-    }
     const spin = list.querySelector<HTMLElement>(".ah-spin");
     if (spin) spin.replaceWith(createSpinner());
     this.ticks = new Map();
