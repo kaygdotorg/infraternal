@@ -30,6 +30,17 @@ pub struct DeviceAuthority {
     pub not_after: i64,
 }
 
+/// How a host answered a removal while the request waited.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RemovalAnswer {
+    /// The cleanup receipt arrived, so the host is retired. False after a refusal.
+    pub(crate) confirmed: bool,
+    /// The removal's `host_cleanup` state.
+    pub(crate) cleanup: String,
+    /// The kernel objects the host said it leaves.
+    pub(crate) retained: Vec<String>,
+}
+
 /// One certificate's ledger row: host id, reported name, reported OS, host removed,
 /// certificate revoked, end of validity.
 type CertificateRow = (Vec<u8>, Option<String>, Option<String>, bool, bool, i64);
@@ -320,10 +331,11 @@ impl EnrollmentStore {
             .await
     }
 
-    /// Wait up to `wait` for this host's removal to be confirmed by its
-    /// cleanup receipt, then return how the host answered its uninstall
-    /// (`host_cleanup`) and the kernel objects it said it leaves (#409).
-    /// `None` when the receipt has not arrived in time; nothing changes then.
+    /// Wait up to `wait` for this host to answer its removal, then return the answer: its
+    /// cleanup receipt (`confirmed`), with how it answered the uninstall (`host_cleanup`)
+    /// and the kernel objects it said it leaves (#409), or a refusal, which confirms
+    /// nothing and records `unreachable` (#715). `None` when neither has arrived in time;
+    /// nothing changes then.
     ///
     /// Subscribes before reading, as [`Self::wait_login_cleanup`] does, so a
     /// receipt that commits in between is not missed.
@@ -331,7 +343,7 @@ impl EnrollmentStore {
         &self,
         host: Uuid,
         wait: std::time::Duration,
-    ) -> Result<Option<(String, Vec<String>)>, EnrollmentError> {
+    ) -> Result<Option<RemovalAnswer>, EnrollmentError> {
         let mut changed = self.2.subscribe();
         let deadline = tokio::time::Instant::now() + wait;
         loop {
@@ -340,12 +352,16 @@ impl EnrollmentStore {
                 .fetch_optional(&self.0)
                 .await?;
             match row {
-                Some((true, cleanup, retained)) => {
+                Some((confirmed, cleanup, retained)) if confirmed || cleanup == "unreachable" => {
                     // A malformed column reads as "nothing reported", never as text.
                     let retained = retained
                         .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
                         .unwrap_or_default();
-                    return Ok(Some((cleanup, retained)));
+                    return Ok(Some(RemovalAnswer {
+                        confirmed,
+                        cleanup,
+                        retained,
+                    }));
                 }
                 None => return Ok(None),
                 Some(_) => {}
@@ -392,6 +408,8 @@ impl EnrollmentStore {
             .bind(person.to_string())
             .execute(&self.0)
             .await?;
+        // A removal waiting at the click answers with the refusal at once.
+        self.2.publish();
         Ok(())
     }
 

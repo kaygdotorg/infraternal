@@ -876,11 +876,19 @@ impl Removal {
                 .wait_removal_outcome(entry.host, REMOVAL_ANSWER_WAIT)
                 .await
                 .map_err(|_| crate::auth::Error::Denied)?;
-            if let Some((cleanup, retained)) = answered {
-                let left = known_left(retained.iter().map(String::as_str));
-                let (message, manual) = outcome(&cleanup, &mode, &name, &left, installation, false);
+            if let Some(answer) = answered {
+                let left = known_left(answer.retained.iter().map(String::as_str));
+                // A refusal is an answer, and the host stays listed (#715).
+                let (state, pending) = if answer.confirmed {
+                    ("removed", false)
+                } else {
+                    ("pending", true)
+                };
+                let cleanup = answer.cleanup;
+                let (message, manual) =
+                    outcome(&cleanup, &mode, &name, &left, installation, pending);
                 return Ok(
-                    json!({"host_id":entry.host,"state":"removed","host_cleanup":cleanup,"up_install":up_install,"message":message,"manual":manual,"left":left}),
+                    json!({"host_id":entry.host,"state":state,"host_cleanup":cleanup,"up_install":up_install,"message":message,"manual":manual,"left":left}),
                 );
             }
         }

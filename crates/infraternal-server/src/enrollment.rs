@@ -21,6 +21,8 @@ mod bootstrap_retirement;
 /// The durable record of upgrading a host to root (D376).
 #[path = "remote_promotion.rs"]
 pub(crate) mod promotion;
+#[cfg(test)]
+pub(crate) use authority::RemovalAnswer;
 pub(crate) use authority::Retirement;
 pub use authority::{DeviceAuthority, HostAuthority};
 

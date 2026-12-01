@@ -501,7 +501,8 @@ retires the host and deletes its bootstrap inventory. An answer that never
 arrives confirms nothing, and the next reconnect asks again. A refusal confirms
 nothing either (#715): `host_cleanup` becomes `unreachable`, the host stays
 listed as removal pending and is asked again until it accepts or the owner uses
-Forget (D369). `requested` means the host accepted, not that its helper
+Forget (D369). A removal waiting at the click ends on a refusal too, and answers
+`pending` with `host_cleanup` `unreachable`. `requested` means the host accepted, not that its helper
 finished.
 When the host was connected at the click, the removal waits up to five seconds,
 after its commit, for that transaction and then answers `removed` with the host's
