@@ -14,7 +14,7 @@
 
 use super::{
     HistoryPolicy, MAX_OPEN_DECOMPRESSED_BYTES, UNSAVED_EDIT_KEY, VAULT_HISTORY_BUDGET_BYTES,
-    history_policy, replace_history,
+    history_policy, replace_history, unsaved_replacements,
 };
 use keepass::{
     Database,
@@ -51,8 +51,9 @@ struct Version {
 /// One item that has history.
 struct Item {
     id: EntryId,
-    /// Whether a version here was replaced since the last save.
-    edited: bool,
+    /// How many versions here were replaced since the last save: positions below
+    /// this hold them.
+    replaced: usize,
     versions: Vec<Version>,
 }
 
@@ -157,7 +158,7 @@ impl<'db> SavePlan<'db> {
                 .collect();
             let mut item = Item {
                 id: entry.id(),
-                edited: entry.custom_data.contains_key(UNSAVED_EDIT_KEY),
+                replaced: unsaved_replacements(&entry),
                 versions,
             };
             item.apply_item_limits(policy);
@@ -182,11 +183,16 @@ impl<'db> SavePlan<'db> {
     ///
     /// The budget is [`VAULT_HISTORY_BUDGET_BYTES`]. With `leave_room`, for a file
     /// that did not open with that, it is also no more than what current items and
-    /// protected versions leave under the vault target.
-    pub(super) fn drop_to_history_budget(&mut self, leave_room: bool) -> bool {
+    /// kept-anyway versions leave under the vault target, which may be nothing.
+    /// With `spare_replaced`, versions replaced since the last save are kept too.
+    pub(super) fn drop_to_history_budget(
+        &mut self,
+        leave_room: bool,
+        spare_replaced: bool,
+    ) -> bool {
         let mut dropped = false;
         loop {
-            let (droppable, fixed_bytes) = self.droppable_versions();
+            let (droppable, fixed_bytes) = self.droppable_versions(spare_replaced);
             let budget = if leave_room {
                 VAULT_HISTORY_BUDGET_BYTES.min(VAULT_XML_TARGET_BYTES.saturating_sub(fixed_bytes))
             } else {
@@ -218,9 +224,9 @@ impl<'db> SavePlan<'db> {
         }
     }
 
-    /// Returns the kept unprotected versions, oldest first with their cost, and the
-    /// bytes of everything else.
-    fn droppable_versions(&self) -> (Vec<Candidate>, usize) {
+    /// Returns the kept versions the budget may drop, oldest first with their cost,
+    /// and the bytes of everything else.
+    fn droppable_versions(&self, spare_replaced: bool) -> (Vec<Candidate>, usize) {
         let mut fixed_bytes = self.current_bytes;
         let mut fixed_files = self.current_files.clone();
         let mut droppable = Vec::new();
@@ -230,7 +236,7 @@ impl<'db> SavePlan<'db> {
                 if !version.kept {
                     continue;
                 }
-                if protected[index] {
+                if protected[index] || (spare_replaced && index < item.replaced) {
                     fixed_bytes = fixed_bytes.saturating_add(version.xml_bytes);
                     fixed_files.extend(version.files.iter().copied());
                 } else {
@@ -266,9 +272,8 @@ impl<'db> SavePlan<'db> {
     }
 
     /// Drops protected versions, oldest first, until the estimate fits the vault
-    /// target, counting the files each drop frees. The version at position 0 of an
-    /// item edited since the last save is never dropped. Returns whether anything
-    /// more was dropped.
+    /// target, counting the files each drop frees. A version replaced since the
+    /// last save is never dropped. Returns whether anything more was dropped.
     ///
     /// Only for a vault that does not open without it.
     pub(super) fn drop_protected_to_target(&mut self) -> bool {
@@ -286,7 +291,7 @@ impl<'db> SavePlan<'db> {
                 for file in &version.files {
                     *users.entry(*file).or_default() += 1;
                 }
-                if protected[index] && !(index == 0 && item.edited) {
+                if protected[index] && index >= item.replaced {
                     candidates.push((version.modified, index, item_index));
                 }
             }

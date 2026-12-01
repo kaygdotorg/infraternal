@@ -28,8 +28,8 @@ use zeroize::Zeroizing;
 /// Which old versions a save drops.
 mod trim;
 
-/// Custom-data key that marks an item edited since the vault was last saved. A
-/// sealed file never carries it.
+/// Custom-data key that counts the versions of an item replaced since the vault
+/// was last saved. A sealed file never carries it.
 const UNSAVED_EDIT_KEY: &str = "infraternal.unsaved";
 
 /// Prefix for encrypted KDBX custom-data keys that store per-field change attribution.
@@ -103,8 +103,8 @@ pub const MAX_EDITED_VALUE_BYTES: Option<usize> = None;
 ///
 /// `false` keeps every newest old version, so such a save is refused. `true`
 /// drops the oldest of them, only when the file would not open otherwise, and
-/// never the version replaced in an item edited since the last save. Waiting for
-/// the owner (#609, J1478).
+/// never a version replaced since the last save. Waiting for the owner (#609,
+/// J1478).
 pub const DROP_NEWEST_OLD_VERSIONS_WHEN_VAULT_IS_FULL: bool = false;
 
 /// Configurable per-entry `<History>` retention cap stored in KDBX database metadata.
@@ -715,13 +715,14 @@ fn trim_and_serialize(
     drop_newest_when_full: bool,
 ) -> Result<Written, KdbxError> {
     let mut plan = trim::SavePlan::new(db);
-    plan.drop_to_history_budget(false);
+    // The full-vault choice never gives up a version replaced since the last save.
+    plan.drop_to_history_budget(false, drop_newest_when_full);
     let mut copy = plan.sealed_copy();
     let mut bytes = save_reopenable_kdbx_bytes(copy.as_ref().unwrap_or(db), vault_key);
     let refused =
         |bytes: &Result<Vec<u8>, KdbxError>| matches!(bytes, Err(KdbxError::SaveWouldNotOpen));
     // A file that does not open costs more history, and only then.
-    if refused(&bytes) && plan.drop_to_history_budget(true) {
+    if refused(&bytes) && plan.drop_to_history_budget(true, drop_newest_when_full) {
         copy = plan.sealed_copy();
         bytes = save_reopenable_kdbx_bytes(copy.as_ref().unwrap_or(db), vault_key);
     }
@@ -736,15 +737,28 @@ fn trim_and_serialize(
     })
 }
 
-/// Marks `entry` as edited since the last save.
+/// Records on `entry` that one more version was replaced since the last save.
 fn mark_unsaved_edit(entry: &mut Entry) {
+    let replaced = unsaved_replacements(entry).saturating_add(1);
     entry.custom_data.insert(
         UNSAVED_EDIT_KEY.to_owned(),
         CustomDataItem {
-            value: Some(CustomDataValue::String(String::new())),
+            value: Some(CustomDataValue::String(replaced.to_string())),
             last_modification_time: None,
         },
     );
+}
+
+/// Returns how many versions of `entry` were replaced since the last save. A mark
+/// that does not hold a number counts as one.
+fn unsaved_replacements(entry: &Entry) -> usize {
+    match entry.custom_data.get(UNSAVED_EDIT_KEY) {
+        None => 0,
+        Some(item) => match item.value.as_ref() {
+            Some(CustomDataValue::String(count)) => count.parse().unwrap_or(1),
+            _ => 1,
+        },
+    }
 }
 
 /// Serializes `db` and proves a reader can open the result under [`safe_open_limits`].
@@ -1002,9 +1016,10 @@ mod tests {
         assert_eq!(old_versions(&db, &others), 105);
     }
 
-    /// Every version replaced since the last save stays, whatever the item clocks say.
+    /// The replaced version of each item edited since the last save stays, whatever
+    /// the item clocks say.
     #[test]
-    fn choice_on_keeps_every_version_replaced_since_the_last_save() {
+    fn choice_on_keeps_the_replaced_version_of_each_edited_item() {
         let mut db = new_kdbx_database();
         // These claim to be newer than anything edited now.
         let others: Vec<_> = (0..140)
@@ -1030,6 +1045,34 @@ mod tests {
         assert!(
             db.iter_all_entries()
                 .all(|entry| !entry.custom_data.contains_key(UNSAVED_EDIT_KEY))
+        );
+    }
+
+    /// Two edits of one item before a save keep both replaced versions, the
+    /// original password among them.
+    #[test]
+    fn choice_on_keeps_every_version_replaced_since_the_last_save() {
+        let mut db = new_kdbx_database();
+        let others: Vec<_> = (0..140)
+            .map(|index| saved_item(&mut db, &format!("o{index}"), 60 * 1024, 1990))
+            .collect();
+        let id = add_login_entry(&mut db, "mine", "u", "u", "original").unwrap();
+        edit(&mut db, id, EditableField::Password, "second");
+        edit(&mut db, id, EditableField::Password, "third");
+        save_with_choice_on(&mut db).unwrap();
+        let entry = db.entry(id).unwrap();
+        let passwords: Vec<_> = entry
+            .history
+            .as_ref()
+            .unwrap()
+            .get_entries()
+            .iter()
+            .map(|version| version.get(fields::PASSWORD))
+            .collect();
+        assert_eq!(passwords, [Some("second"), Some("original")]);
+        assert!(
+            old_versions(&db, &others) < 140,
+            "the full vault was trimmed"
         );
     }
 }
