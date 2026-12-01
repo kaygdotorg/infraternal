@@ -721,6 +721,9 @@ access (#341 B19).
        (signed, uploaded to the server), which works on every path; the
        server-relay recording remains available where an independent copy is
        required;
+       - *Amended (owner, 2026-12-01, #580):* the server-in-path parts for
+         recording are amended by D416 — the node keeps sessions and a
+         recorder role stores recordings.
      - order: predictive local echo first (client-only), then the WebRTC
        direct path, then a KCP vs QUIC benchmark on India↔Germany, after the
        remote-agent transport (D114).
@@ -1537,6 +1540,9 @@ access (#341 B19).
        group or role; recorded by the infraternal agent, signed and uploaded;
        a compact binary format with timing, replayed with the same terminal
        renderer; kept 90 days; an enterprise feature.
+       - *Amended (owner, 2026-12-01, #580):* the server-in-path parts for
+         recording are amended by D416 — the node keeps sessions and a
+         recorder role stores recordings.
 187. **Several people on one instance (owner, 2026-10-08, backend grill round 5; refines D154):**
      - **Visibility:** owners and admins see every session; everyone else sees
        only their own. Joining a colleague's session goes through explicit
@@ -5662,7 +5668,7 @@ access (#341 B19).
      - **Grants.** Grants come from the app only (D410, no exception).
 
 416. **The server becomes the coordinator role (owner, 2026-12-01, #580;
-     extends D163, D197, D402; amends D10, D128; opens HA work under D19, D136):**
+     extends D163, D197, D402; amends D10, D128, D186; opens HA work under D19, D136):**
      - **Coordinator role only.** The server becomes the coordinator role. It
        only coordinates; other duties are node roles (logs, canvas/UI,
        publish, relay, Secrets, credential proxy, backup): "the server should
@@ -5688,6 +5694,9 @@ access (#341 B19).
      - **Host setup over SSH.** SSH for setting up a new host runs on the
        person's own device (app or CLI) by default; a jump node they pick
        when the device cannot reach the host (owner, 2026-12-01: "correct!").
+     - **Recordings.** The node keeps sessions; a recorder role stores
+       recordings (owner, 2026-12-01, agreed; amends the server-in-path parts
+       of D128 and D186 for recording).
 
 417. **Design foundations for the new app shell (owner, 2026-12-01, #691;
      amends D372):** owner replied "agreed" to all 8 recommendations in
