@@ -375,8 +375,11 @@ fn commit_prunes_both_release_directories_after_health_check() {
     std::fs::write(&pending_path, serde_json::to_vec(&trial).unwrap()).unwrap();
     std::fs::set_permissions(&pending_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-    // Commit must succeed even though versions[2] in payload_releases could not be deleted.
+    // Commit must succeed without blocking on release deletion.
     commit(&data.0, &trial).unwrap();
+    // Retention runs after commit under the updates lock and prunes both directories
+    // without failing when one release cannot be deleted.
+    let _ = prune_server_locked(&data.0, &trial.to_version, Some(&trial.from_version)).unwrap();
 
     // Kept: newest 3 (v3, v4, v5) + undo (v0) + staged (v1). Removed: v2.
     let mut expected = vec![

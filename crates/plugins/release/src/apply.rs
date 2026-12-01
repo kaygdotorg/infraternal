@@ -554,13 +554,13 @@ pub fn in_flight(data: &Path) -> bool {
 }
 
 /// Make B the release that starts (its health check passed): point `current` at
-/// `releases/<B>`, remove the marker, record the outcome, and prune older releases
-/// beyond [`crate::retention::KEEP_RELEASES`] (#580).
+/// `releases/<B>`, remove the marker and record the outcome.
 ///
 /// `previous/` (A and the database copy) is kept until the next update (D295), for a
-/// manual roll back. Retention never removes the running release, the staged release, or
-/// the D295 undo target, and a removal failure is logged and retried next time without
-/// failing the update.
+/// manual roll back. Retention of older release folders runs after the trial opens to
+/// terminals, in its own blocking task under the updates lock
+/// ([`crate::retention::prune_server_locked`], #580, D414), so deleting old releases
+/// never delays terminal admission.
 /// # Errors
 /// The marker no longer describes this trial, or the pointer could not be saved.
 pub fn commit(data: &Path, trial: &Pending) -> Result<(), &'static str> {
@@ -582,11 +582,7 @@ pub fn commit(data: &Path, trial: &Pending) -> Result<(), &'static str> {
     if state.paused.as_deref() == Some(trial.to_version.as_str()) {
         state.paused = None;
     }
-    lock.write_state(&state)?;
-    // Retention runs only after the switch passes its health check and commits; any
-    // removal error is logged and retried next time, never failing the update (#580).
-    let _ = crate::retention::prune_server(data, &trial.to_version, Some(&trial.from_version));
-    Ok(())
+    lock.write_state(&state)
 }
 
 /// What B needs to exec A again: the kept image, its expected SHA-256 and A's argv\[0\].

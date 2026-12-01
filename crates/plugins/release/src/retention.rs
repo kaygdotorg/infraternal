@@ -267,6 +267,33 @@ pub fn prune_directory(releases_dir: &Path, keep: usize, protected: &Protected) 
     report
 }
 
+/// Prune both `<data>/updates/releases/` and `<data>/releases/` while acquiring the
+/// exclusive `updates/` folder lock first (#580, D414).
+///
+/// Call this from a detached blocking task after the trial has committed and opened
+/// terminal admission so slow deletions never delay an update. Returns `None` if the
+/// `updates/` lock cannot be opened (logged and retried next time).
+#[must_use]
+pub fn prune_server_locked(
+    data: &Path,
+    running: &str,
+    undo_hint: Option<&str>,
+) -> Option<(PruneReport, PruneReport)> {
+    let updates = data.join("updates");
+    let _lock = match crate::update::Locked::open(&updates) {
+        Ok(lock) => lock,
+        Err(reason) => {
+            tracing::warn!(
+                directory = %updates.display(),
+                reason,
+                "release_retention_lock_failed"
+            );
+            return None;
+        }
+    };
+    Some(prune_server(data, running, undo_hint))
+}
+
 /// Prune both `<data>/updates/releases/` and `<data>/releases/` after a committed switch,
 /// protecting `running`, the staged release (if any) and the D295 undo target (#580).
 ///
@@ -386,3 +413,8 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 #[path = "retention_tests.rs"]
 mod tests;
+
+/// Break-it review tests for server release retention (J1523; #580, D414).
+#[cfg(test)]
+#[path = "retention_review_tests.rs"]
+mod review_tests;
