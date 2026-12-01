@@ -402,7 +402,7 @@ mod linux {
         let raw = async_fd.get_ref().as_raw_fd();
         loop {
             match recv(raw, buffer, MsgFlags::MSG_DONTWAIT) {
-                Ok(len) if len > 0 => {
+                Ok(len @ 1..) => {
                     if let Some(source_changed) =
                         linux_filter::classify_datagram(&buffer[..len], state)
                     {
@@ -513,7 +513,7 @@ mod macos {
         let raw = async_fd.get_ref().as_raw_fd();
         loop {
             match recv(raw, buffer, MsgFlags::MSG_DONTWAIT) {
-                Ok(len) if len > 0 => {
+                Ok(len @ 1..) => {
                     if let Some(source_changed) = classify_route_message(&buffer[..len]) {
                         coalescer.record(tokio::time::Instant::now(), source_changed);
                     }

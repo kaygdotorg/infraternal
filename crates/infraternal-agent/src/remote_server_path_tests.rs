@@ -59,6 +59,7 @@ async fn run(
             renewal,
             registry.clone(),
             connected,
+            infraternal_plugin_api::network_change::NetworkChanges::new(),
         )
     }))
     .await
