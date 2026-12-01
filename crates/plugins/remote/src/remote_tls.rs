@@ -1102,7 +1102,7 @@ pub mod tests {
         let logged = std::sync::atomic::AtomicBool::new(false);
         let mut lines = Vec::new();
         record_silence_option("SO_KEEPALIVE", Ok(()), &logged, |line| lines.push(line));
-        assert!(lines.is_empty());
+        assert_eq!(lines, Vec::<String>::new());
 
         record_silence_option(
             "TCP_USER_TIMEOUT",
