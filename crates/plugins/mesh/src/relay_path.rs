@@ -34,6 +34,36 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 #[cfg(target_os = "linux")]
+impl crate::node::Node {
+    /// Whether this node's selected engine may start relayed sessions from both ends of a pair.
+    ///
+    /// Userspace (`GotaTun`) settles crossing starts without disturbing a live session; the
+    /// kernel engine resets the peer to start, so it keeps the lower-key rule.
+    #[must_use]
+    pub(crate) fn relay_starts_from_both_ends(&self) -> bool {
+        matches!(self.engine_kind, crate::node::EngineKind::GotaTun)
+    }
+
+    /// Return a relay callback that sends a fresh handshake to `peer` at its current address,
+    /// even over a live session or an unanswered initiation.
+    /// # Errors
+    /// Reports a stopped or unavailable data plane.
+    pub(crate) fn relay_rehandshake(
+        &self,
+        peer: &dataplane::Peer,
+    ) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        match self.engine_kind {
+            crate::node::EngineKind::Kernel => self.relay_handshake_starter(peer),
+            crate::node::EngineKind::GotaTun => Ok(self
+                .gotatun
+                .as_ref()
+                .ok_or(io::ErrorKind::NotConnected)?
+                .rehandshaker(peer.key)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl EndpointUpdater for crate::node::Node {
     fn starts_from_both_ends(&self) -> bool {
         self.relay_starts_from_both_ends()

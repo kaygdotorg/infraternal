@@ -719,7 +719,7 @@ impl EngineSource {
 
 /// The component owns its route repair listener while active and closes it on explicit down.
 pub struct Node {
-    engine_kind: EngineKind,
+    pub(crate) engine_kind: EngineKind,
     engine_source: EngineSource,
     identity: Option<Identity>,
     enabled: bool,
@@ -752,7 +752,7 @@ pub struct Node {
     /// this process. It decides when to log the change and when to retry the IPv6 address.
     mesh_ipv6: Option<bool>,
     client: Option<Client>,
-    gotatun: Option<Engine>,
+    pub(crate) gotatun: Option<Engine>,
     #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
     // Only a newly accepted full snapshot replaces DNS names; coordinator loss keeps D166 state.
     dns_resolver: Option<crate::dns::Resolver>,
@@ -1438,16 +1438,6 @@ impl Node {
         self.gotatun.as_ref().map(Engine::health)
     }
 
-    /// Whether this node's selected engine may start relayed sessions from both ends of a pair.
-    ///
-    /// Userspace (`GotaTun`) settles crossing starts without disturbing a live session; the
-    /// kernel engine resets the peer to start, so it keeps the lower-key rule.
-    #[cfg(feature = "relay")]
-    #[must_use]
-    pub(crate) fn relay_starts_from_both_ends(&self) -> bool {
-        matches!(self.engine_kind, EngineKind::GotaTun)
-    }
-
     /// Return a relay callback that starts a handshake through this node's selected engine.
     #[cfg(feature = "relay")]
     pub(crate) fn relay_handshake_starter(
@@ -1466,25 +1456,6 @@ impl Node {
                 .as_ref()
                 .ok_or(io::ErrorKind::NotConnected)?
                 .handshake_starter(peer.key, peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?)),
-        }
-    }
-
-    /// Return a relay callback that sends a fresh handshake to `peer` at its current address,
-    /// even over a live session or an unanswered initiation.
-    /// # Errors
-    /// Reports a stopped or unavailable data plane.
-    #[cfg(feature = "relay")]
-    pub(crate) fn relay_rehandshake(
-        &self,
-        peer: &crate::dataplane::Peer,
-    ) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
-        match self.engine_kind {
-            EngineKind::Kernel => self.relay_handshake_starter(peer),
-            EngineKind::GotaTun => Ok(self
-                .gotatun
-                .as_ref()
-                .ok_or(io::ErrorKind::NotConnected)?
-                .rehandshaker(peer.key)),
         }
     }
 
