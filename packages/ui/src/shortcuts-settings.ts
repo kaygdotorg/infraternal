@@ -74,12 +74,12 @@ export function shortcutsSection(stage: HTMLElement): SettingsSection {
         for (const entry of all) byArea.set(entry.section.area, [...(byArea.get(entry.section.area) ?? []), entry]);
         for (const [area, entries] of byArea) {
           const block = document.createElement("section");
-          block.innerHTML = `<h3 class="ui-ts-title"></h3><ul class="ui-ss-list"></ul>`;
+          block.innerHTML = `<h3 class="ui-ts-title"></h3><ul class="ui-ss-list ui-row-card"></ul>`;
           (block.querySelector(".ui-ts-title") as HTMLElement).textContent = AREA_TITLE[area] ?? area;
           const list = block.querySelector<HTMLElement>(".ui-ss-list")!;
           for (const { shortcut } of entries) {
             const li = document.createElement("li");
-            li.className = "ui-ss-row";
+            li.className = "ui-ss-row ui-list-tint";
             li.dataset.id = shortcut.id;
             const combo = bindingOf(shortcut);
             const fixed = !shortcut.combo;
@@ -128,7 +128,7 @@ export function shortcutsSection(stage: HTMLElement): SettingsSection {
         // "Reset all": a row of its own at the end, only while there is something to reset (no control looks dead, TASTE).
         if (all.some((e) => e.shortcut.combo && isOverridden(e.shortcut.id))) {
           const block = document.createElement("section");
-          block.innerHTML = `<ul class="ui-ss-list"><li class="ui-ss-row" data-reset-all><button class="ui-ss-main" type="button"><span class="ui-ss-label">Reset all</span></button></li></ul>`;
+          block.innerHTML = `<ul class="ui-ss-list ui-row-card"><li class="ui-ss-row ui-list-tint" data-reset-all><button class="ui-ss-main" type="button"><span class="ui-ss-label">Reset all</span></button></li></ul>`;
           const row = block.querySelector<HTMLElement>(".ui-ss-row")!;
           const main = row.querySelector<HTMLButtonElement>(".ui-ss-main")!;
           main.addEventListener("click", (event) => {

@@ -95,13 +95,17 @@ export function renderNetworks(cx: Ctx, pane: HTMLElement, source: RoutesSource)
     }
 
     const keep: SettingRow = createSettingRow({
-      id: `keep-source-${n.routeId}`, title: "Keep each machine's address", spec: KEEP_SOURCE, value: n.keepSource,
+      id: `keep-source-${n.routeId}`, title: "Use machine addresses", spec: KEEP_SOURCE, value: n.keepSource,
       explain: `Off: the network sees ${n.router}'s address and needs nothing else. On: it sees each machine's own mesh address, and needs a route back to the mesh through ${n.router}.`,
+      layout: "inline",
       onSave: (v) => { void source.setKeepSource(n.id, v === true).catch(failed); },
     });
     cleanup.push(() => keep.dispose());
-    const settings = el("div", "ui-setting-list");
+    const settings = el("div", "ui-setting-list ui-row-card");
+    keep.root.classList.add("ui-list-tint");
     settings.append(keep.root);
+    const settingNote = el("div", "ui-row-card-note");
+    if (keep.note) settingNote.append(keep.note);
     const actions = el("div", "cl-up-actions");
     const revoke = button("Revoke", "secondary");
     revoke.disabled = n.saving === true;
@@ -110,7 +114,7 @@ export function renderNetworks(cx: Ctx, pane: HTMLElement, source: RoutesSource)
       ...revokeConfirm(n, source.arrowsTo(n.id)), named: true,
       onConfirm: () => { void source.revoke(n.id).then(() => cx.toast.show({ message: revokedToast(n.cidr) }), failed); },
     }));
-    section.append(settings, actions);
+    section.append(settings, settingNote, actions);
     return section;
   };
 
