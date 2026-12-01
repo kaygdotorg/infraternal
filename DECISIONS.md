@@ -395,6 +395,9 @@ access (#341 B19).
     the same persistence and resume. Browsers, CLIs and apps only subscribe
     and send input. When you close every client, nothing changes:
     notifications still come from the server.
+    - *Later (owner, 2026-12-01, #580):* SSH for setting up a new host runs
+      on the person's own device (app or CLI) by default; a jump node they
+      pick when the device cannot reach the host (see D416).
 76. **Restore after a reboot.** When a host reboots, its sessions are gone.
     infraternal offers to reopen the same tabs in the same directories, and
     the old scrollback stays visible above them, read-only.
@@ -5667,3 +5670,6 @@ access (#341 B19).
        coordinator is down (owner, 2026-12-01): "the whole point of the mesh
        is that learnt and discovered nodes and open connections continue to
        work". Only new joins, new grants and changes need a coordinator.
+     - **Host setup over SSH.** SSH for setting up a new host runs on the
+       person's own device (app or CLI) by default; a jump node they pick
+       when the device cannot reach the host (owner, 2026-12-01: "correct!").
