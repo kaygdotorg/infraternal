@@ -218,6 +218,32 @@ async fn admit_anyone(gate: &Gate, action: ActionDef) -> Result<Arc<dyn Admissio
     .await
 }
 
+/// A browser session past its expiry opens nothing, a read included, even for a person who holds
+/// every grant and whose session is otherwise unlocked and fresh (J1557 M11).
+#[tokio::test]
+async fn an_expired_session_is_refused() {
+    let (pool, _) = fixture().await;
+    let live = session(&pool, "owner", "live", 0).await;
+    let expired = session(&pool, "owner", "expired", 0).await;
+    sqlx::query("UPDATE sessions SET expires=unixepoch()-1 WHERE token_hash='expired'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for action in [READ, CHANGE] {
+        admit_anyone(&live, action)
+            .await
+            .unwrap()
+            .finish(Ok(()))
+            .await;
+        assert_eq!(
+            admit_anyone(&expired, action).await.err(),
+            Some(Refusal::NotPermitted),
+            "{}",
+            action.id
+        );
+    }
+}
+
 /// #643, #686: a removed account opens nothing, whatever it holds: its session and its key are
 /// refused by the check itself, even when every grant would say yes. Removal deletes both; this
 /// pins the check for a database where it did not, or where removal lands after the call began.
