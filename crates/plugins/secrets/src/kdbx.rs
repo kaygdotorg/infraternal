@@ -102,9 +102,12 @@ pub const MAX_EDITED_VALUE_BYTES: Option<usize> = None;
 /// What gives way when current items and one old version each do not fit.
 ///
 /// `false` keeps every newest old version, so such a save is refused. `true`
-/// drops the oldest of them, only when the file would not open otherwise, and
-/// never a version replaced since the last save. Waiting for the owner (#609,
-/// J1478).
+/// drops the oldest of them, only when the file would not open otherwise. This
+/// choice never drops a version replaced since the last save, but the per-item
+/// limits ([`HistoryPolicy`]) still do.
+///
+/// Off by the owner's decision (2026-12-01, #609). #709 lists what must be
+/// settled before it can be `true`.
 pub const DROP_NEWEST_OLD_VERSIONS_WHEN_VAULT_IS_FULL: bool = false;
 
 /// Configurable per-entry `<History>` retention cap stored in KDBX database metadata.
