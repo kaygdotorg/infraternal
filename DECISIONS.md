@@ -709,6 +709,10 @@ access (#341 B19).
        optional;
      - if the agent loses the server, direct sessions **fail closed** after
        a short lease (about 60 s); the shim keeps running;
+       - *Amended (owner, 2026-12-01, #580):* superseded for mesh connections
+         and open sessions by D416 — nothing that already works stops when
+         the coordinator is down; only new joins, new grants and changes need
+         a coordinator.
      - **audit mode** (per deployment, host group or role) relays all bytes
        through the server. Session recording is done by the **agent**
        (signed, uploaded to the server), which works on every path; the
@@ -5640,7 +5644,7 @@ access (#341 B19).
      - **Grants.** Grants come from the app only (D410, no exception).
 
 416. **The server becomes the coordinator role (owner, 2026-12-01, #580;
-     extends D163, D197, D402; amends D10; opens HA work under D19, D136):**
+     extends D163, D197, D402; amends D10, D128; opens HA work under D19, D136):**
      - **Coordinator role only.** The server becomes the coordinator role. It
        only coordinates; other duties are node roles (logs, canvas/UI,
        publish, relay, Secrets, credential proxy, backup): "the server should
@@ -5659,3 +5663,7 @@ access (#341 B19).
      - **Grant key.** Session permissions are signed by a separate
        short-lived grant key that the CA certifies (owner, 2026-12-01,
        agreed).
+     - **Coordinator outage.** Nothing that already works stops when the
+       coordinator is down (owner, 2026-12-01): "the whole point of the mesh
+       is that learnt and discovered nodes and open connections continue to
+       work". Only new joins, new grants and changes need a coordinator.
