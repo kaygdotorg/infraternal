@@ -363,10 +363,10 @@ async fn status(
     headers: HeaderMap,
 ) -> Result<Json<crate::ca_status::CaStatus>, StatusCode> {
     let (token, now) = request(&api, &headers)?;
-    // One plain read both authorizes and returns the lock bit; nothing here writes.
-    let locked = api
+    // One plain read authorizes and returns the caller’s grant state.
+    let member = api
         .administration
-        .status(token, now)
+        .administrator(token, now)
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
     let _permit = api
@@ -377,7 +377,7 @@ async fn status(
         .administration
         .public_status(Some(&api.clock_health))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    status.locked = Some(locked);
+    status.pending_copy = member.copy_pending.then_some(true);
     Ok(Json(status))
 }
 

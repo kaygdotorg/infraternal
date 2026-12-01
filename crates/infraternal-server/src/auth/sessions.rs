@@ -62,7 +62,7 @@ use infraternal_db::rusqlite::{OptionalExtension, Transaction, params};
 /// each statement at compile time.
 macro_rules! session_columns {
     () => {
-        "user_id,device,fresh,expires,unlocked,(SELECT username FROM users WHERE id=sessions.user_id) AS username,(SELECT display_name FROM users WHERE id=sessions.user_id) AS display_name,(SELECT aaguid FROM passkeys WHERE id=sessions.passkey_id AND user_id=sessions.user_id) AS aaguid,(SELECT ready FROM recovery WHERE user_id=sessions.user_id) AS recovery_ready,(SELECT recovery_version=1 OR recovery_wrap_version=1 FROM users WHERE id=sessions.user_id) AS recovery_words_need_replacing,(SELECT owner FROM users WHERE id=sessions.user_id) AS owner"
+        "user_id,device,fresh,expires,unlocked,(SELECT username FROM users WHERE id=sessions.user_id) AS username,(SELECT display_name FROM users WHERE id=sessions.user_id) AS display_name,(SELECT aaguid FROM passkeys WHERE id=sessions.passkey_id AND user_id=sessions.user_id) AS aaguid,(SELECT ready FROM recovery WHERE user_id=sessions.user_id) AS recovery_ready,(SELECT recovery_version=1 OR recovery_wrap_version=1 FROM users WHERE id=sessions.user_id) AS recovery_words_need_replacing,(SELECT CASE WHEN owner=1 THEN 2 WHEN admin=1 THEN 1 ELSE 0 END FROM users WHERE id=sessions.user_id) AS account_role"
     };
 }
 /// The read that comes first: the token's row, live or not, with its
@@ -111,7 +111,8 @@ struct Slid {
     aaguid: Option<String>,
     recovery_ready: Option<i64>,
     recovery_words_need_replacing: bool,
-    owner: bool,
+    /// 0 for Member, 1 for Admin and 2 for Owner, from one indexed lookup.
+    account_role: i64,
 }
 
 /// Slide the session on the pool's writer: the `UPDATE … RETURNING`, and when
@@ -151,7 +152,7 @@ fn slid_row(row: &infraternal_db::rusqlite::Row<'_>) -> infraternal_db::rusqlite
         aaguid: row.get("aaguid")?,
         recovery_ready: row.get("recovery_ready")?,
         recovery_words_need_replacing: row.get("recovery_words_need_replacing")?,
-        owner: row.get("owner")?,
+        account_role: row.get("account_role")?,
     })
 }
 
@@ -168,7 +169,7 @@ fn slid_sqlx(row: &sqlx::sqlite::SqliteRow) -> Slid {
         aaguid: row.get("aaguid"),
         recovery_ready: row.get("recovery_ready"),
         recovery_words_need_replacing: row.get("recovery_words_need_replacing"),
-        owner: row.get("owner"),
+        account_role: row.get("account_role"),
     }
 }
 
@@ -238,6 +239,8 @@ pub struct Session {
     /// Current owner authority, kept server-side and omitted from session JSON.
     #[serde(skip)]
     pub(crate) owner: bool,
+    /// Whether the browser can offer People settings. Mutations recheck authority.
+    pub(crate) people_admin: bool,
 }
 /// Publicly safe absolute cookie deadline and ordering value for one live session row.
 pub(super) struct CookieState {
@@ -335,7 +338,8 @@ impl Auth {
             device: row.device,
             fresh: row.fresh,
             passkey_provider: provider_name(row.aaguid.as_deref()),
-            owner: row.owner,
+            owner: row.account_role == 2,
+            people_admin: matches!(row.account_role, 1 | 2),
         })
     }
 

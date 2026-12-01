@@ -845,7 +845,7 @@ async fn owner_controls_need_a_fresh_owner_and_reach_the_applier() {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::raw_sql("CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER); CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,fresh INTEGER); INSERT INTO users VALUES('owner',1); INSERT INTO plugin_settings VALUES('server','release',1,'{\"channel\":\"edge\"}');")
+    sqlx::raw_sql("CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER,admin INTEGER NOT NULL DEFAULT 0); CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,fresh INTEGER); INSERT INTO users(id,owner) VALUES('owner',1); INSERT INTO plugin_settings VALUES('server','release',1,'{\"channel\":\"edge\"}');")
         .execute(&pool)
         .await
         .unwrap();
@@ -1140,7 +1140,7 @@ async fn the_local_control_socket_updates_without_a_passkey_and_refuses_other_ac
         .await
         .unwrap();
     // No sessions at all: nobody has tapped a passkey.
-    sqlx::raw_sql("CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER); CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,fresh INTEGER); INSERT INTO users VALUES('owner',1); INSERT INTO plugin_settings VALUES('server','release',1,'{\"channel\":\"edge\"}');")
+    sqlx::raw_sql("CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER,admin INTEGER NOT NULL DEFAULT 0); CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,fresh INTEGER); INSERT INTO users(id,owner) VALUES('owner',1); INSERT INTO plugin_settings VALUES('server','release',1,'{\"channel\":\"edge\"}');")
         .execute(&pool)
         .await
         .unwrap();

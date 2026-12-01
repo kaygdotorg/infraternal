@@ -17,7 +17,7 @@ export function locate(map: readonly ComponentDef[], target: string): { windowId
   const [comp, group, setting] = (LEGACY[target] ?? target).split(".");
   const spot = spots(map).find((s) => s.comp.id === comp && (group === undefined || s.group.id === group));
   if (!spot) return undefined;
-  const settingId = setting && spot.group.settings?.includes(setting) ? setting : undefined;
+  const settingId = setting && (spot.group.settings?.includes(setting) || (spot.group.people && setting === "invite")) ? setting : undefined;
   return { windowId: winId(spot.comp.id, spot.group.id), ...(settingId ? { settingId } : {}) };
 }
 

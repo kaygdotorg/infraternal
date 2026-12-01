@@ -19,6 +19,8 @@ export interface AuthSession {
   user_id: string;
   username: string;
   display_name: string;
+  /** Whether the server permits this person to manage People. */
+  people_admin?: boolean;
   device: string;
   fresh: number;
   passkey_provider?: string | null;
@@ -48,10 +50,19 @@ interface CredentialOutputs extends Record<string, unknown> {
   prf?: PrfOutputs;
 }
 
-/** Carries safe guidance, the HTTP code and an optional retry deadline. */
+/** Plain guidance for known People responses. The server supplies a code only. */
+const PEOPLE_ERROR_MESSAGES = {
+  people_username_invalid: "That username is invalid or reserved by the system. Choose another username.",
+  people_username_taken: "That username is already in use. Choose another username.",
+  people_last_ca_admin: "Another admin must set up server unlock before you can make this change.",
+  people_full: "All six places are taken. Remove someone or cancel an invite to free one.",
+  invite_signed_in: "You're already signed in.",
+} as const;
+
+/** Carries safe guidance, HTTP status, and a deadline or People code when available. */
 export class AuthError extends Error {
   /** Capture the safe error details supplied by the auth adapter. */
-  constructor(message: string, readonly status?: number, readonly retryAt?: number) {
+  constructor(message: string, readonly status?: number, readonly retryAt?: number, readonly code?: keyof typeof PEOPLE_ERROR_MESSAGES) {
     super(message);
     this.name = "AuthError";
   }
@@ -371,7 +382,37 @@ export async function registerOwner(
   showRecoveryWords: (words: string, finishRegistration: () => Promise<void>) => Promise<void>,
 ): Promise<string> {
   const start = await post<AuthStart>("setup-start", { token, username, display_name: displayName });
-  const userId = canonicalUuid(start.user_id, "setup user id");
+  return registerNewAccount(start, showRecoveryWords);
+}
+
+/** The account details a person can read by opening an unspent invite. */
+export interface InvitePreview {
+  username: string;
+  inviter: string;
+  admin: boolean;
+}
+
+/** Read an invite without consuming it or asking for a passkey. */
+export function previewInvite(token: string): Promise<InvitePreview> {
+  return post("people-invite-preview", { token });
+}
+
+/** Create an invited account with the same browser-made keys as first-run setup. */
+export async function registerInvitedPerson(
+  token: string,
+  displayName: string,
+  showRecoveryWords: (words: string, finishRegistration: () => Promise<void>) => Promise<void>,
+): Promise<string> {
+  const start = await post<AuthStart>("people-invite-start", { token, display_name: displayName });
+  return registerNewAccount(start, showRecoveryWords);
+}
+
+/** Register a new passkey and recovery key. Both secrets stay inside the browser. */
+async function registerNewAccount(
+  start: AuthStart,
+  showRecoveryWords: (words: string, finishRegistration: () => Promise<void>) => Promise<void>,
+): Promise<string> {
+  const userId = canonicalUuid(start.user_id, "new account id");
   const recoveryWords = await generateRecoveryWords();
   const publicKey = creationOptions(start.options.publicKey);
   const prfInput = prfInputFrom(publicKey);
@@ -435,7 +476,67 @@ export async function registerOwner(
 export type TapAction =
   | { kind: "passkey.add" }
   | { kind: "recovery.rotate" }
-  | { kind: "security.settings"; api_key_lifetime_days: number };
+  | { kind: "security.settings"; api_key_lifetime_days: number }
+  | { kind: "people.invite"; username: string; role: "admin" | "member" }
+  | { kind: "people.invite.rotate" | "people.invite.cancel"; id: string }
+  | { kind: "people.remove"; id: string }
+  | { kind: "people.command"; request: string }
+  | { kind: "people.role"; id: string; role: "admin" | "member" };
+
+/** A new link and the QR modules that encode it. The server returns these once. */
+export interface PeopleLink {
+  id: string;
+  expires: number;
+  link: string;
+  qr: string[];
+}
+
+/** The account and invite rows visible to administrators. */
+export interface PeopleRoster {
+  caller: string;
+  can_remove?: boolean;
+  people: { id: string; username: string; display_name: string; owner: boolean; admin: boolean; ca_pending?: boolean }[];
+  invites: { id: string; username: string; admin: boolean; expires: number }[];
+  max: number;
+}
+
+/** Read People only with a live administrator session. */
+export function readPeople(): Promise<PeopleRoster> {
+  return post("people-list", {});
+}
+
+/** Tap with the current person's passkey before attempting the exact People change. */
+export async function changePeople<T>(user: string, device: string, action: Extract<TapAction, { kind: `people.${string}` }>): Promise<T> {
+  const { kind, ...body } = action;
+  const endpoint = kind.replaceAll(".", "-");
+  let result!: T;
+  await unlockWithPasskey(device, user, async () => { result = await post<T>(endpoint, body); }, action);
+  return result;
+}
+
+/** The immutable People request the server associated with a key. */
+export interface PeopleCommandReview {
+  request: string;
+  user_id: string;
+  device: string;
+  action: {
+    kind: "invite" | "role" | "cancel" | "remove";
+    username: string;
+    role?: "admin" | "member";
+  };
+}
+
+/** Read a temporary CLI request using the signed-in browser identity. */
+export function reviewPeopleCommand(token: string): Promise<PeopleCommandReview> {
+  return post("people-command-review", { token });
+}
+
+/** Approve just this request, with the passkey for the requesting key's account. */
+export async function approvePeopleCommand(token: string, review: PeopleCommandReview, device: string): Promise<void> {
+  await unlockWithPasskey(device, review.user_id, async () => {
+    await post("people-command-approve", { token });
+  }, { kind: "people.command", request: review.request });
+}
 
 /** Completes a UV-required passkey login and verifies its DEK envelope locally. */
 export async function loginWithPasskey(device: string, action?: TapAction): Promise<string> {
@@ -563,11 +664,19 @@ async function post<Result = unknown>(action: string, body: unknown, headers: Re
     throw new AuthError("Couldn't reach the infraternal server. Check your connection and try again.");
   }
   if (!response.ok) {
+    if (action.startsWith("people-") || action === "registration-finish" || action === "login-start") {
+      const answer = await response.json().catch(() => undefined) as { code?: unknown } | undefined;
+      if (typeof answer?.code === "string" && Object.hasOwn(PEOPLE_ERROR_MESSAGES, answer.code)) {
+        const code = answer.code as keyof typeof PEOPLE_ERROR_MESSAGES;
+        throw new AuthError(PEOPLE_ERROR_MESSAGES[code], response.status, undefined, code);
+      }
+    }
     const message = response.status >= 500 ? "Server error while completing sign-in. Wait a moment and try again."
       : response.status === 429 ? "Too many attempts. Wait a minute and try again."
       : action === "setup-check" && response.status === 401 ? "That token doesn't match. Run the command shown on the setup screen."
       : action === "setup-start" && response.status === 401 ? "The setup token is invalid or expired. Get the current token from the server."
       : action === "setup-start" && response.status === 409 ? "That username is already in use. Choose another username."
+      : action === "setup-start" && response.status === 400 ? "Choose a username that is not reserved by the system."
       : action === "login-finish" ? "This passkey didn't match your account. Try your registered passkey."
       : "Couldn't complete sign-in. Check your passkey or reload the page.";
     throw new AuthError(message, response.status,
