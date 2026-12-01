@@ -812,3 +812,18 @@ fn the_new_device_checks_the_approving_device_name() {
         Err(UnlockError::InvalidIdentifier)
     ));
 }
+
+/// A time before the request started is a wrong or missing one, and opens
+/// nothing: otherwise a caller passing no time would have no deadline at all.
+#[test]
+fn a_time_before_the_start_opens_nothing() {
+    for (at, opens) in [(0, false), (NOW - 1, false), (NOW, true)] {
+        let (laptop, record, text) = started();
+        let answer = answer_of(&approve(&text, &record, DEK), &record);
+        let result = laptop.open(&answer, at);
+        assert_eq!(result.is_ok(), opens, "open at {at}");
+        if !opens {
+            assert!(matches!(result, Err(UnlockError::Expired)));
+        }
+    }
+}

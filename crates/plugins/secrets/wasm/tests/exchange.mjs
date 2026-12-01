@@ -105,6 +105,12 @@ function approved() {
 }
 {
     const { laptop, answer } = approved();
+    // A page that passes no time must not lose the deadline.
+    refused(() => laptop.finishQrUnlock(JSON.stringify(answer), undefined), "an answer without a time");
+    laptop.free();
+}
+{
+    const { laptop, answer } = approved();
     refused(() => laptop.finishQrUnlock(JSON.stringify({ ...answer, expires_at: answer.expires_at + 1 }), now()), "a changed answer");
     expect(laptop.lockState() === "no-passkey-key", "a changed answer leaves it locked");
 }

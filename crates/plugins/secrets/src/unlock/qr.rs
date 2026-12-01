@@ -501,14 +501,16 @@ impl QrNewDevice {
     /// outcome.
     ///
     /// # Errors
-    /// Returns [`UnlockError`] if no record was accepted, the request is past its
-    /// local deadline, or the answer is malformed, changed or not made with this
-    /// code.
+    /// Returns [`UnlockError`] if no record was accepted, `now` is before the
+    /// request started or past its local deadline, or the answer is malformed,
+    /// changed or not made with this code.
     pub fn open(self, answer: &QrAnswer, now: i64) -> Result<AccountDek, UnlockError> {
         let expires_at = self.expires_at.ok_or(UnlockError::RequestMismatch)?;
-        // The server's expiry is on the server's clock; only the local deadline
-        // is compared with this device's time.
-        if now > self.deadline.saturating_add(QR_CLOCK_SKEW_SECS) {
+        // The server's expiry is on the server's clock; only the local start and
+        // deadline are compared with this device's time. A time before the start
+        // is a wrong or missing one, which must not turn the deadline off.
+        let started = self.deadline.saturating_sub(QR_LIFETIME_SECS);
+        if now < started || now > self.deadline.saturating_add(QR_CLOCK_SKEW_SECS) {
             return Err(UnlockError::Expired);
         }
         validate_id(&answer.approver_device_id)?;
