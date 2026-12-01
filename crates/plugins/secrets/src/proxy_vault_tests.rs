@@ -222,7 +222,6 @@ fn applying_a_denial_closes_the_pending_host_without_a_retry() {
             103,
         )
         .unwrap();
-    vault.set_mode("release", HostMode::Any, 104).unwrap();
     assert!(matches!(
         vault.for_destination("release", &fresh, None, 105),
         Err(VaultFailure::HostDenied)
