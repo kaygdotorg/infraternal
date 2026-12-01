@@ -3811,6 +3811,9 @@ access (#341 B19).
      signing material) and offers people a simple interface for their
      infrastructure secrets. OpenBao is MPL-2.0 and runs as a separate
      process, not linked.
+     - Obsolete (owner, 2026-12-01, #609): "openbao is no longer a thing".
+       Program keys live in KeePass vaults like any other secret; AI agents
+       use them through the credential proxy and never read them.
 321. **macOS releases are signed and notarized (owner, 2026-11-03):** an
      arm64 macOS infraternal CLI/agent and the capture helper ship signed
      with the owner's Apple Developer ID and notarized. Signing material
