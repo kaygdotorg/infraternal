@@ -200,7 +200,7 @@ impl Inventory for Source {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let snapshot = inventory.borrow_and_update().clone();
                     if let crate::embedded::SessionInventoryState::Available(ids) = &snapshot {
-                        queries.reconcile(Some(id), ids);
+                        queries.reconcile(Some(id.into_bytes()), ids);
                     }
                     snapshot
                 };

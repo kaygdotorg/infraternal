@@ -43,6 +43,8 @@ pub mod stop_hook;
 #[cfg(feature = "socket-host")]
 pub mod storage;
 pub mod streams;
+/// One reply per terminal query, whichever viewer or path answers first [307].
+pub mod terminal_queries;
 /// Shared list of system TLS root bundles, including the macOS one (#483).
 pub mod tls_roots;
 

@@ -1,6 +1,7 @@
 //! Independently checks D307 output eviction, replay deadlines and session-scale storage bounds.
 use super::*;
 
+/// Two positions in one chunk are claimed in order without reopening either.
 #[test]
 fn two_positions_in_one_chunk_are_claimed_in_order_without_reopening_either() {
     let mut registry = Registry::default();
@@ -14,6 +15,7 @@ fn two_positions_in_one_chunk_are_claimed_in_order_without_reopening_either() {
     assert_eq!(registry.sessions[&session].claimed.len(), 2);
 }
 
+/// Trimmed output refuses its answer without reopening an accepted position.
 #[test]
 fn trimmed_output_refuses_its_answer_without_reopening_an_accepted_position() {
     let mut registry = Registry::default();
@@ -41,6 +43,7 @@ fn trimmed_output_refuses_its_answer_without_reopening_an_accepted_position() {
     assert!(!registry.accept(session, 1, b"duplicate replay answer", replayed_at));
 }
 
+/// A lagging viewer cannot renew a deadline after the first viewer answered.
 #[test]
 fn a_lagging_viewer_cannot_renew_a_deadline_after_the_first_viewer_answered() {
     let mut registry = Registry::default();
@@ -55,6 +58,7 @@ fn a_lagging_viewer_cannot_renew_a_deadline_after_the_first_viewer_answered() {
     assert!(!registry.accept(session, 0, b"old answer after claim cleanup", now + WINDOW));
 }
 
+/// All session tables remain bounded at the registry limit.
 #[test]
 fn all_session_tables_remain_bounded_at_the_registry_limit() {
     let mut registry = Registry::default();

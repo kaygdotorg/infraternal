@@ -21,6 +21,8 @@ test-resolver = ["name-lookup"]
 socket-host = ["native-wire", "dep:sqlx"]
 # Also compile commands for components that are not built yet (hidden, D299 C5).
 placeholders = []
+# Exposes parser sample checks to the fuzz harness; never in shipping builds.
+parser-checks = []
 
 [dependencies]
 bytes = { workspace = true, optional = true }

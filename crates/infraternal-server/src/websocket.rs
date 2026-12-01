@@ -1524,7 +1524,7 @@ where
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .observe(
                     attachment.session_id,
-                    attachment.host_id,
+                    attachment.host_id.map(uuid::Uuid::into_bytes),
                     out_seq,
                     &bytes,
                     std::time::Instant::now(),
@@ -2657,11 +2657,13 @@ where
                     bytes,
                     std::time::Instant::now(),
                 );
-            if let Some(expires) = expires
-                && !attachment
+            // One drop is counted for each reply that goes nowhere: refused by
+            // the arbiter, or with no room in the writer's reply slots.
+            if !expires.is_some_and(|expires| {
+                attachment
                     .input
                     .reply(query_seq, Bytes::copy_from_slice(bytes), expires)
-            {
+            }) {
                 crate::terminal_queries::record_drop();
             }
             Ok(())

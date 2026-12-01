@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 # Development-only bounded parser corpus entrypoint; absent from shipping builds.
-parser-checks = []
+parser-checks = ["infraternal-plugin-api/parser-checks"]
 # A host without global plugin workers keeps socket-scoped lifecycle only.
 global-work = ["infraternal-plugin-api/global-work"]
 # Generic plugin media lanes stay absent from terminal-only builds (#146).
