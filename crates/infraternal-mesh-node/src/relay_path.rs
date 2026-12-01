@@ -2645,6 +2645,7 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
     let route_mtu = installed
         .as_ref()
         .map(|(live, _)| crate::mesh_mtu::for_relay_datagram(live.client.max_datagram_size()));
+    let mut fallback_to_relay = false;
     match (previous_mtu, route_mtu) {
         (Some(previous), Some(next)) => {
             // The smaller budget is safe on both connections while the data path switches.
@@ -2707,7 +2708,7 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
                 if failed {
                     let outcome = lock(&peer.state).finish_direct_proof(token, false, shared.now());
                     if matches!(outcome, ProofOutcome::Rejected { left_direct: true }) {
-                        Box::pin(settle(shared, peer)).await;
+                        fallback_to_relay = true;
                     }
                 }
             }
@@ -2743,6 +2744,10 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
             relay: active.map(|(index, _)| index),
         },
     );
+    drop(_turn);
+    if fallback_to_relay {
+        Box::pin(settle(shared, peer)).await;
+    }
 }
 
 /// Apply a host network change or wake to every peer's direct-path state (#580, J1487-1).
