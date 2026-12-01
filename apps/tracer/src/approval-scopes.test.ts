@@ -8,7 +8,9 @@ import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { inspectDeviceApproval } from "./auth";
 
+/** A user code of the shape the server makes. */
 const CODE = "AbCdEfGhIjKlMnOp";
+/** The fetch of the test runner, put back after each test. */
 const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
 

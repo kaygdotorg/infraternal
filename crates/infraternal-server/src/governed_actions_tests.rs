@@ -840,11 +840,13 @@ impl Server {
 
     /// Everyone the audit names for calls from `surface`.
     async fn recorded_people(&self, surface: &str) -> Vec<String> {
-        sqlx::query_scalar("SELECT DISTINCT COALESCE(person_id,'') FROM action_audit WHERE surface=? ORDER BY 1")
-            .bind(surface)
-            .fetch_all(&self.pool)
-            .await
-            .expect("recorded people")
+        sqlx::query_scalar(
+            "SELECT DISTINCT COALESCE(person_id,'') FROM action_audit WHERE surface=? ORDER BY 1",
+        )
+        .bind(surface)
+        .fetch_all(&self.pool)
+        .await
+        .expect("recorded people")
     }
 
     /// The changes recorded for `surface`: `(action, target, state, result)`, oldest first.
