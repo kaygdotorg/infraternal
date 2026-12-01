@@ -1315,9 +1315,16 @@ access (#341 B19).
      binary size caps and the 16/64 KiB approval bands. The cap and ratchet
      wording here is history; sizes are now measured and reported, not capped.
 174. **Type scale: one text size, bigger touch targets (owner, 2026-10-08):**
-     text sizes follow the sign-in card on every platform (no larger phone
-     text scale); touch devices get 44 px targets through padding and row
-     height only. Supersedes the separate touch text scale in TASTE.md.
+     ~~text sizes follow the sign-in card on every platform (no larger phone
+     text scale);~~ *(Superseded 2026-12-01; see amendment below.)* touch
+     devices get 44 px targets through padding and row height only. Supersedes
+     the separate touch text scale in TASTE.md.
+     **Superseded (owner, 2026-12-01, #691):** "agreed" to Q1 of
+     `docs/design/design-foundations.md` (commit `665d4dedc` on
+     `j1524-design-foundations`). Text sizes follow each platform instead of
+     one text size everywhere: phone web body 17 px, labels 15 px, captions
+     13 px; desktop and Mac values per `docs/design/design-foundations.md`
+     (section 4). Also amends the phone sizes in D372 and D373.
 175. **Maple Mono NF is the default font (owner, 2026-10-08):** the UI and the
      terminal use Maple Mono NF (SIL OFL 1.1, AGPL-compatible) instead of
      Geist Mono, for its cursive italics, ligatures and Nerd Font glyphs
@@ -4664,7 +4671,10 @@ access (#341 B19).
      `ui-consistency-j195-deferred` merge after a fresh capture check, and
      the audit's open questions were answered inline, all as recommended.
      - One type system: every text reads the sign-in-derived roles, and
-       the phone size is set once (body 15 px, labels 13 px on phones).
+       ~~the phone size is set once (body 15 px, labels 13 px on phones).~~
+       - *Amended (owner, 2026-12-01, #691):* phone web sizes follow D174's
+         2026-12-01 supersession ("agreed" to `docs/design/design-foundations.md`
+         Q1): body 17 px, labels 15 px, captions 13 px.
      - Radii: add an extra-small step (0.375 rem); nested corners stay
        computed from their parent; other one-offs round to the nearest step.
      - TASTE's grid becomes "4 px with 2 px half steps"; 3 and 5 px values
@@ -4684,10 +4694,14 @@ access (#341 B19).
 
 373. **Morning answers (owner, 2026-11-09):** answered inline, all as
      recommended.
-     - Phone rows: palette result rows and sidebar names use the 15 px body
-       size on phones; only true labels (eyebrows, captions, field labels)
-       are 13 px. TASTE's "phone text 15-16 px or larger" stays (refines
+     - Phone rows: palette result rows and sidebar names use the ~~15 px~~
+       body size on phones; only true labels (eyebrows, captions, field labels)
+       are ~~13 px~~. TASTE's "phone text 15-16 px or larger" stays (refines
        D372).
+       - *Amended (owner, 2026-12-01, #691):* phone web sizes follow D174's
+         2026-12-01 supersession ("agreed" to `docs/design/design-foundations.md`
+         Q1): body 17 px (including palette result rows and sidebar names),
+         labels 15 px, captions 13 px.
      - Programs copying to the clipboard (OSC 52, #440): copies from the
        terminal in use land automatically with a "Copied from the terminal"
        notice, and Settings gets "Programs can copy to your clipboard", on
