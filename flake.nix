@@ -78,6 +78,9 @@
               pkgs.ripgrep              # release bundle ELF validation
               pkgs.zsh                  # check printed install commands under macOS's default shell (#580)
               pkgs.sccache             # opt-in shared compiler cache, see shellHook
+              # The "browser core" row (#609). The bindgen version must equal
+              # the wasm-bindgen crate in Cargo.lock; binaryen shrinks the module.
+              pkgs.wasm-bindgen-cli pkgs.binaryen
             ] ++ extraPackages ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.file pkgs.binutils  # static-binary linkage checks (file, readelf)
               pkgs.util-linux          # prlimit for the key-memory check
@@ -100,10 +103,8 @@
           # The research kit builds a Go helper and tmux's yacc parser. Keep
           # those pinned tools out of the default shell to avoid widening it.
           head-to-head-kit = mkDevShell [ pkgs.go pkgs.bison ];
-          # Builds the Secrets core for the browser (#609). The bindgen version
-          # must equal the wasm-bindgen crate in Cargo.lock; binaryen shrinks the
-          # module and brotli sizes it.
-          wasm = mkDevShell [ pkgs.wasm-bindgen-cli pkgs.binaryen pkgs.brotli ];
+          # Adds brotli, to size the browser module of the Secrets core (#609).
+          wasm = mkDevShell [ pkgs.brotli ];
         });
     };
 }

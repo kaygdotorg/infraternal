@@ -390,9 +390,9 @@ rust_check_ios_dependency_guard() {
     return "$failed"
 }
 
-# The "browser core" row (#609). Lints the Secrets unlock core for WebAssembly,
-# so a change that breaks the browser build fails here. scripts/build-secrets-wasm
-# holds the C compiler setup and builds the module itself.
+# The "browser core" row (#609). Lints and builds the Secrets unlock core for
+# WebAssembly and runs one unlock through the built module in Node, so a change
+# that breaks the build, the loader or the module fails here.
 rust_check_browser_core() {
     scripts/build-secrets-wasm --check
 }
