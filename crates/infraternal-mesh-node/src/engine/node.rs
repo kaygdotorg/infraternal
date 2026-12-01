@@ -1103,6 +1103,16 @@ impl<H: NodeHost> Node<H> {
             .map_or_else(|| Ok(CounterMap::new()), Worker::counters)
     }
 
+    /// Whether this userspace node may start relayed sessions from both ends of a pair.
+    ///
+    /// A userspace engine settles crossing starts without tearing down a live session, so
+    /// either end can initiate immediately after restart or wake.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn relay_starts_from_both_ends(&self) -> bool {
+        true
+    }
+
     /// Return a relay callback that points `peer` at its relay shim and starts a handshake.
     /// # Errors
     /// Reports a stopped worker or a peer without a relay shim endpoint.

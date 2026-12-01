@@ -1438,6 +1438,16 @@ impl Node {
         self.gotatun.as_ref().map(Engine::health)
     }
 
+    /// Whether this node's selected engine may start relayed sessions from both ends of a pair.
+    ///
+    /// Userspace (`GotaTun`) settles crossing starts without disturbing a live session; the
+    /// kernel engine resets the peer to start, so it keeps the lower-key rule.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub(crate) fn relay_starts_from_both_ends(&self) -> bool {
+        matches!(self.engine_kind, EngineKind::GotaTun)
+    }
+
     /// Return a relay callback that starts a handshake through this node's selected engine.
     #[cfg(feature = "relay")]
     pub(crate) fn relay_handshake_starter(

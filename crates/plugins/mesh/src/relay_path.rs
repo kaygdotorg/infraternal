@@ -35,6 +35,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(target_os = "linux")]
 impl EndpointUpdater for crate::node::Node {
+    fn starts_from_both_ends(&self) -> bool {
+        self.relay_starts_from_both_ends()
+    }
+
     fn handshake_starter(&self, peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
         self.relay_handshake_starter(peer)
     }

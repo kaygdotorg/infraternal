@@ -210,6 +210,11 @@ impl OwnerUpdater {
 }
 
 impl EndpointUpdater for OwnerUpdater {
+    fn starts_from_both_ends(&self) -> bool {
+        self.with_node(|node| Ok(node.relay_starts_from_both_ends()))
+            .unwrap_or(false)
+    }
+
     fn handshake_preparer(
         &self,
         peer: &Peer,
