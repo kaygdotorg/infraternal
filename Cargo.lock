@@ -1220,6 +1220,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dns-lookup"
+version = "4.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "263c0ccfc6b3b6a93e959edad4f985779e76c0b36dbb2e13e3d27c690974adf1"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "socket2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "doom-fish-utils"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2401,6 +2413,7 @@ name = "infraternal-plugin-api"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "dns-lookup",
  "openssl",
  "serde",
  "serde_json",
@@ -2588,6 +2601,7 @@ dependencies = [
  "bip39",
  "hkdf",
  "infraternal-plugin-api",
+ "infraternal-plugin-secrets",
  "keepass",
  "rand 0.10.4",
  "ring",
@@ -2667,6 +2681,7 @@ dependencies = [
  "infraternal-test-support",
  "nix 0.32.0",
  "openssl",
+ "qrcodegen",
  "quinn",
  "rand 0.10.4",
  "ring",
@@ -2938,7 +2953,7 @@ dependencies = [
 [[package]]
 name = "keepass"
 version = "0.0.0-placeholder-version"
-source = "git+https://github.com/kaygdotorg/keepass-rs?rev=17dbee399c9951e38c5af2f50c688d99f0b710a2#17dbee399c9951e38c5af2f50c688d99f0b710a2"
+source = "git+https://github.com/kaygdotorg/keepass-rs?rev=3a1a0337ab1937ec894fc0088218147f2936a627#3a1a0337ab1937ec894fc0088218147f2936a627"
 dependencies = [
  "aes",
  "base64 0.23.1",

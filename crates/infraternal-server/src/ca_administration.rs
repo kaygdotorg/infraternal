@@ -15,6 +15,8 @@ use tokio::sync::{Mutex, Semaphore};
 use zeroize::Zeroizing;
 
 mod bootstrap;
+/// Deletes revoked generations after their database write commits.
+mod retirement;
 mod roles;
 
 /// Startup carries public trust and private encrypted-copy storage into runtime
@@ -70,7 +72,9 @@ impl CaAdministrationConfig {
                 self.source.clone(),
             ))
         });
-        Ok(Arc::new(authority))
+        let authority = Arc::new(authority);
+        authority.attach_people_retirement()?;
+        Ok(authority)
     }
     /// Create one runtime authority using its actual migrated auth/database state.
     /// # Errors
@@ -81,12 +85,14 @@ impl CaAdministrationConfig {
         pool: SqlitePool,
     ) -> Result<Arc<CaAdministration>, CaError> {
         let copies = Arc::new(CaCopies::new(&self.directory)?);
-        Ok(Arc::new(CaAdministration::new(
+        let authority = Arc::new(CaAdministration::new(
             auth,
             pool,
             self.source.clone(),
             copies,
-        )))
+        ));
+        authority.attach_people_retirement()?;
+        Ok(authority)
     }
 }
 
@@ -113,11 +119,13 @@ pub struct CaAdministration {
     copies: Arc<CaCopies>,
     pending: Mutex<HashMap<String, PendingUnlock>>,
     crypto: Arc<Semaphore>,
+    /// Wake the retry worker when an encrypted file could not be unlinked.
+    retirements: std::sync::OnceLock<tokio::sync::mpsc::Sender<()>>,
     pub(crate) bootstrap: Option<Arc<crate::ca_bootstrap::BootstrapRuntime>>,
 }
 impl CaAdministration {
-    // A process-owned mutation retains admission and the writer transaction if
-    // HTTP disconnects. The purpose registry is consumed before this clone exists.
+    /// Retain the resources for a consumed ceremony if its HTTP caller disconnects.
+    /// The process-owned operation needs no copy of the pending ceremony registry.
     fn operation(&self) -> Self {
         Self {
             auth: self.auth.clone(),
@@ -126,6 +134,7 @@ impl CaAdministration {
             copies: self.copies.clone(),
             pending: Mutex::default(),
             crypto: self.crypto.clone(),
+            retirements: self.retirements.clone(),
             bootstrap: self.bootstrap.clone(),
         }
     }
@@ -200,6 +209,7 @@ impl CaAdministration {
             copies,
             pending: Mutex::new(HashMap::new()),
             crypto: Arc::new(Semaphore::new(8)),
+            retirements: std::sync::OnceLock::new(),
             bootstrap: None,
         }
     }
@@ -211,6 +221,9 @@ impl CaAdministration {
         let mut tx = self.pool.begin().await.map_err(|_| CaError)?;
         let membership = require_live(&mut tx, &session_hash, now).await?;
         tx.rollback().await.map_err(|_| CaError)?;
+        if membership.copy_pending {
+            return Err(CaError);
+        }
         let generation = u64::try_from(membership.generation()).map_err(|_| CaError)?;
         let copies = self.copy_store()?;
         let member = membership.user().to_owned();

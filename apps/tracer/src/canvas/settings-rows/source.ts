@@ -23,6 +23,8 @@ export interface RowsOptions {
   data?: SettingsSource["data"];
   /** The section ids the source renders itself; "devices" offers the Devices panel. */
   sections?: readonly string[];
+  /** Render the People group for the signed-in administrator. */
+  people?: SettingsSource["render"];
   /** The value ⌘K shows beside a setting; its default when absent. */
   value?(setting: SettingDef, standard: SettingValue): SettingValue;
 }
@@ -41,6 +43,7 @@ export function createRowsSource(options: RowsOptions): RowsSource {
     hasData: (comp, group) => { const d = options.data?.(comp, group); return Boolean(d?.facts?.length || d?.keys); },
     devices: options.sections?.includes("devices") ?? false,
     networks: routesSource() !== undefined,
+    people: options.people !== undefined,
   });
   // The wording of every setting loads when ⌘K first asks for the rows (D188); the palette is told when it has arrived.
   let entries: typeof import("./entries.on-demand") | undefined, loading = false;
@@ -57,10 +60,17 @@ export function createRowsSource(options: RowsOptions): RowsSource {
       }
       return [];
     },
-    onEntries: (run: () => void): (() => void) => { waiting.add(run); return () => { waiting.delete(run); }; }, locate: async (target) => (await onDemand(() => import("./locate.on-demand"))).locate(map(), target), reveal: (windowId, settingId) => { void onDemand(() => import("./body.on-demand")).then((mod) => { mod.revealSetting(windowId, settingId); }); } },
+    onEntries: (run: () => void): (() => void) => { waiting.add(run); return () => { waiting.delete(run); }; }, locate: async (target) => (await onDemand(() => import("./locate.on-demand"))).locate(map(), target), reveal: (windowId, settingId) => {
+      if (options.people && windowId === "s-people-everyone" && settingId === "invite") {
+        window.dispatchEvent(new Event("tracer:people-invite"));
+        return;
+      }
+      void onDemand(() => import("./body.on-demand")).then((mod) => { mod.revealSetting(windowId, settingId); });
+    } },
     render(section, pane, cx) {
       const spot = spotBySection(map(), section);
       if (!spot) return undefined;
+      if (spot.group.people) return options.people?.(section, pane, cx);
       let gone = false, stop: (() => void) | undefined;
       void onDemand(() => import("./body.on-demand")).then((mod) => { if (!gone) stop = mod.renderGroup(cx, pane, `s-${section}`, spot); });
       return () => { gone = true; stop?.(); };

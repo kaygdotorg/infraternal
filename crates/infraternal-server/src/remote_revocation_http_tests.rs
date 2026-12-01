@@ -167,8 +167,9 @@ async fn cold_signer_does_not_block_owner_revocation_or_cancellation() {
     );
 }
 
+/// Revoking a certificate requires both a live account and ownership of that machine.
 #[tokio::test]
-async fn revocation_rechecks_locked_expired_logged_out_and_wrong_owner_sessions() {
+async fn revocation_rechecks_session_liveness_and_host_ownership() {
     let (app, store, pool, host, token) = revocation_fixture().await;
     let guard = crate::remote_guard::AuthorityGuard::admit(store.clone(), [1; 32])
         .await
@@ -211,7 +212,7 @@ async fn revocation_rechecks_locked_expired_logged_out_and_wrong_owner_sessions(
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE users SET owner=0 WHERE id='owner'")
+    sqlx::query("UPDATE users SET owner=0, removed_at=unixepoch() WHERE id='owner'")
         .execute(&pool)
         .await
         .unwrap();
@@ -227,7 +228,7 @@ async fn revocation_rechecks_locked_expired_logged_out_and_wrong_owner_sessions(
         .status(),
         StatusCode::FORBIDDEN
     );
-    sqlx::query("UPDATE users SET owner=1 WHERE id='owner'")
+    sqlx::query("UPDATE users SET removed_at=NULL WHERE id='owner'")
         .execute(&pool)
         .await
         .unwrap();

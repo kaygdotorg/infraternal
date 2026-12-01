@@ -9,16 +9,17 @@
  */
 import { onUpdatesSource, updatesSource } from "../updates/source";
 
-export type Tier = "community" | "homelab" | "team" | "enterprise";
+/** Server editions listed in D32. */
+export type Tier = "community" | "enterprise";
 
+/** Edition and renewal facts supplied to the version panel. */
 export interface Licence {
   tier: Tier;
   /** Who a paid licence is for. */
   holder?: string;
-  people?: { used: number; max: number };
   /** Days from today until it ends; undefined = never (a one-time licence). Negative = ended that many days ago. */
   days?: number;
-  /** What the person had before the licence ended, for the sentence "Team licence ended". */
+  /** What the person had before the licence ended, for the sentence "Enterprise licence ended". */
   endedTier?: Tier;
 }
 

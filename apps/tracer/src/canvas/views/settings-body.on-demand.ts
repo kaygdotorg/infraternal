@@ -65,14 +65,14 @@ export function renderSettingsBody(cx: Ctx, section: string, body: HTMLElement):
   const windowSizes: WindowSizesApi = {
     groups: [
       { id: "phone", title: "Phones", options: [
-        { id: "full", label: "Full width", hint: "the whole screen, no neighbours showing" },
-        { id: "edge", label: "Edge to edge", hint: "neighbours peek in at the sides" },
-        { id: "comfortable", label: "Comfortable", hint: "with margins" },
+        { id: "full", label: "Full width", hint: "one window uses the whole screen" },
+        { id: "edge", label: "Edge to edge", hint: "neighbouring windows peek in" },
+        { id: "comfortable", label: "Comfortable", hint: "leaves a margin around each window" },
       ] },
       { id: "desktop", title: "Desktop", options: [
-        { id: "comfortable", label: "Comfortable", hint: "one third of the canvas" },
-        { id: "wide", label: "Wide", hint: "half of the canvas" },
-        { id: "full", label: "Full width", hint: "99% of the canvas" },
+        { id: "comfortable", label: "Comfortable", hint: "one window uses one third of the canvas" },
+        { id: "wide", label: "Wide", hint: "one window uses half of the canvas" },
+        { id: "full", label: "Full width", hint: "one window uses 99% of the canvas" },
       ] },
     ],
     get: (group) => readSizes()[group === "phone" ? "phone" : "desktop"],
@@ -86,7 +86,7 @@ export function renderSettingsBody(cx: Ctx, section: string, body: HTMLElement):
       onChange(listener) { window.addEventListener(EXTENDED_INFO_EVENT, listener); return () => window.removeEventListener(EXTENDED_INFO_EVENT, listener); },
     },
     {
-      id: "program-copy", title: "Clipboard", label: "Programs can copy to your clipboard", hint: "Off: a Copy button appears instead",
+      id: "program-copy", title: "Clipboard", label: "Allow programs to copy", hint: "Off: a Copy button appears instead",
       get: readProgramCopy, set: writeProgramCopy,
       onChange(listener) { window.addEventListener(PROGRAM_COPY_EVENT, listener); return () => window.removeEventListener(PROGRAM_COPY_EVENT, listener); },
     },

@@ -50,20 +50,25 @@ export interface GroupDef {
   panel?: PanelId | readonly PanelId[];
   /** Keeps just the blocks of the panels whose heading is listed, so one panel can fill several windows. */
   only?: string[];
+  /** Wraps this window's setting rows in one inset card with full-width row tints. */
+  rowCard?: boolean;
   /** The Appearance Themes window (D322, #323): the strip of theme cards and the controls that edit the selected theme (`canvas/themes/editor.on-demand.ts`). */
   themes?: boolean;
   /** The Machines Updates window (#211, S5): the owner's controls over this server's automatic update (`updates/panel.on-demand.ts`), drawn only when a source is registered (`updates/source.ts`). */
   updates?: boolean;
   /** The Mesh Networks window (D197 M3, #580): the networks machines advertise and the owner's approvals (`mesh/networks-panel.on-demand.ts`), drawn only when a source is registered (`mesh/networks.ts`). */
   networks?: boolean;
+  /** The window for owners and administrators with the live People API. */
+  people?: boolean;
   docs?: DocsLink;
 }
 
+/** A Settings component with one horizontal group of windows. */
 export interface ComponentDef {
   id: string;
   title: string;
   /** Key into `ICON_OF` (settings-rows/model.ts). */
-  icon: "appearance" | "terminal" | "you" | "machines" | "mesh" | "sharing" | "about";
+  icon: "appearance" | "terminal" | "you" | "people" | "machines" | "mesh" | "sharing" | "about";
   admin?: boolean;
   groups: GroupDef[];
 }
@@ -79,31 +84,34 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
   { id: "terminal", title: "Terminal", icon: "terminal", groups: [
     { id: "typing", title: "Typing", panel: ["shortcuts", "toolbar"] },
     { id: "hosts", title: "Hosts", panel: "hosts" },
-    { id: "scrollback", title: "Scrollback", settings: ["scrollback-lines"] },
-    { id: "multiplexer", title: "Multiplexer", docs: { page: "terminal/multiplexer", heading: "offer-to-switch" }, settings: ["multiplexer-offer"] },
+    { id: "scrollback", title: "Scrollback", settings: ["scrollback-lines"], rowCard: true },
+    { id: "multiplexer", title: "Multiplexer", docs: { page: "terminal/multiplexer", heading: "offer-to-switch" }, settings: ["multiplexer-offer"], rowCard: true },
   ] },
   { id: "you", title: "You", icon: "you", groups: [
     { id: "profile", title: "Profile", panel: "account", only: ["This device"] },
     { id: "passkeys", title: "Passkeys", docs: { page: "reference/keys", heading: "passkey" }, panel: "account", only: ["Passkeys"] },
     { id: "recovery", title: "Recovery", docs: { page: "reference/keys", heading: "recovery-words" }, panel: "account", only: ["Recovery key"] },
-    { id: "apps", title: "Apps", docs: { page: "reference/keys", heading: "keys-last" }, settings: ["app-key"] },
-    { id: "devices", title: "Devices", docs: { page: "reference/keys", heading: "browser-session-length" }, panel: "devices", settings: ["browser-session"] },
+    { id: "apps", title: "Apps", docs: { page: "reference/keys", heading: "keys-last" }, settings: ["app-key"], rowCard: true },
+    { id: "devices", title: "Devices", docs: { page: "reference/keys", heading: "browser-session-length" }, panel: "devices", settings: ["browser-session"], rowCard: true },
+  ] },
+  { id: "people", title: "People", icon: "people", admin: true, groups: [
+    { id: "everyone", title: "Everyone", people: true },
   ] },
   { id: "machines", title: "Machines", icon: "machines", admin: true, groups: [
-    { id: "new-machines", title: "New Machines", docs: { page: "reference/keys", heading: "add-link-lasts" }, settings: ["add-link", "join-code", "install-mode", "sign-in-account", "join-mesh"] },
+    { id: "new-machines", title: "New Machines", docs: { page: "reference/keys", heading: "add-link-lasts" }, settings: ["add-link", "join-code", "install-mode", "sign-in-account", "join-mesh"], rowCard: true },
     { id: "updates", title: "Updates", updates: true },
-    { id: "app-windows", title: "App Windows", settings: ["app-windows"] },
+    { id: "app-windows", title: "App Windows", settings: ["app-windows"], rowCard: true },
   ] },
   { id: "mesh", title: "Mesh", icon: "mesh", admin: true, groups: [
-    { id: "keys", title: "Keys", docs: { page: "reference/keys", heading: "connection-keys" }, settings: ["connection-keys", "machine-identity", "renewal-window"] },
-    { id: "names", title: "Names", settings: ["name-suffix"] },
+    { id: "keys", title: "Keys", docs: { page: "reference/keys", heading: "connection-keys" }, settings: ["connection-keys", "machine-identity", "renewal-window"], rowCard: true },
+    { id: "names", title: "Names", settings: ["name-suffix"], rowCard: true },
     { id: "access", title: "Access" },
     { id: "networks", title: "Networks", networks: true },
     { id: "connections", title: "Connections" },
   ] },
   { id: "sharing", title: "Sharing", icon: "sharing", admin: true, groups: [
     { id: "published-services", title: "Published Services" },
-    { id: "certificates", title: "Certificates", settings: ["renew-early"] },
+    { id: "certificates", title: "Certificates", settings: ["renew-early"], rowCard: true },
   ] },
   { id: "about", title: "About", icon: "about", groups: [
     { id: "version", title: "Version", panel: "about" },

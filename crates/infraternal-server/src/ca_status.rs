@@ -36,6 +36,9 @@ pub struct CaStatus {
     pub initialized: bool,
     /// Signing state; `null` means it could not be read.
     pub locked: Option<bool>,
+    /// Present only for a signed-in administrator who still needs to seal their copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_copy: Option<bool>,
     /// The server has a clock sample sequence within the accepted bound.
     pub clock_healthy: bool,
     /// Current and next public roots when a source exposes them.
@@ -50,6 +53,7 @@ impl CaStatus {
             available: false,
             initialized: false,
             locked: None,
+            pending_copy: None,
             clock_healthy: false,
             roots: Vec::new(),
         }
@@ -112,6 +116,7 @@ pub fn from_roots(
         available: true,
         initialized: !roots.is_empty(),
         locked,
+        pending_copy: None,
         clock_healthy: now.is_some(),
         roots,
     })

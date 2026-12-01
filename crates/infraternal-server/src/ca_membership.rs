@@ -9,6 +9,8 @@ pub struct Membership {
     pub(crate) user: String,
     /// Role generation; it goes up every time the administrator role is granted or revoked.
     pub(crate) generation: i64,
+    /// True until the recipient seals their first copy for this generation.
+    pub(crate) copy_pending: bool,
 }
 
 impl Membership {
@@ -78,13 +80,14 @@ async fn require_session(
     Ok(Membership {
         user: row.get("user_id"),
         generation: row.get("generation"),
+        copy_pending: row.get("copy_pending"),
     })
 }
 
 /// The one membership query behind every check: an active administrator whose session is
 /// unlocked and unexpired and whose passkey still belongs to them. The third bind turns on the
 /// 300-second freshness requirement.
-const MEMBERSHIP: &str = "SELECT a.user_id,a.generation FROM ca_administrators a JOIN sessions s ON s.user_id=a.user_id JOIN passkeys p ON p.id=s.passkey_id AND p.user_id=s.user_id WHERE s.token_hash=? AND a.active=1 AND s.unlocked=1 AND s.expires>MAX(?,unixepoch()) AND (?=0 OR s.fresh>MAX(?,unixepoch())-300) AND s.fresh<=MAX(?,unixepoch())";
+const MEMBERSHIP: &str = "SELECT a.user_id,a.generation,a.copy_pending FROM ca_administrators a JOIN sessions s ON s.user_id=a.user_id JOIN passkeys p ON p.id=s.passkey_id AND p.user_id=s.user_id WHERE s.token_hash=? AND a.active=1 AND s.unlocked=1 AND s.expires>MAX(?,unixepoch()) AND (?=0 OR s.fresh>MAX(?,unixepoch())-300) AND s.fresh<=MAX(?,unixepoch())";
 
 /// Check a live administrator session with a plain read, outside any transaction.
 ///
@@ -115,6 +118,7 @@ pub async fn peek_live(
     Ok(Membership {
         user: row.get("user_id"),
         generation: row.get("generation"),
+        copy_pending: row.get("copy_pending"),
     })
 }
 
@@ -123,7 +127,10 @@ pub async fn peek_live(
 /// # Errors
 /// Refuses a different user or membership generation.
 pub fn require_binding(current: &Membership, expected: &Membership) -> Result<(), CaError> {
-    if current.user != expected.user || current.generation != expected.generation {
+    if current.user != expected.user
+        || current.generation != expected.generation
+        || current.copy_pending != expected.copy_pending
+    {
         return Err(CaError);
     }
     Ok(())

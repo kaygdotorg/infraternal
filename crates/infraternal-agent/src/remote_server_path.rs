@@ -25,6 +25,10 @@ use infraternal_plugin_api::server_path::{ServerLink, ServerLinkKind, ServerLink
 use infraternal_plugin_remote::remote_path_socket::{Path, PathSocket};
 use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
+/// Starts the HTTPS link beside a silent direct dial.
+#[path = "remote_https_race.rs"]
+mod https_race;
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Acknowledgement requests while on the mesh; this is the path's idle cost.
 const MESH_PROBE_INTERVAL: Duration = Duration::from_millis(100);
@@ -876,9 +880,10 @@ pub(super) async fn run(
 /// Keeps the host's link to the server up for as long as the agent runs.
 ///
 /// With no direct QUIC endpoint it uses only the public HTTPS origin. With one,
-/// it dials QUIC first (moving onto mesh paths when proposed) and, when that
-/// dial fails, runs one HTTPS session before trying direct again, so the
-/// server port stays optional (D196, D291, #146).
+/// it dials QUIC first (moving onto mesh paths when proposed). A dial that fails,
+/// or stays silent for 200 ms, gets an HTTPS session beside it, and the direct
+/// dial keeps its say: it takes the link over when it answers, so the server port
+/// stays optional (D196, D291, #146, #580).
 /// # Errors
 /// Returns permanent retirement or a local failure that the outer supervisor must handle.
 // One supervisor loop owns path selection, proof and the optional failure
@@ -915,7 +920,37 @@ pub(super) async fn run_observed(
         let mut link = if let Some(link) = live.take() {
             link
         } else {
-            match available(identity, renewal, &registry, force_fallback).await {
+            // A direct dial that stays silent does not hold the HTTPS link back (#580).
+            let direct = || available(identity, renewal, &registry, force_fallback);
+            let https = identity.public_origin.is_some().then(|| {
+                https_once(
+                    identity,
+                    &state,
+                    renewal,
+                    &registry,
+                    &connected,
+                    &https_notes,
+                )
+            });
+            let mut proposals = registry.server_paths();
+            proposals.borrow_and_update();
+            // Said when the dial fails, also while an HTTPS session carries the link.
+            let failed = |error: &io::Error| {
+                if let Some(line) = notes.note(attempt_started, || {
+                    format!(
+                        "Infraternal agent server link refused or unreachable (closed by: server or network, error {:?}, path reason {reason:?}); retrying with bounded backoff",
+                        error.kind()
+                    )
+                }) {
+                    eprintln!("{line}");
+                }
+            };
+            let raced = https_race::race(direct, https, registry.server_paths(), failed);
+            let (dialed, tried_https) = match Box::pin(raced).await? {
+                https_race::Raced::Direct(dialed) => (dialed, false),
+                https_race::Raced::Https(error) => (Err(error), true),
+            };
+            match dialed {
                 Ok(link) => {
                     force_fallback = false;
                     // Available proves only its mesh dial before activation.
@@ -933,22 +968,14 @@ pub(super) async fn run_observed(
                         continue;
                     }
                     current_credentials(identity, renewal)?;
-                    if let Some(line) = notes.note(attempt_started, || {
-                        format!(
-                            "Infraternal agent server link refused or unreachable (closed by: server or network, error {:?}, path reason {reason:?}); retrying with bounded backoff",
-                            error.kind()
-                        )
-                    }) {
-                        eprintln!("{line}");
-                    }
                     report(&registry, None, reason);
-                    // Direct UDP first, 443 last (D196, D291). A host that
+                    // Direct UDP first, 443 beside or after it (D196, D291). A host that
                     // cannot reach the server's QUIC port still links over the
-                    // public HTTPS origin; app windows need QUIC lanes, so they
-                    // wait for the next direct dial after this session ends
-                    // (#146).
-                    if identity.public_origin.is_some()
-                        && https_once(
+                    // public HTTPS origin. App windows need QUIC lanes: while HTTPS
+                    // carries the link the direct dial is tried again, and it takes
+                    // over when it answers (#146, #580).
+                    if !tried_https && identity.public_origin.is_some() {
+                        https_once(
                             identity,
                             &state,
                             renewal,
@@ -956,12 +983,16 @@ pub(super) async fn run_observed(
                             &connected,
                             &https_notes,
                         )
-                        .await?
-                    {
-                        registry.capabilities(0);
+                        .await?;
                     }
-                    tokio::time::sleep(retry_delay(backoff, attempt_started.elapsed())).await;
+                    // New proposed paths end the pause: they may be the ones that work.
+                    let pause = retry_delay(backoff, attempt_started.elapsed());
                     backoff = (backoff * 2).min(MAX_BACKOFF);
+                    tokio::select! {
+                        // sleep: the pause before the next attempt at the server.
+                        () = tokio::time::sleep(pause) => {}
+                        Ok(()) = proposals.changed() => backoff = Duration::from_millis(200),
+                    }
                     continue;
                 }
             }
@@ -1078,6 +1109,25 @@ fn https_link_notes() -> LinkNotes {
     LinkNotes::with_summary("Infraternal agent HTTPS server link", "closes or refusals")
 }
 
+/// Marks the server link down when the HTTPS session that carried it ends.
+struct Carrying<'a> {
+    /// Where the link and what it offers are reported.
+    registry: &'a crate::plugin_control::Registry,
+    /// Whether a server link is up.
+    connected: &'a tokio::sync::watch::Sender<bool>,
+    /// What to report once the session has ended.
+    disconnected: ServerLink,
+}
+
+impl Drop for Carrying<'_> {
+    fn drop(&mut self) {
+        self.connected.send_replace(false);
+        self.registry.set_server_link(self.disconnected.clone());
+        // What the HTTPS session could do says nothing about the next link.
+        self.registry.capabilities(0);
+    }
+}
+
 /// One link over the public HTTPS origin, from dial to close.
 ///
 /// Returns `Ok(true)` when a session ran (however it ended) and `Ok(false)`
@@ -1144,6 +1194,13 @@ async fn https_once(
             return Ok(false);
         }
     };
+    // Reported as down again however this ends, also when a direct link that answered in
+    // the meantime drops the session.
+    let carrying = Carrying {
+        registry,
+        connected,
+        disconnected,
+    };
     registry.set_server_link(ServerLink {
         kind: ServerLinkKind::Fallback,
         endpoint: None,
@@ -1161,9 +1218,8 @@ async fn https_once(
         registry.clone(),
     )
     .await;
-    connected.send_replace(false);
     channel.retire();
-    registry.set_server_link(disconnected);
+    drop(carrying);
     let retry_reason = match active {
         Err(error) if is_retired(&error) => return Err(error),
         result => result.err().map(|error| error.kind()),

@@ -20,14 +20,16 @@ pub mod plugin;
 pub mod store;
 /// Snapshot-isolated 64 KiB binary stream transfers for Secrets vaults.
 pub mod stream;
+/// Writers that skip the vault checks, for tests only.
+#[cfg(feature = "test-support")]
+pub mod test_support;
 /// Personal vault unlock via passkey PRF, recovery words, and trusted-device approval fallback.
 pub mod unlock;
 
 pub use auth::{TransferAction, TransferAuthError, TransferAuthority, TransferGrant};
 pub use envelope::{
     ENVELOPE_VERSION_V1, EnvelopeError, MAX_VAULT_CIPHERTEXT_BYTES, VaultEnvelope, VaultId,
-    VaultKey, account_key_binding, seal_vault_envelope, validate_envelope_structure,
-    verify_and_open_vault_envelope,
+    VaultKey, account_key_binding, validate_envelope_structure, verify_and_open_vault_envelope,
 };
 pub use plugin::{DESCRIPTOR, ID, SecretsAgentPlugin, cli_plugin};
 pub use store::{

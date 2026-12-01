@@ -13,11 +13,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use infraternal_plugin_api::{AgentPlugin as _, MAX_ACTION_BYTES};
+use infraternal_plugin_secrets::test_support::seal_vault_envelope;
 use infraternal_plugin_secrets::{
     auth::{TransferAction, TransferAuthority, TransferGrant},
-    envelope::{
-        VaultEnvelope, VaultId, VaultKey, seal_vault_envelope, verify_and_open_vault_envelope,
-    },
+    envelope::{VaultEnvelope, VaultId, VaultKey, verify_and_open_vault_envelope},
     plugin::{
         DESCRIPTOR, MAX_VAULT_CHUNK_BYTES, OpenReadStreamRequest, OpenWriteStreamRequest,
         OpenWriteStreamResponse, PutChunkRequest, SecretsAgentPlugin, VAULT_GET_CHUNK_ACTION,

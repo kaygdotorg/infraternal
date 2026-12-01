@@ -1,3 +1,5 @@
+/** Verify the wording of the version and licence states. */
+
 import { describe, expect, test } from "bun:test";
 import type { VersionFacts } from "./source";
 import type { Fleet } from "./updates";
@@ -54,31 +56,31 @@ describe("the pill", () => {
   });
 
   test("a licence about to end tints the edition and the tip says when", () => {
-    const f = facts({ licence: { tier: "team", days: 7 } });
+    const f = facts({ licence: { tier: "enterprise", days: 7 } });
     expect(pillState(f, { kind: "current" })).toMatchObject({ edition: "EE", attention: "soon" });
-    expect(pillState(f, { kind: "current" }).tip).toBe("Up to date · Team, licence ends in 7 days");
-    expect(pillState(facts({ licence: { tier: "team", days: -2, endedTier: "team" } }), { kind: "current" })).toMatchObject({ edition: "CE", attention: "ended" });
+    expect(pillState(f, { kind: "current" }).tip).toBe("Up to date · Enterprise, licence ends in 7 days");
+    expect(pillState(facts({ licence: { tier: "enterprise", days: -2, endedTier: "enterprise" } }), { kind: "current" })).toMatchObject({ edition: "CE", attention: "ended" });
   });
 });
 
 describe("the licence lines", () => {
   test("the section is titled by the edition, and the heading says the version once", () => {
     expect(licenceLabel({ tier: "community" })).toBe("Community edition");
-    expect(licenceLabel({ tier: "team", holder: "Northwind Labs" })).toBe("Team edition · Northwind Labs");
+    expect(licenceLabel({ tier: "enterprise", holder: "Northwind Labs" })).toBe("Enterprise edition · Northwind Labs");
     expect(panelTitle(facts())).toBe("infraternal 0.4.2");
     expect(editionTag({ tier: "enterprise" })).toBe("EE");
   });
 
   test("a licence says when it ends in plain words", () => {
     const now = Date.UTC(2026, 9, 15);
-    expect(endLine({ tier: "team" }, now)).toEqual({ key: "Valid", value: "Never ends" });
-    expect(endLine({ tier: "team", days: 7 }, now).value).toMatch(/22 Oct 2026 · in 7 days/);
-    expect(endLine({ tier: "team", days: 79 }, now).key).toBe("Renews");
-    expect(endLine({ tier: "community", endedTier: "team", days: -7 }, now).value).toMatch(/^Team ended 8 Oct 2026$/);
+    expect(endLine({ tier: "enterprise" }, now)).toEqual({ key: "Valid", value: "Never ends" });
+    expect(endLine({ tier: "enterprise", days: 7 }, now).value).toMatch(/22 Oct 2026 · in 7 days/);
+    expect(endLine({ tier: "enterprise", days: 79 }, now).key).toBe("Renews");
+    expect(endLine({ tier: "community", endedTier: "enterprise", days: -7 }, now).value).toMatch(/^Enterprise ended 8 Oct 2026$/);
   });
 
   test("no prices anywhere in the wording", () => {
-    const all = [licenceLabel({ tier: "homelab" }), licenceLabel({ tier: "enterprise", holder: "X" }), pillState(facts(), { kind: "current" }).tip].join(" ");
+    const all = [licenceLabel({ tier: "community" }), licenceLabel({ tier: "enterprise", holder: "X" }), pillState(facts(), { kind: "current" }).tip].join(" ");
     expect(all).not.toMatch(/[$€£]|\bprice|\bper (seat|month|year)/i);
   });
 });

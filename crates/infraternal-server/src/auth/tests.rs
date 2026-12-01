@@ -1066,9 +1066,9 @@ async fn device_join_request_inspects_as_a_key_and_mode_bound_machine_join() {
     assert!(review.get("key_fingerprint").is_some());
 }
 
-/// Only the owner may open a join request or start its approval.
+/// A Member cannot inspect or approve the device request after losing approval rights.
 #[tokio::test]
-async fn device_join_approval_requires_the_owner_session() {
+async fn device_join_approval_refuses_a_member_session() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
@@ -1078,8 +1078,7 @@ async fn device_join_approval_requires_the_owner_session() {
         "request": {
             "host_id": Uuid::new_v4(),
             "hostname": "laptop",
-            "mode": "system",
-            "execution_uid": 0,
+            "mode": "device",
             "key_fingerprint": format!(
                 "SHA256:{}",
                 FINGERPRINT_B64.encode(Sha256::digest(rand::random::<[u8; 32]>()))
@@ -3920,6 +3919,9 @@ mod api_expiry;
 mod device_approval_tests;
 #[path = "key_lifetime_tests.rs"]
 mod key_lifetime_tests;
+/// Community account and invitation regression tests.
+#[path = "people_tests.rs"]
+mod people_tests;
 
 #[path = "device_pending_tests.rs"]
 mod device_pending;

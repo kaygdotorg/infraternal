@@ -291,6 +291,7 @@ impl PluginRuntime {
     }
     // Disable joins work before waiting for the SQLite writer. Otherwise an
     // in-flight inventory writer could prevent the switch which cancels it.
+    /// Store the setting after rechecking administrator authority under the writer lock.
     async fn persist_setting(
         &self,
         id: &str,
@@ -312,12 +313,13 @@ impl PluginRuntime {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|_| PluginError::Storage)?;
-            let owner: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
-                    .bind(host.user_id())
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|_| PluginError::Storage)?;
+            let owner: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+            )
+            .bind(host.user_id())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| PluginError::Storage)?;
             if !owner
                 || !infraternal_plugin_api::fresh_session_tx(
                     &mut tx,

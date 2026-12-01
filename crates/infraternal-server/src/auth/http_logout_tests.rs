@@ -1,6 +1,6 @@
 //! Logout cookie-race regressions for the HTTP adapter.
 use super::super::{Auth, hash};
-use super::{execute, refresh_session_cookie};
+use super::{HttpState, execute, refresh_session_cookie};
 use axum::http::{HeaderMap, HeaderValue, header};
 use serde_json::json;
 use sqlx::sqlite::SqlitePoolOptions;
@@ -19,9 +19,7 @@ async fn run(
     headers: &HeaderMap,
 ) -> super::super::Result<axum::response::Response> {
     execute(
-        auth,
-        #[cfg(feature = "remote")]
-        None,
+        &HttpState::standalone(auth.clone()),
         action,
         headers,
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),

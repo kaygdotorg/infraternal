@@ -1877,16 +1877,18 @@ struct ViewAccess {
     tags: BTreeSet<String>,
 }
 
+/// Derive view visibility from the current server or mesh role.
 async fn view_access(
     tx: &mut Transaction<'_, Sqlite>,
     actor: &str,
 ) -> Result<ViewAccess, MeshApiError> {
-    let owner: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
-            .bind(actor)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(|error| map_sql_error(error))?;
+    let owner: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+    )
+    .bind(actor)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| map_sql_error(error))?;
     if owner {
         return Ok(ViewAccess {
             all: true,
@@ -1916,18 +1918,20 @@ async fn view_access(
     Ok(access)
 }
 
+/// Check the current administrator authority or the relevant mesh grant.
 async fn authorize(
     tx: &mut Transaction<'_, Sqlite>,
     actor: &str,
     action: &str,
     required_scopes: &[Vec<String>],
 ) -> Result<(), MeshApiError> {
-    let owner: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1)")
-            .bind(actor)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(|error| map_sql_error(error))?;
+    let owner: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+    )
+    .bind(actor)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| map_sql_error(error))?;
     if owner {
         return Ok(());
     }

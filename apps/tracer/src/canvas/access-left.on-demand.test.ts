@@ -178,3 +178,42 @@ test("a refusal (not the owner) withdraws every line and ends the asking; a fail
   expect(asked).toBe(before);
   source.dispose();
 });
+
+/** The shared Inbox fixture also covers a pending CA copy at sign-in. */
+test.each([true, false])("a pending CA copy offers the right next step with locked=%s", async (locked) => {
+  const { makeAuthorityControl } = await import("./addhost/authority-control.on-demand");
+  const notices: Parameters<CoreScreen["toast"]["show"]>[0][] = [];
+  const core = {
+    addPaletteProvider: () => () => {},
+    toast: { show: (notice: (typeof notices)[number]) => { notices.push(notice); return "ca"; } },
+  } as unknown as CoreScreen;
+  let setups = 0;
+  const service = {
+    authorityStatus: async () => ({ initialized: true, locked, pending_copy: setups === 0 }),
+    unlockAuthority: async () => { setups++; },
+  } as Pick<import("./addhost/service").ProvisioningService, "authorityStatus" | "unlockAuthority">;
+  const control = makeAuthorityControl(core, {
+    service: async () => service as import("./addhost/service").ProvisioningService,
+    hasRemoteHosts: () => false,
+  });
+
+  try {
+    await control.refresh();
+    const item = published.get("authority")?.[0];
+    expect(item?.title).toBe("Set up server unlock");
+    if (locked) {
+      expect(notices[0]?.message).toContain("Another admin must unlock");
+      expect(notices[0]?.action).toBeUndefined();
+      expect(item?.actions).toEqual([]);
+    } else {
+      expect(notices[0]?.message).toBe("Confirm your passkey to set up server unlock.");
+      expect(notices[0]?.action?.label).toBe("Set up");
+      expect(item?.actions[0]?.label).toBe("Set up");
+    }
+    await control.unlock();
+    expect(setups).toBe(locked ? 0 : 1);
+    if (!locked) expect(published.get("authority")).toEqual([]);
+  } finally {
+    control.dispose();
+  }
+});

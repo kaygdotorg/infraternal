@@ -1,5 +1,5 @@
 /**
- * The Settings switch "Programs can copy to your clipboard" (D373, #440). It sits in Terminal > Hosts, is ON by default,
+ * The Settings switch "Allow programs to copy" (D373, #440). It sits in Terminal > Hosts, is ON by default,
  * and is stored on this device. When it is off, a program's copy in the terminal in use is only offered behind a Copy
  * action and the page writes nothing by itself; turned back on, the next copy lands at once. Runs on the production
  * tracer build at a desktop and a phone viewport.
@@ -16,7 +16,7 @@ const VIEWPORTS = [
 /** Where the screenshots go (outside the checkout). */
 const OUT = tracerEvidencePath("osc52");
 /** The label the owner chose (D373). */
-const LABEL = "Programs can copy to your clipboard";
+const LABEL = "Allow programs to copy";
 /** The bytes a program prints to copy `text`. */
 const copy = (text: string): string => `\u001b]52;c;${Buffer.from(text, "utf8").toString("base64")}\u0007`;
 
