@@ -20,8 +20,38 @@ use infraternal_plugin_secrets::unlock::{
     qr::{QrAnswer, QrRequest, QrReview, QrScan},
 };
 use serde::{Serialize, de::DeserializeOwned};
-use wasm_bindgen::prelude::{JsError, wasm_bindgen};
-use zeroize::Zeroizing;
+use wasm_bindgen::prelude::{JsError, JsValue, wasm_bindgen};
+use zeroize::{Zeroize, Zeroizing};
+
+/// How much of the stack below a call is wiped afterwards; the key operations use
+/// far less.
+const SCRUBBED_STACK_BYTES: usize = 32 * 1024;
+
+/// Runs `operation` and then wipes the stack it used. Moves and library internals
+/// leave copies of keys there, and in a browser the stack is part of the module's
+/// memory, which stays readable.
+fn scrubbed<T>(operation: impl FnOnce() -> T) -> T {
+    let result = deeper(operation);
+    wipe_stack();
+    result
+}
+
+/// Gives `operation` its own frame, so that what it leaves lies below the caller.
+#[inline(never)]
+fn deeper<T>(operation: impl FnOnce() -> T) -> T {
+    operation()
+}
+
+/// Overwrites the stack below the caller's frame.
+#[inline(never)]
+#[allow(
+    clippy::large_stack_arrays,
+    reason = "the array is the stack being wiped"
+)]
+fn wipe_stack() {
+    let mut area = [0u8; SCRUBBED_STACK_BYTES];
+    std::hint::black_box(&mut area).zeroize();
+}
 
 /// What the confirmation shows for a reviewed request.
 #[derive(Serialize)]
@@ -76,9 +106,11 @@ impl Session {
 
     /// Forgets the account key and any open request.
     pub fn lock(&mut self) {
-        self.inner.lock();
-        self.scan = None;
-        self.review = None;
+        scrubbed(|| {
+            self.inner.lock();
+            self.scan = None;
+            self.review = None;
+        });
     }
 
     /// Ends a waiting request, or drops a scanned code.
@@ -103,9 +135,7 @@ impl Session {
             .try_into()
             .map_err(|_| JsError::from(UnlockError::InvalidWrapField("prf")))?;
         let wrap: AccountKeyWrap = message(wrap)?;
-        self.inner
-            .unlock_with_passkey_prf(Some(key), &wrap)
-            .map_err(JsError::from)
+        scrubbed(|| self.inner.unlock_with_passkey_prf(Some(key), &wrap)).map_err(JsError::from)
     }
 
     /// Starts unlocking this device by QR code; returns the message for the
@@ -115,9 +145,7 @@ impl Session {
     /// Fails if already unlocked or the name is malformed.
     #[wasm_bindgen(js_name = startQrUnlock)]
     pub fn start_qr_unlock(&mut self, device_name: &str, now: u32) -> Result<String, JsError> {
-        let start = self
-            .inner
-            .start_qr_unlock(device_name, i64::from(now))
+        let start = scrubbed(|| self.inner.start_qr_unlock(device_name, i64::from(now)))
             .map_err(JsError::from)?;
         text(&start)
     }
@@ -128,9 +156,12 @@ impl Session {
     /// # Errors
     /// Fails if no request is waiting or `origin` is not an HTTPS origin.
     #[wasm_bindgen(js_name = qrUnlockText)]
-    pub fn qr_unlock_text(&self, origin: &str) -> Result<String, JsError> {
-        let code = self.inner.qr_unlock_text(origin).map_err(JsError::from)?;
-        Ok(code.as_str().to_owned())
+    pub fn qr_unlock_text(&self, origin: &str) -> Result<JsValue, JsError> {
+        scrubbed(|| {
+            let code = self.inner.qr_unlock_text(origin).map_err(JsError::from)?;
+            // Made into the page's string straight from the wiped copy.
+            Ok(JsValue::from_str(&code))
+        })
     }
 
     /// Takes the server's record of the waiting request.
@@ -150,9 +181,7 @@ impl Session {
     #[wasm_bindgen(js_name = finishQrUnlock)]
     pub fn finish_qr_unlock(&mut self, answer: &str, now: u32) -> Result<(), JsError> {
         let answer: QrAnswer = message(answer)?;
-        self.inner
-            .finish_qr_unlock(&answer, i64::from(now))
-            .map_err(JsError::from)
+        scrubbed(|| self.inner.finish_qr_unlock(&answer, i64::from(now))).map_err(JsError::from)
     }
 
     /// Reads a scanned code of the app at `origin`; returns the ID of the request
@@ -161,9 +190,11 @@ impl Session {
     /// # Errors
     /// Fails for any text that is not a code of this app.
     #[wasm_bindgen(js_name = scanQr)]
-    pub fn scan_qr(&mut self, code: &str, origin: &str) -> Result<String, JsError> {
+    pub fn scan_qr(&mut self, code: String, origin: &str) -> Result<String, JsError> {
+        // The module's copy of the code, which holds the secret, is wiped.
+        let code = Zeroizing::new(code);
         self.review = None;
-        let scan = QrScan::parse(code, origin).map_err(JsError::from)?;
+        let scan = scrubbed(|| QrScan::parse(&code, origin)).map_err(JsError::from)?;
         let request_id = scan.request_id().to_owned();
         self.scan = Some(scan);
         Ok(request_id)
@@ -182,9 +213,7 @@ impl Session {
             .scan
             .take()
             .ok_or_else(|| JsError::from(UnlockError::InvalidQrCode))?;
-        let review = self
-            .inner
-            .review_qr_unlock(scan, &record, i64::from(now))
+        let review = scrubbed(|| self.inner.review_qr_unlock(scan, &record, i64::from(now)))
             .map_err(JsError::from)?;
         let confirmation = text(&Confirmation {
             device_name: review.device_name(),
@@ -206,9 +235,7 @@ impl Session {
             .review
             .take()
             .ok_or_else(|| JsError::from(UnlockError::InvalidQrCode))?;
-        let approval = self
-            .inner
-            .approve_qr_unlock(review, i64::from(now))
+        let approval = scrubbed(|| self.inner.approve_qr_unlock(review, i64::from(now)))
             .map_err(JsError::from)?;
         text(&approval)
     }

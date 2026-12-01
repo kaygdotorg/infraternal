@@ -24,14 +24,15 @@
 //! Nothing here reads a clock; callers pass the current Unix time.
 
 use super::{
-    AccountDek, KEY_BYTES, P256_PUBLIC_KEY_BYTES, UnlockError, WRAP_CIPHERTEXT_BYTES,
-    WRAP_NONCE_BYTES, decode_fixed_b64, hkdf_derive_32, validate_device_name, validate_id,
+    AccountDek, KEY_BYTES, P256_PUBLIC_KEY_BYTES, SecretBytes, UnlockError, WRAP_CIPHERTEXT_BYTES,
+    WRAP_NONCE_BYTES, decode_fixed_b64, validate_device_name, validate_id,
 };
 use aes_gcm::{
-    Aes256Gcm, Key, Nonce,
+    Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use hkdf::Hkdf;
 use rand::Rng as _;
 use ring::{agreement, rand::SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -50,7 +51,7 @@ pub const QR_USED_RETENTION_SECS: i64 = 120;
 /// Bytes of a request ID.
 const REQUEST_ID_BYTES: usize = 32;
 /// Bytes of the secret carried only in the QR code.
-const QR_SECRET_BYTES: usize = 32;
+const QR_SECRET_BYTES: usize = KEY_BYTES;
 /// Longest accepted web origin: `https://` and a 253-byte host name.
 const MAX_ORIGIN_BYTES: usize = 261;
 /// Longest accepted QR text: an origin, the path and three 43-character values.
@@ -231,7 +232,7 @@ impl Binding<'_> {
 /// Everything about one sealing besides the account key itself.
 struct Seal {
     /// The AES-256-GCM key.
-    key: Zeroizing<[u8; KEY_BYTES]>,
+    key: SecretBytes,
     /// Authenticated context: the derivation context and the request's expiry.
     aad: String,
 }
@@ -254,11 +255,19 @@ impl Seal {
             .chain_update(approver_key)
             .finalize();
         let info = binding.info();
-        let key = Zeroizing::new(hkdf_derive_32(Some(&salt), &input, info.as_bytes())?);
+        let mut key = SecretBytes::zeroed();
+        Hkdf::<Sha256>::new(Some(&salt), &input)
+            .expand(info.as_bytes(), key.as_mut_slice())
+            .map_err(|_| UnlockError::CryptoFailed)?;
         Ok(Self {
             key,
             aad: format!("{info}|{expires_at}"),
         })
+    }
+
+    /// The cipher keyed by [`Self::key`].
+    fn cipher(&self) -> Result<Aes256Gcm, UnlockError> {
+        Aes256Gcm::new_from_slice(self.key.as_slice()).map_err(|_| UnlockError::CryptoFailed)
     }
 
     /// Encrypts the account key.
@@ -267,7 +276,7 @@ impl Seal {
         nonce: [u8; WRAP_NONCE_BYTES],
         account_dek: &AccountDek,
     ) -> Result<Vec<u8>, UnlockError> {
-        Aes256Gcm::new(&Key::<Aes256Gcm>::from(*self.key))
+        self.cipher()?
             .encrypt(
                 &Nonce::from(nonce),
                 Payload {
@@ -285,7 +294,7 @@ impl Seal {
         ciphertext: &[u8],
     ) -> Result<AccountDek, UnlockError> {
         let plaintext = Zeroizing::new(
-            Aes256Gcm::new(&Key::<Aes256Gcm>::from(*self.key))
+            self.cipher()?
                 .decrypt(
                     &Nonce::from(nonce),
                     Payload {
@@ -295,11 +304,7 @@ impl Seal {
                 )
                 .map_err(|_| UnlockError::AuthenticationFailed)?,
         );
-        let bytes: [u8; KEY_BYTES] = plaintext
-            .as_slice()
-            .try_into()
-            .map_err(|_| UnlockError::AuthenticationFailed)?;
-        Ok(AccountDek::from_bytes(bytes))
+        AccountDek::from_slice(&plaintext).ok_or(UnlockError::AuthenticationFailed)
     }
 }
 
@@ -366,7 +371,7 @@ pub struct QrNewDevice {
     /// The one-time private key.
     private_key: agreement::EphemeralPrivateKey,
     /// The secret only the QR code carries.
-    secret: Zeroizing<[u8; QR_SECRET_BYTES]>,
+    secret: SecretBytes,
     /// Local time at which the request ends.
     deadline: i64,
     /// The server's expiry, once its record was accepted.
@@ -401,9 +406,12 @@ impl QrNewDevice {
         validate_device_name(device_name)?;
         let (private_key, public_key) = one_time_key()?;
         let mut request_id = [0u8; REQUEST_ID_BYTES];
-        let mut secret = Zeroizing::new([0u8; QR_SECRET_BYTES]);
+        let mut secret = SecretBytes::zeroed();
         rand::rng().fill_bytes(&mut request_id);
-        rand::rng().fill_bytes(secret.as_mut_slice());
+        // Straight from the operating system: the seeded generator keeps what it
+        // draws, and the state that can draw it again, in memory.
+        ring::rand::SecureRandom::fill(&SystemRandom::new(), secret.as_mut_slice())
+            .map_err(|_| UnlockError::CryptoFailed)?;
         Ok(Self {
             account_id: account_id.to_owned(),
             device_id: device_id.to_owned(),
@@ -544,7 +552,7 @@ pub struct QrScan {
     /// Hash of the new device's public key.
     key_hash: [u8; 32],
     /// The secret only the QR code carries.
-    secret: Zeroizing<[u8; QR_SECRET_BYTES]>,
+    secret: SecretBytes,
 }
 
 impl std::fmt::Debug for QrScan {
@@ -614,13 +622,13 @@ impl QrScan {
 }
 
 /// Decodes the QR secret without leaving copies of it in memory.
-fn decode_secret(value: &str) -> Result<Zeroizing<[u8; QR_SECRET_BYTES]>, UnlockError> {
+fn decode_secret(value: &str) -> Result<SecretBytes, UnlockError> {
     let bytes = Zeroizing::new(B64.decode(value).map_err(|_| UnlockError::InvalidQrCode)?);
     let canonical = Zeroizing::new(B64.encode(bytes.as_slice()));
     if bytes.len() != QR_SECRET_BYTES || canonical.as_str() != value {
         return Err(UnlockError::InvalidQrCode);
     }
-    let mut secret = Zeroizing::new([0u8; QR_SECRET_BYTES]);
+    let mut secret = SecretBytes::zeroed();
     secret.copy_from_slice(&bytes);
     Ok(secret)
 }
@@ -632,7 +640,7 @@ pub struct QrReview {
     /// The new device's public key, matched against the QR code.
     new_device_key: [u8; P256_PUBLIC_KEY_BYTES],
     /// The secret only the QR code carries.
-    secret: Zeroizing<[u8; QR_SECRET_BYTES]>,
+    secret: SecretBytes,
 }
 
 impl std::fmt::Debug for QrReview {

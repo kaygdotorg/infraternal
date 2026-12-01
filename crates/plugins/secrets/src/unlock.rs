@@ -152,38 +152,88 @@ pub enum UnlockError {
     Envelope(#[from] crate::envelope::EnvelopeError),
 }
 
-/// A 32-byte account Data Encryption Key (`DEK`) from `contracts/keywrap.md`.
-///
-/// Zeroized automatically on drop and redacted from `Debug` output.
-#[derive(Clone)]
-pub struct AccountDek([u8; KEY_BYTES]);
+/// Thirty-two secret bytes in one place on the heap, wiped when dropped. Moving
+/// it moves a pointer, so no copy of the bytes is left behind, and it is filled
+/// in place. This matters in a browser, where freed memory and the stack stay
+/// readable in the module's memory.
+pub(crate) struct SecretBytes(Box<[u8; KEY_BYTES]>);
 
-impl Drop for AccountDek {
+impl SecretBytes {
+    /// Thirty-two zero bytes, to be filled in place.
+    pub(crate) fn zeroed() -> Self {
+        Self(Box::new([0u8; KEY_BYTES]))
+    }
+}
+
+impl Clone for SecretBytes {
+    fn clone(&self) -> Self {
+        let mut copy = Self::zeroed();
+        copy.copy_from_slice(self.as_slice());
+        copy
+    }
+}
+
+impl std::ops::Deref for SecretBytes {
+    type Target = [u8; KEY_BYTES];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SecretBytes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for SecretBytes {
     fn drop(&mut self) {
         self.0.zeroize();
     }
 }
 
+/// A 32-byte account Data Encryption Key (`DEK`) from `contracts/keywrap.md`.
+///
+/// Held in one wiped place and redacted from `Debug` output.
+#[derive(Clone)]
+pub struct AccountDek(SecretBytes);
+
 impl ZeroizeOnDrop for AccountDek {}
 
 impl AccountDek {
-    /// Wraps raw 32-byte account DEK material.
+    /// Takes raw 32-byte account DEK material. The argument is wiped; the caller
+    /// wipes any copy of its own.
     #[must_use]
-    pub const fn from_bytes(bytes: [u8; KEY_BYTES]) -> Self {
-        Self(bytes)
+    pub fn from_bytes(mut bytes: [u8; KEY_BYTES]) -> Self {
+        let mut key = SecretBytes::zeroed();
+        key.copy_from_slice(&bytes);
+        bytes.zeroize();
+        Self(key)
+    }
+
+    /// Copies decrypted key material straight into its wiped place; `None` unless
+    /// it is 32 bytes.
+    pub(crate) fn from_slice(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != KEY_BYTES {
+            return None;
+        }
+        let mut key = SecretBytes::zeroed();
+        key.copy_from_slice(bytes);
+        Some(Self(key))
     }
 
     /// Generates a fresh random 32-byte account DEK.
     #[must_use]
     pub fn generate() -> Self {
-        let mut bytes = [0u8; KEY_BYTES];
-        rand::rng().fill_bytes(&mut bytes);
-        Self(bytes)
+        let mut key = SecretBytes::zeroed();
+        rand::rng().fill_bytes(key.as_mut_slice());
+        Self(key)
     }
 
     /// Borrows the raw 32-byte DEK for local cryptographic operations.
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; KEY_BYTES] {
+    pub fn as_bytes(&self) -> &[u8; KEY_BYTES] {
         &self.0
     }
 }
@@ -266,9 +316,7 @@ pub fn wrap_account_dek(
     rand::rng().fill_bytes(&mut nonce_bytes);
 
     let info = format!("infraternal/keywrap/v1|{user_id}|{}", kind.as_str());
-    let mut wrapping_key = hkdf_derive_32(Some(&salt), ikm, info.as_bytes())?;
-    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(wrapping_key));
-    wrapping_key.zeroize();
+    let cipher = derived_cipher(&salt, ikm, info.as_bytes())?;
 
     let ciphertext = cipher
         .encrypt(
@@ -304,9 +352,7 @@ pub fn unwrap_account_dek(
     let ciphertext: [u8; WRAP_CIPHERTEXT_BYTES] = decode_fixed_b64(&wrap.ciphertext, "ciphertext")?;
 
     let info = format!("infraternal/keywrap/v1|{user_id}|{}", kind.as_str());
-    let mut wrapping_key = hkdf_derive_32(Some(&salt), ikm, info.as_bytes())?;
-    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(wrapping_key));
-    wrapping_key.zeroize();
+    let cipher = derived_cipher(&salt, ikm, info.as_bytes())?;
 
     let plaintext = Zeroizing::new(
         cipher
@@ -319,11 +365,7 @@ pub fn unwrap_account_dek(
             )
             .map_err(|_| UnlockError::AuthenticationFailed)?,
     );
-    let dek_bytes: [u8; KEY_BYTES] = plaintext
-        .as_slice()
-        .try_into()
-        .map_err(|_| UnlockError::AuthenticationFailed)?;
-    Ok(AccountDek::from_bytes(dek_bytes))
+    AccountDek::from_slice(&plaintext).ok_or(UnlockError::AuthenticationFailed)
 }
 
 /// Encrypted personal [`VaultKey`] wrapped under the account's [`AccountDek`].
@@ -371,9 +413,7 @@ pub fn wrap_vault_key(
         vault_id.as_str()
     );
     let aad = format!("{info}|{binding}");
-    let mut wrapping_key = hkdf_derive_32(Some(&salt), account_dek.as_bytes(), info.as_bytes())?;
-    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(wrapping_key));
-    wrapping_key.zeroize();
+    let cipher = derived_cipher(&salt, account_dek.as_bytes(), info.as_bytes())?;
 
     let ciphertext = cipher
         .encrypt(
@@ -433,9 +473,7 @@ pub fn unwrap_vault_key(
         expected_vault_id.as_str()
     );
     let aad = format!("{info}|{}", wrap.account_key_binding);
-    let mut wrapping_key = hkdf_derive_32(Some(&salt), account_dek.as_bytes(), info.as_bytes())?;
-    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(wrapping_key));
-    wrapping_key.zeroize();
+    let cipher = derived_cipher(&salt, account_dek.as_bytes(), info.as_bytes())?;
 
     let plaintext = Zeroizing::new(
         cipher
@@ -912,11 +950,7 @@ impl PendingUnlockClient {
                 )
                 .map_err(|_| UnlockError::AuthenticationFailed)?,
         );
-        let dek_bytes: [u8; KEY_BYTES] = plaintext
-            .as_slice()
-            .try_into()
-            .map_err(|_| UnlockError::AuthenticationFailed)?;
-        Ok(AccountDek::from_bytes(dek_bytes))
+        AccountDek::from_slice(&plaintext).ok_or(UnlockError::AuthenticationFailed)
     }
 }
 
@@ -1204,9 +1238,7 @@ pub fn seal_account_dek_to_device(
     rand::rng().fill_bytes(&mut nonce_bytes);
 
     let info = format!("infraternal/secrets/device-seal/v1|{user_id}|{device_id}");
-    let mut wrapping_key = hkdf_derive_32(Some(&salt), device_key.as_bytes(), info.as_bytes())?;
-    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(wrapping_key));
-    wrapping_key.zeroize();
+    let cipher = derived_cipher(&salt, device_key.as_bytes(), info.as_bytes())?;
 
     let ciphertext = cipher
         .encrypt(
@@ -1254,9 +1286,7 @@ pub fn unseal_account_dek_from_device(
 
     let info =
         format!("infraternal/secrets/device-seal/v1|{expected_user_id}|{expected_device_id}");
-    let mut wrapping_key = hkdf_derive_32(Some(&salt), device_key.as_bytes(), info.as_bytes())?;
-    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(wrapping_key));
-    wrapping_key.zeroize();
+    let cipher = derived_cipher(&salt, device_key.as_bytes(), info.as_bytes())?;
 
     let plaintext = Zeroizing::new(
         cipher
@@ -1269,11 +1299,7 @@ pub fn unseal_account_dek_from_device(
             )
             .map_err(|_| UnlockError::AuthenticationFailed)?,
     );
-    let dek_bytes: [u8; KEY_BYTES] = plaintext
-        .as_slice()
-        .try_into()
-        .map_err(|_| UnlockError::AuthenticationFailed)?;
-    Ok(AccountDek::from_bytes(dek_bytes))
+    AccountDek::from_slice(&plaintext).ok_or(UnlockError::AuthenticationFailed)
 }
 
 /// Client-side vault unlock session enforcing that locked clients cannot open vaults.
@@ -1722,6 +1748,16 @@ impl VaultUnlockSession {
             verify_and_open_vault_envelope(envelope, vault_id, min_generation, &vault_key)?;
         Ok((vault_key, plaintext))
     }
+}
+
+/// An AES-256-GCM cipher keyed by HKDF-SHA256 over `ikm`. The key is derived
+/// into one wiped place and never returned by value.
+fn derived_cipher(salt: &[u8], ikm: &[u8], info: &[u8]) -> Result<Aes256Gcm, UnlockError> {
+    let mut key = Zeroizing::new([0u8; KEY_BYTES]);
+    Hkdf::<Sha256>::new(Some(salt), ikm)
+        .expand(info, key.as_mut_slice())
+        .map_err(|_| UnlockError::CryptoFailed)?;
+    Aes256Gcm::new_from_slice(key.as_slice()).map_err(|_| UnlockError::CryptoFailed)
 }
 
 /// Derives a 32-byte key using HKDF-SHA256.
