@@ -85,7 +85,7 @@ impl Removal {
         host: Uuid,
         now: i64,
     ) -> Result<Value, crate::auth::Error> {
-        let user = self.auth.bootstrap_owner(token, now).await?;
+        let user = self.auth.bootstrap_person(token, now).await?;
         // Both Remove and Forget renew the same owner session. A host
         // awaiting cleanup still qualifies, matching the finish check below.
         let owned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND owner_id=? AND revoked_at IS NULL)")
@@ -155,7 +155,7 @@ impl Removal {
         }
         // Recheck registration, host and owner authority in the write. Clear any older
         // per-action grant: renewing `fresh` must never make that grant usable again.
-        let changed = sqlx::query("UPDATE sessions SET fresh=MAX(?,unixepoch()),tap_action=NULL,tap_spent=1 WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>MAX(?,unixepoch()) AND ?>MAX(?,unixepoch()) AND EXISTS(SELECT 1 FROM users WHERE id=sessions.user_id AND owner=1) AND EXISTS(SELECT 1 FROM passkeys WHERE user_id=sessions.user_id AND id=?) AND EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND owner_id=sessions.user_id AND revoked_at IS NULL)")
+        let changed = sqlx::query("UPDATE sessions SET fresh=MAX(?,unixepoch()),tap_action=NULL,tap_spent=1 WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>MAX(?,unixepoch()) AND ?>MAX(?,unixepoch()) AND EXISTS(SELECT 1 FROM users WHERE id=sessions.user_id AND removed_at IS NULL) AND EXISTS(SELECT 1 FROM passkeys WHERE user_id=sessions.user_id AND id=?) AND EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND owner_id=sessions.user_id AND revoked_at IS NULL)")
             .bind(live_now).bind(hash).bind(&entry.user).bind(live_now)
             .bind(entry.expires.min(verified.expires()))
             .bind(live_now)
@@ -175,7 +175,7 @@ impl Removal {
         let (address, hostname, os): (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
             "SELECT b.address,h.hostname,COALESCE(b.os,h.reported_os,h.device_os) FROM remote_hosts h
              JOIN users u ON u.id=h.owner_id LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id
-             WHERE h.id=? AND h.owner_id=? AND h.revoked_at IS NULL AND u.owner=1",
+             WHERE h.id=? AND h.owner_id=? AND h.revoked_at IS NULL AND u.removed_at IS NULL",
         )
         .bind(host.as_bytes().as_slice()).bind(person).fetch_optional(&self.pool).await?
         .ok_or(crate::auth::Error::Denied)?;
@@ -465,7 +465,7 @@ impl Removal {
              JOIN remote_login_cleanup q ON q.host_id=h.id
              LEFT JOIN remote_host_removals r ON r.host_id=h.id
              LEFT JOIN remote_host_bootstrap b ON b.host_id=h.id
-             WHERE h.id=? AND h.owner_id=? AND u.owner=1 AND h.revoked_at IS NULL AND q.confirmed=0
+             WHERE h.id=? AND h.owner_id=? AND u.removed_at IS NULL AND h.revoked_at IS NULL AND q.confirmed=0
              AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.host_id=h.id)",
         )
         .bind(host.as_bytes().as_slice())
@@ -670,7 +670,7 @@ impl Removal {
                 // Owner, host and session are rechecked under the writer lock, and the admin
                 // window by both clocks (`fresh_session_tx`), so a logout, role loss or the
                 // window closing after the dry run refuses the removal.
-                let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id JOIN remote_hosts h ON h.owner_id=u.id WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.owner=1 AND h.id=? AND h.revoked_at IS NULL)")
+                let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id JOIN remote_hosts h ON h.owner_id=u.id WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL AND h.id=? AND h.revoked_at IS NULL)")
                     .bind(&entry.hash).bind(&entry.user).bind(live).bind(entry.host.as_bytes().as_slice()).fetch_one(&mut *tx).await?;
                 if !allowed || entry.expires <= live {
                     return Err(crate::auth::Error::Denied);
@@ -700,7 +700,7 @@ impl Removal {
                     tx.commit().await?;
                     return Err(crate::auth::Error::Denied);
                 }
-                let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN remote_hosts h ON h.owner_id=u.id WHERE u.id=? AND u.owner=1 AND h.id=? AND h.revoked_at IS NULL)")
+                let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN remote_hosts h ON h.owner_id=u.id WHERE u.id=? AND u.removed_at IS NULL AND h.id=? AND h.revoked_at IS NULL)")
                     .bind(&entry.user).bind(entry.host.as_bytes().as_slice()).fetch_one(&mut *tx).await?;
                 if !allowed || entry.expires <= live {
                     return Err(crate::auth::Error::Denied);

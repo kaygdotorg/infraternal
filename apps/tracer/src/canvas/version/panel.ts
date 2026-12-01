@@ -6,7 +6,7 @@
  *   infraternal 5a0ec9e                                                     ×     the heading says the version, once
  *   Updates                                  ! 2 updates available — proceed?     one row: lag shows by itself
  *   Community edition                                                              the licence section is titled by the edition
- *   Every feature, unlimited hosts, one person
+ *   Every feature, unlimited hosts, up to 6 people
  *
  * What a press does (owner, 2026-11-01: the default action is contextual; copy only when there is none):
  * - the Updates value is the row's action (updates.ts): it checks every host together, then asks "proceed?", then updates;
@@ -16,7 +16,7 @@
  *
  * No word is said twice: the heading is the version (no "Version" row), the section title is the edition (no "Edition" row),
  * and a value never repeats its key. A licence that needs a word gets one sentence under the list, and only then. No prices.
- * Community is free, one person, every feature, unlimited hosts (D32).
+ * Community is free, up to 6 people, every feature, unlimited hosts (D32).
  *
  * Not here yet: entering a licence key and the release notes. Both need a backend the product does not have (the key is
  * checked offline against the signing key's public half, D31; release notes need a place to read them); the source decides,
@@ -30,7 +30,7 @@ import { watchScrollFade } from "../../../../../packages/ui/src/scroll-fade";
 import { el } from "../dom";
 import type { VersionSource } from "./source";
 import type { FleetController } from "./updates";
-import { endLine, licenceLabel, licenceNote, panelTitle, peopleLine, seatsNearlyFull, effectiveTier, updatesLine } from "./words";
+import { endLine, licenceLabel, licenceNote, panelTitle, effectiveTier, updatesLine } from "./words";
 
 /** Where the panel goes and what it reads: the sidebar and the footer it sits above, the pill that toggles it, the version source and the update controller. */
 export interface VersionPanelEnv {
@@ -94,11 +94,9 @@ export function createVersionPanel(env: VersionPanelEnv): VersionPanel {
       if (licence.endedTier) {
         const end = endLine(licence);
         add({ key: end.key, value: end.value, wide: true, mark: "off" });
-      } else add({ key: "Includes", value: "Every feature, unlimited hosts, one person", wide: true });
+      } else add({ key: "Includes", value: "Every feature, unlimited hosts, up to 6 people", wide: true });
     } else {
-      if (licence.people) {
-        add({ key: "People", value: peopleLine(licence.people), ...(seatsNearlyFull(licence.people) ? { mark: "warn" as const } : {}), meter: (licence.people.used / licence.people.max) * 100 });
-      }
+      add({ key: "People", value: "Unlimited" });
       const end = endLine(licence);
       add({ key: end.key, value: end.value, ...(licence.days !== undefined && licence.days <= 14 ? { mark: "warn" as const } : {}) });
     }

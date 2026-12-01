@@ -1,4 +1,6 @@
 //! Same-origin HTTP adapter. Cookies are capabilities; mutation requests require the pinned Origin.
+#[cfg(feature = "remote")]
+use super::people_command::PeopleCommands;
 use super::{Auth, Error, Wrap, device_approval::ApprovalTarget};
 use axum::{
     Json, Router,
@@ -27,15 +29,11 @@ mod logout_tests;
 
 /// Mount the POST-only `/auth/{action}` API. TLS terminates at the configured public origin.
 pub fn router(auth: Auth) -> Router {
-    router_with_state(HttpState {
-        auth,
-        #[cfg(feature = "remote")]
-        invitation_issuer: None,
-    })
+    router_with_state(HttpState::standalone(auth))
 }
 
-#[cfg(feature = "remote")]
-/// Mount auth with the runtime's existing issuer for approved machine enrollment.
+#[cfg(all(feature = "remote", test))]
+/// Mount approved machine enrollment in isolated HTTP fixtures.
 pub(crate) fn router_with_invitation_issuer(
     auth: Auth,
     invitation_issuer: Option<crate::remote_http::InvitationIssuer>,
@@ -43,14 +41,55 @@ pub(crate) fn router_with_invitation_issuer(
     router_with_state(HttpState {
         auth,
         invitation_issuer,
+        people_removal: None,
+        people_commands: PeopleCommands::default(),
     })
 }
 
+#[cfg(feature = "remote")]
+/// Mount the full server's machine enrollment and account removal services.
+pub(crate) fn runtime_router(
+    auth: Auth,
+    invitation_issuer: Option<crate::remote_http::InvitationIssuer>,
+    store: crate::enrollment::EnrollmentStore,
+    agent: crate::embedded::EmbeddedAgent,
+    hosts: crate::remote_runtime::RemoteHosts,
+) -> Router {
+    router_with_state(HttpState {
+        auth,
+        invitation_issuer,
+        people_removal: Some(super::people_removal::PeopleRemoval::new(
+            store, agent, hosts,
+        )),
+        people_commands: PeopleCommands::default(),
+    })
+}
+
+/// Auth capabilities shared by HTTP requests.
 #[derive(Clone)]
 struct HttpState {
     auth: Auth,
     #[cfg(feature = "remote")]
     invitation_issuer: Option<crate::remote_http::InvitationIssuer>,
+    #[cfg(feature = "remote")]
+    people_removal: Option<super::people_removal::PeopleRemoval>,
+    #[cfg(feature = "remote")]
+    people_commands: PeopleCommands,
+}
+
+impl HttpState {
+    /// Start auth without the full server's machine and account removal services.
+    fn standalone(auth: Auth) -> Self {
+        Self {
+            auth,
+            #[cfg(feature = "remote")]
+            invitation_issuer: None,
+            #[cfg(feature = "remote")]
+            people_removal: None,
+            #[cfg(feature = "remote")]
+            people_commands: PeopleCommands::default(),
+        }
+    }
 }
 
 fn router_with_state(state: HttpState) -> Router {
@@ -119,10 +158,43 @@ struct RecoveryRotation {
     recovery_wrap: Wrap,
     recovery_verifier: String,
 }
+/// A request bearing one opaque capability.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Token {
     token: String,
+}
+
+/// Reserve one place. Missing role means Member.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeopleInvite {
+    username: String,
+    #[serde(default)]
+    role: super::people::Role,
+}
+
+/// The invite fixes the username and role. Only the display name can change during signup.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeopleRegistration {
+    token: String,
+    display_name: Option<String>,
+}
+
+/// Identify a roster item by its stable account or reservation ID.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeopleId {
+    id: String,
+}
+
+/// Set the new role for the selected person.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeopleRole {
+    id: String,
+    role: super::people::Role,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -341,17 +413,28 @@ async fn dispatch(
     let source = source.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |Extension(address)| {
         address.0
     });
-    let result = execute(
-        &state.auth,
-        #[cfg(feature = "remote")]
-        state.invitation_issuer.as_ref(),
-        &action,
-        &headers,
-        source,
-        session.is_some(),
-        value,
-    )
-    .await;
+    let result = execute(&state, &action, &headers, source, session.is_some(), value).await;
+    if result.is_err()
+        && matches!(
+            action.as_str(),
+            "people-invite"
+                | "people-invite-rotate"
+                | "people-invite-cancel"
+                | "people-role"
+                | "people-remove"
+                | "people-command-start"
+                | "people-command-review"
+                | "people-command-approve"
+                | "registration-finish"
+        )
+    {
+        // Only these fixed action names are logged. Request data stays private.
+        tracing::info!(
+            auth_action = action.as_str(),
+            outcome = "refused",
+            "Account action refused"
+        );
+    }
     let response = match result {
         Ok(response) => response,
         Err(Error::Throttled) => (
@@ -378,9 +461,47 @@ async fn dispatch(
             Json(json!({"error":"invalid request"})),
         )
             .into_response(),
-        Err(Error::Conflict) => (
+        Err(Error::PeopleUsernameInvalid) => (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error":"username is invalid or reserved","code":"people_username_invalid"}),
+            ),
+        )
+            .into_response(),
+        Err(Error::PeoplePersonNotFound) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"person not found","code":"people_person_not_found"})),
+        )
+            .into_response(),
+        Err(Error::PeopleInviteNotFound) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invite not found","code":"people_invite_not_found"})),
+        )
+            .into_response(),
+        Err(Error::PeopleOwnerProtected) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"cannot change the owner","code":"people_owner_protected"})),
+        )
+            .into_response(),
+        Err(Error::Conflict) => {
+            let mut body = json!({"error":"username already exists"});
+            if matches!(action.as_str(), "people-invite" | "people-command-approve") {
+                body["code"] = json!("people_username_taken");
+            }
+            (StatusCode::CONFLICT, Json(body)).into_response()
+        }
+        Err(Error::PeopleLastCaAdmin) => (
             StatusCode::CONFLICT,
-            Json(json!({"error":"username already exists"})),
+            Json(json!({"error":"last administrator who can unlock the server","code":"people_last_ca_admin"})),
+        ).into_response(),
+        Err(Error::PeopleFull) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"all six places are taken","code":"people_full"})),
+        )
+            .into_response(),
+        Err(Error::InviteSignedIn) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"sign out before accepting the invite","code":"invite_signed_in"})),
         )
             .into_response(),
         Err(Error::RemoteUnavailable) => (
@@ -417,14 +538,16 @@ pub(super) fn current_time(auth: &Auth) -> super::Result<i64> {
 
 /// Keep typed action dispatch together so capability and response rules can be reviewed in one place.
 async fn execute(
-    auth: &Auth,
-    #[cfg(feature = "remote")] invitation_issuer: Option<&crate::remote_http::InvitationIssuer>,
+    state: &HttpState,
     action: &str,
     headers: &HeaderMap,
     source: IpAddr,
     session_admitted: bool,
     value: Value,
 ) -> super::Result<Response> {
+    let auth = &state.auth;
+    #[cfg(feature = "remote")]
+    let invitation_issuer = state.invitation_issuer.as_ref();
     let now = current_time(auth)?;
     ingress(auth, action, headers, source, now, session_admitted).await?;
     if action == "setup-check" {
@@ -435,9 +558,112 @@ async fn execute(
     let payload = match action {
         "status" => public_status(auth, value).await?,
         "setup-start" => setup_start(auth, value, now).await?,
+        "people-list" => {
+            let _: Empty = body(value)?;
+            let token = cookie(headers)?;
+            let roster = auth.people_list(token, now).await?;
+            #[cfg(feature = "remote")]
+            if state.people_removal.is_some() {
+                let mut roster = roster;
+                roster["can_remove"] = json!(true);
+                return Ok(Json(roster).into_response());
+            }
+            roster
+        }
+        #[cfg(feature = "remote")]
+        "people-remove" => {
+            let b: PeopleId = body(value)?;
+            let removal = state
+                .people_removal
+                .as_ref()
+                .ok_or(Error::RemoteUnavailable)?;
+            removal.remove(auth, cookie(headers)?, b.id, now).await?
+        }
+        #[cfg(feature = "remote")]
+        "people-command-start" => {
+            state
+                .people_removal
+                .as_ref()
+                .ok_or(Error::RemoteUnavailable)?;
+            let key = people_command_bearer(headers)?;
+            state
+                .people_commands
+                .start(auth, key, body(value)?, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "people-command-result" => {
+            let key = people_command_bearer(headers)?;
+            let b: Token = body(value)?;
+            state
+                .people_commands
+                .result(auth, key, &b.token, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "people-command-review" => {
+            let b: Token = body(value)?;
+            state
+                .people_commands
+                .review(auth, cookie(headers)?, &b.token, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "people-command-approve" => {
+            let b: Token = body(value)?;
+            let removal = state
+                .people_removal
+                .as_ref()
+                .ok_or(Error::RemoteUnavailable)?;
+            state
+                .people_commands
+                .approve(auth, removal, cookie(headers)?, &b.token, now)
+                .await?;
+            json!({"ok":true})
+        }
+        "people-invite" => {
+            let b: PeopleInvite = body(value)?;
+            serde_json::to_value(
+                auth.create_people_invite(cookie(headers)?, &b.username, b.role, now)
+                    .await?,
+            )?
+        }
+        "people-invite-rotate" => {
+            let b: PeopleId = body(value)?;
+            serde_json::to_value(
+                auth.rotate_people_invite(cookie(headers)?, b.id, now)
+                    .await?,
+            )?
+        }
+        "people-invite-cancel" => {
+            let b: PeopleId = body(value)?;
+            auth.cancel_people_invite(cookie(headers)?, b.id, now)
+                .await?;
+            json!({"ok":true})
+        }
+        "people-role" => {
+            let b: PeopleRole = body(value)?;
+            auth.set_person_role(cookie(headers)?, b.id, b.role, now)
+                .await?;
+            json!({"ok":true})
+        }
+        "people-invite-preview" => {
+            require_signed_out(auth, headers, now).await?;
+            let b: Token = body(value)?;
+            serde_json::to_value(auth.people_invite_preview(&b.token, now).await?)?
+        }
+        "people-invite-start" => {
+            require_signed_out(auth, headers, now).await?;
+            let b: PeopleRegistration = body(value)?;
+            auth.people_invite_start(&b.token, b.display_name.as_deref(), now)
+                .await?
+        }
         "registration-finish" => {
             let b: Register = body(value)?;
             auth.require_ceremony_binding(&b.ceremony, headers).await?;
+            if auth.invite_ceremony(&b.ceremony).await {
+                require_signed_out(auth, headers, now).await?;
+            }
             let token = auth
                 .registration_finish_clock(
                     &b.ceremony,
@@ -661,7 +887,7 @@ async fn ceremony_response(
 ) -> super::Result<Response> {
     let binding = if matches!(
         action,
-        "setup-start" | "login-start" | "add-start" | "recovery-ready"
+        "setup-start" | "people-invite-start" | "login-start" | "add-start" | "recovery-ready"
     ) {
         Some(
             auth.bind_ceremony(payload["ceremony"].as_str().ok_or(Error::Invalid)?, headers)
@@ -675,6 +901,25 @@ async fn ceremony_response(
         response.headers_mut().insert(header::SET_COOKIE, binding);
     }
     Ok(response)
+}
+
+/// Treat a valid pending sign-in as signed in too, even before the tab unwraps its key.
+async fn require_signed_out(auth: &Auth, headers: &HeaderMap, now: i64) -> super::Result<()> {
+    if let Ok(token) = cookie(headers)
+        && auth.cookie_state(token, now).await?.is_some()
+    {
+        return Err(Error::InviteSignedIn);
+    }
+    Ok(())
+}
+
+/// CLI request and receipt endpoints accept bearer authority alone.
+#[cfg(feature = "remote")]
+fn people_command_bearer(headers: &HeaderMap) -> super::Result<&str> {
+    if headers.contains_key(header::COOKIE) {
+        return Err(Error::Denied);
+    }
+    crate::api_actions::bearer_token(headers).ok_or(Error::Denied)
 }
 
 /// The identified path is an authenticated fresh tap, never a public directory.
@@ -826,8 +1071,10 @@ async fn ingress(
     session_admitted: bool,
 ) -> super::Result<()> {
     // CLI approval polling uses its own bearer capability, never a browser cookie.
-    if !matches!(action, "device-start" | "device-redeem")
-        && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
+    if !matches!(
+        action,
+        "device-start" | "device-redeem" | "people-command-start" | "people-command-result"
+    ) && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
     {
         return Err(Error::Denied);
     }

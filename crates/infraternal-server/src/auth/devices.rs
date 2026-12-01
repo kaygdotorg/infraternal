@@ -11,7 +11,7 @@
 //! holds because it counts database rows.
 use super::{
     Auth, B64, Engine, Error, Result, Row, Value,
-    device_approval::{ApprovalTarget, Approved, can_approve_devices, record_approval},
+    device_approval::{ApprovalTarget, Approved, can_approve_devices, join_mode, record_approval},
     hash, json, random, require_live_session_tx,
 };
 use base64::engine::general_purpose::STANDARD_NO_PAD as FingerprintB64;
@@ -383,6 +383,8 @@ impl Auth {
                         | "status:read"
                         | "terminal:connect"
                         | "actions:dry-run"
+                        | "people:read"
+                        | "people:write"
                 )
             })
         {
@@ -522,11 +524,15 @@ impl Auth {
         .await?
         .ok_or(Error::Denied)?;
         let kind: String = row.get("kind");
-        if !target.admits(
-            &kind,
-            row.get::<Option<String>, _>("request_json").as_deref(),
-        ) || (kind == "join_machine"
-            && !can_approve_devices(&self.pool, &session.user_id).await?)
+        let request_json: Option<String> = row.get("request_json");
+        if !target.admits(&kind, request_json.as_deref())
+            || (kind == "join_machine"
+                && !can_approve_devices(
+                    &self.pool,
+                    &session.user_id,
+                    join_mode(request_json.as_deref()).as_deref(),
+                )
+                .await?)
         {
             return Err(Error::Denied);
         }
@@ -678,8 +684,8 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
-        sqlx::query_scalar::<_, String>(
-            "SELECT kind FROM approvals WHERE code_hash=? AND expires>? AND user_id IS NULL \
+        let mode: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(request_json,'$.mode') FROM approvals WHERE code_hash=? AND expires>? AND user_id IS NULL \
              AND kind=? AND (kind='sign_in' OR inspect_attempts>0)",
         )
         .bind(code_hash)
@@ -688,7 +694,7 @@ impl Auth {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::Denied)?;
-        if kind == "join_machine" && !can_approve_devices(&mut *tx, user).await? {
+        if kind == "join_machine" && !can_approve_devices(&mut *tx, user, mode.as_deref()).await? {
             return Err(Error::Denied);
         }
         // `user_id IS NULL` makes a link single use: a second approval finds no row.
@@ -759,7 +765,13 @@ impl Auth {
         let kind: String = row.get("kind");
         let request_json: Option<String> = row.get("request_json");
         if !target.admits(&kind, request_json.as_deref())
-            || (kind == "join_machine" && !can_approve_devices(&mut *tx, &session.user_id).await?)
+            || (kind == "join_machine"
+                && !can_approve_devices(
+                    &mut *tx,
+                    &session.user_id,
+                    join_mode(request_json.as_deref()).as_deref(),
+                )
+                .await?)
         {
             return Err(Error::Denied);
         }

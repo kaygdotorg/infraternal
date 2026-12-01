@@ -176,7 +176,7 @@ impl ConfirmationAuthority for LiveConfirmation {
             })?;
             if self
                 .auth
-                .bootstrap_owner(token, time)
+                .bootstrap_person(token, time)
                 .await
                 .is_ok_and(|owner| owner == self.owner)
             {
@@ -346,7 +346,7 @@ async fn authenticate_headers<'a>(
     let Ok(now) = now() else {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     };
-    let Ok(owner) = api.auth.bootstrap_owner(token, now).await else {
+    let Ok(owner) = api.auth.bootstrap_person(token, now).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
     Ok((owner, token))
@@ -394,12 +394,13 @@ async fn send(socket: &mut WebSocket, text: String) -> Result<(), ()> {
     .map_err(|_| ())
 }
 
+/// Recheck that the connection still represents its original provisioning account.
 async fn authorized(api: &Api, token: &str, owner: &str) -> bool {
     let Ok(now) = now() else {
         return false;
     };
     api.auth
-        .bootstrap_owner(token, now)
+        .bootstrap_person(token, now)
         .await
         .is_ok_and(|id| id == owner)
 }

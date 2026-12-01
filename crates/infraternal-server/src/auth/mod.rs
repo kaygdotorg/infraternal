@@ -21,6 +21,16 @@ pub(crate) use devices::ApprovedMachineJoin;
 #[cfg(all(feature = "remote", any(test, feature = "parser-checks")))]
 pub(crate) use devices::check_join_machine_sample;
 mod http;
+/// Community invitations and administrator actions.
+mod people;
+/// Retires CA authority when People changes an administrator's role.
+mod people_ca;
+/// Passkey approval and receipt delivery for CLI People requests.
+#[cfg(feature = "remote")]
+mod people_command;
+/// Account retirement and durable host login cleanup.
+#[cfg(feature = "remote")]
+mod people_removal;
 pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
 mod recovery;
 mod recovery_rotation;
@@ -64,8 +74,10 @@ use uuid::Uuid;
 use webauthn_rs::prelude::*;
 
 pub use http::router;
-#[cfg(feature = "remote")]
+#[cfg(all(feature = "remote", test))]
 pub(crate) use http::router_with_invitation_issuer;
+#[cfg(feature = "remote")]
+pub(crate) use http::runtime_router;
 const DAY: i64 = 86_400;
 const SESSION: i64 = 30 * DAY;
 const CEREMONY: i64 = 300;
@@ -115,6 +127,27 @@ pub enum Error {
     Invalid,
     #[error("username already exists")]
     Conflict,
+    /// The inviter chose a malformed or reserved username.
+    #[error("username is invalid or reserved")]
+    PeopleUsernameInvalid,
+    /// No live account has the requested username.
+    #[error("person not found")]
+    PeoplePersonNotFound,
+    /// No open invite holds the requested username.
+    #[error("invite not found")]
+    PeopleInviteNotFound,
+    /// Ownership is permanent and cannot be changed through People.
+    #[error("cannot change the owner")]
+    PeopleOwnerProtected,
+    /// A completed CA copy must remain available after a People role change.
+    #[error("last administrator who can unlock the server")]
+    PeopleLastCaAdmin,
+    /// Six accounts and live invite reservations fill the Community server.
+    #[error("all six places are taken")]
+    PeopleFull,
+    /// A browser must sign out before it can join as a different person.
+    #[error("sign out before accepting the invite")]
+    InviteSignedIn,
     #[error("owner setup is no longer available")]
     SetupClosed,
     #[error("storage unavailable")]
@@ -159,8 +192,10 @@ struct Registration {
     /// Start order (see [`Pending::started`]); eviction drops the lowest.
     order: u64,
 }
+/// The capability and purpose bound to one registration ceremony.
 enum Authority {
     Setup(String),
+    Invite(String),
     Add(String),
     Recovery(String),
 }
@@ -221,6 +256,10 @@ pub struct Auth {
     recovery_changes: Arc<account_events::AccountEvents>,
     recovery_clock: Arc<recovery::Clock>,
     revocations: Arc<account_events::AccountEvents>,
+    /// The CA router owns the authority. Auth clones must not keep that router alive.
+    #[cfg(feature = "remote")]
+    pub(crate) ca_administration:
+        Arc<std::sync::OnceLock<std::sync::Weak<crate::ca_administration::CaAdministration>>>,
     setup_consumed: Arc<watch::Sender<()>>,
     #[cfg(test)]
     recovery_pause: Arc<Mutex<Option<Arc<RecoveryPause>>>>,
@@ -323,6 +362,8 @@ impl Auth {
             recovery_changes: Arc::default(),
             recovery_clock,
             revocations: Arc::default(),
+            #[cfg(feature = "remote")]
+            ca_administration: Arc::default(),
             setup_consumed: Arc::new(setup_consumed),
             #[cfg(test)]
             recovery_pause: Arc::default(),

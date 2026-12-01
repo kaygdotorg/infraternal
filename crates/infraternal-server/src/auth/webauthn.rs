@@ -108,6 +108,7 @@ impl Auth {
     }
 
     // HTTP supplies live authority time; library callers keep deterministic clocks.
+    /// Commit enrollment using a live clock at the transaction boundary.
     pub(super) async fn registration_finish_clock(
         &self,
         id: &str,
@@ -136,11 +137,7 @@ impl Auth {
             recovery_wrap.as_ref(),
         )?;
         let version = registration.install_verifier(verifier).await?;
-        let mut tx = self.pool.begin().await?;
-        // A write first obtains SQLite's writer lock before any security-sensitive read.
-        sqlx::query("UPDATE setup SET expires=expires WHERE singleton=1")
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // Hashing and writer contention can outlive any admission timestamp. Sample
         // again under the writer lock; SQLite also checks the consuming statement.
         let now: i64 = sqlx::query_scalar("SELECT MAX(?,unixepoch())")
@@ -172,16 +169,20 @@ impl Auth {
                 if username_exists {
                     return Err(Error::Conflict);
                 }
-                sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name,recovery_version,recovery_wrap_version) VALUES (?,?,1,?,?,?,?,?)")
+                sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name,recovery_version,recovery_wrap_version,joined_at) VALUES (?,?,1,?,?,?,?,?,?)")
                     .bind(&registration.user)
                     .bind(&registration.display_name)
                     .bind(registration.recovery_hash.as_ref().ok_or(Error::Invalid)?)
                     .bind(&registration.username)
                     .bind(&registration.display_name)
                     .bind(version).bind(version)
+                    .bind(now)
                     .execute(&mut *tx)
                     .await?;
                 crate::login_access::add_owner_defaults(&mut tx, &registration.user).await?;
+            }
+            Authority::Invite(token) => {
+                super::people::redeem(&mut tx, &registration, token, version, now).await?;
             }
             Authority::Add(session) => {
                 // `add_start` spent this session's `passkey.add` tap; the new authenticator may

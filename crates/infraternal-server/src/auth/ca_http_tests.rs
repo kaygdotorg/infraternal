@@ -111,6 +111,30 @@ async fn ca_http_status_includes_public_root_expiry_and_unknown_clock_state() {
     assert!(status.get("private_key").is_none());
 }
 
+/// A signed-in administrator with a pending copy can see the setup state over HTTP.
+#[tokio::test]
+async fn ca_http_status_reports_pending_copy_to_its_admin() {
+    let (f, app) = http_fixture().await;
+    sqlx::query("UPDATE ca_administrators SET copy_pending=1 WHERE user_id=?")
+        .bind(&f.auth.user)
+        .execute(&f.auth.auth.pool)
+        .await
+        .unwrap();
+    let response = app
+        .oneshot(ca_request(
+            "/remote/ca/status",
+            Some(ORIGIN),
+            Some(&f.auth.session),
+            "{}".into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let status: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(status["pending_copy"], true);
+}
+
 #[tokio::test]
 async fn ca_http_real_passkey_unlock_returns_only_lock_status_without_a_session_cookie() {
     let (mut f, app) = http_fixture().await;

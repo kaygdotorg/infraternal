@@ -48,11 +48,30 @@ struct Cuts {
     /// Hosts cut as a whole (removal): every epoch, including ones that
     /// register later, starts cancelled until [`Revocations::tombstoned`].
     hosts: std::collections::HashSet<Uuid>,
+    /// Temporary fences held by the account removal transaction.
+    account_removals: std::collections::HashSet<Uuid>,
 }
 
 /// The signals one cut cancelled. Holding it keeps them registered, so a
 /// reconnect in the gap before the tombstone finds them already cancelled.
 pub(crate) struct Cut(Vec<Arc<Revocation>>);
+
+/// Hold a temporary host cut until the account transaction commits or rolls back.
+pub(crate) struct AccountRemovalCut {
+    revocations: Arc<Revocations>,
+    host: Uuid,
+}
+
+impl Drop for AccountRemovalCut {
+    fn drop(&mut self) {
+        self.revocations
+            .cuts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .account_removals
+            .remove(&self.host);
+    }
+}
 
 #[cfg(test)]
 #[derive(Default)]
@@ -129,7 +148,11 @@ impl Revocations {
         } else {
             &self.signals
         };
-        Self::register_signal(list, (host, uid), cuts.hosts.contains(&host))
+        Self::register_signal(
+            list,
+            (host, uid),
+            cuts.hosts.contains(&host) || cuts.account_removals.contains(&host),
+        )
     }
 
     /// Register a cleanup-only connection without reusing the cut for normal host access.
@@ -185,6 +208,38 @@ impl Revocations {
         host: Uuid,
     ) -> io::Result<(Cut, Vec<tokio::sync::OwnedRwLockWriteGuard<()>>)> {
         Ok(Self::drain(self.cut(host)?).await)
+    }
+
+    /// Drain writes before removing an account. The temporary cut blocks
+    /// reconnects before commit and leaves independent host cuts intact.
+    pub(crate) async fn quiesce_account_removal(
+        self: &Arc<Self>,
+        host: Uuid,
+    ) -> io::Result<(
+        AccountRemovalCut,
+        Cut,
+        Vec<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    )> {
+        let (hold, live) = {
+            let mut cuts = self
+                .cuts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cuts.account_removals.len() >= 10_000 || !cuts.account_removals.insert(host) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let hold = AccountRemovalCut {
+                revocations: self.clone(),
+                host,
+            };
+            let live = self.live_of(host);
+            for signal in &live {
+                signal.changed.send_replace(true);
+            }
+            (hold, live)
+        };
+        let (cut, drained) = Self::drain(Cut(live)).await;
+        Ok((hold, cut, drained))
     }
 
     /// Stop both ordinary and cleanup-only writes before Forget commits.

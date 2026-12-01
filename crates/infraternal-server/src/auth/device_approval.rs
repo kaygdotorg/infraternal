@@ -81,27 +81,32 @@ impl ApprovalTarget<'_> {
     }
 }
 
-/// Whether this person may approve a request that adds a machine, a phone or a
-/// tablet, and see which ones are waiting.
-///
-/// Today only the owner may. When Community accounts get the Admin role (#643),
-/// this function admits admins too. Issuing the invitation after the approval
-/// has its own owner checks (`enrollment.rs`), because a host record belongs to
-/// its approver; that change must extend them as well.
+/// Read the join mode from the same request that is being inspected or approved.
+pub(super) fn join_mode(request: Option<&str>) -> Option<String> {
+    let request: JoinMachineRequest = serde_json::from_str(request?).ok()?;
+    Some(request.mode)
+}
+
+/// Decide whether this live account may approve the stored join mode.
+/// Any active person can add their own infraternal agent. Phones and tablets
+/// need the Owner or an Admin, including when listed before approval.
 ///
 /// # Errors
 /// A database failure.
 pub(crate) async fn can_approve_devices<'e>(
-    database: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    database: impl sqlx::SqliteExecutor<'e>,
     user: &str,
+    mode: Option<&str>,
 ) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar::<_, bool>("SELECT owner=1 FROM users WHERE id=?")
-            .bind(user)
-            .fetch_optional(database)
-            .await?
-            .unwrap_or(false),
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND removed_at IS NULL
+        AND (? IN ('system','user') OR (?='device' AND (owner=1 OR admin=1))))",
     )
+    .bind(user)
+    .bind(mode)
+    .bind(mode)
+    .fetch_one(database)
+    .await?)
 }
 
 /// The facts of one approval that its audit record keeps.
@@ -184,7 +189,7 @@ impl Auth {
     /// them.
     pub(crate) async fn device_waiting(&self, session_token: &str, now: i64) -> Result<Value> {
         let session = self.session(session_token, now).await?;
-        if !can_approve_devices(&self.pool, &session.user_id).await? {
+        if !can_approve_devices(&self.pool, &session.user_id, Some("device")).await? {
             return Err(Error::Denied);
         }
         let rows = sqlx::query(

@@ -185,6 +185,37 @@ async function start(): Promise<void> {
     loadFont(font),
     new Promise<void>((resolve) => window.setTimeout(resolve, 800)),
   ]).catch(() => undefined);
+  if (location.hash.startsWith("#invite=")) {
+    try {
+      const { mountInvitedPerson } = await onDemand(() => import("./onboarding-invite.on-demand"));
+      await fontsReady;
+      installTooltips();
+      authLight();
+      scheduleBackdrop();
+      await mountInvitedPerson(app, location.hash.slice(8), (user) => {
+        recordSignIn(user);
+        peerSessions.forget(user);
+        activeUserId = user;
+        void showTerminal();
+      });
+    } catch (error: unknown) {
+      renderAuthFailure(error);
+    }
+    return;
+  }
+  if (location.hash.startsWith("#people-request=")) {
+    try {
+      const { mountPeopleCommand } = await onDemand(() => import("./people-command.on-demand"));
+      await fontsReady;
+      installTooltips();
+      authLight();
+      scheduleBackdrop();
+      await mountPeopleCommand(app, location.hash.slice(16));
+    } catch (error: unknown) {
+      renderAuthFailure(error);
+    }
+    return;
+  }
   if (deviceApprovalLink && "error" in deviceApprovalLink) {
     delete window.__earlyAuth;
     await fontsReady;
@@ -655,6 +686,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         ...(phoneContext ? { phoneContext } : {}),
         host: { name: hostName },
         accountId: activeUserId ?? "account",
+        ...(identity.people_admin !== undefined ? { peopleAdmin: identity.people_admin } : {}),
         ...(identity && "session_incarnation" in identity && identity.session_incarnation ? { sessionIncarnation: identity.session_incarnation } : {}),
         predictiveEcho,
         isCurrent: () => generation === sessionGeneration,

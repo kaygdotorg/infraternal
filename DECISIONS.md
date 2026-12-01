@@ -148,6 +148,10 @@ access (#341 B19).
     separate repository `kayg/infraternal-enterprise`, so this repository has no
     `ee/` directory. D334 confirms that invites and multi-user management live
     there.
+    *Amended 2026-11-29 by the owner (#643):* Community has 6 users (D32), and
+    users 2 to 6 get in through basic invites in Community. Basic invites are
+    therefore part of the AGPL core and no longer commercial multi-user
+    management.
     - *Later (owner, 2026-11-21, #557):* commercial code is not an ee/ directory: it lives in kayg/infraternal-enterprise (D277).
 32. **Tiers.** Community: free, up to 6 users, all features, unlimited
     hosts. Enterprise: unlimited users, contact sales. Apps: a subscription
@@ -158,6 +162,8 @@ access (#341 B19).
     competitive free tier: [Tailscale Personal](https://tailscale.com/pricing)
     allows up to 6 users and [NetBird Free](https://netbird.io/pricing) up to
     5.
+    *Amended 2026-11-30 by the owner (#643):* the Community limit is six
+    active people. D411 sets the transition after a paid licence ends.
 33. **No paid feature work before there are users.** Build only the seams: the
     `ee/` directory, the license check and the role model.
 
@@ -1201,6 +1207,12 @@ access (#341 B19).
        with their passkey. The CA key is wrapped once per administrator
        (as with device keys, D151), and granting or revoking the role
        rewraps it.
+     - **Owner, 2026-12-01 (#643):** A new administrator confirms with
+       their own passkey while the CA is unlocked to seal their copy.
+     - Revocation stops the server from accepting that administrator's copy.
+       An offline copy they kept still holds the CA signing key. Replace the
+       CA root to stop trusting that key.
+       [CA root replacement plan (#696)](https://git.kayg.org/kayg/infraternal/issues/696)
      - **While locked**, existing connections and infraternal agent
        reconnects keep working (verifying needs only the public CA
        certificate). Only enrolling new hosts and renewing certificates
@@ -3125,6 +3137,8 @@ access (#341 B19).
      - **Email (Q4):** optional, never part of sign-in. It is required only
        to invite people, which is an EE feature, or it comes from the
        identity provider with OIDC.
+       *Pointer (2026-11-29, #643):* basic invites are now a Community feature
+       (D31, D334); this entry's "EE feature" wording is superseded for them.
      - **Organisation and role (Q5):** shown only with more than one person
        (EE). Community shows neither.
      - **The pill (Q6):** unchanged (picture, name, username), plus one amber
@@ -3165,6 +3179,8 @@ access (#341 B19).
      else cannot sign in until a valid key is entered, and their data,
      sessions and settings are kept, not deleted. The warning starts
      before the end date and names how many people will lose access.
+     *Superseded on 2026-11-30 by the owner (#643):* use D411's six-person
+     limit, grace period and owner-controlled swaps.
 288. **`infraternal mux`: sessions are automatable from inside a session
      (owner, 2026-10-15; extends D241):**
      - **A deliberate command, never an escape sequence (Q1):** `infraternal
@@ -3966,6 +3982,9 @@ access (#341 B19).
        "it was for you! ... but we need that to be in an ee repo". Invites
        and multi-user management live in a separate EE repository (D31);
        its structure is grilled first.
+       *Amended 2026-11-29 by the owner (#643):* basic invites move to
+       Community, so that users 2 to 6 (D32) can get in. The rest of
+       multi-user management stays in the Enterprise repository.
      - No `hosts remove --retain`: "this makes no sense. what situation
        would this be helpful in? isn't our agent already small enough".
 335. **Mac shells and re-adding a machine from another server (owner,
@@ -4660,6 +4679,10 @@ access (#341 B19).
        or their own identity provider. Inviting others, extra users and
        local groups are EE. Supersedes the multi-user parts of D30, D154
        and D187 for Community.
+       *Amended 2026-11-29 by the owner (#643):* Community has 6 users (D32),
+       and users 2 to 6 get in through basic invites in Community. This replaces
+       "one person" and makes basic invites a Community feature; local groups
+       stay in Enterprise (D31, D334).
      - **Proxy engine (A15; closes D316's open choice):** Traefik is the
        proxy engine, run as a managed sidecar in its own cgroup (D320,
        D336). D7 notes that some components (Traefik, OpenBao) run as
@@ -5497,6 +5520,28 @@ access (#341 B19).
        admin window. Release update writes and Publish node assignment
        are ordinary admin actions. D400 still allows the local operator
        to run updates without a passkey. Its remote proof follows D333.
+
+411. **Community keeps six active people after a 14-day grace period
+     (owner, 2026-11-30, #643; refines D32 and supersedes D287):**
+     - Community provides six active places. Licence validation and the code
+       that lifts that limit live in the Enterprise repository (D277).
+       The Community server provides an interface for Enterprise to report
+       the end time of a valid licence.
+     - If the server has more than six active people and no valid licence,
+       it starts a 14-day grace period. This also applies when a Community
+       server first opens a database with more than six active people.
+       The server uses its clock, keeps the deadline across restarts, and
+       audits the transition. The owner sees a banner each day with the
+       deadline date.
+     - At the deadline, the owner and the first five people to join keep
+       access by default. The server suspends the rest. It refuses sign-in,
+       ends sessions, and refuses device and mesh access for those people.
+       It keeps their data and credentials.
+     - The owner can choose who keeps access by swapping people in
+       Settings → People or with `infraternal people`, including during
+       the grace period.
+     - If the total number of people drops to six or less, or a valid
+       licence returns, the server restores suspended accounts at once.
 
 412. **Virtual Machines use Cloud Hypervisor on Linux and join the mesh by
      default (owner, 2026-11-30, #673, refines D178 and extends D34):**

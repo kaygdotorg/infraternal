@@ -3,6 +3,12 @@
 use super::{Auth, Error, Result};
 
 impl Auth {
+    /// Identify the live account that will own the host this request adds or removes.
+    #[cfg(any(feature = "remote", feature = "ssh"))]
+    pub(crate) async fn bootstrap_person(&self, token: &str, now: i64) -> Result<String> {
+        Ok(self.session(token, now).await?.user_id)
+    }
+
     /// Root consent is a request choice, never a substitute for authenticated owner authority.
     /// # Errors
     /// Refuses expired, revoked, locked or non-owner sessions and storage failure.

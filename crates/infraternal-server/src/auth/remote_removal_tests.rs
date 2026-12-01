@@ -227,8 +227,9 @@ async fn browser_removal_runs_inside_the_admin_window_without_its_own_passkey() 
     assert!(live(&f, host).await);
 }
 
+/// An account that signs out or is removed cannot use its existing host review.
 #[tokio::test]
-async fn logout_or_role_loss_after_removal_start_preserves_host() {
+async fn logout_or_account_removal_after_removal_start_preserves_host() {
     for logout in [true, false] {
         let f = fixture().await;
         let host = owned_host(&f).await;
@@ -237,7 +238,7 @@ async fn logout_or_role_loss_after_removal_start_preserves_host() {
         if logout {
             f.auth.logout(&f.session).await.unwrap();
         } else {
-            sqlx::query("UPDATE users SET owner=0")
+            sqlx::query("UPDATE users SET owner=0, removed_at=unixepoch()")
                 .execute(&f.auth.pool)
                 .await
                 .unwrap();
@@ -1128,7 +1129,7 @@ async fn forget_passkey_renews_admin_window_for_pending_host() {
 async fn forget_rechecks_state_owner_and_admin_window() {
     for rule in [
         "other-owner",
-        "non-owner",
+        "removed-account",
         "expired",
         "no-cleanup",
         "confirmed",
@@ -1144,8 +1145,8 @@ async fn forget_rechecks_state_owner_and_admin_window() {
                     .await
                     .unwrap();
             }
-            "non-owner" => {
-                sqlx::query("UPDATE users SET owner=0 WHERE id=?")
+            "removed-account" => {
+                sqlx::query("UPDATE users SET owner=0, removed_at=unixepoch() WHERE id=?")
                     .bind(&f.user)
                     .execute(&f.auth.pool)
                     .await
@@ -1370,14 +1371,9 @@ async fn expired_removal_window_requests_passkey_instead_of_sign_in() {
         .unwrap();
     assert_eq!(
         removal_start_status(&f, host).await,
-        axum::http::StatusCode::FORBIDDEN,
-        "a non-owner must not receive the window-expired response"
+        axum::http::StatusCode::PRECONDITION_REQUIRED,
+        "a Member can renew the passkey window to remove their own host"
     );
-    sqlx::query("UPDATE users SET owner=1 WHERE id=?")
-        .bind(&f.user)
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
     sqlx::query("DELETE FROM sessions WHERE token_hash=?")
         .bind(crate::auth::hash(&f.session))
         .execute(&f.auth.pool)
@@ -1476,7 +1472,7 @@ async fn removal_passkey_rechecks_authority_and_rejects_unrelated_ceremonies() {
     for rule in [
         "unrelated",
         "expired",
-        "owner-revoked",
+        "account-removed",
         "session-revoked",
         "host-revoked",
         "no-uv",
@@ -1502,8 +1498,8 @@ async fn removal_passkey_rechecks_authority_and_rejects_unrelated_ceremonies() {
             _ => f.software.login(&start, ORIGIN, true),
         };
         match rule {
-            "owner-revoked" => {
-                sqlx::query("UPDATE users SET owner=0")
+            "account-removed" => {
+                sqlx::query("UPDATE users SET owner=0, removed_at=unixepoch()")
                     .execute(&f.auth.pool)
                     .await
                     .unwrap();

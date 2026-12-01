@@ -114,7 +114,7 @@ async fn owners_get_the_state_now_and_after_each_check_others_are_refused() {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::raw_sql("CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER); INSERT INTO users VALUES('owner',1),('member',0); INSERT INTO plugin_settings VALUES('server','release',1,'{\"channel\":\"edge\"}');")
+    sqlx::raw_sql("CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER,admin INTEGER NOT NULL DEFAULT 0); INSERT INTO users(id,owner) VALUES('owner',1),('member',0); INSERT INTO plugin_settings VALUES('server','release',1,'{\"channel\":\"edge\"}');")
         .execute(&pool)
         .await
         .unwrap();
