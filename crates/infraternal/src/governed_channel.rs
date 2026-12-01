@@ -114,6 +114,11 @@ impl ServerChannel {
         self.require(definition).is_ok()
     }
 
+    /// Whether the server is another machine, reached with this machine's saved key.
+    pub(crate) const fn is_remote(&self) -> bool {
+        !matches!(self, Self::Local(_))
+    }
+
     /// How often to read the status while a switch runs. A key is limited to 30 calls a minute.
     pub(crate) fn poll_interval(&self) -> Duration {
         match self {

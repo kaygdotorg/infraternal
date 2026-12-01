@@ -334,3 +334,24 @@ fn switch_outcomes_are_read_from_the_status() {
         "Back on edge-20261121T000000Z. Changes made after 2025-11-22 02:53 UTC were lost."
     );
 }
+
+/// `--no-wait` from another machine reports an unanswered request as unknown, with the partial exit
+/// code: it may never have run. On the server machine the warm restart closes the connection, and an
+/// answer from either side means the switch has started (J1494 S4).
+#[test]
+fn an_unanswered_remote_switch_is_unknown() {
+    let target = "edge-20261123T000000Z";
+    let unknown = left_running(true, None, target);
+    assert_eq!(unknown.state, CommandState::Unknown);
+    assert_eq!(unknown.exit, Exit::Partial);
+    assert!(unknown.message.contains("unknown"), "{}", unknown.message);
+    for (remote, started) in [
+        (false, None),
+        (false, Some(json!({"to": target}))),
+        (true, Some(json!({"to": target}))),
+    ] {
+        let report = left_running(remote, started, target);
+        assert_eq!(report.state, CommandState::Ready);
+        assert_eq!(report.exit, Exit::Ok);
+    }
+}

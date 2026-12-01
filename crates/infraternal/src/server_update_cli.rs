@@ -364,6 +364,37 @@ fn present(name: &str, value: Value) -> Report {
     }
 }
 
+/// What `--no-wait` says once the request is sent. `started` is the server's answer, if one came.
+///
+/// On the server machine a connection closed without an answer is the warm restart taking over.
+/// From another machine no answer, or a gateway's empty error, proves nothing: the request may
+/// never have run, so the outcome is reported as unknown with the partial exit code.
+fn left_running(remote: bool, started: Option<Value>, target: &str) -> Report {
+    let unanswered = remote && started.is_none();
+    let message = if unanswered {
+        format!(
+            "The server did not answer, so it is unknown whether the switch to {target} started."
+        )
+    } else {
+        format!("Switching to {target}; the server restarts warm.")
+    };
+    let started = started.unwrap_or(Value::Null);
+    let mut report = Report::done(message, json!({"started": started}));
+    if unanswered {
+        report.state = CommandState::Unknown;
+        report.exit = Exit::Partial;
+        report.next.push(
+            "Read the state with infraternal server update status --server before you try again."
+                .into(),
+        );
+    } else {
+        report
+            .next
+            .push("Follow it with infraternal server update status.".into());
+    }
+    report
+}
+
 /// `apply` or `rollback`: start the switch, then (unless `no_wait`) wait for its outcome.
 ///
 /// The status is read first, so the outcome can be told apart from the previous switch's, and so
@@ -405,17 +436,10 @@ async fn switch(
             planned.as_str().map(str::to_owned)
         })
         .unwrap_or_default();
-    let started = started.unwrap_or(Value::Null);
     if no_wait {
-        let mut report = Report::done(
-            format!("Switching to {target}; the server restarts warm."),
-            json!({"started": started}),
-        );
-        report
-            .next
-            .push("Follow it with infraternal server update status.".into());
-        return Ok(report);
+        return Ok(left_running(channel.is_remote(), started, &target));
     }
+    let started = started.unwrap_or(Value::Null);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(UPDATE_WAIT_MINUTES * 60);
     loop {
         // Polling, not a fixed wait: the server answers again as soon as its successor listens.
