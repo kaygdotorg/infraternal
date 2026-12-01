@@ -16,6 +16,7 @@ final class NativeTerminalScreen {
     private var terminal: UnsafeMutableRawPointer?
     /// Current fitted grid in cells.
     private(set) var cols: UInt16 = 80
+    /// Visible row count after fitting the view.
     private(set) var rows: UInt16 = 24
     /// One code point per visible cell, reused on every draw.
     private var cells = [UInt32](repeating: 0, count: 80 * 24)
@@ -340,8 +341,8 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
         """
 }
 
-/// The platform-specific keyboard responder shares the terminal and its renderer.
 #if os(macOS)
+/// The AppKit keyboard responder uses the shared terminal renderer.
 final class TerminalInputView: MTKView {
     /// User input and scroll are forwarded without terminal state in AppKit.
     var input: ((Data) -> Void)?
@@ -384,6 +385,7 @@ final class TerminalInputView: MTKView {
     private func send(_ text: String) { input?(Data(text.utf8)) }
 }
 #else
+/// The UIKit keyboard responder uses the shared terminal renderer.
 final class TerminalInputView: MTKView, UIKeyInput {
     /// User input and scroll are forwarded without terminal state in UIKit.
     var input: ((Data) -> Void)?
