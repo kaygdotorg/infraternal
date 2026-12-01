@@ -38,6 +38,7 @@ const typed = async (page: Page, host: string): Promise<void> => {
 const pick = async (page: Page, id: string): Promise<void> => { await page.locator(`.ah-row[data-host='${id}']`).click(); };
 
 interface Shot { name: string; settings?: Record<string, string>; query?: string; setup: Setup }
+/** Scripted add-host wizard states captured for visual review. */
 const shots: Shot[] = [
   { name: "discovery", setup: async (page) => { await openWizard(page); await expect(page.locator(".ah-row[data-host='o2']")).toBeVisible(); } },
   { name: "discovery-selected", setup: async (page) => { await openWizard(page); await pick(page, "o2"); await pick(page, "web-01"); await pick(page, "remoternal"); } },
@@ -65,8 +66,7 @@ const shots: Shot[] = [
   { name: "failure-mesh-policy", setup: async (page) => { await openWizard(page); await pick(page, "pve01"); await inWizard(page, "Continue").click(); await expect(page.getByRole("heading", { name: /can't connect to/ })).toBeVisible({ timeout: 15_000 }); await page.waitForTimeout(500); } },
   { name: "failure-unsupported", setup: async (page) => { await openWizard(page); await typed(page, "unsupported.lab"); await expect(page.getByRole("heading", { name: /can't run the infraternal agent/ })).toBeVisible({ timeout: 15_000 }); await page.waitForTimeout(500); } },
   { name: "failure-install", setup: async (page) => { await openWizard(page); await typed(page, "broken.lab"); await expect(page.getByRole("heading", { name: /didn't finish/ })).toBeVisible({ timeout: 15_000 }); await page.waitForTimeout(500); } },
-  { name: "install-command", setup: async (page) => { await openWizard(page); await pick(page, "archive-01"); await inWizard(page, "Continue").click(); await expect(page.getByRole("heading", { name: /isn't answering/ })).toBeVisible({ timeout: 15_000 }); await page.waitForTimeout(700); await inWizard(page, "Install from the host").click(); await expect(page.locator(".ah-install .ui-kv")).toBeVisible({ timeout: 15_000 }); await page.waitForTimeout(500); } },
-  { name: "install-unavailable", settings: { install: "off" }, setup: async (page) => { await openWizard(page); await pick(page, "archive-01"); await inWizard(page, "Continue").click(); await expect(page.getByRole("heading", { name: /isn't answering/ })).toBeVisible({ timeout: 15_000 }); await page.waitForTimeout(700); await inWizard(page, "Install from the host").click(); await expect(page.locator(".ah-install .ah-note")).toBeVisible({ timeout: 15_000 }); await page.waitForTimeout(500); } },
+  { name: "unreachable-other-ways", setup: async (page) => { await openWizard(page); await pick(page, "archive-01"); await inWizard(page, "Continue").click(); await expect(page.getByRole("heading", { name: /isn't answering/ })).toBeVisible({ timeout: 15_000 }); await expect(page.locator("[data-ah-web-wizard]")).toBeVisible(); } },
   { name: "close-confirm", setup: async (page) => { await openWizard(page); await pick(page, "web-01"); await inWizard(page, "Continue").click(); await expect(page.locator(".ah-run[data-state='running']")).toBeVisible({ timeout: 10_000 }); await page.locator(".ah-close").click(); await expect(page.locator(".ah-foot")).toContainText("If you close this now"); } },
 ];
 

@@ -29,16 +29,15 @@ import { triggeredByKeyboard } from "../../../../../packages/ui/src/input-source
 import type { Chip, ChipInputController, HostPlatform, HostSource, StepStatusController, Tick, ToastController } from "../../../../../packages/ui/src/index";
 import { awaitingFresh, awaitingKey, foldEvent, pendingTarget, ProvisioningRun, targetIdFor } from "../../provisioning-client";
 import type { BootstrapEvent, FailureDetail, StartTarget, TargetView } from "../../provisioning-client";
-import { onDemand } from "../../on-demand";
 import type { FlowHost, FlowSurface } from "./flow-host";
 import { hostKeyPresentation } from "./host-key";
 import { ICON, escapeHtml, svg } from "./icons";
-import { failureDiagnostics, failureLine, guideFor, looksLikeSshConfig, parseSshConfig, parseTarget, RUNNING_TEXT, stagesOf, STAGES, takeoverTerminalLabel, takeoverTerminalSummary } from "./model";
+import { failureDiagnostics, failureLine, guideFor, looksLikeSshConfig, parseSshConfig, parseTarget, RUNNING_TEXT, stagesOf, STAGES, takeoverTerminalLabel, takeoverTerminalSummary, webInstallWizardUrl } from "./model";
 import type { Guide, ParsedTarget } from "./model";
 import { matchListed } from "./model";
 import { ServiceError } from "./service";
-import { runUnlock } from "./authority-run.on-demand";
-import type { AddHostSink, DiscoveredHost, EnrolledHost, InstallCommand, ProvisioningService, SavedKey, ServerKey } from "./service";
+import { CA_GRANT_WAIT, runUnlock } from "./authority-run.on-demand";
+import type { AddHostSink, DiscoveredHost, EnrolledHost, ProvisioningService, SavedKey, ServerKey } from "./service";
 import { EASE_OUT } from "../../../../../packages/ui/src/motion";
 
 /** Trusted bootstrap boundaries use plain labels in the existing details disclosure. */
@@ -53,7 +52,7 @@ const SOURCE_LABELS: Record<HostSource, string> = { netbird: "NetBird", tailscal
 const reducedMotion = (): boolean => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /** The wizard's pages; `takeover` is the Take over confirmation that names the old install (D359). */
-type Page = "authority" | "discovery" | "mac" | "root" | "progress" | "choose" | "hostkey" | "failure" | "takeover" | "install";
+type Page = "authority" | "discovery" | "root" | "progress" | "choose" | "hostkey" | "failure" | "takeover";
 type Direction = 1 | -1 | 0;
 
 /** One host the person picked or typed. */
@@ -161,13 +160,10 @@ export class Wizard {
   private jobs: Job[] = [];
   private marks = new Map<string, StepStatusController>();
   private stageMarks = new Map<string, StepStatusController>();
-  /** The host the choose / hostkey / failure / install pages are about. */
+  /** The host the choose / hostkey / failure pages are about. */
   private fixing: Job | undefined;
   private serverKey: ServerKey | undefined;
   private savedKey: SavedKey | undefined;
-  private install: { state: "loading" | "ready" | "unavailable" | "failed"; command?: InstallCommand; message?: string } = { state: "loading" };
-  /** The page the install command was opened from, so Back returns to it. */
-  private installFrom: "choose" | "failure" = "failure";
   private busy = false;
   private authorityReady = false;
   private authorityInitialized = false;
@@ -177,7 +173,6 @@ export class Wizard {
   private readonly inerted: Element[] = [];
   private alive = true;
   private closing = false;
-  private macCheck: AbortController | undefined;
 
   /** Builds the add-host card and shows it: from a pointer its card and scrim ease in over 260 ms, in place when a key opened it (#427). */
   constructor(private readonly deps: WizardDeps) {
@@ -277,7 +272,6 @@ export class Wizard {
   // ── Steps ──────────────────────────────────────────────────────────────────
   /** Shared step transition: overlapping panes on springs, spring height, Back reverses. */
   private go(next: Page, dir: Direction = 1): void {
-    this.macCheck?.abort();
     this.clearTimers();
     this.page = next;
     this.root.dataset.step = next;
@@ -286,14 +280,12 @@ export class Wizard {
     page.dataset.page = next;
     if (next !== "discovery") this.chips = undefined;
     if (next === "discovery") this.renderDiscovery(page);
-    else if (next === "mac") this.renderMac(page);
     else if (next === "root") this.renderRoot(page);
     else if (next === "authority") this.renderAuthority(page);
     else if (next === "progress") this.renderProgress(page);
     else if (next === "choose") this.renderChoose(page);
     else if (next === "hostkey") this.renderHostKey(page);
     else if (next === "takeover") this.renderTakeOver(page);
-    else if (next === "install") this.renderInstall(page);
     else this.renderFailure(page);
     this.stepper.show(page, dir);
     this.current = page;
@@ -351,14 +343,21 @@ export class Wizard {
     </label>`;
   }
 
-  /** Offer SSH discovery and the local Mac join from the first card. */
+  /** Quiet pointer to Way 2 (CLI or app on the machine) and Way 3 (web install wizard), with no copyable command. */
+  private otherWaysLine(): string {
+    const href = escapeHtml(webInstallWizardUrl(location.origin));
+    return `<p class="ah-other-ways" data-ah-other-ways>Other ways: run the app or CLI on that machine, or use the <a class="ah-link" href="${href}" target="_blank" rel="noopener noreferrer" data-ah-web-wizard>web install wizard</a>.</p>`;
+  }
+
+  /** Offer SSH discovery and a quiet pointer to other ways from the first card. */
   private renderDiscovery(page: HTMLElement): void {
     page.innerHTML = `<h1 class="ah-title">Add hosts</h1>
       <p class="ah-lede">Pick a host, type <span class="ah-code">user@host</span>, or paste your SSH config. We won't sign in to anything until you continue.</p>
       <div class="ah-field">${svg(ICON.servers, "ah-field-icon")}</div>
       <p class="ah-hint" id="ah-host-hint">Type user@host, or user@host:2222 for another port</p>
       <h2 class="ui-kv-group">Hosts</h2>
-      <div class="ah-list ui-row-card" role="group" aria-label="Hosts"></div>`;
+      <div class="ah-list ui-row-card" role="group" aria-label="Hosts"></div>
+      ${this.otherWaysLine()}`;
     this.token = "";
     this.chips = mountChipInput(page.querySelector<HTMLElement>(".ah-field")!, {
       label: "Hosts to add",
@@ -372,49 +371,8 @@ export class Wizard {
     this.chips.input.setAttribute("aria-describedby", "ah-host-hint");
     for (const entry of this.selected) this.chips.add(this.chipFor(entry));
     this.renderList(page);
-    this.setFoot(`<span class="ah-count" aria-live="polite"></span><button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="mac">Mac</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="continue"><span>Continue</span></button>`);
+    this.setFoot(`<span class="ah-count" aria-live="polite"></span><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="continue"><span>Continue</span></button>`);
     this.refreshDiscovery(page);
-  }
-
-  /** Show the local Mac join without starting an SSH setup. */
-  private renderMac(page: HTMLElement): void {
-    page.innerHTML = `${this.hero(ICON.terminal)}<h1 class="ah-title">Add a Mac</h1>
-      ${this.macReleaseBlock("Run this in Terminal on the Mac you want to add.")}`;
-    void this.checkMacRelease(page);
-    this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back">Back</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="close"><span>Done</span></button>`);
-  }
-
-  /** Both entry points keep the instruction hidden until the server can offer it. */
-  private macReleaseBlock(instruction: string): string {
-    return `<div data-mac-release data-instruction="${escapeHtml(instruction)}"><div aria-live="polite" data-mac-status></div><div data-mac-command></div></div>`;
-  }
-
-  /** Load the selected channel and Mac availability together. Leaving the page discards its answer. */
-  private async checkMacRelease(page: HTMLElement): Promise<void> {
-    const section = page.querySelector<HTMLElement>("[data-mac-release]")!;
-    const status = section.querySelector<HTMLElement>("[data-mac-status]")!;
-    const content = section.querySelector<HTMLElement>("[data-mac-command]")!;
-    const check = new AbortController();
-    this.macCheck = check;
-    const stillHere = (): boolean => !check.signal.aborted && this.alive && !this.closing && this.current === page;
-    status.innerHTML = `<p class="ah-lede">Checking for a signed Mac release…</p>`;
-    content.replaceChildren();
-    try {
-      const [{ renderMacRelease }, release] = await Promise.all([
-        onDemand(() => import("./mac-release.on-demand")),
-        this.deps.service.macRelease(check.signal),
-      ]);
-      if (!stillHere()) return;
-      renderMacRelease(section, release, page.dataset.page === "mac");
-      if (release.state !== "empty") return;
-    } catch {
-      if (!stillHere()) return;
-      check.abort();
-      status.innerHTML = `<p class="ah-lede">Couldn't check for a signed Mac release.</p>`;
-    } finally {
-      if (this.macCheck === check) this.macCheck = undefined;
-    }
-    content.innerHTML = `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="retry-mac-release">Retry</button>`;
   }
 
   /** How a target relates to the listed hosts that are not added yet. */
@@ -618,6 +576,7 @@ export class Wizard {
     try {
       const status = await this.deps.service.authorityStatus!();
       if (!this.alive || this.closing) return;
+      if (status.pending_copy && status.locked !== false) { this.showError(CA_GRANT_WAIT); return; }
       this.authorityRoot = root;
       this.authorityInitialized = status.initialized;
       if (status.locked !== false) this.go("authority");
@@ -880,13 +839,13 @@ export class Wizard {
     // Retrying a host with leftovers would only find them again, so it is offered "Start fresh" instead.
     const fix = state === "failed" || awaitingKey(job.view) ? guideFor(job.entry.label, job.view.failure).fix : "none";
     // A dead end ("none") has no retry either: it would only meet the same refusal (J314 P2-1).
-    row.querySelector<HTMLElement>(".ah-job-retry")!.hidden = state !== "failed" || fix === "start-fresh" || fix === "replace-stuck-install" || fix === "none" || fix === "take-over" || fix === "retire-install" || fix === "join-command";
+    row.querySelector<HTMLElement>(".ah-job-retry")!.hidden = state !== "failed" || fix === "start-fresh" || fix === "replace-stuck-install" || fix === "none" || fix === "take-over" || fix === "retire-install";
     // The row tells the news in the page's tone: neutral news is never red here (TASTE: the icon matches the news).
     row.dataset.tone = state === "failed" ? guideFor(job.entry.label, job.view.failure).tone : "";
     const fixButton = row.querySelector<HTMLElement>(".ah-job-fix")!;
     fixButton.hidden = fix === "none" || fix === "retry";
     // The button names what it opens or does.
-    fixButton.textContent = fix === "choose-method" ? "Sign in another way" : fix === "host-key" ? "Check the key" : fix === "replace-stuck-install" ? "Replace the stuck install" : fix === "start-fresh" ? "Start fresh" : fix === "take-over" ? "Take over" : fix === "retire-install" ? "Review retirement" : fix === "unlock" ? "Unlock" : fix === "join-command" ? "Review SSH failure" : "Install from the host";
+    fixButton.textContent = fix === "choose-method" ? "Sign in another way" : fix === "host-key" ? "Check the key" : fix === "replace-stuck-install" ? "Replace the stuck install" : fix === "start-fresh" ? "Start fresh" : fix === "take-over" ? "Take over" : fix === "retire-install" ? "Review retirement" : "Unlock";
     this.marks.get(job.target)?.set(state);
     // A failure opens its steps so the reason sits next to the step that failed.
     if (state === "failed" && !row.dataset.touched) { row.dataset.open = "true"; row.querySelector(".ah-run-toggle")?.setAttribute("aria-expanded", "true"); }
@@ -950,21 +909,22 @@ export class Wizard {
     const hostId = job.view.failure?.already_added ? job.view.failure.host_id : undefined;
     const openId = hostId && this.deps.sink.hasHost?.(hostId) !== false ? hostId : undefined;
     const guide: Guide = guideFor(job.entry.label, job.view.failure, openId !== undefined, job.entry.user);
-    const localJoin = job.view.failure?.join_locally === "macos";
+    const showOtherWays = job.view.failure?.join_locally === "macos"
+      || job.view.failure?.ssh_server === "netbird"
+      || job.view.failure?.kind === "unreachable";
     const replaceStuck = guide.fix === "replace-stuck-install";
     if (replaceStuck) guide.fix = "start-fresh";
     // Leftovers and a running setup are news to act on, not errors: a neutral icon, no red. Only a running
     // setup, which the person waits for, gets the clock (TASTE: the icon matches the news, #394).
-    const icon = guide.fix === "start-fresh" || guide.fix === "take-over" || guide.fix === "retire-install" || ((guide.fix === "none" || guide.fix === "join-command") && guide.tone === "info") ? ICON.info : guide.fix === "retry" && guide.tone === "info" ? (job.view.failure?.kind === "setup_running" ? ICON.pending : ICON.info) : ICON.warning;
+    const icon = guide.fix === "start-fresh" || guide.fix === "take-over" || guide.fix === "retire-install" || (guide.fix === "none" && guide.tone === "info") ? ICON.info : guide.fix === "retry" && guide.tone === "info" ? (job.view.failure?.kind === "setup_running" ? ICON.pending : ICON.info) : ICON.warning;
     // D368 (#433): a Start fresh that closes the stuck setup's own terminals lists each one before consent.
     const closing = guide.fix === "start-fresh" && !replaceStuck ? job.view.failure?.closes?.terminals ?? [] : [];
     const retirement = guide.fix === "retire-install" ? job.view.failure?.retirement : undefined;
     page.innerHTML = `${this.hero(icon, guide.tone === "danger" ? "danger" : "")}<h1 class="ah-title">${escapeHtml(guide.title)}</h1>
-      <p class="ah-lede">${escapeHtml(guide.happened)}</p>${localJoin ? this.macReleaseBlock(guide.next) : guide.next ? `
-      <p class="ah-text">${escapeHtml(guide.next)}</p>` : ""}${closing.length ? `
+      <p class="ah-lede">${escapeHtml(guide.happened)}</p>${guide.next ? `
+      <p class="ah-text">${escapeHtml(guide.next)}</p>` : ""}${showOtherWays ? this.otherWaysLine() : ""}${closing.length ? `
       <p class="ah-text" data-terminal-summary>${closing.length === 1 ? "1 open terminal. Start fresh closes it." : `${closing.length} open terminals. Start fresh closes them.`}</p>
       <div class="ah-keyblock" data-kv></div>` : ""}${retirement?.install ? `<div class="ah-keyblock" data-retirement></div>` : ""}${this.detailsBlock(job)}`;
-    if (localJoin) void this.checkMacRelease(page);
     if (closing.length) {
       const list = createKeyValueList("The terminals Start fresh closes");
       list.set(closing.map((terminal, index) => ({ key: `Terminal ${index + 1}`, value: takeoverTerminalLabel(terminal) })));
@@ -976,15 +936,13 @@ export class Wizard {
       page.querySelector<HTMLElement>("[data-retirement]")!.append(list.root);
     }
     const open = openId ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="open-terminal" data-host-id="${escapeHtml(openId)}">${svg(ICON.terminal)}<span>Open a terminal</span></button>` : "";
-    const install = guide.fix === "install-command" ? `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="install">Install from the host</button>` : "";
-    const join = guide.fix === "join-command" && !localJoin ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="install"><span>Use infraternal up</span></button>` : "";
     const unlock = guide.fix === "unlock" ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="unlock-retry">${svg(ICON.shieldCheck)}<span>Unlock</span></button>` : "";
     const takeOver = guide.fix === "take-over" ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="review-take-over"><span>Take over</span></button>` : "";
     const retire = retirement ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="retire-install"><span>${retirement.install ? "Retire and continue" : "Check installation"}</span></button>` : "";
     const secondary = retirement?.skip_challenge
       ? `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="keep-install">${retirement.install ? "Keep earlier installation" : "Continue setup"}</button>`
       : `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back-progress">Back</button>`;
-    this.setFoot(`${secondary}${install}${join}${open}${takeOver}${unlock}${retire}${retirement || guide.fix === "none" || guide.fix === "take-over" || guide.fix === "unlock" || guide.fix === "join-command" ? "" : guide.fix === "start-fresh" ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="start-fresh"><span>Start fresh</span></button>` : `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="retry">${svg(ICON.retry)}<span>${guide.tone === "info" ? "Try again" : "Retry"}</span></button>`}`);
+    this.setFoot(`${secondary}${open}${takeOver}${unlock}${retire}${retirement || guide.fix === "none" || guide.fix === "take-over" || guide.fix === "unlock" ? "" : guide.fix === "start-fresh" ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="start-fresh"><span>Start fresh</span></button>` : `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="retry">${svg(ICON.retry)}<span>${guide.tone === "info" ? "Try again" : "Retry"}</span></button>`}`);
     if (closing.length) {
       const label = this.foot.querySelector<HTMLElement>('[data-ah="start-fresh"] span');
       if (label) label.textContent = closing.length === 1 ? "Close it and start fresh" : "Close them and start fresh";
@@ -1071,7 +1029,7 @@ export class Wizard {
         ${reveal("password", `<input class="ah-account" type="text" autocomplete="username" value="${account}" readonly tabindex="-1" aria-label="Account" />
           <input class="ah-input" data-secret="password" ${ONE_OFF_SECRET_ATTRS} aria-label="Password for ${name}" placeholder="Password" tabindex="-1" />`)}
       </div></form>
-      <button class="ah-link ah-alt" type="button" data-ah="install">Or install from the host instead</button>${this.detailsBlock(job)}`;
+      ${this.otherWaysLine()}${this.detailsBlock(job)}`;
     if (this.serverKey) {
       const list = createKeyValueList("This server's key");
       list.set([{ key: "Public key", value: this.serverKey.publicKey }, { key: "Fingerprint", value: this.serverKey.fingerprint }]);
@@ -1180,62 +1138,6 @@ export class Wizard {
     }
   }
 
-  /** Reuse the command display for local enrollment and one-time installation. */
-  private renderInstall(page: HTMLElement): void {
-    const job = this.fixing;
-    const name = escapeHtml(job?.entry.label ?? "the host");
-    const join = guideFor(job?.entry.label ?? "", job?.view.failure).fix === "join-command";
-    page.innerHTML = `${this.hero(ICON.terminal)}<h1 class="ah-title">Install from ${name}</h1>
-      <p class="ah-lede">${join ? "Run this command on the machine you want to add." : "Run this on the host. It connects out to this server, so the server never needs to reach it."}</p>
-      <div class="ah-install" aria-live="polite"></div>`;
-    this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back-install">Back</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="finish"><span>Done</span></button>`);
-    if (join) {
-      const list = createKeyValueList("Join command");
-      const origin = location.origin.replaceAll("'", "'\\''");
-      list.set([{ key: "Command", value: `infraternal up '${origin}'` }]);
-      const hint = document.createElement("p");
-      hint.className = "ah-text";
-      hint.textContent = "Open the link the command prints, then approve the machine with your passkey.";
-      page.querySelector(".ah-install")!.append(list.root, hint);
-      return;
-    }
-    this.install = { state: "loading" };
-    this.paintInstall();
-    const host = job ? this.addressText(job.entry) : "";
-    void this.deps.service.installCommand(host).then((command) => {
-      this.install = command ? { state: "ready", command } : { state: "unavailable" };
-    }, (error: unknown) => {
-      this.install = { state: "failed", message: error instanceof ServiceError ? error.message : "The command couldn't be made." };
-    }).finally(() => { if (this.alive && this.page === "install") this.paintInstall(); });
-  }
-
-  private paintInstall(): void {
-    const slot = this.current?.querySelector<HTMLElement>(".ah-install") ?? this.pages.querySelector<HTMLElement>(".ah-install");
-    if (!slot) return;
-    slot.replaceChildren();
-    if (this.install.state === "loading") {
-      const note = document.createElement("p");
-      note.className = "ah-note ah-loading";
-      note.append(createSpinner(), Object.assign(document.createElement("span"), { textContent: "Making a one-time command…" }));
-      slot.append(note);
-    } else if (this.install.state === "ready" && this.install.command) {
-      const list = createKeyValueList("Install command");
-      list.set([{ key: "Command", value: this.install.command.command }]);
-      const minutes = Math.max(1, Math.round(this.install.command.expiresInSeconds / 60));
-      const hint = document.createElement("p");
-      hint.className = "ah-text";
-      hint.textContent = `Valid for ${minutes} minutes and works once. The host appears in your sidebar when it joins.`;
-      slot.append(list.root, hint);
-    } else {
-      const note = document.createElement("p");
-      note.className = "ah-note";
-      note.setAttribute("role", "alert");
-      note.innerHTML = svg(ICON.warning);
-      note.append(Object.assign(document.createElement("span"), { textContent: this.install.state === "failed" ? this.install.message ?? "The command couldn't be made." : "This server can't make an install command yet." }));
-      slot.append(note);
-    }
-  }
-
   // ── Finishing and closing ──────────────────────────────────────────────────
   /** Everything that could finish has; leave the card and say so once. */
   private finish(): void {
@@ -1266,7 +1168,6 @@ export class Wizard {
   private dismiss(after?: () => void): void {
     if (this.closing) return;
     this.closing = true;
-    this.macCheck?.abort();
     this.clearTimers();
     // Closing a run is the cancel; hosts already done are enrolled and stay.
     this.closeAllRuns();
@@ -1296,7 +1197,6 @@ export class Wizard {
   /** Ends the wizard without animation (the canvas is going away). */
   dispose(): void {
     this.closing = true;
-    this.macCheck?.abort();
     this.clearTimers();
     this.closeAllRuns();
     this.deps.service.dispose?.();
@@ -1324,7 +1224,6 @@ export class Wizard {
     const action = target.dataset.ah;
     const jobOf = (): Job | undefined => this.jobs.find((item) => item.target === target.closest<HTMLElement>("[data-job]")?.dataset.job);
     if (action === "close") this.requestClose();
-    else if (action === "mac") this.go("mac");
     else if (action === "continue") this.proceed();
     else if (action === "unlock-authority") void this.unlockAuthority();
     else if (action === "as-root") this.startBatch(true);
@@ -1347,13 +1246,6 @@ export class Wizard {
     else if (action === "review-take-over") { if (this.fixing) this.go("takeover"); }
     else if (action === "take-over") { if (this.fixing) this.takeOver(this.fixing); }
     else if (action === "back-failure") this.go("failure", -1);
-    else if (action === "install") { this.installFrom = this.page === "choose" ? "choose" : "failure"; this.go("install"); }
-    else if (action === "retry-mac-release" && this.current?.contains(target)) {
-      this.current.tabIndex = -1;
-      this.current.focus({ preventScroll: true });
-      void this.checkMacRelease(this.current);
-    }
-    else if (action === "back-install") this.go(this.installFrom, -1);
     else if (action === "trust-key") void this.trustKey();
     else if (action === "submit-method") void this.submitMethod();
     else if (action === "retry-job") { const job = jobOf(); if (job) this.retryJob(job); }

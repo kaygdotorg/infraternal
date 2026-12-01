@@ -58,6 +58,8 @@ export interface AuthorityStatus {
   initialized: boolean;
   locked: boolean | null;
   clock_healthy?: boolean;
+  /** The signed-in administrator must seal a copy before they can unlock a cold server. */
+  pending_copy?: boolean;
   roots?: AuthorityRootStatus[];
 }
 
@@ -65,13 +67,6 @@ export interface AuthorityStatus {
 export type OneTimeSecret =
   | { kind: "private-key"; text: string; passphrase?: string }
   | { kind: "password"; text: string };
-
-/** The one-line command for a host this server cannot reach (the host dials in, D64). */
-export interface InstallCommand {
-  command: string;
-  /** Seconds the invitation inside it stays valid (900 per contracts/remote.md). */
-  expiresInSeconds: number;
-}
 
 /** A key the person keeps in this browser, wrapped by their passkey. Unwrapped only for one connection. */
 export interface SavedKey {
@@ -86,16 +81,8 @@ export class ServiceError extends Error {
   constructor(message: string, readonly kind: "unavailable" | "refused" | "network" = "refused") { super(message); }
 }
 
-/** The verified install availability for the channel selected by the server. */
-export type MacRelease = {
-  channel: "edge" | "stable";
-  state: "verified" | "empty";
-} | { state: "disabled" };
-
 /** What the add-host flow needs from the server: discovery, CA status and unlock, and enrollment. */
 export interface ProvisioningService {
-  /** Read the selected channel and signed Mac bundle availability in one call. */
-  macRelease(signal?: AbortSignal): Promise<MacRelease>;
   /** Hosts this server can reach and the person may add. Empty when discovery is off or finds nothing. */
   discover(): Promise<DiscoveredHost[]>;
   /** Checks CA lock and public expiry status before SSH; the server restricts root metadata to administrators. */
@@ -113,8 +100,6 @@ export interface ProvisioningService {
   dispose?(): void;
   /** Pins an observed host key after the person compared its fingerprint. Never called without a click. */
   trustHostKey(host: string, fingerprint: string): Promise<void>;
-  /** The install command for a host that cannot be reached from here, or undefined if unavailable. */
-  installCommand(host: string): Promise<InstallCommand | undefined>;
 }
 
 /** What the canvas receives when hosts finish enrolling (the hook the composition root implements). */

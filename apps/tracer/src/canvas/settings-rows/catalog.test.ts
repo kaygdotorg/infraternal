@@ -122,6 +122,7 @@ test("the owner's map: rows, windows and their order", () => {
     "Appearance: Themes, Layout",
     "Terminal: Typing, Hosts, Scrollback, Multiplexer",
     "You: Profile, Passkeys, Recovery, Apps, Devices",
+    "People: Everyone",
     // App Windows: the server switch for Mac app windows (#146, D349).
     "Machines: New Machines, Updates, App Windows",
     "Mesh: Keys, Names, Access, Networks, Connections",
@@ -143,15 +144,16 @@ test("every section of the old Settings still opens somewhere, and a setting is 
 test("⌘K has one row per group and one per setting, and a setting is findable by its technical name", () => {
   const entries = entriesOf(visibleMap(true), (s) => defaultValue(s.spec), () => true);
   const groups = spots(SETTINGS_MAP).length, settings = spots(SETTINGS_MAP).reduce((n, s) => n + (s.group.settings?.length ?? 0), 0);
-  expect(entries.length).toBe(groups + settings);
+  expect(entries.length).toBe(groups + settings + 1);
+  expect(entries.find((e) => e.label === "Invite someone")?.action).toBe("canvas:settings:people.everyone.invite");
   expect(entries.find((e) => e.hint.includes("wireguard"))?.label).toBe("Connection keys");
   expect(entries.find((e) => e.action === "canvas:settings:mesh.keys")?.label).toBe("Mesh › Keys");
 });
 
 test("⌘K offers a setting only when something stores it", () => {
   const entries = entriesOf(visibleMap(true), (s) => defaultValue(s.spec), (id) => id === "app-key");
-  expect(entries.filter((e) => e.action.split(".").length === 3).map((e) => e.label)).toEqual(["Keys last"]);
-  expect(entries.length).toBe(spots(SETTINGS_MAP).length + 1);
+  expect(entries.filter((e) => e.action.split(".").length === 3).map((e) => e.label)).toEqual(["Keys last", "Invite someone"]);
+  expect(entries.length).toBe(spots(SETTINGS_MAP).length + 2);
 });
 
 test("the table and the definitions agree: every id in a window is defined, and every definition is in a window", () => {
@@ -174,6 +176,9 @@ test("a window with nothing to show is hidden, and shows again once its source h
   expect(bare).not.toContain("mesh.keys");
   expect(bare).not.toContain("machines.updates");
   expect(bare).not.toContain("you.devices");
+  expect(bare).not.toContain("people.everyone");
+  expect(ids(showing({ people: true }))).toContain("people.everyone");
+  expect(ids(showing({ people: true }), false)).not.toContain("people.everyone");
   expect(visibleMap(true, showing()).map((c) => c.id)).not.toContain("mesh");
   expect(visibleMap(true, showing()).map((c) => c.id)).not.toContain("sharing");
   // The server reports a store for one setting: its window appears, in its place in the table, and the row with it.

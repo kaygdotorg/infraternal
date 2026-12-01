@@ -24,6 +24,9 @@ pub mod login_access;
 pub mod mesh_publish;
 pub mod mesh_ssh_files;
 pub mod mesh_view;
+/// Name lookups one address family at a time, for dials that must not wait (#580).
+#[cfg(feature = "name-lookup")]
+pub mod name_lookup;
 pub mod node_channel;
 pub mod present;
 pub mod release_version;
@@ -123,6 +126,20 @@ pub const CORE_API_ACTIONS: &[ActionDef] = &[
         dry_run: DryRun::Unsupported,
         opens: None,
         api_scope: Some("sessions:read"),
+        fresh_passkey: false,
+    },
+    ActionDef {
+        id: "people.list",
+        summary: "List people and open invites.",
+        instructions: &["Read the People roster as the owner or an admin."],
+        input: SchemaRef("Empty"),
+        output: SchemaRef("people.list"),
+        permission: Permission::One("authenticated"),
+        effect: Effect::Read,
+        target: Target::Global,
+        dry_run: DryRun::Unsupported,
+        opens: None,
+        api_scope: Some("people:read"),
         fresh_passkey: false,
     },
 ];

@@ -630,18 +630,26 @@ pub(crate) async fn store(
     Ok(())
 }
 
-/// The reports waiting for `owner` (D398): those of revocations on hosts
-/// they own that they have not dismissed, newest first. A stored report that
-/// no longer decodes reads as not checked rather than half-read.
+/// The reports waiting for the owner (D398), including Community account removals.
+/// A stored report that no longer decodes reads as not checked.
 pub(crate) async fn inbox(pool: &SqlitePool, owner: &str) -> Result<Inbox, sqlx::Error> {
     let total: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM remote_access_reports r JOIN remote_hosts h ON h.id=r.host_id WHERE h.owner_id=? AND r.seen_at IS NULL",
+        "SELECT (SELECT count(*) FROM remote_access_reports r JOIN remote_hosts h ON h.id=r.host_id
+         WHERE r.seen_at IS NULL AND (h.owner_id=?1 OR EXISTS(SELECT 1 FROM users u WHERE u.id=r.person_id AND u.removed_at IS NOT NULL)))
+         +(SELECT count(*) FROM people_login_cleanup WHERE report IS NOT NULL AND seen_at IS NULL)",
     )
     .bind(owner)
     .fetch_one(pool)
     .await?;
     let rows: Vec<(Vec<u8>, String, i64, String, String)> = sqlx::query_as(
-        "SELECT r.host_id, r.person_id, r.recorded_at, r.report, COALESCE(b.address, lower(hex(r.host_id))) FROM remote_access_reports r JOIN remote_hosts h ON h.id=r.host_id LEFT JOIN remote_host_bootstrap b ON b.host_id=r.host_id WHERE h.owner_id=? AND r.seen_at IS NULL ORDER BY r.recorded_at DESC, r.person_id LIMIT ?",
+        "SELECT r.host_id, r.person_id, r.recorded_at, r.report, COALESCE(b.address,h.hostname,lower(hex(r.host_id)))
+         FROM remote_access_reports r JOIN remote_hosts h ON h.id=r.host_id LEFT JOIN remote_host_bootstrap b ON b.host_id=r.host_id
+         WHERE r.seen_at IS NULL AND (h.owner_id=?1 OR EXISTS(SELECT 1 FROM users u WHERE u.id=r.person_id AND u.removed_at IS NOT NULL))
+         UNION ALL SELECT c.host,c.person,u.removed_at,c.report,
+            CASE WHEN length(c.host)=0 THEN 'This server' ELSE COALESCE(h.hostname,lower(hex(c.host))) END
+         FROM people_login_cleanup c JOIN users u ON u.id=c.person LEFT JOIN remote_hosts h ON h.id=c.host
+         WHERE c.report IS NOT NULL AND c.seen_at IS NULL
+         ORDER BY 3 DESC,2 LIMIT ?2",
     )
     .bind(owner)
     .bind(SHOWN)
@@ -652,7 +660,11 @@ pub(crate) async fn inbox(pool: &SqlitePool, owner: &str) -> Result<Inbox, sqlx:
         .filter_map(|(host, person, recorded_at, report, name)| {
             let mut ignored = false;
             Some(Waiting {
-                host: Uuid::from_slice(&host).ok()?,
+                host: if host.is_empty() {
+                    Uuid::nil()
+                } else {
+                    Uuid::from_slice(&host).ok()?
+                },
                 host_name: printable(&name, ACCOUNT_CHARS, &mut ignored),
                 person: Uuid::parse_str(&person).ok()?,
                 recorded_at,
@@ -677,17 +689,25 @@ pub(crate) async fn dismiss(
     person: Uuid,
     now: i64,
 ) -> Result<bool, sqlx::Error> {
-    Ok(sqlx::query(
-        "UPDATE remote_access_reports SET seen_at=? WHERE host_id=? AND person_id=? AND seen_at IS NULL AND EXISTS(SELECT 1 FROM remote_hosts h WHERE h.id=remote_access_reports.host_id AND h.owner_id=?)",
+    let mut tx = pool.begin().await?;
+    let remote = sqlx::query(
+        "UPDATE remote_access_reports SET seen_at=? WHERE host_id=? AND person_id=? AND seen_at IS NULL AND (
+            EXISTS(SELECT 1 FROM remote_hosts h WHERE h.id=remote_access_reports.host_id AND h.owner_id=?)
+            OR EXISTS(SELECT 1 FROM users u WHERE u.id=remote_access_reports.person_id AND u.removed_at IS NOT NULL))",
     )
     .bind(now)
     .bind(host.as_bytes().as_slice())
     .bind(person.to_string())
     .bind(owner)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
-    .rows_affected()
-        == 1)
+    .rows_affected();
+    let key: &[u8] = if host.is_nil() { &[] } else { host.as_bytes() };
+    let shared = sqlx::query(
+        "UPDATE people_login_cleanup SET seen_at=? WHERE host=? AND person=? AND report IS NOT NULL AND seen_at IS NULL",
+    ).bind(now).bind(key).bind(person.to_string()).execute(&mut *tx).await?.rows_affected();
+    tx.commit().await?;
+    Ok(remote + shared > 0)
 }
 
 #[cfg(test)]

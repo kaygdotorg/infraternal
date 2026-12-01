@@ -303,6 +303,9 @@
 /* The text sits in the control slot: its first line is centred on the mark and the close button, and every further line hangs below
    it. A balanced wrap (toast.ts then trims the box to the longest line) gives two or three even lines and no one-word last line. */
 .ui-toast-message { min-width: 0; padding-block: calc((var(--ui-toast-ctl) - var(--ui-toast-line)) / 2); color: var(--fg); font-size: var(--text-body); font-weight: var(--fw-body); line-height: 1.4; text-wrap: pretty; overflow-wrap: anywhere; }
+/* Inline entity chips are 1.35em tall; 1.5 leading keeps wrapped chip lines clear of each other while staying centred on the mark (#710). */
+.ui-toast:has(.ui-entity) { --ui-toast-line: calc(var(--text-body) * 1.5); }
+.ui-toast:has(.ui-entity) .ui-toast-message { line-height: 1.5; }
 .ui-toast[data-lines="many"] .ui-toast-message { text-wrap: balance; }
 /* The mark is the round tick itself (it carries the .tick class), so it keeps its own size and is centred in the control slot by a margin. */
 .ui-toast > .ui-toast-marker { display: grid; width: 1.375rem; height: 1.375rem; flex: none; place-items: center; margin-top: calc((var(--ui-toast-ctl) - 1.375rem) / 2); }
@@ -1321,13 +1324,15 @@
 .bm-subhead { display: flex; align-items: center; height: var(--row); padding: 0 0.5rem; color: var(--fg-2); font: var(--fw-label) var(--text-secondary)/1.2 var(--font-mono); letter-spacing: 0; }
 
 /* Entity chips (entity-chip.ts): a recognised thing named in text. Text-height, on the baseline, one unit when the line
-   wraps, never animated. The fill is set inline from the palette tokens, so a theme switch recolours it with no script. */
+   wraps, never animated. The fill is set inline from the palette tokens, so a theme switch recolours it with no script.
+   `.ui-entity-name` participates in baseline alignment with `overflow: clip` (not `hidden`, which synthesises a bottom-edge
+   baseline), so the inline-flex chip inherits the label's alphabetic baseline instead of the leading SVG glyph's bottom edge (#710). */
 .ui-entity {
   display: inline-flex; align-items: center; gap: 0.3em; box-sizing: border-box; max-width: 100%; padding: 0 0.55em 0 0.45em;
   border-radius: var(--r-pill); font-weight: 500; line-height: 1.35; white-space: nowrap; text-shadow: none; vertical-align: baseline;
   letter-spacing: 0; transition: none; animation: none;
 }
-.ui-entity-name { overflow: hidden; text-overflow: ellipsis; }
+.ui-entity-name { min-width: 0; align-self: baseline; overflow: clip; text-overflow: ellipsis; }
 .ui-entity-glyph { flex: none; width: 0.9em; height: 0.9em; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .ui-entity-glyph.ui-entity-fill { fill: currentColor; stroke: none; }
 .ui-entity-initial { flex: none; min-width: 0.9em; text-align: center; font-size: 0.9em; font-weight: 600; line-height: 1; }

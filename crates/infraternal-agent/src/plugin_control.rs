@@ -444,6 +444,12 @@ impl Registry {
         })?
     }
 
+    /// The capabilities the server link offers now, for tests.
+    #[cfg(all(test, feature = "remote"))]
+    pub(crate) fn offered_capabilities(&self) -> u64 {
+        self.capabilities.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Resolve retained component intent before dialing, without inventing a plugin action.
     #[cfg(any(test, feature = "remote"))]
     pub(crate) async fn initialize_paths(&self) -> Result<(), PluginError> {

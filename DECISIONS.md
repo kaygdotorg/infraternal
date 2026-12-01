@@ -39,6 +39,10 @@ access (#341 B19).
    (`infraternal agent --fd 3`) that speaks the same protocol as a remote agent.
 10. **Always relay.** Traffic goes browser → server → agent. The browser is only
     a viewer.
+    - *Amended (owner, 2026-12-01, #580):* terminal and window traffic goes
+      directly between the client and the node by default ("yes ofc!"); the
+      route through the server stays until every client has a direct path,
+      then it is removed.
 11. **Transport legs.**
     - Browser ↔ server: WebSocket only (changed on 2026-10-06, decision 63).
       One multiplexed binary protocol with sequence numbers, so streams resume
@@ -99,6 +103,8 @@ access (#341 B19).
     snapshot plus a restore command). No HA: HA comes from Kubernetes or
     Proxmox. The server ships as a static binary with a systemd unit, and also
     as a container image.
+    - *Later (owner, 2026-12-01, #580):* the owner has opened HA work for
+      coordinators (see D416).
 20. **Platforms.** Agents first for linux x86_64 and aarch64. armv7 comes when
     CI is cheap, then macOS (host stats for Macs). FreeBSD only on demand. The
     server runs on linux x86_64 and aarch64.
@@ -115,12 +121,18 @@ access (#341 B19).
     the user's passkeys (WebAuthn PRF). Each key is wrapped once for each
     passkey and once for the recovery key. Unattended work never uses stored
     keys. It uses the identity of the agent.
+    - *Amended (owner, 2026-12-01, #609):* the credential proxy may use a
+      stored key for an AI agent's HTTP request when a grant made in the app
+      allows it ("i mean yes that's the entire point"). The AI agent never
+      reads the key. A terminal reads a value only after a fresh human
+      confirmation for that terminal session.
 
 ## Identity and access
 
 24. **Passkeys only.** Each user has one passkey and a recovery key
     (mandatory) and can add one more passkey (optional). No passwords.
     - *Later (owner, 2026-11-21, #557):* D375 A2 (2026-11-09) adds sign-in through an identity provider ("Continue with: Passkey, OIDC"), so passkeys are no longer the only way in.
+    - Exception (owner, 2026-12-01): a personal vault may add its own password on top of the passkey. It never replaces the passkey, it cannot be reset, and it needs 12 or more characters. Key derivation uses Argon2id (19 MiB, 2 passes, per the Secrets grill, #609).
 25. **Recovery key.** 24 words. Recovery waits 24 h. Signed-in devices can
     cancel it.
     *Pointer (2026-11-08, #341 B3):* D113 settles the delay: recovery is
@@ -148,6 +160,10 @@ access (#341 B19).
     separate repository `kayg/infraternal-enterprise`, so this repository has no
     `ee/` directory. D334 confirms that invites and multi-user management live
     there.
+    *Amended 2026-11-29 by the owner (#643):* Community has 6 users (D32), and
+    users 2 to 6 get in through basic invites in Community. Basic invites are
+    therefore part of the AGPL core and no longer commercial multi-user
+    management.
     - *Later (owner, 2026-11-21, #557):* commercial code is not an ee/ directory: it lives in kayg/infraternal-enterprise (D277).
 32. **Tiers.** Community: free, up to 6 users, all features, unlimited
     hosts. Enterprise: unlimited users, contact sales. Apps: a subscription
@@ -158,6 +174,8 @@ access (#341 B19).
     competitive free tier: [Tailscale Personal](https://tailscale.com/pricing)
     allows up to 6 users and [NetBird Free](https://netbird.io/pricing) up to
     5.
+    *Amended 2026-11-30 by the owner (#643):* the Community limit is six
+    active people. D411 sets the transition after a paid licence ends.
 33. **No paid feature work before there are users.** Build only the seams: the
     `ee/` directory, the license check and the role model.
 
@@ -377,6 +395,9 @@ access (#341 B19).
     the same persistence and resume. Browsers, CLIs and apps only subscribe
     and send input. When you close every client, nothing changes:
     notifications still come from the server.
+    - *Later (owner, 2026-12-01, #580):* SSH for setting up a new host runs
+      on the person's own device (app or CLI) by default; a jump node they
+      pick when the device cannot reach the host (see D416).
 76. **Restore after a reboot.** When a host reboots, its sessions are gone.
     infraternal offers to reopen the same tabs in the same directories, and
     the old scrollback stays visible above them, read-only.
@@ -691,6 +712,10 @@ access (#341 B19).
        optional;
      - if the agent loses the server, direct sessions **fail closed** after
        a short lease (about 60 s); the shim keeps running;
+       - *Amended (owner, 2026-12-01, #580):* superseded for mesh connections
+         and open sessions by D416 — nothing that already works stops when
+         the coordinator is down; only new joins, new grants and changes need
+         a coordinator.
      - **audit mode** (per deployment, host group or role) relays all bytes
        through the server. Session recording is done by the **agent**
        (signed, uploaded to the server), which works on every path; the
@@ -761,6 +786,9 @@ access (#341 B19).
      availability is planned later as a commercial (`ee/`) feature, not in
      the open product.
      - *Later (owner, 2026-11-21, #557):* commercial code is not an ee/ directory: it lives in kayg/infraternal-enterprise (D277).
+     - *Later (owner, 2026-12-01, #580):* the owner has opened HA work for
+       coordinators (see D416). Who gets HA (open vs. Enterprise) is unchanged
+       here; question 8 in `docs/design/coordination-role.md` is still open.
 137. **Transport proof before UI (T7):** the orchestrator enrolls o1, o2 and
      minipc01 with the operator join command and runs chaos tests
      (NetBird/Tailscale restarts, agent restarts, network loss, a 300 ms+
@@ -888,6 +916,12 @@ access (#341 B19).
        default.
      - Passwords are asked each time unless "remember (encrypted)" is
        chosen.
+     - *Amended (owner, 2026-12-01, #609):* the credential proxy may use a
+       stored key for an AI agent's HTTP request when a grant made in the app
+       allows it ("i mean yes that's the entire point"). The AI agent never
+       reads the key. A terminal reads a value only after a fresh human
+       confirmation for that terminal session. Stored SSH secrets for
+       installing infraternal agents stay owner-present only.
 149. **The sidebar is rearrangeable by direct drag and drop:** long-press on
      touch, or press and hold with a mouse, then drag. No drag handles.
 150. **Shared credentials (K6–K7):**
@@ -1103,8 +1137,10 @@ access (#341 B19).
      node can be a mesh peer, a relay (D131) and/or a backup host (D147).
      - **Stages:** stage 1 joins nodes (the server and infraternal agents);
        stage 2 adds user devices as native clients, **macOS first, then
-       iOS**. A browser cannot be a mesh peer: it reaches mesh hosts
-       through infraternal (terminals, VNC). Mesh stays optional (N2).
+       iOS**. ~~A browser cannot be a mesh peer: it reaches mesh hosts
+       through infraternal (terminals, VNC).~~ *(Superseded 2026-12-01; see
+       the browser and extension peer amendment below.)* Mesh stays optional
+       (N2).
      - **Stage 1 platforms:** Linux only (D161 set), using **kernel
        WireGuard**. macOS and Windows nodes follow with a **userspace
        engine** chosen by the owner from measured candidates
@@ -1137,6 +1173,12 @@ access (#341 B19).
      kernel's. That gap is tracked work, not an accepted cost. A
      userspace engine lets mesh SSH and published services on the
      node's mesh address be answered in-process (#221 S4, #281).
+     **Browser and extension peers amended (owner, 2026-12-01, #580):** a
+     browser page and the Chromium/Firefox extension become real mesh peers
+     ("yes please"): our Rust engine runs as WebAssembly and sends its
+     encrypted packets over WebTransport or a WebSocket to a relay, since a
+     browser cannot send UDP. The WebAssembly peer in the browser is built
+     first; the extension follows.
 164. **Mesh membership and access:**
      - **Automatic join:** every infraternal agent joins the mesh.
      - **Deny by default:** a joined node reaches only the server until
@@ -1201,6 +1243,12 @@ access (#341 B19).
        with their passkey. The CA key is wrapped once per administrator
        (as with device keys, D151), and granting or revoking the role
        rewraps it.
+     - **Owner, 2026-12-01 (#643):** A new administrator confirms with
+       their own passkey while the CA is unlocked to seal their copy.
+     - Revocation stops the server from accepting that administrator's copy.
+       An offline copy they kept still holds the CA signing key. Replace the
+       CA root to stop trusting that key.
+       [CA root replacement plan (#696)](https://git.kayg.org/kayg/infraternal/issues/696)
      - **While locked**, existing connections and infraternal agent
        reconnects keep working (verifying needs only the public CA
        certificate). Only enrolling new hosts and renewing certificates
@@ -1267,9 +1315,16 @@ access (#341 B19).
      binary size caps and the 16/64 KiB approval bands. The cap and ratchet
      wording here is history; sizes are now measured and reported, not capped.
 174. **Type scale: one text size, bigger touch targets (owner, 2026-10-08):**
-     text sizes follow the sign-in card on every platform (no larger phone
-     text scale); touch devices get 44 px targets through padding and row
-     height only. Supersedes the separate touch text scale in TASTE.md.
+     ~~text sizes follow the sign-in card on every platform (no larger phone
+     text scale);~~ *(Superseded 2026-12-01; see amendment below.)* touch
+     devices get 44 px targets through padding and row height only. Supersedes
+     the separate touch text scale in TASTE.md.
+     **Superseded (owner, 2026-12-01, #691):** "agreed" to Q1 of
+     `docs/design/design-foundations.md` (commit `665d4dedc` on
+     `j1524-design-foundations`). Text sizes follow each platform instead of
+     one text size everywhere: phone web body 17 px, labels 15 px, captions
+     13 px; desktop and Mac values per `docs/design/design-foundations.md`
+     (section 4). Also amends the phone sizes in D372 and D373.
 175. **Maple Mono NF is the default font (owner, 2026-10-08):** the UI and the
      terminal use Maple Mono NF (SIL OFL 1.1, AGPL-compatible) instead of
      Geist Mono, for its cursive italics, ligatures and Nerd Font glyphs
@@ -3125,6 +3180,8 @@ access (#341 B19).
      - **Email (Q4):** optional, never part of sign-in. It is required only
        to invite people, which is an EE feature, or it comes from the
        identity provider with OIDC.
+       *Pointer (2026-11-29, #643):* basic invites are now a Community feature
+       (D31, D334); this entry's "EE feature" wording is superseded for them.
      - **Organisation and role (Q5):** shown only with more than one person
        (EE). Community shows neither.
      - **The pill (Q6):** unchanged (picture, name, username), plus one amber
@@ -3165,6 +3222,8 @@ access (#341 B19).
      else cannot sign in until a valid key is entered, and their data,
      sessions and settings are kept, not deleted. The warning starts
      before the end date and names how many people will lose access.
+     *Superseded on 2026-11-30 by the owner (#643):* use D411's six-person
+     limit, grace period and owner-controlled swaps.
 288. **`infraternal mux`: sessions are automatable from inside a session
      (owner, 2026-10-15; extends D241):**
      - **A deliberate command, never an escape sequence (Q1):** `infraternal
@@ -3810,6 +3869,9 @@ access (#341 B19).
      signing material) and offers people a simple interface for their
      infrastructure secrets. OpenBao is MPL-2.0 and runs as a separate
      process, not linked.
+     - Obsolete (owner, 2026-12-01, #609): "openbao is no longer a thing".
+       Program keys live in KeePass vaults like any other secret; AI agents
+       use them through the credential proxy and never read them.
 321. **macOS releases are signed and notarized (owner, 2026-11-03):** an
      arm64 macOS infraternal CLI/agent and the capture helper ship signed
      with the owner's Apple Developer ID and notarized. Signing material
@@ -3966,6 +4028,9 @@ access (#341 B19).
        "it was for you! ... but we need that to be in an ee repo". Invites
        and multi-user management live in a separate EE repository (D31);
        its structure is grilled first.
+       *Amended 2026-11-29 by the owner (#643):* basic invites move to
+       Community, so that users 2 to 6 (D32) can get in. The rest of
+       multi-user management stays in the Enterprise repository.
      - No `hosts remove --retain`: "this makes no sense. what situation
        would this be helpful in? isn't our agent already small enough".
 335. **Mac shells and re-adding a machine from another server (owner,
@@ -4606,13 +4671,18 @@ access (#341 B19).
      `ui-consistency-j195-deferred` merge after a fresh capture check, and
      the audit's open questions were answered inline, all as recommended.
      - One type system: every text reads the sign-in-derived roles, and
-       the phone size is set once (body 15 px, labels 13 px on phones).
+       ~~the phone size is set once (body 15 px, labels 13 px on phones).~~
+       - *Amended (owner, 2026-12-01, #691):* phone web sizes follow D174's
+         2026-12-01 supersession ("agreed" to `docs/design/design-foundations.md`
+         Q1): body 17 px, labels 15 px, captions 13 px.
      - Radii: add an extra-small step (0.375 rem); nested corners stay
        computed from their parent; other one-offs round to the nearest step.
      - TASTE's grid becomes "4 px with 2 px half steps"; 3 and 5 px values
        round.
      - Controls and settings rows share one height token (32 px desktop);
        list rows (28 px) and pills (38 px) stay.
+       - *Pointer (owner, 2026-12-01, #691):* see D417 for row heights
+         (one-line rows 32 px, two-line rows 44 px).
      - A 14 px small-icon token; hard-coded 16 px icons read the icon token,
        so they grow on touch.
      - Three durations: 120 ms press, 180 ms popover, 240 ms panel (keyboard
@@ -4626,10 +4696,14 @@ access (#341 B19).
 
 373. **Morning answers (owner, 2026-11-09):** answered inline, all as
      recommended.
-     - Phone rows: palette result rows and sidebar names use the 15 px body
-       size on phones; only true labels (eyebrows, captions, field labels)
-       are 13 px. TASTE's "phone text 15-16 px or larger" stays (refines
+     - Phone rows: palette result rows and sidebar names use the ~~15 px~~
+       body size on phones; only true labels (eyebrows, captions, field labels)
+       are ~~13 px~~. TASTE's "phone text 15-16 px or larger" stays (refines
        D372).
+       - *Amended (owner, 2026-12-01, #691):* phone web sizes follow D174's
+         2026-12-01 supersession ("agreed" to `docs/design/design-foundations.md`
+         Q1): body 17 px (including palette result rows and sidebar names),
+         labels 15 px, captions 13 px.
      - Programs copying to the clipboard (OSC 52, #440): copies from the
        terminal in use land automatically with a "Copied from the terminal"
        notice, and Settings gets "Programs can copy to your clipboard", on
@@ -4660,6 +4734,10 @@ access (#341 B19).
        or their own identity provider. Inviting others, extra users and
        local groups are EE. Supersedes the multi-user parts of D30, D154
        and D187 for Community.
+       *Amended 2026-11-29 by the owner (#643):* Community has 6 users (D32),
+       and users 2 to 6 get in through basic invites in Community. This replaces
+       "one person" and makes basic invites a Community feature; local groups
+       stay in Enterprise (D31, D334).
      - **Proxy engine (A15; closes D316's open choice):** Traefik is the
        proxy engine, run as a managed sidecar in its own cgroup (D320,
        D336). D7 notes that some components (Traefik, OpenBao) run as
@@ -5340,6 +5418,12 @@ access (#341 B19).
        zero and the anti-flap rule (D313 Q5) stays. Until anything is
        measured, the pair uses the lower host id's home relay, so both ends
        agree.
+     - **Q6/Q7 amendment (owner, 2026-12-01, #676):** On restart, wake, or a
+       network change, start the direct path and the relay path at once. Use
+       the first path that passes its checks. Later changes follow the existing
+       path choice and anti-flap rules. This replaces the direct-first rule and
+       its 5.5 s relay backstop for these three events. The owner wants recovery
+       to be “extremely fast and reliable.”
      - **Q8 privacy:** link requests carry opaque session tokens instead of
        host ids. No padding, cover traffic or second hop. Relays keep
        counters only, never per-pair logs.
@@ -5396,6 +5480,7 @@ access (#341 B19).
        versions and 512 KiB of history by default, oldest dropped first, both
        changeable in settings. History cannot be switched off: a stored value
        of 0 means the default (Q18).
+     - Owner, 2026-12-01 (#609): the full-vault drop rule stays off.
      - **Save cost (measured 2026-11-30, #609):** the check that a saved vault
        opens again before it replaces the stored copy takes one save from
        36.9 to 55.6 ms (500 items) and from 107 to 232 ms (500 items with 5
@@ -5407,9 +5492,7 @@ access (#341 B19).
        CPace on P-256, and only after an independent review of that crate. No
        key-exchange crate is added now. D152 does not list a typed code, so
        building it amends D152.
-     - **D24 (noted 2026-12-01, #609):** D24 ("No passwords") will need an
-       amendment if the owner approves a per-vault password. D24 is unchanged
-       until then.
+     - D24 now has the owner's per-vault password exception (2026-12-01).
 
 406. **A public route has a 30 s lease (owner, 2026-11-29, #640, follows
      D403):**
@@ -5498,6 +5581,28 @@ access (#341 B19).
        are ordinary admin actions. D400 still allows the local operator
        to run updates without a passkey. Its remote proof follows D333.
 
+411. **Community keeps six active people after a 14-day grace period
+     (owner, 2026-11-30, #643; refines D32 and supersedes D287):**
+     - Community provides six active places. Licence validation and the code
+       that lifts that limit live in the Enterprise repository (D277).
+       The Community server provides an interface for Enterprise to report
+       the end time of a valid licence.
+     - If the server has more than six active people and no valid licence,
+       it starts a 14-day grace period. This also applies when a Community
+       server first opens a database with more than six active people.
+       The server uses its clock, keeps the deadline across restarts, and
+       audits the transition. The owner sees a banner each day with the
+       deadline date.
+     - At the deadline, the owner and the first five people to join keep
+       access by default. The server suspends the rest. It refuses sign-in,
+       ends sessions, and refuses device and mesh access for those people.
+       It keeps their data and credentials.
+     - The owner can choose who keeps access by swapping people in
+       Settings → People or with `infraternal people`, including during
+       the grace period.
+     - If the total number of people drops to six or less, or a valid
+       licence returns, the server restores suspended accounts at once.
+
 412. **Virtual Machines use Cloud Hypervisor on Linux and join the mesh by
      default (owner, 2026-11-30, #673, refines D178 and extends D34):**
      - **Scope and name.** Use Virtual Machines in the app and docs. Keep
@@ -5535,3 +5640,68 @@ access (#341 B19).
      - Recorded 2026-12-01 from the owner answers in
        `docs/design/secrets-access-grill-v5.md`, commit `99362cfba` on
        `j1375-secrets-one-product`.
+
+414. **A server keeps the newest 3 downloaded releases and removes older
+     ones (owner, 2026-12-01, #580):**
+     - Keep the newest 3 downloaded release directories on a server and
+       remove older ones.
+     - **Reason:** undo needs the previous release, and keeping 3 gives
+       margin. Without retention, prod accumulated 28 releases at about
+       100 MB each.
+
+415. **Credential proxy slice 1 is HTTP only, CLI-first, backed by a
+     KeePass vault on a separate proxy node, with app-only grants (owner,
+     2026-12-01, #609; follows D23, D148, D410):**
+     - **Scope and order.** Slice 1 supports HTTP only and is tested from
+       the CLI first ("test it with the CLI, the GUI has a long way to go").
+     - **Key storage.** Proxy keys come from a small KeePass vault on the
+       proxy node. The AI agent uses keys through the proxy and never reads
+       them.
+     - **Node separation.** The AI agent's own machine may never hold the
+       proxy role.
+     - **Grants.** Grants come from the app only (D410, no exception).
+
+416. **The server becomes the coordinator role (owner, 2026-12-01, #580;
+     extends D163, D197, D402; amends D10, D128; opens HA work under D19, D136):**
+     - **Coordinator role only.** The server becomes the coordinator role. It
+       only coordinates; other duties are node roles (logs, canvas/UI,
+       publish, relay, Secrets, credential proxy, backup): "the server should
+       become a role coordinator and it should only do coordination while the
+       nodes marked as logs should do logs, marked as canvas should have
+       canvas/ui, marked as publish should be able to publish services".
+     - **Original canvas direction.** Detaching the canvas into the clients
+       was the original idea so that the server does not see the actual
+       traffic.
+     - **Trust model.** The server stays trusted (D8).
+     - **Order.** Less traffic through the server first, then HA.
+     - **HA.** Active/active coordinators with an odd number (3) later; the
+       first slice is one active and one standby that the owner promotes. The
+       replication library is a foundation choice brought to the owner with
+       measurements.
+     - **Grant key.** Session permissions are signed by a separate
+       short-lived grant key that the CA certifies (owner, 2026-12-01,
+       agreed).
+     - **Coordinator outage.** Nothing that already works stops when the
+       coordinator is down (owner, 2026-12-01): "the whole point of the mesh
+       is that learnt and discovered nodes and open connections continue to
+       work". Only new joins, new grants and changes need a coordinator.
+     - **Host setup over SSH.** SSH for setting up a new host runs on the
+       person's own device (app or CLI) by default; a jump node they pick
+       when the device cannot reach the host (owner, 2026-12-01: "correct!").
+
+417. **Design foundations for the new app shell (owner, 2026-12-01, #691;
+     amends D372):** owner replied "agreed" to all 8 recommendations in
+     `docs/design/design-foundations.md` (commit `665d4dedc` on
+     `j1524-design-foundations`; Q1 is recorded under D174):
+     - **Icon line weight.** Icon lines are 1.5 px on screen.
+     - **Selected row.** The selected row is a soft tint plus an
+       accent-coloured row icon.
+     - **Heading size.** One H1 per window: 20 px desktop, 22 px phone.
+     - **Row heights.** One-line rows are 32 px, two-line rows are 44 px
+       (D372 points here).
+     - **Phone tab bar.** Four tabs the person chooses plus More (a scrolling
+       variant is compared on a real phone before final).
+     - **Phone search.** A fixed Search button on the bottom bar; pull-down
+       only as an extra on lists.
+     - **Desktop sidebar.** Three scroll blocks (Workspaces, sections, Inbox)
+       when the window is at least about 560 px high; one scroll otherwise.

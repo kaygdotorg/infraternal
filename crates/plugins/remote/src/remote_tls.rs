@@ -214,6 +214,37 @@ const RECOVERY_PROTOCOL: &[u8] = b"infraternal/remote-recovery/1";
 const ALPN_WITH_RECOVERY: &[u8] = b"\x0dinfraternal/1\x1dinfraternal/remote-recovery/1";
 const HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Bound one step of an outgoing dial. A step that runs out of time is a timeout,
+/// never a refusal: only a refusal may start identity recovery (#580).
+async fn within<T>(step: impl Future<Output = T>) -> io::Result<T> {
+    tokio::time::timeout(HANDSHAKE, step)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the server did not answer in time"))
+}
+
+/// A failed outgoing handshake: the socket's own failure when there is one, such as
+/// a reset connection; a connection that just ended; and otherwise a refusal.
+fn handshake_failure(error: openssl::ssl::Error) -> io::Error {
+    use openssl::ssl::ErrorCode;
+    // An end of stream has no socket error. OpenSSL reports it as a system-call
+    // failure without one, or by this reason, depending on its version.
+    let ended = match error.ssl_error() {
+        None => matches!(error.code(), ErrorCode::SYSCALL | ErrorCode::ZERO_RETURN),
+        Some(stack) => stack.errors().iter().any(|entry| {
+            entry
+                .reason()
+                .is_some_and(|reason| reason.contains("unexpected eof"))
+        }),
+    };
+    error.into_io_error().unwrap_or_else(|_| {
+        if ended {
+            io::ErrorKind::UnexpectedEof.into()
+        } else {
+            denied()
+        }
+    })
+}
+
 fn configure(
     context: &mut openssl::ssl::SslContextBuilder,
     identity: &Identity,
@@ -321,7 +352,7 @@ pub fn recovery_client_config(roots: &[X509]) -> io::Result<SslConnector> {
 }
 /// Dial only an outgoing connection and verify the server name before exposing bytes.
 /// # Errors
-/// Refuses network/deadline errors or failed mutual certificate/name verification.
+/// Fails as [`dial_over`] does, or with the TCP connect's own error or deadline.
 pub async fn dial(
     address: SocketAddr,
     name: &str,
@@ -334,7 +365,8 @@ pub async fn dial(
 /// the server name, exactly as [`dial`] does on a fresh TCP socket. The
 /// HTTPS fallback uses it inside its WebSocket (#559).
 /// # Errors
-/// Refuses a deadline or failed mutual certificate/name verification.
+/// Fails with [`io::ErrorKind::TimedOut`] at the deadline and with the socket's error
+/// when the connection breaks; refuses failed mutual certificate/name verification.
 pub async fn dial_over(
     carrier: Carrier,
     name: &str,
@@ -346,10 +378,9 @@ pub async fn dial_over(
         .into_ssl(name)
         .map_err(|_| denied())?;
     let mut stream = tokio_openssl::SslStream::new(ssl, carrier).map_err(|_| denied())?;
-    tokio::time::timeout(HANDSHAKE, std::pin::Pin::new(&mut stream).connect())
-        .await
-        .map_err(|_| denied())?
-        .map_err(|_| denied())?;
+    within(std::pin::Pin::new(&mut stream).connect())
+        .await?
+        .map_err(handshake_failure)?;
     finish(stream, true)
 }
 
@@ -409,10 +440,9 @@ pub async fn dial_recovery(
         .into_ssl(name)
         .map_err(|_| denied())?;
     let mut stream = tokio_openssl::SslStream::new(ssl, socket).map_err(|_| denied())?;
-    tokio::time::timeout(HANDSHAKE, std::pin::Pin::new(&mut stream).connect())
-        .await
-        .map_err(|_| denied())?
-        .map_err(|_| denied())?;
+    within(std::pin::Pin::new(&mut stream).connect())
+        .await?
+        .map_err(handshake_failure)?;
     if stream.ssl().verify_result() != X509VerifyResult::OK
         || stream.ssl().selected_alpn_protocol() != Some(RECOVERY_PROTOCOL)
     {
@@ -426,35 +456,50 @@ pub async fn dial_recovery(
         server_leaf: Some(server_leaf),
     })
 }
+
+/// A TCP connection, or why there is none. An unanswered one is a timeout, never a
+/// refusal of this identity, which would start identity recovery (#580).
+async fn connected<T>(connect: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    within(connect).await?
+}
+
 /// Keep connection construction separate so OS liveness can be verified on the
 /// actual outgoing socket before the encrypted channel owns its split halves.
 async fn dial_socket(address: SocketAddr) -> io::Result<tokio::net::TcpStream> {
-    let socket = tokio::time::timeout(HANDSHAKE, tokio::net::TcpStream::connect(address))
-        .await
-        .map_err(|_| denied())??;
+    let socket = connected(tokio::net::TcpStream::connect(address)).await?;
     socket.set_nodelay(true)?;
     #[cfg(feature = "agent")]
-    {
-        use nix::sys::socket::{setsockopt, sockopt};
-        // A silent server outage otherwise leaves an idle fallback established
-        // indefinitely. Kernel probes need no daemon heartbeat or idle wakeups.
-        setsockopt(&socket, sockopt::KeepAlive, &true)?;
-        #[cfg(target_os = "linux")]
-        {
-            setsockopt(&socket, sockopt::TcpKeepIdle, &30)?;
-            // Also bound outstanding writes: keepalive alone only covers idle
-            // sockets, and a queued write can otherwise use the long TCP retry limit.
-            setsockopt(&socket, sockopt::TcpUserTimeout, &60_000)?;
-        }
-        #[cfg(target_os = "macos")]
-        setsockopt(&socket, sockopt::TcpKeepAlive, &30)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            setsockopt(&socket, sockopt::TcpKeepInterval, &10)?;
-            setsockopt(&socket, sockopt::TcpKeepCount, &3)?;
-        }
-    }
+    bound_silence(&socket)?;
     Ok(socket)
+}
+
+/// Bound how long an outgoing TCP link may stay silent, for every link to the server.
+///
+/// Kernel keepalive probes end an idle one whose peer vanished, without a daemon
+/// heartbeat or idle wakeups. On Linux a write may also stay unacknowledged for 60 s at
+/// most. That ends a link whose own address went away, as after a network change: the
+/// kernel then sends nothing and reports no error, and without a limit the link lasts
+/// until its retry limit, about a quarter of an hour (#580).
+/// # Errors
+/// Reports a socket that refuses an option.
+#[cfg(feature = "agent")]
+pub fn bound_silence(socket: &tokio::net::TcpStream) -> io::Result<()> {
+    use nix::sys::socket::{setsockopt, sockopt};
+    setsockopt(socket, sockopt::KeepAlive, &true)?;
+    #[cfg(target_os = "linux")]
+    {
+        setsockopt(socket, sockopt::TcpKeepIdle, &30)?;
+        // Keepalive alone only covers idle sockets: a queued write needs its own bound.
+        setsockopt(socket, sockopt::TcpUserTimeout, &60_000)?;
+    }
+    #[cfg(target_os = "macos")]
+    setsockopt(socket, sockopt::TcpKeepAlive, &30)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        setsockopt(socket, sockopt::TcpKeepInterval, &10)?;
+        setsockopt(socket, sockopt::TcpKeepCount, &3)?;
+    }
+    Ok(())
 }
 
 /// Authenticate a server-side accepted socket before handing it to host admission.
@@ -568,6 +613,7 @@ fn channel(stream: Stream) -> TcpTls {
     }
 }
 
+/// TLS fixtures and the tests of how a failed dial is reported.
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests {
     #[cfg(test)]
@@ -687,6 +733,124 @@ pub mod tests {
             getsockopt(&socket, sockopt::TcpUserTimeout).unwrap(),
             60_000
         );
+    }
+
+    /// J1495-7: a TCP dial that nobody answers ends as a timeout, never as a refusal of
+    /// this identity, which would start identity recovery. Linux only: a full listener
+    /// queue stays silent there.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unanswered_address_is_a_timeout_not_a_refusal() {
+        // A listener that takes no connection, its queue full: further ones get no answer.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut queued = Vec::new();
+        loop {
+            let wait = std::time::Duration::from_millis(200);
+            match tokio::time::timeout(wait, tokio::net::TcpStream::connect(address)).await {
+                Ok(connected) => queued.push(connected.unwrap()),
+                Err(_) => break,
+            }
+            assert!(queued.len() < 16, "the listener's queue never filled");
+        }
+        tokio::time::pause();
+        let failed = dial_socket(address).await.unwrap_err();
+        assert_eq!(failed.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// A server that does not answer is a timeout, not a refusal: only a refusal may
+    /// start identity recovery (#580).
+    #[tokio::test(start_paused = true)]
+    async fn a_handshake_that_runs_out_of_time_is_reported_as_a_timeout() {
+        let ca = root();
+        let config =
+            client_config(&leaf(&ca, false), std::slice::from_ref(&ca.certificate)).unwrap();
+        let (near, _silent) = tokio::io::duplex(65_536);
+        let error = dial_over(Carrier::Tunnel(Box::new(near)), "localhost", &config)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// A connection that ends during the handshake is a broken connection, not a
+    /// refusal: a server that refuses says so.
+    #[tokio::test]
+    async fn a_handshake_cut_off_by_the_network_is_not_a_refusal() {
+        use tokio::io::AsyncReadExt as _;
+        let ca = root();
+        let config =
+            client_config(&leaf(&ca, false), std::slice::from_ref(&ca.certificate)).unwrap();
+        let (near, mut far) = tokio::io::duplex(65_536);
+        let cut = tokio::spawn(async move {
+            // Take the first flight, answer nothing and close.
+            let mut flight = [0; 64];
+            far.read_exact(&mut flight).await.unwrap();
+        });
+        let error = dial_over(Carrier::Tunnel(Box::new(near)), "localhost", &config)
+            .await
+            .err()
+            .unwrap();
+        assert_ne!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        cut.await.unwrap();
+    }
+
+    /// A TCP connection nobody answers is a timeout; a refused one stays refused.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_tcp_connect_is_a_timeout() {
+        let silent = connected(std::future::pending::<io::Result<()>>()).await;
+        assert_eq!(silent.err().unwrap().kind(), io::ErrorKind::TimedOut);
+        let refused = connected(std::future::ready(Err::<(), _>(
+            io::ErrorKind::ConnectionRefused.into(),
+        )))
+        .await;
+        assert_eq!(
+            refused.err().unwrap().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+    }
+
+    /// A recovery dial the network cuts off is not reported as a refusal either.
+    #[tokio::test]
+    async fn a_cut_recovery_dial_is_not_a_refusal() {
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let cut = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Take the first flight, answer nothing and close.
+            let mut hello = [0; 4_096];
+            let _ = socket.read(&mut hello).await;
+        });
+        let config = openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls_client())
+            .unwrap()
+            .build();
+        let error = dial_recovery(address, "localhost", &config)
+            .await
+            .err()
+            .unwrap();
+        assert_ne!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        cut.await.unwrap();
+    }
+
+    /// Bytes that are no TLS answer are still a refusal.
+    #[tokio::test]
+    async fn an_answer_that_is_not_tls_is_refused() {
+        use tokio::io::AsyncWriteExt as _;
+        let ca = root();
+        let config =
+            client_config(&leaf(&ca, false), std::slice::from_ref(&ca.certificate)).unwrap();
+        let (near, mut far) = tokio::io::duplex(65_536);
+        far.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            .await
+            .unwrap();
+        let error = dial_over(Carrier::Tunnel(Box::new(near)), "localhost", &config)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[tokio::test]

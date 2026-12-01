@@ -32,7 +32,6 @@ use infraternal_plugin_remote::enrollment::{JoinInvitation, JoinRefusalReason, M
 use infraternal_sign_in::{
     DeviceApproval, DeviceRedeemRequest, join_approval_link, parse_start_response,
 };
-use qrcodegen::{QrCode, QrCodeEcc};
 use serde_json::json;
 use std::{
     env, fs,
@@ -943,23 +942,9 @@ fn machine_key_short(fingerprint: &str) -> Option<String> {
     )
 }
 
-/// Pack two QR rows into each terminal line, with a four-module quiet zone.
+/// Draw the same terminal QR used for other browser approval links.
 fn approval_qr(link: &str) -> Result<String, Failure> {
-    let qr = QrCode::encode_text(link, QrCodeEcc::Low).map_err(|_| Failure::Failed)?;
-    let size = qr.size();
-    let mut rendered = String::new();
-    for y in (-4..size + 4).step_by(2) {
-        for x in -4..size + 4 {
-            rendered.push(match (qr.get_module(x, y), qr.get_module(x, y + 1)) {
-                (true, true) => '█',
-                (true, false) => '▀',
-                (false, true) => '▄',
-                (false, false) => ' ',
-            });
-        }
-        rendered.push('\n');
-    }
-    Ok(rendered)
+    crate::sign_in::terminal_qr(link).ok_or(Failure::Failed)
 }
 
 /// Whether the stream the approval code goes to (stderr under `--json`, else

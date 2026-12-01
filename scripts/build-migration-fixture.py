@@ -674,11 +674,39 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
         "UPDATE remote_hosts SET revoked_at = ? WHERE id = ?",
         (T0 + 500, h_revoked),
     )
+    if "people_invites" in table_names(conn):
+        conn.execute(
+            "INSERT INTO people_invites(id, username, token_hash, inviter, admin, expires) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (uuid_str(900), "fixture-invite", "synthetic-invite-digest", "u-owner", 0, T0 + 86_400),
+        )
+        conn.execute(
+            "INSERT INTO people_login_cleanup(person, host, retry_at) VALUES (?, ?, ?)",
+            ("u-bob", b"", T0 + 600),
+        )
+    if "ca_copy_retirements" in table_names(conn):
+        # Alice has since received generation 2, while the old wrap awaits deletion.
+        conn.execute(
+            "INSERT INTO ca_copy_retirements(user_id, generation) VALUES (?, ?)",
+            ("u-alice", 1),
+        )
     conn.commit()
 
 
-def verify_database(conn: sqlite3.Connection) -> list[str]:
-    """Check integrity_check, foreign_key_check, and that every table has >= 1 row."""
+def table_names(conn: sqlite3.Connection) -> set[str]:
+    """Enumerate user tables for coverage and upgrade checks."""
+    return {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+    }
+
+
+def verify_database(
+    conn: sqlite3.Connection, *, allow_empty: frozenset[str] = frozenset()
+) -> list[str]:
+    """Check integrity, foreign keys, and rows in every table the fixture covers."""
     errors: list[str] = []
     integrity = [row[0] for row in conn.execute("PRAGMA integrity_check").fetchall()]
     if integrity != ["ok"]:
@@ -686,15 +714,8 @@ def verify_database(conn: sqlite3.Connection) -> list[str]:
     fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
     if fk_violations:
         errors.append(f"PRAGMA foreign_key_check failed: {fk_violations}")
-    tables = [
-        row[0]
-        for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' "
-            "AND name NOT LIKE 'sqlite_%' ORDER BY name"
-        ).fetchall()
-    ]
     empty = []
-    for table in tables:
+    for table in sorted(table_names(conn) - allow_empty):
         count = conn.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]
         if count == 0:
             empty.append(table)
@@ -767,14 +788,23 @@ def check_fixture(fixture: Path) -> int:
         up_conn = sqlite3.connect(upgraded)
         try:
             up_conn.execute("PRAGMA foreign_keys = ON")
+            original_tables = table_names(up_conn)
             pending = apply_migrations(up_conn, discover_migrations())
-            errors = verify_database(up_conn)
+            # A new table may need deliberate application data after the upgrade.
+            # Existing fixture tables must still have rows after every migration.
+            errors = verify_database(
+                up_conn, allow_empty=frozenset(table_names(up_conn) - original_tables)
+            )
             if errors:
                 for error in errors:
                     print(f"migration fixture upgrade: {error}", file=sys.stderr)
                 return 1
         finally:
             up_conn.close()
+        # The new schema must also seed every table deterministically when built
+        # at the current head, including tables that start empty on upgrade.
+        if pending:
+            build_fixture(Path(tmp) / "current.sqlite")
 
     digest = hashlib.sha256(fixture.read_bytes()).hexdigest()[:16]
     print(

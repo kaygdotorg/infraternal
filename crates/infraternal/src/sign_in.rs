@@ -1178,3 +1178,23 @@ fn fail(json_output: bool, failure: Failure) -> ExitCode {
     }
     emit(result, json_output, exit_for_failure(failure))
 }
+
+/// Pack two QR rows into each terminal line, with a four-module quiet zone.
+#[cfg(any(machine_up, feature = "plugin-server"))]
+pub(crate) fn terminal_qr(link: &str) -> Option<String> {
+    let qr = qrcodegen::QrCode::encode_text(link, qrcodegen::QrCodeEcc::Low).ok()?;
+    let size = qr.size();
+    let mut rendered = String::new();
+    for y in (-4..size + 4).step_by(2) {
+        for x in -4..size + 4 {
+            rendered.push(match (qr.get_module(x, y), qr.get_module(x, y + 1)) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            });
+        }
+        rendered.push('\n');
+    }
+    Some(rendered)
+}

@@ -23,6 +23,7 @@ export async function authorityStatus(): Promise<AuthorityStatus> {
   if (status.available !== undefined && typeof status.available !== "boolean") throw new ServiceError("Host connection status needs a server update. Try again.");
   if (typeof status.initialized !== "boolean" || (status.locked !== null && typeof status.locked !== "boolean")) throw new ServiceError("Host connections need a server update before setup is available.");
   if (status.clock_healthy !== undefined && typeof status.clock_healthy !== "boolean") throw new ServiceError("Host connection status needs a server update. Try again.");
+  if (status.pending_copy !== undefined && typeof status.pending_copy !== "boolean") throw new ServiceError("Host connection status needs a server update. Try again.");
   if (status.roots !== undefined && (!Array.isArray(status.roots) || status.roots.some((root) => !validRootStatus(root)))) {
     throw new ServiceError("Host connection status needs a server update. Try again.");
   }
