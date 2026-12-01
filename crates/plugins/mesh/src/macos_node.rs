@@ -96,7 +96,7 @@ pub(crate) fn authority_replacement_crash_checkpoint() {
 }
 
 /// The routing-socket listener that announces underlay changes to live sessions (#483).
-mod underlay;
+pub(crate) mod underlay;
 
 /// Shared device runtime specialized with the Mac host effects.
 type RuntimeState = infraternal_mesh_node::engine::runtime::RuntimeState<MacHostNet>;
