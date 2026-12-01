@@ -7,7 +7,7 @@ use infraternal_plugin_secrets::proxy_policy::{Destination, GrantScope, Program,
 #[tokio::test]
 async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() {
     let _guard = SERIAL.lock().await;
-    let f = fixture().await;
+    let mut f = fixture().await;
     let key = zeroize::Zeroizing::new(random());
     sqlx::query(
         "INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at)
@@ -60,16 +60,23 @@ async fn the_app_tap_is_required_and_a_standing_program_cannot_become_a_proxy() 
         .await
         .unwrap();
     assert!(shown["scope"]["expires_at"].is_null());
-    bind_tap(
-        &f.auth,
-        &f.session,
-        json!({"kind":"secrets.proxy.grant","request":shown["request"]}),
-        NOW,
-    )
-    .await;
+    let action = TapAction::ProxyGrant {
+        request: str_field(&shown, "request").to_owned(),
+    };
+    let start = f
+        .auth
+        .login_start_for(&f.user, Some(&action), NOW)
+        .await
+        .unwrap();
+    let proof = f.software.login(&start, ORIGIN, true);
+    let tapped_session = f
+        .auth
+        .login_finish(str_field(&start, "ceremony"), proof, "browser", NOW)
+        .await
+        .unwrap();
     let approval = f
         .auth
-        .proxy_grant_approve(&f.session, code, NOW)
+        .proxy_grant_approve(&tapped_session, code, NOW)
         .await
         .unwrap();
     let approved = f.auth.proxy_grant_result(&key, code, NOW).await.unwrap();
