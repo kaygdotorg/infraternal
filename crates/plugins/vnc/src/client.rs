@@ -198,6 +198,23 @@ impl std::fmt::Debug for Event {
 
 /// A connected RFB client with one retained picture and at most one update in flight.
 ///
+/// Whether an admitted target has supplied its current full picture.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PictureStage {
+    /// Initial negotiation may accept input while the first refresh is in flight.
+    #[cfg(any(
+        test,
+        feature = "test-support",
+        target_os = "linux",
+        target_os = "macos"
+    ))]
+    Starting,
+    /// Discard old coordinates until the refreshed picture arrives.
+    Resizing,
+    /// The latest picture is available and its coordinates are current.
+    Ready,
+}
+
 /// A byte stream alone cannot enter the unauthenticated local console protocol.
 ///
 /// ```compile_fail
@@ -224,10 +241,8 @@ pub struct Client<S> {
     full_deadline: Option<Instant>,
     /// Absolute deadline for a holder-generated input release.
     release_deadline: Option<Instant>,
-    /// True once a completed refresh can serve a snapshot.
-    ready: bool,
-    /// Pointer input waits for the first complete frame in the new coordinates.
-    pointer_fenced: bool,
+    /// Owns the snapshot and pointer fence state.
+    picture: PictureStage,
     /// True after a successful framebuffer request and before its reply.
     requested: bool,
     /// True after an I/O or protocol error, which can leave the stream mid-message.
@@ -271,8 +286,7 @@ impl<S: Read + Write> Client<S> {
             access: Access::default(),
             full_deadline: Some(deadline),
             release_deadline: None,
-            ready: false,
-            pointer_fenced: false,
+            picture: PictureStage::Starting,
             requested: false,
             failed: false,
         };
@@ -283,7 +297,7 @@ impl<S: Read + Write> Client<S> {
     /// Borrows the latest complete picture for a joining viewer.
     #[must_use]
     pub fn frame(&self) -> Option<&Framebuffer> {
-        (self.ready && !self.failed).then_some(&self.frame)
+        (self.picture == PictureStage::Ready && !self.failed).then_some(&self.frame)
     }
 
     /// Requests another update after the holder has processed the previous reply.
@@ -295,7 +309,7 @@ impl<S: Read + Write> Client<S> {
         if self.requested || self.output.has_request() {
             return Ok(());
         }
-        self.request(self.ready)
+        self.request(self.picture == PictureStage::Ready)
     }
 
     /// Polls one server message from a nonblocking transport.
@@ -346,8 +360,7 @@ impl<S: Read + Write> Client<S> {
         let mut pending = std::mem::take(&mut self.pending);
         let result = if pending.direct_frame() {
             self.requested = false;
-            self.ready = true;
-            self.pointer_fenced = false;
+            self.picture = PictureStage::Ready;
             self.full_deadline = None;
             Ok(Event::Frame)
         } else {
@@ -413,7 +426,7 @@ impl<S: Read + Write> Client<S> {
     /// Refuses a viewer without control, invalid coordinates or a failed stream.
     pub fn pointer(&mut self, x: u16, y: u16, buttons: u8) -> io::Result<()> {
         require(self.access.control)?;
-        if self.pointer_fenced {
+        if self.picture == PictureStage::Resizing {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         if x >= self.frame.size.0 || y >= self.frame.size.1 {
@@ -601,7 +614,7 @@ impl<S: Read + Write> Client<S> {
         self.requested = false;
         let header = read::<3>(packet)?;
         let count = word(&header[1..3]);
-        if count == 0 && self.ready {
+        if count == 0 && self.picture == PictureStage::Ready {
             return Ok(Event::Unchanged);
         }
         for _ in 0..count {
@@ -628,10 +641,9 @@ impl<S: Read + Write> Client<S> {
                     self.frame.resize(width, height)?;
                     self.output.fence_pointer(self.frame.size)?;
                     self.arm_release_deadline(now);
-                    self.pointer_fenced = true;
+                    self.picture = PictureStage::Resizing;
                     self.full_deadline
                         .get_or_insert(now + packet::MESSAGE_TIMEOUT);
-                    self.ready = false;
                     self.request(false)?;
                     return Ok(Event::Resize);
                 }
@@ -640,7 +652,7 @@ impl<S: Read + Write> Client<S> {
         }
         // Alpha starts at zero and is set for each pixel the server supplies.
         // Check coverage only on the first picture and after size changes.
-        if !self.ready
+        if self.picture != PictureStage::Ready
             && self
                 .frame
                 .pixels
@@ -651,8 +663,7 @@ impl<S: Read + Write> Client<S> {
         {
             return Err(invalid("RFB full refresh did not cover the framebuffer"));
         }
-        self.ready = true;
-        self.pointer_fenced = false;
+        self.picture = PictureStage::Ready;
         self.full_deadline = None;
         Ok(Event::Frame)
     }
