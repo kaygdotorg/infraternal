@@ -73,6 +73,7 @@
 //! new file, never a torn one. Every write bumps [`changes`], which wakes the plugin's
 //! `release.update` subscribers.
 use crate::latest::ReleaseEngine;
+use infraternal_plugin_api::authority::{Admission as Caller, ServerAdmin};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
@@ -193,6 +194,8 @@ pub struct UpdateState {
     /// setting, J1130). Off still checks and stages on schedule, so the status shows what is
     /// available, but only an explicit `release.update.apply` switches. On by default.
     pub automatic: bool,
+    /// Owner quiet window in minutes. Older state files use the saved database value.
+    pub quiet_minutes: Option<u32>,
 }
 
 impl Default for UpdateState {
@@ -214,6 +217,7 @@ impl Default for UpdateState {
             applied: None,
             paused: None,
             automatic: true,
+            quiet_minutes: None,
         }
     }
 }
@@ -433,12 +437,24 @@ enum Stop {
     Fault(&'static str),
     /// The policy said no (the guard, a malformed request): never counts.
     Refusal(&'static str),
+    /// The caller who asked stopped passing the authority check: nothing is recorded as the
+    /// release's fault or refusal.
+    Ended(&'static str),
 }
 
 /// Every plain reason from the I/O and verify helpers is a fault.
 impl From<&'static str> for Stop {
     fn from(reason: &'static str) -> Self {
         Self::Fault(reason)
+    }
+}
+
+/// Ask a caller's authority again, after a wait and before the updater changes anything (#686).
+/// The timer and the startup paths pass no caller: they act on the server's own settings.
+async fn still_permitted(caller: Option<&dyn Caller>) -> Result<(), &'static str> {
+    match caller {
+        Some(caller) => Ok(caller.recheck(&ServerAdmin).await?),
+        None => Ok(()),
     }
 }
 
@@ -504,6 +520,30 @@ impl Updater {
         target: Option<&str>,
         admission: Admission,
     ) -> Result<Outcome, &'static str> {
+        self.check_as(target, admission, None).await
+    }
+
+    /// [`Updater::check`] for an admitted caller (`release.update.check`). The caller is asked
+    /// again once the update folder is free and again right before a downloaded release is
+    /// staged, so authority that ends during a long download stages nothing.
+    /// # Errors
+    /// As [`Updater::check`], or the refusal of a caller who no longer passes.
+    pub async fn check_for(
+        &self,
+        target: Option<&str>,
+        admission: Admission,
+        caller: Arc<dyn Caller>,
+    ) -> Result<Outcome, &'static str> {
+        self.check_as(target, admission, Some(caller)).await
+    }
+
+    /// The body of [`Updater::check`] and [`Updater::check_for`].
+    async fn check_as(
+        &self,
+        target: Option<&str>,
+        admission: Admission,
+        caller: Option<Arc<dyn Caller>>,
+    ) -> Result<Outcome, &'static str> {
         let refuse = |reason| match admission {
             Admission::Forward => Ok(Outcome::Refused(reason)),
             Admission::Explicit => Err(reason),
@@ -515,15 +555,32 @@ impl Updater {
         if !enabled {
             return refuse(UPDATES_OFF);
         }
-        let lock = Locked::wait(&self.directory).await?;
+        let lock = Arc::new(Locked::wait(&self.directory).await?);
+        still_permitted(caller.as_deref()).await?;
         let mut state = status_of(&self.directory, &self.current);
+        let mut publication = StageChange::Keep;
         channel.clone_into(&mut state.channel);
         let result = tokio::time::timeout(
             CHECK_LIMIT,
-            self.check_locked(&lock, &channel, target, admission, &mut state),
+            self.check_locked(
+                &lock,
+                &channel,
+                target,
+                admission,
+                caller.as_ref(),
+                &mut state,
+                &mut publication,
+            ),
         )
         .await
         .unwrap_or(Err(Stop::Fault("the update check exceeded its time limit")));
+        if let Err(Stop::Ended(reason)) = result {
+            return Err(reason);
+        }
+        // Compare with live authority once all slow work is done. Stage and status are
+        // published together under this lock, without another asynchronous wait.
+        still_permitted(caller.as_deref()).await?;
+        publication.commit(&lock)?;
         state.last_check = Some(now());
         match result {
             Ok(_) => {
@@ -541,11 +598,12 @@ impl Updater {
                 state.refused = Some(reason.to_owned());
                 state.failures = 0;
             }
+            Err(Stop::Ended(_)) => {}
         }
         lock.write_state(&state)?;
         match result {
             Ok(outcome) => Ok(outcome),
-            Err(Stop::Fault(reason)) => Err(reason),
+            Err(Stop::Fault(reason) | Stop::Ended(reason)) => Err(reason),
             Err(Stop::Refusal(reason)) => refuse(reason),
         }
     }
@@ -553,14 +611,16 @@ impl Updater {
     /// The body of [`Updater::check`], run while holding the folder lock: sweep leftovers, fetch and guard the release, check space, download, verify and publish.
     async fn check_locked(
         &self,
-        lock: &Locked,
+        lock: &Arc<Locked>,
         channel: &str,
         target: Option<&str>,
         admission: Admission,
+        caller: Option<&Arc<dyn Caller>>,
         state: &mut UpdateState,
+        publication: &mut StageChange,
     ) -> Result<Outcome, Stop> {
         lock.sweep()?;
-        let mut staged = self.inspect_staged(lock, state).await?;
+        let mut staged = self.inspect_staged(state, publication).await?;
         if let Some(held) = state.hold.clone() {
             if staged.as_deref() != Some(held.as_str())
                 || guard(&self.current, &held, Admission::Explicit) == Ok(Verdict::Same)
@@ -579,7 +639,7 @@ impl Updater {
                 guard(&self.current, version, Admission::Forward) != Ok(Verdict::Stage)
             })
         {
-            retire(lock, state, Some(version), REMOVED_NOT_NEWER)?;
+            publication.retire(state, Some(version), REMOVED_NOT_NEWER);
         }
         let download = lock.download()?;
         let version = if let Some(version) = target {
@@ -605,7 +665,7 @@ impl Updater {
             else {
                 state.available = None;
                 if let Some(withdrawn) = staged.take() {
-                    retire(lock, state, Some(withdrawn), REMOVED_WITHDRAWN)?;
+                    publication.retire(state, Some(withdrawn), REMOVED_WITHDRAWN);
                 }
                 return Ok(Outcome::Empty);
             };
@@ -619,7 +679,7 @@ impl Updater {
                 && let Some(withdrawn) =
                     staged.take_if(|staged| *staged != version && !overtaken(staged, &version))
             {
-                retire(lock, state, Some(withdrawn), REMOVED_WITHDRAWN)?;
+                publication.retire(state, Some(withdrawn), REMOVED_WITHDRAWN);
             }
             version
         };
@@ -630,7 +690,7 @@ impl Updater {
         // release or an explicit request moves on.
         if admission == Admission::Forward && state.paused.as_deref() == Some(version.as_str()) {
             if let Some(paused) = staged.take() {
-                retire(lock, state, Some(paused), PAUSED)?;
+                publication.retire(state, Some(paused), PAUSED);
             }
             return Err(Stop::Refusal(PAUSED));
         }
@@ -647,7 +707,7 @@ impl Updater {
         if !lists(&signed_list(&download.path)?, &self.artifact) {
             return Err(Stop::Fault(NO_SERVER_IMAGE));
         }
-        self.ensure_free_space().await?;
+        self.ensure_free_space(lock, caller).await?;
         self.engine
             .download(
                 &format!("{}/releases/{version}/{}", self.origin, self.artifact),
@@ -685,7 +745,7 @@ impl Updater {
                 "the signed release version does not match the requested one",
             ));
         }
-        lock.publish(download)?;
+        *publication = StageChange::Publish(download);
         state.staged = Some(version.clone());
         state.removed = None;
         Ok(Outcome::Staged(version))
@@ -695,17 +755,30 @@ impl Updater {
     /// releases first if the disk is too full (#580, D414, P3-8).
     ///
     /// Runs pruning on the blocking pool so it never stalls the async runtime (P2).
-    /// Caller holds the `updates/` folder lock.
-    async fn ensure_free_space(&self) -> Result<(), Stop> {
+    /// The worker keeps the update lock even if the caller stops waiting for it.
+    async fn ensure_free_space(
+        &self,
+        lock: &Arc<Locked>,
+        caller: Option<&Arc<dyn Caller>>,
+    ) -> Result<(), Stop> {
         if free_space(&self.directory)? >= self.required_space {
             return Ok(());
         }
         if let Some(data) = self.directory.parent().map(Path::to_owned) {
             let current = self.current.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let caller = caller.cloned();
+            let lock = Arc::clone(lock);
+            let runtime = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || {
+                runtime
+                    .block_on(still_permitted(caller.as_deref()))
+                    .map_err(Stop::Ended)?;
                 let _ = crate::retention::prune_server(&data, &current, None);
+                drop(lock);
+                Ok::<_, Stop>(())
             })
-            .await;
+            .await
+            .map_err(|_| Stop::Fault("release retention could not finish"))??;
         }
         if free_space(&self.directory)? < self.required_space {
             return Err(Stop::Fault(
@@ -721,18 +794,18 @@ impl Updater {
     /// The folder must be a real directory (never a symlink) owned by this user with
     /// no group or other access, and its files must pass [`verify_staged`], which
     /// opens each one without following links and checks owner, mode and link count.
-    /// A folder that fails is removed and recorded in `state.removed`. The caller
+    /// A folder that fails is marked for retirement at publication. The caller
     /// holds the folder lock, and `updates/` is private, so nothing can swap `staged/`
     /// between this check and its use.
     /// # Errors
     /// The verifier task could not finish, or a failed folder could not be removed.
     async fn inspect_staged(
         &self,
-        lock: &Locked,
         state: &mut UpdateState,
+        publication: &mut StageChange,
     ) -> Result<Option<String>, &'static str> {
         Ok(self
-            .inspect_staged_image(lock, state)
+            .inspect_staged_image(state, publication)
             .await?
             .map(|(version, _)| version))
     }
@@ -741,8 +814,8 @@ impl Updater {
     /// hashed (J734 P3-b), so S4 switches from exactly what was verified.
     async fn inspect_staged_image(
         &self,
-        lock: &Locked,
         state: &mut UpdateState,
+        publication: &mut StageChange,
     ) -> Result<Option<(String, std::fs::File)>, &'static str> {
         let path = self.directory.join("staged");
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
@@ -763,7 +836,7 @@ impl Updater {
         };
         if verified.is_none() {
             let claimed = staged_version(&self.directory);
-            retire(lock, state, claimed, REMOVED_UNVERIFIED)?;
+            publication.retire(state, claimed, REMOVED_UNVERIFIED);
         }
         state.staged = verified.as_ref().map(|(version, _)| version.clone());
         Ok(verified)
@@ -778,7 +851,14 @@ impl Updater {
         };
         let mut state = status_of(&self.directory, &self.current);
         let before = state.clone();
-        if self.inspect_staged(&lock, &mut state).await.is_ok() && state != before {
+        let mut publication = StageChange::Keep;
+        if self
+            .inspect_staged(&mut state, &mut publication)
+            .await
+            .is_ok()
+            && publication.commit(&lock).is_ok()
+            && state != before
+        {
             let _ = lock.write_state(&state);
         }
     }
@@ -796,11 +876,33 @@ impl Updater {
     /// off; the pointer cannot be fetched or verified; or `"the channel no longer offers
     /// the staged release"`.
     pub async fn confirm_staged(&self) -> Result<Confirmed, &'static str> {
+        self.confirm_staged_as(None).await
+    }
+
+    /// Confirm the staged release for an action caller who must still hold authority after verification.
+    /// # Errors
+    /// As for [`Self::confirm_staged`], or a refusal at publication.
+    pub async fn confirm_staged_for(&self, caller: &dyn Caller) -> Result<Confirmed, &'static str> {
+        self.confirm_staged_as(Some(caller)).await
+    }
+
+    /// Prepare and publish confirmation under the update lock.
+    async fn confirm_staged_as(
+        &self,
+        caller: Option<&dyn Caller>,
+    ) -> Result<Confirmed, &'static str> {
         let lock = Locked::wait(&self.directory).await?;
+        still_permitted(caller).await?;
         let mut state = status_of(&self.directory, &self.current);
-        let result = tokio::time::timeout(CHECK_LIMIT, self.confirm_locked(&lock, &mut state))
-            .await
-            .unwrap_or(Err("the update check exceeded its time limit"));
+        let mut publication = StageChange::Keep;
+        let result = tokio::time::timeout(
+            CHECK_LIMIT,
+            self.confirm_locked(&lock, &mut state, &mut publication),
+        )
+        .await
+        .unwrap_or(Err("the update check exceeded its time limit"));
+        still_permitted(caller).await?;
+        publication.commit(&lock)?;
         lock.write_state(&state)?;
         let (version, image) = result?;
         Ok(Confirmed {
@@ -816,6 +918,7 @@ impl Updater {
         &self,
         lock: &Locked,
         state: &mut UpdateState,
+        publication: &mut StageChange,
     ) -> Result<(String, std::fs::File), &'static str> {
         // The switch comes first (J734 P3-a): with updates off nothing applies, not even
         // a held explicit stage. The stage and its hold are kept for when they return.
@@ -823,7 +926,7 @@ impl Updater {
         if !enabled {
             return Err(UPDATES_OFF);
         }
-        let Some((staged, image)) = self.inspect_staged_image(lock, state).await? else {
+        let Some((staged, image)) = self.inspect_staged_image(state, publication).await? else {
             state.hold = None;
             return Err(NOTHING_STAGED);
         };
@@ -857,7 +960,7 @@ impl Updater {
         {
             return Err(SUPERSEDED);
         }
-        retire(lock, state, Some(staged), REMOVED_WITHDRAWN)?;
+        publication.retire(state, Some(staged), REMOVED_WITHDRAWN);
         Err("the channel no longer offers the staged release")
     }
 
@@ -867,25 +970,38 @@ impl Updater {
     /// # Errors
     /// The update folder is unsafe or the staged release could not be removed.
     pub async fn cancel_hold(&self) -> Result<(), &'static str> {
+        self.cancel_hold_as(None).await
+    }
+
+    /// [`Updater::cancel_hold`] for an admitted caller, asked again once the folder is free.
+    /// # Errors
+    /// As [`Updater::cancel_hold`], or the refusal of a caller who no longer passes.
+    pub async fn cancel_hold_for(&self, caller: &dyn Caller) -> Result<(), &'static str> {
+        self.cancel_hold_as(Some(caller)).await
+    }
+
+    /// The body of [`Updater::cancel_hold`] and [`Updater::cancel_hold_for`].
+    async fn cancel_hold_as(&self, caller: Option<&dyn Caller>) -> Result<(), &'static str> {
         let lock = Locked::wait(&self.directory).await?;
+        still_permitted(caller).await?;
         let mut state = status_of(&self.directory, &self.current);
         let Some(held) = state.hold.take() else {
             return Ok(());
         };
-        retire(&lock, &mut state, Some(held), REMOVED_CANCELLED)?;
+        let mut publication = StageChange::Keep;
+        publication.retire(&mut state, Some(held), REMOVED_CANCELLED);
+        publication.commit(&lock)?;
         lock.write_state(&state)
     }
 
-    /// Turn automatic apply on or off (owner setting, J1130). It lives in `state.json`, beside
-    /// the update's other durable facts, so the D295 database restore of an undone update never
-    /// takes the owner's choice back.
+    /// Hold the update folder for one atomic write of both preferences. The state file
+    /// survives D295 database restoration, so rollback keeps the owner's choices.
     /// # Errors
-    /// The update folder is unsafe or the state could not be saved.
-    pub async fn set_automatic(&self, automatic: bool) -> Result<(), &'static str> {
+    /// The update folder is unsafe.
+    pub async fn hold_preferences(&self) -> Result<Preferences, &'static str> {
         let lock = Locked::wait(&self.directory).await?;
-        let mut state = status_of(&self.directory, &self.current);
-        state.automatic = automatic;
-        lock.write_state(&state)
+        let state = status_of(&self.directory, &self.current);
+        Ok(Preferences { lock, state })
     }
 
     /// Start the periodic check: one task that sleeps between checks (no polling).
@@ -1028,21 +1144,36 @@ pub(crate) fn private_directory_owned_by(metadata: &std::fs::Metadata, expected_
     metadata.is_dir() && metadata.uid() == expected_uid && metadata.mode() & 0o077 == 0
 }
 
-/// Remove `staged/` under `lock` and record what was removed and why in `state`.
-fn retire(
-    lock: &Locked,
-    state: &mut UpdateState,
-    version: Option<String>,
-    reason: &'static str,
-) -> Result<(), &'static str> {
-    lock.retire_staged()?;
-    state.staged = None;
-    state.removed = Some(Removed {
-        version,
-        reason: reason.to_owned(),
-        at: now(),
-    });
-    Ok(())
+/// A staging edit prepared in memory until the caller is still allowed to publish it.
+enum StageChange {
+    /// Leave the directory alone.
+    Keep,
+    /// Remove the old staged release.
+    Retire,
+    /// Replace the staged release with a verified download.
+    Publish(Download),
+}
+
+impl StageChange {
+    /// Update the candidate state and remember to retire the stage at publication.
+    fn retire(&mut self, state: &mut UpdateState, version: Option<String>, reason: &'static str) {
+        *self = Self::Retire;
+        state.staged = None;
+        state.removed = Some(Removed {
+            version,
+            reason: reason.to_owned(),
+            at: now(),
+        });
+    }
+
+    /// Publish the prepared edit while the caller holds the update lock.
+    fn commit(self, lock: &Locked) -> Result<(), &'static str> {
+        match self {
+            Self::Keep => Ok(()),
+            Self::Retire => lock.retire_staged(),
+            Self::Publish(download) => lock.publish(download),
+        }
+    }
 }
 
 /// Bytes free for an unprivileged writer on the file system holding `directory`.
@@ -1153,6 +1284,32 @@ pub(crate) fn open_private(path: &Path) -> Result<std::fs::File, &'static str> {
         return Err("the downloaded release is unsafe");
     }
     Ok(file)
+}
+
+/// The saved update preferences and the update lock that guards their publication.
+pub struct Preferences {
+    /// Keeps readers and other update writers on the same state generation.
+    lock: Locked,
+    /// The state at lock acquisition.
+    state: UpdateState,
+}
+
+impl Preferences {
+    /// Publish both settings in one file replacement. An omitted value keeps its saved setting.
+    /// # Errors
+    /// The update state could not be saved.
+    pub fn set(
+        self,
+        automatic: Option<bool>,
+        quiet_minutes: Option<u32>,
+    ) -> Result<(), &'static str> {
+        let state = UpdateState {
+            automatic: automatic.unwrap_or(self.state.automatic),
+            quiet_minutes: quiet_minutes.or(self.state.quiet_minutes),
+            ..self.state
+        };
+        self.lock.write_state(&state)
+    }
 }
 
 /// A staged release [`Updater::confirm_staged`] just re-verified against the channel.

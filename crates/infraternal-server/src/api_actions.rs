@@ -1,6 +1,7 @@
 //! Authenticates API-key action calls and applies the explicit scope boundary [16][202][303].
 
 use crate::{
+    action_authority::{ACTION_LIMIT, Caller, Gate},
     auth::{
         Auth,
         keys::{self, KeyActor},
@@ -17,7 +18,10 @@ use axum::{
     routing::post,
 };
 use bytes::Bytes;
-use infraternal_plugin_api::{ActionDef, DryRun, Effect, Operation, SocketHost};
+use infraternal_plugin_api::{
+    ActionDef, DryRun, Effect, Operation, SocketHost,
+    authority::{ActionCall, Admission, ChallengeEvent, Refusal, SURFACE_HEADER, Surface},
+};
 use infraternal_protocol::{Frame, decode_muxed_frame, encode_muxed_frame_into};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -72,8 +76,9 @@ fn bearer_only(headers: &HeaderMap) -> Option<&str> {
 /// then, whatever any key does afterwards. Reads (`Effect::Read`) are therefore not one row
 /// per call: they are counted in `api_read_audit`, one row per key, action and minute, and
 /// only that table has a row cap. Changing rows stay bounded by the per-key rate limit
-/// (at most 30 a minute per key) times the 90 days; denials by one a minute per key.
-pub(crate) const AUDIT_RETENTION_SECONDS: i64 = keys::KEY_AUDIT_AGE;
+/// (at most 30 a minute per key) times the 90 days; denials by one a minute per key. Governed
+/// actions keep the same rules in their own table ([`crate::action_authority`]).
+pub(crate) use crate::action_authority::AUDIT_RETENTION_SECONDS;
 const READ_AUDIT_MAX_ROWS: i64 = 100_000;
 /// No key action stays open this long: HTTP actions time out after 15 s, the bootstrap
 /// stream finishes its row as soon as the batch starts, and a removal request expires after
@@ -232,6 +237,13 @@ pub(crate) struct AdmittedKey {
     person_id: String,
 }
 
+/// A stored key that passed the per-key limit, with what its row says about its end.
+pub(crate) struct ChargedKey {
+    key: AdmittedKey,
+    /// `None` while the key looks live; otherwise whether it is already marked ended.
+    ended: Option<bool>,
+}
+
 /// Shared by HTTP actions and the existing bootstrap WebSocket action.
 #[derive(Clone)]
 pub(crate) struct ActionGuard {
@@ -307,6 +319,29 @@ impl ActionGuard {
         token: &str,
         action_id: &'static str,
     ) -> Result<AdmittedKey, StatusCode> {
+        let ChargedKey { key, ended } = self.charge_token(token, action_id).await?;
+        if let Some(dead) = ended {
+            let now =
+                crate::runtime::unix_seconds().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if !dead {
+                // J90 tombstones a key whose stored expiry passed; the refusal is the point.
+                let _ = self.auth.api_authorize_key_hash(&key.key_id, "").await;
+            }
+            self.audit_denied(&key.key_id, &key.person_id, action_id, now)
+                .await;
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(key)
+    }
+
+    /// Name the stored key a bearer presents and charge its rate limit, without judging whether
+    /// it is still live. A governed action leaves that to the authority check, which refuses and
+    /// records an ended key like any other refusal (D318, #686).
+    pub(crate) async fn charge_token(
+        &self,
+        token: &str,
+        action_id: &'static str,
+    ) -> Result<ChargedKey, StatusCode> {
         let key_id = crate::auth::hash(token);
         let now = crate::runtime::unix_seconds().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let row: Option<(String, bool, i64)> =
@@ -332,15 +367,11 @@ impl ActionGuard {
             self.audit_denied(&key_id, &person_id, action_id, now).await;
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
-        if dead || expires_at <= now {
-            if !dead {
-                // J90 tombstones a key whose stored expiry passed; the refusal is the point.
-                let _ = self.auth.api_authorize_key_hash(&key_id, "").await;
-            }
-            self.audit_denied(&key_id, &person_id, action_id, now).await;
-            return Err(StatusCode::FORBIDDEN);
-        }
-        Ok(AdmittedKey { key_id, person_id })
+        Ok(ChargedKey {
+            key: AdmittedKey { key_id, person_id },
+            // Whether the key has ended and, if so, whether that is already on record.
+            ended: (dead || expires_at <= now).then_some(dead),
+        })
     }
 
     /// Authorize an admitted key for one key-callable action's scope through J90.
@@ -612,11 +643,139 @@ struct PluginActionResult {
     value: Value,
 }
 
+/// A key's call to a governed action. The plugin worker asks this host to admit it, so the one
+/// authority check judges the key's liveness, scope and grant and writes the single audit entry.
+struct GovernedKeyHost {
+    state: WebSocketState,
+    gate: Gate,
+    person_id: String,
+    key_id: String,
+}
+
+impl SocketHost for GovernedKeyHost {
+    fn user_id(&self) -> &str {
+        &self.person_id
+    }
+
+    fn node_action_declared(&self, action_id: &str) -> bool {
+        self.state.action(action_id).is_some()
+    }
+
+    fn token_hash(&self) -> &str {
+        &self.key_id
+    }
+
+    /// The check inside the handler is the authority; the worker only carries the call.
+    fn authorized<'a>(
+        &'a self,
+        operation: Operation<'a, Result<(), ()>>,
+    ) -> Operation<'a, Result<(), ()>> {
+        operation
+    }
+
+    fn fresh(&self, _: i64) -> Operation<'_, bool> {
+        Box::pin(async { false })
+    }
+
+    /// A refusal is an answer too: it must reach the caller.
+    fn live(&self) -> Operation<'_, bool> {
+        Box::pin(async { true })
+    }
+
+    fn may_configure(&self) -> Operation<'_, bool> {
+        Box::pin(async { false })
+    }
+
+    fn admit<'a>(
+        &'a self,
+        call: &'a ActionCall<'_>,
+    ) -> Operation<'a, Result<Arc<dyn Admission>, Refusal>> {
+        Box::pin(self.gate.admit(call))
+    }
+}
+
+/// The actions whose authority and audit belong to the single check (D318, #686): the update
+/// actions and the publish node assignment.
+fn is_governed(action_id: &str) -> bool {
+    #[cfg(feature = "release")]
+    if crate::release_control::is_update_action(action_id).is_some() {
+        return true;
+    }
+    #[cfg(feature = "mesh")]
+    if infraternal_plugin_mesh::descriptor::PUBLISH_ACTIONS
+        .iter()
+        .any(|action| action.id == action_id)
+    {
+        return true;
+    }
+    let _ = action_id;
+    false
+}
+
+/// Run a governed action for a bearer. This adapter identifies the key, charges its rate limit
+/// and names the client surface; everything else is the check's.
+async fn governed_action(
+    api: Api,
+    action: ActionDef,
+    token: &str,
+    surface: Surface,
+    input: Value,
+) -> Response {
+    let charged = match api.guard.charge_token(token, action.id).await {
+        Ok(charged) => charged,
+        Err(status) => return answer_status(status),
+    };
+    let AdmittedKey { key_id, person_id } = charged.key;
+    let refusal = Arc::new(std::sync::OnceLock::new());
+    let host: Arc<dyn SocketHost> = Arc::new(GovernedKeyHost {
+        state: api.sessions.clone(),
+        gate: Gate {
+            pool: api.pool.clone(),
+            surface,
+            caller: Caller::Key {
+                auth: api.guard.auth.clone(),
+                person: person_id.clone(),
+                key_hash: key_id.clone(),
+            },
+            refusal: refusal.clone(),
+        },
+        person_id,
+        key_id,
+    });
+    // A task of its own: a client that goes away must not abandon a change half made.
+    let finished = tokio::spawn(async move {
+        dispatch_plugin_action(&api, action, host, input, ACTION_LIMIT).await
+    })
+    .await;
+    let result = match finished {
+        Ok(Ok(result)) => result,
+        Ok(Err(status)) => return answer_status(status),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let status = match (result.ok, refusal.get()) {
+        (true, _) => StatusCode::OK,
+        (false, Some(Refusal::NotPermitted)) => StatusCode::FORBIDDEN,
+        (false, Some(Refusal::Challenge(challenge))) => {
+            return (
+                StatusCode::PRECONDITION_REQUIRED,
+                Json(ChallengeEvent::new(action.id, *challenge)),
+            )
+                .into_response();
+        }
+        (false, Some(Refusal::Unavailable)) => StatusCode::SERVICE_UNAVAILABLE,
+        (false, None) => StatusCode::BAD_REQUEST,
+    };
+    (status, Json(result.value)).into_response()
+}
+
+/// Run one action on a server plugin through its own socket worker, as `host`, and wait up to
+/// `limit` for its result.
 async fn dispatch_plugin_action(
     api: &Api,
     action: ActionDef,
-    identity: AuthorizedKey,
+    host: Arc<dyn SocketHost>,
     input: Value,
+    limit: std::time::Duration,
 ) -> Result<PluginActionResult, StatusCode> {
     let input = serde_json::to_vec(&input).map_err(|_| StatusCode::BAD_REQUEST)?;
     let mut wire = Vec::new();
@@ -630,12 +789,6 @@ async fn dispatch_plugin_action(
         &mut wire,
     )
     .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let host: Arc<dyn SocketHost> = Arc::new(ApiActionHost {
-        guard: api.guard.clone(),
-        state: api.sessions.clone(),
-        identity,
-        scope: action.api_scope.ok_or(StatusCode::NOT_FOUND)?,
-    });
     let mut plugins = crate::plugins::SocketPlugins::new(api.sessions.plugins.clone(), host);
     let mut encoded = Vec::new();
     let immediate = match plugins.dispatch(&Bytes::from(wire), &mut encoded) {
@@ -646,7 +799,7 @@ async fn dispatch_plugin_action(
     let response = if let Some(wire) = immediate {
         wire
     } else {
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::time::timeout(limit, async {
             loop {
                 let reply = plugins
                     .recv()
@@ -716,6 +869,19 @@ pub(crate) fn router(
         .with_state(api)
 }
 
+/// The response for a call that ends with a bare status. A refusal says so in the one sentence
+/// every surface uses, whatever refused it: an unknown, ended or unscoped key, or the authority
+/// check (#686). Every refused call reads the same, so a caller learns nothing about an action
+/// from its refusal. Other statuses carry no body.
+fn answer_status(status: StatusCode) -> Response {
+    if status == StatusCode::FORBIDDEN {
+        let refusal = Refusal::NotPermitted.message();
+        (status, Json(json!({"error": refusal}))).into_response()
+    } else {
+        status.into_response()
+    }
+}
+
 /// Admit a bearer-only action, enforce its review contract, and record the audited result.
 async fn action(
     State(api): State<Api>,
@@ -730,21 +896,35 @@ async fn action(
     // The key is admitted before the response depends on the catalogue: any bearer that is
     // not a live stored key gets the same 403 (or 429) for every id, so it cannot tell which
     // actions exist or are key-callable. The in-memory lookup only names the audit row.
-    let action = shared_action(&api.sessions, &action_id).filter(ActionDef::key_callable);
+    let action = shared_action(&api.sessions, &action_id);
+    if let Some(action) = action.filter(|action| {
+        is_governed(action.id)
+            && (action.key_callable()
+                || (action.api_scope.is_some()
+                    && action.proof() == infraternal_plugin_api::authority::Proof::EachTime))
+    }) {
+        let surface = Surface::reported(
+            headers
+                .get(SURFACE_HEADER)
+                .and_then(|value| value.to_str().ok()),
+        );
+        return governed_action(api, action, token, surface, input).await;
+    }
+    let action = action.filter(ActionDef::key_callable);
     let admitted = match api
         .guard
         .admit_token(token, action.map_or("unknown", |action| action.id))
         .await
     {
         Ok(admitted) => admitted,
-        Err(status) => return status.into_response(),
+        Err(status) => return answer_status(status),
     };
     let Some(action) = action else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let identity = match api.guard.authorize_admitted(admitted, &action).await {
         Ok(identity) => identity,
-        Err(status) => return status.into_response(),
+        Err(status) => return answer_status(status),
     };
     let Ok(now) = crate::runtime::unix_seconds() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -762,12 +942,12 @@ async fn action(
         let result = run_action(&api, action, identity.clone(), input, now, 0, surface).await;
         let ok = matches!(result, Ok((_, true)));
         if let Err(status) = api.guard.record_read(&identity, action.id, ok, now).await {
-            return status.into_response();
+            return answer_status(status);
         }
         return match result {
             Ok((value, true)) => value.into_response(),
             Ok((value, false)) => (StatusCode::BAD_REQUEST, value).into_response(),
-            Err(status) => status.into_response(),
+            Err(status) => answer_status(status),
         };
     }
     // A submitted ID can have the same shape as a bearer secret. The key writer records
@@ -783,7 +963,7 @@ async fn action(
         .await
     {
         Ok(audit_id) => audit_id,
-        Err(status) => return status.into_response(),
+        Err(status) => return answer_status(status),
     };
     let mut input = input;
     let review = match review_gate(&api, &identity, &action, &mut input, audit_id, now).await {
@@ -847,7 +1027,7 @@ async fn action(
                 "failed"
             };
             let _ = api.guard.finish_audit(audit_id, state, None, now).await;
-            status.into_response()
+            answer_status(status)
         }
     }
 }
@@ -882,7 +1062,7 @@ async fn review_gate(
         }
         Err(status) => {
             let _ = api.guard.finish_audit(audit_id, "failed", None, now).await;
-            Err(Box::new(status.into_response()))
+            Err(Box::new(answer_status(status)))
         }
     }
 }
@@ -947,9 +1127,18 @@ async fn run_action(
         // ssh.start uses the existing bounded bootstrap WebSocket adapter.
         "ssh.start" => Err(StatusCode::BAD_REQUEST),
         _ if action.fresh_passkey => Err(StatusCode::NOT_FOUND),
-        _ => dispatch_plugin_action(api, action, identity, input)
-            .await
-            .map(|result| (Json(result.value), result.ok)),
+        _ => {
+            let host: Arc<dyn SocketHost> = Arc::new(ApiActionHost {
+                guard: api.guard.clone(),
+                state: api.sessions.clone(),
+                identity,
+                scope: action.api_scope.ok_or(StatusCode::NOT_FOUND)?,
+            });
+            let limit = std::time::Duration::from_secs(15);
+            dispatch_plugin_action(api, action, host, input, limit)
+                .await
+                .map(|result| (Json(result.value), result.ok))
+        }
     }
 }
 
@@ -1253,6 +1442,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The update and publish node actions are the governed set (#686). Each declares the key
+    /// scope of its area (D371) with read and write apart, and none is on D333's tap-each-time
+    /// list, so an approved in-scope key runs it.
+    #[test]
+    #[cfg(all(feature = "release", feature = "mesh"))]
+    fn governed_actions_are_scoped_ordinary_actions() {
+        use infraternal_plugin_api::{ActionDef, Effect};
+        let governed: Vec<ActionDef> = infraternal_plugin_release::descriptor::UPDATE_ACTIONS
+            .into_iter()
+            .chain(infraternal_plugin_mesh::descriptor::PUBLISH_ACTIONS)
+            .collect();
+        assert_eq!(governed.len(), 10);
+        for action in governed {
+            assert!(super::is_governed(action.id), "{}", action.id);
+            assert!(action.key_callable(), "{}", action.id);
+            let area = if action.id.starts_with("release.") {
+                "settings"
+            } else {
+                "mesh"
+            };
+            let kind = if action.effect == Effect::Read {
+                "read"
+            } else {
+                "write"
+            };
+            assert_eq!(
+                action.api_scope,
+                Some(format!("{area}:{kind}").as_str()),
+                "{}",
+                action.id
+            );
+        }
+        assert!(!super::is_governed("release.channel.set"));
+        assert!(!super::is_governed("mesh.publish.assignment"));
+        assert!(!super::is_governed("remote.host.remove"));
     }
 
     #[test]

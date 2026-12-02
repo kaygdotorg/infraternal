@@ -490,8 +490,11 @@ rust_static_build_check() {
     python3 scripts/test-path-remap-flags.py || return $?
     python3 scripts/release/production_trust_test.py || return $?
 
+    # One Cargo job pool can run work for either target while the other links.
+    # Both images must build successfully before the artifact probes below.
+    scripts/static-cargo build --locked --release --package infraternal \
+        --target "${targets[0]}" --target "${targets[1]}" || return $?
     for target in "${targets[@]}"; do
-        scripts/static-cargo build --locked --release --package infraternal --target "$target" || return $?
         if [[ "$target" == x86_64-unknown-linux-musl ]]; then
             if [[ "$(uname -m)" == x86_64 ]]; then
                 CARGO_TARGET_DIR="$target_dir" python3 scripts/test-openssl-avx512-gcm.py || return $?
@@ -592,6 +595,7 @@ rust_verify_fast() {
     rust_run_gate "SSH runtime test helper" cargo build --locked -p infraternal-plugin-ssh --example recovery-helper
     rust_run_gate "real-binary fixture paths" python3 scripts/test-agent-fixture.py
     rust_run_gate "latency report (D375)" python3 scripts/test-latency-report.py
+    rust_run_gate "latency fixture (D375)" python3 scripts/test-verify-latency.py
     rust_run_gate "nightly latency run" python3 scripts/test-nightly-latency.py
     # The head-to-head kit is versioned here, so its own tests gate every change (#260); ~5 s.
     rust_run_gate "head-to-head kit tests" python3 -m unittest discover -s research/head-to-head/kit -p "test_*.py"

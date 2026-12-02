@@ -38,7 +38,12 @@ pub use match_words::{MATCH_WORD_COUNT, device_match_words, match_words, stored_
 /// The scopes every sign-in asks for.
 pub const SCOPES: [&str; 3] = ["hosts:read", "sessions:read", "status:read"];
 /// Scopes a caller may add on top of [`SCOPES`] when it asks explicitly.
-pub const ADDITIONAL_SCOPES: [&str; 7] = [
+///
+/// `settings:*` covers the server's update actions and `mesh:*` the publish node actions (D371,
+/// #686); `people:*` covers the People commands (#643); `keys:*` lists and revokes the caller's own
+/// API keys (#741). A passkey tap approves the exact list, and a key's person still needs the
+/// grant: a scope never gives anyone more than they hold.
+pub const ADDITIONAL_SCOPES: [&str; 11] = [
     "hosts:write",
     "terminal:connect",
     "actions:dry-run",
@@ -46,6 +51,10 @@ pub const ADDITIONAL_SCOPES: [&str; 7] = [
     "people:write",
     "keys:read",
     "keys:write",
+    "settings:read",
+    "settings:write",
+    "mesh:read",
+    "mesh:write",
 ];
 /// How long the server keeps one approval, in seconds (the server's `APPROVAL_LIFETIME`).
 pub const APPROVAL_LIFETIME_SECONDS: u64 = 10 * 60;

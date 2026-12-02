@@ -7,6 +7,9 @@ pub(crate) const REVIEW_TOKEN_SECONDS: i64 = 120;
 /// Backstop for open reviews. Each key makes at most 30 calls a minute, so one key holds
 /// at most 60; a full table refuses new dry runs instead of evicting open reviews.
 const MAX_OPEN_REVIEWS: usize = 4096;
+/// Open reviews one actor may hold. A browser session makes dry runs freely, so one session
+/// cannot fill the table and refuse every other actor's dry run for the receipt lifetime.
+const MAX_OPEN_REVIEWS_PER_ACTOR: usize = 16;
 
 /// D28, J154 P2-2: a destructive key action (`DryRun::Required`) runs only after its own dry
 /// run. The dry run returns a random review token. The real call presents it, and it is
@@ -64,7 +67,10 @@ impl Reviews {
     ) -> Option<String> {
         let now = self.advance(now);
         self.open.retain(|_, review| review.expires > now);
-        if self.open.len() >= MAX_OPEN_REVIEWS {
+        if self.open.len() >= MAX_OPEN_REVIEWS
+            || self.open.values().filter(|review| review.actor_id == actor_id).count()
+                >= MAX_OPEN_REVIEWS_PER_ACTOR
+        {
             return None;
         }
         let token = super::random();

@@ -556,7 +556,9 @@ async fn key_activity_prune_handles_out_of_order_rows_and_reused_ids() {
     f.auth.prune_key_activity(NOW, usize::MAX).await.unwrap();
     // The old row behind the recent one is not read yet, and the recent row stays.
     assert_eq!(audit_resources(&f.auth.pool).await, ["recent", "behind-old"]);
-    // Time passes: the front has aged, so both go.
+    // Time passes: the front has aged, so both go. The jump is a test's clock step, so the
+    // prune's wrong-future guard is told this is a fresh process.
+    *f.auth.key_prune.baseline.lock().unwrap() = None;
     f.auth.prune_key_activity(NOW + 91 * 86_400, usize::MAX).await.unwrap();
     assert!(audit_resources(&f.auth.pool).await.is_empty());
     // The table emptied; new rows reuse low ids and are still pruned.
@@ -595,6 +597,41 @@ async fn key_activity_prune_never_deletes_a_recent_row() {
             }
         }
     }
+}
+
+/// A prune refuses a clock that jumped ahead, accepts elapsed time, and never advances the hourly gate on a skip.
+#[tokio::test]
+async fn key_activity_prune_refuses_a_wrong_future_clock() {
+    let f = fixture().await;
+    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+    audit_row(&f.auth.pool, &f.user, "keys.list", "earlier", NOW).await;
+    audit_row(&f.auth.pool, &f.user, "keys.list", "this-request", NOW + 5).await;
+    // First prune in a process: a time five days past the second-newest row is refused.
+    assert!(!f.auth.prune_clock_plausible(NOW + 5 * 86_400).await.unwrap());
+    assert!(f.auth.prune_clock_plausible(NOW + 3600).await.unwrap());
+    // Later: a jump of days with no monotonic time elapsed is refused; an hour is not.
+    assert!(!f.auth.prune_clock_plausible(NOW + 3600 + 3 * 86_400).await.unwrap());
+    assert!(f.auth.prune_clock_plausible(NOW + 7200).await.unwrap());
+}
+
+/// Another session lookup honors the process floor, and one actor cannot fill the review table.
+#[tokio::test]
+async fn other_session_lookups_honor_the_floor_and_dry_runs_are_bounded() {
+    let f = fixture().await;
+    sqlx::query("UPDATE sessions SET expires=?")
+        .bind(NOW + 100)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(f.auth.session(&f.session, NOW + 200).await.is_err());
+    assert!(f.auth.cookie_state(&f.session, NOW + 10).await.unwrap().is_none());
+    assert!(f.auth.admission_session(&f.session, NOW + 10, ()).await.unwrap().is_none());
+    let mut reviews = super::super::reviews::Reviews::default();
+    let issued = (0..40)
+        .filter(|i| reviews.issue("one-actor", "keys.revoke", format!("id{i}"), NOW).is_some())
+        .count();
+    assert_eq!(issued, 16);
+    assert!(reviews.issue("other-actor", "keys.revoke", "id".into(), NOW).is_some());
 }
 
 /// Nearest-rank percentile of sorted microsecond samples, `per_mille` out of 1,000.

@@ -369,9 +369,14 @@ async fn refresh_session_cookie(
     if !response.status().is_success() {
         return response;
     }
-    let observed = super::cookies::observed_session_names(headers);
-    if matches!(action, "registration-finish" | "login-finish" | "logout") {
-        retire_observed(&mut response, observed);
+    if matches!(action, "login-finish" | "logout") {
+        return response;
+    }
+    if action == "registration-finish" {
+        retire_observed(
+            &mut response,
+            super::cookies::observed_session_names(headers),
+        );
         return response;
     }
     let Some(cookie) = super::cookies::session(headers) else {
@@ -381,17 +386,24 @@ async fn refresh_session_cookie(
         return response;
     };
     match auth.cookie_state(cookie.token, now).await {
-        Ok(Some(state)) => {
+        Ok(Some(state)) if state.unlocked => {
             let name = format!(
                 "__Host-infraternal-session-{}-{}",
                 state.login_sequence, state.expires
             );
             if let Ok(value) = session_cookie(cookie.token, state.login_sequence, state.expires) {
                 response.headers_mut().append(header::SET_COOKIE, value);
-                retire_observed_cookies(&mut response, observed, &name);
+                retire_observed_cookies(
+                    &mut response,
+                    super::cookies::observed_session_names(headers),
+                    &name,
+                );
             }
         }
-        Ok(None) => retire_observed(&mut response, observed),
+        // While unwrap is pending, keep the previous cookie. A failed confirmation
+        // or an expired pending cookie clears only the cookie that was selected.
+        Ok(Some(_)) => {}
+        Ok(None) => retire_observed(&mut response, vec![cookie.name]),
         Err(error) => {
             tracing::warn!(error = %error, "session cookie deadline refresh failed");
         }
@@ -807,9 +819,11 @@ async fn execute(
         }
         "wraps" => auth.wraps(cookie(headers)?, now).await?,
         "unlock-session" => {
-            let _: Empty = body(value)?;
+            let request: Unlock = body(value)?;
+            let token = cookie(headers)?;
+            super::sessions::require_pending_transaction(token, &request.pending_transaction)?;
             return Ok(Json(authenticated_session(
-                auth.unlock_session(cookie(headers)?, now).await?,
+                auth.unlock_session(token, now).await?,
             ))
             .into_response());
         }
@@ -817,8 +831,8 @@ async fn execute(
             let b: Unlock = body(value)?;
             auth.unlock_finish(cookie(headers)?, &b.pending_transaction, now)
                 .await?;
-            // The browser can hold another tab's login by the time this reply arrives.
-            // Activation changes only the matched database row, never the cookie jar.
+            // Cookie refresh only retires names observed in this request. A later
+            // login uses a distinct name, so a delayed finish cannot clear it.
             return Ok(Json(json!({"ok":true})).into_response());
         }
         "session" => {
@@ -981,9 +995,13 @@ async fn execute(
         "logout" => {
             let b: Logout = body(value)?;
             if let Some(transaction) = b.pending_transaction {
-                auth.logout_pending(cookie(headers)?, &transaction).await?;
-                // A delayed cleanup reply must not clear a later login's cookie.
-                return Ok(Json(json!({"ok":true})).into_response());
+                let pending = super::cookies::session(headers).ok_or(Error::Denied)?;
+                auth.logout_pending(pending.token, &transaction).await?;
+                let mut response = Json(json!({"ok":true})).into_response();
+                response
+                    .headers_mut()
+                    .append(header::SET_COOKIE, expired_session_cookie(pending.name)?);
+                return Ok(response);
             }
             // The browser may hold several login generations while old requests
             // are still in flight. Revoke every valid presented capability of the
@@ -997,7 +1015,12 @@ async fn execute(
             }
             let selected = super::cookies::session(headers).map(|cookie| cookie.token);
             auth.logout_presented(selected, &tokens).await?;
-            return Ok(Json(json!({"ok":true})).into_response());
+            let mut response = Json(json!({"ok":true})).into_response();
+            retire_observed(
+                &mut response,
+                super::cookies::observed_session_names(headers),
+            );
+            return Ok(response);
         }
         _ => return Err(Error::Invalid),
     };

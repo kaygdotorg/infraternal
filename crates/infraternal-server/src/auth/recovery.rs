@@ -357,6 +357,7 @@ impl Auth {
 
     /// Any signed-in device may cancel recovery without a fresh tap [25].
     pub async fn recovery_cancel(&self, token: &str, now: i64) -> Result<()> {
+        let now = self.session_time(now);
         let session = self.session(token, now).await?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE users SET name=name WHERE id=?")

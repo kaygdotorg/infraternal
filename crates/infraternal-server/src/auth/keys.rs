@@ -457,7 +457,8 @@ impl Auth {
     async fn finish_key_audit(&self, tx: Transaction<'_, Sqlite>, now: i64) -> Result<()> {
         let due = self.key_audit_due(now);
         tx.commit().await?;
-        if due {
+        // A pruned row cannot be restored, so a clock that jumped ahead prunes nothing.
+        if due && self.prune_clock_plausible(now).await? {
             self.key_audit_pruned_at.fetch_max(now, Ordering::Relaxed);
             if self.prune_key_activity(now, 1).await? {
                 let auth = self.clone();
@@ -468,6 +469,33 @@ impl Auth {
             }
         }
         Ok(())
+    }
+
+    /// Whether `now` is a believable time for an irreversible prune.
+    ///
+    /// After an earlier prune in this process, `now` may be ahead of that time by no more than
+    /// the process-monotonic time elapsed since, plus one day. For the first prune, `now` may
+    /// be ahead of the second-newest Activity row (the newest is this request's own) by at most
+    /// one day. A wrong-future clock therefore skips the prune, and the next believable hour
+    /// does it; the hourly gate is not advanced by a skip.
+    pub(super) async fn prune_clock_plausible(&self, now: i64) -> Result<bool> {
+        const SLACK: i64 = 86_400;
+        let known = self.key_prune.baseline.lock().ok().and_then(|guard| *guard);
+        let plausible = if let Some((wall, at)) = known {
+            let elapsed = i64::try_from(at.elapsed().as_secs()).unwrap_or(i64::MAX);
+            now <= wall.saturating_add(elapsed).saturating_add(SLACK)
+        } else {
+            let previous: Option<i64> = sqlx::query_scalar(
+                "SELECT occurred_at FROM mesh_audit ORDER BY id DESC LIMIT 1 OFFSET 1",
+            )
+            .fetch_optional(&self.pool)
+            .await?;
+            previous.is_none_or(|time| now <= time.saturating_add(SLACK))
+        };
+        if plausible && let Ok(mut guard) = self.key_prune.baseline.lock() {
+            *guard = Some((now, std::time::Instant::now()));
+        }
+        Ok(plausible)
     }
 
     /// Delete key Activity past D430's limit in small transactions, oldest first.
@@ -551,6 +579,8 @@ pub(crate) struct KeyPrune {
     cursor: std::sync::atomic::AtomicI64,
     /// Set while a prune holds the right to run; a second caller returns at once.
     pub(super) running: std::sync::atomic::AtomicBool,
+    /// The time of the last believable prune and when it was taken on the monotonic clock.
+    pub(super) baseline: std::sync::Mutex<Option<(i64, std::time::Instant)>>,
 }
 
 /// Write the Activity receipt in the same transaction as the revocation.

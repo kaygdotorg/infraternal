@@ -88,7 +88,7 @@ const SQL_DROP_EXPIRED_PENDING: &str =
 const SQL_RENEW: &str = "UPDATE sessions SET expires=unixepoch()+? WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>unixepoch()";
 /// A live row's cookie ordering and deadline. Binds: token hash, now.
 const SQL_COOKIE_STATE: &str =
-    "SELECT login_sequence,expires FROM sessions WHERE token_hash=? AND expires>?";
+    "SELECT login_sequence,expires,unlocked FROM sessions WHERE token_hash=? AND expires>?";
 /// The indexed admission check requires a live, fully unlocked browser session.
 const SQL_ADMISSION_SESSION: &str =
     "SELECT 1 FROM sessions WHERE token_hash=? AND unlocked=1 AND expires>?";
@@ -246,6 +246,8 @@ pub struct Session {
 pub(super) struct CookieState {
     pub login_sequence: i64,
     pub expires: i64,
+    /// A pending cookie cannot retire the last working browser session.
+    pub unlocked: bool,
 }
 /// Pending recovery discloses only its original deadline, including after bearer expiry.
 #[derive(Serialize)]
@@ -431,6 +433,7 @@ impl Auth {
     /// The session read remains the only expiry write; this indexed lookup only returns the
     /// committed deadline needed for the persistent cookie's absolute Expires attribute.
     pub(super) async fn cookie_state(&self, token: &str, now: i64) -> Result<Option<CookieState>> {
+        let now = self.session_time(now);
         let token_hash = hash(token);
         if let Some(db) = &self.db {
             return Ok(db
@@ -440,6 +443,7 @@ impl Auth {
                             Ok(CookieState {
                                 login_sequence: row.get("login_sequence")?,
                                 expires: row.get("expires")?,
+                                unlocked: row.get("unlocked")?,
                             })
                         })
                         .optional()
@@ -455,6 +459,7 @@ impl Auth {
         Ok(row.map(|row| CookieState {
             login_sequence: row.get("login_sequence"),
             expires: row.get("expires"),
+            unlocked: row.get("unlocked"),
         }))
     }
 
@@ -468,6 +473,7 @@ impl Auth {
         now: i64,
         hold: impl Send + 'static,
     ) -> Result<Option<String>> {
+        let now = self.session_time(now);
         let token_hash = hash(token);
         let live: Option<i64> = if let Some(db) = &self.db {
             let token_hash = token_hash.clone();
@@ -491,10 +497,12 @@ impl Auth {
     }
 
     /// Activate only a still-live pending cookie after the browser confirms successful unwrap.
-    /// The server never receives the plaintext DEK; this is a client completion signal.
+    /// A retry for the same live incarnation succeeds without extending its deadline. The
+    /// browser uses this when the activation reply gets lost. The server never receives the DEK.
     pub async fn unlock_finish(&self, token: &str, transaction: &str, now: i64) -> Result<()> {
         require_pending_transaction(token, transaction)?;
-        let changed = sqlx::query("UPDATE sessions SET unlocked=1,expires=? WHERE token_hash=? AND unlocked=0 AND expires>?")
+        let now = self.session_time(now);
+        let changed = sqlx::query("UPDATE sessions SET expires=CASE WHEN unlocked=0 THEN ? ELSE expires END,unlocked=1 WHERE token_hash=? AND expires>?")
             .bind(now + SESSION).bind(hash(token)).bind(now).execute(&self.pool).await?.rows_affected();
         if changed != 1 {
             return Err(Error::Denied);
@@ -624,6 +632,14 @@ impl Auth {
     /// before the wrong time stay refused until the server restarts, and a passkey sign-in
     /// still works when the wrong reading was under a session lifetime. This is deliberate:
     /// a persisted floor would make the same mistake permanent. API keys use a separate clock.
+    ///
+    /// Floored: every `Auth` session lookup (`read_session`, `cookie_state`,
+    /// `admission_session`, `unlock_finish`, `recovery_cancel`, key list and revoke) and review
+    /// receipts. Not floored, by design: lookups outside `auth/` that hold no `Auth` (terminal
+    /// writer claim, socket authority, host add and removal, preferred accounts, governed
+    /// actions). They use SQLite's real clock, so a set-back clock there can only lengthen a
+    /// session for an action the same session's next browser request would refuse; see
+    /// `contracts/keywrap.md`.
     pub(super) fn session_time(&self, now: i64) -> i64 {
         now.max(self.session_clock_floor.fetch_max(now, std::sync::atomic::Ordering::Relaxed))
     }
@@ -787,11 +803,12 @@ pub(super) async fn insert_session(
 }
 
 /// Domain separation keeps this page-memory id distinct from the `HttpOnly` cookie and its stored hash.
-/// The pending flag consumes it atomically; no extra table or per-login heap state is needed.
+/// It also lets the same page resolve a lost activation reply.
 pub(super) fn pending_transaction(token: &str) -> String {
     hash(&format!("infraternal/unlock/v1|{token}"))
 }
-fn require_pending_transaction(token: &str, transaction: &str) -> Result<()> {
+/// Match a page’s login transaction to the selected cookie before using that session.
+pub(super) fn require_pending_transaction(token: &str, transaction: &str) -> Result<()> {
     let expected = pending_transaction(token);
     if transaction.len() != expected.len()
         || !openssl::memcmp::eq(transaction.as_bytes(), expected.as_bytes())

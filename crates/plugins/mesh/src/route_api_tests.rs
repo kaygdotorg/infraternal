@@ -534,7 +534,7 @@ async fn publish_assignments_reach_only_the_selected_node() {
     assert_eq!(cleared["assigned"], false);
     assert!(!store.snapshot().await.unwrap().publish_assigned(selected));
     let audit: Vec<String> = sqlx::query_scalar(
-        "SELECT action FROM mesh_audit WHERE action LIKE 'publish.node.%' ORDER BY revision",
+        "SELECT action FROM mesh_audit WHERE action LIKE 'mesh.publish.assignment.%' ORDER BY revision",
     )
     .fetch_all(&pool)
     .await
@@ -603,11 +603,12 @@ async fn publish_node_refuses_an_ambiguous_numeric_selector() {
         .await
         .unwrap();
     assert_eq!(listed["publish_nodes"], json!([]));
-    let audit: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM mesh_audit WHERE action LIKE 'publish.node.%'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let audit: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mesh_audit WHERE action LIKE 'mesh.publish.assignment.%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(audit, 0);
 }
 
@@ -733,10 +734,217 @@ async fn publish_node_validates_operator_input_before_writing() {
             .await,
         Err(MeshApiError::InvalidInput)
     );
-    let audit: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM mesh_audit WHERE action LIKE 'publish.node.%'")
-            .fetch_one(&pool)
+    let audit: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mesh_audit WHERE action LIKE 'mesh.publish.assignment.%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit, 0);
+}
+
+/// D29 under D410: the owner and an unscoped role cover every node; a role scoped to tags covers a
+/// node only when it covers every one of its tags, never an untagged one; a person without the
+/// permission is refused before anything is read. A list names only covered nodes.
+#[tokio::test]
+async fn publish_assignment_follows_the_node_management_grant() {
+    use crate::publish_node_api::{LIST, MARK, UNMARK};
+    use crate::test_caller::Caller;
+
+    let (service, [_, tagged, other], pool) = mesh().await;
+    for node in [tagged, other] {
+        let host = uuid::Uuid::from_u128(u128::from(node.0) + 100);
+        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)")
+            .bind(host.as_bytes().as_slice()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,linux_at_enrollment) VALUES(?,'root@fixture',1)")
+            .bind(host.as_bytes().as_slice()).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE mesh_nodes SET dataplane_host=? WHERE id=?")
+            .bind(host.to_string())
+            .bind(i64::try_from(node.0).unwrap())
+            .execute(&pool)
             .await
             .unwrap();
-    assert_eq!(audit, 0);
+    }
+    for tag in ["web", "db"] {
+        owner(&service, "mesh.tag.create", json!({"name": tag})).await;
+    }
+    owner(
+        &service,
+        "mesh.tag.member.add",
+        json!({"tag": "web", "node_id": tagged.0}),
+    )
+    .await;
+    sqlx::raw_sql("INSERT INTO mesh_roles(name,created_at) VALUES('web-nodes',1); INSERT INTO mesh_role_actions(role_name,action,scope_tag) VALUES('web-nodes','mesh.manage_nodes','web'); INSERT INTO mesh_user_roles(user_id,role_name) VALUES('alice','web-nodes');")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let alice = Caller::web(pool.clone(), "alice");
+    let owner_browser = Caller::web(pool.clone(), "owner");
+    let of = |node: NodeId| serde_json::to_vec(&json!({"node": node.0.to_string()})).unwrap();
+
+    // Covered: the only tag is in her role. Untagged: only an unscoped role.
+    service
+        .publish_assignment(&alice, MARK, &of(tagged), 1000)
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .publish_assignment(&alice, MARK, &of(other), 1000)
+            .await,
+        Err(MeshApiError::NotPermitted)
+    );
+    service
+        .publish_assignment(&owner_browser, MARK, &of(other), 1000)
+        .await
+        .unwrap();
+    let listed = |value: Value| -> Vec<u64> {
+        value["publish_nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| node["node_id"].as_u64().unwrap())
+            .collect()
+    };
+    let seen = service
+        .publish_assignment(&alice, LIST, b"{}", 1000)
+        .await
+        .unwrap();
+    assert_eq!(listed(seen), [tagged.0]);
+    let all = service
+        .publish_assignment(&owner_browser, LIST, b"{}", 1000)
+        .await
+        .unwrap();
+    assert_eq!(listed(all), [tagged.0, other.0]);
+
+    // A second tag she does not cover takes the node out of her reach, list included.
+    owner(
+        &service,
+        "mesh.tag.member.add",
+        json!({"tag": "db", "node_id": tagged.0}),
+    )
+    .await;
+    assert_eq!(
+        service
+            .publish_assignment(&alice, UNMARK, &of(tagged), 1000)
+            .await,
+        Err(MeshApiError::NotPermitted)
+    );
+    let seen = service
+        .publish_assignment(&alice, LIST, b"{}", 1000)
+        .await
+        .unwrap();
+    assert_eq!(listed(seen), Vec::<u64>::new());
+
+    // An unscoped role covers both.
+    sqlx::query("INSERT INTO mesh_role_actions(role_name,action,scope_tag) VALUES('web-nodes','mesh.manage_nodes',NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    service
+        .publish_assignment(&alice, UNMARK, &of(other), 1000)
+        .await
+        .unwrap();
+
+    // Without the permission nothing is admitted, a read included.
+    sqlx::query("DELETE FROM mesh_user_roles")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (action, input) in [(LIST, b"{}".to_vec()), (MARK, of(tagged))] {
+        assert_eq!(
+            service
+                .publish_assignment(&alice, action, &input, 1000)
+                .await,
+            Err(MeshApiError::NotPermitted)
+        );
+    }
+}
+
+/// #643, #686: a removed account holds no node grant, whatever its role rows say. This is defence
+/// in depth: removal deletes the person's mesh roles, sessions and keys in one transaction, so the
+/// first case needs a hand-made database, and the second is a race inside one request. A holder of
+/// a Mesh role and an administrator are both refused at the point the grant is asked, a list
+/// included, and a person who is not removed still passes.
+#[tokio::test]
+async fn a_removed_account_holds_no_node_grant() {
+    use crate::publish_node_api::{LIST, MARK, run};
+    use crate::test_caller::Caller;
+
+    let (_, [_, node, _], pool) = mesh().await;
+    let host = uuid::Uuid::from_u128(u128::from(node.0) + 100);
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,'owner','rootful',0,1)")
+        .bind(host.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address,linux_at_enrollment) VALUES(?,'root@fixture',1)")
+        .bind(host.as_bytes().as_slice()).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE mesh_nodes SET dataplane_host=? WHERE id=?")
+        .bind(host.to_string())
+        .bind(i64::try_from(node.0).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO users(id,name,owner,admin,recovery_hash,username,display_name) VALUES('boss','boss',0,1,'fixture','boss','Boss')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql("INSERT INTO mesh_roles(name,created_at) VALUES('nodes',1); INSERT INTO mesh_role_actions(role_name,action,scope_tag) VALUES('nodes','mesh.manage_nodes',NULL); INSERT INTO mesh_user_roles(user_id,role_name) VALUES('alice','nodes');")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let alice = Caller::web(pool.clone(), "alice");
+    let boss = Caller::web(pool.clone(), "boss");
+    let of = serde_json::to_vec(&json!({"node": node.0.to_string()})).unwrap();
+    for caller in [&alice, &boss] {
+        run(&pool, caller, LIST, b"{}", 1000).await.unwrap();
+    }
+
+    sqlx::query("UPDATE users SET removed_at=1 WHERE id IN ('alice','boss')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (who, caller) in [("role holder", &alice), ("administrator", &boss)] {
+        for (action, input) in [(LIST, b"{}".to_vec()), (MARK, of.clone())] {
+            assert_eq!(
+                run(&pool, caller, action, &input, 1000).await,
+                Err(MeshApiError::NotPermitted),
+                "{who} {action}"
+            );
+        }
+    }
+    // The grant asked again inside the writer transaction, after the call was admitted, refuses
+    // the same account: the commit of a mark by an administrator removed meanwhile.
+    let mut tx = infraternal_plugin_api::storage::begin_immediate(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::api::authorize_node_manager(&mut tx, "boss", i64::try_from(node.0).unwrap()).await,
+        Err(MeshApiError::Denied)
+    );
+    drop(tx);
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT publish_assigned FROM mesh_nodes WHERE id=?")
+            .bind(i64::try_from(node.0).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+}
+
+/// A Mesh watch loses view access when its account is removed, even with a retained role.
+#[tokio::test]
+async fn a_removed_account_cannot_rearm_a_mesh_watch() {
+    let (service, _, pool) = mesh().await;
+    sqlx::raw_sql("INSERT INTO mesh_roles(name,created_at) VALUES('watcher',1); INSERT INTO mesh_role_actions(role_name,action,scope_tag) VALUES('watcher','mesh.manage_nodes',NULL); INSERT INTO mesh_user_roles(user_id,role_name) VALUES('alice','watcher');")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let filter = crate::api::MeshFilter::default();
+    assert!(service.watch_deadline("alice", &filter, 1000).await.is_ok());
+    sqlx::query("UPDATE users SET removed_at=1 WHERE id='alice'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        service.watch_deadline("alice", &filter, 1000).await,
+        Err(MeshApiError::Denied)
+    );
 }
