@@ -154,11 +154,9 @@ main() {
     valid_origin "$server" 0 || { printf 'Use an HTTPS server address without a path.\n' >&2; exit 2; }
     # An Apple team ID is ten capital letters or digits. Anything else would
     # change the signing requirement below, so stop before any download.
-    case "$apple_team" in
-      *[!A-Z0-9]*|'') team_valid=0 ;;
-      *) team_valid=1 ;;
-    esac
-    if [ "$team_valid" -ne 1 ] || [ "${#apple_team}" -ne 10 ]; then
+    # awk in the C locale, so a letter range never follows the user's collation.
+    if ! printf '%s\n' "$apple_team" |
+      LC_ALL=C awk 'length($0) == 10 && $0 !~ /[^A-Z0-9]/ { ok = 1 } END { exit(!ok) }'; then
       printf 'This installer cannot check who signed the Mac programs. Use the command from the Add hosts screen.\n' >&2
       exit 1
     fi
