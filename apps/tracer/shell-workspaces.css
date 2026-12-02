@@ -94,12 +94,21 @@
   padding: var(--sh-space-4, 4px);
 }
 .sh-dock .sh-accessory[hidden], .sh-dock .sh-tabbar[hidden] { display: none; }
-.sh-dock .sh-bar-row { display: flex; justify-content: center; gap: var(--sh-space-8, 8px); max-width: 100%; }
+.sh-dock .sh-bar-row { display: flex; align-items: center; justify-content: center; gap: var(--sh-space-8, 8px); max-width: 100%; }
 .sh-dock .sh-tabbar { display: flex; min-width: 0; padding: var(--sh-space-4, 4px); }
 .sh-dock .ui-capsule { margin: 0; flex: none; block-size: auto; }
 .sh-dock .ui-window-action { inline-size: 44px; block-size: 44px; }
 .sh-dock .ui-window-action::after, .sh-dock .sh-dock-pill::after { content: none; }
-.sh-dock .sh-tab-search { padding: var(--sh-space-4, 4px); }
+.sh-dock .sh-tab-search {
+  /* Match the outer tab capsule, including its padding and border. */
+  --sh-search-size: calc(var(--sh-tab-height, 3rem) + 2 * var(--sh-space-4, 4px) + 2px);
+  box-sizing: border-box;
+  inline-size: var(--sh-search-size);
+  block-size: var(--sh-search-size);
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
 .sh-dock .sh-tab-search .ui-window-action { inline-size: var(--sh-tab-height, 3rem); block-size: var(--sh-tab-height, 3rem); }
 .sh-dock .sh-dock-pill {
   flex: 1 1 auto;
