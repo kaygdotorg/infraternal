@@ -351,11 +351,6 @@ impl WebSocketState {
         })
     }
 
-    /// Clone the embedded agent handle owned by this socket state.
-    pub(crate) fn agent(&self) -> EmbeddedAgent {
-        self.agent.clone()
-    }
-
     /// Bind this socket to the generic host authority bridge without starting features.
     pub(crate) fn plugin_socket(self: &Arc<Self>, user: &str, token: &str) -> SocketPlugins {
         #[cfg(any(test, feature = "native-streams"))]

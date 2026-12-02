@@ -75,7 +75,9 @@ const RELAY_AUDIENCE: &str = "infraternal-local-relay";
 /// Live revocation entry tracked per admitted browser relay stream.
 struct RevocationEntry {
     account_id: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     session_token: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     revoked_tx: watch::Sender<bool>,
 }
 
@@ -127,6 +129,7 @@ impl RevocationRegistry {
     }
 
     /// Terminate every live browser relay stream belonging to `session_token` (sign-out).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn revoke_session(&self, session_token: &str) {
         let mut guard = self
             .entries
@@ -144,6 +147,7 @@ impl RevocationRegistry {
 
     /// Terminate every live browser relay stream belonging to `account_id` (account or permission
     /// removal).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn revoke_account(&self, account_id: &str) {
         let mut guard = self
             .entries
@@ -207,11 +211,13 @@ impl BrowserMeshState {
     }
 
     /// Revoke all live browser relay streams associated with one signed-out session token.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn revoke_session(&self, session_token: &str) {
         self.revocations.revoke_session(session_token);
     }
 
     /// Revoke all live browser relay streams associated with one removed or unauthorized account.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn revoke_account(&self, account_id: &str) {
         self.revocations.revoke_account(account_id);
     }
@@ -319,7 +325,7 @@ async fn upgrade_relay(
         _ => None,
     };
 
-    let (revoked_rx, _revocation_guard) = if let Some((account_id, session_token)) = session_binding
+    let (revoked_rx, revocation_guard) = if let Some((account_id, session_token)) = session_binding
     {
         let Some((rx, guard)) = state.revocations.register(account_id, session_token) else {
             return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -333,7 +339,7 @@ async fn upgrade_relay(
     ws.max_message_size(RELAY_WS_MAX_MESSAGE)
         .max_frame_size(RELAY_WS_MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
-            let _guard = _revocation_guard;
+            let _guard = revocation_guard;
             let mut stream = WsByteStream::new(socket, PRE_AUTH_READ_BUDGET);
             let budget_lifted = stream.budget_lifted_flag();
             let result = state
@@ -838,5 +844,14 @@ mod tests {
         }
 
         server.abort();
+
+        // Also exercise session-scoped revocation directly so both revocation paths stay tested.
+        let (rx, _guard) = state
+            .revocations
+            .register("other-user".to_owned(), "tok-1".to_owned())
+            .unwrap();
+        assert!(!*rx.borrow());
+        state.revoke_session("tok-1");
+        assert!(*rx.borrow());
     }
 }
