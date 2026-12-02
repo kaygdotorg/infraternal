@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** The live Access list and stable links to rules, notes and removal review. */
-import { entityChip } from "../../../../../packages/ui/src/entity-chip";
-import { meshEntity } from "../../canvas/mesh/entities";
-import type { Grant } from "../../canvas/model/types";
 import { createGroupedList, type ListItem } from "../../../../../packages/ui/src/grouped-list";
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import { el } from "../../canvas/dom";
@@ -12,9 +9,10 @@ import { createListSearch } from "../list-search";
 import type { MountedView, ViewContext, WindowRegistry, WindowTarget } from "../registry";
 import type { AccessActions } from "./access-api";
 import { registerAddRule } from "./add-rule";
-import { registerApiKeys } from "./api-keys";
+import { mountKeyGroup, registerApiKeys } from "./api-keys";
 import { suffixRoute } from "../route";
 import { mountRuleDetails } from "./rule-details";
+import { ruleSentence } from "./rule-sentence";
 import { registerStarterRule } from "./starter-rule";
 import { sectionHeading } from "./section-heading";
 
@@ -68,14 +66,6 @@ function addRuleTarget(routes: { section: RuleRoutes["section"]; kind: string })
   return { section: routes.section, kind: `${routes.kind}-add-rule`, ref: "who" };
 }
 
-/** A rule as a sentence: the two ends are the same chips as everywhere else, and the words between them are quiet. */
-function sentence(mesh: MeshSource, grant: Grant): HTMLElement {
-  const wrap = el("span", "sh-rule-sentence");
-  wrap.append(entityChip(meshEntity(mesh, grant.from)), el("span", "sh-rule-verb", "can reach"), entityChip(meshEntity(mesh, grant.to)));
-  if (grant.both) wrap.append(el("span", "sh-rule-qual", "in both directions"));
-  return wrap;
-}
-
 /** Render real network grants with the same instant matcher as the palette. */
 function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, canEdit: () => boolean): MountedView {
   const { body, signal, target } = context;
@@ -88,9 +78,13 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
   filter.setAttribute("aria-label", "Filter access rules");
   const add = el("button", "ui-btn ui-btn-primary sh-access-add-btn", "Add rule");
   add.type = "button";
-  add.addEventListener("click", () => context.open(addRuleTarget(route), matchMedia("(pointer: coarse)").matches ? "current" : "beside"), { signal });
-  const keys = el("a", "ui-btn ui-btn-quiet", "API keys");
-  keys.href = context.link({ section: "settings", kind: "api-keys", ref: "" }) ?? "";
+  const startRule = (): void => context.open(addRuleTarget(route), matchMedia("(pointer: coarse)").matches ? "current" : "beside");
+  add.addEventListener("click", startRule, { signal });
+  const phone = matchMedia("(max-width: 639px)");
+  let canAdd = false;
+  /** On a phone the floating bar holds the one Add rule button (shell.css hides the toolbar's). */
+  const placeAdd = (): void => context.setActions(phone.matches && canAdd ? [{ id: "add-rule", label: "Add rule", icon: ICONS.plus, run: startRule }] : []);
+  phone.addEventListener("change", placeAdd, { signal });
   const status = el("p");
   status.setAttribute("role", "status");
   const open = (ref: string, state?: string): void => {
@@ -113,9 +107,8 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
   });
   const tools = el("div", "sh-access-toolbar");
   tools.append(filter, add);
-  if (route.section === "settings") tools.append(keys);
-  body.append(tools);
-  body.append(status, list.root);
+  body.append(tools, status, list.root);
+  const keys = route.section === "settings" && !target.ref ? mountKeyGroup(context, body) : undefined;
   let sourceVersion: number | undefined;
   let baseMessage = "";
   /** The search and network state use the same announcement without replacing the input. */
@@ -135,6 +128,7 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
     const missingNode = Boolean(target.ref && !node);
     filter.hidden = !visible || missingNode;
     add.hidden = !visible || !canEdit() || data.starterOpen === undefined;
+    if (canAdd === add.hidden) { canAdd = !add.hidden; placeAdd(); }
     if (filter.hidden) {
       sourceVersion = undefined;
       filter.value = "";
@@ -153,7 +147,7 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
       .filter((grant) => !node || endpointMatches(grant.from) || endpointMatches(grant.to))
       .map((grant) => ({
         id: grant.id, title: `${endName(grant.from)} can reach ${endName(grant.to)}${grant.both ? " in both directions" : ""}`,
-        content: () => sentence(mesh, grant), icon: ICONS.next,
+        content: () => ruleSentence(mesh, grant), icon: ICONS.next,
       }));
     if (data.starterOpen !== undefined) items.unshift({
       id: "starter", title: "Starter rule", detail: data.starterOpen ? "Mesh members can reach one another" : "Explicit rules grant access", icon: ICONS.next,
@@ -168,5 +162,5 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
   }, { signal, passive: true });
   const off = mesh.onChange(update);
   update();
-  return { focus: list.focus, dispose: () => { off(); search.dispose(); list.dispose(); } };
+  return { focus: list.focus, dispose: () => { off(); keys?.dispose(); search.dispose(); list.dispose(); } };
 }

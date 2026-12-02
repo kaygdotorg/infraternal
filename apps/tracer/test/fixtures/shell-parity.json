@@ -22,7 +22,7 @@
    "card": {
     "x": 16,
     "right": 16,
-    "radius": "0px"
+    "radius": "12px"
    },
    "list row": {
     "x": 17,
@@ -143,7 +143,7 @@
    "card": {
     "x": 16,
     "right": 16,
-    "radius": "0px"
+    "radius": "12px"
    },
    "list row": {
     "x": 17,
@@ -333,8 +333,8 @@
    "heading": {
     "x": 0,
     "y": 44,
-    "h": 1,
-    "pad": "0px",
+    "h": 38,
+    "pad": "12px 16px 0px",
     "font": "20/26 600"
    },
    "content": {
@@ -342,12 +342,12 @@
     "y": 0,
     "right": 0,
     "bottom": 0,
-    "pad": "56px 16px 16px"
+    "pad": "94px 16px 16px"
    },
    "card": {
     "x": 16,
     "right": 16,
-    "radius": "0px"
+    "radius": "12px"
    },
    "list row": {
     "x": 17,
@@ -458,14 +458,14 @@
    "heading": {
     "x": 0,
     "y": 44,
-    "h": 1,
-    "pad": "0px",
+    "h": 38,
+    "pad": "12px 16px 0px",
     "font": "20/26 600"
    },
    "content": {
     "x": 0,
     "right": 0,
-    "pad": "56px 16px 16px"
+    "pad": "94px 16px 16px"
    },
    "card": {
     "x": 16,
@@ -570,8 +570,8 @@
    "heading": {
     "x": 0,
     "y": 44,
-    "h": 1,
-    "pad": "0px",
+    "h": 38,
+    "pad": "12px 16px 0px",
     "font": "20/26 600"
    },
    "content": {
@@ -579,12 +579,12 @@
     "y": 0,
     "right": 0,
     "bottom": 0,
-    "pad": "56px 16px 16px"
+    "pad": "94px 16px 16px"
    },
    "card": {
     "x": 16,
     "right": 16,
-    "radius": "0px"
+    "radius": "12px"
    },
    "list row": {
     "x": 17,
@@ -695,14 +695,14 @@
    "heading": {
     "x": 0,
     "y": 44,
-    "h": 1,
-    "pad": "0px",
+    "h": 38,
+    "pad": "12px 16px 0px",
     "font": "20/26 600"
    },
    "content": {
     "x": 0,
     "right": 0,
-    "pad": "56px 16px 16px"
+    "pad": "94px 16px 16px"
    },
    "card": {
     "x": 16,

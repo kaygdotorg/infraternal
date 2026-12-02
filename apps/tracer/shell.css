@@ -185,12 +185,25 @@
 .sh-body { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; outline: none; --sh-title-top: var(--sh-head-block); --sh-clear: calc(var(--sh-title-top) + var(--sh-title-gap) + var(--sh-lh-h1) + var(--sh-content-gap)); }
 .sh-body > .sh-h1 { position: absolute; top: var(--sh-title-top); right: 0; left: 0; }
 /* The large heading scrolls away with the content (frame.ts): below the edge's blur, transformed from the scroll event. */
-.sh-body:not([data-kind="live"]) > .sh-h1 { z-index: var(--z-content); pointer-events: none; transform-origin: left center; }
+.sh-body:not([data-kind="live"]) > .sh-h1 { z-index: var(--z-content); pointer-events: none; }
 .sh-body > .sh-h1[hidden] { display: none; }
 .sh-body:has(> .sh-h1[hidden]) { --sh-clear: calc(var(--sh-title-top) + var(--sh-content-gap)); }
-/* A heading that repeats the pill's words is not drawn beside the pill (frame.ts), and the page starts at its place. */
-.sh-root:not([data-phone]) .sh-body[data-repeat] { --sh-clear: calc(var(--sh-title-top) + var(--sh-content-gap)); }
-.sh-root:not([data-phone]) .sh-body[data-repeat] > .sh-h1 { width: 1px; height: 1px; padding: 0; clip-path: inset(50%); }
+/* A page that is worked in has no heading: the pill names it, and the page starts under the header (D432). */
+.sh-body[data-quiet] { --sh-clear: calc(var(--sh-title-top) + var(--sh-content-gap)); }
+.sh-body[data-quiet] > .sh-h1 { width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
+/* The heading that replaces the pill (title-pill.ts): the pill's shell and words step back and the heading stands in its place,
+   with opacity only, so that it can be interrupted. It leaves room for the header's actions. */
+.sh-root .ui-window-pill { position: relative; }
+.sh-pill-heading { position: absolute; inset-inline-start: 0; top: 50%; translate: 0 -50%; max-width: calc(100cqw - 8.5rem); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); font: var(--sh-type-h1); letter-spacing: var(--ui-tracking); opacity: 0; pointer-events: none; transition: opacity var(--t-press) var(--ease-out); }
+.sh-root .ui-window-pill > :not(.sh-pill-heading) { transition: opacity var(--t-press) var(--ease-out); }
+.sh-root .ui-window .ui-window-pill[data-heading] { border-color: transparent !important; background: transparent !important; box-shadow: none !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+.sh-root .ui-window-pill[data-heading] > .sh-pill-heading { opacity: 1; }
+.sh-root .ui-window-pill[data-heading] > :not(.sh-pill-heading) { opacity: 0; }
+/* The heading whose words are in the pill's place is not drawn, but stays for assistive technology (frame.ts). */
+.sh-root [data-handed] { opacity: 0 !important; }
+/* Rows are gone before they touch the header: the page's mask is clear down to the header's end and ramps in over one run. */
+.sh-root [data-edge-head][data-edge-top-on] { -webkit-mask-image: linear-gradient(transparent calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px)); mask-image: linear-gradient(transparent calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px)); }
+.ui-follow-mark .ui-host-mark { width: 100%; height: 100%; fill: currentColor; stroke: none; overflow: visible; } /* the machine's filled mark */
 .sh-root .sh-body > .sh-content { box-sizing: border-box; flex: 1; min-width: 0; min-height: 0; padding: var(--sh-clear) var(--sh-inset) var(--sh-inset); overflow: hidden auto; overscroll-behavior-y: contain; isolation: isolate; outline: none; }
 /* A documentation page: the reader's text on the shell's inset, title scale and edges. The content box is its container. */
 .sh-root .sh-docs { container-type: inline-size; }
@@ -206,6 +219,7 @@
 .sh-root .sh-live-body .terminal-host { padding: var(--sh-content-gap) var(--sh-inset) var(--sh-inset); }
 .sh-root .ui-edge, .terminal-screen[data-shell] .palette .ui-edge { z-index: calc(var(--z-content) + 1); }
 :is(.sh-root, .palette) .ui-edge::after { content: none; }
+:is(.sh-root, .palette) .ui-edge { --ui-edge-blur: 9px; } /* short and soft (D432) */
 /* An edge at the top or bottom of a window follows the window's rounded corners: it blurs nothing outside them. */
 .sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="top"] { border-radius: var(--sh-radius-window) var(--sh-radius-window) 0 0; }
 .sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="bottom"] { border-radius: 0 0 var(--sh-radius-window) var(--sh-radius-window); }
@@ -379,7 +393,166 @@
 .sh-subnav { margin-bottom: var(--sh-space-8); }
 .sh-back { padding-left: var(--sh-space-4); }
 .sh-back svg { width: var(--sh-icon); height: var(--sh-icon); }
-.sh-access-toolbar > a { text-decoration: none; }
 .sh-access-toolbar > [hidden] { display: none; }
 /* Under the tools the first group is a group like the others: it keeps the gap above its heading. */
-.sh-root .sh-content > .sh-access-toolbar ~ .ui-grouped-list > :first-child > .ui-kv-group:first-child { margin-top: var(--sh-h2-above); }
+.sh-root .sh-content > .sh-access-toolbar ~ .ui-grouped-list > :first-child > .ui-kv-group:first-child { margin-top: calc(var(--sh-h2-above) - var(--sh-space-12)); } /* the toolbar adds the rest */
+
+/* API keys on Access: a row opens its facts below itself and asks before it revokes (api-keys.ts). */
+.sh-key-leaf {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sh-space-8) var(--sh-space-12);
+  min-width: 0;
+  min-height: var(--sh-row-two);
+  padding: var(--sh-space-8) var(--sh-space-8) var(--sh-space-8) var(--sh-row-pad);
+  border: 0;
+  background: none;
+  color: var(--fg);
+  font: var(--sh-type-row);
+  text-align: start;
+  cursor: pointer;
+  outline: none;
+}
+.sh-key-id-tag {
+  padding: 0 var(--sh-space-6);
+  border-radius: var(--r-xs);
+  background: color-mix(in oklab, var(--fg) 8%, transparent);
+  color: var(--ui-text-secondary);
+  font: 450 var(--text-caption)/1.4 var(--font-mono);
+}
+.sh-scope-pill {
+  padding: 0.125rem var(--sh-space-8);
+  border-radius: var(--r-pill);
+  background: color-mix(in oklab, var(--fg) 8%, transparent);
+  color: var(--fg);
+  font: 500 var(--text-caption)/1.4 var(--font-ui);
+}
+.sh-key-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sh-space-12);
+  margin-left: auto;
+  color: var(--ui-text-secondary);
+  font: var(--sh-type-detail);
+  font-variant-numeric: tabular-nums;
+}
+.sh-key-revoke-text {
+  margin: 0;
+  color: var(--fg);
+  font: 450 var(--ui-size-label)/1.45 var(--font-ui);
+}
+.sh-access-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sh-space-8);
+  padding: var(--sh-space-16) var(--sh-row-pad);
+  color: var(--ui-text-secondary);
+  font: 450 var(--ui-size-label)/1.45 var(--font-ui);
+}
+.sh-rule-chevron {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: var(--sh-icon);
+  height: var(--sh-icon);
+  color: var(--fg-3);
+}
+.sh-root .sh-content > .ui-grouped-list ~ .sh-access-keys-group.sh-group > .ui-kv-group:first-child { margin-top: var(--sh-h2-above); }
+.sh-keys-card { overflow: visible; }
+.sh-key-item + .sh-key-item { border-top: 1px solid var(--line); }
+.sh-key-row { position: relative; display: flex; align-items: center; gap: var(--sh-space-4); min-height: var(--sh-row-two); padding-right: var(--sh-space-8); transition: background-color var(--t-press) var(--ease-out); }
+.sh-key-item[data-expanded] > .sh-key-row { background: color-mix(in oklab, var(--fg) 5%, transparent); }
+.sh-key-item:first-child > .sh-key-row { border-start-start-radius: var(--ui-row-corner, var(--r-md)); border-start-end-radius: var(--ui-row-corner, var(--r-md)); }
+.sh-key-item:last-child:not([data-expanded]) > .sh-key-row { border-end-start-radius: var(--ui-row-corner, var(--r-md)); border-end-end-radius: var(--ui-row-corner, var(--r-md)); }
+.sh-key-row[data-asking] > :not(.ui-row-ask) { opacity: 0; pointer-events: none; }
+[data-focus-ring="on"] .sh-key-leaf:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.sh-rule-chevron svg { width: var(--sh-icon); height: var(--sh-icon); fill: none; stroke: currentColor; }
+.sh-key-item[data-expanded] .sh-rule-chevron { rotate: 90deg; }
+@keyframes sh-in { from { opacity: 0; transform: translateY(var(--sh-space-4)); } }
+.sh-key-expand { padding: var(--sh-space-12) var(--sh-row-pad) var(--sh-space-16); border-top: 1px solid color-mix(in oklab, var(--line) 70%, transparent); background: color-mix(in oklab, var(--fg) 2%, transparent); animation: sh-in var(--t-panel) var(--ease-out); }
+.sh-key-expand[data-instant] { animation: none; }
+.sh-key-name-col { display: inline-flex; align-items: center; gap: var(--sh-space-6); min-width: 0; }
+.sh-key-name { font-weight: 500; }
+.sh-key-scopes { display: inline-flex; flex-wrap: wrap; gap: var(--sh-space-4); }
+.sh-key-exp[data-tone="warn"] { color: var(--warn); font-weight: 500; }
+.sh-key-quick-revoke { flex: none; }
+.sh-key-revoke-wrap { margin-top: var(--sh-space-12); }
+.sh-key-revoke-confirm[hidden] { display: none; }
+@media (pointer: coarse) { .sh-root .sh-key-quick-revoke { display: none; } }
+@media (prefers-reduced-motion: reduce) { .sh-key-expand { animation: none; } }
+
+/* A rule's page, its notes and its removal review (rule-details.ts), and the steps of a new rule (add-rule.ts). */
+.sh-review-sentence {
+  padding: var(--sh-space-12) var(--sh-row-pad);
+  margin-bottom: var(--sh-space-12);
+}
+.sh-note-stamp,
+.sh-note-empty {
+  margin: var(--sh-space-8) 0 0;
+  color: var(--ui-text-secondary);
+  font: var(--sh-type-detail);
+}
+.sh-notes-block {
+  margin-top: var(--sh-space-12);
+  padding-top: var(--sh-space-12);
+  border-top: 1px solid color-mix(in oklab, var(--line) 70%, transparent);
+}
+.sh-rule-detail-foot { margin-top: var(--sh-space-12); display: flex; justify-content: flex-end; }
+.sh-step-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sh-space-4);
+  margin: 0 0 var(--sh-space-12);
+  padding: 0;
+  list-style: none;
+}
+.sh-step-pill {
+  min-height: 1.75rem;
+  padding: 0 var(--sh-space-8);
+  border: 1px solid var(--overlay-line);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--ui-text-secondary);
+  font: 500 var(--text-caption)/1 var(--font-ui);
+  cursor: pointer;
+}
+.sh-step-item[data-state="current"] .sh-step-pill {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+.sh-step-item[data-state="done"] .sh-step-pill { color: var(--fg); }
+.sh-step-pill:disabled { opacity: 0.45; cursor: default; }
+.sh-step-pane { display: flex; flex-direction: column; gap: var(--sh-space-12); }
+.sh-picker-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sh-space-12);
+  width: 100%;
+  min-height: var(--sh-row-one);
+  padding: var(--sh-space-8) var(--sh-row-pad);
+  border: 0;
+  background: none;
+  color: var(--fg);
+  font: var(--sh-type-row);
+  text-align: start;
+}
+.sh-picker-row-two { min-height: var(--sh-row-two); }
+.sh-picker-col { display: flex; flex-direction: column; gap: var(--sh-gap-stack); min-width: 0; }
+.sh-picker-title { font-weight: 500; color: var(--fg); }
+.sh-picker-hint { color: var(--ui-text-secondary); font: var(--sh-type-detail); }
+.sh-picker-check { color: var(--accent); font: 500 var(--text-caption)/1 var(--font-ui); flex: none; }
+.sh-field-group { display: flex; flex-direction: column; gap: var(--sh-space-6); }
+.sh-field-help { color: var(--ui-text-secondary); font: var(--sh-type-detail); padding-left: var(--sh-row-pad); }
+.sh-notes-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sh-space-8); margin-bottom: var(--sh-space-6); }
+.sh-picker-list > .sh-picker-row { box-sizing: border-box; background: var(--accent-soft); cursor: default; }
+.sh-step-pane > .ui-row-card[hidden], .sh-step-pane .ui-setting[hidden] { display: none; }
+.sh-step-pane .sh-access-search { flex: none; }
+.sh-step-pane .ui-grouped-leaf { min-height: calc(var(--sh-lh-row) + 2 * var(--sh-space-8)); padding-block: var(--sh-space-8); }
+.sh-root[data-phone] .sh-access-add-btn { display: none; }
+@media (pointer: coarse) { .sh-step-pill { min-height: var(--sh-control); padding-inline: var(--sh-space-12); } }

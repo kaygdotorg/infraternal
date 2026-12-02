@@ -11,7 +11,7 @@
  * the same thing, or the reason why the product has none.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
-import { chromium, type Page } from "playwright";
+import { chromium, firefox, type Page } from "playwright";
 import { audit, measure, type Measures } from "./shell-measure";
 
 /** The origin that serves the approved mockup. */
@@ -81,11 +81,11 @@ const search = async (page: Page): Promise<void> => { await page.getByRole("butt
 /** Searches for the Quick Terminal results. */
 const quick = async (page: Page): Promise<void> => { await search(page); await page.locator("#palette-results, .palette input").first().waitFor(); await page.keyboard.type("quick terminal"); };
 /** Reports a mockup section with no live source. */
-const NO_SECTION = "the product has no such section yet (no server data behind it)";
+const NO_SECTION = "D418: Console ships first; the product has no such section or server data yet";
 /** Reports a saved view that needs the account workspace binding. */
-const NO_WORKSPACES = "workspaces are a later slice: the product has no stored workspaces";
+const NO_WORKSPACES = "D418: saved workspaces are a later slice";
 /** Reports a preview state absent from the test server. */
-const NO_SERVER = "the server gives no such state";
+const NO_SERVER = "#686: the server reports no such state";
 
 /** Every state of the mockup's list, in its order. */
 const ROWS: Row[] = [
@@ -93,19 +93,19 @@ const ROWS: Row[] = [
   { name: "console-end", query: "state=console&at=console/terminal:studio-mac/release", hash: "#/console", port: terminals },
   { name: "console-110", query: "state=console&size=110", hash: "#/console", port: terminals, size: 110 },
   { name: "console-cards", query: "state=console&flat=cards", hash: "#/console", async port(page) { await cards(page); await terminals(page); } },
-  { name: "console-preview", query: "state=console-preview", missing: "a transient keyboard preview; held by shell unit tests" },
+  { name: "console-preview", query: "state=console-preview", missing: "D427: a keyboard preview of a moment; held by the layout unit tests" },
   { name: "console-maximised", query: "state=maximised", hash: "#/console", async port(page) { await terminal(page); await page.locator(".ui-window:visible [data-action='maximise']").last().click(); } },
   { name: "console-all-keys", query: "state=all-keys", hash: "#/console", async port(page) { await terminal(page); await page.locator(".ui-window:visible [data-action='all-keys']").last().click(); } },
   { name: "containers", query: "state=containers", missing: NO_SECTION },
   { name: "containers-110", query: "state=containers&size=110", missing: NO_SECTION },
   { name: "themes", query: "state=themes", hash: "#/settings/themes" },
-  { name: "bg-mesh", query: "state=console&flat=cards&bg=mesh", missing: "measured apart: pixel comparison of every background" },
-  { name: "bg-silk", query: "state=console&flat=cards&bg=silk", missing: "measured apart: pixel comparison of every background" },
+  { name: "bg-mesh", query: "state=console&flat=cards&bg=mesh", missing: "D427: measured apart, 70 pixel comparisons of every background" },
+  { name: "bg-silk", query: "state=console&flat=cards&bg=silk", missing: "D427: measured apart, 70 pixel comparisons of every background" },
   { name: "bg-mesh-themes", query: "state=themes&bg=mesh", hash: "#/settings/themes", material: "Frosted", async port(page) { await page.locator('.cl-bg-swatch[data-id="mesh"]').evaluate((el) => (el as HTMLElement).click()); } },
   { name: "follow-card", query: "state=mesh&follow=1", hash: "#/mesh", async port(page) { await page.keyboard.press("Control+`"); await page.locator(".ui-follow-head").waitFor({ timeout: 4000 }); } },
   { name: "palette-quick", query: "state=mesh&palette=quick", hash: "#/mesh", port: quick },
   { name: "palette-long", query: "state=mesh&palette=1", hash: "#/mesh", port: search },
-  { name: "follow-dock-drag", query: "state=console&follow=1", missing: "a drag in progress; measured by the drop preview rows" },
+  { name: "follow-dock-drag", query: "state=console&follow=1", missing: "D428: a drag in progress; measured by the drag-swap and drag-column rows" },
   { name: "themes-110", query: "state=themes&size=110", hash: "#/settings/themes", size: 110 },
   { name: "layout", query: "state=layout", hash: "#/settings/layout" },
   { name: "secrets", query: "state=secrets", missing: NO_SECTION },
@@ -119,7 +119,7 @@ const ROWS: Row[] = [
   { name: "sidebar-wide", query: "state=sidebar-wide", hash: "#/console", async port(page) { await sidebar(page, 1); await terminals(page); } },
   { name: "sidebar-closed", query: "state=sidebar-closed", hash: "#/console", async port(page) { await terminals(page); await page.locator(".sh-sidebar-close:visible").first().click(); } },
   { name: "sidebar-short", query: "state=console", hash: "#/console", only: [1440, 540], port: terminals },
-  { name: "items-fixed", query: "state=console&items=fixed", missing: "the alternative that the owner did not choose" },
+  { name: "items-fixed", query: "state=console&items=fixed", missing: "D427: the alternative that the owner did not choose" },
   { name: "empty", query: "state=empty", hash: "#/console", async port(page) { await page.locator(".sh-column > .ui-window:visible [data-action='close']").first().click(); } },
   { name: "wide-2560", query: "state=console", hash: "#/console", only: [2560, 1200], port: terminals },
   { name: "drag-swap", query: "state=console", hash: "#/console", mock: (page) => drag(page, 0, 1, 0.5, 0.5), async port(page) { await terminals(page); await drag(page, 0, 1, 0.5, 0.5); } },
@@ -139,14 +139,14 @@ const ROWS: Row[] = [
   { name: "phone-palette-quick", query: "state=mesh&palette=quick", hash: "#/mesh", phone: true, port: quick },
   { name: "phone-themes", query: "state=themes", hash: "#/settings/themes", phone: true },
   { name: "phone-mesh-110", query: "state=mesh&size=110", hash: "#/mesh", phone: true, size: 110 },
-  { name: "phone-bar-single", query: "state=containers&bar=single", missing: "the bar design that the owner did not choose", phone: true },
+  { name: "phone-bar-single", query: "state=containers&bar=single", missing: "D417 and D427: the bar design that the owner did not choose", phone: true },
   { name: "phone-settings", query: "state=themes", hash: "#/settings", phone: true, async mock(page) { await page.getByRole("tab", { name: "Settings" }).tap(); } },
   { name: "phone-tabbar", query: "state=themes&at=settings/tabbar:appearance", hash: "#/settings/tab-bar", phone: true },
-  { name: "phone-winbar-a", query: "state=workspace&winbar=a", missing: "a window bar study that the owner did not choose", phone: true },
-  { name: "phone-winbar-b", query: "state=workspace&winbar=b", missing: "a window bar study that the owner did not choose", phone: true },
-  { name: "phone-winbar-b-open", query: "state=workspace&winbar=b", missing: "a window bar study that the owner did not choose", phone: true },
-  { name: "phone-winbar-c", query: "state=workspace&winbar=c", missing: "a window bar study that the owner did not choose", phone: true },
-  { name: "phone-winbar-c-open", query: "state=workspace&winbar=c", missing: "a window bar study that the owner did not choose", phone: true },
+  { name: "phone-winbar-a", query: "state=workspace&winbar=a", missing: "D427: a window bar study that the owner did not choose", phone: true },
+  { name: "phone-winbar-b", query: "state=workspace&winbar=b", missing: "D427: a window bar study that the owner did not choose", phone: true },
+  { name: "phone-winbar-b-open", query: "state=workspace&winbar=b", missing: "D427: a window bar study that the owner did not choose", phone: true },
+  { name: "phone-winbar-c", query: "state=workspace&winbar=c", missing: "D427: a window bar study that the owner did not choose", phone: true },
+  { name: "phone-winbar-c-open", query: "state=workspace&winbar=c", missing: "D427: a window bar study that the owner did not choose", phone: true },
   { name: "approval-pending", query: "state=approval-pending", hash: "approval" },
   { name: "approval-approved", query: "state=approval-approved", missing: NO_SERVER },
   { name: "approval-refused", query: "state=approval-refused", hash: "approval", async port(page) { await page.getByRole("button", { name: "Refuse" }).click(); } },
@@ -155,30 +155,30 @@ const ROWS: Row[] = [
   { name: "phone-approval-pending", query: "state=approval-pending", hash: "approval", phone: true },
   { name: "phone-approval-refused", query: "state=approval-refused", hash: "approval", phone: true, async port(page) { await page.getByRole("button", { name: "Refuse" }).click(); } },
   { name: "phone-workspace", query: "state=workspace", missing: NO_WORKSPACES, phone: true },
-  { name: "phone-bg-mesh", query: "state=console&flat=cards&bg=mesh", missing: "measured apart: pixel comparison of every background", phone: true },
-  { name: "phone-bg-silk", query: "state=console&flat=cards&bg=silk", missing: "measured apart: pixel comparison of every background", phone: true },
+  { name: "phone-bg-mesh", query: "state=console&flat=cards&bg=mesh", missing: "D427: measured apart, 70 pixel comparisons of every background", phone: true },
+  { name: "phone-bg-silk", query: "state=console&flat=cards&bg=silk", missing: "D427: measured apart, 70 pixel comparisons of every background", phone: true },
   { name: "access-settings", query: "state=access-settings", hash: "#/settings/access" },
   { name: "access-hover", query: "state=access-settings", hash: "#/settings/access", async mock(page) { await page.locator(".sh-rule-item .sh-rule-trigger").first().hover(); }, async port(page) { await page.locator(".sh-rule-item .sh-rule-trigger, .sh-content .ui-grouped-row").first().hover(); } },
   { name: "access-expanded", query: "state=access-expanded", hash: "#/settings/access/g1" },
   { name: "access-edit-notes", query: "state=access-edit-notes", hash: "#/settings/access/notes/g1" },
   { name: "access-remove", query: "state=access-remove", hash: "#/settings/access/remove/g1" },
-  { name: "access-add-who", query: "state=access-add-who", hash: "#/settings/access", port: addRule },
-  { name: "access-add-conditions", query: "state=access-add-conditions", missing: "a later step of the same form; its parts are measured at step 1" },
-  { name: "access-add-review", query: "state=access-add-review", missing: "a later step of the same form; its parts are measured at step 1" },
+  { name: "access-add-who", query: "state=access-add-who", hash: "#/settings/access", port: (page) => addRule(page, 0) },
+  { name: "access-add-conditions", query: "state=access-add-conditions", hash: "#/settings/access", port: (page) => addRule(page, 3) },
+  { name: "access-add-review", query: "state=access-add-review", hash: "#/settings/access", port: (page) => addRule(page, 4) },
   { name: "access-add-duplicate", query: "state=access-add-duplicate", missing: NO_SERVER },
   { name: "access-add-overlap", query: "state=access-add-overlap", missing: NO_SERVER },
-  { name: "access-keys-expanded", query: "state=access-keys-expanded", hash: "#/settings/access/api-keys/key_8f12" },
-  { name: "access-keys-empty", query: "state=access-keys-empty", hash: "#/settings/access/api-keys?empty" },
-  { name: "access-keys-error", query: "state=access-keys-error", hash: "#/settings/access/api-keys?error" },
+  { name: "access-keys-expanded", query: "state=access-keys-expanded", hash: "#/settings/access", async port(page) { await page.locator(".sh-key-leaf").first().click(); } },
+  { name: "access-keys-empty", query: "state=access-keys-empty", hash: "#/settings/access" },
+  { name: "access-keys-error", query: "state=access-keys-error", hash: "#/settings/access" },
   { name: "people", query: "state=people", hash: "#/settings/people" },
-  ...["transfer-choose", "transfer-waiting", "transfer-recipient", "transfer-ca-prep"].map((name): Row => ({ name, query: `state=${name}`, missing: "the product transfers ownership outside the shell" })),
+  ...["transfer-choose", "transfer-waiting", "transfer-recipient", "transfer-ca-prep"].map((name): Row => ({ name, query: `state=${name}`, missing: "no Owner transfer in the product yet (#740)" })),
   { name: "phone-access-settings", query: "state=access-settings", hash: "#/settings/access", phone: true },
   { name: "phone-access-expanded", query: "state=access-expanded", hash: "#/settings/access/g1", phone: true },
   { name: "phone-access-edit-notes", query: "state=access-edit-notes", hash: "#/settings/access/notes/g1", phone: true },
   { name: "phone-access-remove", query: "state=access-remove", hash: "#/settings/access/remove/g1", phone: true },
-  { name: "phone-access-add-review", query: "state=access-add-review", missing: "a later step of the same form; its parts are measured at step 1", phone: true },
+  { name: "phone-access-add-review", query: "state=access-add-review", hash: "#/settings/access", port: (page) => addRule(page, 4), phone: true },
   { name: "phone-people", query: "state=people", hash: "#/settings/people", phone: true },
-  ...["phone-transfer-choose", "phone-transfer-recipient"].map((name): Row => ({ name, query: `state=${name.slice(6)}`, missing: "the product transfers ownership outside the shell", phone: true })),
+  ...["phone-transfer-choose", "phone-transfer-recipient"].map((name): Row => ({ name, query: `state=${name.slice(6)}`, missing: "no Owner transfer in the product yet (#740)", phone: true })),
 ];
 
 /** Puts the product's windows in flat cards. */
@@ -197,9 +197,17 @@ async function sidebar(page: Page, way: -1 | 1): Promise<void> {
   await page.mouse.move(edge.x + way * 400, 300, { steps: 4 });
   await page.mouse.up();
 }
-/** Opens the first step of a new rule. */
-async function addRule(page: Page): Promise<void> {
-  await page.getByRole("button", { name: /Add( access)? rule/ }).first().click();
+/** Opens a new rule and goes `steps` steps on, from build-01 to nix-cache. */
+async function addRule(page: Page, steps: number): Promise<void> {
+  await page.getByRole("button", { name: /Add( access)? rule/ }).locator("visible=true").first().click();
+  const form = page.locator('.ui-window:visible').last();
+  await form.waitFor();
+  for (let step = 0; step < steps; step++) {
+    if (step === 0 || step === 2) await form.locator(".ui-grouped-row").filter({ hasText: step ? "nix-cache" : "build-01" }).first().click();
+    await form.getByRole("button", { name: /Continue|Review rule/ }).click();
+    // sleep: wait out the step's replacement of the pane.
+    await page.waitForTimeout(300);
+  }
 }
 /** Goes to an address of the open shell. */
 async function go(page: Page, hash: string): Promise<void> {
@@ -222,9 +230,14 @@ async function openMock(page: Page, row: Row): Promise<void> {
 /** Opens the product on a row's page, with the Solid material that the mockup starts in. */
 async function openPort(page: Page, row: Row): Promise<void> {
   await page.request.post(`${PORT}/__mock/reset`);
-  await page.request.post(`${PORT}/__mock/mesh`, { data: { grants: [{ id: "g1", from: "build-01", to: "nix-cache" }] } });
+  await page.request.post(`${PORT}/__mock/mesh`, { data: { grants: [{ id: "g1", from: "build-01", to: "nix-cache" }], rules: true } });
   const key = { id: "key_8f12", device: "Build runner", scopes: ["mesh:read"], expires_at: 2_000_000_000, active: true };
-  await page.route("**/auth/api-list", (route) => row.hash?.endsWith("?error") ? route.fulfill({ status: 500, json: {} }) : route.fulfill({ json: row.hash?.endsWith("?empty") ? [] : [key] }));
+  await page.route("**/auth/api-list", (route) => row.name.endsWith("keys-error") ? route.fulfill({ status: 500, json: {} }) : route.fulfill({ json: row.name.endsWith("keys-empty") ? [] : [key] }));
+  await page.route("**/auth/people-list", (route) => route.fulfill({ json: { caller: "u1", can_remove: true, max: 6, invites: [], people: [
+    { id: "u1", username: "owner", display_name: "Owner", owner: true, admin: true },
+    { id: "u2", username: "morgan", display_name: "Morgan", owner: false, admin: true },
+    { id: "u3", username: "sam", display_name: "Sam", owner: false, admin: false },
+  ] } }));
   await page.route("**/auth/action-approval-review", (route) => route.fulfill({ json: { user_id: "fixture-owner", requester: "owner", device: "Build runner", reported_surface: "CLI", observed_source: null, user_code: "AAAA-AAAA", expires: 2_000_000_000, action: { kind: "role", username: "operator", role: "admin", effect: "Can manage machines." } } }));
   await page.route("**/auth/action-approve-start", (route) => route.fulfill({ json: { ceremony: "fixture", user_id: "fixture-owner", options: { publicKey: {} } } }));
   await page.route(/\/auth\/action-approval-refuse$/, (route) => route.fulfill({ json: { state: "refused" } }));
@@ -239,6 +252,8 @@ async function openPort(page: Page, row: Row): Promise<void> {
   if (row.hash !== "approval") {
     await page.locator(".ui-theme").first().waitFor();
     await page.locator(`.ui-theme-pick[aria-label^="${row.material ?? "Solid"},"]`).first().evaluate((el) => (el as HTMLElement).click());
+    // A theme brings its own colours; the mockup's address names them apart.
+    if (THEME !== "ink") await page.locator(`.cl-colour-dot[data-id="${THEME}"]`).first().evaluate((el) => (el as HTMLElement).click());
     const hash = row.hash!.replace(/\?.*/, "");
     if (hash !== "#/settings/themes") await go(page, hash);
   }
@@ -299,7 +314,7 @@ function compareLooks(mock: Looks, port: Looks): Delta[] {
 const [, , folder = "audit", ...names] = process.argv;
 mkdirSync(folder, { recursive: true });
 /** The renderer shared by both sides of every comparison. */
-const browser = await chromium.launch();
+const browser = await (process.env.BROWSER === "firefox" ? firefox : chromium).launch();
 /** The audit rows written with their screenshots and measurements. */
 const results: unknown[] = [];
 /** Puts the two pictures beside each other. */
@@ -310,7 +325,7 @@ for (const row of ROWS) {
   for (const [width, height] of row.only ? [row.only] : row.phone ? PHONE : DESKTOP) {
     const id = `${row.name}-${width}`;
     const open = async (which: "mock" | "port"): Promise<{ page: Page; error: string | undefined }> => {
-      const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: row.phone ? 2 : 1, hasTouch: row.phone === true, isMobile: row.phone === true });
+      const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: row.phone ? 2 : 1, hasTouch: row.phone === true, ...(process.env.BROWSER === "firefox" ? {} : { isMobile: row.phone === true }) });
       const page = await context.newPage();
       // A page that does not reach its state is reported with the reason, and the run goes on.
       const error = await (which === "mock" ? openMock : openPort)(page, row).then(() => undefined, (reason: Error) => reason.message.split("\n")[0]);

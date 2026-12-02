@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Composes the signed-in shell from the same live services used by the product canvas. */
 import { ICONS } from "../../../../packages/ui/src/icons";
+import { triggeredByKeyboard } from "../../../../packages/ui/src/input-source";
 import type { MorphAnchor } from "../../../../packages/ui/src/follow-terminal";
 import { readLocal, writeLocal } from "../../../../packages/ui/src/local-pref";
 import type { CoreScreen, PaletteEntry } from "../core-screen";
@@ -138,7 +139,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     windowEdges: () => windowEdges,
     float(target, box, radius) {
       if (!quick?.sessions().some(({ ref }) => target.kind === "terminal" && ref === target.ref)) return undefined;
-      return () => quick?.show(target.ref, { box, radius });
+      return () => quick?.show(target.ref, "pointer", { box, radius });
     },
     refreshInbox: services.refreshInbox,
     workspaces: createWorkspaceMenus({
@@ -200,9 +201,16 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     mesh.onChange(refreshNavigation),
     services.console.appWindows?.onChange(refreshNavigation),
   ];
-  /** The palette's box is read while it is open, for the card that grows out of it once it has closed. */
+  /**
+   * The palette's box is read while it is open, for the card that grows out of it once it has closed. A pick made with a
+   * key opens the card at once (D432), so it takes no box.
+   */
   let anchor: MorphAnchor | undefined;
-  const takeAnchor = (): void => { anchor = mounted.phone() ? undefined : paletteAnchor(core.stage); };
+  let picked: "keyboard" | "pointer" = "pointer";
+  const takeAnchor = (): void => {
+    picked = triggeredByKeyboard() ? "keyboard" : "pointer";
+    anchor = mounted.phone() || picked === "keyboard" ? undefined : paletteAnchor(core.stage);
+  };
   const giveAnchor = (): MorphAnchor | undefined => { const taken = anchor; anchor = undefined; return taken; };
   const offPalette = core.addPaletteProvider((): PaletteEntry[] => [
     ...consoleNavigation(services.console).map(({ label, target, icon }) => ({
@@ -213,11 +221,11 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     { group: "Machines", title: "Add hosts", label: "Add hosts", hint: "", glyph: "+", open: (where) => mounted.open(addHostTarget, where) },
     ...(mounted.phone() ? [] : mounted.commands().map(({ label, icon, run }) => ({ group: "Window", title: label, label, hint: "this window", glyph: "", icon, open: run }))),
     ...(quick?.available() ? [
-      { group: "Window", title: "Toggle quick terminal", label: "Toggle quick terminal", hint: "Ctrl+`", glyph: "", icon: ICON.terminal, before: takeAnchor, open: () => quick?.toggle("pointer", giveAnchor()) },
+      { group: "Window", title: "Toggle quick terminal", label: "Toggle quick terminal", hint: "Ctrl+`", glyph: "", icon: ICON.terminal, before: takeAnchor, open: () => quick?.toggle(picked, giveAnchor()) },
       ...(quick.isOpen() && !mounted.phone() ? [{ group: "Window", title: "Dock quick terminal as a window", label: "Dock quick terminal as a window", hint: "Ctrl+Shift+`", glyph: "", icon: ICONS.splitRight, open: () => quick?.dock() }] : []),
       ...quick.sessions().map(({ ref, host, name }) => ({
         group: "Quick terminal", title: `${name} on ${host}`, label: `${name} on ${host}`, hint: "card", glyph: "", icon: ICON.terminal,
-        before: takeAnchor, open: () => quick?.show(ref, giveAnchor()),
+        before: takeAnchor, open: () => quick?.show(ref, picked, giveAnchor()),
       })),
     ] : []),
   ]);

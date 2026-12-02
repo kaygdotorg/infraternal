@@ -301,7 +301,7 @@ server.listen(PORT, HOST, () => {
 const MOCK_REMOTE_HOSTS: unknown[] | undefined = process.env.MOCK_REMOTE_HOSTS ? JSON.parse(process.env.MOCK_REMOTE_HOSTS) as unknown[] : undefined;
 /** The list `remote.host.list` answers with, as set by `MOCK_REMOTE_HOSTS` or `POST /__mock/remote-hosts`; undefined falls back to the app-window double's hosts. */
 let remoteHosts: unknown[] | undefined = MOCK_REMOTE_HOSTS;
-/** The mesh the double serves, once a spec asks for one (`POST /__mock/mesh {grants, state}`); without it every mesh action is unknown. */
+/** The mesh the double serves, once a spec asks for one (`POST /__mock/mesh {grants, state, rules}`); without it every mesh action is unknown. */
 let meshDouble: FakeMeshServer | undefined;
 /** Whether the host-connections CA reads as locked now (`MOCK_CA_LOCKED=1` at start, `POST /__mock/ca`, `POST /__mock/restart`). */
 let caLocked = process.env.MOCK_CA_LOCKED === "1";
@@ -346,6 +346,7 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
   if (url.pathname === "/__mock/mesh" && request.method === "POST") {
     const body = (await readJson(request)) ?? {};
     meshDouble = new FakeMeshServer(seedMesh(Array.isArray(body.grants) ? body.grants as Parameters<typeof seedMesh>[0] : []), (body.state as FakeMeshState | undefined) ?? "ready");
+    meshDouble.includeRules = body.rules === true;
     return sendJson(response, 200, { nodes: meshDouble.hostCount() });
   }
   if (url.pathname === "/__mock/restart" && request.method === "POST") {

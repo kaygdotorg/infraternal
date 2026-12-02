@@ -470,11 +470,12 @@ export function createFollowTerminal(host: FollowTerminalHost): FollowTerminal {
       if (!moved) {
         if (Math.hypot(dx, dy) < DRAG_SLOP) return;
         moved = true;
+        // The row shows where the card would dock when the pointer is at a column edge; the same drop preview a window gets.
+        // It measures the page, so it comes before this drag's first write.
+        host.beginDockDrag(currentRef, sessionFor(currentRef).name, move);
         shield.style.cursor = "grabbing";
         shield.hidden = false;
         panel.dataset.dragging = "";
-        // The row shows where the card would dock when the pointer is at a column edge; the same drop preview a window gets.
-        host.beginDockDrag(currentRef, sessionFor(currentRef).name, move);
       }
       rect = moveRect(from, dx, dy, b, l);
       // Only a transform moves the card: no layout, no repaint of its content.

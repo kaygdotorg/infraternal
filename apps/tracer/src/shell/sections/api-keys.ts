@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Same-account key inventory and name-bound revocation in the signed-in shell. */
-import { createGroupedList } from "../../../../../packages/ui/src/grouped-list";
 import { createImpactReview, type ImpactReview } from "../../../../../packages/ui/src/impact-review";
 import { ICONS, ICON_KEY } from "../../../../../packages/ui/src/icons";
-import { createKeyValueList } from "../../../../../packages/ui/src/kv-list";
+import { triggeredByKeyboard } from "../../../../../packages/ui/src/input-source";
+import { createKeyValueList, type KeyValueRow } from "../../../../../packages/ui/src/kv-list";
+import { mountRowAsk, type RowAsk } from "../../../../../packages/ui/src/row-confirm";
+import { lineIcon } from "../../canvas/views/icons";
 import { el } from "../../canvas/dom";
 import type { MountedView, ViewContext, WindowRegistry, WindowTarget } from "../registry";
 import { suffixRoute } from "../route";
@@ -55,6 +57,7 @@ async function keyRequest<T>(signal: AbortSignal, ...[action, input]: KeyRequest
   }
   if (response.ok) return await response.json().catch(() => { throw new Error("Couldn’t read the server’s reply."); }) as T;
   if (response.status === 401 || response.status === 403) throw new Error("Sign in again to manage your API keys.");
+  if (action === "api-list") throw new Error("Couldn’t load API keys.");
   if (response.status === 404) throw new Error("This key is unavailable.");
   if (response.status === 400 && action === "api-revoke") throw new Error("The key details changed. Review it again before revoking it.");
   throw new Error("The server couldn’t complete this key request. Try again.");
@@ -82,32 +85,169 @@ function expiry(key: ApiKey): string {
   return new Date(key.expires_at * 1000).toLocaleDateString();
 }
 
-/** Fetch only when the inventory window opens. */
+/** What revoking takes away, said wherever the answer is one press away. */
+const REVOKE_EFFECT = "Apps using this key lose access.";
+
+/** The facts of one key, for its row and for its own page. */
+function keyFacts(key: ApiKey): KeyValueRow[] {
+  return [
+    { key: "Key ID", value: key.id, copy: key.id },
+    { key: "Scopes", value: key.scopes.join(", ") },
+    { key: "Expires", value: expiry(key) },
+  ];
+}
+
+/** Expiry for a row: a key with less than two days left says so, in the warning colour. */
+function expiryMark(key: ApiKey): HTMLElement {
+  const mark = el("span", "sh-key-exp", expiry(key));
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  if (new Date(key.expires_at * 1000).toDateString() === tomorrow.toDateString()) {
+    mark.textContent = "Expires tomorrow";
+    mark.dataset.tone = "warn";
+  }
+  return mark;
+}
+
+/**
+ * The API keys group of Settings, Access. A row opens its facts below itself and asks before it revokes; on a phone it opens
+ * the key's own page. Nothing is requested until the group is made.
+ */
+export function mountKeyGroup(context: ViewContext, root: HTMLElement): { dispose(): void } {
+  const { signal } = context;
+  const group = el("section", "sh-group sh-access-keys-group");
+  const card = el("div", "ui-row-card sh-keys-card");
+  group.append(el("h2", "ui-kv-group", "API keys"), card);
+  root.append(group);
+  let keys: ApiKey[] = [];
+  let expanded = "";
+  let ask: RowAsk | undefined;
+  let facts: ReturnType<typeof createKeyValueList> | undefined;
+
+  /** One line in place of the rows. */
+  const say = (words: string, retry?: () => void): void => {
+    const line = el("div", "sh-access-empty");
+    const text = el("span", "", words);
+    text.setAttribute("role", "status");
+    line.append(text);
+    if (retry) {
+      const button = el("button", "ui-btn ui-btn-secondary", "Try again");
+      button.type = "button";
+      button.addEventListener("click", retry, { signal });
+      line.append(button);
+    }
+    card.replaceChildren(line);
+  };
+  /** Reads the list again: at the start, after a revocation and when the person asks. */
+  const load = (): void => {
+    void readKeys(signal).then((next) => { if (!signal.aborted) { keys = next; paint(); } },
+      (error: Error) => { if (!signal.aborted) say(error.message, load); });
+  };
+  /** Revokes the reviewed key by its ID and shown name. */
+  const revoke = (key: ApiKey): void => {
+    void keyRequest(signal, "api-revoke", { id: key.id, confirm_name: key.device }).then(load,
+      (error: Error) => { if (!signal.aborted) say(error.message, load); });
+  };
+  /** The facts under an open row, and the same question in full words. */
+  const details = (key: ApiKey): HTMLElement => {
+    const box = el("div", "sh-key-expand");
+    box.toggleAttribute("data-instant", triggeredByKeyboard()); // a key opens it at once (D432)
+    facts = createKeyValueList(`${key.device} details`);
+    facts.set(keyFacts(key), true);
+    const wrap = el("div", "sh-key-revoke-wrap");
+    const start = el("button", "ui-btn ui-btn-danger-quiet", `Revoke ${key.device}`);
+    const question = el("div", "sh-key-revoke-confirm");
+    const pair = el("div", "ui-action-pair");
+    const cancel = el("button", "ui-btn ui-btn-secondary", "Cancel");
+    const confirm = el("button", "ui-btn ui-btn-danger", "Revoke");
+    for (const button of [start, cancel, confirm]) button.type = "button";
+    question.hidden = true;
+    pair.append(cancel, confirm);
+    question.append(el("p", "sh-key-revoke-text", `Revoke ${key.device}? ${REVOKE_EFFECT}`), pair);
+    const close = (): void => { question.hidden = true; start.hidden = false; start.focus({ preventScroll: true }); };
+    start.addEventListener("click", () => { start.hidden = true; question.hidden = false; cancel.focus({ preventScroll: true }); });
+    cancel.addEventListener("click", close);
+    confirm.addEventListener("click", () => { confirm.disabled = true; revoke(key); });
+    question.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    });
+    wrap.append(start, question);
+    box.append(facts.root, wrap);
+    return box;
+  };
+  /** One key's row. Two keys with the same name also show their IDs. */
+  const row = (key: ApiKey, shared: boolean): HTMLElement => {
+    const open = expanded === key.id;
+    const item = el("div", "sh-key-item");
+    item.toggleAttribute("data-expanded", open);
+    const line = el("div", "sh-key-row ui-list-tint");
+    const leaf = el("button", "sh-key-leaf");
+    leaf.type = "button";
+    leaf.dataset.keyId = key.id;
+    if (!isPhone()) leaf.setAttribute("aria-expanded", String(open));
+    const name = el("span", "sh-key-name-col");
+    name.append(el("span", "sh-key-name", key.device));
+    if (shared) name.append(el("span", "sh-key-id-tag", key.id));
+    const scopes = el("span", "sh-key-scopes");
+    for (const scope of key.scopes) scopes.append(el("span", "sh-scope-pill", scope));
+    const meta = el("span", "sh-key-meta");
+    const mark = el("span", "sh-rule-chevron");
+    mark.setAttribute("aria-hidden", "true");
+    mark.innerHTML = lineIcon(ICONS.next);
+    // The mark is part of the end group, so that a narrow row never puts it on a line of its own.
+    meta.append(expiryMark(key), mark);
+    leaf.append(name, scopes, meta);
+    leaf.addEventListener("click", () => {
+      if (isPhone()) { context.open(keyTarget("api-key", key.id)); return; }
+      expanded = open ? "" : key.id;
+      paint();
+      [...card.querySelectorAll<HTMLElement>(".sh-key-leaf")].find((other) => other.dataset.keyId === key.id)?.focus({ preventScroll: true });
+    });
+    const quick = el("button", "ui-btn ui-btn-danger-quiet sh-key-quick-revoke", "Revoke");
+    quick.type = "button";
+    quick.setAttribute("aria-label", `Revoke ${key.device}`);
+    quick.addEventListener("click", () => {
+      ask?.close(false);
+      const done = (): void => { ask = undefined; };
+      ask = mountRowAsk(line, leaf, {
+        label: `Revoke ${key.device}?`, question: `Revoke ${key.device}?`, shortQuestion: "Revoke?", effect: REVOKE_EFFECT,
+        alignTo: name, confirmLabel: "Revoke", cancelLabel: "Cancel", keyboard: triggeredByKeyboard(),
+        onConfirm: () => { done(); revoke(key); }, onCancel: done,
+      });
+    });
+    line.append(leaf, quick);
+    item.append(line);
+    if (open) item.append(details(key));
+    return item;
+  };
+  /** Draws the rows again. */
+  function paint(): void {
+    ask?.close(false);
+    ask = undefined;
+    facts?.dispose();
+    facts = undefined;
+    if (!keys.length) { say("No API keys"); return; }
+    card.replaceChildren(...keys.map((key) => row(key, keys.filter(({ device }) => device === key.device).length > 1)));
+  }
+  say("Loading API keys…");
+  load();
+  return { dispose() { ask?.close(false); facts?.dispose(); } };
+}
+
+/** A phone shows a key on its own page, because a row has no room for its facts. */
+function isPhone(): boolean {
+  return matchMedia("(max-width: 639px)").matches;
+}
+
+/** The stable address of the group alone: where a revocation returns to. */
 function mountKeys(context: ViewContext): MountedView {
-  const { body, signal } = context;
   context.setTitle("API keys", "Access");
   sectionHeading(context, "API keys");
-  const status = loading(body, "Loading API keys…");
-  const open = (id: string): void => context.open(keyTarget("api-key", id));
-  const list = createGroupedList({
-    label: "API keys", stage: context.stage,
-    onSelect: (id, source) => { if (source === "pointer" && matchMedia("(pointer: coarse)").matches) open(id); },
-    onOpen: open, onExit: (direction) => { if (direction === "right" && list.selected) open(list.selected); },
-    actions: (id) => [
-      { id: "details", label: "Show details", icon: ICONS.next, run: () => open(id) },
-      { id: "revoke", label: "Revoke key…", icon: ICONS.close, danger: true, run: () => context.open(keyTarget("api-key-revoke", id)) },
-    ],
-  });
-  body.append(list.root);
-  void readKeys(signal).then((keys) => {
-    if (signal.aborted) return;
-    status.textContent = keys.length ? "" : "No active API keys.";
-    status.hidden = keys.length > 0;
-    list.set(keys.length ? [{ id: "api-keys", items: keys.map((key) => ({
-      id: key.id, title: key.device, detail: `Expires ${expiry(key)}`, icon: ICON_KEY,
-    })) }] : [], keys[0]?.id ?? "");
-  }, (error: Error) => { if (!signal.aborted) status.textContent = error.message; });
-  return { focus: list.focus, dispose: list.dispose };
+  const group = mountKeyGroup(context, context.body);
+  return { focus: () => context.body.querySelector<HTMLElement>(".sh-key-leaf")?.focus(), dispose: group.dispose };
 }
 
 /** Show the scopes and expiry for exactly the linked key. */
@@ -125,8 +265,7 @@ function mountKey(context: ViewContext): MountedView {
     context.setTitle(key.device, "API keys");
     heading(key.device);
     facts.set([
-      { key: "Expires", value: expiry(key) },
-      { key: "Scopes", value: key.scopes.join(", ") },
+      ...keyFacts(key),
       { key: "", value: "Revoke key…", wide: true, press: { tip: "Review key revocation", run: () => context.open(keyTarget("api-key-revoke", key.id)) } },
     ]);
   }, (error: Error) => { if (!signal.aborted) status.textContent = error.message; });
@@ -150,7 +289,7 @@ function mountRevoke(context: ViewContext): MountedView {
     status.textContent = "";
     heading(`Revoke ${key.device}?`);
     review = createImpactReview({
-      sections: [{ title: "What changes", points: [{ text: "Apps using this key lose access." }] }],
+      sections: [{ title: "What changes", points: [{ text: REVOKE_EFFECT }] }],
       actions: [
         { label: "Keep key", tone: "secondary", run: () => context.open(keyTarget("api-key", target.ref)) },
         { label: "Revoke key", tone: "danger", run() {

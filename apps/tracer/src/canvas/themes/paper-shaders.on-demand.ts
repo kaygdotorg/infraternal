@@ -14,7 +14,7 @@
  * Still and moving (D83, D422, owner 2026-12-02: "always battery-optimised"):
  * - {@link still} mounts a shader, draws one frame at a fixed time, copies it into a plain 2D canvas and frees the WebGL context.
  *   A page at rest holds no context, no timer and no animation frame.
- * - {@link animate} keeps one context and draws frames into the same 2D canvas from a timer that never fires more often than
+ * - {@link PaperDriver.start} keeps one context and draws frames into the same 2D canvas from a timer that never fires more often than
  *   {@link MAX_BACKDROP_FPS}. `ShaderMount` runs with speed 0, so its own animation-frame loop never starts. The caller stops it
  *   when the device is on battery, the page is hidden, reduced motion is on or another background is picked.
  * - A tile of the picker is a still of the same shader at the page's layout, drawn small (`maxPixels`), so it is a true miniature.
@@ -197,7 +197,7 @@ export const paperDriver: PaperDriver = {
       mounted.dispose();
     }
   },
-  animate(theme, id, target, cssWidth, cssHeight, maxPixels) {
+  start(theme, id, target, cssWidth, cssHeight, maxPixels) {
     const scene = SCENES[id as PaperId];
     if (!scene || scene.speed === 0 || (scene.noise && !noiseImage)) return undefined;
     const mounted = mountScene(scene, theme, scene.noise ? noiseImage : undefined, cssWidth, cssHeight, maxPixels);

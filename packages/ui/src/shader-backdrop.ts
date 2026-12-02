@@ -221,7 +221,7 @@ export interface PaperDriver {
    */
   still(theme: Theme, id: string, target: HTMLCanvasElement, cssWidth: number, cssHeight: number, maxPixels: number): Promise<boolean>;
   /** Starts moving preset `id` into `target` (same layout rules as `still`) at no more than {@link MAX_BACKDROP_FPS} frames a second; `undefined` when WebGL2 is not available. */
-  animate(theme: Theme, id: string, target: HTMLCanvasElement, cssWidth: number, cssHeight: number, maxPixels: number): PaperAnimation | undefined;
+  start(theme: Theme, id: string, target: HTMLCanvasElement, cssWidth: number, cssHeight: number, maxPixels: number): PaperAnimation | undefined;
 }
 
 /** A page background is drawn with at most this many pixels, whatever the screen: it is soft, and the canvas is stretched to the page. */
@@ -328,7 +328,7 @@ export function createShaderBackdropHost(parent: HTMLElement, options: ShaderBac
     if (!ready) return;
     const allowed = options.motion?.moving() ?? false;
     if (allowed && !animation) {
-      animation = ready.paper.animate(ready.theme, ready.kind, canvas, ready.cssW, ready.cssH, PAGE_BACKDROP_PIXELS);
+      animation = ready.paper.start(ready.theme, ready.kind, canvas, ready.cssW, ready.cssH, PAGE_BACKDROP_PIXELS);
       if (animation) root.dataset.moving = "";
     } else if (!allowed && animation) stopAnimation();
   };
