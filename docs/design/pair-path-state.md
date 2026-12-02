@@ -76,6 +76,9 @@ Any other answer points the engine at the address again and asks once more, unti
 `DIRECT_PROOF_WAIT` ends. A later endpoint write by the worker, or a caller that stops waiting,
 ends the proof.
 
+The phone's recheck after an underlay change (`recheck_direct`) runs the same proof against the
+endpoint that the engine uses then. It starts nothing while a move is still unproven.
+
 ## Wakes on a relay carrier
 
 | Work | Woken by | Idle cost |

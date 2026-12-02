@@ -115,10 +115,23 @@ pub struct RunningProof {
     task: tokio::task::AbortHandle,
     /// The relay shim the pair left, kept for a second move that starts before this one ends.
     relay: Option<SocketAddr>,
+    /// Whether this checks a path the pair already uses, rather than a new move.
+    recheck: bool,
 }
 
 #[cfg(feature = "relay")]
 impl RunningProof {
+    /// Mark this as a check of the path in use, which a newer check may replace.
+    pub fn set_recheck(&mut self) {
+        self.recheck = true;
+    }
+
+    /// Whether this checks the path in use. Otherwise it proves a new move.
+    #[must_use]
+    pub fn is_recheck(&self) -> bool {
+        self.recheck
+    }
+
     /// The relay shim the pair left when this proof started.
     #[must_use]
     pub fn relay(&self) -> Option<SocketAddr> {
@@ -163,7 +176,11 @@ pub fn start<T: DeviceTransports>(
         };
         let _ = answered.send(proven);
     });
-    RunningProof { task, relay }
+    RunningProof {
+        task,
+        relay,
+        recheck: false,
+    }
 }
 
 /// Ask `key` at `endpoint` until it answers there; `false` if the engine no longer has the peer.

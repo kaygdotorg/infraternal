@@ -88,7 +88,7 @@ cargo test --locked -p infraternal-mesh-node --features engine,relay,test-suppor
 # covered here (#580, Slice D).
 cargo test --locked -p infraternal-mesh-node --features engine,relay,test-support --lib -- \
     candidate_return_tests direct_probe::tests direct_proof pair_path::tests carry_tests \
-    worker_rehandshaker worker_direct_proof
+    worker_rehandshaker worker_direct_proof worker_recheck_direct
 # The SSH plugin's integration tests drive the Linux installer and its
 # runtime guard; its library tests (including the unreaped child-exit check)
 # are portable.
