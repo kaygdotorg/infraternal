@@ -185,6 +185,8 @@ struct Running {
     moves: Moves,
     socket: gotatun::udp::socket::UdpSocket,
     shim: SocketAddr,
+    /// The end's receive guard, which decides whose direct probes it answers.
+    admission: Arc<AsyncRwLock<PeerAdmission>>,
     /// The other end's address: its only candidate that answers.
     other: SocketAddr,
     /// Whether the end's last event said the direct path carries the pair.
@@ -275,6 +277,7 @@ impl Restarted {
                 moves,
                 socket: end.socket,
                 shim,
+                admission: end.admission,
                 other: addresses[other],
                 direct: false,
             });
@@ -306,6 +309,32 @@ impl Restarted {
             // sleep: the pace of the stand-in data stream.
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Wait, with no traffic at all, until `done` or `limit` passes.
+    async fn idle_until(&mut self, limit: Duration, done: impl Fn(&[Running]) -> bool) {
+        let started = Instant::now();
+        loop {
+            for end in &mut self.ends {
+                while let Ok(event) = end.events.try_recv() {
+                    if let Event::Active { relay, .. } = event {
+                        end.direct = relay.is_none();
+                    }
+                }
+            }
+            if done(&self.ends) || started.elapsed() >= limit {
+                return;
+            }
+            // sleep: the pace of reading the ends' events.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The pair's state on end `index`.
+    fn pair(&self, index: usize) -> Arc<Peer> {
+        let host = HostId([2 - node(index); 16]);
+        let peers = read(&self.ends[index].paths.shared.peers);
+        peers.get(&host).cloned().unwrap()
     }
 
     /// Stop both ends' relay paths and then the relay.
@@ -382,8 +411,8 @@ async fn a_move_without_a_handshake_goes_back_to_the_relay() {
 }
 
 /// J1487-1 (P1c): a handshake proof that started before a network change and later
-/// returns `false` is stale and ignored: it neither reverts the pair nor backs off the
-/// direct address.
+/// returns `false` is stale and ignored: it does not back off the direct address. The
+/// unproven move ends with the change itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_proof_after_network_change_is_ignored() {
     let gate = Arc::new((Mutex::new(None), Condvar::new()));
@@ -403,14 +432,130 @@ async fn a_stale_proof_after_network_change_is_ignored() {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(false);
         wake.notify_all();
     }
-    // Let the proof tasks finish and verify neither end left direct.
-    pair.stream(Duration::from_secs(2), |_| false).await;
-    for end in &pair.ends {
+    pair.idle_until(Duration::from_secs(5), |ends| {
+        ends.iter().all(|end| !end.direct)
+    })
+    .await;
+    // sleep: let the old proof tasks end.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for (index, end) in pair.ends.iter().enumerate() {
+        assert!(!end.direct, "an unproven move outlived a network change");
         assert!(
-            end.direct,
-            "a stale proof from before network_changed reverted the pair to relay"
+            !lock(&pair.pair(index).state)
+                .direct
+                .as_ref()
+                .unwrap()
+                .is_backed_off(end.other, end.paths.shared.now()),
+            "a stale proof from before network_changed backed off the address"
         );
     }
+    pair.close().await;
+}
+
+/// Lets every gated proof end when its test ends, so a failed assertion cannot leave the runtime
+/// waiting for a proof's blocking thread.
+struct OpenOnDrop(Arc<(Mutex<Option<bool>>, Condvar)>);
+
+impl OpenOnDrop {
+    /// End the waiting proofs, and all later ones, with `proven`.
+    fn open(&self, proven: bool) {
+        let (state, wake) = &*self.0;
+        *lock(state) = Some(proven);
+        wake.notify_all();
+    }
+}
+
+impl Drop for OpenOnDrop {
+    /// End the proofs that still wait.
+    fn drop(&mut self) {
+        self.open(false);
+    }
+}
+
+/// #580 (J1690): two wakes while a move waits for its proof, at an address that has gone
+/// silent, leave the pair on its ready relay without any traffic. The old proof stays stale.
+/// When the address answers again, one new move runs one new proof, and the path that this
+/// proves outlives the next change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wakes_return_an_unproven_move_to_the_ready_relay() {
+    let gate = Arc::new((Mutex::new(None), Condvar::new()));
+    let opener = OpenOnDrop(gate.clone());
+    let tried = |end: &Running| {
+        lock(&end.moves.0)
+            .iter()
+            .filter(|to| **to == end.other)
+            .count()
+    };
+    let mut pair = Restarted::start(ProofMode::Gated(gate), Listed::Other).await;
+    let both = |ends: &[Running]| ends.iter().all(|end| end.direct);
+    pair.stream(Duration::from_secs(90), both).await;
+    assert!(both(&pair.ends), "both ends moved to direct");
+    let peers = [pair.pair(0), pair.pair(1)];
+    let old_epochs: Vec<_> = peers
+        .iter()
+        .map(|peer| lock(&peer.state).direct.as_ref().unwrap().epoch())
+        .collect();
+
+    // The direct address goes silent, and both ends wake twice.
+    for end in &pair.ends {
+        end.admission.write().await.set_probe_sources([]);
+    }
+    for _ in 0..2 {
+        for end in &pair.ends {
+            end.paths.network_changed(true);
+        }
+        // sleep: let the replaced relay connections come up between the wakes.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let relayed = |ends: &[Running]| {
+        ends.iter().all(|end| !end.direct) && peers.iter().all(|peer| read(&peer.active).is_some())
+    };
+    pair.idle_until(Duration::from_secs(10), relayed).await;
+    assert!(
+        relayed(&pair.ends),
+        "an unproven move kept the pair off its ready relay"
+    );
+
+    // The old proofs end too late, with either result, and change nothing.
+    opener.open(false);
+    for (peer, epoch) in peers.iter().zip(old_epochs) {
+        let token = ProofToken {
+            epoch,
+            address: lock(&peer.state).direct.as_ref().unwrap().endpoint(),
+        };
+        for succeeded in [true, false] {
+            let outcome = lock(&peer.state).finish_direct_proof(
+                token,
+                succeeded,
+                pair.ends[0].paths.shared.now(),
+            );
+            assert_eq!(outcome, ProofOutcome::Stale);
+        }
+    }
+    pair.stream(Duration::from_secs(2), |_| false).await;
+    assert!(relayed(&pair.ends), "a late proof moved the pair");
+    for (end, peer) in pair.ends.iter().zip(&peers) {
+        assert_eq!(tried(end), 1, "a silent address was tried again");
+        let state = lock(&peer.state);
+        let direct = state.direct.as_ref().unwrap();
+        assert!(!direct.is_backed_off(end.other, end.paths.shared.now()));
+    }
+
+    // The address answers again: one new move with its own proof.
+    opener.open(true);
+    for end in &pair.ends {
+        end.admission.write().await.set_probe_sources([end.other]);
+    }
+    pair.stream(Duration::from_secs(90), both).await;
+    assert!(both(&pair.ends), "both ends moved to direct again");
+    // sleep: let the new proofs end.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for end in &pair.ends {
+        assert_eq!(tried(end), 2, "one new proof");
+        end.paths.network_changed(true);
+    }
+    pair.idle_until(Duration::from_secs(1), |_| false).await;
+    assert!(both(&pair.ends), "a proven path outlives a change");
     pair.close().await;
 }
 

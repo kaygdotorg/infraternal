@@ -15,7 +15,8 @@ Each peer pair with at least one direct address is in one of two modes:
   non-backed-off direct address (`endpoint` and `others`) is probed on traffic-paced rounds.
 - **Direct (`on = true`)**: traffic uses `endpoint`. Only `endpoint` is probed. When a
   data plane can prove a direct move (`EndpointUpdater::direct_move`), a handshake proof
-  runs asynchronously tagged with `ProofToken { epoch, address }`.
+  runs asynchronously tagged with `ProofToken { epoch, address }`. Until it succeeds the move
+  is `provisional`.
 
 Per-pair state also holds:
 - `epoch: u64`: monotonically increasing generation counter. Every transition that changes
@@ -44,12 +45,13 @@ Every timer in `pair_path.rs` names the engine timer it depends on:
 | Relayed | `heard_from(now, from, lost)` | `canonical(endpoint) == from` | Relayed | If `!lost`, `heard = Some(now)`. Returns `true`; caller records RTT sample. |
 | Relayed | `heard_from(now, from, lost)` | `!lost`, `from` matches `c` in `others`, and (`endpoint` silent >= `DIRECT_SILENT` or backed off) | Relayed | Swaps `endpoint` with `c`; resets `samples` and `answered`; `heard = Some(now)`. Returns `true`. |
 | Direct | `heard_from(now, from, lost)` | `canonical(endpoint) == from` and not backed off | Direct | If `!lost`, `heard = Some(now)`. Returns `true`. |
-| Relayed | `enter_direct()` (path rule chose `Path::Direct`) | `can_choose(now)` (`answered && !is_backed_off(endpoint, now)`) | Direct | `on = true`, `epoch += 1`. Caller publishes direct move and captures `current_proof_token()`. |
-| Direct | `finish_proof(token, true, now)` | `token.epoch == epoch` | Direct | Removes `backoff[canonical(token.address)]`. Returns `ProofOutcome::Proven`. |
+| Relayed | `enter_direct()` (path rule chose `Path::Direct`) | `can_choose(now)` (`answered && !is_backed_off(endpoint, now)`) | Direct | `on = true`, `provisional = true`, `epoch += 1`. Caller publishes direct move and captures `current_proof_token()`. |
+| Direct | `finish_proof(token, true, now)` | `token.epoch == epoch` | Direct | `provisional = false`. Removes `backoff[canonical(token.address)]`. Returns `ProofOutcome::Proven`. |
 | Direct | `finish_proof(token, false, now)` | `token.epoch == epoch` | Relayed | Increments `failures` for `canonical(token.address)` and sets `until = now + backoff_duration(failures)`. Clears `samples`, `answered`, `heard`. Sets `on = false`, `epoch += 1`. Returns `ProofOutcome::Rejected { left_direct: true }`; caller resets selector and runs `settle` to return to relay. |
 | Any | `finish_proof(token, _, now)` | `token.epoch != epoch` | Unchanged | Ignored (`ProofOutcome::Stale`). No back-off recorded, no path change. |
 | Direct | `leave_direct()` (path rule chose relay, or explicit `leave_direct`) | `on == true` | Relayed | `on = false`, `samples` cleared, `epoch += 1`. Caller resets selector and settles onto relay. |
-| Any | `network_changed()` | — | Same mode | `epoch += 1`, `backoff.clear()`. Any in-flight proof from the old network becomes stale and is ignored; previously failing addresses are tried again immediately. |
+| Relayed, or proven Direct | `network_changed()` | — | Same mode | `epoch += 1`, `backoff.clear()`. Any in-flight proof from the old network becomes stale and is ignored; previously failing addresses are tried again immediately. |
+| Provisional Direct | `network_changed()` | — | Relayed | As above, and it leaves direct. Returns `true`; the caller resets the selector and runs `settle`, so a ready relay link carries the pair at once. A new move needs new probe answers and a new proof. |
 | Any | `readdress(addresses)` | `addresses.is_empty()` | Relayed (no direct) | If `on`, leaves direct (`on = false`, `epoch += 1`, caller resets selector and settles back to relay). Clears `PeerState.direct = None` and retains the epoch for the lifetime of the peer. Adding back the same address cannot revive a proof. |
 | Any | `readdress(addresses)` | `on && addresses.contains(&endpoint)` | Direct | Prunes `backoff` entries not in `addresses`; updates `others`. `endpoint` and `epoch` stay intact. |
 | Any | `readdress(addresses)` | `!on` or `!addresses.contains(&endpoint)` | Relayed | Prunes `backoff` entries not in `addresses`. If `on`, leaves direct (`on = false`, `epoch += 1`, caller resets selector). Sets `endpoint = addresses[0]`, resets `samples`/`answered`/`heard`, updates `others`. |

@@ -764,9 +764,7 @@ impl PeerState {
         if let Some((_, timer)) = self.standby_deadline.take() {
             timer.abort();
         }
-        if let Some(direct) = self.direct.as_mut() {
-            direct.network_changed();
-        }
+        self.network_changed();
         held
     }
 
@@ -830,6 +828,20 @@ impl PeerState {
         self.selector.start(None);
         self.decided = false;
         true
+    }
+
+    /// Apply a network change to this pair's direct state. Returns `true` when that ended an
+    /// unproven move, so the caller must settle the pair onto a relay.
+    fn network_changed(&mut self) -> bool {
+        let left = self
+            .direct
+            .as_mut()
+            .is_some_and(PairDirectState::network_changed);
+        if left {
+            self.selector.start(None);
+            self.decided = false;
+        }
+        left
     }
 
     /// Apply a completed direct-move handshake proof to this pair's direct state.
@@ -3037,7 +3049,12 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
                             await_proof(shared, peer, token, proof);
                             false
                         }
-                        Some(Ok(None)) => false,
+                        // This data plane proves no moves: the path rule alone decides.
+                        Some(Ok(None)) => {
+                            let _ =
+                                lock(&peer.state).finish_direct_proof(token, true, shared.now());
+                            false
+                        }
                         _ => {
                             tracing::warn!(
                                 "Could not move the engine endpoint back to the direct path"
@@ -3112,12 +3129,15 @@ async fn publish(shared: &Arc<Shared>, peer: &Arc<Peer>, prepare: bool) {
     }
 }
 
-/// Reset direct recovery before waking the relay drivers and carry watcher (#580).
-fn apply_network_change(shared: &Shared, woke: bool) {
+/// Reset direct recovery before waking the relay drivers and carry watcher (#580). A pair whose
+/// direct move was not proven yet goes back to its relay links; see
+/// [`PairDirectState::network_changed`].
+fn apply_network_change(shared: &Arc<Shared>, woke: bool) {
     let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
+    let mut unproven = Vec::new();
     for peer in &peers {
-        if let Some(direct) = lock(&peer.state).direct.as_mut() {
-            direct.network_changed();
+        if lock(&peer.state).network_changed() {
+            unproven.push(peer.clone());
         }
         peer.next_round_ms.store(0, Ordering::Relaxed);
     }
@@ -3131,6 +3151,11 @@ fn apply_network_change(shared: &Shared, woke: bool) {
         }
         network.at = Some(Instant::now());
     });
+    // After the notice, so the relay start on the new network is a fresh one.
+    for peer in unproven {
+        let shared = shared.clone();
+        tokio::spawn(async move { settle(&shared, &peer).await });
+    }
 }
 
 /// Wait for the handshake over the direct path `peer` just moved to, and apply its

@@ -104,6 +104,9 @@ pub struct PairDirectState {
     heard: Option<Duration>,
     /// Whether the direct path currently carries the pair.
     on: bool,
+    /// Whether the move that set `on` still waits for its proof. Only a proven path may outlive
+    /// a network change ([`Self::network_changed`]).
+    provisional: bool,
     /// Monotonic generation counter invalidated on every path or network change.
     epoch: u64,
     /// Expiring back-offs keyed by canonical address (`direct_probe::canonical`).
@@ -128,6 +131,7 @@ impl PairDirectState {
             answered: false,
             heard: None,
             on,
+            provisional: false,
             epoch,
             backoff: HashMap::new(),
         }
@@ -254,9 +258,11 @@ impl PairDirectState {
         self.samples.record(now, rtt);
     }
 
-    /// Transition onto the direct path (`on = true`) and advance the proof epoch.
+    /// Transition onto the direct path (`on = true`) and advance the proof epoch. The move is
+    /// provisional until [`Self::finish_proof`] succeeds, or the pair leaves direct.
     pub fn enter_direct(&mut self) -> ProofToken {
         self.on = true;
+        self.provisional = true;
         self.epoch = self.epoch.wrapping_add(1);
         ProofToken {
             epoch: self.epoch,
@@ -281,6 +287,7 @@ impl PairDirectState {
             return false;
         }
         self.on = false;
+        self.provisional = false;
         self.samples = Samples::default();
         self.epoch = self.epoch.wrapping_add(1);
         true
@@ -303,6 +310,7 @@ impl PairDirectState {
         }
         let key = direct_probe::canonical(token.address);
         if succeeded {
+            self.provisional = false;
             self.backoff.remove(&key);
             return ProofOutcome::Proven;
         }
@@ -331,9 +339,16 @@ impl PairDirectState {
     /// Handle a network change: advance the proof epoch so in-flight proofs from the old
     /// network are ignored, and clear all address back-offs so every direct address is
     /// tried immediately on the new network.
-    pub fn network_changed(&mut self) {
+    ///
+    /// A provisional move ends here: its proof can no longer reject it, so it would hold the
+    /// pair on an address that may be silent. Returns `true` if the pair left direct; the caller
+    /// then settles it onto a relay, and the path rule starts a new move with a new proof once
+    /// the address answers probes on the new network.
+    #[must_use]
+    pub fn network_changed(&mut self) -> bool {
         self.epoch = self.epoch.wrapping_add(1);
         self.backoff.clear();
+        self.provisional && self.leave_direct()
     }
 
     /// Replace the peer's direct addresses with `addresses` (configured endpoint first).
@@ -440,17 +455,30 @@ mod tests {
     }
 
     /// P1c: a proof that started before a network change is ignored and cannot back off
-    /// the address or revert the pair on the new network.
+    /// the address on the new network. The unproven move itself ends with the change.
     #[test]
     fn stale_proof_after_network_change_is_ignored() {
         let primary = addr(5002);
         let mut state = PairDirectState::new(primary, false);
         let token = state.enter_direct();
-        state.network_changed();
+        assert!(state.network_changed(), "an unproven move ends");
+        assert!(
+            !state.network_changed(),
+            "a second change has nothing to end"
+        );
         let now = Duration::from_secs(20);
         assert_eq!(state.finish_proof(token, false, now), ProofOutcome::Stale);
+        assert_eq!(state.finish_proof(token, true, now), ProofOutcome::Stale);
         assert!(!state.is_backed_off(primary, now));
+        assert!(!state.on_direct());
+        // A proven path, and one that was never a move, stay.
+        let token = state.enter_direct();
+        assert_eq!(state.finish_proof(token, true, now), ProofOutcome::Proven);
+        assert!(!state.network_changed());
         assert!(state.on_direct());
+        let mut saved = PairDirectState::new(primary, true);
+        assert!(!saved.network_changed());
+        assert!(saved.on_direct());
     }
 
     /// P1c: a proof that started before a return to relay is ignored even if the pair
@@ -502,7 +530,7 @@ mod tests {
         let token = state.enter_direct();
         let _ = state.finish_proof(token, false, now);
         assert!(state.is_backed_off(primary, now));
-        state.network_changed();
+        assert!(!state.network_changed());
         assert!(!state.is_backed_off(primary, now));
         assert_eq!(state.probe_targets(now), vec![primary]);
     }
