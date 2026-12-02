@@ -38,6 +38,8 @@ interface Row {
   mock?(page: Page): Promise<void>;
   /** Steps in the product after it opens. */
   port?(page: Page): Promise<void>;
+  /** The product's material; the mockup starts in Solid, and a live background puts it in Frosted. */
+  material?: "Solid" | "Frosted";
   /** A UI size in percent. */
   size?: number;
 }
@@ -47,10 +49,12 @@ async function terminal(page: Page): Promise<void> {
   await page.locator(".sh-root").getByRole("option", { name: "New terminal", exact: true }).first().click();
   await page.locator("[data-interactive] .terminal-host").first().waitFor();
 }
-/** Opens three terminals side by side, the mockup's Console. */
+/** Opens a terminal with two windows beside it and gives it the keys: the mockup's Console, whose first window is active. */
 async function terminals(page: Page): Promise<void> {
   await terminal(page);
-  for (let i = 0; i < 2; i++) await page.locator(".sh-column > .ui-window:visible [data-action='split-right']").last().dispatchEvent("click");
+  for (let i = 0; i < 2; i++) { await page.locator(".sh-column > .ui-window:visible [data-action='split-right']").last().dispatchEvent("click"); await page.waitForTimeout(300); }
+  await page.locator(".sh-column > .ui-window:visible .terminal-host").first().dispatchEvent("pointerdown");
+  await page.waitForTimeout(300);
 }
 /** Moves a window by its title towards a point of another one, and keeps the pointer down. */
 async function drag(page: Page, from: number, to: number, fx: number, fy: number): Promise<void> {
@@ -82,10 +86,10 @@ const ROWS: Row[] = [
   { name: "themes", query: "state=themes", hash: "#/settings/themes" },
   { name: "bg-mesh", query: "state=console&flat=cards&bg=mesh", missing: "measured apart: pixel comparison of every background" },
   { name: "bg-silk", query: "state=console&flat=cards&bg=silk", missing: "measured apart: pixel comparison of every background" },
-  { name: "bg-mesh-themes", query: "state=themes&bg=mesh", hash: "#/settings/themes", async port(page) { await page.locator('.cl-bg-swatch[data-id="mesh"]').evaluate((el) => (el as HTMLElement).click()); } },
-  { name: "follow-card", query: "state=containers&follow=1", hash: "#/mesh", async port(page) { await page.keyboard.press("Control+`"); await page.locator(".ui-follow-head").waitFor({ timeout: 4000 }); } },
-  { name: "palette-quick", query: "state=containers&palette=quick", hash: "#/mesh", port: quick },
-  { name: "palette-long", query: "state=containers&palette=1", hash: "#/mesh", port: search },
+  { name: "bg-mesh-themes", query: "state=themes&bg=mesh", hash: "#/settings/themes", material: "Frosted", async port(page) { await page.locator('.cl-bg-swatch[data-id="mesh"]').evaluate((el) => (el as HTMLElement).click()); } },
+  { name: "follow-card", query: "state=mesh&follow=1", hash: "#/mesh", async port(page) { await page.keyboard.press("Control+`"); await page.locator(".ui-follow-head").waitFor({ timeout: 4000 }); } },
+  { name: "palette-quick", query: "state=mesh&palette=quick", hash: "#/mesh", port: quick },
+  { name: "palette-long", query: "state=mesh&palette=1", hash: "#/mesh", port: search },
   { name: "follow-dock-drag", query: "state=console&follow=1", missing: "a drag in progress; measured by the drop preview rows" },
   { name: "themes-110", query: "state=themes&size=110", hash: "#/settings/themes", size: 110 },
   { name: "layout", query: "state=layout", hash: "#/settings/layout" },
@@ -96,8 +100,8 @@ const ROWS: Row[] = [
   { name: "workspace", query: "state=workspace", missing: NO_WORKSPACES },
   { name: "workspace-release", query: "state=workspace-release", missing: NO_WORKSPACES },
   { name: "access", query: "state=access", hash: "#/mesh/access-rules" },
-  { name: "sidebar-narrow", query: "state=sidebar-narrow", hash: "#/console", async port(page) { await sidebar(page, "Home"); await terminals(page); } },
-  { name: "sidebar-wide", query: "state=sidebar-wide", hash: "#/console", async port(page) { await sidebar(page, "End"); await terminals(page); } },
+  { name: "sidebar-narrow", query: "state=sidebar-narrow", hash: "#/console", async port(page) { await sidebar(page, -1); await terminals(page); } },
+  { name: "sidebar-wide", query: "state=sidebar-wide", hash: "#/console", async port(page) { await sidebar(page, 1); await terminals(page); } },
   { name: "sidebar-closed", query: "state=sidebar-closed", hash: "#/console", async port(page) { await terminals(page); await page.locator(".sh-sidebar-close:visible").first().click(); } },
   { name: "sidebar-short", query: "state=console", hash: "#/console", only: [1440, 540], port: terminals },
   { name: "items-fixed", query: "state=console&items=fixed", missing: "the alternative that the owner did not choose" },
@@ -116,8 +120,8 @@ const ROWS: Row[] = [
   { name: "phone-details", query: "state=mesh&at=mesh/node:build-01", hash: "#/mesh/nodes/1", phone: true },
   { name: "phone-sidebar", query: "state=phone-sidebar", hash: "#/mesh", phone: true, async port(page) { await page.getByRole("button", { name: "Show sidebar" }).click(); await page.locator(".sh-root[data-phone-sidebar]").waitFor(); } },
   { name: "phone-secrets", query: "state=secrets&at=secrets/item:personal/mail", missing: NO_SECTION, phone: true },
-  { name: "phone-follow-sheet", query: "state=containers&follow=1", hash: "#/mesh", phone: true, async port(page) { await page.keyboard.press("Control+`"); await page.locator(".ui-follow-head").waitFor({ timeout: 4000 }); } },
-  { name: "phone-palette-quick", query: "state=containers&palette=quick", hash: "#/mesh", phone: true, port: quick },
+  { name: "phone-follow-sheet", query: "state=mesh&follow=1", hash: "#/mesh", phone: true, async port(page) { await page.keyboard.press("Control+`"); await page.locator(".ui-follow-head").waitFor({ timeout: 4000 }); } },
+  { name: "phone-palette-quick", query: "state=mesh&palette=quick", hash: "#/mesh", phone: true, port: quick },
   { name: "phone-themes", query: "state=themes", hash: "#/settings/themes", phone: true },
   { name: "phone-mesh-110", query: "state=mesh&size=110", hash: "#/mesh", phone: true, size: 110 },
   { name: "phone-bar-single", query: "state=containers&bar=single", missing: "the bar design that the owner did not choose", phone: true },
@@ -166,14 +170,17 @@ const ROWS: Row[] = [
 async function cards(page: Page): Promise<void> {
   const back = new URL(page.url()).hash;
   await go(page, "#/settings/layout");
-  await page.getByRole("radio", { name: "Cards" }).or(page.getByRole("button", { name: "Cards" })).first().click();
+  await page.getByRole("tab", { name: "Cards" }).click();
   await go(page, back);
 }
-/** Puts the sidebar at one end of its width with the keys. */
-async function sidebar(page: Page, key: "Home" | "End"): Promise<void> {
-  const edge = page.locator(".sh-sidebar-edge[role=separator], .sh-sidebar-edge").first();
-  await edge.focus();
-  await page.keyboard.press(key);
+/** Drags the sidebar's edge as far as it goes one way. */
+async function sidebar(page: Page, way: -1 | 1): Promise<void> {
+  const edge = (await page.locator(".sh-sidebar-edge").boundingBox())!;
+  await page.mouse.move(edge.x + edge.width / 2, 300);
+  await page.mouse.down();
+  await page.mouse.move(edge.x + way * 100, 300, { steps: 4 });
+  await page.mouse.move(edge.x + way * 400, 300, { steps: 4 });
+  await page.mouse.up();
 }
 /** Opens the first step of a new rule. */
 async function addRule(page: Page): Promise<void> {
@@ -212,7 +219,7 @@ async function openPort(page: Page, row: Row): Promise<void> {
   await page.waitForSelector(".sh-root .sh-column > .ui-window", { timeout: 20_000 });
   if (row.hash !== "approval") {
     await page.locator(".ui-theme").first().waitFor();
-    await page.getByRole("radio", { name: /^Solid/ }).or(page.getByRole("button", { name: /^Solid/ })).first().evaluate((el) => (el as HTMLElement).click());
+    await page.locator(`.ui-theme-pick[aria-label^="${row.material ?? "Solid"},"]`).first().evaluate((el) => (el as HTMLElement).click());
     const hash = row.hash!.replace(/\?.*/, "");
     if (hash !== "#/settings/themes") await go(page, hash);
   }
