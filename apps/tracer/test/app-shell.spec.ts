@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/** Exercises the real shell entry points against the signed-in protocol test double. */
+import { expect, test } from "playwright/test";
+
+/** The preview flag selects the existing product transport over the test double. */
+const fixture = "/?mock=1&proto=product&fresh=1&theme=ink";
+
+test("the device-local rollout opens Console, adopts a new session, and supports browser Back", async ({ page }) => {
+  await page.request.post("/__mock/reset");
+  await page.goto(fixture);
+  await expect(page.locator(".sh-root")).toHaveCount(0);
+
+  await page.evaluate(() => localStorage.setItem("tracer.app-shell", "on"));
+  await page.goto(`${fixture}#/console`);
+  const shell = page.locator(".sh-root");
+  await expect(shell.locator("[data-window-id][aria-current]")).toHaveAttribute("aria-label", "Console");
+  await shell.getByRole("option", { name: "New terminal", exact: true }).first().click();
+  await expect(page).toHaveURL(/#\/console\/terminal\//);
+  const terminal = shell.locator("[data-interactive][aria-current]");
+  await expect(terminal.locator(".terminal-host")).toBeVisible();
+  const slot = await terminal.getAttribute("data-window-id");
+  expect(slot).toBeTruthy();
+  await terminal.locator(".ui-window-pill").click();
+  await expect(page.getByRole("menuitem", { name: "Send all keys to the terminal" })).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  await page.goto(`${fixture}#/settings/connection`);
+  await expect(shell.getByRole("heading", { name: "Connection", exact: true })).toBeVisible();
+  await expect(shell.getByText("Via coordinator")).toBeVisible();
+  await page.goBack();
+  await expect(terminal).toHaveAttribute("data-window-id", slot!);
+});
+
+test("the compact dock keeps one existing mount across window steps", async ({ page }) => {
+  await page.setViewportSize({ width: 393, height: 852 });
+  await page.request.post("/__mock/reset");
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  await page.goto(`${fixture}#/console`);
+  const shell = page.locator(".sh-root[data-phone]");
+  await shell.getByRole("option", { name: "New terminal", exact: true }).first().click();
+  const terminal = shell.locator("[data-interactive]");
+  await expect(terminal.locator(".terminal-host")).toBeVisible();
+  const slot = await terminal.getAttribute("data-window-id");
+  await shell.getByRole("button", { name: "Previous window", exact: true }).click();
+  await expect(terminal).toBeHidden();
+  await shell.getByRole("button", { name: "Next window", exact: true }).click();
+  await expect(terminal).toHaveAttribute("data-window-id", slot!);
+  await expect(terminal.locator(".terminal-host")).toBeVisible();
+});
