@@ -76,8 +76,8 @@ is available through the optional browser shortcut. The extension already
 opens the chosen deployment. Resuming through the encrypted extension
 route needs the product terminal caller and profile admission described below.
 
-When the Screen sharing Browser is available, offer an explicit
-**Open in Browser** action for a link. On its first use for a site, ask which
+When a machine supports Browser through Screen sharing, offer an
+explicit **Open in Browser** action for a link. On its first use for a site, ask which
 machine should open that link and remember the choice after the person
 confirms. Leave the local tab open. On later uses for the same site, send
 that link to the chosen machine after the usual access checks. If the
@@ -86,7 +86,7 @@ with the signed-in deployment. The proposed site key is the URL origin,
 including its effective port. This preference selects a destination and
 the server still checks authority on every open.
 
-Screen sharing offers three kinds in Console: Screen, App, and Browser.
+Screen sharing in Console offers Screen, App, and Browser.
 For example, **Add → studio-mac → Browser** opens the Browser on that
 machine. A title includes the machine and the item, such as
 **studio-mac → Figma** for an App. The link action needs the Browser
