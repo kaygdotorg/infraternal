@@ -624,16 +624,16 @@ async fn default_restart_opens_the_receiver_target_exactly_once() {
     let directory = Directory::new();
     let mut control = Control::start(directory.state()).unwrap();
     crate::restart_binary::reset_test_opens();
-    let (received, sent) = tokio::time::timeout(HANG_BOUND, async {
-        tokio::join!(
+    // A refusal ends the client request while the receiver waits for its next request.
+    let (_replacement, _warm) = tokio::time::timeout(HANG_BOUND, async {
+        tokio::try_join!(
             control.requested(None),
             request(directory.state(), None, false)
         )
     })
     .await
-    .expect("default restart request must finish");
-    assert!(received.is_ok());
-    assert!(sent.is_ok());
+    .expect("default restart request must finish")
+    .expect("default restart request failed");
     assert_eq!(
         crate::restart_binary::test_opens(),
         1,
