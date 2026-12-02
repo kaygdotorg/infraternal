@@ -16,6 +16,7 @@ import { sessionDevices, sessionHosts } from "./session-fixtures";
 import { renameDataset } from "../docs-dataset";
 import { createPerfSink } from "./perf-sink";
 import { appwinCall, appwinEnabled, appwinFrame, appwinHosts, appwinHttp, appwinSocketClosed, appwinLayoutFrame, appwinLayoutHold, appwinLayoutRead, appwinLayoutReplace, appwinLayoutReset } from "./appwin-double";
+import { FakeMeshServer, seedMesh, type FakeMeshState } from "../src/canvas/mock/mesh-server";
 
 /**
  * Run for the docs' figures (`TRACER_DATASET=docs`, #302): every JSON answer carries the plain names of docs-dataset.ts, and the
@@ -300,6 +301,8 @@ server.listen(PORT, HOST, () => {
 const MOCK_REMOTE_HOSTS: unknown[] | undefined = process.env.MOCK_REMOTE_HOSTS ? JSON.parse(process.env.MOCK_REMOTE_HOSTS) as unknown[] : undefined;
 /** The list `remote.host.list` answers with, as set by `MOCK_REMOTE_HOSTS` or `POST /__mock/remote-hosts`; undefined falls back to the app-window double's hosts. */
 let remoteHosts: unknown[] | undefined = MOCK_REMOTE_HOSTS;
+/** The mesh the double serves, once a spec asks for one (`POST /__mock/mesh {grants, state}`); without it every mesh action is unknown. */
+let meshDouble: FakeMeshServer | undefined;
 /** Whether the host-connections CA reads as locked now (`MOCK_CA_LOCKED=1` at start, `POST /__mock/ca`, `POST /__mock/restart`). */
 let caLocked = process.env.MOCK_CA_LOCKED === "1";
 /** Whether the double answers `/remote/ca/status` at all: only once a spec or knob has said something about the lock (a server without host connections has no such route). */
@@ -339,6 +342,11 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
     remoteHosts = ((await readJson(request)) ?? {}).hosts as unknown[] | undefined;
     publishRemoteHosts();
     return sendJson(response, 200, hostListReply());
+  }
+  if (url.pathname === "/__mock/mesh" && request.method === "POST") {
+    const body = (await readJson(request)) ?? {};
+    meshDouble = new FakeMeshServer(seedMesh(Array.isArray(body.grants) ? body.grants as Parameters<typeof seedMesh>[0] : []), (body.state as FakeMeshState | undefined) ?? "ready");
+    return sendJson(response, 200, { nodes: meshDouble.hostCount() });
   }
   if (url.pathname === "/__mock/restart" && request.method === "POST") {
     const options = (await readJson(request)) ?? {};
@@ -1071,6 +1079,13 @@ function handleControlFrame(connection: Connection, frame: WireFrame): void {
         sendFrame(connection.socket, 0, { type: "Result", callId: frame.callId, ok: true, json: new TextEncoder().encode('{"os":"Linux"}') });
         return;
       }
+      if (connection.welcomed && frame.callId > 0 && meshDouble && frame.actionId.startsWith("mesh.")) {
+        const { socket } = connection;
+        const answer = (ok: boolean, value: unknown): void => { sendFrame(socket, 0, { type: "Result", callId: frame.callId, ok, json: new TextEncoder().encode(JSON.stringify(value)) }); };
+        meshDouble.call(frame.actionId, JSON.parse(new TextDecoder().decode(frame.inputJson)) as Record<string, unknown>)
+          .then((value) => answer(true, value), (error: unknown) => answer(false, { error: error instanceof Error ? error.message : "refused" }));
+        return;
+      }
       // Refuse unsupported actions without retiring unrelated terminal streams.
       // The product canvas also requests host facts during its first attachment.
       if (connection.welcomed && frame.callId >= 1 && frame.actionId !== "ssh.session.open") {
@@ -1112,6 +1127,13 @@ function handleControlFrame(connection: Connection, frame: WireFrame): void {
       if (JSON.parse(new TextDecoder().decode(frame.filterJson))?.topic === "terminal.sessions") {
         connection.sessionInventorySubscriptions.add(frame.subId);
         sendSessionInventory(connection, frame.subId);
+        return;
+      }
+      if (meshDouble && JSON.parse(new TextDecoder().decode(frame.filterJson))?.topic === "mesh") {
+        const { socket } = connection;
+        const { subId } = frame;
+        const stop = meshDouble.subscribe("mesh", (event) => { sendFrame(socket, 0, { type: "Event", subId, eventJson: new TextEncoder().encode(JSON.stringify(event)) }); }, () => undefined);
+        socket.once("close", stop);
         return;
       }
       connection.socket.close(1002, "unexpected test-double subscription");
@@ -1535,6 +1557,7 @@ function resetMockState(): void {
   liveSessionIds.clear();
   sessionInventoryAvailable = true;
   remoteHosts = MOCK_REMOTE_HOSTS;
+  meshDouble = undefined;
   caLocked = process.env.MOCK_CA_LOCKED === "1";
   caAnswers = caLocked;
   retiredSessions.clear();
