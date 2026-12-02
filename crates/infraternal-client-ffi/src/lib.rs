@@ -62,7 +62,7 @@ pub struct ServerOrigin {
 }
 
 /// The URL, method, headers and body that Swift sends through `URLSession`.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct HttpRequest {
     /// Absolute HTTPS request URL.
     pub url: String,
@@ -75,7 +75,7 @@ pub struct HttpRequest {
 }
 
 /// One response returned by Swift's `URLSession`.
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct HttpResponse {
     /// HTTP status code from the response.
     pub status: u16,
@@ -83,6 +83,23 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
     /// Parsed `Retry-After` seconds, when present.
     pub retry_after_seconds: Option<u64>,
+}
+
+impl std::fmt::Debug for HttpRequest {
+    /// Request URLs, headers and bodies can contain credentials.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpRequest").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for HttpResponse {
+    /// Only the status and retry metadata are safe for diagnostics.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("retry_after_seconds", &self.retry_after_seconds)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The approval page and expiration shown after device-start succeeds.
@@ -380,6 +397,27 @@ mod tests {
 
     use super::*;
 
+    /// Diagnostics must omit URLs, credentials and payloads even with alternate Debug formatting.
+    #[test]
+    fn http_debug_leaves_credentials_out() {
+        let marker = "fixture-private-value";
+        let request = super::HttpRequest {
+            url: format!("https://localhost/{marker}"),
+            method: "POST".into(),
+            headers: [("Cookie".into(), marker.into())].into(),
+            body: marker.as_bytes().to_vec(),
+        };
+        let response = super::HttpResponse {
+            status: 401,
+            body: marker.as_bytes().to_vec(),
+            retry_after_seconds: None,
+        };
+        assert_eq!(format!("{request:?}"), "HttpRequest { .. }");
+        let response = format!("{response:#?}");
+        assert!(response.contains("401"));
+        assert!(!response.contains("body"));
+        assert!(!response.contains(marker));
+    }
     /// Build one fixed device enrollment request for the approval-flow tests.
     fn test_join() -> Arc<MachineJoin> {
         MachineJoin::new(
