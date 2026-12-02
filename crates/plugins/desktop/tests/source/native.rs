@@ -496,6 +496,7 @@ async fn abandoned_detached_capture_retires_at_the_grace_deadline() {
         .unwrap();
     let process = PathBuf::from(format!("/proc/{pid}"));
     requester.retire();
+    drop(requester);
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(5), serving)
             .await
@@ -556,6 +557,7 @@ async fn second_attach_is_refused_until_native_input_release_is_acknowledged() {
     let while_active = probe_attachment(&fixture.bridge, &pair, id, 44).await;
 
     requester.retire();
+    drop(requester);
     let (mut release, _) = tokio::time::timeout(Duration::from_secs(5), gate.accept())
         .await
         .expect("the helper must request release acknowledgement")
