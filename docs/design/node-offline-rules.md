@@ -1,8 +1,8 @@
 # New terminals while the coordinator is unreachable (design note)
 
 **Job:** J1527 · **Issue:** #580 · **Status:** design for the owner, nothing built.
-**Source:** D426 and the owner's words: "if the server is out the last rules
-should still apply."
+**Source:** D426, D427 and the owner's words: "if the server is out the last rules
+should still apply." D427 sets the bound: at most 7 days.
 
 ## Today
 
@@ -17,7 +17,7 @@ last rules the machine knew.
 Whenever the coordinator signs a 15 minute permission it signs a second, longer
 one beside it, the **offline pass**: the same payload (person, node, login
 grant, client key, `sign_in`) with `offline: true` and
-`expires_at = min(issue + 12 h, the sign-in's own expiry)`. The client keeps it
+`expires_at = min(issue + 7 days, the sign-in's own expiry)` (D427). The client keeps it
 and renews it with the permission, so it always holds the last rules as of the
 last renewal.
 
@@ -41,8 +41,8 @@ Nothing newer can arrive while it is unreachable, which is the owner's wording.
 
 | Question | Answer |
 |---|---|
-| Longest a pass works after the last renewal | 12 hours (owner may choose 1 h to 24 h; the cost is the theft window below) |
-| Longest after the sign-in ends | until the end reaches the node: a sign-out while the node is reachable cuts at once; while it is not, the pass runs to its own expiry (12 h) |
+| Longest a pass works after the last renewal | 7 days (D427) |
+| Longest after the sign-in ends | until the end reaches the node: a sign-out while the node is reachable cuts at once; while it is not, the pass runs to its own expiry (7 days) unless a peer spreads the removal (see `signed-removals-and-server-blindness.md`) |
 | Rule narrowed meanwhile | reaches the node when the link returns (D242 cut, already built); a pass issued before the change is honoured until then |
 | A person with no pass (never signed in before the outage) | nothing: the coordinator is the only source |
 
@@ -52,7 +52,7 @@ Nothing newer can arrive while it is unreachable, which is the owner's wording.
   rule) closes connections and refuses the pass, because the pass names the
   same `sign_in`.
 - Unreachable node: the retry list delivers within 30 minutes of the link
-  healing and the end marker outlives any pass (24 h against 12 h), so a pass
+  healing and the end marker must outlive any pass: with 7 day passes the marker and the retry list must last 8 days, not 24 h (change when built), so a pass
   cannot be used after an end has arrived.
 - Not covered, and said plainly: an end the coordinator could not deliver
   because the node is cut off is not seen until the link returns. The
@@ -71,7 +71,7 @@ its key.
 ## Stolen device (the client)
 
 A stolen device that still holds a signed-in session and a pass can open new
-terminals for up to 12 hours **only while the coordinator is unreachable from
+terminals for up to 7 days **only while the coordinator is unreachable from
 the node**, and the pass is bound to the client key, which the proof requires
 (a copied pass alone is useless without the key; keys live in the device's
 secure storage where it has one). While online it gets nothing from the pass.
@@ -107,8 +107,9 @@ fields, so a node must be updated before passes are issued).
 
 ## Questions for the owner
 
-1. Pass lifetime: 12 h recommended (shorter is safer, longer rides out longer
-   outages). The window after a theft while the coordinator is unreachable.
+1. Pass lifetime: 7 days (D427, decided). The window after a theft while the
+   coordinator is unreachable is up to 7 days; the signed removals note is what
+   shortens it in practice.
 2. Should a pass work only when the node itself sees the coordinator down
    (recommended: keeps the online refusal intact), or always?
 3. Reconnect to the person's own terminal after sign-out is **not** allowed on
