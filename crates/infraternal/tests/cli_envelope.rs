@@ -43,8 +43,8 @@ fn run(args: &[&str]) -> Output {
 fn credential_proxy_program_identity_uses_the_real_command() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let fixture = tempfile::tempdir().unwrap();
-    let proof = fixture.path().join("program-proof");
+    let fixture = infraternal_test_support::SocketTempDir::new("program-proof").unwrap();
+    let proof = fixture.join("program-proof");
     let command = [
         "--json",
         "secrets",
