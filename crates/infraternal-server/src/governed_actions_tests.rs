@@ -1795,7 +1795,7 @@ async fn authority_that_ends_during_slow_work_changes_nothing() {
             "{action}: state and hold"
         );
         assert_eq!(std::fs::read(&staged).unwrap(), image, "{action}: stage");
-        assert!(server.channel.applied.seen().is_empty());
+        assert_eq!(server.channel.applied.seen(), Vec::<String>::new());
     }
     let outcomes: Vec<(String, String)> =
         sqlx::query_as("SELECT action_id,state FROM action_audit WHERE actor='key' ORDER BY id")
@@ -1975,7 +1975,7 @@ async fn a_revoked_key_cannot_commit_a_prepared_rollback() {
     let (result, ()) = tokio::join!(action, revoke);
 
     assert_eq!(result, Err("not permitted".to_owned()));
-    assert!(server.channel.applied.seen().is_empty());
+    assert_eq!(server.channel.applied.seen(), Vec::<String>::new());
     assert!(!updates.join("current").exists());
     assert!(
         !updates
