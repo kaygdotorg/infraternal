@@ -948,7 +948,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   if (!options.canvas) removeShortcuts.push(...bindTerminalFont(() => client));
   removeShortcuts.push(bindShortcut("focus-resend-actions", () => { client?.focusInputResendActions(); }, (event) => !isComposingKey(event) && (client?.hasPendingInputResend() ?? false)));
   // The DOM may report "until-found"; both hidden states should open the palette.
-  removeShortcuts.push(bindShortcut("palette", () => setPalette(Boolean(palette.hidden)), (event) => !stage.hasAttribute("data-locked") || (isMacPlatform() && event.metaKey)));
+  removeShortcuts.push(bindShortcut("palette", () => setPalette(Boolean(palette.hidden)), (event) => !stage.hasAttribute("data-shell-capture") && (!stage.hasAttribute("data-locked") || (isMacPlatform() && event.metaKey))));
   // The panel's keys ("?" and ⌘/) come from the registry, so they can be rebound and reach a focused terminal. Only the canvas
   // screen has the panel, as before.
   if (options.canvas) removeShortcuts.push(bindShortcut("shortcuts", (event) => {

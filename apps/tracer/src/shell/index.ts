@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/** Reconciles registered live views into the signed-in shell. */
+import type { BranchSection } from "../../../../packages/ui/src/branched";
+import { writeClipboard } from "../../../../packages/ui/src/copy-feedback";
+import { ICONS } from "../../../../packages/ui/src/icons";
+import { isKeyboardLocked } from "../../../../packages/ui/src/keyboard-lock";
+import { bindCombo, platformCombo } from "../../../../packages/ui/src/shortcuts";
+import { viewIcon } from "../canvas/views/icons";
+import type { CoreScreen } from "../core-screen";
+import { createWindowFrame, type WindowFrame } from "./frame";
+import type { FrameWindow, ShellLayoutPort, ShellPlace } from "./layout-port";
+import type { WindowPlacement, WindowRegistry, WindowTarget } from "./registry";
+import { formatAddress, parseAddress, type ShellAddress } from "./route";
+import { createShellSidebar } from "./sidebar";
+
+/** A registered entry displayed in navigation and Search. */
+export interface NavigationTarget {
+  readonly target: WindowTarget;
+  readonly label: string;
+  readonly icon?: string;
+}
+
+/** Callbacks the layout strip uses to place the shell's existing frames. */
+export interface ShellStripHost {
+  window(item: FrameWindow): HTMLElement | undefined;
+  compact(): boolean;
+}
+
+/** The strip positions existing DOM and owns drag and divider gestures. */
+export interface ShellStrip {
+  readonly root: HTMLElement;
+  update(): void;
+  reveal(id: string, smooth?: boolean): void;
+  bindTitle(element: HTMLElement, id: string): () => void;
+  dispose(): void;
+}
+
+/** Hooks for the layout, sidebar and phone frame. */
+export interface ShellOptions {
+  core: CoreScreen;
+  registry: WindowRegistry;
+  layout: ShellLayoutPort;
+  person?: { name: string; username: string };
+  navigation?(): readonly NavigationTarget[];
+  createStrip(host: ShellStripHost): ShellStrip;
+  /** This resolves after the signed-in store has applied the initial saved view. */
+  restored?: Promise<unknown>;
+}
+
+/** The public entry points used by the palette and the phone dock. */
+export interface Shell {
+  readonly root: HTMLElement;
+  open(target: WindowTarget, where?: WindowPlacement): void;
+  link(target: WindowTarget): string | undefined;
+  go(section: string): void;
+  focus(id: string): void;
+  close(): void;
+  step(forward: boolean): boolean;
+  toggleSidebar(): void;
+  phone(): boolean;
+  focused(): string | null;
+  windows(): Array<{ id: string; name: string; icon: string }>;
+  activeSection(): string | undefined;
+  sidebarOpen(): boolean;
+  shown(): HTMLElement | undefined;
+  refreshNavigation(): void;
+  onChange(listener: () => void): () => void;
+  dispose(): void;
+}
+
+/** A live frame paired with its most recent layout target and its title gesture cleanup. */
+interface Slot { item: FrameWindow; frame: WindowFrame; offTitle: () => void }
+
+/** Compares route identity without depending on object identity across stored snapshots. */
+const sameTarget = (a: WindowTarget, b: WindowTarget): boolean => a.section === b.section && a.kind === b.kind && a.ref === b.ref;
+
+/** Gives a section's stable route name its sidebar label. */
+const sectionLabel = (section: string): string => section.replace(/(^|-)([a-z])/g, (_, boundary: string, letter: string) => `${boundary ? " " : ""}${letter.toUpperCase()}`);
+
+/** Mounts a single account-owned shell and releases its resources on sign-out or remount. */
+export function mountShell(options: ShellOptions): Shell {
+  const { core, registry, layout } = options;
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
+  const root = document.createElement("main");
+  root.className = "sh-root";
+  const area = document.createElement("div");
+  area.className = "sh-main";
+  area.dataset.style = "lines";
+  const narrow = matchMedia("(max-width: 639px)");
+  const short = matchMedia("(max-height: 559px)");
+  let sidebarOpen = !narrow.matches;
+  let capture: string | undefined;
+  let launched = false;
+  let applyingRoute = false;
+  let lastAddress = location.hash;
+  let arrangementKey = "";
+  const slots = new Map<string, Slot>();
+  const listeners = new Set<() => void>();
+  const destinations = new Map<string, ShellAddress>();
+
+  /** Writes on explicit change. History traversal updates the view without appending an entry. */
+  const writeAddress = (replace = false): void => {
+    if (!launched || applyingRoute) return;
+    const place = layout.current().current;
+    const arrangement = layout.active();
+    const focused = arrangement.columns.flatMap((column) => column.windows).find((win) => win.id === arrangement.focus);
+    if (focused?.provisional) return;
+    const hash = formatAddress(registry, "section" in place && focused?.target.section === place.section
+      ? { section: place.section, target: focused.target } : place);
+    if (!hash || hash === location.hash) return;
+    if (replace) history.replaceState(history.state, "", hash);
+    else history.pushState(history.state, "", hash);
+    lastAddress = hash;
+  };
+
+  /** Applies one edit to the visible arrangement. */
+  const edit = (operation: { type: "focus" | "close" | "maximise" | "scroll"; id: string } | { type: "restore" }): boolean =>
+    layout.commit({ type: "arrange", place: layout.current().current, operation }).changed;
+
+  /** Focus and teardown of any other view release the previous capture. */
+  const setCapture = (id?: string): void => {
+    if (capture === id) return;
+    if (capture) slots.get(capture)?.frame.capture(false);
+    capture = id;
+    if (id) slots.get(id)?.frame.capture(true);
+    root.toggleAttribute("data-keyboard-capture", Boolean(id));
+    core.stage.toggleAttribute("data-shell-capture", Boolean(id));
+    core.lockToolbarRow(id ? "keys" : undefined);
+  };
+
+  /** Builds the sidebar from available registrations. A hidden page contributes no row. */
+  const refreshNavigation = (): void => {
+    destinations.clear();
+    const active = layout.current().current;
+    const focus = layout.active().focus;
+    const target = focus ? slots.get(focus)?.item.target : undefined;
+    const sections: BranchSection[] = [];
+    const named = Object.entries(layout.current().workspaces);
+    if (named.length) sections.push({
+      id: "workspaces", label: "Workspaces", line: ICONS.views, open: true,
+      leaves: named.map(([workspace, value]) => {
+        const id = `workspace:${workspace}`;
+        destinations.set(id, { workspace });
+        return { id, label: value.name };
+      }),
+    });
+    const supplied = options.navigation?.() ?? [];
+    let activeRow = "workspace" in active ? `workspace:${active.workspace}` : `section:${active.section}`;
+    for (const section of registry.sections()) {
+      if (narrow.matches && "section" in active && active.section !== section) continue;
+      const candidates = [...supplied.filter((row) => row.target.section === section)];
+      for (const definition of registry.inSection(section)) {
+        const ref = definition.navigation?.();
+        if (ref !== undefined) candidates.push({ target: { section, kind: definition.kind, ref }, label: definition.title, icon: definition.icon });
+      }
+      const key = `section:${section}`;
+      destinations.set(key, { section });
+      const leaves = [{ id: key, label: sectionLabel(section), line: viewIcon(section) }];
+      for (const candidate of candidates) {
+        const hash = formatAddress(registry, { section, target: candidate.target });
+        if (!hash || hash === `#/${section}` || destinations.has(hash)) continue;
+        destinations.set(hash, { section, target: candidate.target });
+        leaves.push({ id: hash, label: candidate.label, line: viewIcon(section) });
+        if ("section" in active && active.section === section && target && sameTarget(target, candidate.target)) activeRow = hash;
+      }
+      sections.push({ id: section, label: sectionLabel(section), line: viewIcon(section), open: "section" in active && active.section === section, leaves });
+    }
+    sidebar.render({ sections, active: activeRow });
+  };
+
+  /** Navigates to a section or workspace and selects its explicitly linked view. */
+  const goAddress = (address: ShellAddress): boolean => {
+    if ("workspace" in address && !Object.hasOwn(layout.current().workspaces, address.workspace)) return false;
+    if ("section" in address && registry.inSection(address.section).length === 0) return false;
+    layout.commit({ type: "open", place: "section" in address ? { section: address.section } : address });
+    if ("section" in address) {
+      const initial = address.target ?? parseAddress(registry, formatAddress(registry, address) ?? "");
+      const target = initial && "target" in initial ? initial.target : address.target;
+      if (target && (address.target || !layout.active().columns.length)) open(target, "current");
+    }
+    return true;
+  };
+
+  /** Resolves palette and view actions through the same target registry. */
+  const open = (target: WindowTarget, where: WindowPlacement = "current"): void => {
+    const definition = registry.get(target);
+    if (!definition) return;
+    if (where === "separate") {
+      const url = link(target);
+      if (url) window.open(url, "_blank", "noopener");
+      return;
+    }
+    if (!definition.route) layout.provisional(target, where);
+    else layout.open(target, where, { persist: definition.persist !== false });
+    writeAddress();
+    const focused = layout.active().focus;
+    if (focused) focus(focused);
+  };
+
+  /** Keeps the current origin, path and query when sharing a stable target. */
+  const link = (target: WindowTarget): string | undefined => {
+    const hash = formatAddress(registry, { section: target.section, target });
+    if (!hash) return undefined;
+    const url = new URL(location.href);
+    url.hash = hash;
+    return url.href;
+  };
+
+  /** Changes the active window, reveals it and hands it the keys. */
+  const focus = (id: string): void => {
+    if (!slots.has(id)) return;
+    edit({ type: "focus", id });
+    strip.reveal(id);
+    slots.get(id)?.frame.focus();
+    writeAddress();
+  };
+
+  /** Gives the selected window the whole area, then returns it to its column. */
+  const maximise = (id: string): void => {
+    if (layout.active().maximised === id) edit({ type: "restore" });
+    else edit({ type: "maximise", id });
+  };
+
+  /** Removes one window and returns focus to the layout's chosen neighbour. */
+  const close = (id: string): void => {
+    if (!edit({ type: "close", id })) return;
+    const next = layout.active().focus;
+    if (next) focus(next);
+    writeAddress();
+  };
+
+  /** Builds window menu actions without reading or recreating the content. */
+  const frameActions = (id: string) => ({
+    activate() { if (edit({ type: "focus", id })) writeAddress(true); },
+    maximise: () => maximise(id),
+    metadataChanged: () => { for (const listener of listeners) listener(); },
+    failed: () => { core.toast.show({ message: "Couldn't open this window.", tone: "error" }); },
+    actionMenu() {
+      const current = slots.get(id)?.item.target;
+      const url = current ? link(current) : undefined;
+      return [
+        { id: "maximise", label: layout.active().maximised === id ? "Restore" : "Maximise", icon: ICONS.expand, run: () => maximise(id) },
+        ...(url ? [{ id: "copy-link", label: "Copy link", icon: ICONS.expandPage, run: () => {
+          void writeClipboard(url).then((ok) => { core.toast.show({ message: ok ? "Link copied." : "Couldn't copy the link." }); });
+        } }] : []),
+        { id: "close", label: "Close window", icon: ICONS.close, run: () => close(id) },
+      ];
+    },
+  });
+
+  /** Detaches removed frames and keeps resources for stable window IDs, including promotion. */
+  const render = (): void => {
+    const { current } = layout.current();
+    const nextKey = "section" in current ? `section:${current.section}` : `workspace:${current.workspace}`;
+    const arrangement = layout.active();
+    const windows = arrangement.columns.flatMap((column) => column.windows);
+    const previous = new Map(windows.map((item) => [item.id, item]));
+    if (capture && (capture !== arrangement.focus || document.hidden || nextKey !== arrangementKey)) setCapture();
+    for (const [id, slot] of slots) {
+      const next = previous.get(id);
+      const promoted = slot.item.provisional && next && !next.provisional;
+      if (nextKey === arrangementKey && next && (promoted || sameTarget(slot.item.target, next.target))) {
+        slot.item = next;
+      } else {
+        if (capture === id) setCapture();
+        slot.offTitle();
+        slot.frame.dispose();
+        slots.delete(id);
+      }
+    }
+    arrangementKey = nextKey;
+    for (const item of windows) {
+      const definition = registry.get(item.target);
+      if (slots.has(item.id) || !definition) continue;
+      const frame = createWindowFrame(core.stage, definition, {
+        id: item.id, target: item.target, focus: () => focus(item.id),
+        close: () => close(item.id), open, link,
+        replaceTarget(target) {
+          if (layout.promote(item.id, target).changed) writeAddress(true);
+        },
+        setCapture(active) {
+          if (active && arrangementKey === nextKey && layout.active().focus === item.id && slots.get(item.id)?.frame.captures) {
+            setCapture(item.id);
+            focus(item.id);
+          } else if (!active && capture === item.id) setCapture();
+        },
+      }, frameActions(item.id));
+      const pill = frame.root.querySelector<HTMLElement>(".ui-window-pill")!;
+      slots.set(item.id, { item, frame, offTitle: strip.bindTitle(pill, item.id) });
+    }
+    // Deactivate the old terminal before the new one takes the common input tray.
+    const covering = arrangement.maximised;
+    for (const [id, slot] of slots) if (id !== arrangement.focus) slot.frame.present(false, !document.hidden && !narrow.matches && (!covering || covering === id));
+    const focused = arrangement.focus ? slots.get(arrangement.focus) : undefined;
+    focused?.frame.present(!document.hidden, !document.hidden && (!covering || covering === arrangement.focus));
+    area.toggleAttribute("data-covering", Boolean(covering));
+    strip.update();
+    refreshNavigation();
+    for (const listener of listeners) listener();
+  };
+
+  /** Makes hidden sidebar controls inert and leaves the current frame intact. */
+  const syncSidebar = (): void => {
+    root.toggleAttribute("data-phone", narrow.matches);
+    root.toggleAttribute("data-sidebar-closed", !sidebarOpen);
+    sidebar.root.toggleAttribute("data-one-scroll", narrow.matches || short.matches);
+    sidebar.root.inert = !sidebarOpen;
+    sidebar.toggle.setAttribute("aria-expanded", String(sidebarOpen));
+    if (narrow.matches && sidebarOpen) setCapture();
+    for (const listener of listeners) listener();
+  };
+
+  const sidebar = createShellSidebar({
+    shell: root, core, ...(options.person ? { person: options.person } : {}),
+    select(id) {
+      const address = destinations.get(id);
+      if (address) goAddress(address);
+      if (narrow.matches) { sidebarOpen = false; syncSidebar(); }
+      writeAddress();
+    },
+    openSettings: () => { goAddress({ section: "settings" }); writeAddress(); },
+    toggle() { sidebarOpen = !sidebarOpen; syncSidebar(); },
+  });
+  const strip = options.createStrip({
+    window: (item) => slots.get(item.id)?.frame.root,
+    compact: () => narrow.matches,
+  });
+  area.append(strip.root);
+  root.append(sidebar.root, area, sidebar.toggle);
+  core.stage.dataset.shell = "";
+  document.documentElement.dataset.shellType = "";
+  document.documentElement.dataset.focusArrows = "off";
+  core.stage.append(root);
+  syncSidebar();
+
+  const offLayout = layout.subscribe(render);
+  /** Applies a route from the browser, including direct links made while this tab was open. */
+  const fromHistory = (): void => {
+    if (!launched || lastAddress === location.hash) return;
+    lastAddress = location.hash;
+    const address = parseAddress(registry, lastAddress);
+    if (!address) return;
+    applyingRoute = true;
+    try { goAddress(address); }
+    finally { applyingRoute = false; }
+  };
+  window.addEventListener("popstate", fromHistory, { signal });
+  window.addEventListener("hashchange", fromHistory, { signal });
+  document.addEventListener("visibilitychange", render, { signal });
+  narrow.addEventListener("change", () => { sidebarOpen = !narrow.matches; syncSidebar(); render(); }, { signal });
+  short.addEventListener("change", syncSidebar, { signal });
+  core.stage.addEventListener("focusin", (event) => {
+    if (capture && event.target instanceof Node && !slots.get(capture)?.frame.root.contains(event.target)) setCapture();
+  }, { signal });
+
+  const offKeys = [
+    bindCombo({ code: "KeyL", key: "l", mod: true, shift: true }, (event) => {
+      if (event.repeat) return;
+      const id = layout.active().focus;
+      if (!id || !slots.get(id)?.frame.captures) return;
+      setCapture(capture === id ? undefined : id);
+      focus(id);
+    }, () => {
+      const id = layout.active().focus;
+      return Boolean(id && slots.get(id)?.frame.captures);
+    }),
+    bindCombo(platformCombo({ code: "KeyW", mod: true, alt: true }, { code: "KeyX", mod: true, shift: true }),
+      () => { const id = layout.active().focus; if (id) close(id); }, (event) => !capture && !event.repeat),
+    bindCombo({ code: "KeyW", mod: true }, () => { const id = layout.active().focus; if (id) close(id); },
+      (event) => !capture && !event.repeat && isKeyboardLocked()),
+  ];
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !event.defaultPrevented && !capture && layout.active().maximised) edit({ type: "restore" });
+  }, { signal });
+
+  /** Restores the encrypted view before using the address as the launch override. */
+  const launch = (): void => {
+    if (signal.aborted) return;
+    const address = parseAddress(registry, location.hash);
+    const saved: ShellPlace = layout.current().current;
+    applyingRoute = true;
+    try {
+      if (!address || !goAddress(address)) goAddress(saved) || goAddress({ section: "console" });
+    } finally {
+      applyingRoute = false;
+      launched = true;
+    }
+    render();
+    writeAddress(true);
+  };
+  if (options.restored) void options.restored.then(launch, launch);
+  else launch();
+
+  return {
+    root, open, link, focus, refreshNavigation,
+    go(section) { if (goAddress({ section })) writeAddress(); },
+    close() { const id = layout.active().focus; if (id) close(id); },
+    step(forward) {
+      const before = layout.active().focus;
+      layout.step(forward);
+      const next = layout.active().focus;
+      if (!next || before === next) return false;
+      focus(next);
+      return true;
+    },
+    toggleSidebar() { sidebarOpen = !sidebarOpen; syncSidebar(); },
+    phone: () => narrow.matches,
+    activeSection() { const place = layout.current().current; return "section" in place ? place.section : undefined; },
+    sidebarOpen: () => sidebarOpen,
+    focused: () => layout.active().focus,
+    shown() {
+      const id = layout.active().focus;
+      return id ? slots.get(id)?.frame.root : undefined;
+    },
+    windows: () => layout.active().columns.flatMap(({ windows }) => windows.flatMap(({ id }) => {
+      const frame = slots.get(id)?.frame;
+      return frame ? [{ id, name: frame.title, icon: frame.icon }] : [];
+    })),
+    onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    dispose() {
+      lifetime.abort();
+      setCapture();
+      offLayout();
+      for (const off of offKeys) off();
+      strip.dispose();
+      sidebar.dispose();
+      for (const { frame, offTitle } of slots.values()) { offTitle(); frame.dispose(); }
+      slots.clear();
+      listeners.clear();
+      root.remove();
+      delete core.stage.dataset.shell;
+      delete document.documentElement.dataset.shellType;
+      delete document.documentElement.dataset.focusArrows;
+    },
+  };
+}

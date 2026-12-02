@@ -16,6 +16,8 @@ export function createSelect(options: {
   value: string;
   onChange(id: string): void;
   onOpen?(): void;
+  /** Wraps the trigger in an inset-card row with its visible label. */
+  inline?: boolean;
 }) {
   const trigger = document.createElement("button");
   trigger.type = "button";
@@ -104,5 +106,14 @@ export function createSelect(options: {
     open("keyboard", event.key === "ArrowDown" ? 1 : -1);
   });
 
-  return { root: trigger, set, dispose: () => { menu?.close(); trigger.remove(); } };
+  let root: HTMLElement = trigger;
+  if (options.inline) {
+    root = document.createElement("div");
+    root.className = "ui-select-row";
+    const label = document.createElement("span");
+    label.className = "ui-select-label";
+    label.textContent = options.label;
+    root.append(label, trigger);
+  }
+  return { root, trigger, set, dispose: () => { menu?.close(); root.remove(); } };
 }

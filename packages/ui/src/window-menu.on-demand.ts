@@ -40,6 +40,8 @@ export interface WindowMenuOptions {
   glassBed?: boolean;
   /** An extra class on the menu, for a variant's own sizing. */
   className?: string;
+  /** Uses the stage for available space. */
+  withinWindow?: boolean;
 }
 
 /** Opens a menu of actions next to `anchor`, one row per action (icon and label). */
@@ -54,6 +56,7 @@ export function openWindowMenu(stage: HTMLElement, anchor: HTMLElement, items: W
     ...(options.avoid ? { avoid: options.avoid } : {}),
     ...(options.atBelow !== undefined ? { atBelow: options.atBelow } : {}),
     ...(options.glassBed ? { glassBed: true } : {}),
+    ...(options.withinWindow === false ? { withinWindow: false } : {}),
   }, onClosed);
   menu.root.setAttribute("role", "menu");
   const rows: HTMLButtonElement[] = [];
