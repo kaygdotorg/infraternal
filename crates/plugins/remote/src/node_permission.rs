@@ -268,7 +268,7 @@ pub fn verify(bytes: &[u8], roots: &[X509], host: Uuid, now: u64) -> Result<Perm
         return Err(Refused::Node);
     }
     let lifetime = permission.expires_at.checked_sub(permission.issued_at);
-    if lifetime.is_none_or(|lifetime| lifetime > MAX_LIFETIME)
+    if lifetime.is_none_or(|lifetime| lifetime == 0 || lifetime > MAX_LIFETIME)
         || permission.issued_at > now.saturating_add(CLOCK_SKEW)
         || permission.expires_at.saturating_add(CLOCK_SKEW) <= now
     {

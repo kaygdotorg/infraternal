@@ -532,6 +532,11 @@ impl NodeService {
 /// Bind one mesh address on the mesh interface, so a packet for that address
 /// that arrives on another interface never reaches the listener.
 fn listen(address: SocketAddr, interface: &str) -> io::Result<TcpListener> {
+    // A wildcard address would answer on every interface, so the mesh-only
+    // promise would rest on the device binding alone.
+    if address.ip().is_unspecified() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let socket = if address.is_ipv4() {
         TcpSocket::new_v4()?
     } else {

@@ -516,13 +516,17 @@ impl AgentPlugin for MeshNodePlugin {
                 .get(&server)
                 .map(|peer| std::net::IpAddr::from(peer.peer.addresses.ipv4))
         });
-        drop(owner);
+        // Published while the owner is still held: a concurrent `mesh.configure` or
+        // `mesh.down` waits for this, so its newer view is published after the
+        // restored one and never overwritten by it. The observer only hands the
+        // view to a watch channel and takes no plugin lock.
         if let Some((config, userspace_filter)) = restored
             && let Some(observer) = &self.configuration_observer
             && let Err(error) = observer(config, userspace_filter)
         {
             eprintln!("Mesh node: the restored configuration could not be published ({error})");
         }
+        drop(owner);
         server
     }
     fn set_server_link(&mut self, link: &infraternal_plugin_api::server_path::ServerLink) {
@@ -1193,6 +1197,11 @@ impl infraternal_plugin_api::ComponentPlugin for MeshNodePlugin {
         })
     }
 }
+
+/// A restored view is published before any later change can be, and only once.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "node_restore_publication_tests.rs"]
+mod restore_publication_tests;
 
 /// Node action checks that need a Linux kernel or network namespace.
 #[cfg(all(test, target_os = "linux"))]

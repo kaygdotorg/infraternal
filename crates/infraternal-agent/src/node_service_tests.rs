@@ -737,3 +737,16 @@ async fn a_subject_is_held_to_its_connection_bound() {
     }
     assert!(freed, "a closed connection frees its place");
 }
+
+/// The listener binds a mesh address, never a wildcard one that would answer on
+/// every interface.
+#[tokio::test]
+async fn a_wildcard_address_is_never_listened_on() {
+    for address in ["0.0.0.0:0", "[::]:0"] {
+        assert_eq!(
+            listen(address.parse().unwrap(), "lo").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "{address}"
+        );
+    }
+}

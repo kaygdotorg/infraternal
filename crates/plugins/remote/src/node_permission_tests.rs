@@ -311,6 +311,18 @@ fn the_largest_payload_is_admitted_and_one_byte_more_is_not() {
     );
 }
 
+/// A permission that expires the moment it is issued is refused, as the signer
+/// refuses to issue one: the clock skew must not give it a life.
+#[test]
+fn a_permission_with_no_lifetime_is_refused() {
+    let fixture = Fixture::new();
+    let host = Uuid::new_v4();
+    let mut permission = fixture.permission(host);
+    permission.expires_at = permission.issued_at;
+    let bytes = signed_by(&permission, &fixture.grant);
+    assert_eq!(fixture.verify(&bytes, host, now()), Err(Refused::Time));
+}
+
 /// A signed payload with unknown content, or without a scope, is refused.
 #[test]
 fn a_signed_payload_with_unknown_content_or_without_a_scope_is_refused() {

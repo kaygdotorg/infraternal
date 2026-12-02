@@ -335,3 +335,17 @@ async fn another_persons_upgrading_machine_is_unavailable_not_upgrading() {
         Err(AgentError::OpenRefused(OpenRefusal::Unavailable))
     ));
 }
+
+/// A person who was removed gets no permission, even while a sign-in row remains.
+#[tokio::test]
+async fn a_removed_person_gets_no_permission() {
+    let fixture = Fixture::new().await;
+    fixture.unlock();
+    fixture.ask(fixture.host, None).await.unwrap();
+    sqlx::query("UPDATE users SET removed_at=unixepoch() WHERE id=?")
+        .bind(fixture.person.to_string())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(fixture.ask(fixture.host, None).await.is_err());
+}

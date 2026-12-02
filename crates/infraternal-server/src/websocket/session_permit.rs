@@ -140,8 +140,10 @@ pub(super) async fn permit(
     };
     let now = unix_seconds().map_err(|()| unavailable())?;
     // A permission never outlives the sign-in session that asked for it.
+    // A removed person's sign-in is gone already; the join makes that explicit.
     let signed_in_until: i64 = sqlx::query_scalar(
-        "SELECT expires FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>?",
+        "SELECT s.expires FROM sessions s JOIN users u ON u.id=s.user_id \
+         WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL",
     )
     .bind(crate::auth::hash(token))
     .bind(user)
