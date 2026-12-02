@@ -5,6 +5,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import {
+  MAX_BUFFERED_AMOUNT_BYTES,
   MAX_MESSAGE_BYTES,
   MAX_RELAY_CONTROL_BYTES,
   MAX_RELAY_DATAGRAM_BYTES,
@@ -12,6 +13,7 @@ import {
   openMeshPeerSocket,
   parseRelayFrames,
   safeCloseCode,
+  safeCloseReason,
   toUint8Array,
 } from "./index";
 
@@ -47,9 +49,9 @@ describe("browser-peer hardening (#580)", () => {
     overControl[2] = MAX_RELAY_CONTROL_BYTES + 1;
     expect(() => parseRelayFrames(overControl)).toThrow(/control frame length/i);
 
-    // Short datagram (<4 bytes) throws.
-    const shortDg = new Uint8Array([0x01, 0x00, 0x03, 0, 0, 0]);
-    expect(() => parseRelayFrames(shortDg)).toThrow(/datagram frame length/i);
+    // 4-byte datagram (empty ciphertext) throws to match native stream.rs.
+    const emptyDg = new Uint8Array([0x01, 0x00, 0x04, 0, 0, 0, 1]);
+    expect(() => parseRelayFrames(emptyDg)).toThrow(/datagram frame length/i);
 
     // Oversized datagram (>1504 bytes) throws.
     const overLen = MAX_RELAY_DATAGRAM_BYTES + 1;
@@ -148,10 +150,43 @@ describe("browser-peer hardening (#580)", () => {
     );
     expect(sock.metrics().timerTicks).toBe(0);
 
-    // Calling close(1006) must normalize to 4006 and close the carrier instead of throwing.
-    sock.close(1006, "simulated drop");
+    // Calling close(1006) with a >123-byte reason must normalize code and truncate reason safely.
+    const longReason = "x".repeat(200);
+    expect(new TextEncoder().encode(safeCloseReason(longReason)).length).toBeLessThanOrEqual(123);
+    sock.close(1006, longReason);
     expect(closedCodes).toEqual([4006]);
     expect(peerFreed).toBe(true);
     expect(keyFreed).toBe(true);
+  });
+
+  test("MeshPeerSocket closes cleanly with 4008 when relayWs.bufferedAmount hits backpressure cap", () => {
+    const closedCodes: number[] = [];
+    const strictWs = {
+      readyState: 1,
+      bufferedAmount: MAX_BUFFERED_AMOUNT_BYTES,
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      send() {},
+      close(code?: number) {
+        closedCodes.push(code ?? 1000);
+      },
+    } as unknown as WebSocket;
+
+    const fakePeer = { free() {}, send_message() { return new Uint8Array(0); } } as never;
+    const fakeKey = { free() {} } as never;
+    const fakeWasm = { memory: { buffer: new ArrayBuffer(1024) } } as never;
+
+    const sock = new MeshPeerSocket(
+      strictWs,
+      fakePeer,
+      fakeKey,
+      9,
+      fakeWasm,
+      { leaseMs: 1, relayConnectMs: 2, handshakeMs: 3 },
+      new Uint8Array(0),
+    );
+    sock.send(new Uint8Array([1, 2, 3]));
+    expect(closedCodes).toEqual([4008]);
   });
 });

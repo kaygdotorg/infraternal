@@ -282,6 +282,7 @@ struct QueueBudget {
 }
 
 impl QueueBudget {
+    /// Create a queue budget capped at `max_units` accounting units.
     fn new(max_units: usize) -> Self {
         Self {
             max_units,

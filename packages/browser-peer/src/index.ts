@@ -61,6 +61,10 @@ export const MAX_RELAY_CONTROL_BYTES = 21;
 export const MAX_RELAY_DATAGRAM_BYTES = 1_504;
 /** Maximum reassembled leg-A message size in bytes (4 MiB, matching `infraternal-protocol`). */
 export const MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
+/** Maximum outbound WebSocket `bufferedAmount` before closing cleanly for backpressure resume. */
+export const MAX_BUFFERED_AMOUNT_BYTES = 4 * 1024 * 1024;
+/** Maximum UTF-8 byte length permitted by the WebSocket spec for a close reason string. */
+const MAX_CLOSE_REASON_BYTES = 123;
 
 /** Handshake timeout covering WASM fetch, keygen, lease fetch, relay admission, and WireGuard Noise exchange. */
 const CONNECT_TIMEOUT_MS = 10_000;
@@ -142,6 +146,18 @@ export function safeCloseCode(code: number): number {
 }
 
 /**
+ * Truncate a WebSocket close reason to at most 123 UTF-8 bytes so `WebSocket.close()` never
+ * throws `SyntaxError` and leaves the underlying relay carrier open.
+ */
+export function safeCloseReason(reason: string): string {
+  const encoder = new TextEncoder();
+  const encoded = encoder.encode(reason);
+  if (encoded.length <= MAX_CLOSE_REASON_BYTES) return reason;
+  const sliced = encoded.subarray(0, MAX_CLOSE_REASON_BYTES);
+  return new TextDecoder("utf-8", { fatal: false }).decode(sliced).replace(/\uFFFD+$/, "");
+}
+
+/**
  * Convert an `ArrayBuffer` or `ArrayBufferView` (including cross-realm buffers from iframes or
  * test runners) into a `Uint8Array<ArrayBuffer>`, or return `undefined` for non-binary payloads.
  */
@@ -187,7 +203,7 @@ export function parseRelayFrames(buf: Uint8Array<ArrayBuffer>): {
         throw new Error(`Invalid relay control frame length: ${len}`);
       }
     } else if (kind === FRAME_DATAGRAM) {
-      if (len < 4 || len > MAX_RELAY_DATAGRAM_BYTES) {
+      if (len < 5 || len > MAX_RELAY_DATAGRAM_BYTES) {
         throw new Error(`Invalid relay datagram frame length: ${len}`);
       }
     } else {
@@ -508,6 +524,10 @@ export class MeshPeerSocket {
   /** Encrypt one leg-A wire message via GotaTun and forward every WireGuard datagram over the relay. */
   send(data: ArrayBufferLike | ArrayBufferView | string): void {
     if (this.closed || this.sleeping) return;
+    if (this.relayWs.bufferedAmount >= MAX_BUFFERED_AMOUNT_BYTES) {
+      this.close(4008, "relay backpressure exceeded");
+      return;
+    }
     let bytes: Uint8Array;
     if (typeof data === "string") {
       bytes = new TextEncoder().encode(data);
@@ -522,6 +542,10 @@ export class MeshPeerSocket {
       const len = (batch[offset]! << 8) | batch[offset + 1]!;
       offset += 2;
       if (offset + len > batch.length) break;
+      if (this.relayWs.bufferedAmount >= MAX_BUFFERED_AMOUNT_BYTES) {
+        this.close(4008, "relay backpressure exceeded");
+        return;
+      }
       this.sendWgDatagram(batch.subarray(offset, offset + len));
       offset += len;
     }
@@ -529,22 +553,23 @@ export class MeshPeerSocket {
     this.armOneShotTimer(REKEY_CHECK_MS);
   }
 
-  /** Close the relay WebSocket using a valid browser close code and free WASM peer and key memory. */
+  /** Close the relay WebSocket using a valid browser close code and safe <=123-byte reason, and free WASM memory. */
   close(code = 1000, reason = ""): void {
     if (this.closed) return;
     this.readyState = MeshPeerSocket.CLOSING;
     const wireCode = safeCloseCode(code);
+    const wireReason = safeCloseReason(reason);
     try {
-      this.relayWs.close(wireCode, reason);
+      this.relayWs.close(wireCode, wireReason);
     } catch {
-      // Fallback to 1000 if the host WebSocket rejects even a normalized code.
+      // Fallback to 1000 with empty reason if the host WebSocket rejects even normalized args.
       try {
-        this.relayWs.close(1000, reason);
+        this.relayWs.close(1000);
       } catch {
         // Ignore teardown errors.
       }
     }
-    this.finishClose(wireCode, reason);
+    this.finishClose(wireCode, wireReason);
   }
 
   /** Wrap one WireGuard datagram with the 4-byte relay `linkId` and send as a relay Datagram frame. */
@@ -572,10 +597,12 @@ export class MeshPeerSocket {
     for (const { kind, body } of parsed.frames) {
       if (this.closed || this.sleeping) return;
       if (kind === FRAME_CONTROL) {
-        if (body[0] === CONTROL_UNLINKED) {
+        if (body.length === 17 && body[0] === CONTROL_UNLINKED) {
           this.close(1000, "relay peer unlinked");
           return;
         }
+        this.close(4002, "unexpected relay control frame");
+        return;
       } else if (kind === FRAME_DATAGRAM) {
         const frameLinkId = new DataView(body.buffer, body.byteOffset, 4).getUint32(0, false);
         if (frameLinkId !== this.linkId) {

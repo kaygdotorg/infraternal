@@ -18,12 +18,26 @@ export function isBrowserMeshPeerEnabled(): boolean {
   }
 }
 
-/** Persist the Settings → Developer → Browser mesh peer switch. */
+/** Listeners notified when the Settings → Developer → Browser mesh peer switch changes. */
+const flagListeners = new Set<(enabled: boolean) => void>();
+
+/** Subscribe to live changes of the Developer browser mesh peer switch; returns an unsubscribe callback. */
+export function onBrowserMeshPeerFlagChange(listener: (enabled: boolean) => void): () => void {
+  flagListeners.add(listener);
+  return () => {
+    flagListeners.delete(listener);
+  };
+}
+
+/** Persist the Settings → Developer → Browser mesh peer switch and notify active listeners. */
 export function setBrowserMeshPeerEnabled(enabled: boolean): void {
   try {
     if (enabled) window.localStorage.setItem(BROWSER_MESH_PEER_KEY, "1");
     else window.localStorage.removeItem(BROWSER_MESH_PEER_KEY);
   } catch {
     // Storage unavailable (private mode or sandboxed frame); leave off.
+  }
+  for (const listener of flagListeners) {
+    listener(enabled);
   }
 }

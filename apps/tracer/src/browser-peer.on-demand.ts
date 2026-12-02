@@ -14,6 +14,7 @@
  *   peer wakeups. On return, the peer reconnects over a fresh signed lease and re-attaches.
  */
 import { MuxConnection } from "./connection";
+import { onBrowserMeshPeerFlagChange } from "./browser-peer-flag";
 import { openMeshPeerSocket, type MeshPeerMetrics, type MeshPeerSocket } from "../../../packages/browser-peer/src/index";
 
 /** Active transport path reported to Connection Details and diagnostics (D422). */
@@ -54,6 +55,51 @@ export function formatBrowserMeshReach(path: BrowserMeshPath | undefined): strin
   if (path === "sleeping") return "Mesh peer (sleeping while hidden)";
   if (path === "server") return "Through this server (mesh fallback)";
   return "Directly, over this connection";
+}
+
+/** Minimal socket contract managed by {@link WakeAttemptGuard}. */
+export interface ClosableSocket {
+  /** Close the socket cleanly with a normalized code and reason. */
+  close(code?: number, reason?: string): void;
+}
+
+/**
+ * Single-current-attempt coordinator ensuring a late wake resolution after fallback, hide,
+ * dispose, or Developer switch-off immediately closes the late socket and leaves nothing parked.
+ */
+export class WakeAttemptGuard<T extends ClosableSocket> {
+  private generation = 0;
+  private activeAbort: AbortController | undefined;
+
+  /** Begin a new wake attempt, aborting any superseded attempt and returning its token + signal. */
+  begin(): { gen: number; signal: AbortSignal } {
+    this.invalidate();
+    const controller = new AbortController();
+    this.activeAbort = controller;
+    return { gen: this.generation, signal: controller.signal };
+  }
+
+  /** Invalidate any in-flight wake attempt (on fallback to `/v1/ws`, hide, dispose, or switch-off). */
+  invalidate(): void {
+    this.generation += 1;
+    if (this.activeAbort) {
+      this.activeAbort.abort();
+      this.activeAbort = undefined;
+    }
+  }
+
+  /**
+   * Accept `socket` only if `gen` is still the active generation and `stillEligible` is true.
+   * Otherwise closes `socket` immediately and returns `false` so no late socket is ever parked.
+   */
+  acceptOrClose(gen: number, socket: T, stillEligible: boolean, reason: string): boolean {
+    if (gen !== this.generation || !stillEligible) {
+      socket.close(1000, reason);
+      return false;
+    }
+    this.activeAbort = undefined;
+    return true;
+  }
 }
 
 /** Update the per-terminal route map entry for `windowId`. */
@@ -101,7 +147,7 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
   }
   let nextMeshSocket: MeshPeerSocket | undefined = currentSocket;
   let disposed = false;
-  let wakeAbort: AbortController | undefined;
+  const wakeGuard = new WakeAttemptGuard<MeshPeerSocket>();
   let lastReturnMs: number | undefined;
 
   const setPath = (path: BrowserMeshPath): void => {
@@ -131,7 +177,9 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
         setPath("mesh");
         return sock as unknown as WebSocket;
       }
-      // Mesh path failed while visible/typing: fall back silently to `/v1/ws` (D422).
+      // Mesh path failed or timed out while waking: invalidate any late wake attempt so it
+      // closes immediately instead of parking behind the healthy `/v1/ws` fallback (D422).
+      wakeGuard.invalidate();
       setPath("server");
       const protocol = location.protocol === "https:" ? "wss:" : "ws:";
       return new WebSocket(`${protocol}//${location.host}/v1/ws`);
@@ -141,24 +189,23 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
   const onVisibilityChange = (): void => {
     if (disposed) return;
     if (document.hidden) {
-      if (wakeAbort) {
-        wakeAbort.abort();
-        wakeAbort = undefined;
+      wakeGuard.invalidate();
+      if (nextMeshSocket && nextMeshSocket !== currentSocket) {
+        nextMeshSocket.close(1000, "tab hidden");
+        nextMeshSocket = undefined;
       }
       if (status.path === "mesh") {
         // Put the WireGuard peer to sleep: zero timers and zero WS frames while hidden.
         setPath("sleeping");
         currentSocket.sleep();
       }
-    } else if (status.path === "sleeping" && !wakeAbort) {
-      const controller = new AbortController();
-      wakeAbort = controller;
+    } else if (status.path === "sleeping") {
+      const { gen, signal: wakeSignal } = wakeGuard.begin();
       const returnStart = performance.now();
       const sleepingSocket = currentSocket;
-      void openMeshPeerSocket({ signal: controller.signal }).then((fresh) => {
-        if (wakeAbort === controller) wakeAbort = undefined;
-        if (disposed || document.hidden || controller.signal.aborted) {
-          fresh.close(1000, "tab hidden before wake completed");
+      void openMeshPeerSocket({ signal: wakeSignal }).then((fresh) => {
+        const eligible = !disposed && !document.hidden && status.path === "sleeping";
+        if (!wakeGuard.acceptOrClose(gen, fresh, eligible, "stale wake socket retired")) {
           return;
         }
         currentSocket = fresh;
@@ -169,9 +216,9 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
         sleepingSocket.notifyWakeClose();
         connection.connectNow();
       }, () => {
-        if (wakeAbort === controller) wakeAbort = undefined;
-        if (disposed || document.hidden || controller.signal.aborted) return;
+        if (disposed || document.hidden || wakeSignal.aborted || status.path !== "sleeping") return;
         // Mesh wake failed: fall back silently to `/v1/ws`.
+        wakeGuard.invalidate();
         nextMeshSocket = undefined;
         setPath("server");
         sleepingSocket.notifyWakeClose();
@@ -179,6 +226,21 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
       });
     }
   };
+
+  const unsubscribeFlag = onBrowserMeshPeerFlagChange((enabled) => {
+    if (enabled || disposed) return;
+    wakeGuard.invalidate();
+    if (nextMeshSocket && nextMeshSocket !== currentSocket) {
+      nextMeshSocket.close(1000, "developer switch turned off");
+      nextMeshSocket = undefined;
+    }
+    if (status.path === "mesh" || status.path === "sleeping") {
+      const retiring = currentSocket;
+      setPath("server");
+      retiring.close(1000, "developer switch turned off");
+      connection.connectNow();
+    }
+  });
 
   document.addEventListener("visibilitychange", onVisibilityChange, { capture: true });
   window.__infraternalBrowserMeshPeer = status;
@@ -188,12 +250,16 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
     socket: currentSocket,
     dispose() {
       disposed = true;
-      wakeAbort?.abort();
-      wakeAbort = undefined;
+      wakeGuard.invalidate();
+      unsubscribeFlag();
       document.removeEventListener("visibilitychange", onVisibilityChange, { capture: true });
       setWindowRoute(windowId, undefined);
       if (window.__infraternalBrowserMeshPeer === status) {
         delete window.__infraternalBrowserMeshPeer;
+      }
+      if (nextMeshSocket && nextMeshSocket !== currentSocket) {
+        nextMeshSocket.close(1000, "mesh terminal closed");
+        nextMeshSocket = undefined;
       }
       connection.dispose();
       currentSocket.close(1000, "mesh terminal closed");

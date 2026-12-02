@@ -40,11 +40,11 @@
 //!    - A stale `writer_id` or a regressed cursor (`cursor < acked_cursor`) is refused explicitly.
 
 use infraternal_protocol::MAX_FRAME_LEN;
-use std::{
-    collections::{HashMap, HashSet},
-    fmt,
-    sync::Mutex,
-};
+#[cfg(test)]
+use std::collections::HashSet;
+#[cfg(test)]
+use std::sync::Mutex;
+use std::{collections::HashMap, fmt};
 use tokio::sync::watch;
 
 /// UDP port carried inside the node's existing `WireGuard` mesh interface for browser peers.
@@ -53,8 +53,11 @@ pub const TUNNEL_PORT: u16 = 51_821;
 /// Maximum application payload bytes per UDP segment (matches `infraternal-browser-peer`).
 pub const MAX_SEGMENT_PAYLOAD: usize = 1_024;
 
-/// Maximum reassembled leg-A message size (4 MiB, matching `infraternal_protocol::MAX_FRAME_LEN`).
-pub const MAX_MESSAGE_BYTES: usize = MAX_FRAME_LEN;
+/// Maximum reassembled leg-A message size (4 MiB body + 16-byte mux/length wire prefix).
+pub const MAX_MESSAGE_BYTES: usize = MAX_FRAME_LEN + 16;
+
+/// Default aggregate reassembly byte cap shared across all authorized browser peers on one node.
+pub const DEFAULT_AGGREGATE_REASSEMBLY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Segment header length in bytes (`flags[1] | reserved[1] | seq[4] | payload_len[2]`).
 const SEGMENT_HEADER_LEN: usize = 8;
@@ -196,13 +199,18 @@ impl BrowserSessionAuthority for RefusingSessionAuthority {
     fn detach(&self, _attachment_id: AttachmentId) {}
 }
 
-/// Errors returned by [`NodeBrowserTunnel`] when framing or reassembling UDP tunnel segments.
+/// Errors returned by [`NodeBrowserTunnel`] and [`ReassemblyPool`] when framing or reassembling
+/// UDP tunnel segments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentError {
     /// Segment header was truncated, had non-zero reserved bits, wrong length, or bad sequence.
     Malformed,
-    /// Message exceeded [`MAX_MESSAGE_BYTES`] (4 MiB).
+    /// Message exceeded [`MAX_MESSAGE_BYTES`].
     MessageTooLarge,
+    /// The sender has no admitted [`AttachmentId`] in the authority-gated [`ReassemblyPool`].
+    Unauthorized,
+    /// Buffering this segment would exceed the node-wide aggregate reassembly byte cap.
+    AggregateBudgetExceeded,
 }
 
 impl fmt::Display for SegmentError {
@@ -215,11 +223,109 @@ impl fmt::Display for SegmentError {
                     "message exceeds maximum size of {MAX_MESSAGE_BYTES} bytes"
                 )
             }
+            Self::Unauthorized => {
+                formatter.write_str("browser tunnel segment rejected before attachment authority")
+            }
+            Self::AggregateBudgetExceeded => {
+                formatter.write_str("aggregate browser tunnel reassembly budget exceeded")
+            }
         }
     }
 }
 
 impl std::error::Error for SegmentError {}
+
+/// Authority-gated, aggregate-bounded UDP segment reassembly pool shared across all browser peers
+/// on a node (CE J1689 P1 #5, #580).
+///
+/// Invariants:
+/// 1. No bytes are allocated for an [`AttachmentId`] until [`Self::admit`] registers an authorized
+///    attachment from [`BrowserSessionAuthority::authorize_attach`].
+/// 2. Partial reassembly buffers across **all** admitted attachments never exceed `max_total_bytes`.
+/// 3. Resetting on error, completing a message, or calling [`Self::evict`] frees buffer capacity
+///    back to `0` (`Vec::new()`) and releases the bytes from the aggregate budget immediately.
+#[derive(Debug)]
+pub struct ReassemblyPool {
+    max_total_bytes: usize,
+    total_bytes: usize,
+    tunnels: HashMap<AttachmentId, NodeBrowserTunnel>,
+}
+
+impl ReassemblyPool {
+    /// Create a reassembly pool with an explicit aggregate byte cap across all admitted peers.
+    #[must_use]
+    pub fn new(max_total_bytes: usize) -> Self {
+        Self {
+            max_total_bytes,
+            total_bytes: 0,
+            tunnels: HashMap::new(),
+        }
+    }
+
+    /// Admit an authorized [`AttachmentId`] so it may allocate reassembly memory within the pool.
+    pub fn admit(&mut self, attachment_id: AttachmentId) {
+        self.tunnels
+            .entry(attachment_id)
+            .or_insert_with(NodeBrowserTunnel::new);
+    }
+
+    /// Evict an attachment on detach or revocation, freeing its partial buffer and aggregate bytes.
+    pub fn evict(&mut self, attachment_id: AttachmentId) {
+        if let Some(tunnel) = self.tunnels.remove(&attachment_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(tunnel.reassembly_buf.len());
+        }
+    }
+
+    /// Current aggregate bytes buffered across all admitted attachments.
+    #[must_use]
+    pub const fn buffered_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Feed one decrypted UDP segment for `attachment_id`, enforcing authority first and then the
+    /// aggregate byte cap across all senders.
+    ///
+    /// # Errors
+    /// Returns [`SegmentError::Unauthorized`] if `attachment_id` is not admitted,
+    /// [`SegmentError::AggregateBudgetExceeded`] if buffering would exceed `max_total_bytes`, or
+    /// [`SegmentError::Malformed`] / [`SegmentError::MessageTooLarge`] on framing errors.
+    pub fn push_udp_payload(
+        &mut self,
+        attachment_id: AttachmentId,
+        seg: &[u8],
+    ) -> Result<Option<Vec<u8>>, SegmentError> {
+        let Some(tunnel) = self.tunnels.get_mut(&attachment_id) else {
+            return Err(SegmentError::Unauthorized);
+        };
+        let before = tunnel.reassembly_buf.len();
+        if seg.len() < SEGMENT_HEADER_LEN {
+            tunnel.reset_reassembly();
+            self.total_bytes = self.total_bytes.saturating_sub(before);
+            return Err(SegmentError::Malformed);
+        }
+        let is_first = (seg[0] & FLAG_FIRST) != 0;
+        let payload_len = usize::from(u16::from_be_bytes([seg[6], seg[7]]));
+        let projected_total = if is_first {
+            self.total_bytes
+                .saturating_sub(before)
+                .saturating_add(payload_len)
+        } else {
+            self.total_bytes.saturating_add(payload_len)
+        };
+        if projected_total > self.max_total_bytes {
+            tunnel.reset_reassembly();
+            self.total_bytes = self.total_bytes.saturating_sub(before);
+            return Err(SegmentError::AggregateBudgetExceeded);
+        }
+        let result = tunnel.receive_udp_payload(seg);
+        let after = tunnel.reassembly_buf.len();
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(before)
+            .saturating_add(after);
+        result
+    }
+}
 
 /// Node-side UDP segment handler riding over the existing `GotaTun` mesh interface.
 ///
@@ -333,15 +439,16 @@ impl NodeBrowserTunnel {
         Ok(None)
     }
 
-    /// Clear any partial reassembly state after an error or transport reset.
+    /// Clear any partial reassembly state and release its heap capacity immediately.
     pub fn reset_reassembly(&mut self) {
-        self.reassembly_buf.clear();
+        self.reassembly_buf = Vec::new();
         self.active = false;
         self.expected_seq = None;
     }
 }
 
-/// Active attachment record tracked inside [`InMemorySessionAuthority`].
+/// Active attachment record tracked inside [`InMemorySessionAuthority`] (test-only).
+#[cfg(test)]
 struct ActiveAttachment {
     account_id: AccountId,
     session_id: SessionId,
@@ -349,7 +456,8 @@ struct ActiveAttachment {
     revoked_tx: watch::Sender<bool>,
 }
 
-/// Internal state for the [`InMemorySessionAuthority`] test double.
+/// Internal state for the [`InMemorySessionAuthority`] test double (test-only).
+#[cfg(test)]
 #[derive(Default)]
 struct InMemoryAuthorityState {
     sessions: HashSet<SessionId>,
@@ -365,17 +473,20 @@ struct InMemoryAuthorityState {
 }
 
 /// In-memory test double implementing the full D422/D427/D432 [`BrowserSessionAuthority`]
-/// contract for model tests before J1527 is joined.
-pub struct InMemorySessionAuthority {
+/// contract for model tests before J1527 is joined. Excluded from release builds via `#[cfg(test)]`.
+#[cfg(test)]
+pub(crate) struct InMemorySessionAuthority {
     state: Mutex<InMemoryAuthorityState>,
 }
 
+#[cfg(test)]
 impl Default for InMemorySessionAuthority {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
 impl InMemorySessionAuthority {
     /// Create a reachable, empty test authority.
     #[must_use]
@@ -481,6 +592,7 @@ impl InMemorySessionAuthority {
     }
 }
 
+#[cfg(test)]
 impl BrowserSessionAuthority for InMemorySessionAuthority {
     fn authorize_attach(&self, req: AttachRequest) -> Result<AttachLease, AuthorityError> {
         let mut guard = self
@@ -494,10 +606,13 @@ impl BrowserSessionAuthority for InMemorySessionAuthority {
             return Err(AuthorityError::Forbidden);
         }
 
-        // Preserve the writer's monotonic acknowledged input cursor across fallback and tab wake.
+        // Preserve the writer's monotonic acknowledged input cursor across fallback, tab wake, and
+        // lost Ack frames: if the client missed an Ack (`resume_cursor <= current_cursor`), resume
+        // cleanly at `current_cursor` so the client trims already-acked bytes; refuse only if the
+        // client claims a cursor past what the node ever acknowledged.
         let cursor_key = (req.session_id, req.writer_id);
         let current_cursor = *guard.writer_cursors.get(&cursor_key).unwrap_or(&0);
-        if req.resume_cursor < current_cursor {
+        if req.resume_cursor > current_cursor {
             return Err(AuthorityError::CursorRegression);
         }
         let acked_cursor = current_cursor;
@@ -653,30 +768,31 @@ mod tests {
         authority.detach(fallback_lease.attachment_id);
         assert!(authority.session_alive(session));
 
-        // 4. Tab wakes and attempts to resume with stale cursor 100 -> refused.
+        // 4. Tab wakes after a lost Ack (client only saw cursor 100 while node acked 192):
+        // resumes cleanly and returns authoritative acked_cursor 192 so client drops already-acked bytes.
+        let lost_ack_wake = authority
+            .authorize_attach(AttachRequest {
+                account_id: account,
+                session_id: session,
+                writer_id: writer,
+                resume_cursor: 100,
+            })
+            .expect("lost Ack must resume at authoritative node cursor");
+        assert_eq!(lost_ack_wake.writer_id, writer);
+        assert_eq!(lost_ack_wake.acked_cursor, 192);
+
+        // 5. Claiming a cursor past what the node ever acknowledged (999 > 192) is refused.
         assert_eq!(
             authority
                 .authorize_attach(AttachRequest {
                     account_id: account,
                     session_id: session,
                     writer_id: writer,
-                    resume_cursor: 100,
+                    resume_cursor: 999,
                 })
                 .err(),
             Some(AuthorityError::CursorRegression)
         );
-
-        // 5. Tab wakes with cursor 192 -> resumes the exact same writer at 192.
-        let wake_lease = authority
-            .authorize_attach(AttachRequest {
-                account_id: account,
-                session_id: session,
-                writer_id: writer,
-                resume_cursor: 192,
-            })
-            .expect("tab wake resume");
-        assert_eq!(wake_lease.writer_id, writer);
-        assert_eq!(wake_lease.acked_cursor, 192);
     }
 
     /// Verify live revocation terminates admitted attachments immediately while keeping the PTY
@@ -788,5 +904,55 @@ mod tests {
             sender.encode_message(&oversized),
             Err(SegmentError::MessageTooLarge)
         );
+    }
+
+    /// Verify `ReassemblyPool` rejects unauthorized senders before allocating, enforces one
+    /// aggregate byte cap across all senders, and frees memory immediately on error or evict.
+    #[test]
+    fn reassembly_pool_enforces_authority_and_aggregate_budget_across_senders() {
+        let mut pool = ReassemblyPool::new(2_048);
+        let mut encoder_a = NodeBrowserTunnel::new();
+        let mut encoder_b = NodeBrowserTunnel::new();
+        let segs_a = encoder_a.encode_message(&[0x11; 1_536]).unwrap();
+        let segs_b = encoder_b.encode_message(&[0x22; 1_536]).unwrap();
+
+        let att_a = AttachmentId(1);
+        let att_b = AttachmentId(2);
+
+        // Unauthorized attachment allocates zero bytes.
+        assert_eq!(
+            pool.push_udp_payload(att_a, &segs_a[0]),
+            Err(SegmentError::Unauthorized)
+        );
+        assert_eq!(pool.buffered_bytes(), 0);
+
+        // Admit both attachments; first segment of A (1,024 B) + first segment of B (1,024 B)
+        // fills the 2,048 B aggregate cap exactly.
+        pool.admit(att_a);
+        pool.admit(att_b);
+        assert_eq!(pool.push_udp_payload(att_a, &segs_a[0]), Ok(None));
+        assert_eq!(pool.push_udp_payload(att_b, &segs_b[0]), Ok(None));
+        assert_eq!(pool.buffered_bytes(), 2_048);
+
+        // Next segment from B (512 B) would exceed the 2,048 B aggregate cap -> refused and
+        // B's partial buffer is freed immediately (releasing 1,024 B back to the pool).
+        assert_eq!(
+            pool.push_udp_payload(att_b, &segs_b[1]),
+            Err(SegmentError::AggregateBudgetExceeded)
+        );
+        assert_eq!(pool.buffered_bytes(), 1_024);
+
+        // Now A has room to finish its message and release its bytes too.
+        assert_eq!(
+            pool.push_udp_payload(att_a, &segs_a[1]),
+            Ok(Some(vec![0x11; 1_536]))
+        );
+        assert_eq!(pool.buffered_bytes(), 0);
+
+        // Evicting a partially buffered attachment frees its aggregate bytes immediately.
+        assert_eq!(pool.push_udp_payload(att_b, &segs_b[0]), Ok(None));
+        assert_eq!(pool.buffered_bytes(), 1_024);
+        pool.evict(att_b);
+        assert_eq!(pool.buffered_bytes(), 0);
     }
 }
