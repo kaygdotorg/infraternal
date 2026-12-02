@@ -199,6 +199,10 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const takeAnchor = (): void => { anchor = mounted.phone() ? undefined : paletteAnchor(core.stage); };
   const giveAnchor = (): MorphAnchor | undefined => { const taken = anchor; anchor = undefined; return taken; };
   const offPalette = core.addPaletteProvider((): PaletteEntry[] => [
+    ...mounted.sections().map(({ id, label, icon }) => ({
+      group: "Go to", label, hint: "section", glyph: "",
+      ...(icon ? { icon } : {}), action: `shell:go:${id}`, open: () => mounted.go(id),
+    })),
     ...consoleNavigation(services.console).map(({ label, target, icon }) => ({
       group: "Console", title: label, label, hint: "", glyph: "›",
       ...(icon ? { icon } : {}),

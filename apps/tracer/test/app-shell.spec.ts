@@ -100,4 +100,12 @@ test("opted-in Search opens and releases its catalogue with the palette", async 
   await search.press("Escape");
   await expect(search).toBeHidden();
   await expect.poll(() => page.workers().some((worker) => worker.url().includes("search.worker"))).toBe(false);
+
+  await page.keyboard.press("Control+Shift+K");
+  await search.fill("Docs");
+  const section = page.locator('[role="option"][data-action="shell:go:docs"]');
+  await expect(section).toBeVisible();
+  await expect(page.locator("#palette").getByText("Go to", { exact: true })).toBeVisible();
+  await section.click();
+  await expect(page).toHaveURL(/#\/docs(?:\/|$)/);
 });
