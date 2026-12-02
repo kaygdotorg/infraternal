@@ -42,20 +42,23 @@ impl ClockedMigrations {
     }
 }
 
-/// The listed DML calls read the shared clock. Leave the rotation table's default verbatim.
+/// The listed DML calls read the shared clock. Leave stored defaults and trigger SQL verbatim.
 fn fixed_sql(version: i64, sql: &'static str, seconds: u64) -> Check<&'static str> {
     const NOW: &str = "unixepoch()";
     const DEFAULT: &str = "DEFAULT(unixepoch())";
     const MESH_ROTATION: i64 = 20_261_105_020_355;
+    const MESH_REMOVAL_TIMESTAMP: i64 = 20_261_126_233_348;
     let expected = match version {
         29 | 36 | 47 | 49 => 1,
         34 | 20_261_104_132_439 | MESH_ROTATION => 2,
         _ => 0,
     };
     let lowered = sql.to_ascii_lowercase();
+    // This trigger timestamps future removals. The migration backfills existing rows
+    // from persisted ledger times and later migrations do not insert removals.
+    let trigger_clock_calls = usize::from(version == MESH_REMOVAL_TIMESTAMP);
     let clock_functions = [
         "datetime(",
-        "julianday(",
         "strftime(",
         "current_timestamp",
         "current_date",
@@ -63,6 +66,8 @@ fn fixed_sql(version: i64, sql: &'static str, seconds: u64) -> Check<&'static st
     ];
     if sql.matches(NOW).count() != expected
         || lowered.matches("unixepoch(").count() != expected
+        || lowered.matches("julianday(").count() != trigger_clock_calls
+        || lowered.matches("julianday('now')").count() != trigger_clock_calls
         || clock_functions
             .iter()
             .any(|needle| lowered.contains(needle))
