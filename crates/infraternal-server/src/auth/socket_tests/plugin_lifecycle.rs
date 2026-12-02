@@ -340,8 +340,8 @@ async fn disabling_mesh_joins_pending_writer_and_refuses_nonowner_switches() {
         0,
         &Frame::Call {
             call_id: 3,
-            action_id: "mesh.node.delete",
-            input_json: br#"{"node_id":1}"#,
+            action_id: "mesh.node.rename",
+            input_json: br#"{"node_id":1,"name":"renamed"}"#,
         },
     )
     .await;
@@ -458,6 +458,7 @@ async fn next_hosted(hub: &mut crate::plugins::SocketPlugins) -> bytes::Bytes {
     }
 }
 #[tokio::test]
+/// Withdrawing an old Mesh worker cannot end the replacement worker.
 async fn mesh_lifecycle_withdrawals_survive_calls_but_never_end_a_replacement() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
@@ -477,7 +478,7 @@ async fn mesh_lifecycle_withdrawals_survive_calls_but_never_end_a_replacement() 
         .with_authority_read_timeout(Duration::from_secs(2)),
     );
     let runtime = state.plugins.clone();
-    let mut hub = state.plugin_socket(&owner, &f.session);
+    let mut hub = state.plugin_socket(&owner, &f.session, None);
     let subscription = Frame::Subscribe {
         sub_id: 77,
         filter_json: br#"{"topic":"mesh"}"#,

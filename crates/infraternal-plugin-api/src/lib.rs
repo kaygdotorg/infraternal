@@ -234,6 +234,14 @@ pub const PEOPLE_APPROVAL_RESULT: ActionDef = ActionDef {
     ..CORE_API_ACTIONS[2]
 };
 
+/// Read a scoped host action's approval result with the exact key that asked.
+pub const HOST_APPROVAL_RESULT: ActionDef = ActionDef {
+    id: "remote.host.approval.result",
+    summary: "Read the result of a host action approval.",
+    api_scope: Some("hosts:write"),
+    ..PEOPLE_APPROVAL_RESULT
+};
+
 /// Read visibility may follow any management action without introducing a view-only role [187].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Permission {
@@ -308,6 +316,14 @@ pub trait SocketHost: Send + Sync {
     fn live(&self) -> Operation<'_, bool>;
     /// The host checks owner and fresh session authority at a feature switch.
     fn may_configure(&self) -> Operation<'_, bool>;
+    /// Ask the server's shared action route for an exact Mesh member removal.
+    #[cfg(feature = "socket-host")]
+    fn request_mesh_member_deletion(
+        &self,
+        _node: u64,
+    ) -> Operation<'_, Result<authority::ChallengeEvent<'static>, authority::Refusal>> {
+        Box::pin(async { Err(authority::Refusal::NotPermitted) })
+    }
     /// Admit one governed action for this caller: the single authority check (D318).
     ///
     /// Only the host knows how it authenticated its caller, so only the host can ask the

@@ -2829,6 +2829,7 @@ struct History {
     events: VecDeque<Event>,
     metadata: HashMap<String, HostMetadata>,
 }
+/// Share the runner authority, progress, cancellation and optional terminal receipt.
 pub(crate) struct BatchInner {
     authority: Authority,
     credential: Option<String>,
@@ -2896,6 +2897,7 @@ fn emit(
     );
 }
 
+/// Record progress and give the approved request one terminal outcome.
 fn emit_with_leftovers(
     batch: &BatchInner,
     target: &Target,

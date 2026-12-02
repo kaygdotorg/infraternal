@@ -42,6 +42,7 @@ pub(crate) fn router_with_invitation_issuer(
         auth,
         invitation_issuer,
         people_removal: None,
+        host_removal: None,
         #[cfg(feature = "secrets")]
         unlock: SecretsUnlock::default(),
     })
@@ -55,6 +56,7 @@ pub(crate) fn runtime_router(
     store: crate::enrollment::EnrollmentStore,
     agent: crate::embedded::EmbeddedAgent,
     hosts: crate::remote_runtime::RemoteHosts,
+    host_removal: Option<crate::remote_removal::Removal>,
 ) -> Router {
     router_with_state(HttpState {
         auth,
@@ -62,6 +64,7 @@ pub(crate) fn runtime_router(
         people_removal: Some(super::people_removal::PeopleRemoval::new(
             store, agent, hosts,
         )),
+        host_removal,
         #[cfg(feature = "secrets")]
         unlock: SecretsUnlock::default(),
     })
@@ -75,6 +78,9 @@ struct HttpState {
     invitation_issuer: Option<crate::remote_http::InvitationIssuer>,
     #[cfg(feature = "remote")]
     people_removal: Option<super::people_removal::PeopleRemoval>,
+    /// Executes the exact host removal claimed during the shared approval finish.
+    #[cfg(feature = "remote")]
+    host_removal: Option<crate::remote_removal::Removal>,
     /// Open QR unlock requests (#609).
     #[cfg(feature = "secrets")]
     unlock: SecretsUnlock,
@@ -89,6 +95,8 @@ impl HttpState {
             invitation_issuer: None,
             #[cfg(feature = "remote")]
             people_removal: None,
+            #[cfg(feature = "remote")]
+            host_removal: None,
             #[cfg(feature = "secrets")]
             unlock: SecretsUnlock::default(),
         }
@@ -191,6 +199,16 @@ struct UnlockApproval {
 #[serde(deny_unknown_fields)]
 struct Token {
     token: String,
+}
+
+/// The original key can wait for a change to its exact approval request.
+#[cfg(feature = "remote")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalPoll {
+    token: String,
+    #[serde(default)]
+    wait: bool,
 }
 
 /// Passkey proof for the shared ceremony started for one action request.
@@ -640,7 +658,8 @@ async fn execute(
                 .as_ref()
                 .ok_or(Error::RemoteUnavailable)?;
             let key = people_command_bearer(headers)?;
-            auth.action_approvals
+            let challenge = auth
+                .action_approvals
                 .start_from(
                     auth,
                     key,
@@ -655,23 +674,44 @@ async fn execute(
                     },
                     now,
                 )
-                .await?
+                .await?;
+            return Ok((StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response());
         }
         #[cfg(feature = "remote")]
         "people-command-result" => {
             let key = people_command_bearer(headers)?;
+            let b: ApprovalPoll = body(value)?;
+            if b.wait {
+                auth.action_approvals
+                    .wait_for_result(auth, key, &b.token, false, now)
+                    .await?
+            } else {
+                auth.action_approvals
+                    .result(auth, key, &b.token, now)
+                    .await?
+            }
+        }
+        #[cfg(feature = "remote")]
+        "action-approval-refuse" => {
             let b: Token = body(value)?;
             auth.action_approvals
-                .result(auth, key, &b.token, now)
-                .await?
+                .refuse(auth, cookie(headers)?, &b.token, now)
+                .await?;
+            json!({"state":"refused"})
         }
         #[cfg(feature = "remote")]
         "action-approval-result" => {
             let key = people_command_bearer(headers)?;
-            let b: Token = body(value)?;
-            auth.action_approvals
-                .result_scoped(auth, key, &b.token, true, now)
-                .await?
+            let b: ApprovalPoll = body(value)?;
+            if b.wait {
+                auth.action_approvals
+                    .wait_for_result(auth, key, &b.token, true, now)
+                    .await?
+            } else {
+                auth.action_approvals
+                    .result_scoped(auth, key, &b.token, true, now)
+                    .await?
+            }
         }
         #[cfg(feature = "remote")]
         "people-command-review" | "action-approval-review" => {
@@ -698,14 +738,14 @@ async fn execute(
                 .approval_finish(
                     auth,
                     removal,
+                    state.host_removal.as_ref(),
                     cookie(headers)?,
                     &b.token,
                     &b.ceremony,
                     b.proof,
                     now,
                 )
-                .await?;
-            json!({"ok":true})
+                .await?
         }
         #[cfg(feature = "remote")]
         "people-command-approve" => {

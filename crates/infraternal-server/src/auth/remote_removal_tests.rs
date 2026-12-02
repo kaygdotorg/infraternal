@@ -1294,79 +1294,47 @@ async fn removal_json(
     (status, value)
 }
 
-/// Repeating an offline browser removal returns its existing status and checked uninstall command (#483).
+/// The browser's live cookie cannot use any HTTP removal route as a writer.
 #[tokio::test]
-async fn repeated_pending_removal_returns_existing_browser_response() {
+async fn managed_delete_http_routes_return_typed_approval_without_writing() {
+    use axum::http::StatusCode;
     let f = fixture().await;
-    // The HTTP adapter uses wall time, so give the fixture session a live admin window.
-    let now = crate::runtime::unix_seconds().unwrap();
-    sqlx::query("UPDATE sessions SET unlocked=1,fresh=?,expires=? WHERE token_hash=?")
-        .bind(now)
-        .bind(now + 3600)
-        .bind(hash(&f.session))
-        .execute(&f.auth.pool)
-        .await
-        .unwrap();
     let host = owned_host(&f).await;
     let app = crate::remote_removal_http::router(f.auth.clone(), removal(&f));
-    let (status, first_review) = removal_json(
+    let (status, dry_run) = removal_json(
         &app,
         &f.session,
         "/remote/hosts/remove/start",
         json!({"host_id":host,"uninstall":true}),
     )
     .await;
-    assert_eq!(status, axum::http::StatusCode::OK);
-    let (status, first) = removal_json(
-        &app,
-        &f.session,
-        "/remote/hosts/remove/finish",
-        json!({"host_id":host,"review":str_field(&first_review, "review")}),
-    )
-    .await;
-    assert_eq!(status, axum::http::StatusCode::OK);
-    assert_eq!(first["state"], "pending");
+    assert_eq!(status, StatusCode::OK);
 
-    let (status, repeat_review) = removal_json(
-        &app,
-        &f.session,
-        "/remote/hosts/remove/start",
-        json!({"host_id":host,"uninstall":false}),
-    )
-    .await;
-    assert_eq!(status, axum::http::StatusCode::OK);
-    let (status, repeated) = removal_json(
-        &app,
-        &f.session,
-        "/remote/hosts/remove/finish",
-        json!({"host_id":host,"review":str_field(&repeat_review, "review")}),
-    )
-    .await;
+    for (route, input) in [
+        (
+            "/remote/hosts/remove/finish",
+            json!({"host_id":host,"review":dry_run["review"]}),
+        ),
+        ("/remote/revocations", json!({"host_id":host})),
+    ] {
+        let (status, event) = removal_json(&app, &f.session, route, input).await;
+        assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
+        assert_eq!(event["action_id"], "remote.host.remove");
+        assert_eq!(event["challenge"]["purpose"], "approve_action");
+    }
+    assert!(live(&f, host).await);
     assert_eq!(
-        status,
-        axum::http::StatusCode::OK,
-        "a repeat must not become 503"
-    );
-    assert_eq!(repeated["host_id"], first["host_id"]);
-    assert_eq!(repeated["state"], first["state"]);
-    assert_eq!(repeated["host_cleanup"], first["host_cleanup"]);
-    assert_eq!(repeated["message"], first["message"]);
-    assert_eq!(repeated["manual"], first["manual"]);
-
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM remote_host_removals WHERE host_id=?")
-        .bind(host.as_bytes().as_slice())
-        .fetch_one(&f.auth.pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        rows, 1,
-        "the repeat must preserve the first cleanup request"
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM remote_host_removals")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap(),
+        0,
     );
 }
 
-/// An expired admin window asks for a tap while the owner's browser session stays signed in (#498).
+/// The dry run uses a live session even after the admin window closes (D427).
 #[tokio::test]
-async fn expired_removal_window_requests_passkey_instead_of_sign_in() {
+async fn expired_admin_window_does_not_block_removal_dry_run() {
     let f = fixture().await;
     let host = owned_host(&f).await;
     sqlx::query("UPDATE sessions SET fresh=1")
@@ -1375,7 +1343,7 @@ async fn expired_removal_window_requests_passkey_instead_of_sign_in() {
         .unwrap();
     assert_eq!(
         removal_start_status(&f, host).await,
-        axum::http::StatusCode::PRECONDITION_REQUIRED
+        axum::http::StatusCode::OK
     );
     assert!(
         f.auth
@@ -1390,7 +1358,7 @@ async fn expired_removal_window_requests_passkey_instead_of_sign_in() {
         .unwrap();
     assert_eq!(
         removal_start_status(&f, host).await,
-        axum::http::StatusCode::PRECONDITION_REQUIRED,
+        axum::http::StatusCode::OK,
         "a Member can renew the passkey window to remove their own host"
     );
     sqlx::query("DELETE FROM sessions WHERE token_hash=?")
@@ -1678,5 +1646,128 @@ async fn removing_a_device_retires_it_at_once_with_nothing_to_uninstall() {
             .await
             .is_err(),
         "a review is single use"
+    );
+}
+
+/// Every managed delete adapter stops before a write until the exact shared approval.
+#[tokio::test]
+async fn managed_host_removal_routes_cannot_start_a_writer_without_approval() {
+    use crate::auth::people_removal::PeopleRemoval;
+    use infraternal_plugin_api::authority::Surface;
+
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    let host = owned_host(&f).await;
+    let service = removal(&f);
+    let host_id = host.to_string();
+    let key = random();
+    let key_hash = hash(&key);
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'fixture','[\"hosts:write\"]',?,?,?)")
+        .bind(&key_hash).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
+        .execute(&f.auth.pool).await.unwrap();
+    let audit_id: i64 = sqlx::query_scalar(
+        "INSERT INTO api_action_audit(key_id,person_id,action_id,target_id,state,occurred_at)
+         VALUES(?,?,'remote.host.remove',?,'pending',?) RETURNING id",
+    )
+    .bind(&key_hash)
+    .bind(&f.user)
+    .bind(&host_id)
+    .bind(NOW)
+    .fetch_one(&f.auth.pool)
+    .await
+    .unwrap();
+    let key = crate::api_actions::AuthorizedKey {
+        key_id: key_hash,
+        person_id: f.user.clone(),
+        device: "fixture".to_owned(),
+    };
+
+    let revoke = serde_json::to_value(
+        service
+            .request_browser_removal(&f.session, host, None, Surface::Web, None, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(revoke["action_id"], "remote.host.remove");
+    f.auth
+        .action_approvals
+        .refuse(&f.auth, &f.session, str_field(&revoke, "request_id"), NOW)
+        .await
+        .unwrap();
+
+    assert!(service.review_with_key(&f.user, host).await.unwrap()["dry_run"] == true);
+    let scoped = serde_json::to_value(
+        service
+            .request_key_removal(&key, host, audit_id, Surface::Mcp, None, NOW)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(scoped["challenge"]["purpose"], "approve_action");
+    f.auth
+        .action_approvals
+        .refuse(&f.auth, &f.session, str_field(&scoped, "request_id"), NOW)
+        .await
+        .unwrap();
+    let dry_run = service.start(&f.session, host, true, NOW).await.unwrap();
+    let reviewed = serde_json::to_value(
+        service
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&dry_run, "review")),
+                Surface::Web,
+                None,
+                NOW,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reviewed["code"], "approval_needed");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM remote_host_removals")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap(),
+        0,
+    );
+    let request = str_field(&reviewed, "request_id");
+    let start = f
+        .auth
+        .action_approvals
+        .approval_start(&f.auth, &f.session, request, NOW)
+        .await
+        .unwrap();
+    let proof = f.software.login(&start, ORIGIN, true);
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let people = PeopleRemoval::new(
+        crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
+        EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::default(),
+    );
+    let result = f
+        .auth
+        .action_approvals
+        .approval_finish(
+            &f.auth,
+            &people,
+            Some(&service),
+            &f.session,
+            request,
+            str_field(&start, "ceremony"),
+            proof,
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["host_id"], host_id);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM remote_host_removals")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap(),
+        1,
     );
 }

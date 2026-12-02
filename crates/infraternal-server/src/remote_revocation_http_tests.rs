@@ -67,6 +67,7 @@ async fn abandoned_revocation_write_cannot_leave_committed_authority_live() {
     );
 }
 
+/// Mount the actual removal adapter beside the cold enrollment router.
 async fn revocation_fixture() -> (Router, EnrollmentStore, SqlitePool, Uuid, String) {
     let (store, pool, host) = crate::enrollment::authority::tests::enrolled().await;
     let instant = now().unwrap();
@@ -94,8 +95,16 @@ async fn revocation_fixture() -> (Router, EnrollmentStore, SqlitePool, Uuid, Str
         endpoint: "127.0.0.1:7443".parse().unwrap(),
         server_name: "localhost".into(),
     };
+    let removal = crate::remote_removal::Removal::new(
+        auth.clone(),
+        pool.clone(),
+        store.clone(),
+        crate::remote_runtime::RemoteHosts::default(),
+        std::env::temp_dir(),
+    );
     (
-        router_with_store(auth, pool.clone(), store.clone(), source, endpoint),
+        router_with_store(auth.clone(), pool.clone(), store.clone(), source, endpoint)
+            .merge(crate::remote_removal_http::router(auth, removal)),
         store,
         pool,
         host,
@@ -104,7 +113,8 @@ async fn revocation_fixture() -> (Router, EnrollmentStore, SqlitePool, Uuid, Str
 }
 
 #[tokio::test]
-async fn cold_signer_does_not_block_owner_revocation_or_cancellation() {
+/// A locked CA does not prevent the owner from requesting a host removal.
+async fn cold_signer_allows_the_owner_to_ask_for_removal() {
     let (app, store, _pool, host, token) = revocation_fixture().await;
     let guard = crate::remote_guard::AuthorityGuard::admit(store.clone(), [1; 32])
         .await
@@ -136,7 +146,7 @@ async fn cold_signer_does_not_block_owner_revocation_or_cancellation() {
         )
         .await
         .status(),
-        StatusCode::UNPROCESSABLE_ENTITY
+        StatusCode::BAD_REQUEST
     );
     assert!(guard.permits());
     assert_eq!(
@@ -149,10 +159,9 @@ async fn cold_signer_does_not_block_owner_revocation_or_cancellation() {
         )
         .await
         .status(),
-        StatusCode::NO_CONTENT
+        StatusCode::PRECONDITION_REQUIRED
     );
-    assert!(!guard.permits(), "204 preceded cancellation publication");
-    assert!(store.admit(&[1; 32], now().unwrap()).await.is_err());
+    assert!(guard.permits(), "the approval request is not the write");
     assert_eq!(
         request(
             &app,
@@ -163,7 +172,7 @@ async fn cold_signer_does_not_block_owner_revocation_or_cancellation() {
         )
         .await
         .status(),
-        StatusCode::NO_CONTENT
+        StatusCode::PRECONDITION_REQUIRED
     );
 }
 
@@ -189,7 +198,7 @@ async fn revocation_rechecks_session_liveness_and_host_ownership() {
         )
         .await
         .status(),
-        StatusCode::FORBIDDEN
+        StatusCode::UNAUTHORIZED
     );
     sqlx::query("UPDATE sessions SET unlocked=1, expires=0")
         .execute(&pool)
@@ -205,7 +214,7 @@ async fn revocation_rechecks_session_liveness_and_host_ownership() {
         )
         .await
         .status(),
-        StatusCode::FORBIDDEN
+        StatusCode::UNAUTHORIZED
     );
     sqlx::query("UPDATE sessions SET expires=?")
         .bind(now().unwrap() + 3600)
@@ -226,7 +235,7 @@ async fn revocation_rechecks_session_liveness_and_host_ownership() {
         )
         .await
         .status(),
-        StatusCode::FORBIDDEN
+        StatusCode::UNAUTHORIZED
     );
     sqlx::query("UPDATE users SET removed_at=NULL WHERE id='owner'")
         .execute(&pool)
@@ -267,12 +276,13 @@ async fn revocation_rechecks_session_liveness_and_host_ownership() {
         )
         .await
         .status(),
-        StatusCode::FORBIDDEN
+        StatusCode::UNAUTHORIZED
     );
     assert!(guard.permits());
 }
 
 #[tokio::test]
+/// Ending the session while the request waits prevents it from asking for approval.
 async fn permission_revoked_while_waiting_for_sqlite_writer_refuses_tombstone() {
     let (app, store, pool, host, token) = revocation_fixture().await;
     let guard = crate::remote_guard::AuthorityGuard::admit(store.clone(), [1; 32])
@@ -297,7 +307,7 @@ async fn permission_revoked_while_waiting_for_sqlite_writer_refuses_tombstone() 
         .await
         .unwrap();
     transaction.commit().await.unwrap();
-    assert_eq!(blocked.await.unwrap(), StatusCode::FORBIDDEN);
+    assert_eq!(blocked.await.unwrap(), StatusCode::UNAUTHORIZED);
     assert!(guard.permits());
 }
 
@@ -359,8 +369,8 @@ async fn claude_review_anonymous_stalled_joins_cannot_block_owner_revocation() {
     stalled.abort_all();
     assert_eq!(
         status,
-        StatusCode::NO_CONTENT,
+        StatusCode::PRECONDITION_REQUIRED,
         "anonymous stalled join bodies exhausted owner revocation admission"
     );
-    assert!(!guard.permits());
+    assert!(guard.permits());
 }

@@ -352,7 +352,14 @@ impl WebSocketState {
     }
 
     /// Bind this socket to the generic host authority bridge without starting features.
-    pub(crate) fn plugin_socket(self: &Arc<Self>, user: &str, token: &str) -> SocketPlugins {
+    pub(crate) fn plugin_socket(
+        self: &Arc<Self>,
+        user: &str,
+        token: &str,
+        source: Option<std::net::IpAddr>,
+    ) -> SocketPlugins {
+        #[cfg(not(all(feature = "mesh", feature = "remote")))]
+        let _ = source;
         #[cfg(any(test, feature = "native-streams"))]
         let host: Arc<dyn SocketHost> =
             Arc::new_cyclic(|weak: &std::sync::Weak<PluginHost>| PluginHost {
@@ -360,6 +367,8 @@ impl WebSocketState {
                 state: Arc::clone(self),
                 user: user.to_owned(),
                 hash: crate::auth::hash(token),
+                #[cfg(all(feature = "mesh", feature = "remote"))]
+                source,
                 incarnation: crate::auth::session_incarnation(token),
                 token: token.to_owned(),
             });
@@ -368,6 +377,8 @@ impl WebSocketState {
             state: Arc::clone(self),
             user: user.to_owned(),
             hash: crate::auth::hash(token),
+            #[cfg(all(feature = "mesh", feature = "remote"))]
+            source,
             incarnation: crate::auth::session_incarnation(token),
             token: token.to_owned(),
         });
@@ -521,6 +532,7 @@ pub(crate) fn router(state: WebSocketState) -> Router {
 async fn upgrade(
     State(state): State<Arc<WebSocketState>>,
     headers: HeaderMap,
+    source: Option<axum::Extension<crate::runtime::ClientAddress>>,
     ws: WebSocketUpgrade,
 ) -> Response {
     // A new release on trial takes no terminal traffic until the trial commits (#211 S4).
@@ -567,7 +579,16 @@ async fn upgrade(
             let _permit = permit;
             // Held until `run_socket` has marked the connection row inactive, so the freed slot and row go together.
             let viewer = user_slot.viewer();
-            run_socket(socket, state, session.user_id, session_token, owner, viewer).await;
+            run_socket(
+                socket,
+                state,
+                session.user_id,
+                session_token,
+                owner,
+                viewer,
+                source.map(|axum::Extension(source)| source.0),
+            )
+            .await;
             drop(user_slot);
         })
 }
@@ -629,6 +650,7 @@ async fn run_socket(
     session_token: String,
     owner: bool,
     viewer: Arc<Viewer>,
+    client_source: Option<std::net::IpAddr>,
 ) {
     // One absolute budget covers server Hello, authority reads, client Hello and Resume.
     // Starting a fresh five seconds after a slow initial write would retain admission too long.
@@ -772,7 +794,7 @@ async fn run_socket(
     // bounded queue instead of being refused (plugin_calls.rs, #556).
     // Shutdown below aborts and joins every call before releasing socket state.
     let mut pending_plugin_calls = PluginCalls::new();
-    let mut plugins = state.plugin_socket(&user_id, &session_token);
+    let mut plugins = state.plugin_socket(&user_id, &session_token, client_source);
     plugins.set_peer_capabilities(peer_capabilities);
     let mut output_open = true;
     // Welcome certifies that the non-renewing proof lease and initial expiry
@@ -3914,6 +3936,8 @@ struct PluginHost {
     token: String,
     hash: String,
     incarnation: String,
+    #[cfg(all(feature = "mesh", feature = "remote"))]
+    source: Option<std::net::IpAddr>,
 }
 impl SocketHost for PluginHost {
     fn session_incarnation(&self) -> Option<&str> {
@@ -4009,6 +4033,32 @@ impl SocketHost for PluginHost {
     fn live(&self) -> Operation<'_, bool> {
         Box::pin(session_is_live(&self.state, &self.user, &self.token))
     }
+    #[cfg(all(feature = "mesh", feature = "remote"))]
+    fn request_mesh_member_deletion(
+        &self,
+        node: u64,
+    ) -> Operation<
+        '_,
+        Result<
+            infraternal_plugin_api::authority::ChallengeEvent<'static>,
+            infraternal_plugin_api::authority::Refusal,
+        >,
+    > {
+        Box::pin(async move {
+            use infraternal_plugin_api::authority::Refusal;
+            let mesh = self
+                .state
+                .plugins
+                .mesh_service()
+                .ok_or(Refusal::NotPermitted)?;
+            let now = unix_seconds().map_err(|_| Refusal::Unavailable)?;
+            self.state
+                .auth
+                .request_mesh_member_deletion(mesh, &self.token, node, self.source, now)
+                .await
+        })
+    }
+
     fn admit<'a>(
         &'a self,
         call: &'a infraternal_plugin_api::authority::ActionCall<'_>,

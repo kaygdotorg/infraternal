@@ -4,9 +4,12 @@ use super::*;
 
 /// A held SQLite writer cannot preserve expired authority for a destructive edit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn review_mesh_delete_refused_when_freshness_expires_during_writer_wait() {
-    refused_when_freshness_expires_during_writer_wait("mesh.node.delete", br#"{"node_id":1}"#)
-        .await;
+async fn review_mesh_tag_delete_refused_when_freshness_expires_during_writer_wait() {
+    refused_when_freshness_expires_during_writer_wait(
+        "mesh.tag.delete",
+        br#"{"name":"protected"}"#,
+    )
+    .await;
 }
 
 /// Neither can it for a new network access rule (#733).

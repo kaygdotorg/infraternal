@@ -84,7 +84,10 @@ impl WeakRuntime {
         self.0.upgrade().map(|inner| PluginRuntime { inner })
     }
 }
+/// Own the loaded server plugins and share their live worker services.
 struct Runtime {
+    #[cfg(all(feature = "mesh", feature = "remote"))]
+    mesh: Option<infraternal_plugin_mesh::api::MeshService>,
     entries: Vec<Arc<Entry>>,
     role: &'static str,
     store: Option<sqlx::SqlitePool>,
@@ -240,6 +243,8 @@ impl PluginRuntime {
             .collect();
         Self {
             inner: Arc::new(Runtime {
+                #[cfg(all(feature = "mesh", feature = "remote"))]
+                mesh: None,
                 entries,
                 role,
                 store: None,
@@ -248,6 +253,15 @@ impl PluginRuntime {
                 changed: watch::channel(()).0,
             }),
         }
+    }
+    /// Use the Mesh plugin's own service so deletion wakes its live watchers.
+    #[cfg(all(feature = "mesh", feature = "remote"))]
+    pub(crate) fn mesh_service(&self) -> Option<infraternal_plugin_mesh::api::MeshService> {
+        let enabled = self.inner.entries.iter().any(|entry| {
+            entry.plugin.descriptor().id == infraternal_plugin_mesh::descriptor::DESCRIPTOR.id
+                && entry.enabled.load(Ordering::Acquire)
+        });
+        self.inner.mesh.as_ref().filter(|_| enabled).cloned()
     }
     /// Restore durable switches before sharing a newly constructed runtime.
     ///
@@ -1443,7 +1457,7 @@ pub(crate) async fn compiled_with_hosts(
                 pool: pool.clone(),
                 hosts: hosts.clone(),
                 #[cfg(feature = "mesh")]
-                mesh: Some(mesh_service),
+                mesh: Some(mesh_service.clone()),
             }),
         )),
         // Append features so existing discovery positions remain stable.
@@ -1460,9 +1474,16 @@ pub(crate) async fn compiled_with_hosts(
             public_origin,
         )),
     ];
-    PluginRuntime::new(plugins, "server")
-        .with_store(pool.clone())
-        .await
+    let runtime = PluginRuntime::new(plugins, "server");
+    #[cfg(all(feature = "mesh", feature = "remote"))]
+    let runtime = {
+        let mut runtime = runtime;
+        Arc::get_mut(&mut runtime.inner)
+            .ok_or(PluginError::RoleUnavailable)?
+            .mesh = Some(mesh_service);
+        runtime
+    };
+    runtime.with_store(pool.clone()).await
 }
 
 #[cfg(test)]

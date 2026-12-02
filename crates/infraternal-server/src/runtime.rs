@@ -973,6 +973,7 @@ async fn build_router_core(
         enrollment_store.clone(),
         local_node,
         hosts.clone(),
+        Some(removal.clone()),
     );
     #[cfg(not(feature = "remote"))]
     let auth_api = auth::router(auth.clone());
@@ -1541,6 +1542,12 @@ fn browser_admission_token<'a>(
         "/auth/device-inspect"
         | "/auth/device-approve-start"
         | "/auth/device-approve-finish"
+        | "/auth/action-approval-review"
+        | "/auth/action-approve-start"
+        | "/auth/action-approve-finish"
+        | "/auth/action-approval-refuse"
+        | "/auth/people-command-review"
+        | "/auth/people-command-approve"
         | "/auth/secrets-unlock-approve-start"
         | "/auth/secrets-unlock-approve-finish" => BrowserSessionLane::Approval,
         "/auth/status"

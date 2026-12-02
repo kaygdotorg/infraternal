@@ -1,10 +1,12 @@
-//! Reproduce destructive Mesh deletion through an unlocked browser session without a fresh passkey tap [D28].
+//! A Mesh member requires its own passkey tap, even inside the admin window (D427).
 use super::*;
 
+/// The browser socket cannot delete a member until its exact passkey proof arrives.
+#[cfg(feature = "remote")]
 #[tokio::test]
 async fn review_mesh_delete_requires_fresh_passkey_tap() {
     let _guard = SERIAL.lock().await;
-    let (f, address, server) = socket_fixture().await;
+    let (mut f, address, server) = socket_fixture().await;
     sqlx::query("UPDATE sessions SET fresh=0")
         .execute(&f.auth.pool)
         .await
@@ -61,10 +63,11 @@ async fn review_mesh_delete_requires_fresh_passkey_tap() {
         .fetch_one(&f.auth.pool)
         .await
         .unwrap();
-    println!(
-        "fresh_session=denied; mesh.node.delete ok={ok}, result={}; remaining_nodes={remaining}",
-        String::from_utf8_lossy(json)
-    );
+    let asked: Value = serde_json::from_slice(json).unwrap();
+    assert!(!ok);
+    assert_eq!(asked["code"], "approval_needed");
+    assert_eq!(asked["challenge"]["purpose"], "approve_action");
+    let request = str_field(&asked, "request_id");
     let revision: i64 = sqlx::query_scalar("SELECT revision FROM mesh_state")
         .fetch_one(&f.auth.pool)
         .await
@@ -73,7 +76,7 @@ async fn review_mesh_delete_requires_fresh_passkey_tap() {
         .fetch_one(&f.auth.pool)
         .await
         .unwrap();
-    assert_eq!((revision, audits), (0, 0));
+    assert_eq!((revision, audits), (0, 1));
     for (action, input) in [
         ("mesh.tag.delete", json!({"name":"prod"})),
         ("mesh.tag.member.remove", json!({"tag":"prod","node_id":1})),
@@ -111,7 +114,7 @@ async fn review_mesh_delete_requires_fresh_passkey_tap() {
         };
         assert_eq!(json, br#"{"error":"confirm with your passkey again"}"#);
     }
-    // A refusal leaves the shared socket usable; a new passkey timestamp permits the edit.
+    // A new admin-window timestamp still cannot delete the member.
     sqlx::query("UPDATE sessions SET fresh=unixepoch()")
         .execute(&f.auth.pool)
         .await
@@ -127,14 +130,42 @@ async fn review_mesh_delete_requires_fresh_passkey_tap() {
     )
     .await;
     let wire = read_client_frame(&mut socket).await;
-    assert!(matches!(
-        decode_muxed_frame(&wire).unwrap().frame,
-        Frame::Result {
-            call_id: 83,
-            ok: true,
-            ..
-        }
-    ));
+    let Frame::Result {
+        call_id: 83,
+        ok: false,
+        json,
+    } = decode_muxed_frame(&wire).unwrap().frame
+    else {
+        panic!("expected the exact-action challenge");
+    };
+    let fresh: Value = serde_json::from_slice(json).unwrap();
+    assert_eq!(fresh["code"], "approval_needed");
+    let start = f
+        .auth
+        .action_approvals
+        .approval_start(&f.auth, &f.session, request, now)
+        .await
+        .unwrap();
+    let proof = f.software.login(&start, ORIGIN, true);
+    let people = crate::auth::people_removal::PeopleRemoval::new(
+        crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
+        EmbeddedAgent::unavailable(),
+        crate::remote_runtime::RemoteHosts::default(),
+    );
+    f.auth
+        .action_approvals
+        .approval_finish(
+            &f.auth,
+            &people,
+            None,
+            &f.session,
+            request,
+            str_field(&start, "ceremony"),
+            proof,
+            now,
+        )
+        .await
+        .unwrap();
     let after: i64 = sqlx::query_scalar("SELECT count(*) FROM mesh_nodes")
         .fetch_one(&f.auth.pool)
         .await

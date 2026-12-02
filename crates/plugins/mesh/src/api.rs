@@ -142,7 +142,7 @@ pub enum MeshRequest {
     /// Change a stable node's readable hostname.
     RenameNode(NodeRename),
     /// Remove a node and grants that reference it.
-    DeleteNode(NodeIdInput),
+    DeleteNode,
     /// Create an empty tag.
     CreateTag(NamedInput),
     /// Rename a tag and its endpoint and role-scope references atomically.
@@ -225,6 +225,93 @@ pub struct RenameInput {
 pub struct NodeIdInput {
     /// Stable mesh node identity.
     pub node_id: u64,
+}
+
+/// Rechecks the exact tap in the transaction that removes a Mesh member.
+pub trait MeshDeletionApproval: Send + Sync {
+    /// Return the immutable target and account named by the approval.
+    fn target(&self) -> (&str, &MeshDeletionTarget);
+    /// Recheck live authority and write the approval receipt under the writer lock.
+    fn authorize<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'static, Sqlite>,
+        now: i64,
+    ) -> infraternal_plugin_api::Operation<'a, Result<(), MeshApiError>>;
+}
+
+/// Resolved deletion target. The fingerprint prevents ID reuse from changing the target.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct MeshDeletionTarget {
+    /// Mesh registry ID.
+    pub node: u64,
+    /// Reviewed member label.
+    pub name: String,
+    /// Number of rules that this removal will delete.
+    pub dependent_grants: i64,
+    /// The member's public identity at review time.
+    pub public_key: Vec<u8>,
+}
+
+/// The node-management grant applied to this exact member.
+pub struct ManageMeshMember(pub u64);
+
+impl infraternal_plugin_api::authority::Grant for ManageMeshMember {
+    /// Read current Mesh management roles and the member's tag scopes.
+    fn held<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'static, Sqlite>,
+        person: &'a str,
+    ) -> infraternal_plugin_api::Operation<
+        'a,
+        Result<bool, infraternal_plugin_api::authority::Refusal>,
+    > {
+        use infraternal_plugin_api::authority::Refusal;
+        Box::pin(async move {
+            match mesh_deletion_target(tx, person, self.0).await {
+                Ok(_) => Ok(true),
+                Err(MeshApiError::Denied | MeshApiError::NotFound | MeshApiError::InvalidInput) => {
+                    Ok(false)
+                }
+                Err(_) => Err(Refusal::Unavailable),
+            }
+        })
+    }
+}
+
+/// Read the exact member label and check the tag scopes under the caller's transaction.
+async fn mesh_deletion_target(
+    tx: &mut Transaction<'static, Sqlite>,
+    actor: &str,
+    node: u64,
+) -> Result<(i64, MeshDeletionTarget, Vec<String>), MeshApiError> {
+    let id = node_id(node)?;
+    let scopes = endpoint_scopes(tx, &Endpoint::Node(NodeId(node))).await?;
+    authorize(tx, actor, MANAGE_NODES, &require_each_scope(&scopes)).await?;
+    let row: Option<(String, bool, Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT name,COALESCE(dataplane_host='server',0),public_key,
+            (SELECT count(*) FROM mesh_grants
+             WHERE (from_kind='node' AND from_value=CAST(mesh_nodes.id AS TEXT))
+                OR (to_kind='node' AND to_value=CAST(mesh_nodes.id AS TEXT)))
+         FROM mesh_nodes WHERE id=?",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_sql_error)?;
+    let (name, server, public_key, dependent_grants) = row.ok_or(MeshApiError::NotFound)?;
+    if server {
+        return Err(MeshApiError::Denied);
+    }
+    Ok((
+        id,
+        MeshDeletionTarget {
+            node,
+            name,
+            public_key,
+            dependent_grants,
+        },
+        scopes,
+    ))
 }
 
 /// Tag membership edit input.
@@ -408,7 +495,11 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<MeshRequest, MeshApiEr
         "mesh.node.enroll" => MeshRequest::EnrollNode(parse(input)?),
         "mesh.node.observe" => MeshRequest::ObserveNode(parse(input)?),
         "mesh.node.rename" => MeshRequest::RenameNode(parse(input)?),
-        "mesh.node.delete" => MeshRequest::DeleteNode(parse(input)?),
+        "mesh.node.delete" => {
+            let input: NodeIdInput = parse(input)?;
+            node_id(input.node_id)?;
+            MeshRequest::DeleteNode
+        }
         "mesh.tag.create" => MeshRequest::CreateTag(parse(input)?),
         "mesh.tag.rename" => MeshRequest::RenameTag(parse(input)?),
         "mesh.tag.delete" => MeshRequest::DeleteTag(parse(input)?),
@@ -459,9 +550,7 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<MeshRequest, MeshApiEr
             node_id(input.node_id)?;
             validate_host(&input.name)?;
         }
-        MeshRequest::DeleteNode(input) => {
-            node_id(input.node_id)?;
-        }
+        MeshRequest::DeleteNode => {}
         MeshRequest::CreateTag(input)
         | MeshRequest::DeleteTag(input)
         | MeshRequest::DeleteGrant(input) => {
@@ -1024,10 +1113,9 @@ impl MeshService {
                 let revision = self.rename_node(actor, request, now).await?;
                 Ok(json!({"revision": revision}))
             }
-            MeshRequest::DeleteNode(request) => {
-                let revision = self.delete_node(actor, request, now).await?;
-                Ok(json!({"revision": revision}))
-            }
+            MeshRequest::DeleteNode => Err(MeshApiError::Challenge(
+                infraternal_plugin_api::authority::Challenge::APPROVE_ACTION,
+            )),
             MeshRequest::CreateTag(request) => {
                 let revision = self.create_tag(actor, request, now).await?;
                 Ok(json!({"revision": revision}))
@@ -1341,32 +1429,40 @@ impl MeshService {
         .await
     }
 
-    async fn delete_node(
+    /// Resolve the name for the exact Mesh deletion review after admission.
+    ///
+    /// # Errors
+    /// Returns the current role refusal, missing member or storage failure.
+    pub async fn preview_member_deletion(
         &self,
         actor: &str,
-        request: NodeIdInput,
+        node: u64,
+    ) -> Result<MeshDeletionTarget, MeshApiError> {
+        let mut tx = self.pool.begin().await.map_err(map_sql_error)?;
+        let (_, target, _) = mesh_deletion_target(&mut tx, actor, node).await?;
+        tx.commit().await.map_err(map_sql_error)?;
+        Ok(target)
+    }
+
+    /// Commit one claimed deletion.
+    ///
+    /// # Errors
+    /// Refuses expired authority, a changed member, and storage failures.
+    pub async fn delete_approved_member(
+        &self,
+        proof: &dyn MeshDeletionApproval,
         now: i64,
     ) -> Result<u64, MeshApiError> {
-        let id = node_id(request.node_id)?;
+        let (actor, reviewed) = proof.target();
         let mut tx = self.begin_change().await?;
-        let scopes = endpoint_scopes(&mut tx, &Endpoint::Node(NodeId(request.node_id))).await?;
-        let scope_requirements = require_each_scope(&scopes);
-        authorize(&mut tx, actor, MANAGE_NODES, &scope_requirements).await?;
-        let server: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM mesh_nodes WHERE id=? AND dataplane_host='server')",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|error| map_sql_error(error))?;
-        if server {
-            return Err(MeshApiError::Denied);
+        let (id, current, scopes) = mesh_deletion_target(&mut tx, actor, reviewed.node).await?;
+        if &current != reviewed {
+            return Err(MeshApiError::Conflict);
         }
+        proof.authorize(&mut tx, now).await?;
         // Member removal and its reconnect refusal are one writer transaction.
         // Public unbound inventory has no host capability to retire.
         sqlx::query("INSERT INTO mesh_dataplane_removed(host) SELECT dataplane_host FROM mesh_nodes WHERE id=? AND dataplane_host IS NOT NULL ON CONFLICT(host) DO NOTHING").bind(id).execute(&mut *tx).await.map_err(|error| map_sql_error(error))?;
-        let grants: i64 = sqlx::query_scalar("SELECT count(*) FROM mesh_grants WHERE (from_kind='node' AND from_value=?) OR (to_kind='node' AND to_value=?)")
-            .bind(id.to_string()).bind(id.to_string()).fetch_one(&mut *tx).await.map_err(|error| map_sql_error(error))?;
         sqlx::query("DELETE FROM mesh_grants WHERE (from_kind='node' AND from_value=?) OR (to_kind='node' AND to_value=?)")
             .bind(id.to_string()).bind(id.to_string()).execute(&mut *tx).await.map_err(|error| map_sql_error(error))?;
         let changed = sqlx::query("DELETE FROM mesh_nodes WHERE id=?")
@@ -1385,7 +1481,7 @@ impl MeshService {
                 "mesh.node.delete",
                 &id.to_string(),
                 now,
-                json!({"node_id":id,"dependent_grants":grants}),
+                json!({"node_id":id,"dependent_grants":reviewed.dependent_grants}),
                 Some(scopes.into_iter().collect()),
             )
             .await?;

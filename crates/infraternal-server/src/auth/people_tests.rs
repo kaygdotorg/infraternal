@@ -439,7 +439,7 @@ async fn people_cli_requires_a_request_bound_browser_tap() {
         people_removal::PeopleRemoval,
     };
     let _guard = SERIAL.lock().await;
-    let f = fixture().await;
+    let mut f = fixture().await;
     let key = random();
     sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'test-cli','[\"people:write\"]',?,?,?)")
         .bind(hash(&key)).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
@@ -463,7 +463,7 @@ async fn people_cli_requires_a_request_bound_browser_tap() {
         )
         .await
         .unwrap();
-    let secret = str_field(&request, "request");
+    let secret = str_field(&request, "request_id");
     assert_eq!(
         commands.result(&f.auth, &key, secret, NOW).await.unwrap()["state"],
         "pending"
@@ -521,7 +521,7 @@ async fn people_cli_requires_a_request_bound_browser_tap() {
         )
         .await
         .unwrap();
-    let request = str_field(&second, "request");
+    let request = str_field(&second, "request_id");
     let ceremony = commands
         .approval_start(&f.auth, &f.session, request, NOW)
         .await
@@ -531,6 +531,7 @@ async fn people_cli_requires_a_request_bound_browser_tap() {
         .approval_finish(
             &f.auth,
             &service,
+            None,
             &f.session,
             request,
             str_field(&ceremony, "ceremony"),
@@ -614,7 +615,7 @@ async fn review_people_audit_records_only_safe_facts() {
         )
         .await
         .unwrap();
-    let request_secret = str_field(&request, "request");
+    let request_secret = str_field(&request, "request_id");
     let review = commands
         .review(&f.auth, &f.session, request_secret, NOW)
         .await
@@ -1449,6 +1450,7 @@ async fn people_cli_browser_approval_reports_taken_name() {
         crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
         EmbeddedAgent::from_test_socket(socket),
         crate::remote_runtime::RemoteHosts::from_source(None),
+        None,
     );
     let key = random();
     sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'test-cli','[\"people:write\"]',?,?,?)")
@@ -1484,10 +1486,10 @@ async fn people_cli_browser_approval_reports_taken_name() {
     )
     .await
     .unwrap();
-    assert_eq!(started.status(), 200);
+    assert_eq!(started.status(), 428);
     let started: Value =
         serde_json::from_slice(&started.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let token = str_field(&started, "request");
+    let token = str_field(&started, "request_id");
 
     bind_tap(
         &f.auth,
@@ -1638,7 +1640,7 @@ async fn scoped_root_approval_is_bound_to_the_target_and_single_use() {
     use infraternal_plugin_ssh::model::{InstallMode, Target, TargetAddress};
 
     let _guard = SERIAL.lock().await;
-    let f = fixture().await;
+    let mut f = fixture().await;
     let key_hash = hash(&random());
     sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'fixture','[\"hosts:write\"]',?,?,?)")
         .bind(&key_hash).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
@@ -1701,6 +1703,7 @@ async fn scoped_root_approval_is_bound_to_the_target_and_single_use() {
         .approval_finish(
             &f.auth,
             &removal,
+            None,
             &f.session,
             code,
             str_field(&ceremony, "ceremony"),
@@ -1750,5 +1753,89 @@ async fn scoped_root_approval_is_bound_to_the_target_and_single_use() {
             )
             .await,
         Err(Error::Conflict)
+    ));
+}
+
+/// A waiter gets a terminal refusal immediately. Restart and demotion cannot leak a receipt.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn people_refusal_wakes_waiter_and_receipt_rechecks_admin_role() {
+    use crate::auth::people_command::{PeopleCommands, Request};
+
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let key = random();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at)
+                 VALUES(?,?,'fixture','[\"people:write\"]',?,?,?)")
+        .bind(hash(&key)).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
+        .execute(&f.auth.pool).await.unwrap();
+    let store = &f.auth.action_approvals;
+    let started = store
+        .start(
+            &f.auth,
+            &key,
+            Request::Invite {
+                username: "ravi".to_owned(),
+                role: Role::Member,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let request = str_field(&started, "request_id");
+    let reply = async {
+        store
+            .wait_for_result(&f.auth, &key, request, false, NOW)
+            .await
+            .unwrap()
+    };
+    let refuse = store.refuse(&f.auth, &f.session, request, NOW);
+    let (reply, refused) = tokio::join!(reply, refuse);
+    refused.unwrap();
+    assert_eq!(reply["state"], "refused");
+    assert_eq!(
+        reply,
+        PeopleCommands::default()
+            .result(&f.auth, &key, request, NOW)
+            .await
+            .unwrap()
+    );
+
+    let started = store
+        .start(
+            &f.auth,
+            &key,
+            Request::Invite {
+                username: "asha".to_owned(),
+                role: Role::Member,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let request = str_field(&started, "request_id");
+    let expired_at = started["expires"].as_i64().unwrap();
+    let first = store
+        .result(&f.auth, &key, request, expired_at)
+        .await
+        .unwrap();
+    assert_eq!(first["state"], "expired");
+    assert_eq!(
+        first,
+        PeopleCommands::default()
+            .result(&f.auth, &key, request, expired_at)
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE users SET owner=0,admin=0 WHERE id=?")
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        PeopleCommands::default()
+            .result(&f.auth, &key, request, expired_at)
+            .await,
+        Err(Error::Denied)
     ));
 }

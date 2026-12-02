@@ -66,11 +66,13 @@ pub const REMOVE: ActionDef = ActionDef {
     instructions: &[
         "Select the host using its ID from the server inventory.",
         "Run it with dry_run first to see what will be removed, then again to remove it.",
-        "A key with hosts:write removes the host without a further passkey tap; every call is audited.",
+        "Approve this exact removal with a passkey after the dry run.",
         "By default the infraternal agent, its service, and its data are removed from the host.",
         "If the host cannot be reached, its server access is still revoked and remaining cleanup is reported.",
     ],
-    input: SchemaRef("remote.host.remove"),
+    input: SchemaRef(
+        r#"{"type":"object","properties":{"host_id":{"type":"string","format":"uuid"},"dry_run":{"type":"boolean"},"review_token":{"type":"string"}},"required":["host_id","dry_run"],"additionalProperties":false}"#,
+    ),
     output: SchemaRef("remote.host.removed"),
     target: Target::Node,
     effect: Effect::Destructive,
@@ -78,7 +80,7 @@ pub const REMOVE: ActionDef = ActionDef {
     dry_run: DryRun::Required,
     opens: None,
     api_scope: Some("hosts:write"),
-    fresh_passkey: false,
+    fresh_passkey: true,
 };
 /// Forget an owner's revoked host with pending cleanup, keeping its audit record (D369, #591).
 /// Like removal, hosts:write calls require a dry run and no additional passkey tap.
@@ -92,6 +94,7 @@ pub const FORGET: ActionDef = ActionDef {
     ],
     input: SchemaRef("remote.host.forget"),
     output: SchemaRef("remote.host.forgotten"),
+    fresh_passkey: false,
     ..REMOVE
 };
 /// Internal node handoff; only an authenticated server can request its exact installation.

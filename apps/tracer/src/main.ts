@@ -203,14 +203,17 @@ async function start(): Promise<void> {
     }
     return;
   }
-  if (location.hash.startsWith("#people-request=")) {
+  const actionLink = /^#(?:action-approval|people-request)=([A-Za-z0-9_-]{43})$/.exec(location.hash);
+  if (actionLink?.[1]) {
+    const request = actionLink[1];
+    history.replaceState(history.state, "", location.pathname + location.search);
     try {
-      const { mountPeopleCommand } = await onDemand(() => import("./people-command.on-demand"));
+      const { mountActionApproval } = await onDemand(() => import("./people-command.on-demand"));
       await fontsReady;
       installTooltips();
       authLight();
       scheduleBackdrop();
-      await mountPeopleCommand(app, location.hash.slice(16));
+      await mountActionApproval(app, request);
     } catch (error: unknown) {
       renderAuthFailure(error);
     }

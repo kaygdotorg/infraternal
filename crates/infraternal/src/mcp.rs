@@ -7,11 +7,11 @@
 //! other is a client that opens with `initialize`. Each tool is one registry entry, so its name, input
 //! schema and instructions are the ones every other surface uses, and calling it sends that action
 //! to a signed-in server with this machine's saved API key (D27, D371). Authority is the server's:
-//! the same check, the same audit entry (surface `mcp`), no passkey tap inside the key's approved
-//! scopes (D333). This process holds no authority of its own.
+//! the same check and audit (surface `mcp`). Ordinary scoped actions run with the key (D333).
+//! Exact-tap actions return the shared approval challenge (D427).
 //!
 //! The tools are the governed actions: the server's update actions and the publish node
-//! assignment, plus People approval requests and their result reads. A roll back is marked
+//! assignment, plus People and host approval requests and result reads. A roll back is marked
 //! destructive for the AI tool, because it discards what was written since the database copy.
 //!
 //! Messages are handled one at a time, in order, and a line is bounded to [`MAX_MESSAGE`]. The key
@@ -45,6 +45,8 @@ fn actions() -> Vec<ActionDef> {
     actions.extend(infraternal_plugin_mesh::descriptor::PUBLISH_ACTIONS);
     actions.extend(infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS.map(|(_, action)| action));
     actions.push(infraternal_plugin_api::PEOPLE_APPROVAL_RESULT);
+    actions.push(infraternal_plugin_remote::REMOVE);
+    actions.push(infraternal_plugin_api::HOST_APPROVAL_RESULT);
     actions
 }
 

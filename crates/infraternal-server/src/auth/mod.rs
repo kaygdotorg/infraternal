@@ -28,8 +28,12 @@ mod people_ca;
 /// Passkey approval and receipt delivery for CLI People requests.
 #[cfg(feature = "remote")]
 mod people_command;
+#[cfg(feature = "remote")]
+pub(crate) use people_command::{
+    ApprovalDelivery, ApprovedHostRemoval, HostRemoveActor, HostRemoveIntent,
+};
 #[cfg(all(feature = "remote", feature = "ssh"))]
-pub(crate) use people_command::{ApprovalDelivery, RootClaim, RootDecision};
+pub(crate) use people_command::{RootClaim, RootDecision};
 /// Account retirement and durable host login cleanup.
 #[cfg(feature = "remote")]
 mod people_removal;
@@ -294,6 +298,31 @@ pub struct Auth {
 // any invalid/expired capability returns Denied; database failures return Storage.
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
+    /// Record the immutable host removal after the event route authorizes the requester.
+    #[cfg(feature = "remote")]
+    pub(crate) async fn request_managed_host_removal(
+        &self,
+        identity: String,
+        person: String,
+        device: String,
+        intent: HostRemoveIntent,
+        surface: infraternal_plugin_api::authority::Surface,
+        address: Option<std::net::IpAddr>,
+        now: i64,
+    ) -> Result<ApprovalDelivery> {
+        self.action_approvals
+            .issue_host_remove(
+                self,
+                identity,
+                person,
+                device,
+                intent,
+                people_command::ApprovalSource { address, surface },
+                now,
+            )
+            .await
+    }
+
     /// Subscribe only to the exact pending action. Notification never grants authority.
     #[cfg(all(feature = "remote", feature = "ssh"))]
     pub(crate) fn action_approval_events(&self, request: &str) -> AccountSubscription {

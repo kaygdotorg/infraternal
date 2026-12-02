@@ -140,6 +140,8 @@ async fn the_tools_are_the_governed_registry_entries() {
             "people_cancel_request",
             "people_remove_request",
             "people_approval_result",
+            "remote_host_remove",
+            "remote_host_approval_result",
         ]
     );
     for tool in tools {
@@ -190,7 +192,7 @@ async fn calls_reach_the_action_and_refusals_are_tool_errors() {
             "tools/call",
             &json!({"name":"release_update_settings","arguments":[1]}),
         )
-        + &request(4, "tools/call", &json!({"name":"remote_host_remove"}))
+        + &request(4, "tools/call", &json!({"name":"remote_host_uninstall"}))
         + &request(5, "resources/list", &json!({}));
     let replies = exchange(&done, &lines).await;
     assert_eq!(replies[0]["result"]["isError"], false);

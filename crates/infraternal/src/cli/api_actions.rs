@@ -325,7 +325,7 @@ async fn approve_people_command(
             "The server returned an invalid People request.",
         )
     };
-    let request = start["request"]
+    let request = start["request_id"]
         .as_str()
         .filter(|text| {
             text.len() == 43
@@ -342,7 +342,7 @@ async fn approve_people_command(
             server,
             api_key,
             "/auth/people-command-result",
-            &json!({"token":request.as_str()}),
+            &json!({"token":request.as_str(),"wait":true}),
         )
         .await?;
         match reply["state"].as_str() {
@@ -380,12 +380,11 @@ async fn approve_people_command(
                 "Passkey approval timed out. Run the command again.",
             ));
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }
 
 /// Show a link, short code and terminal QR using the saved server origin.
-fn print_action_approval(server: &Url, fragment: &str, reply: &Value) -> Option<()> {
+pub(crate) fn print_action_approval(server: &Url, fragment: &str, reply: &Value) -> Option<()> {
     let request = reply["request_id"]
         .as_str()
         .or_else(|| reply["request"].as_str())?;
@@ -496,13 +495,54 @@ async fn review_host_change(
             review,
         ));
     }
-    post_action(
+    let result = post_action(
         server,
         api_key,
         action_id,
         &confirmed_removal(input, token.as_str()),
     )
-    .await
+    .await?;
+    if result["code"] != "approval_needed" {
+        return Ok(result);
+    }
+    if result["action_id"] != action_id {
+        return Err(ActionFailure::new(
+            Exit::Failed,
+            "The server asked for approval of a different action.",
+        ));
+    }
+    print_action_approval(server, "action-approval", &result).ok_or_else(|| {
+        ActionFailure::new(
+            Exit::Failed,
+            "The server returned an invalid approval link.",
+        )
+    })?;
+    let request = result["request_id"].as_str().ok_or_else(|| {
+        ActionFailure::new(
+            Exit::Failed,
+            "The server returned an invalid approval request.",
+        )
+    })?;
+    let end = tokio::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        let receipt = post_json(
+            server,
+            api_key,
+            "/auth/action-approval-result",
+            &json!({"token":request,"wait":true}),
+        )
+        .await?;
+        match receipt["state"].as_str() {
+            Some("done") => return Ok(receipt.get("value").cloned().unwrap_or(receipt)),
+            Some("pending") if tokio::time::Instant::now() < end => {}
+            _ => {
+                return Err(ActionFailure::new(
+                    Exit::NotAllowed,
+                    "Host removal approval ended.",
+                ));
+            }
+        }
+    }
 }
 
 /// Take the review token out of a dry run's result so that it is never printed.
@@ -833,6 +873,13 @@ async fn post_json_inner(
             bad_request_failure(&bytes)
         });
     }
+    if status == StatusCode::PRECONDITION_REQUIRED
+        && let Ok(event) = serde_json::from_slice::<Value>(&bytes)
+        && event["type"] == "challenge"
+        && event["code"] == "approval_needed"
+    {
+        return Ok(event);
+    }
     if !status.is_success() {
         return Err(action_status_failure(path, status));
     }
@@ -1001,6 +1048,8 @@ impl Remote {
             "/auth/people-command-start".to_owned()
         } else if action_id == infraternal_plugin_api::PEOPLE_APPROVAL_RESULT.id {
             "/auth/people-command-result".to_owned()
+        } else if action_id == infraternal_plugin_api::HOST_APPROVAL_RESULT.id {
+            "/auth/action-approval-result".to_owned()
         } else {
             format!("/v1/actions/{action_id}")
         };
@@ -1021,6 +1070,13 @@ impl Remote {
         match (status.is_success(), value) {
             (true, Some(value)) => Ok(value),
             (true, None) => Err(RemoteFailure::Unreadable),
+            (false, Some(event))
+                if status == StatusCode::PRECONDITION_REQUIRED
+                    && event["type"] == "challenge"
+                    && event["code"] == "approval_needed" =>
+            {
+                Ok(event)
+            }
             (false, value) => Err(RemoteFailure::Refused(
                 status,
                 value.and_then(|value| value["error"].as_str().map(str::to_owned)),

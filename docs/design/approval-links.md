@@ -211,11 +211,9 @@ separate window action on this head. Its tap policy is an owner question.
 
 ## Owner questions
 
-- **Host removal and forget.** D339 puts host removal in the browser
-  window. Today a scoped key can remove a machine and, by default, uninstall
-  the infraternal agent and erase its data. Forget cancels pending cleanup.
-  Keep the current tap policy for D425. Recommend a separate future
-  decision for the wipe option, with the named dry run kept either way.
+- **Forget.** D427 covers managed host deletion, including its cleanup
+  option, and Mesh member deletion. Forget stops pending cleanup for a
+  host that has already lost access. Keep its D369 rule.
 - **Person removal.** It already asks for an exact tap in both People
   paths. Keep that check and include loss of sessions and personal
   machines on the review. Confirm whether destructive admin actions
@@ -241,8 +239,8 @@ separate window action on this head. Its tap policy is an owner question.
   confirmed that non-secret receipts survive until request expiry plus
   a retry window. Recommend 10 minutes for that window, matching the
   root-install request lifetime. Keep specialized secret delivery.
-  Confirm the retry window length and whether the approver may explicitly
-  refuse from the page.
+  The shared page can record an immediate refusal beside Approve
+  under the provisional decision. Confirm the retry window length.
 
 ## D427 event route and conformance
 
@@ -328,3 +326,27 @@ D427 still needs a concrete inventory of standalone wipe operations.
 D410 calls release rollback an ordinary admin action. Keep its existing
 data-loss review and ask whether the owner intends D427 to include it.
 Enroll-mode promotion stays a separate owner question under D339.
+
+### Host deletion cut-over inventory
+
+| Entry point | Current writer | D427 handling |
+| --- | --- | --- |
+| Browser `/remote/hosts/remove/start` and `/remote/hosts/remove/finish` | `Removal::publish` after a browser dry run and admin window | Keep the dry run. Route its confirmed intent to the exact-action request. |
+| Browser `/remote/revocations` | `EnrollmentStore::revoke_for_session` and its revocation intent | Use the same request with its current revoke-only effect. This route can otherwise revoke with a live cookie alone. |
+| Bearer HTTP `/v1/actions/remote.host.remove`, including `hosts remove` | `Removal::remove_with_key` calls `Removal::publish` after the D28 review | Keep the D28 preview. The confirmed ID and effect enter the same exact-action request as the browser. |
+| MCP and remote native host management | No independent product writer on the pinned base | Present the typed challenge from the event route. Poll or subscribe with the same actor. |
+| Mesh `mesh.node.delete` over the browser control socket | `MeshService::delete_node` previously removed the member, its rules and reconnect authority after the admin window check | The event route asks for the exact approval. The writer checks the current member identity, label, rule count and live Mesh grant inside its transaction. This action has no scoped key entry on the audit base. |
+| Private server control socket | No managed-host delete command found. D400 names update and recovery exceptions. | A future remotely managed host delete uses the same request. |
+| Local `uninstall` and This Mac | Local artifact cleanup plus signed `/remote/local-retirement` via `EnrollmentStore::retire_from_installation` | Provisional owner question. Keep no-tap local cleanup available during outage. A reachable server audits retirement of only the signing installation. |
+| Failed join rollback | The signed retirement writer with the bounded `unfinished` flag | Keep its existing narrow attempt checks. It cannot serve as a managed delete. |
+| Enrolled infraternal agent `remote.host.uninstall` | Executes a server-owned cleanup intent for the exact installation | The authorized outbox delivers the request. It cannot authorize server-side deletion. |
+| Forget after denial, durable cleanup receipts, and account retirement | Existing cleanup and account writers | Forget ends delivery for an already denied host. Receipts publish a previously authorized denial. Account retirement spends the exact People proof. |
+
+The production writer test needs to exercise the old browser revoke route,
+browser dry-run finish, bearer reviewed remove, and Mesh control action
+with a live admin window or an in-scope key. Before proof they have no
+removal intent, membership tombstone, cleanup entry, or grant deletion.
+After the matching proof they reach only the writer for that target.
+The local retirement exception has a separate test. Sign a request for
+another enrolled host with the first host's valid key and a matching
+transcript. The other host remains admitted and has no removal intent.

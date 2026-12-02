@@ -39,6 +39,11 @@ fn shared_action(state: &WebSocketState, action_id: &str) -> Option<ActionDef> {
         .or_else(|| state.action(action_id))
 }
 
+/// A key may initiate this approved mutation only through the named review flow.
+fn key_may_request(action: &ActionDef) -> bool {
+    action.key_callable() || action.id == infraternal_plugin_remote::REMOVE.id
+}
+
 /// Accept one bearer value from Authorization only; duplicate headers fail closed.
 pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
@@ -462,7 +467,7 @@ impl ActionGuard {
         admitted: AdmittedKey,
         action: &ActionDef,
     ) -> Result<AuthorizedKey, StatusCode> {
-        if !action.key_callable() {
+        if !key_may_request(action) {
             return Err(StatusCode::NOT_FOUND);
         }
         let scope = action.api_scope.ok_or(StatusCode::NOT_FOUND)?;
@@ -969,6 +974,7 @@ async fn action(
     State(api): State<Api>,
     Path(action_id): Path<String>,
     headers: HeaderMap,
+    source: Option<axum::Extension<crate::runtime::ClientAddress>>,
     Json(input): Json<Value>,
 ) -> Response {
     // This surface is bearer-only. Cookies do not establish API authority and need no CSRF path.
@@ -992,7 +998,7 @@ async fn action(
         );
         return governed_action(api, action, token, surface, input).await;
     }
-    let action = action.filter(ActionDef::key_callable);
+    let action = action.filter(key_may_request);
     let admitted = match api
         .guard
         .admit_token(token, action.map_or("unknown", |action| action.id))
@@ -1038,6 +1044,41 @@ async fn action(
         Ok(review) => review,
         Err(response) => return *response,
     };
+    if action.id == infraternal_plugin_remote::REMOVE.id
+        && matches!(review, Some(ReviewStep::Reviewed))
+    {
+        let surface = Surface::reported(
+            headers
+                .get(SURFACE_HEADER)
+                .and_then(|value| value.to_str().ok()),
+        );
+        let removal = serde_json::from_value::<RemovalInput>(input);
+        let result = match removal {
+            Ok(removal) => {
+                api.removal
+                    .request_key_removal(
+                        &identity,
+                        removal.host_id,
+                        audit_id,
+                        surface,
+                        source.map(|axum::Extension(source)| source.0),
+                        now,
+                    )
+                    .await
+            }
+            Err(_) => Err(crate::auth::Error::Invalid),
+        };
+        return match result {
+            Ok(challenge) => (StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response(),
+            Err(_) => {
+                let _ = api
+                    .guard
+                    .finish_audit(audit_id, "denied", Some("approval_unavailable"), now)
+                    .await;
+                answer_status(StatusCode::FORBIDDEN)
+            }
+        };
+    }
     let result = run_action(&api, action, identity.clone(), input, now, audit_id).await;
     match result {
         // A completed host change finished its audit row in its own transaction.
@@ -1164,9 +1205,7 @@ async fn run_action(
                     StatusCode::SERVICE_UNAVAILABLE
                 }
             }),
-        "remote.host.remove" if !action.fresh_passkey => {
-            remove_host(api, &identity, &input, now, audit_id).await
-        }
+        "remote.host.remove" => remove_host(api, &identity, &input).await,
         "remote.host.forget" if !action.fresh_passkey => {
             forget_host(api, &identity, &input, now, audit_id).await
         }
@@ -1225,16 +1264,11 @@ async fn session_list(api: &Api, person_id: &str) -> Result<Json<Value>, StatusC
     Ok(Json(json!({"sessions":sessions})))
 }
 
-/// D333: a `hosts:write` key removes a host with no further tap, and `dry_run: true` first
-/// shows what would be removed. D28: the route lets `dry_run: false` through only with that
-/// dry run's review token. The dry run's row is completed by the caller; a removal's row is
-/// completed in the removal's own transaction.
+/// Return the scoped dry run. A reviewed write is sent to the exact approval route (D427).
 async fn remove_host(
     api: &Api,
     identity: &AuthorizedKey,
     input: &Value,
-    now: i64,
-    audit_id: i64,
 ) -> Result<(Json<Value>, bool), StatusCode> {
     let request: RemovalInput =
         serde_json::from_value(input.clone()).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -1251,17 +1285,7 @@ async fn remove_host(
                 _ => StatusCode::SERVICE_UNAVAILABLE,
             });
     }
-    api.removal
-        .remove_with_key(
-            &identity.key_id,
-            &identity.person_id,
-            request.host_id,
-            audit_id,
-            now,
-        )
-        .await
-        .map(|value| (Json(value), true))
-        .map_err(|_| StatusCode::FORBIDDEN)
+    Err(StatusCode::PRECONDITION_REQUIRED)
 }
 
 /// Route Forget through its owner/state checks; the API guard has already enforced scope and review.
@@ -1378,7 +1402,7 @@ mod tests {
     #[tokio::test]
     async fn every_compiled_action_follows_the_d333_tap_model() {
         use infraternal_plugin_api::{ActionDef, DryRun, Effect};
-        const PER_ACTION_TAP: &[&str] = &["remote.ca.bootstrap"];
+        const PER_ACTION_TAP: &[&str] = &["remote.ca.bootstrap", "remote.host.remove"];
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         let runtime = crate::plugins::compiled(&pool).await.unwrap();
@@ -1411,8 +1435,8 @@ mod tests {
             .find(|action| action.id == "remote.host.remove")
             .expect("removal is compiled");
         assert!(
-            removal.key_callable(),
-            "inside its scope, removal needs no further tap"
+            !removal.key_callable(),
+            "D427 host removal needs an exact tap"
         );
         for action in &actions {
             if action.fresh_passkey {
