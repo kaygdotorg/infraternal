@@ -396,7 +396,18 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     root, update, bindTitle,
     reveal(id, smooth = false) {
       const column = frame?.columns.find(({ windows }) => windows.some(({ window }) => window.id === id));
-      if (column) root.scrollTo({ left: column.snap, behavior: smooth && !reduced.matches ? "smooth" : "instant" });
+      if (!column) return;
+      const behavior = smooth && !reduced.matches ? "smooth" : "instant";
+      root.scrollTo({ left: column.snap, behavior });
+      const holder = columns.get(column.id);
+      const item = column.windows.find(({ window }) => window.id === id);
+      if (!holder || !item) return;
+      const top = item.rect.y - column.rect.y;
+      const offset = holder.scrollTop;
+      if (top < offset) holder.scrollTo({ top, behavior });
+      else if (top + item.rect.height > offset + holder.clientHeight) {
+        holder.scrollTo({ top: Math.min(top, top + item.rect.height - holder.clientHeight), behavior });
+      }
     },
     dragTarget(event, target, label) { drag(event, undefined, target, label); },
     dispose() {
