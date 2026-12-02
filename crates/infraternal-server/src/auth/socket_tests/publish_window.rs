@@ -2,6 +2,39 @@
 
 use super::*;
 
+/// Answer setup traffic and return only a call to the publication writer.
+async fn publication_call(peer: &mut UnixStream, receive: &mut BytesMut) -> Bytes {
+    loop {
+        let wire = read_leg_b_frame(peer, receive).await.unwrap();
+        match decode_muxed_frame(&wire).unwrap().frame {
+            Frame::Call {
+                action_id: "proxy.unpublish",
+                ..
+            } => return wire,
+            Frame::Call {
+                call_id,
+                action_id: "terminal.login.prepare",
+                ..
+            } => {
+                leg_b_send(
+                    peer,
+                    0,
+                    &Frame::Result {
+                        call_id,
+                        ok: false,
+                        json: b"{}",
+                    },
+                )
+                .await;
+            }
+            Frame::Ping { nonce, sent_us } => {
+                leg_b_send(peer, 0, &Frame::Pong { nonce, sent_us }).await;
+            }
+            _ => {}
+        }
+    }
+}
+
 #[tokio::test]
 async fn published_service_removal_checks_the_window_before_forwarding() {
     let _guard = SERIAL.lock().await;
@@ -46,16 +79,15 @@ async fn published_service_removal_checks_the_window_before_forwarding() {
     assert_server_hello(&mut browser).await;
     client_ws_send(&mut browser, 0, &hello).await;
     read_welcome(&mut browser).await;
-    let unpublish = |call_id| Frame::Call {
+    let unpublish = |call_id, input_json| Frame::Call {
         call_id,
         action_id: "proxy.unpublish",
-        input_json: br#"{"target":"3000"}"#,
+        input_json,
     };
 
-    client_ws_send(&mut browser, 0, &unpublish(1)).await;
+    client_ws_send(&mut browser, 0, &unpublish(1, br#"{"target":"3000"}"#)).await;
     let stale_reply = tokio::select! {
-        wire = read_leg_b_frame(&mut peer, &mut receive) => {
-            assert!(matches!(decode_muxed_frame(&wire.unwrap()).unwrap().frame, Frame::Call { action_id: "proxy.unpublish", .. }));
+        _ = publication_call(&mut peer, &mut receive) => {
             server.abort();
             panic!("the stale session reached the publication writer");
         }
@@ -80,20 +112,21 @@ async fn published_service_removal_checks_the_window_before_forwarding() {
         .execute(&f.auth.pool)
         .await
         .unwrap();
-    client_ws_send(&mut browser, 0, &unpublish(2)).await;
+    let renewed_input: &[u8] = br#"{"target":"3001"}"#;
+    client_ws_send(&mut browser, 0, &unpublish(2, renewed_input)).await;
     let forwarded = tokio::time::timeout(
         Duration::from_secs(5),
-        read_leg_b_frame(&mut peer, &mut receive),
+        publication_call(&mut peer, &mut receive),
     )
     .await
-    .unwrap()
     .unwrap();
     server.abort();
     assert!(matches!(
         decode_muxed_frame(&forwarded).unwrap().frame,
         Frame::Call {
             action_id: "proxy.unpublish",
+            input_json,
             ..
-        }
+        } if input_json == renewed_input
     ));
 }
