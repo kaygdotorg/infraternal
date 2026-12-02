@@ -9,12 +9,12 @@ struct Fake {
     /// The `(action id, input)` of each call.
     calls: Mutex<Vec<(&'static str, Value)>>,
     /// What every call returns.
-    answer: Result<Value, String>,
+    answer: Result<Value, ToolFailure>,
 }
 
 impl Fake {
     /// A server whose calls all return `answer`.
-    fn answering(answer: Result<Value, String>) -> Self {
+    fn answering(answer: Result<Value, ToolFailure>) -> Self {
         Self {
             calls: Mutex::default(),
             answer,
@@ -27,7 +27,7 @@ impl Server for Fake {
         &self,
         action: ActionDef,
         input: &Value,
-    ) -> impl Future<Output = Result<Value, String>> {
+    ) -> impl Future<Output = Result<Value, ToolFailure>> {
         self.calls.lock().unwrap().push((action.id, input.clone()));
         std::future::ready(self.answer.clone())
     }
@@ -267,4 +267,19 @@ async fn every_governed_tool_reaches_its_action() {
             .collect();
         assert_eq!(called, expected);
     }
+}
+
+/// MCP passes the exact challenge and issued delivery through the tool result.
+#[tokio::test]
+async fn the_tool_keeps_the_typed_challenge() {
+    let event = json!({
+        "type": "challenge", "action_id": "release.update.settings", "code": "approval_needed",
+        "challenge": {"kind": "oidc"}, "approval_url": "https://fixture.invalid/review",
+        "user_code": "ABCD", "request_id": "fixture", "expires": 1_800_000_000,
+    });
+    let server = Fake::answering(Err(ToolFailure::Challenge(event.clone())));
+    let input = request(1, "tools/call", &json!({"name":"release_update_settings"}));
+    let replies = exchange(&server, &input).await;
+    assert_eq!(replies[0]["result"]["isError"], true);
+    assert_eq!(replies[0]["result"]["structuredContent"], event);
 }

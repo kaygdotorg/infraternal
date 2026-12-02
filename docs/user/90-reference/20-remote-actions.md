@@ -2,7 +2,7 @@
 <!-- Role: the user-facing page "Updates and publish nodes from anywhere" (#686, D410). Published at /docs/reference/remote-actions/. It says what the code does today: the update actions and the publish node assignment on the server machine, from another machine, over the HTTP API and over MCP, with the scope and the grant each needs. -->
 # Updates and publish nodes from anywhere
 
-Manage the server's updates and publish nodes from the app, a command line, a script or an AI tool.
+Manage server updates from the web app, a command line, a script or an AI tool. Use the command line, HTTP API or MCP to manage Publish nodes.
 
 You can work on the server machine or from another computer. Each way runs the same action, the server checks it the same way, and it is recorded.
 

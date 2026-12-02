@@ -83,11 +83,35 @@ fn tool(action: &ActionDef) -> Value {
     })
 }
 
+/// A tool refusal or the route's typed challenge ready for its adapter to display.
+#[derive(Clone)]
+enum ToolFailure {
+    /// The action failed with this message.
+    Refused(String),
+    /// The server sent an approval or sign-in event.
+    Challenge(Value),
+}
+
+impl From<String> for ToolFailure {
+    fn from(message: String) -> Self {
+        Self::Refused(message)
+    }
+}
+
+impl From<&str> for ToolFailure {
+    fn from(message: &str) -> Self {
+        Self::Refused(message.to_owned())
+    }
+}
+
 /// What runs a tool call: the signed-in server in the command, a fake in tests.
 trait Server {
     /// Run `action` with `input`; the error is a sentence an AI tool can act on.
-    fn call(&self, action: ActionDef, input: &Value)
-    -> impl Future<Output = Result<Value, String>>;
+    fn call(
+        &self,
+        action: ActionDef,
+        input: &Value,
+    ) -> impl Future<Output = Result<Value, ToolFailure>>;
 }
 
 /// The server chosen by `--server`, or the only one this machine is signed in to.
@@ -97,7 +121,7 @@ struct SignedIn<'a> {
 }
 
 impl Server for SignedIn<'_> {
-    async fn call(&self, action: ActionDef, input: &Value) -> Result<Value, String> {
+    async fn call(&self, action: ActionDef, input: &Value) -> Result<Value, ToolFailure> {
         let remote =
             Remote::signed_in(self.server, Surface::Mcp).map_err(|(message, _)| message)?;
         if let Some(scope) = action.api_scope {
@@ -106,7 +130,10 @@ impl Server for SignedIn<'_> {
         remote
             .call(action.id, input)
             .await
-            .map_err(|failure| refusal(&failure))
+            .map_err(|failure| match failure {
+                RemoteFailure::Challenge(event) => ToolFailure::Challenge(event),
+                failure => ToolFailure::Refused(refusal(&failure)),
+            })
     }
 }
 
@@ -125,6 +152,7 @@ fn refusal(failure: &RemoteFailure) -> String {
             });
             format!("The server refused: {reason}.")
         }
+        RemoteFailure::Challenge(_) => "Approval needed.".to_owned(),
         RemoteFailure::Unreadable => "The server's answer could not be read.".to_owned(),
     }
 }
@@ -249,7 +277,13 @@ async fn call(server: &impl Server, params: &Value) -> Result<Value, (i32, &'sta
             }
             body
         }
-        Err(message) => json!({"content":[{"type":"text","text":message}],"isError":true}),
+        Err(ToolFailure::Refused(message)) => {
+            json!({"content":[{"type":"text","text":message}],"isError":true})
+        }
+        Err(ToolFailure::Challenge(event)) => {
+            let text = serde_json::to_string(&event).unwrap_or_default();
+            json!({"content":[{"type":"text","text":text}], "structuredContent":event, "isError":true})
+        }
     })
 }
 
