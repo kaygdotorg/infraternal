@@ -282,14 +282,27 @@ async fn every_governed_tool_reaches_its_action() {
 /// MCP passes the exact challenge and issued delivery through the tool result.
 #[tokio::test]
 async fn the_tool_keeps_the_typed_challenge() {
-    let event = json!({
-        "type": "challenge", "action_id": "release.update.settings", "code": "approval_needed",
-        "challenge": {"kind": "oidc"}, "approval_url": "https://fixture.invalid/review",
-        "user_code": "ABCD", "request_id": "fixture", "expires": 1_800_000_000,
-    });
-    let server = Fake::answering(Err(ToolFailure::Challenge(event.clone())));
-    let input = request(1, "tools/call", &json!({"name":"release_update_settings"}));
-    let replies = exchange(&server, &input).await;
-    assert_eq!(replies[0]["result"]["isError"], true);
-    assert_eq!(replies[0]["result"]["structuredContent"], event);
+    for action in actions() {
+        let challenge = if action.fresh_passkey {
+            json!({"kind":"passkey","purpose":"approve_action"})
+        } else {
+            // A future OIDC continuation uses the same result contract.
+            json!({"kind":"oidc"})
+        };
+        let event = json!({
+            "type": "challenge", "action_id": action.id, "code": "approval_needed",
+            "challenge": challenge, "approval_url": "https://fixture.invalid/review",
+            "user_code": "ABCD", "request_id": "fixture", "expires": 1_800_000_000,
+        });
+        let params = json!({"name":tool_name(&action),"arguments":{}});
+        for input in [
+            request(1, "tools/call", &params),
+            stateless(1, "tools/call", params),
+        ] {
+            let server = Fake::answering(Err(ToolFailure::Challenge(event.clone())));
+            let replies = exchange(&server, &input).await;
+            assert_eq!(replies[0]["result"]["isError"], true, "{}", action.id);
+            assert_eq!(replies[0]["result"]["structuredContent"], event);
+        }
+    }
 }

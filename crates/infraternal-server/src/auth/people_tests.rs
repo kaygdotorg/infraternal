@@ -546,6 +546,166 @@ async fn people_cli_requires_a_request_bound_browser_tap() {
     );
 }
 
+/// Read the three People changes this matrix permits in its fixture.
+#[cfg(feature = "remote")]
+async fn approval_matrix_effects(auth: &Auth, member: &str) -> (bool, bool, bool) {
+    sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM people_invites WHERE username='ravi'),
+                admin, removed_at IS NOT NULL FROM users WHERE id=?",
+    )
+    .bind(member)
+    .fetch_one(&auth.pool)
+    .await
+    .unwrap()
+}
+
+/// Every People request reaches the same exact browser ceremony from every bearer adapter.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn every_people_action_requires_one_bound_browser_tap_on_the_bearer_route() {
+    use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
+    use infraternal_plugin_api::{
+        PEOPLE_APPROVAL_ACTIONS,
+        authority::{SURFACE_HEADER, Surface},
+    };
+
+    let _guard = SERIAL.lock().await;
+    for surface in [Surface::Api, Surface::Cli, Surface::Mcp] {
+        let mut f = fixture().await;
+        f.auth.set_test_http_time(NOW);
+        bind_tap(
+            &f.auth,
+            &f.session,
+            json!({"kind":"people.invite","username":"asha","role":"member"}),
+            NOW,
+        )
+        .await;
+        let invite = serde_json::to_value(
+            f.auth
+                .create_people_invite(&f.session, "asha", Role::Member, NOW)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let registration = f
+            .auth
+            .people_invite_start(invite_secret(&invite), None, NOW)
+            .await
+            .unwrap();
+        let member = str_field(&registration, "user_id");
+        enroll_member(&f.auth, &registration).await.unwrap();
+
+        let bearer = random();
+        sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'matrix','[\"people:write\"]',?,?,?)")
+            .bind(hash(&bearer)).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
+            .execute(&f.auth.pool).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, format!("Bearer {bearer}").parse().unwrap());
+        headers.insert(SURFACE_HEADER, surface.label().parse().unwrap());
+        let cookie = format!("__Host-infraternal={}", f.session);
+        let (agent, _peer) = UnixStream::pair().unwrap();
+        let app = super::super::http::runtime_router(
+            f.auth.clone(),
+            None,
+            crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
+            EmbeddedAgent::from_test_socket(agent),
+            crate::remote_runtime::RemoteHosts::from_source(None),
+            None,
+        );
+        let cases = [
+            (
+                json!({"kind":"invite","username":"ravi","role":"member"}),
+                (true, false, false),
+            ),
+            (
+                json!({"kind":"role","username":"asha","role":"admin"}),
+                (true, true, false),
+            ),
+            (
+                json!({"kind":"cancel","username":"ravi"}),
+                (false, true, false),
+            ),
+            (
+                json!({"kind":"remove","username":"asha"}),
+                (false, false, true),
+            ),
+        ];
+        for ((kind, action), (input, after)) in PEOPLE_APPROVAL_ACTIONS.into_iter().zip(cases) {
+            assert_eq!(input["kind"], kind);
+            let before = approval_matrix_effects(&f.auth, member).await;
+            let (status, _, event) = http_post_json_with_headers(
+                &app,
+                "people-command-start",
+                input,
+                None,
+                headers.clone(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{}", action.id);
+            assert_eq!(event["type"], "challenge");
+            assert_eq!(event["code"], "approval_needed");
+            assert_eq!(event["action_id"], action.id);
+            assert_eq!(
+                event["challenge"],
+                json!({"kind":"passkey","purpose":"approve_action"})
+            );
+            let token = str_field(&event, "request_id");
+            let body = json!({"token":token});
+            let (status, _, review) =
+                http_post_json_with_cookie(&app, "action-approval-review", body.clone(), &cookie)
+                    .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(review["reported_surface"], surface.label());
+            assert_eq!(review["action"]["kind"], kind);
+            let (status, _, pending) = http_post_json_with_headers(
+                &app,
+                "people-command-result",
+                body.clone(),
+                None,
+                headers.clone(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(pending["state"], "pending");
+            assert_eq!(approval_matrix_effects(&f.auth, member).await, before);
+
+            let (status, _, ceremony) =
+                http_post_json_with_cookie(&app, "action-approve-start", body.clone(), &cookie)
+                    .await;
+            assert_eq!(status, StatusCode::OK);
+            let proof = f.software.login(&ceremony, ORIGIN, true);
+            let finish = json!({
+                "token":token,"ceremony":str_field(&ceremony,"ceremony"),"proof":proof,
+            });
+            let (status, _, _) =
+                http_post_json_with_cookie(&app, "action-approve-finish", finish.clone(), &cookie)
+                    .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(approval_matrix_effects(&f.auth, member).await, after);
+            let (status, _, _) =
+                http_post_json_with_cookie(&app, "action-approve-finish", finish, &cookie).await;
+            assert!(!status.is_success());
+            for read in 0..3 {
+                let (status, _, result) = http_post_json_with_headers(
+                    &app,
+                    "people-command-result",
+                    body.clone(),
+                    None,
+                    headers.clone(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(result["state"], "done");
+                if read != 0 {
+                    assert_eq!(result["action"], action.id);
+                    assert!(result["audit_id"].is_i64());
+                }
+            }
+            assert_eq!(approval_matrix_effects(&f.auth, member).await, after);
+        }
+    }
+}
+
 /// The browser and CLI write audit records for the same People operations.
 #[cfg(feature = "remote")]
 #[tokio::test]
