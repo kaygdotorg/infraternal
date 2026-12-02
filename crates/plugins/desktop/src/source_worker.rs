@@ -341,7 +341,6 @@ async fn detached(
     deadline: tokio::time::Instant,
     wait_for_lane: bool,
 ) -> Result<Detached, PluginError> {
-    let mut console = helper.console_watch();
     loop {
         if *leg.cancelled.borrow() {
             return Ok(Detached::Ended);
@@ -351,16 +350,21 @@ async fn detached(
         }
         tokio::select! { biased;
             _ = leg.cancelled.changed() => return Ok(Detached::Ended),
-            () = console.changed() => {
-                leg.metadata.console_changed();
-                return Err(PluginError::Rejected);
-            }
             () = reply_deadline(pending) => return Err(PluginError::Rejected),
             () = tokio::time::sleep_until(deadline) => return Ok(Detached::Ended),
             incoming = leg.incoming.recv(), if wait_for_lane => {
                 match incoming {
                     Some(next) if next.done.is_closed() => next.finish(Err(())),
-                    Some(next) => return Ok(Detached::Attached(next)),
+                    Some(next) => {
+                        // No console timer runs without a viewer. Recheck the
+                        // root helper's console before letting it send again.
+                        if !helper.console_matches() {
+                            leg.metadata.console_changed();
+                            next.finish(Err(()));
+                            return Err(PluginError::Rejected);
+                        }
+                        return Ok(Detached::Attached(next));
+                    }
                     None => return Ok(Detached::Ended),
                 }
             }

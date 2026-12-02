@@ -360,6 +360,11 @@ impl Helper {
     pub fn console_watch(&self) -> ConsoleWatch {
         ConsoleWatch::new(self.console)
     }
+    /// Checks the bound console once before a parked root helper may resume.
+    pub fn console_matches(&self) -> bool {
+        self.console
+            .is_none_or(|uid| cross_user::console_user().is_some_and(|user| user.uid == uid))
+    }
     /// Validates `body` as a command of `kind`, then writes it as one framed
     /// packet. Fails if the command is invalid or the write takes over 3 seconds.
     pub async fn send(&mut self, kind: Kind, body: &[u8]) -> io::Result<()> {
