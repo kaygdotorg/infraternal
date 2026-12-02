@@ -103,6 +103,11 @@
 /* A group heading: caps, on the row text edge, 8 above its card; 16 above it (J1524 sections 3.2 and 9). */
 .sh-root .ui-kv-group { margin: 0; padding: 0 calc(var(--sh-row-pad) + 1px) var(--sh-gap-heading); font: var(--sh-type-group); letter-spacing: var(--sh-group-tracking); }
 .sh-root .ui-grouped-section + .ui-grouped-section { margin-top: 0; }
+.sh-approval-banner { margin: 0 0 var(--sh-space-12); padding: var(--sh-space-12) var(--sh-space-16); border-radius: var(--sh-radius, 0.75rem); background: color-mix(in oklab, var(--fg) 5%, transparent); color: var(--fg); font-size: var(--text-body); }
+.sh-approval-banner[data-state="approved"] { background: color-mix(in oklab, var(--ok) 14%, transparent); }
+.sh-approval-banner[data-state="refused"], .sh-approval-banner[data-state="unavailable"] { background: color-mix(in oklab, var(--danger) 12%, transparent); }
+.sh-approval-note { margin: var(--sh-space-8) 0 var(--sh-space-12); color: var(--fg-2); font-size: var(--text-secondary); }
+.sh-approval > .ui-impact { margin-block: var(--sh-space-16); }
 @media (pointer: coarse) { .sh-root .ui-row-card { --ui-row-separator-inset: var(--sh-row-pad); } }
 .terminal-screen[data-shell][data-shader-bg] { background: transparent; }
 .terminal-screen[data-shell][data-shader-bg] > .sh-root { z-index: var(--z-content); }

@@ -311,6 +311,7 @@ function sessionHostname(session: DrawingIdentity | undefined): string | undefin
   return typeof hostname === "string" && hostname.trim() ? hostname.trim() : undefined;
 }
 
+/** Rechecks visible sessions and accepts an explicit approval link opened in this tab. */
 function installForegroundListener(): void {
   if (foregroundListenerInstalled) return;
   foregroundListenerInstalled = true;
