@@ -38,6 +38,8 @@ export interface Showing {
   devices: boolean;
   /** Whether the server lists subnet routes to this person (its owner): the Mesh Networks window is shown only then (D197 M3). */
   networks?: boolean;
+  /** The server offers the owner's update controls. */
+  updates?: boolean;
   /** Live Community People settings. */
   people?: boolean;
 }
@@ -47,6 +49,7 @@ export function hasContent(comp: ComponentDef, group: GroupDef, showing: Showing
   if (group.themes) return true;
   if (group.networks) return showing.networks === true;
   if (group.people) return showing.people === true;
+  if (group.updates && showing.updates) return true;
   const panels = group.panel === undefined ? [] : typeof group.panel === "string" ? [group.panel] : group.panel;
   if (panels.some((id) => id !== "devices" || showing.devices)) return true;
   if ((group.settings ?? []).some((id) => showing.backed(id))) return true;

@@ -14,6 +14,7 @@ import type { OutlineEntry } from "../views/settings-outline";
 import type { ComponentDef } from "./catalog";
 import { rowsOf, spotBySection, visibleMap } from "./model";
 import { routesSource } from "../mesh/networks";
+import { updatesSource } from "../updates/source";
 
 /** What a viewer's Settings source supplies: who is an administrator, what it stores, and what it lists. Absent parts mean the windows that need them are hidden (#568). */
 export interface RowsOptions {
@@ -43,6 +44,7 @@ export function createRowsSource(options: RowsOptions): RowsSource {
     hasData: (comp, group) => { const d = options.data?.(comp, group); return Boolean(d?.facts?.length || d?.keys); },
     devices: options.sections?.includes("devices") ?? false,
     networks: routesSource() !== undefined,
+    updates: updatesSource() !== undefined,
     people: options.people !== undefined,
   });
   // The wording of every setting loads when ⌘K first asks for the rows (D188); the palette is told when it has arrived.
@@ -72,7 +74,9 @@ export function createRowsSource(options: RowsOptions): RowsSource {
       if (!spot) return undefined;
       if (spot.group.people) return options.people?.(section, pane, cx);
       let gone = false, stop: (() => void) | undefined;
-      void onDemand(() => import("./body.on-demand")).then((mod) => { if (!gone) stop = mod.renderGroup(cx, pane, `s-${section}`, spot); });
+      void onDemand(() => import("./body.on-demand")).then((mod) => {
+        if (!gone) stop = mod.renderGroup(cx, pane, `s-${section}`, spot, () => cx.state.currentView === "settings");
+      });
       return () => { gone = true; stop?.(); };
     },
   };

@@ -175,6 +175,8 @@ test("a window with nothing to show is hidden, and shows again once its source h
   expect(bare).toContain("terminal.hosts");
   expect(bare).not.toContain("mesh.keys");
   expect(bare).not.toContain("machines.updates");
+  expect(ids(showing({ updates: true }))).toContain("machines.updates");
+  expect(ids(showing({ updates: true }), false)).not.toContain("machines.updates");
   expect(bare).not.toContain("you.devices");
   expect(bare).not.toContain("people.everyone");
   expect(ids(showing({ people: true }))).toContain("people.everyone");
