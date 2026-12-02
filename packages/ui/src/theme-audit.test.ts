@@ -10,7 +10,7 @@ import { auditTheme, cardSurface, contrast, repair, rolesOf } from "./theme-audi
 import { THEMES } from "./themes";
 import { gradientGlass, isTerminalRole } from "../../../apps/tracer/src/canvas/themes/gradient-glass";
 import { gradientsFor, horizonBase, sampleGradientBackdrop, toned } from "../../../apps/tracer/src/canvas/themes/gradients";
-import { modernPaletteOklab, sampleShaderBackdrop } from "./shader-backdrop";
+import { modernPaletteOklab } from "./shader-backdrop";
 
 /** The rounded Oklab blend the shared secondary-text token asks the browser to paint. */
 const oklabMix = (foreground: string, background: string, foregroundWeight: number): string => {
@@ -33,7 +33,7 @@ test("every colour scheme passes the D365 contrast audit", () => {
 test("the built-in gradient sampler covers each recipe and its rendered endpoints", () => {
   const theme = THEMES.paper!;
   const gradients = gradientsFor(theme);
-  expect(gradients.map(({ id }) => id).sort()).toEqual(["aurora", "dusk", "ember", "haze", "horizon", "lagoon", "meadow", "mesh", "orchid", "silk", "sunrise"]);
+  expect(gradients.map(({ id }) => id).sort()).toEqual(["aurora", "dusk", "dust", "ember", "halo", "haze", "horizon", "lagoon", "lava", "marble", "meadow", "mesh", "orchid", "ribbon", "silk", "smoke", "sunrise", "whirl"]);
   const aurora = sampleGradientBackdrop(theme, "aurora", 100);
   expect(aurora.find(({ xPercent, yPercent }) => xPercent === 15 && yPercent === 20)?.colour).toBe(toned(theme, theme.accent));
   const horizon = sampleGradientBackdrop(theme, "horizon", 100);
@@ -51,8 +51,8 @@ test("J1574 OKLab Mesh and Silk backgrounds raise light themes to L >= 0.90 and 
         if (stop[0] < 0.9) failures.push(`${id}: derived[${i}] L=${stop[0].toFixed(3)} < 0.90`);
       }
     }
-    for (const kind of ["mesh", "silk"] as const) {
-      const samples = sampleShaderBackdrop(theme, kind, 16);
+    for (const kind of ["mesh", "silk", "marble", "whirl", "dust", "lava", "ribbon", "smoke", "halo"] as const) {
+      const samples = sampleGradientBackdrop(theme, kind, 16);
       for (const tint of [50, 75]) {
         const glass = gradientGlass(theme, kind, tint)!;
         const alpha = glass.window.alpha;
@@ -69,7 +69,7 @@ test("J1574 OKLab Mesh and Silk backgrounds raise light themes to L >= 0.90 and 
     }
   }
   expect(failures).toEqual([]);
-});
+}, 60_000);
 
 test("Medium gradients keep glass and meet D365 for every scheme, recipe and text role", () => {
   const failures: string[] = [];
@@ -104,7 +104,7 @@ test("Medium gradients keep glass and meet D365 for every scheme, recipe and tex
 Theme | Window min | Overlay min | Window tint range
 ${report.join("\n")}`);
   expect(failures).toEqual([]);
-});
+}, 60_000);
 
 test("every text token reaches 4.5:1 on its theme surface, and primary text keeps 7:1", () => {
   const failures: string[] = [];
