@@ -68,7 +68,7 @@ export interface ComponentDef {
   id: string;
   title: string;
   /** Key into `ICON_OF` (settings-rows/model.ts). */
-  icon: "appearance" | "terminal" | "you" | "people" | "machines" | "mesh" | "sharing" | "about";
+  icon: "appearance" | "terminal" | "you" | "people" | "machines" | "mesh" | "sharing" | "developer" | "about";
   admin?: boolean;
   groups: GroupDef[];
 }
@@ -112,6 +112,9 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
   { id: "sharing", title: "Sharing", icon: "sharing", admin: true, groups: [
     { id: "published-services", title: "Published Services" },
     { id: "certificates", title: "Certificates", settings: ["renew-early"], rowCard: true },
+  ] },
+  { id: "developer", title: "Developer", icon: "developer", groups: [
+    { id: "experimental", title: "Developer", settings: ["browser-mesh-peer"], rowCard: true },
   ] },
   { id: "about", title: "About", icon: "about", groups: [
     { id: "version", title: "Version", panel: "about" },

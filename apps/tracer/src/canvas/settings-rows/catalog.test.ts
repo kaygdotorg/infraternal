@@ -127,6 +127,7 @@ test("the owner's map: rows, windows and their order", () => {
     "Machines: New Machines, Updates, App Windows",
     "Mesh: Keys, Names, Access, Networks, Connections",
     "Sharing: Published Services, Certificates",
+    "Developer: Developer",
     "About: Version, Licences",
   ]);
   for (const name of [...SETTINGS_MAP.map((c) => c.title), ...spots(SETTINGS_MAP).map((s) => s.group.title)]) expect(name).toMatch(/^[A-Z][A-Za-z]*( [A-Z][A-Za-z]*)*$/);

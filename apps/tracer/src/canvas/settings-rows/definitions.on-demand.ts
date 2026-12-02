@@ -37,7 +37,8 @@ export const SETTING_DEFS: Readonly<Record<string, SettingDef>> = Object.fromEnt
       { id: "renewal-window", title: "Renewal grace period", explain: "A machine whose certificate ran out can still renew itself for this long, then it must be added again.", spec: days(90, 1, 365), keywords: "certificate renew expiry self-renewal" },
 { id: "name-suffix", title: "Machine names end in", explain: "Machines answer to name.internal inside the mesh; change it only to avoid a clash.", keywords: "dns suffix domain internal",
         spec: { kind: "text", default: ".internal", pattern: /^\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/, rule: "Start with a dot, then lowercase letters, digits and hyphens." } },
-{ id: "renew-early", title: "Renew early", explain: "Certificates for published services are renewed this long before they run out.", spec: days(30, 1, 60), keywords: "proxy certificate renew acme tls" }
+{ id: "renew-early", title: "Renew early", explain: "Certificates for published services are renewed this long before they run out.", spec: days(30, 1, 60), keywords: "proxy certificate renew acme tls" },
+{ id: "browser-mesh-peer", title: "Browser mesh peer", explain: "Open one terminal through the WebAssembly WireGuard peer over the relay. Falls back to the standard path if it fails.", spec: { kind: "switch", default: false }, keywords: "developer browser mesh peer wireguard wasm relay experimental" }
 ] satisfies SettingDef[]).map((d) => [d.id, d]));
 
 /** The value a setting has until something stores another. */
