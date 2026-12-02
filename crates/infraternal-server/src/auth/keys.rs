@@ -458,9 +458,11 @@ impl Auth {
         let due = self.key_audit_due(now);
         tx.commit().await?;
         // A pruned row cannot be restored, so a clock that jumped ahead prunes nothing.
-        if due && self.prune_clock_plausible(now).await? {
+        // Retention is best effort: the caller's change is committed, so a prune error must
+        // not fail it or skip what the caller does next (such as publishing a revocation).
+        if due && matches!(self.prune_clock_plausible(now).await, Ok(true)) {
             self.key_audit_pruned_at.fetch_max(now, Ordering::Relaxed);
-            if self.prune_key_activity(now, 1).await? {
+            if matches!(self.prune_key_activity(now, 1).await, Ok(true)) {
                 let auth = self.clone();
                 tokio::spawn(async move {
                     // A failed pass retries with the next hourly one.
@@ -473,25 +475,19 @@ impl Auth {
 
     /// Whether `now` is a believable time for an irreversible prune.
     ///
-    /// After an earlier prune in this process, `now` may be ahead of that time by no more than
-    /// the process-monotonic time elapsed since, plus one day. For the first prune, `now` may
-    /// be ahead of the second-newest Activity row (the newest is this request's own) by at most
-    /// one day. A wrong-future clock therefore skips the prune, and the next believable hour
-    /// does it; the hourly gate is not advanced by a skip.
+    /// `now` may be ahead of the last believable time by no more than the process-monotonic
+    /// time elapsed since, plus one day. The first anchor is the wall time at server start
+    /// (see [`KeyPrune::anchored`]), so a clock that is wrong and ahead cannot prune through a
+    /// request's own wrong-time row. A skip leaves the anchor alone and the hourly gate
+    /// unmoved. The monotonic clock may not count time the host spent suspended, so after a
+    /// long suspend the prune can skip until a restart; retention then only runs late.
     pub(super) async fn prune_clock_plausible(&self, now: i64) -> Result<bool> {
         const SLACK: i64 = 86_400;
         let known = self.key_prune.baseline.lock().ok().and_then(|guard| *guard);
-        let plausible = if let Some((wall, at)) = known {
+        let plausible = known.is_none_or(|(wall, at)| {
             let elapsed = i64::try_from(at.elapsed().as_secs()).unwrap_or(i64::MAX);
             now <= wall.saturating_add(elapsed).saturating_add(SLACK)
-        } else {
-            let previous: Option<i64> = sqlx::query_scalar(
-                "SELECT occurred_at FROM mesh_audit ORDER BY id DESC LIMIT 1 OFFSET 1",
-            )
-            .fetch_optional(&self.pool)
-            .await?;
-            previous.is_none_or(|time| now <= time.saturating_add(SLACK))
-        };
+        });
         if plausible && let Ok(mut guard) = self.key_prune.baseline.lock() {
             *guard = Some((now, std::time::Instant::now()));
         }
@@ -516,9 +512,9 @@ impl Auth {
         if self.key_prune.running.swap(true, Ordering::Acquire) {
             return Ok(false);
         }
-        let result = self.prune_key_activity_batches(now, max_batches).await;
-        self.key_prune.running.store(false, Ordering::Release);
-        result
+        // Released on every exit, including the caller's future being dropped mid-batch.
+        let _running = RunningGuard(&self.key_prune.running);
+        self.prune_key_activity_batches(now, max_batches).await
     }
 
     /// The batch loop of [`Self::prune_key_activity`], run while its `running` flag is held.
@@ -567,6 +563,16 @@ impl Auth {
     }
 }
 
+/// Clears the prune's `running` flag when dropped, so a cancelled request cannot stop pruning.
+struct RunningGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for RunningGuard<'_> {
+    /// Release the right to prune.
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Rows read per prune transaction. At this size a batch commits in well under 2 ms.
 const KEY_PRUNE_BATCH: i64 = 200;
 /// Pause between prune batches so a waiting writer takes the lock.
@@ -581,6 +587,27 @@ pub(crate) struct KeyPrune {
     pub(super) running: std::sync::atomic::AtomicBool,
     /// The time of the last believable prune and when it was taken on the monotonic clock.
     pub(super) baseline: std::sync::Mutex<Option<(i64, std::time::Instant)>>,
+}
+
+impl KeyPrune {
+    /// A prune state anchored at the server's start time. Tests build [`Self::default`], which
+    /// has no anchor and trusts the first time it sees, because their clocks are synthetic.
+    #[cfg(not(test))]
+    pub(super) fn anchored() -> Self {
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
+        Self {
+            baseline: std::sync::Mutex::new(Some((wall, std::time::Instant::now()))),
+            ..Self::default()
+        }
+    }
+
+    /// Test build of [`Self::anchored`]: no anchor.
+    #[cfg(test)]
+    pub(super) fn anchored() -> Self {
+        Self::default()
+    }
 }
 
 /// Write the Activity receipt in the same transaction as the revocation.

@@ -599,19 +599,58 @@ async fn key_activity_prune_never_deletes_a_recent_row() {
     }
 }
 
-/// A prune refuses a clock that jumped ahead, accepts elapsed time, and never advances the hourly gate on a skip.
+/// A prune refuses a clock that jumped ahead of the anchor plus elapsed time, however many
+/// requests with wrong-time rows come first, and never advances the anchor on a skip.
 #[tokio::test]
 async fn key_activity_prune_refuses_a_wrong_future_clock() {
     let f = fixture().await;
-    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
-    audit_row(&f.auth.pool, &f.user, "keys.list", "earlier", NOW).await;
-    audit_row(&f.auth.pool, &f.user, "keys.list", "this-request", NOW + 5).await;
-    // First prune in a process: a time five days past the second-newest row is refused.
-    assert!(!f.auth.prune_clock_plausible(NOW + 5 * 86_400).await.unwrap());
+    *f.auth.key_prune.baseline.lock().unwrap() = Some((NOW, std::time::Instant::now()));
+    // Two requests in a row at a wrong time: neither prunes, and the rows they write do not help.
+    for request in 0..2 {
+        audit_row(&f.auth.pool, &f.user, "keys.list", "wrong-time", NOW + 5 * 86_400).await;
+        assert!(
+            !f.auth.prune_clock_plausible(NOW + 5 * 86_400 + request).await.unwrap(),
+            "request {request}"
+        );
+    }
+    // Believable time still prunes afterwards.
     assert!(f.auth.prune_clock_plausible(NOW + 3600).await.unwrap());
-    // Later: a jump of days with no monotonic time elapsed is refused; an hour is not.
-    assert!(!f.auth.prune_clock_plausible(NOW + 3600 + 3 * 86_400).await.unwrap());
-    assert!(f.auth.prune_clock_plausible(NOW + 7200).await.unwrap());
+}
+
+/// A prune that fails after the caller's change committed neither fails that change nor skips
+/// what follows it.
+#[tokio::test]
+async fn a_failing_prune_does_not_fail_a_committed_revoke() {
+    let f = fixture().await;
+    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+    audit_row(&f.auth.pool, &f.user, "keys.list", "old", NOW - 91 * 86_400).await;
+    sqlx::query("CREATE TRIGGER no_delete BEFORE DELETE ON mesh_audit BEGIN SELECT RAISE(ABORT,'blocked'); END")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let id = insert_key(&f.auth.pool, "prune-fails", &f.user, "runner", &["status:read"], NOW, NOW + 7200).await;
+    f.auth.key_audit_pruned_at.store(0, std::sync::atomic::Ordering::Relaxed);
+    revoke_fixture_key(&f.auth, &f.session, &id, NOW).await;
+    assert!(f.auth.api_authorize("prune-fails", "status:read").await.is_err());
+}
+
+/// A prune whose caller is dropped mid-way releases the right to prune.
+#[tokio::test]
+async fn a_dropped_prune_releases_the_running_flag() {
+    let f = fixture().await;
+    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+    for i in 0..2_000 {
+        audit_row(&f.auth.pool, &f.user, "keys.list", "old", NOW - 91 * 86_400 + i).await;
+    }
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(8),
+        f.auth.prune_key_activity(NOW, usize::MAX),
+    )
+    .await;
+    assert!(cancelled.is_err(), "the prune must still be running when it is dropped");
+    assert!(!f.auth.key_prune.running.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!f.auth.prune_key_activity(NOW, usize::MAX).await.unwrap());
+    assert!(audit_resources(&f.auth.pool).await.is_empty());
 }
 
 /// Another session lookup honors the process floor, and one actor cannot fill the review table.

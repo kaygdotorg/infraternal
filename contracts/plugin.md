@@ -124,12 +124,15 @@ sessions and review receipts, and never lets a set-back clock extend either.
 Every session lookup that goes through the account service (sign-in state,
 admission, unlock, recovery cancel, key list and revoke) uses it. Lookups that
 hold no account service (terminal writer claim, socket authority, host add and
-removal, preferred accounts, governed actions) use the real clock. A wrong
+removal, preferred accounts, governed actions) use the real clock, so after a
+set-back clock they may still accept a session the others refuse (accepted
+limit). A wrong
 future clock that is later corrected can leave sessions refused until the
 server restarts; the floor is not persisted. API keys have their own persisted
 clock, raised by reads in memory and written with the next key write. The
-90-day Activity prune skips a clock that jumped ahead, because a pruned row
-cannot be restored, and it runs in short batches.
+90-day Activity prune skips a clock that jumped ahead of the server's start
+time plus elapsed monotonic time by more than a day, because a pruned row
+cannot be restored; it runs in short batches and never fails the key action.
 
 After a committed revoke, further uses of the key fail. Active bootstrap
 streams wake and check the key. The change and the audit receipt commit in

@@ -637,9 +637,8 @@ impl Auth {
     /// `admission_session`, `unlock_finish`, `recovery_cancel`, key list and revoke) and review
     /// receipts. Not floored, by design: lookups outside `auth/` that hold no `Auth` (terminal
     /// writer claim, socket authority, host add and removal, preferred accounts, governed
-    /// actions). They use SQLite's real clock, so a set-back clock there can only lengthen a
-    /// session for an action the same session's next browser request would refuse; see
-    /// `contracts/keywrap.md`.
+    /// actions). They use SQLite's real clock, so after a set-back clock they may still accept a
+    /// session that the floored lookups refuse. This is an accepted limit (#741).
     pub(super) fn session_time(&self, now: i64) -> i64 {
         now.max(self.session_clock_floor.fetch_max(now, std::sync::atomic::Ordering::Relaxed))
     }
