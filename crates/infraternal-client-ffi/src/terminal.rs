@@ -1046,7 +1046,7 @@ mod tests {
             next.events.first(),
             Some(TerminalEvent::Disconnected)
         ));
-        assert!(next.messages.is_empty());
+        assert_eq!(next.messages, [] as [Vec<u8>; 0]);
         let hello = client.connect().unwrap();
         let decoded = decode_muxed_frame(&hello.messages[0]).unwrap();
         assert!(matches!(decoded.frame, Frame::Hello { caps: 0, .. }));
@@ -1070,7 +1070,10 @@ mod tests {
         fence(&client, 0);
         let paste = vec![b'x'; MAX_INPUT_FRAME * (INPUT_FLIGHT + 3)];
         assert_eq!(client.input(paste).unwrap().messages.len(), INPUT_FLIGHT);
-        assert!(client.input(b"end".to_vec()).unwrap().messages.is_empty());
+        assert_eq!(
+            client.input(b"end".to_vec()).unwrap().messages,
+            [] as [Vec<u8>; 0]
+        );
         let first = receive(
             &client,
             1,
@@ -1121,7 +1124,7 @@ mod tests {
                 .host_page_reply(true, reply.to_string().as_bytes(), &mut update)
                 .unwrap();
             if first + 127 == MAX_HOST_INVENTORY {
-                assert!(update.messages.is_empty());
+                assert_eq!(update.messages, [] as [Vec<u8>; 0]);
                 assert!(state.host_ids.is_empty());
                 assert!(
                     matches!(update.events.as_slice(), [TerminalEvent::Hosts { hosts }] if hosts.is_empty())
