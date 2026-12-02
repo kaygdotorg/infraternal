@@ -53,7 +53,7 @@ async fn published_service_removal_checks_the_window_before_forwarding() {
     };
 
     client_ws_send(&mut browser, 0, &unpublish(1)).await;
-    let stale = tokio::select! {
+    let stale_reply = tokio::select! {
         wire = read_leg_b_frame(&mut peer, &mut receive) => {
             assert!(matches!(decode_muxed_frame(&wire.unwrap()).unwrap().frame, Frame::Call { action_id: "proxy.unpublish", .. }));
             server.abort();
@@ -66,7 +66,7 @@ async fn published_service_removal_checks_the_window_before_forwarding() {
         call_id: 1,
         ok: false,
         json,
-    } = decode_muxed_frame(&stale).unwrap().frame
+    } = decode_muxed_frame(&stale_reply).unwrap().frame
     else {
         panic!("expected a refused call");
     };

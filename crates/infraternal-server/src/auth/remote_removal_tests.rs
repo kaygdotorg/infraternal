@@ -1736,7 +1736,7 @@ async fn managed_host_removal_routes_cannot_start_a_writer_without_approval() {
     assert_eq!(first["target"], host_id);
     assert!(first["audit_id"].is_i64());
     let mut restarted = f.auth.clone();
-    restarted.action_approvals = Default::default();
+    restarted.action_approvals = crate::auth::people_command::PeopleCommands::default();
     assert_eq!(
         restarted
             .action_approvals
@@ -1863,7 +1863,7 @@ async fn completed_host_removals_leave_room_for_new_approvals() {
         "receipt changed when its cached detail was evicted"
     );
     let mut restarted = f.auth.clone();
-    restarted.action_approvals = Default::default();
+    restarted.action_approvals = crate::auth::people_command::PeopleCommands::default();
     let recovered = restarted
         .action_approvals
         .result_scoped(&restarted, &bearer, &request, true, NOW + 15)
