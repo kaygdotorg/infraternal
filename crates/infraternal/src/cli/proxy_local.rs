@@ -23,8 +23,12 @@ const MAX_POLICY: u64 = 64 * 1024;
 /// Highest credential size accepted by the local vault, plus its line ending.
 const MAX_INPUT: u64 = 4098;
 
-/// Run the CLI's local operator commands against the installed system node.
+/// Send program commands to the program adapter and keep vault commands on the system node.
 pub fn run(command: &str, matches: &ArgMatches, json_output: bool) -> ExitCode {
+    // Program commands run on the caller's node and must work without a local proxy vault.
+    if matches!(command, "secrets program init" | "secrets use") {
+        return super::proxy_program::run(command, matches, json_output);
+    }
     let state =
         infraternal_status::trusted_system_agent_state(&infraternal_status::Roots::detect());
     let Ok(Some(state)) = state else {

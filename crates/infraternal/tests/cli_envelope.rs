@@ -36,6 +36,36 @@ fn run(args: &[&str]) -> Output {
         .expect("run the real CLI")
 }
 
+/// The real CLI creates an owner-only proof without opening the proxy node state.
+#[cfg(all(feature = "plugin-secrets", target_os = "linux"))]
+#[test]
+fn credential_proxy_program_identity_uses_the_real_command() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let proof = fixture.path().join("program-proof");
+    let command = [
+        "--json",
+        "secrets",
+        "program",
+        "init",
+        proof.to_str().unwrap(),
+    ];
+    let created = run(&command);
+    assert!(created.status.success());
+    // Parse without dumping stdout so a future regression cannot print key bytes.
+    let receipt: Value = serde_json::from_slice(&created.stdout).unwrap();
+    assert_eq!(receipt["data"]["uid"].as_array().map(Vec::len), Some(16));
+    assert_eq!(
+        receipt["data"]["renewal_verifier"].as_array().map(Vec::len),
+        Some(32)
+    );
+    let metadata = proof.metadata().unwrap();
+    assert_eq!(metadata.len(), 48);
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    assert!(!run(&command).status.success());
+}
+
 /// Every non-empty line of standard output must be exactly one envelope.
 fn envelopes(label: &str, output: &Output) -> Vec<Value> {
     let text = String::from_utf8(output.stdout.clone()).expect("UTF-8 output");
