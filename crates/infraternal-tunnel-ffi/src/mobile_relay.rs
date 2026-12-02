@@ -63,6 +63,13 @@ impl EndpointUpdater for Engine {
             .unwrap_or_else(|_| Arc::new(|_| Ok(())))
     }
 
+    fn direct_move(
+        &self,
+        peer: &Peer,
+    ) -> io::Result<Option<infraternal_mesh_node::relay_path::DirectMove>> {
+        self.with_node(|node| node.node.relay_direct_move(peer).map(Some))
+    }
+
     fn restorer(&self, peer: &Peer) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
         let engine = self.clone();
         let key = active_peer_key(peer);
@@ -393,5 +400,38 @@ async fn wake_at(next: Option<Instant>) {
         tokio::time::sleep_until(next).await;
     } else {
         pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use infraternal_mesh_node::policy::model::Addresses;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    /// `Engine` overrides `EndpointUpdater::direct_move` rather than falling back to the
+    /// trait default `Ok(None)` (which would route candidate direct moves through
+    /// `handshake_starter`, marking the peer relayed and skipping the direct proof; #580, J1707 P1).
+    #[test]
+    fn engine_overrides_direct_move_instead_of_returning_none() {
+        let engine = Engine(Weak::new());
+        let peer = Peer {
+            key: PublicKey([7; 32]),
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(100, 64, 0, 2),
+                ipv6: Ipv6Addr::LOCALHOST,
+            },
+            endpoint: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51820)),
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let error = match engine.direct_move(&peer) {
+            Err(error) => error,
+            Ok(_) => panic!("direct_move must go through with_node, not default Ok(None)"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
     }
 }
