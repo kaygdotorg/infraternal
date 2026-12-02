@@ -15,7 +15,10 @@ use infraternal_plugin_api::authority::{SURFACE_HEADER, Surface};
 use serde_json::{Value, json};
 use std::{collections::HashSet, fmt::Write as _, pin::Pin, process::ExitCode, time::Duration};
 use tokio::net::TcpStream;
-use tokio_tungstenite::{client_async, tungstenite::Message};
+use tokio_tungstenite::{
+    client_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -665,23 +668,7 @@ async fn add_host_stream(
     input: Value,
     json_output: bool,
 ) -> Result<Value, ActionFailure> {
-    let request = Request::builder()
-        .method("GET")
-        .uri(websocket_url(server))
-        .header(HOST, host_header(server))
-        .header(SURFACE_HEADER, Surface::Cli.label())
-        .header(
-            AUTHORIZATION,
-            bearer_header(api_key).map_err(|()| {
-                ActionFailure::new(Exit::Failed, "The saved server key is invalid.")
-            })?,
-        );
-    let request = request.body(()).map_err(|_| {
-        ActionFailure::new(
-            Exit::Failed,
-            "The host setup request could not be prepared.",
-        )
-    })?;
+    let request = setup_socket_request(server, api_key)?;
     let stream = tls_stream(server).await.map_err(|()| {
         ActionFailure::new(
             Exit::Unreachable,
@@ -1237,8 +1224,24 @@ fn host_header(server: &Url) -> String {
     server[url::Position::BeforeHost..url::Position::AfterPort].to_owned()
 }
 
-fn websocket_url(server: &Url) -> String {
-    format!("wss://{}{}/v1/bootstrap/ws", host_header(server), "")
+/// Let Tungstenite create the upgrade headers before adding the scoped CLI identity.
+fn setup_socket_request(server: &Url, api_key: &str) -> Result<Request<()>, ActionFailure> {
+    let mut request = format!("wss://{}/v1/bootstrap/ws", host_header(server))
+        .into_client_request()
+        .map_err(|_| {
+            ActionFailure::new(
+                Exit::Failed,
+                "The host setup request could not be prepared.",
+            )
+        })?;
+    let mut bearer = bearer_header(api_key)
+        .map_err(|()| ActionFailure::new(Exit::Failed, "The saved server key is invalid."))?;
+    bearer.set_sensitive(true);
+    request.headers_mut().insert(AUTHORIZATION, bearer);
+    request
+        .headers_mut()
+        .insert(SURFACE_HEADER, HeaderValue::from_static(Surface::Cli.label()));
+    Ok(request)
 }
 
 fn step_label(step: &str) -> &'static str {
@@ -1412,6 +1415,32 @@ mod tests {
         let failure = super::people_request_failure(br#"{"code":"people_person_not_found"}"#);
         assert_eq!(failure.exit, Exit::NotFound);
         assert!(failure.message.starts_with("No person has that username."));
+    }
+
+    /// A scoped setup request completes the upgrade and carries exactly one identity.
+    #[tokio::test]
+    async fn scoped_host_setup_completes_the_websocket_handshake() {
+        use super::{AUTHORIZATION, Request, SURFACE_HEADER, Url, setup_socket_request};
+        use tokio_tungstenite::{accept_hdr_async, client_async};
+
+        let origin = Url::parse("https://fixture.invalid:7443").expect("fixture origin");
+        let request = setup_socket_request(&origin, "fixture-key")
+            .unwrap_or_else(|failure| panic!("setup request: {}", failure.message));
+        assert!(request.headers()[AUTHORIZATION].is_sensitive());
+        let (client, server) = tokio::io::duplex(4096);
+        let served = accept_hdr_async(server, |request: &Request<()>, response| {
+            assert_eq!(request.uri().path(), "/v1/bootstrap/ws");
+            assert_eq!(request.headers()[SURFACE_HEADER], "cli");
+            assert_eq!(request.headers().get_all(AUTHORIZATION).iter().count(), 1);
+            assert!(!request.headers().contains_key(hyper::header::COOKIE));
+            Ok(response)
+        });
+        let (client, server) = tokio::join!(client_async(request, client), served);
+        assert!(server.is_ok(), "server accepted the WebSocket request");
+        assert_eq!(
+            client.expect("client upgraded").1.status(),
+            StatusCode::SWITCHING_PROTOCOLS
+        );
     }
 
     /// Every hosted People request retains the exact action and target through CLI parsing.
