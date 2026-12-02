@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Applies display preferences for the app shell's lifetime. */
 import { isAccent } from "../../../../packages/ui/src/accent-picker";
-import { fontById, fontStack, loadFont } from "../../../../packages/ui/src/fonts";
+import { fontById, loadFont, uiFontStack } from "../../../../packages/ui/src/fonts";
 import { readLocal } from "../../../../packages/ui/src/local-pref";
 import { contrast, repair } from "../../../../packages/ui/src/theme-audit";
 import { THEMES } from "../../../../packages/ui/src/themes";
@@ -75,7 +75,7 @@ export function mountShellAppearance(stage: HTMLElement): () => void {
       if (!property) continue;
       const font = fontById(readLocal(appearanceKey(id))) ?? fontById(standard)!;
       void loadFont(font).catch(() => undefined);
-      rootStyle.setProperty(property, fontStack(font));
+      rootStyle.setProperty(property, uiFontStack(font));
     }
     applyAccent();
   };

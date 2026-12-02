@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** The Themes editor and the app shell's approved accent and font controls. */
 import { createAccentPicker } from "../../../../packages/ui/src/accent-picker";
-import { fontById, fontStack, loadFont, type MonoFont } from "../../../../packages/ui/src/fonts";
+import { fontById, fontStack, loadFont, uiFontStack, type MonoFont } from "../../../../packages/ui/src/fonts";
 import { createInsetGroup } from "../../../../packages/ui/src/inset-group";
 import { readLocal, writeLocal } from "../../../../packages/ui/src/local-pref";
 import { createSelect } from "../../../../packages/ui/src/select";
@@ -40,7 +40,7 @@ export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): ()
     const choices = other ? [other, ...catalog] : catalog;
     const select = createSelect({
       label, stage, value: current ?? standard, inline: true,
-      choices: choices.map((font) => ({ id: font.id, label: font.label, fontFamily: fontStack(font) })),
+      choices: choices.map((font) => ({ id: font.id, label: font.label, fontFamily: id === "terminal" ? fontStack(font) : uiFontStack(font) })),
       onOpen: () => { for (const font of choices) void loadFont(font).catch(() => undefined); },
       onChange: (value) => {
         if (id === "terminal") store.edit({ font: value });
