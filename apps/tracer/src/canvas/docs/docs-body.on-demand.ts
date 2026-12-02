@@ -67,16 +67,15 @@ export function openDocsPage(cx: Ctx, slug: string, heading: string | undefined)
  * Decides what a click on a link inside a docs page does. A heading link scrolls this window; a link to another docs page that has a window flies
  * to that window; any other link opens in a new tab. Modified clicks (command, control, shift or a non-primary button) are left to the browser.
  */
-function keepInCanvas(cx: Ctx, slug: string, page: Mounted, event: MouseEvent): void {
+function keepInReader(open: DocsReaderHost["open"], slug: string, page: Mounted, event: MouseEvent): void {
   const link = (event.target as Element | null)?.closest<HTMLAnchorElement>("a[href]");
   if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) return;
   const href = link.getAttribute("href") ?? "";
   if (href.startsWith("#")) { event.preventDefault(); goTo(page, decodeURIComponent(href.slice(1))); return; }
   const docs = /^\/docs\/([a-z0-9/-]*?)\/?(?:#(.+))?$/.exec(href);
   const target = docs ? docs[1] || "index" : undefined;
-  if (docs && target && target !== slug && cx.views.get("docs")?.wins.has(`d-${target}`)) {
+  if (docs && target && target !== slug && open(target, docs[2] ? decodeURIComponent(docs[2]) : undefined)) {
     event.preventDefault();
-    openDocsPage(cx, target, docs[2] ? decodeURIComponent(docs[2]) : undefined);
     return;
   }
   link.target = "_blank";
@@ -85,35 +84,54 @@ function keepInCanvas(cx: Ctx, slug: string, page: Mounted, event: MouseEvent): 
 
 /** Draws the page of `slug` into a docs window's body. Returns what to run when the window goes away. */
 export function mountDocsBody(cx: Ctx, slug: string, body: HTMLElement): () => void {
+  return mountDocsReader({
+    open: (page, heading) => openDocsPage(cx, page, heading),
+    failed: () => { cx.toast.show({ message: "The page couldn't load. Check your connection and try again.", tone: "error" }); },
+  }, slug, body);
+}
+
+/** The live layout supplies navigation while the shared reader owns the page body. */
+export interface DocsReaderHost {
+  open(slug: string, heading?: string): boolean;
+  failed(): void;
+}
+
+/** Mounts the existing reader in a live window and cancels its page request on close. */
+export function mountDocsReader(host: DocsReaderHost, slug: string, body: HTMLElement, heading?: string): () => void {
   const scroller = document.createElement("div");
   scroller.className = "dr-scroll";
   const article = document.createElement("article");
   article.className = "dr-page";
   scroller.append(article);
   body.append(scroller);
-  let gone = false;
+  const life = new AbortController();
+  const { signal } = life;
   const ready = (async () => {
     try {
-      const [, response] = await Promise.all([loadStyle(), fetch(`/docs/${slug.split("/").map(encodeURIComponent).join("/")}/fragment.html`)]);
+      const [, response] = await Promise.all([loadStyle(), fetch(`/docs/${slug.split("/").map(encodeURIComponent).join("/")}/fragment.html`, { signal })]);
       if (!response.ok) throw new Error(String(response.status));
       const html = await response.text();
-      if (gone) return;
+      if (signal.aborted) return;
       // The fragment is this build's own static output (docs-build.ts), served from the same origin.
       article.innerHTML = html;
     } catch {
-      if (!gone) cx.toast.show({ message: "The page couldn't load. Check your connection and try again.", tone: "error" });
+      if (!signal.aborted) host.failed();
     }
   })();
   const page: Mounted = { scroller, article, ready };
   mounted.set(slug, page);
   // The section being read in the contents, and copying code (doc-enhance.ts); started when the page is in the window.
   let stopEnhancing = (): void => {};
-  void ready.then(() => { if (!gone) stopEnhancing = enhanceDoc(article, scroller); });
-  const onClick = (event: MouseEvent): void => keepInCanvas(cx, slug, page, event);
+  void ready.then(() => {
+    if (signal.aborted) return;
+    stopEnhancing = enhanceDoc(article, scroller);
+    if (heading) goTo(page, heading);
+  });
+  const onClick = (event: MouseEvent): void => keepInReader(host.open, slug, page, event);
   article.addEventListener("click", onClick);
   if (wanted.has(slug)) { const id = wanted.get(slug); wanted.delete(slug); showHeading(slug, id); }
   return () => {
-    gone = true;
+    life.abort();
     stopEnhancing();
     article.removeEventListener("click", onClick);
     if (mounted.get(slug) === page) mounted.delete(slug);

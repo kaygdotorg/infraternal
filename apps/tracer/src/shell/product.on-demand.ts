@@ -9,11 +9,12 @@ import type { RowsSource } from "../canvas/settings-rows/source";
 import type { MeshSource } from "../canvas/mesh/source";
 import { mountShellAppearance } from "./appearance";
 import { mountShellBackdrop } from "./backdrop.on-demand";
-import { mountShell, type Shell } from "./index";
+import { mountShell, sectionLabel, type Shell } from "./index";
 import { createShellLayout, mountShellStrip } from "./layout";
 import { mountShellPhone } from "./phone";
 import { createWindowRegistry } from "./registry";
 import { addHostTarget, registerAddHosts, type AddHostServices } from "./sections/add-host";
+import { registerDocs } from "./sections/docs";
 import { registerConnection, type ConnectionSource } from "./sections/connection";
 import { consoleNavigation, registerConsole, type ConsoleServices } from "./sections/console";
 import { registerMesh } from "./sections/mesh";
@@ -70,6 +71,10 @@ export function mountProductShell(services: ProductShellServices): Shell {
   const layout = createShellLayout();
   let shell: Shell | undefined;
   let quick: QuickTerminalController | undefined;
+  const defaultTabs = ["console", "mesh", "app-windows", "docs"];
+  const savedTabs = readLocal("tracer.shell.phone-tabs");
+  let tabs = savedTabs === null ? defaultTabs : savedTabs.split(",").filter((id) => /^[a-z-]+$/.test(id)).slice(0, 4);
+  const tabListeners = new Set<() => void>();
   let windowEdges: "lines" | "cards" = readLocal("tracer.shell.edges") === "cards" ? "cards" : "lines";
   let settleWorkspace: (() => void) | undefined;
   const restored = services.workspace ? new Promise<void>((resolve) => { settleWorkspace = resolve; }) : undefined;
@@ -80,10 +85,18 @@ export function mountProductShell(services: ProductShellServices): Shell {
   registerConsole(registry, services.console);
   registerMesh(registry, { core, mesh, actions: connection, peopleAdmin: services.peopleAdmin });
   registerAddHosts(registry, services.addHosts);
+  registerDocs(registry, core.toast);
   const stopSettings = registerSettings(registry, {
     core, toast: core.toast, adapters: services.settings, rows: services.rows, createSearchIndex,
     open: (target, where) => shell?.open(target, where),
     refreshNavigation: () => shell?.refreshNavigation(),
+    phoneBar: {
+      choices: registry.sections().filter((id) => id !== "settings").map((id) => ({ id, title: sectionLabel(id) })),
+      defaults: defaultTabs,
+      get: () => tabs,
+      set(next) { tabs = [...next]; writeLocal("tracer.shell.phone-tabs", tabs.join(",")); for (const redraw of tabListeners) redraw(); },
+      onChange(refresh) { tabListeners.add(refresh); return () => tabListeners.delete(refresh); },
+    },
     windowEdges: {
       get: () => windowEdges,
       set(value) { windowEdges = value; writeLocal("tracer.shell.edges", value); shell?.refresh(); },
@@ -113,11 +126,14 @@ export function mountProductShell(services: ProductShellServices): Shell {
     ...mounted,
     isTerminal: (target) => Boolean(target.closest(".terminal-host")),
     search: () => core.showPalette(),
+    sections: () => mounted.sections().filter((section) => section.id === "settings" || tabs.includes(section.id)),
     get quickTerminal() { return quick?.available() ? () => quick?.toggle("pointer") : undefined; },
     resized: (px) => mounted.root.style.setProperty("--sh-dock-height", `${px}px`),
   });
   mounted.root.append(phone.root);
-  const stopPhone = mounted.onChange(() => phone.update());
+  const drawPhone = (): void => phone.update();
+  tabListeners.add(drawPhone);
+  const stopPhone = mounted.onChange(drawPhone);
   /** The phone and palette read the latest navigation model only after a data event. */
   const refreshNavigation = (): void => { mounted.refreshNavigation(); phone.update(); core.refreshPalette(); };
   quick = mountQuickTerminal({
@@ -148,6 +164,7 @@ export function mountProductShell(services: ProductShellServices): Shell {
       offPalette();
       for (const off of offNavigation) off?.();
       stopPhone();
+      tabListeners.clear();
       phone.dispose();
       quick?.dispose();
       stopSettings();

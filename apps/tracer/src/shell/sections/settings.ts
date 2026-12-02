@@ -18,6 +18,7 @@ import { createListSearch } from "../list-search";
 import { appShellEnabled, setAppShellEnabled } from "../preferences";
 import type { MountedView, ViewContext, WindowPlacement, WindowRegistry, WindowTarget } from "../registry";
 import { suffixRoute } from "../route";
+import { quickTerminalEnabled, setQuickTerminalEnabled } from "./quick-terminal";
 import { mountFrameMeter } from "../settings-meter";
 
 /** The existing signed-in Settings services and the shell's opener. */
@@ -249,16 +250,22 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
           for (const update of meterListeners) update();
         },
       });
+      const drawer = createSettingRow({
+        id: "quick-terminal", title: "Quick Terminal", explain: "", layout: "inline", value: quickTerminalEnabled(),
+        spec: { kind: "switch", default: false },
+        onSave: (on) => setQuickTerminalEnabled(on === true),
+      });
+      drawer.root.classList.add("ui-list-tint");
       row.root.classList.add("ui-list-tint");
       shellSwitch.root.classList.add("ui-list-tint");
       group.card.append(row.root);
-      shell.card.append(shellSwitch.root);
+      shell.card.append(shellSwitch.root, drawer.root);
       if (shellSwitch.note) shell.root.append(shellSwitch.note);
       context.body.append(shell.root, group.root);
       /** Matches the meter state when another Developer window changes it. */
       const sync = (): void => { row.set(Boolean(stopMeter)); };
       meterListeners.add(sync);
-      return { dispose() { meterListeners.delete(sync); shellSwitch.dispose(); row.dispose(); } };
+      return { dispose() { meterListeners.delete(sync); shellSwitch.dispose(); drawer.dispose(); row.dispose(); } };
     },
   });
 

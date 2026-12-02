@@ -6,7 +6,7 @@ import { writeClipboard } from "../../../../packages/ui/src/copy-feedback";
 import { ICONS } from "../../../../packages/ui/src/icons";
 import { isKeyboardLocked } from "../../../../packages/ui/src/keyboard-lock";
 import { bindCombo, platformCombo } from "../../../../packages/ui/src/shortcuts";
-import { viewIcon } from "../canvas/views/icons";
+import { lineIcon, viewIcon } from "../canvas/views/icons";
 import type { CoreScreen } from "../core-screen";
 import { createWindowFrame, type WindowFrame } from "./frame";
 import type { ShellLayout, ShellPlace, ShellWindow } from "./layout";
@@ -56,6 +56,8 @@ export interface Shell {
   windows(): Array<{ id: string; name: string; icon: string }>;
   activeSection(): string | undefined;
   sidebarOpen(): boolean;
+  back(): boolean;
+  canGoBack(): boolean;
   sections(): readonly CapsuleTab[];
   setOverlayActive(active: boolean): void;
   refresh(): void;
@@ -92,6 +94,10 @@ export function mountShell(options: ShellOptions): Shell {
   let overlayActive = false;
   let applyingRoute = false;
   let lastAddress = location.hash;
+  const historyId = crypto.randomUUID();
+
+  /** Returns the depth of this mount's page history, excluding the page that opened the app. */
+  const depth = (): number => history.state?.shellHistory === historyId ? history.state.shellDepth ?? 0 : 0;
   let arrangementKey = "";
   const slots = new Map<string, Slot>();
   const listeners = new Set<() => void>();
@@ -108,8 +114,8 @@ export function mountShell(options: ShellOptions): Shell {
       ? { section: place.section, target: focused.target }
       : "workspace" in place && focused ? { workspace: place.workspace, slot: focused.id } : place);
     if (!hash || hash === location.hash) return;
-    if (replace) history.replaceState(history.state, "", hash);
-    else history.pushState(history.state, "", hash);
+    if (replace) history.replaceState({ ...history.state, shellHistory: historyId, shellDepth: depth() }, "", hash);
+    else history.pushState({ ...history.state, shellHistory: historyId, shellDepth: depth() + 1 }, "", hash);
     lastAddress = hash;
   };
 
@@ -194,7 +200,7 @@ export function mountShell(options: ShellOptions): Shell {
     if (!definition) return;
     if (where === "separate") {
       const url = link(target);
-      if (url) window.open(url, "_blank", "noopener");
+      if (url) window.open(url, "_blank", "popup,noopener");
       return;
     }
     const place = layout.current().current;
@@ -283,7 +289,8 @@ export function mountShell(options: ShellOptions): Shell {
     for (const item of windows) {
       const definition = registry.get(item.target);
       if (slots.has(item.id) || !definition) continue;
-      const frame = createWindowFrame(core.stage, definition, {
+      const icon = definition.icon.startsWith("<svg") ? definition.icon : lineIcon(definition.icon);
+      const frame = createWindowFrame(core.stage, { ...definition, icon }, {
         id: item.id, target: item.target, focus: () => focus(item.id),
         close: () => close(item.id), open, link,
         replaceTarget(target) {
@@ -397,6 +404,7 @@ export function mountShell(options: ShellOptions): Shell {
       applyingRoute = false;
       launched = true;
     }
+    history.replaceState({ ...history.state, shellHistory: historyId, shellDepth: 0 }, "");
     render();
     writeAddress(true);
   };
@@ -419,6 +427,12 @@ export function mountShell(options: ShellOptions): Shell {
     phone: () => narrow.matches,
     activeSection() { const place = layout.current().current; return "section" in place ? place.section : undefined; },
     sidebarOpen: () => sidebarOpen,
+    canGoBack: () => depth() > 0,
+    back() {
+      if (depth() === 0) return false;
+      history.back();
+      return true;
+    },
     sections: sectionsForNavigation,
     refresh: render,
     setOverlayActive(active) {
