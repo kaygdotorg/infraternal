@@ -41,6 +41,7 @@ function wrap(kind) {
     };
 }
 
+/** The whole vector file: the account, the keys, and the recovery and passkey wraps. */
 const vector = {
     user_id: userId,
     recovery_key_hex: hex(recoveryKey),
