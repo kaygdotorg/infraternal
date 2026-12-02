@@ -14,10 +14,12 @@
  */
 import { CARD_LEVELS, activeGlass, GLASS_ADAPT_VARS, TINT_USERS, THEMES, glassTint, levelName, levelOpacity, mix, type Theme } from "./themes";
 import { ADAPT_LIMIT, ANY_BACKDROP, MAX_DRIFT, MAX_SHIFT, hexToRgb, luminanceOf, solveGlass, type BackdropRange, type GlassFills, type GlassRole, type GlassSolution } from "./glass-contrast";
+import { cardSurface, contrast, repair, rolesOf } from "./theme-audit";
 
 // The product loads the glass solver and its colour roles through this same lazy boundary.
 export { GLASS_CEILING, MAX_DRIFT, MAX_SHIFT, hexToRgb, luminanceOf, solveGlass, type BackdropRange, type GlassSolution, type Rgb } from "./glass-contrast";
-export { cardSurface, contrast, repair, rolesOf } from "./theme-audit";
+/** Colour inputs that share the lazy glass solver for both product frames. */
+export const glassColours = { cardSurface, contrast, repair, rolesOf };
 
 /**
  * The fill opacity a glass card starts from: the active look's tint (0 to 1) when the root carries a look, else `undefined`.

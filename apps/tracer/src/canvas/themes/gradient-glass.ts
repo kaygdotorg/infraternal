@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Solves contrast for the translucent window and card materials over built-in gradients (D365, #694). */
-import { GLASS_CEILING, MAX_DRIFT, MAX_SHIFT, glassFills, glassRoles, hexToRgb, rolesOf, solveGlass, type BackdropRange, type GlassSolution, type Rgb } from "../../../../../packages/ui/src/glass-rules.on-demand";
+import { GLASS_CEILING, MAX_DRIFT, MAX_SHIFT, glassColours, glassFills, glassRoles, hexToRgb, solveGlass, type BackdropRange, type GlassSolution, type Rgb } from "../../../../../packages/ui/src/glass-rules.on-demand";
 import { glassTint, mix, type Ansi, type Theme } from "../../../../../packages/ui/src/themes";
 import { gradientsFor, isShaderBackground, shaderBackdropBounds } from "./gradients";
 
@@ -55,7 +55,7 @@ export const isTerminalRole = (role: string): boolean => role.startsWith("ansi "
 
 /** Keep the safe glass tint. Control text can gain lightness over its hover and selection fills. */
 function solveWindow(theme: Theme, nominal: number, range: BackdropRange): GlassSolution {
-  const all = [...rolesOf(theme), { role: "secondary", colour: mix(theme.fg, theme.bg, 0.2), need: 4.5 }];
+  const all = [...glassColours.rolesOf(theme), { role: "secondary", colour: mix(theme.fg, theme.bg, 0.2), need: 4.5 }];
   const tint = hexToRgb(theme.bg);
   const limits = { range, maxAlpha: GLASS_CEILING, maxShift: MAX_SHIFT, maxDrift: MAX_DRIFT };
   const base = solveGlass(tint, nominal, theme.dark, all, limits);

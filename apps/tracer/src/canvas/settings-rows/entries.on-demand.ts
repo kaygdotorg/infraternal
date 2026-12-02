@@ -3,7 +3,8 @@
  * The ⌘K rows of Settings (issue #304), on demand (D188): they name every setting and so need its wording (`definitions.on-demand.ts`).
  * The palette asks for them once it is open; until they arrive it shows the group rows.
  */
-import { formatValue, type SettingValue } from "../../../../../packages/ui/src/setting-value";
+import { settingDisplay } from "../../../../../packages/ui/src/setting-row";
+import type { SettingValue } from "../../../../../packages/ui/src/setting-value";
 import type { OutlineEntry } from "../views/settings-outline";
 import type { ComponentDef } from "./catalog";
 import { SETTING_DEFS, defaultOf, type SettingDef } from "./definitions.on-demand";
@@ -23,7 +24,7 @@ export function entriesOf(map: readonly ComponentDef[], valueOf: (s: SettingDef,
     out.push({ label: `${comp.title} › ${group.title}`, hint: "settings", icon, action: `canvas:settings:${comp.id}.${group.id}` });
     if (group.people) out.push({ label: "Invite someone", hint: "People", icon, action: "canvas:settings:people.everyone.invite" });
     for (const s of (group.settings ?? []).filter(backed).map((id) => SETTING_DEFS[id]!)) {
-      out.push({ label: s.title, hint: `${comp.title} › ${group.title} · ${formatValue(s.spec, valueOf(s, defaultOf(s)))} · ${s.explain} ${s.keywords ?? ""}`, icon, action: `canvas:settings:${comp.id}.${group.id}.${s.id}` });
+      out.push({ label: s.title, hint: `${comp.title} › ${group.title} · ${settingDisplay.formatValue(s.spec, valueOf(s, defaultOf(s)))} · ${s.explain} ${s.keywords ?? ""}`, icon, action: `canvas:settings:${comp.id}.${group.id}.${s.id}` });
     }
   }
   return out;

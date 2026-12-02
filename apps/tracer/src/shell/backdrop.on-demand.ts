@@ -2,14 +2,14 @@
 /** Mounts the product's still Mesh and Silk backgrounds beneath the shell. */
 import { THEMES } from "../../../../packages/ui/src/themes";
 import { isShaderBackground } from "../canvas/themes/backgrounds";
-import { createShaderBackdropHost } from "../canvas/themes/gradients";
+import { mountShaderLayer } from "../canvas/themes/paint.on-demand";
 import { themeStore } from "../canvas/themes/controller";
 
 /** Follows the selected theme until this shell is disposed. */
 export function mountShellBackdrop(stage: HTMLElement): () => void {
   const store = themeStore();
   if (!store) return () => undefined;
-  const layer = createShaderBackdropHost(stage);
+  const layer = mountShaderLayer(stage);
   let currentBackground = "";
   let currentColors = "";
   /** Tint, blur and font changes alone do not redraw the background. */
