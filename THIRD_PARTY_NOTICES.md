@@ -59,6 +59,7 @@ release or the repository on 2026-11-04. Each font is fetched by a browser only 
 |---|---|---|
 | Iosevka | github.com/be5invis/Iosevka v34.9.1 | SIL OFL 1.1 |
 | Victor Mono | github.com/rubjo/victor-mono v1.5.6 | SIL OFL 1.1 |
+| Departure Mono | departuremono.com v1.500 (`DepartureMono-1.500.zip`, sha256 `bf3e48059aeef4617ec585bdea81dcc3491c576b3e7a472f52faf40e09ee5c3a`), by Helena Zhang | SIL OFL 1.1; the upstream `woff2` is shipped unmodified, so its names stay, with its licence text in `fonts/departure-mono/OFL.txt` |
 | Recursive Mono | github.com/arrowtype/recursive v1.085 | SIL OFL 1.1 |
 | Martian Mono | github.com/evilmartians/mono v1.1.0 | SIL OFL 1.1 |
 | Intel One Mono | github.com/intel/intel-one-mono V1.4.0 | SIL OFL 1.1 |

@@ -203,6 +203,7 @@ const FONT_IDS: &[&str] = &[
     "source-code-pro",
     "iosevka",
     "victor-mono",
+    "departure-mono",
     "recursive-mono",
     "martian-mono",
     "intel-one-mono",
