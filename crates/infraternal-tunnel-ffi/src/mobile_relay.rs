@@ -403,6 +403,7 @@ async fn wake_at(next: Option<Instant>) {
     }
 }
 
+/// Unit tests for the mobile relay's `EndpointUpdater` implementation.
 #[cfg(test)]
 mod tests {
     use super::*;

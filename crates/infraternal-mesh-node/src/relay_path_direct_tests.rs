@@ -867,9 +867,7 @@ async fn leaving_direct_without_a_relay_link_ends_the_running_proof() {
     // Clear all relay links on both ends so `settle` sees `changed == false`.
     for peer in [&peer0, &peer1] {
         let mut state = lock(&peer.state);
-        for slot in &mut state.links {
-            *slot = None;
-        }
+        state.links.fill(None);
         state.active = None;
         assert!(lock(&peer.proof).is_some(), "proof task must be running");
     }
@@ -905,9 +903,7 @@ async fn redirect_leaving_direct_without_a_relay_link_ends_the_running_proof() {
     let host0 = HostId([2; 16]);
     {
         let mut state = lock(&peer0.state);
-        for slot in &mut state.links {
-            *slot = None;
-        }
+        state.links.fill(None);
         state.active = None;
         assert!(lock(&peer0.proof).is_some(), "proof task must be running");
     }

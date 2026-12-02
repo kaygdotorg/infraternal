@@ -4083,8 +4083,8 @@ mod tests {
             .set_endpoint(peer_key, relay_addr, true)
             .await
             .expect("simulate relayed data moving endpoint back to shim");
-        let mut stale = [0_u8; 256];
-        while direct.try_recv_from(&mut stale).is_ok() {}
+        let mut discard = [0_u8; 256];
+        while direct.try_recv_from(&mut discard).is_ok() {}
         let (answered, proof) = tokio::sync::oneshot::channel();
         state
             .prove_direct(peer_key, direct_addr, left, answered)
