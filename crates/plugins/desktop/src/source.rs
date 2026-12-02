@@ -302,6 +302,16 @@ impl Worker {
             .try_lock()
             .is_ok_and(|job| job.handle.as_ref().is_none_or(JoinHandle::is_finished))
     }
+    /// Only a joined, successful cleanup lets this exact worker be replaced.
+    fn cleanup_confirmed(&self) -> bool {
+        self.join.try_lock().is_ok_and(|job| {
+            job.handle.is_none()
+                && job
+                    .result
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.cleanup.is_ok())
+        })
+    }
     /// Waits for the task to end and returns its outcome. The first caller does
     /// the join; later callers get the same remembered result.
     async fn outcome(&self) -> Outcome {
@@ -853,61 +863,70 @@ impl SourceBridge {
         }
         let id = Uuid::from_bytes(*session_id);
         self.retire_previous(id).await?;
-        let finished = {
-            let mut state = self.0.state.lock().map_err(|_| ())?;
-            if !state.enabled
-                || state
-                    .native_caps
-                    .is_some_and(|caps| caps & WIRE.capability == 0)
+        self.attach_capture(id, lane, delivery)?
+            .await
+            .map_err(|_| ())?
+    }
+
+    /// Offers a lane after the asynchronous cleanup check. Another caller
+    /// can finish or join the previous worker before this lock is taken.
+    fn attach_capture(
+        &self,
+        id: Uuid,
+        lane: Arc<dyn WireLane>,
+        delivery: Delivery,
+    ) -> Result<oneshot::Receiver<Result<(), ()>>, ()> {
+        let mut state = self.0.state.lock().map_err(|_| ())?;
+        if !state.enabled
+            || state
+                .native_caps
+                .is_some_and(|caps| caps & WIRE.capability == 0)
+        {
+            return Err(());
+        }
+        let record = state.prepared.get_mut(&id).ok_or(())?;
+        if record.stopping || record.metadata.gone.load(Ordering::Acquire) {
+            return Err(());
+        }
+        if let Some(worker) = &record.worker
+            && !worker.finished()
+        {
+            worker.attach(lane, delivery)
+        } else {
+            // Check the worker still in this record. A concurrent caller
+            // may have joined it after our early check, with a failed cleanup.
+            if record
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.cleanup_confirmed())
             {
                 return Err(());
             }
-            let record = state.prepared.get_mut(&id).ok_or(())?;
-            if record.stopping || record.metadata.gone.load(Ordering::Acquire) {
-                return Err(());
-            }
-            if let Some(worker) = &record.worker
-                && !worker.finished()
-            {
-                worker.attach(lane, delivery)?
-            } else {
-                // A finished worker may have ended after the first join check.
-                // Do not replace it until a later open can confirm its cleanup.
-                if record.worker.as_ref().is_some_and(|worker| {
-                    worker
-                        .join
-                        .try_lock()
-                        .map_or(true, |job| job.handle.is_some())
-                }) {
-                    return Err(());
-                }
-                let (stop, cancelled) = watch::channel(false);
-                let (commands, requests) = mpsc::channel(4);
-                let (attachment, incoming) = mpsc::channel(1);
-                let config = self.0.config.clone();
-                let metadata = record.metadata.clone();
-                let repair = commands.clone();
-                let task = tokio::spawn(async move {
-                    crate::source_worker::run(
-                        config,
-                        crate::source_worker::Capture {
-                            id,
-                            metadata,
-                            incoming,
-                            cancelled,
-                            requests,
-                            repair,
-                        },
-                    )
-                    .await
-                });
-                let worker = Worker::new(stop, Some(attachment), Some(commands), task);
-                let finished = worker.attach(lane, delivery);
-                record.worker = Some(worker);
-                finished?
-            }
-        };
-        finished.await.map_err(|_| ())?
+            let (stop, cancelled) = watch::channel(false);
+            let (commands, requests) = mpsc::channel(4);
+            let (attachment, incoming) = mpsc::channel(1);
+            let config = self.0.config.clone();
+            let metadata = record.metadata.clone();
+            let repair = commands.clone();
+            let task = tokio::spawn(async move {
+                crate::source_worker::run(
+                    config,
+                    crate::source_worker::Capture {
+                        id,
+                        metadata,
+                        incoming,
+                        cancelled,
+                        requests,
+                        repair,
+                    },
+                )
+                .await
+            });
+            let worker = Worker::new(stop, Some(attachment), Some(commands), task);
+            let finished = worker.attach(lane, delivery);
+            record.worker = Some(worker);
+            finished
+        }
     }
 }
 impl AgentPlugin for SourceBridge {

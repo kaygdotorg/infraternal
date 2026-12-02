@@ -42,6 +42,46 @@ impl WireLane for UnusedLane {
     fn retire(&self) {}
 }
 
+/// A concurrent join can publish failed cleanup after the attach precheck.
+#[tokio::test]
+async fn attach_rechecks_cleanup_after_concurrent_join() {
+    let bridge = SourceBridge::new("missing-runtime".into(), "missing-helper".into(), 2);
+    bridge.set_enabled(true).await.unwrap();
+    let id = Uuid::from_u128(1);
+    bridge.prepare(id, start()).unwrap();
+    let worker = Worker::new(
+        watch::channel(false).0,
+        None,
+        None,
+        tokio::spawn(async { Outcome::failed(Err(PluginError::Rejected)) }),
+    );
+    bridge
+        .0
+        .state
+        .lock()
+        .unwrap()
+        .prepared
+        .get_mut(&id)
+        .unwrap()
+        .worker = Some(worker.clone());
+    let concurrent_join = worker.join.lock().await;
+    bridge.retire_previous(id).await.unwrap();
+    drop(concurrent_join);
+    assert!(worker.retire().await.is_err());
+
+    assert!(
+        bridge
+            .attach_capture(id, Arc::new(UnusedLane), Delivery::Reliable)
+            .is_err(),
+        "a later attach replaced a worker whose cleanup failed"
+    );
+    let state = bridge.0.state.lock().unwrap();
+    assert!(Arc::ptr_eq(
+        state.prepared[&id].worker.as_ref().unwrap(),
+        &worker
+    ));
+}
+
 /// A known session only accepts a lane while both the bridge and the record allow it.
 #[tokio::test]
 async fn attach_refuses_each_closed_admission_gate() {
