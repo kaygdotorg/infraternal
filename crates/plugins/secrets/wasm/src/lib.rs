@@ -146,6 +146,24 @@ impl Session {
         scrubbed(|| self.inner.unlock_with_passkey_prf(Some(key), &wrap)).map_err(JsError::from)
     }
 
+    /// Unlocks with the recovery key's 32 bytes and the account's recovery wrap.
+    /// The copy of the bytes inside the module is wiped. Turning the 24 words
+    /// into the 32 bytes, and the wait that account recovery imposes, happen
+    /// outside this call.
+    ///
+    /// # Errors
+    /// Fails if the key is not 32 bytes or does not open the wrap.
+    #[wasm_bindgen(js_name = unlockWithRecovery)]
+    pub fn unlock_with_recovery(&mut self, key: Vec<u8>, wrap: &str) -> Result<(), JsError> {
+        let key = Zeroizing::new(key);
+        let key: &[u8; 32] = key
+            .as_slice()
+            .try_into()
+            .map_err(|_| JsError::from(UnlockError::InvalidWrapField("recovery key")))?;
+        let wrap: AccountKeyWrap = message(wrap)?;
+        scrubbed(|| self.inner.unlock_with_recovery(key, &wrap)).map_err(JsError::from)
+    }
+
     /// Starts unlocking this device by QR code; returns the message for the
     /// server.
     ///

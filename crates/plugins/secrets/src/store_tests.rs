@@ -51,7 +51,7 @@ impl Fixture {
             dir,
             authority,
             store,
-            vault_id: VaultId::generate(),
+            vault_id: VaultId::generate().expect("os random"),
         }
     }
 
