@@ -1,0 +1,157 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
+# App shell port
+
+J1616 · [#691](https://git.kayg.org/kayg/infraternal/issues/691) · D418, D423–D425
+
+The signed-in Tracer entry mounts the real shell when the device-local
+Developer switch is on. The switch starts off. Switching surfaces remounts
+the signed-in UI and releases its previous subscriptions and keyboard
+capture. The source for the port is preview commit `e8b454510`.
+
+## Module map
+
+All paths below are relative to `apps/tracer/src/shell/` unless stated.
+
+| Module | Owner | Role |
+| --- | --- | --- |
+| `registry.ts`, `route.ts` | J1616 | Window definitions, hash codec, browser history |
+| `index.ts`, `frame.ts`, `title-pill.ts`, `sidebar.ts` | J1616 | Signed-in mount and teardown, window slots and heading, sidebar, shared controls |
+| `sections/console.ts` | J1617 | Session inventory and live terminal, app and screen mounts |
+| `sections/mesh.ts` | J1618 | Nodes, rules and guided flows using existing permissions |
+| `sections/settings.ts` | J1619 | Live settings catalog, appearance and palette adapters |
+| `layout.ts`, `workspaces.ts`, `phone.ts` | J1620 | Layout adapter, encrypted sync, workspace commands and phone gestures |
+| `sections/connection.ts` | J1616 | Connection status and live path from the existing transport |
+| `packages/ui` | J1616 | Shared preview components and styles, with tests and usage docs |
+
+Section modules export `registerConsole`, `registerMesh`, or
+`registerSettings`. These take the shared registry and the section's live
+dependencies. The shell composition root owns those dependencies and the
+per-account lifetime. It passes existing services through the section
+registration, so views use the same inventory, access checks, and connection
+as the signed-in app. J1616 owns the shared primitives, including Follow
+Terminal, the grouped list, inset group, window card, title pill support,
+edge, split handle, row menu, toolbar capsule, capsule tabs, access picker,
+impact review and Markdown note. Sections own their data and actions.
+
+J1620 owns the browser workspace transport and the layout adapter. J1598
+owns the layout model. Expose it at the existing WASM boundary when that
+binding is approved; use one TypeScript implementation behind `layout.ts`
+until then. J1608 owns the authenticated store and its envelope. J1620
+consumes `workspace.state` / `workspace.save` through the existing plugin
+stream with account-owned keys and expected head. Save committed changes
+only. Clear the adapter on account change. A failed or locked load leaves
+saving disabled until a head is known.
+
+## Window registry
+
+A persisted content reference consists of `section`, `kind` and `ref`.
+These map to J1598's `Content`, where `ref` is `reference`. The layout owns
+a separate UUID for each window instance. One resource can appear in many
+windows. `ref` is an opaque stable ID, or the empty string for a singleton.
+Use IDs from the live service.
+
+```ts
+interface WindowTarget {
+  readonly section: SectionId;
+  readonly kind: string;
+  readonly ref: string;
+}
+
+interface WindowDefinition {
+  readonly section: SectionId;
+  readonly kind: string;
+  readonly title: string;
+  readonly icon: string; // Trusted shared icon markup.
+  readonly route: WindowRoute;
+  mount(context: ViewContext): MountedView | Promise<MountedView>;
+}
+
+interface WindowRoute {
+  format(ref: string): readonly string[];
+  parse(parts: readonly string[]): string | undefined;
+}
+
+interface MountedView {
+  setActive?(active: boolean): void;
+  focus?(): void;
+  dispose(): void;
+}
+
+interface ViewContext {
+  readonly id: string;
+  readonly target: WindowTarget;
+  readonly body: HTMLElement;
+  readonly signal: AbortSignal;
+  setTitle(title: string, parent?: string): void;
+  setHeading(heading?: string): void;
+  focus(): void;
+  open(target: WindowTarget, where?: "current" | "beside" | "separate"): void;
+  link(target: WindowTarget): string;
+  setCapture(active: boolean): void;
+}
+
+interface WindowRegistry {
+  register(definition: WindowDefinition): void;
+  get(target: WindowTarget): WindowDefinition | undefined;
+}
+```
+
+`frame.ts` owns the window card and header. The body can update the title
+as live data arrives. An information view can set the current visible
+heading, which takes the place of the title in the pill while it applies.
+Interactive views use the resource title. The pill keeps the same menu and
+accessible name across those changes. The section owns body semantics,
+including heading levels. Use the shared inset group for grouped settings
+rows.
+
+`body` is specific to a mount. Mounts live while their window remains in
+the active arrangement. Layout edits, focus changes, scrolling and phone
+steps keep the same mount when the instance ID and target match. Phone
+steps use visibility and `setActive` to keep the terminal alive. Closing,
+changing target, changing arrangement or ending the signed-in UI aborts
+the signal and disposes the instance. A late async mount is disposed as
+soon as it resolves. Disposal releases the view and its listeners. A
+terminal session ends only through its existing explicit close action.
+The shell releases capture if the captured window loses focus. The view
+owns terminal input and existing transport hooks.
+
+## Addresses and launch
+
+The shell owns `#/section/…` and `#/workspaces/<workspace-id>`. Each
+registered window route matches the complete suffix after the section.
+Formatters return unescaped segments. The codec encodes and decodes each
+segment once, so an ID may contain a slash. Route patterns within a
+section must be disjoint. View registration controls whether a route can
+mount. Access comes from the same live service as the view.
+
+| Target | Address |
+| --- | --- |
+| Console inventory | `#/console` |
+| Terminal session | `#/console/terminal/<session-id>` |
+| App or screen | `#/app-windows/app/<id>` or `#/app-windows/screen/<id>` |
+| Mesh nodes or a node | `#/mesh` or `#/mesh/nodes/<node-id>` |
+| Access rules or a rule | `#/mesh/access-rules` or `#/mesh/access-rules/<rule-id>` |
+| Connection | `#/settings/connection` |
+| Settings page or group | `#/settings/<page>` or `#/settings/<page>/<group>` |
+| Add hosts | `#/mesh/add-host` |
+| Docs | `#/docs` or `#/docs/<path-segment>/…` |
+| Named workspace | `#/workspaces/<workspace-id>` |
+
+Use the active URL on launch when it resolves, then the saved place and
+focus, then Console. Back and Forward apply a route without adding another
+history entry. Direct opening and explicit navigation write history. A
+restored page can replace the current address. Reopening a workspace
+already open in a separate app window should focus that instance where
+the platform supports it. The phone bar stays within the same horizontal
+viewport, shows up to four chosen sections plus Settings, and keeps Search
+as a separate action.
+
+For palette actions, Return focuses or opens the target in place,
+Cmd+Return opens it beside the focused window and Option+Return opens the
+canonical link separately. Search uses the existing palette entry and
+shares the D425 search core when it arrives. The backdrop mounts once
+below the shell frame. The frame and persistent subscriptions own no idle
+render loop. Input, resize, focus, theme, stream and store events can wake
+them. Only a finite transition or the explicit Developer frame meter can
+request consecutive frames.
