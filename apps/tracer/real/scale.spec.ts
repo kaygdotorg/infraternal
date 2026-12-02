@@ -235,24 +235,31 @@ async function checkSizesAgree(): Promise<void> {
   for (const view of layout.views) if (view.layout.type === "tiled") for (const column of view.layout.columns) for (const window of column.windows) {
     if (window.target.type === "session") sessionOf.set(window.id, window.target.id.replaceAll("-", "").toLowerCase());
   }
-  const toldBySession = new Map<string, string>();
+  // One live stream per session: a session on two streams, or a window with none, is a failure and not a pass with fewer entries.
+  const toldBySession = new Map<string, string[]>();
   for (const bridge of server.bridges) {
     if (bridge.closed) continue; // a closed socket's records are stale
     for (const [stream, sessions] of bridge.attached) {
       const size = bridge.lastResize.get(stream);
       if (bridge.detached.includes(stream) || !size || sessions.length === 0) continue;
-      toldBySession.set(sessions.at(-1)!, `${size.cols}x${size.rows}`);
+      const session = sessions.at(-1)!;
+      toldBySession.set(session, [...(toldBySession.get(session) ?? []), `${size.cols}x${size.rows}`]);
     }
   }
   const drawn = await gridsInPage(page);
   const mismatches: string[] = [];
+  const sessions = new Set<string>();
   for (const [windowId, grid] of drawn) {
     const session = sessionOf.get(windowId);
-    const told = session ? toldBySession.get(session) : undefined;
-    if (told !== grid) mismatches.push(`${windowId}: drawn ${grid}, session ${session ?? "unknown"}, told ${told ?? "none"}`);
+    if (session) sessions.add(session);
+    const told = session ? (toldBySession.get(session) ?? []) : [];
+    if (told.length !== 1 || told[0] !== grid) mismatches.push(`${windowId}: drawn ${grid}, session ${session ?? "unknown"}, told ${told.join(",") || "none"}`);
   }
-  console.log(`SCALE ${LABEL} n=${N} sizes ${JSON.stringify({ windows: drawn.size, sessions: sessionOf.size, streams: toldBySession.size, distinctDrawn: [...new Set(drawn.values())], mismatches: mismatches.slice(0, 5) })}`);
+  const streamCount = [...toldBySession.values()].reduce((sum, list) => sum + list.length, 0);
+  console.log(`SCALE ${LABEL} n=${N} sizes ${JSON.stringify({ windows: drawn.size, sessions: sessions.size, streams: streamCount, distinctDrawn: [...new Set(drawn.values())], mismatches: mismatches.slice(0, 5) })}`);
   expect(drawn.size, "every window is counted").toBe(N);
+  expect(sessions.size, "every window has its own session").toBe(N);
+  expect(streamCount, "exactly one live stream per window").toBe(N);
   expect(mismatches, "each window's grid is the last size the server was told for its own session").toEqual([]);
   // The program's answer goes to a file the test reads: the shell runs as this user, and the check does not depend on the fixture's output recording.
   const answers = await mkdtemp(join(tmpdir(), "sz"));
