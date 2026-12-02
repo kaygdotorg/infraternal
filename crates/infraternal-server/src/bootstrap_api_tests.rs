@@ -747,6 +747,49 @@ async fn scoped_root_uses_the_same_action_challenge_on_api_and_cli() {
     server.abort();
 }
 
+/// The CLI's direct route may not register a root host for a scoped key without the approval
+/// challenge that the hosted route requires (D339, D427). The refusal registers nothing and
+/// reaches no backend call.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn direct_setup_root_returns_the_approval_challenge_and_registers_nothing() {
+    use infraternal_plugin_ssh::direct_setup::SetupTarget;
+    let (_, owner, _, backend, address, server, pool, _) = fixture_with_direct(false, true).await;
+    let token = "fixture-direct-root-never-print";
+    let at = now().unwrap();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'j1713-cli','[\"hosts:write\"]',?,?,0)")
+        .bind(crate::auth::hash(token)).bind(owner).bind(at).bind(at + 3600)
+        .execute(&pool).await.unwrap();
+    let mut socket = direct_socket(address, token).await;
+    let request = SetupTarget {
+        address: "root@fixture".to_owned(),
+        root: true,
+        check: "INFRATERNAL_CHECK_V1\nLinux\nx86_64\nsystemd\n0\nno\nyes\nyes\nno\n".to_owned(),
+    };
+    socket
+        .send(ClientMessage::Text(
+            serde_json::to_string(&request).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let event: serde_json::Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
+    assert_eq!(event["type"], "challenge");
+    assert_eq!(event["code"], "approval_needed");
+    assert_eq!(event["action_id"], "ssh.start");
+    assert_eq!(backend.0.load(Ordering::SeqCst), 0, "no backend call");
+    let hosts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hosts")
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(0);
+    assert_eq!(hosts, 0, "no host record");
+    server.abort();
+}
+
 /// J137 P3-5: a key-driven add-host audits every target it names, and keeps a target id
 /// only when it is a valid host identifier.
 #[cfg(feature = "remote")]

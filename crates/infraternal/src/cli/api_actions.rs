@@ -569,7 +569,7 @@ fn host_setup_failure(event: Value) -> ActionFailure {
     ActionFailure::new(exit, "Host setup failed.").with_details(details, event)
 }
 
-/// Convert a scoped host setup failure into the shared CLI envelope.
+/// Present the bootstrap route’s refusal without choosing the required proof.
 #[cfg(any(feature = "ssh", test))]
 fn bootstrap_event_failure(event: Value) -> ActionFailure {
     let (exit, message) = match event["error"].as_str().unwrap_or_default() {

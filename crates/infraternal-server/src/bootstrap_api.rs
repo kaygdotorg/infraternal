@@ -493,22 +493,36 @@ async fn scoped_root_challenge(
     target
         .validate()
         .map_err(|_| "invalid host setup request")?;
+    root_challenge(api, &caller.identity, caller.surface, &target.id).await
+}
+
+/// Admit a root host request from a scoped key through the governed gate. Every route that can
+/// register a root host (hosted and direct) uses this one decision (D339, D427). Only a typed
+/// approval challenge is an answer; an admitted call is refused too, since no approval has been
+/// claimed here.
+#[cfg(feature = "remote")]
+pub(super) async fn root_challenge(
+    api: &Api,
+    identity: &AuthorizedKey,
+    surface: Surface,
+    target_id: &str,
+) -> Result<ChallengeEvent<'static>, &'static str> {
     let action = infraternal_plugin_ssh::manifest::START
         .with_api_access(infraternal_plugin_ssh::manifest::START.api_scope, true);
     let gate = Gate {
         pool: api.auth.pool().clone(),
-        surface: caller.surface,
+        surface,
         caller: Caller::Key {
             auth: api.auth.clone(),
-            person: caller.identity.person_id.clone(),
-            key_hash: caller.identity.key_id.clone(),
+            person: identity.person_id.clone(),
+            key_hash: identity.key_id.clone(),
         },
         refusal: Arc::default(),
     };
     let result = gate
         .admit(&ActionCall {
             action,
-            target: Some(target.id.clone()),
+            target: Some(target_id.to_owned()),
             grant: &RootInstallOwner,
         })
         .await;

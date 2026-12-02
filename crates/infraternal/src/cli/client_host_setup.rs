@@ -433,6 +433,9 @@ async fn open(
     expected: Option<&DirectTarget>,
 ) -> Result<Arc<dyn SshSession>, ActionFailure> {
     let mut confirmed = None;
+    // On a retry the local-agent public-key login may reach a changed target before its receipt
+    // is checked. That login sends a signature, never a password, and agent forwarding is
+    // off, so no secret leaves this device. Only the password step waits for the receipt.
     let mut result = ssh
         .open_direct(destination.clone(), Credentials::LocalAgent, expected)
         .await;

@@ -273,7 +273,9 @@ from a device that can reach the Linux target over SSH. Load your key into your
 local SSH agent, or enter the target's SSH password when prompted in a terminal.
 Verify the fingerprint with the host operator before accepting a new key.
 The target needs HTTPS access to `infraternal.com` and OpenSSH 8.1 or later to
-download and verify the server's signed release. Direct setup refuses configured
+download and verify the server's signed release. The device that runs the command
+needs OpenSSH 8.5 or later: setup reads the numeric peer and host key from its
+diagnostic log, and an older client waits 30 seconds and then fails. Direct setup refuses configured
 SSH proxies. Use `--root` to consent to installing as root. Use a known host key
 and a loaded local SSH key when running with `--json`.
 If setup stops, run the same command from the same device. The CLI saves the

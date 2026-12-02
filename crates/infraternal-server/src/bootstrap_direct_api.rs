@@ -1,6 +1,6 @@
 //! Issues and retires join records for CLI-driven SSH setup without touching SSH.
 
-use super::{Api, key_owner, now};
+use super::{Api, key_owner, now, root_challenge};
 use crate::api_actions::{AuthorizedKey, bearer_token};
 use axum::{
     extract::{
@@ -10,6 +10,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use infraternal_plugin_api::authority::{SURFACE_HEADER, Surface};
 use infraternal_plugin_ssh::{
     bootstrap::{Authority, PreparedHostKey},
     direct_setup::{
@@ -28,6 +29,8 @@ use uuid::Uuid;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Permit several SSH idle windows for validation and key generation between receipts.
 const STAGING_IDLE: Duration = Duration::from_secs(90);
+/// The whole staging stage, however many receipts advance. Release files are tens of MiB.
+const STAGING_TOTAL: Duration = Duration::from_secs(1200);
 /// After the invitation, the target must report service startup.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -46,6 +49,11 @@ pub(super) async fn upgrade(
         Ok(_) => return StatusCode::FORBIDDEN.into_response(),
         Err(status) => return status.into_response(),
     };
+    let surface = Surface::reported(
+        headers
+            .get(SURFACE_HEADER)
+            .and_then(|value| value.to_str().ok()),
+    );
     let Ok(activity) = api.runner.activity() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -57,12 +65,12 @@ pub(super) async fn upgrade(
         .on_upgrade(move |mut socket| async move {
             let _activity = activity;
             let _permit = permit;
-            run(&api, &identity, &mut socket).await;
+            run(&api, &identity, surface, &mut socket).await;
         })
 }
 
 /// Keep retirement ownership outside the cancellable protocol future.
-async fn run(api: &Api, identity: &AuthorizedKey, socket: &mut WebSocket) {
+async fn run(api: &Api, identity: &AuthorizedKey, surface: Surface, socket: &mut WebSocket) {
     let Some(authority) =
         Authority::for_api_key(identity.person_id.clone(), identity.key_id.clone())
     else {
@@ -86,6 +94,18 @@ async fn run(api: &Api, identity: &AuthorizedKey, socket: &mut WebSocket) {
     }
     let host = Uuid::new_v4();
     let id = host.to_string();
+    // A scoped key may not register a root host without the approval that the hosted route
+    // also requires (D339, D427). Nothing is registered or audited before it.
+    if serde_json::from_str::<SetupTarget>(&request).is_ok_and(|target| target.root) {
+        let event = match root_challenge(api, identity, surface, &id).await {
+            Ok(challenge) => serde_json::to_value(&challenge).ok(),
+            Err(error) => Some(serde_json::json!({"error":error})),
+        };
+        if let Some(event) = event {
+            let _ = tokio::time::timeout(REQUEST_TIMEOUT, send(socket, &event)).await;
+        }
+        return;
+    }
     let Ok(audit) = api
         .action_guard
         .begin_audit(identity, START.id, Some(&id), at)
@@ -291,10 +311,14 @@ async fn exchange(
 }
 
 /// Each advancing download receipt starts one new idle window. Ping and chatter cannot extend it.
+/// A total deadline also bounds the stage: a client that sends one more byte per window would
+/// otherwise hold a socket permit and a pending audit record for hours.
 async fn staged_key(socket: &mut WebSocket) -> Result<JoinRequest, Failure> {
     let mut saved = 0;
+    let deadline = tokio::time::Instant::now() + STAGING_TOTAL;
     loop {
-        let message = tokio::time::timeout(STAGING_IDLE, receive(socket))
+        let wait = (tokio::time::Instant::now() + STAGING_IDLE).min(deadline);
+        let message = tokio::time::timeout_at(wait, receive(socket))
             .await
             .map_err(|_| {
                 Failure::install("The target stopped reporting release download progress.")
