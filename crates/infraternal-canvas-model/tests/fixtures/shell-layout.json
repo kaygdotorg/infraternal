@@ -1,0 +1,134 @@
+[
+  {
+    "name": "stack and fit the available width",
+    "edits": [
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000001", "column": "00000000-0000-0000-0000-00000000000b", "content": {"section": "console", "kind": "terminal", "reference": "build"}, "destination": "end"}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"split": {"anchor": "00000000-0000-0000-0000-000000000001", "side": "down", "id": "00000000-0000-0000-0000-000000000002", "column": "00000000-0000-0000-0000-00000000000c", "content": {"section": "console", "kind": "terminal", "reference": "test"}}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000003", "column": "00000000-0000-0000-0000-00000000000d", "content": {"section": "console", "kind": "terminal", "reference": "dev"}, "destination": "end"}}}}
+    ],
+    "viewport": {"width": 1000, "height": 600, "gap": 0, "inset": 0, "min_width": 0, "min_height": 0, "compact": false},
+    "pointers": [
+      {"input": {"x": 750, "y": 300, "scroll": 0, "moving": "00000000-0000-0000-0000-000000000001", "maximise_edge": 24}, "expected": {"target": {"layout": {"centre": "00000000-0000-0000-0000-000000000003"}}, "rect": {"x": 500, "y": 0, "width": 500, "height": 600}}},
+      {"input": {"x": 750, "y": 100, "scroll": 0, "maximise_edge": 24}, "expected": {"target": {"layout": {"above": "00000000-0000-0000-0000-000000000003"}}, "rect": {"x": 500, "y": 0, "width": 500, "height": 300}}},
+      {"input": {"x": 750, "y": 5, "scroll": 0, "moving": "00000000-0000-0000-0000-000000000001", "maximise_edge": 24}, "expected": {"target": "maximise", "rect": {"x": 0, "y": 0, "width": 1000, "height": 600}}},
+      {"input": {"x": 1100, "y": 500, "scroll": 0, "maximise_edge": 24}, "expected": null}
+    ],
+    "expected": {
+      "view": {"current": {"section": "console"}, "sections": {"console": {"columns": [{"id": "00000000-0000-0000-0000-00000000000b", "width": 0.4, "windows": [{"id": "00000000-0000-0000-0000-000000000001", "content": {"section": "console", "kind": "terminal", "reference": "build"}, "share": 0.5}, {"id": "00000000-0000-0000-0000-000000000002", "content": {"section": "console", "kind": "terminal", "reference": "test"}, "share": 0.5}]}, {"id": "00000000-0000-0000-0000-00000000000d", "width": 0.4, "windows": [{"id": "00000000-0000-0000-0000-000000000003", "content": {"section": "console", "kind": "terminal", "reference": "dev"}, "share": 1}]}], "focus": "00000000-0000-0000-0000-000000000003", "maximised": null, "scroll": null}}, "workspaces": {}},
+      "frame": {
+        "columns": [{"id": "00000000-0000-0000-0000-00000000000b", "x": 0, "width": 500, "snap": 0}, {"id": "00000000-0000-0000-0000-00000000000d", "x": 500, "width": 500, "snap": 0}],
+        "windows": [{"id": "00000000-0000-0000-0000-000000000001", "column": "00000000-0000-0000-0000-00000000000b", "rect": {"x": 0, "y": 0, "width": 500, "height": 300}}, {"id": "00000000-0000-0000-0000-000000000002", "column": "00000000-0000-0000-0000-00000000000b", "rect": {"x": 0, "y": 300, "width": 500, "height": 300}}, {"id": "00000000-0000-0000-0000-000000000003", "column": "00000000-0000-0000-0000-00000000000d", "rect": {"x": 500, "y": 0, "width": 500, "height": 600}}],
+        "overflow": 0,
+        "scroll": 0
+      }
+    }
+  },
+  {
+    "name": "maximise and preserve the underlying stack",
+    "edits": [
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000001", "column": "00000000-0000-0000-0000-00000000000b", "content": {"section": "console", "kind": "terminal", "reference": "build"}, "destination": "end"}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"split": {"anchor": "00000000-0000-0000-0000-000000000001", "side": "down", "id": "00000000-0000-0000-0000-000000000002", "column": "00000000-0000-0000-0000-00000000000c", "content": {"section": "console", "kind": "terminal", "reference": "test"}}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000003", "column": "00000000-0000-0000-0000-00000000000d", "content": {"section": "console", "kind": "terminal", "reference": "dev"}, "destination": "end"}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"maximise": "00000000-0000-0000-0000-000000000002"}}}
+    ],
+    "viewport": {"width": 1000, "height": 600, "gap": 0, "inset": 0, "min_width": 0, "min_height": 0, "compact": false},
+    "expected": {
+      "view": {"current": {"section": "console"}, "sections": {"console": {"columns": [{"id": "00000000-0000-0000-0000-00000000000b", "width": 0.4, "windows": [{"id": "00000000-0000-0000-0000-000000000001", "content": {"section": "console", "kind": "terminal", "reference": "build"}, "share": 0.5}, {"id": "00000000-0000-0000-0000-000000000002", "content": {"section": "console", "kind": "terminal", "reference": "test"}, "share": 0.5}]}, {"id": "00000000-0000-0000-0000-00000000000d", "width": 0.4, "windows": [{"id": "00000000-0000-0000-0000-000000000003", "content": {"section": "console", "kind": "terminal", "reference": "dev"}, "share": 1}]}], "focus": "00000000-0000-0000-0000-000000000002", "maximised": "00000000-0000-0000-0000-000000000002", "scroll": null}}, "workspaces": {}},
+      "frame": {
+        "columns": [],
+        "windows": [{"id": "00000000-0000-0000-0000-000000000002", "column": "00000000-0000-0000-0000-00000000000b", "rect": {"x": 0, "y": 0, "width": 1000, "height": 600}}],
+        "overflow": 0,
+        "scroll": 0
+      }
+    }
+  },
+  {
+    "name": "compact renders focused window without writing back",
+    "edits": [
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000001", "column": "00000000-0000-0000-0000-00000000000b", "content": {"section": "console", "kind": "terminal", "reference": "build"}, "destination": "end"}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"split": {"anchor": "00000000-0000-0000-0000-000000000001", "side": "down", "id": "00000000-0000-0000-0000-000000000002", "column": "00000000-0000-0000-0000-00000000000c", "content": {"section": "console", "kind": "terminal", "reference": "test"}}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000003", "column": "00000000-0000-0000-0000-00000000000d", "content": {"section": "console", "kind": "terminal", "reference": "dev"}, "destination": "end"}}}}
+    ],
+    "viewport": {"width": 1000, "height": 600, "gap": 0, "inset": 0, "min_width": 0, "min_height": 0, "compact": true},
+    "expected": {
+      "view": {"current": {"section": "console"}, "sections": {"console": {"columns": [{"id": "00000000-0000-0000-0000-00000000000b", "width": 0.4, "windows": [{"id": "00000000-0000-0000-0000-000000000001", "content": {"section": "console", "kind": "terminal", "reference": "build"}, "share": 0.5}, {"id": "00000000-0000-0000-0000-000000000002", "content": {"section": "console", "kind": "terminal", "reference": "test"}, "share": 0.5}]}, {"id": "00000000-0000-0000-0000-00000000000d", "width": 0.4, "windows": [{"id": "00000000-0000-0000-0000-000000000003", "content": {"section": "console", "kind": "terminal", "reference": "dev"}, "share": 1}]}], "focus": "00000000-0000-0000-0000-000000000003", "maximised": null, "scroll": null}}, "workspaces": {}},
+      "frame": {
+        "columns": [],
+        "windows": [{"id": "00000000-0000-0000-0000-000000000003", "column": "00000000-0000-0000-0000-00000000000d", "rect": {"x": 0, "y": 0, "width": 1000, "height": 600}}],
+        "overflow": 0,
+        "scroll": 0
+      }
+    }
+  },
+  {
+    "name": "centre drop replaces the item without shrinking its slot",
+    "edits": [
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000001", "column": "00000000-0000-0000-0000-00000000000b", "content": {"section": "console", "kind": "terminal", "reference": "build"}, "destination": "end"}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"split": {"anchor": "00000000-0000-0000-0000-000000000001", "side": "down", "id": "00000000-0000-0000-0000-000000000002", "column": "00000000-0000-0000-0000-00000000000c", "content": {"section": "console", "kind": "terminal", "reference": "test"}}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000005", "column": "00000000-0000-0000-0000-00000000000f", "content": {"section": "console", "kind": "terminal", "reference": "dev"}, "destination": {"centre": "00000000-0000-0000-0000-000000000001"}}}}}
+    ],
+    "viewport": {"width": 1000, "height": 600, "gap": 0, "inset": 0, "min_width": 0, "min_height": 0, "compact": false},
+    "expected": {
+      "view": {"current": {"section": "console"}, "sections": {"console": {"columns": [{"id": "00000000-0000-0000-0000-00000000000b", "width": 0.4, "windows": [{"id": "00000000-0000-0000-0000-000000000005", "content": {"section": "console", "kind": "terminal", "reference": "dev"}, "share": 0.5}, {"id": "00000000-0000-0000-0000-000000000002", "content": {"section": "console", "kind": "terminal", "reference": "test"}, "share": 0.5}]}], "focus": "00000000-0000-0000-0000-000000000005", "maximised": null, "scroll": null}}, "workspaces": {}},
+      "frame": {
+        "columns": [{"id": "00000000-0000-0000-0000-00000000000b", "x": 0, "width": 1000, "snap": 0}],
+        "windows": [{"id": "00000000-0000-0000-0000-000000000005", "column": "00000000-0000-0000-0000-00000000000b", "rect": {"x": 0, "y": 0, "width": 1000, "height": 300}}, {"id": "00000000-0000-0000-0000-000000000002", "column": "00000000-0000-0000-0000-00000000000b", "rect": {"x": 0, "y": 300, "width": 1000, "height": 300}}],
+        "overflow": 0,
+        "scroll": 0
+      }
+    }
+  },
+  {
+    "name": "overflow snaps by stable column",
+    "edits": [
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000001", "column": "00000000-0000-0000-0000-00000000000b", "content": {"section": "console", "kind": "terminal", "reference": "build"}, "destination": "end"}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"split": {"anchor": "00000000-0000-0000-0000-000000000001", "side": "down", "id": "00000000-0000-0000-0000-000000000002", "column": "00000000-0000-0000-0000-00000000000c", "content": {"section": "console", "kind": "terminal", "reference": "test"}}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000003", "column": "00000000-0000-0000-0000-00000000000d", "content": {"section": "console", "kind": "terminal", "reference": "dev"}, "destination": "end"}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000004", "column": "00000000-0000-0000-0000-00000000000e", "content": {"section": "mesh", "kind": "rules", "reference": "rules"}, "destination": "end"}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"scroll": "00000000-0000-0000-0000-00000000000d"}}}
+    ],
+    "viewport": {"width": 1000, "height": 600, "gap": 0, "inset": 0, "min_width": 0, "min_height": 0, "compact": false},
+    "expected": {
+      "view": {"current": {"section": "console"}, "sections": {"console": {"columns": [{"id": "00000000-0000-0000-0000-00000000000b", "width": 0.4, "windows": [{"id": "00000000-0000-0000-0000-000000000001", "content": {"section": "console", "kind": "terminal", "reference": "build"}, "share": 0.5}, {"id": "00000000-0000-0000-0000-000000000002", "content": {"section": "console", "kind": "terminal", "reference": "test"}, "share": 0.5}]}, {"id": "00000000-0000-0000-0000-00000000000d", "width": 0.4, "windows": [{"id": "00000000-0000-0000-0000-000000000003", "content": {"section": "console", "kind": "terminal", "reference": "dev"}, "share": 1}]}, {"id": "00000000-0000-0000-0000-00000000000e", "width": 0.4, "windows": [{"id": "00000000-0000-0000-0000-000000000004", "content": {"section": "mesh", "kind": "rules", "reference": "rules"}, "share": 1}]}], "focus": "00000000-0000-0000-0000-000000000004", "maximised": null, "scroll": "00000000-0000-0000-0000-00000000000d"}}, "workspaces": {}},
+      "frame": {
+        "columns": [{"id": "00000000-0000-0000-0000-00000000000b", "x": 0, "width": 400, "snap": 0}, {"id": "00000000-0000-0000-0000-00000000000d", "x": 400, "width": 400, "snap": 200}, {"id": "00000000-0000-0000-0000-00000000000e", "x": 800, "width": 400, "snap": 200}],
+        "windows": [{"id": "00000000-0000-0000-0000-000000000001", "column": "00000000-0000-0000-0000-00000000000b", "rect": {"x": 0, "y": 0, "width": 400, "height": 300}}, {"id": "00000000-0000-0000-0000-000000000002", "column": "00000000-0000-0000-0000-00000000000b", "rect": {"x": 0, "y": 300, "width": 400, "height": 300}}, {"id": "00000000-0000-0000-0000-000000000003", "column": "00000000-0000-0000-0000-00000000000d", "rect": {"x": 400, "y": 0, "width": 400, "height": 600}}, {"id": "00000000-0000-0000-0000-000000000004", "column": "00000000-0000-0000-0000-00000000000e", "rect": {"x": 800, "y": 0, "width": 400, "height": 600}}],
+        "overflow": 200,
+        "scroll": 200
+      }
+    }
+  },
+  {
+    "name": "workspace accepts content from any section",
+    "edits": [
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000001", "column": "00000000-0000-0000-0000-00000000000b", "content": {"section": "console", "kind": "terminal", "reference": "build"}, "destination": "end"}}}},
+      {"create_workspace": {"id": "00000000-0000-0000-0000-00000000001f", "name": "Release"}},
+      {"arrange": {"place": {"workspace": "00000000-0000-0000-0000-00000000001f"}, "operation": {"add_to_workspace": {"id": "00000000-0000-0000-0000-000000000004", "column": "00000000-0000-0000-0000-00000000000e", "content": {"section": "mesh", "kind": "rules", "reference": "rules"}}}}},
+      {"open": {"workspace": "00000000-0000-0000-0000-00000000001f"}}
+    ],
+    "viewport": {"width": 1000, "height": 600, "gap": 0, "inset": 0, "min_width": 0, "min_height": 0, "compact": false},
+    "expected": {
+      "view": {"current": {"workspace": "00000000-0000-0000-0000-00000000001f"}, "sections": {"console": {"columns": [{"id": "00000000-0000-0000-0000-00000000000b", "width": 0.4, "windows": [{"id": "00000000-0000-0000-0000-000000000001", "content": {"section": "console", "kind": "terminal", "reference": "build"}, "share": 1}]}], "focus": "00000000-0000-0000-0000-000000000001", "maximised": null, "scroll": null}}, "workspaces": {"00000000-0000-0000-0000-00000000001f": {"name": "Release", "layout": {"columns": [{"id": "00000000-0000-0000-0000-00000000000e", "width": 0.34, "windows": [{"id": "00000000-0000-0000-0000-000000000004", "content": {"section": "mesh", "kind": "rules", "reference": "rules"}, "share": 1}]}], "focus": "00000000-0000-0000-0000-000000000004", "maximised": null, "scroll": null}}}},
+      "frame": {
+        "columns": [{"id": "00000000-0000-0000-0000-00000000000e", "x": 0, "width": 1000, "snap": 0}],
+        "windows": [{"id": "00000000-0000-0000-0000-000000000004", "column": "00000000-0000-0000-0000-00000000000e", "rect": {"x": 0, "y": 0, "width": 1000, "height": 600}}],
+        "overflow": 0,
+        "scroll": 0
+      }
+    }
+  },
+  {
+    "name": "vertical stack scroll translates hits and highlights",
+    "edits": [
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000001", "column": "00000000-0000-0000-0000-00000000000b", "content": {"section": "console", "kind": "terminal", "reference": "shell/1"}, "destination": "end"}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000002", "column": "00000000-0000-0000-0000-00000000000c", "content": {"section": "console", "kind": "terminal", "reference": "shell/2"}, "destination": {"below": "00000000-0000-0000-0000-000000000001"}}}}},
+      {"arrange": {"place": {"section": "console"}, "operation": {"insert": {"id": "00000000-0000-0000-0000-000000000003", "column": "00000000-0000-0000-0000-00000000000d", "content": {"section": "console", "kind": "terminal", "reference": "shell/3"}, "destination": {"below": "00000000-0000-0000-0000-000000000002"}}}}}
+    ],
+    "viewport": {"width": 300, "height": 100, "gap": 0, "inset": 0, "min_width": 0, "min_height": 70, "compact": false},
+    "pointers": [{"input": {"x": 150, "y": 55, "scroll": 0, "stack_scroll": 90, "maximise_edge": 0}, "expected": {"target": {"layout": {"above": "00000000-0000-0000-0000-000000000003"}}, "rect": {"x": 0, "y": 50, "width": 300, "height": 35}}}],
+    "expected": {
+      "view": {"current": {"section": "console"}, "sections": {"console": {"columns": [{"id": "00000000-0000-0000-0000-00000000000b", "width": 0.4, "windows": [{"id": "00000000-0000-0000-0000-000000000001", "content": {"section": "console", "kind": "terminal", "reference": "shell/1"}, "share": 1}, {"id": "00000000-0000-0000-0000-000000000002", "content": {"section": "console", "kind": "terminal", "reference": "shell/2"}, "share": 1}, {"id": "00000000-0000-0000-0000-000000000003", "content": {"section": "console", "kind": "terminal", "reference": "shell/3"}, "share": 1}]}], "focus": "00000000-0000-0000-0000-000000000003", "maximised": null, "scroll": null}}, "workspaces": {}},
+      "frame": {"columns": [{"id": "00000000-0000-0000-0000-00000000000b", "x": 0, "width": 300, "snap": 0}], "windows": [{"id": "00000000-0000-0000-0000-000000000001", "column": "00000000-0000-0000-0000-00000000000b", "rect": {"x": 0, "y": 0, "width": 300, "height": 70}}, {"id": "00000000-0000-0000-0000-000000000002", "column": "00000000-0000-0000-0000-00000000000b", "rect": {"x": 0, "y": 70, "width": 300, "height": 70}}, {"id": "00000000-0000-0000-0000-000000000003", "column": "00000000-0000-0000-0000-00000000000b", "rect": {"x": 0, "y": 140, "width": 300, "height": 70}}], "overflow": 0, "scroll": 0}
+    }
+  }
+]

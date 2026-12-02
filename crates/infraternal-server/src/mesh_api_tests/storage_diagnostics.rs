@@ -1,6 +1,12 @@
 //! Ensures Mesh snapshots isolate malformed hosts and explain storage failures without stored values (#229).
 use super::*;
-use std::io::Write;
+use std::{io::Write, sync::OnceLock};
+use tracing_subscriber::{filter::LevelFilter, layer::SubscriberExt};
+
+/// Keep a second dispatcher registered so callsite interest uses both
+/// dispatchers instead of the default on the thread that first sees a site.
+/// This dispatcher has no sink and keeps its maximum level off.
+static INERT_DISPATCHER: OnceLock<tracing::Dispatch> = OnceLock::new();
 
 #[derive(Clone, Default)]
 struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -23,6 +29,9 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
 impl Capture {
     /// Install a thread-local JSON subscriber for these current-thread fixtures.
     fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        INERT_DISPATCHER.get_or_init(|| {
+            tracing::Dispatch::new(tracing_subscriber::registry().with(LevelFilter::OFF))
+        });
         let capture = Self::default();
         let subscriber = tracing_subscriber::fmt()
             .json()
@@ -44,6 +53,20 @@ impl Capture {
             .filter(|event| event["fields"]["event"] == name)
             .collect()
     }
+}
+
+/// A worker without a subscriber can encounter an event before a capturing thread.
+#[test]
+fn capture_keeps_callsite_enabled_after_an_uncaptured_first_use() {
+    /// One callsite shared by the uncaptured worker and the test.
+    fn emit() {
+        tracing::error!(event = "mesh_capture_first_use", "Mesh fixture diagnostic");
+    }
+
+    let (capture, _guard) = Capture::start();
+    std::thread::spawn(emit).join().unwrap();
+    emit();
+    assert_eq!(capture.events("mesh_capture_first_use").len(), 1);
 }
 
 #[tokio::test]

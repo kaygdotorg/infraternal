@@ -40,42 +40,39 @@ test("the built-in gradient sampler covers each recipe and its rendered endpoint
   expect(horizon.at(-1)?.colour).toBe(toned(theme, theme.accent));
 });
 
-for (const [id, theme] of Object.entries(THEMES)) {
-  // Each scheme solves the same exhaustive set of gradients and tints. Give
-  // each scheme its own Bun deadline so a slow host can finish the full audit.
-  test(`Medium gradients keep glass and meet D365 for ${id}`, () => {
-    const failures: string[] = [];
-    const windowTint = hexToRgb(theme.bg);
-    const overlayTint = hexToRgb(glassTint(theme));
-    const fills = glassFills(theme);
-    const windowRoles = [...rolesOf(theme), { role: "secondary", need: 4.5 }];
-    const overlayRoles = glassRoles(theme);
-    let windowWorst = Infinity, overlayWorst = Infinity, low = 100, high = 0;
-    for (const { id: gradient } of gradientsFor(theme)) {
-      for (const tint of [50, 75]) {
-        const glass = gradientGlass(theme, gradient, tint)!;
-        if (glass.window.alpha >= 1 || glass.overlay.alpha >= 1) failures.push(`${id} ${gradient} ${tint}: opaque material`);
-        for (const { role, need } of windowRoles) {
-          const colour = glass.window.colours[role]!;
-          const plain = worstRatio(colour, windowTint, glass.window.alpha, glass.range);
-          if (plain < need) failures.push(`${id} ${gradient} ${tint}: window ${role} ${plain.toFixed(3)} < ${need}`);
-          const ratio = isTerminalRole(role) ? plain : worstRatio(colour, windowTint, glass.window.alpha, glass.range, fills);
-          windowWorst = Math.min(windowWorst, ratio);
-          if (ratio < 4.5) failures.push(`${id} ${gradient} ${tint}: filled window ${role} ${ratio.toFixed(3)} < 4.5`);
-        }
-        for (const { role } of overlayRoles) {
-          const ratio = worstRatio(glass.overlay.colours[role]!, overlayTint, glass.overlay.alpha, glass.range, fills);
-          overlayWorst = Math.min(overlayWorst, ratio);
-          if (ratio < 4.5) failures.push(`${id} ${gradient} ${tint}: overlay ${role} ${ratio.toFixed(3)} < 4.5`);
-        }
-        low = Math.min(low, glass.window.alpha);
-        high = Math.max(high, glass.window.alpha);
+// Each scheme solves the same exhaustive set of gradients and tints within its own Bun deadline.
+test.each(Object.entries(THEMES))("Medium gradients keep glass and meet D365 in %s", (id, theme) => {
+  const failures: string[] = [];
+  const windowTint = hexToRgb(theme.bg);
+  const overlayTint = hexToRgb(glassTint(theme));
+  const fills = glassFills(theme);
+  const windowRoles = [...rolesOf(theme), { role: "secondary", need: 4.5 }];
+  const overlayRoles = glassRoles(theme);
+  let windowWorst = Infinity, overlayWorst = Infinity, low = 100, high = 0;
+  for (const { id: gradient } of gradientsFor(theme)) {
+    for (const tint of [50, 75]) {
+      const glass = gradientGlass(theme, gradient, tint)!;
+      if (glass.window.alpha >= 1 || glass.overlay.alpha >= 1) failures.push(`${id} ${gradient} ${tint}: opaque material`);
+      for (const { role, need } of windowRoles) {
+        const colour = glass.window.colours[role]!;
+        const plain = worstRatio(colour, windowTint, glass.window.alpha, glass.range);
+        if (plain < need) failures.push(`${id} ${gradient} ${tint}: window ${role} ${plain.toFixed(3)} < ${need}`);
+        const ratio = isTerminalRole(role) ? plain : worstRatio(colour, windowTint, glass.window.alpha, glass.range, fills);
+        windowWorst = Math.min(windowWorst, ratio);
+        if (ratio < 4.5) failures.push(`${id} ${gradient} ${tint}: filled window ${role} ${ratio.toFixed(3)} < 4.5`);
       }
+      for (const { role } of overlayRoles) {
+        const ratio = worstRatio(glass.overlay.colours[role]!, overlayTint, glass.overlay.alpha, glass.range, fills);
+        overlayWorst = Math.min(overlayWorst, ratio);
+        if (ratio < 4.5) failures.push(`${id} ${gradient} ${tint}: overlay ${role} ${ratio.toFixed(3)} < 4.5`);
+      }
+      low = Math.min(low, glass.window.alpha);
+      high = Math.max(high, glass.window.alpha);
     }
-    console.log(`Medium gradient contrast ${id}, window min ${windowWorst.toFixed(3)}, overlay min ${overlayWorst.toFixed(3)}, window tint ${Math.round(low * 100)}–${Math.round(high * 100)}%`);
-    expect(failures).toEqual([]);
-  });
-}
+  }
+  console.log(`${id} Medium gradients: window ${windowWorst.toFixed(3)}, overlay ${overlayWorst.toFixed(3)}, tint ${Math.round(low * 100)}–${Math.round(high * 100)}%`);
+  expect(failures).toEqual([]);
+});
 
 test("every text token reaches 4.5:1 on its theme surface, and primary text keeps 7:1", () => {
   const failures: string[] = [];
