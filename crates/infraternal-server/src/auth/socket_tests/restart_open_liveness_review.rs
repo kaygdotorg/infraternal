@@ -87,6 +87,7 @@ async fn responsive_backend(
     }
 }
 
+/// Verifies a held `terminal.open` call leaves an attached browser socket responsive and probed after completion [#199, #727].
 #[tokio::test(start_paused = true)]
 async fn responsive_socket_survives_a_held_terminal_open_with_an_existing_attachment() {
     let _guard = SERIAL.lock().await;
@@ -234,7 +235,7 @@ async fn responsive_socket_survives_a_held_terminal_open_with_an_existing_attach
     let opened = tokio::time::timeout(Duration::from_secs(20), observation_rx.recv())
         .await
         .unwrap();
-    tokio::time::advance(Duration::from_millis(25)).await;
+    tokio::time::advance(crate::liveness::BROWSER_IDLE_GAP).await;
     let next = tokio::time::timeout(Duration::from_secs(20), observation_rx.recv())
         .await
         .unwrap();

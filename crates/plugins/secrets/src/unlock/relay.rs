@@ -1,5 +1,5 @@
 //! The server's side of QR unlock: the open requests, kept in memory only
-//! (#609, D152, D418).
+//! (#609, D152, D419).
 //!
 //! The server owns one [`UnlockRelay`] and calls it with the account and session
 //! it authenticated, never with values from a message body. The relay checks the

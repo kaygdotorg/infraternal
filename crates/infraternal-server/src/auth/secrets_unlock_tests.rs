@@ -1,5 +1,5 @@
 //! The QR unlock routes over HTTP: who can call them, what the server records,
-//! how a waiting device learns the outcome, and what is audited (#609, D418).
+//! how a waiting device learns the outcome, and what is audited (#609, D419).
 
 use super::super::secrets_unlock::SecretsUnlock;
 use super::*;

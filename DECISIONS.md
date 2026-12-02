@@ -643,11 +643,16 @@ access (#341 B19).
        finger over a full-width window still scrolls its content in either
        direction when it can; at an edge or with no scroll range it does
        nothing to the canvas. Pinch still changes the window's font size.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas with a conventional
+     app shell; the canvas panning and routing rules above are superseded.
 119. **Windows on a tiling canvas (W1–W2):** a terminal (later VNC) view is
      called a **window** ("card" stays the styling term). Windows tile in
      rows and columns inside groups that live on an infinite canvas you can
      pan and zoom, with niri-style scrollable tiling as the reference feel.
      Scrolling follows D118.
+     *Pointer (2026-12-01, #691):* D418 supersedes the infinite pan/zoom
+     canvas here, replacing it with a conventional app shell of sideways-
+     scrolling columns of stacked windows.
 120. **Window pill and info popover (W3–W7):** each window has a small pill
      (OS logo, user@host, session name, status dot) that opens an info
      popover with tabs: **Machine** (a GUI fastfetch: OS, kernel,
@@ -691,6 +696,8 @@ access (#341 B19).
      - Tooltips on touch appear on long-press, as everywhere.
      - The Machine tab (M3) and the session manager (M7) each get their own
        interactive design and mockup round.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas with a conventional
+     app shell; the mobile canvas navigation part above is superseded.
 126. **Machine tab and share card (MT1–MT6):**
      - fastfetch style, with the logo on the left when the popover is wide
        and on top when it is narrow;
@@ -1121,6 +1128,8 @@ access (#341 B19).
      need for accessibility. Zoomed out to thumbnails on an unlocked canvas,
      a pinch zooms the canvas so you can get back in.
      - *Later (owner, 2026-11-21, #557):* D374 A17 and D377 replace D275's vertical column step and Shift+wheel behaviour.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas with a conventional
+     app shell; the canvas pan, zoom and pinch-zoom parts above are superseded.
 160. **One reusable, per-instance-extensible component per UI concept:**
      every UI concept (overlay/popover/sheet material, pill, capsule tabs,
      rows, tooltip, tick and copy swap, toast, buttons, spring) exists
@@ -1399,6 +1408,10 @@ access (#341 B19).
        horizontal swipe on the top pill steps between views with motion,
        and the canvas lock re-engages on landing.
      - *Later (owner, 2026-11-21, #557):* D374 A17 and D377 replace D275's vertical column step and Shift+wheel behaviour.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas, views and top pill
+     with a conventional app shell (flat sections, generic Workspaces, no top
+     bar); the canvas vocabulary, canvas lock and top pill parts above are
+     superseded.
 178. **Sessions, the per-account canvas and the sidebar (owner, 2026-10-08, #89):**
      - **The canvas belongs to the account:** open windows and their
        arrangement are the same on every device; each device keeps only
@@ -1436,6 +1449,9 @@ access (#341 B19).
        online state, with "Jump to its view" and "Sign out this device"
        (compact confirm). Opening the app on a different device shows a
        one-time "Continue from <device>?" chip that fades on its own.
+     *Pointer (2026-12-01, #691):* D418 replaces the per-account canvas,
+     per-device camera and canvas views with a conventional app shell, flat
+     sections and generic Workspaces saved end-to-end encrypted on coordinators.
 179. **Settings is a view on the canvas, not an overlay (owner, 2026-10-08, #89):**
      Settings is a view like Console or Topology, listed last in the sidebar
      and the view switcher. Each section (Appearance, Toolbar, Shortcuts,
@@ -1443,6 +1459,8 @@ access (#341 B19).
      view, using the same window frame, tiling and canvas lock. ⌘K jumps to
      any section. Leaving Settings is switching views. Changes apply live.
      Supersedes the Settings overlay mentioned in D177 and D178.
+     *Pointer (2026-12-01, #691):* D418 replaces canvas views and the canvas
+     lock with a conventional app shell of flat sections and generic Workspaces.
 180. **The canvas document (owner, 2026-10-08, #93):** our own small,
      versioned JSON format (`infraternal.canvas`), per account (D178).
      - It holds layout and references only, never content (no scrollback,
@@ -1464,6 +1482,9 @@ access (#341 B19).
      - Live sharing of content (a link for instance users or anonymous
        viewers, with view or edit permission) is a separate feature from
        the share studio, still to be designed.
+     *Pointer (2026-12-01, #691):* D418 supersedes the `infraternal.canvas`
+     document and coarse-grid views here; layouts and generic Workspaces are
+     saved on the coordinators end-to-end encrypted.
 181. **Adding hosts uses the system OpenSSH (owner, 2026-10-08, #78):** the
      add-host flow runs the system `ssh`, so the user's `~/.ssh/config`,
      `known_hosts`, keys and agent work unchanged. A built-in client (russh)
@@ -1516,6 +1537,8 @@ access (#341 B19).
        count.
      *Pointer (2026-11-08, #341 B5):* D214 replaces the "one connection" rule
      above: the number of WebSockets per page is a measured choice.
+     *Pointer (2026-12-01, #691):* D418 supersedes the canvas document and
+     zoomed-out canvas thumbnail parts above.
 184. **Update source and signing (owner, 2026-10-08, backend grill round 3):**
      server and agent releases come from **builds.infraternal.com** (the
      URL stays configurable). Every release is signed, and the server refuses
@@ -1993,6 +2016,8 @@ access (#341 B19).
      "no scrolling inside a window", which the owner did not say.)*
      *Pointer (2026-11-08, #341 B11):* D222 replaces this decision's key table:
      the shortcuts in its "Keys" bullet are superseded by D222.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas, camera and
+     Settings canvas-row panning parts above with the conventional app shell.
 213. **Zig is the C toolchain for static builds (owner, 2026-10-10):** the
      C dependencies of the static musl binaries (OpenSSL, SQLite, and
      libghostty-vt, which is written in Zig per D94) are compiled with `zig
@@ -2459,6 +2484,10 @@ access (#341 B19).
        correct System Settings pane. Use a `→` progress line while
        waiting. Confirm when the process that uses the permission sees
        the grant. See the [proposed transcript](docs/design/macos-app-follow-up-grill.md#proposed-interactive-cli-transcript).
+     *Pointer (2026-12-01, #691):* D418 supersedes the canvas part of this
+     decision (Metal pan/zoom/snap canvas and separate TypeScript layout
+     logic): the canvas is replaced by a conventional app shell whose layout
+     logic lives in the Rust core shared by Mac, iOS and web.
 239. **`infraternal up`: the CLI is a client through the canvas (owner grill, 2026-10-11; extends D235, D237):**
      - **Commands (Q31):** `infraternal up`, `down` and `status`; the
        installer also provides `infra` as a short alias.
@@ -2606,6 +2635,10 @@ access (#341 B19).
      - **Browsers:** Chrome asks once for local network access; the handoff
        works in Chrome, Firefox and WebKit (measured, #167). A node-served
        canvas answered in 1.2 ms against 151.6 ms across a long link.
+     *Pointer (2026-12-01, #691):* D418 supersedes the canvas and server-held
+     canvas-layout parts here: the canvas is replaced by a conventional app
+     shell, and layouts and Workspaces are saved on the coordinators
+     end-to-end encrypted.
 249. **The cursor blinks while you can type (owner, 2026-10-12; amends D112):**
      when typing will reach the terminal (focused, and on phones the keyboard
      is up), the cursor blinks. It is drawn as its own small layer above the
@@ -3116,6 +3149,8 @@ access (#341 B19).
        and "Comfortable". The owner: "simplify and make UI/UX extremely
        easy".
      - *Later (owner, 2026-11-21, #557):* D374 A17 replaces the vertical column step, and D377 replaces the Shift+wheel behaviour.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas with a conventional
+     app shell; the canvas wheel, zoom and peeking parts above are superseded.
 276. **Inbox items can be dismissed (owner, 2026-10-15, #215):** every Inbox
      item can be dismissed, except the few that block something from
      working until they are acted on (for example "Allow host connections").
@@ -3716,6 +3751,9 @@ access (#341 B19).
      - Plan: `docs/plans/250-layout-journal.md` (branch plan-250-journal).
        Rejected after three review rounds: a cross-tab Web Lock journal
        (sign-out privacy and lost-entry interleavings kept recurring).
+     *Pointer (2026-12-01, #691):* D418 supersedes the canvas layout saving
+     model here: Workspaces save automatically, and layouts and Workspaces
+     are saved on the coordinators end-to-end encrypted.
 313. **Mesh direct paths and relays: grill round 1 (owner, 2026-10-30, #220;
      extends D163, D176, D185, D196, D197, D201):** answers to the #220 design
      questions Q1–Q7; Q8 (port mapping and connection checklist code) waits
@@ -4491,6 +4529,8 @@ access (#341 B19).
      reports real trouble (a slow or lost connection), never a normal edit.
      It still stays until every waiting edit is saved. The rejected option
      was showing it at once (D312 as it was).
+     *Pointer (2026-12-01, #691):* D418 supersedes D312's canvas layout model
+     that this decision amended.
 
 359. **Root SSH may take over another server's install (owner, 2026-11-06,
      #394; amends D337):** a machine can hold a finished install whose
@@ -4773,6 +4813,8 @@ access (#341 B19).
        (github.com/ahatem/IoskeleyMono) and Obel Mono
        (typographic.systems/obel-mono) to the app's font choices, licences
        permitting.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas with a conventional
+     app shell; the canvas scrolling part of A17 above is superseded.
 
 375. **#341 answers, round 2, and 120 Hz latency targets (owner,
      2026-11-09; rewrites D41's budgets):**
@@ -4904,6 +4946,8 @@ access (#341 B19).
        finger on empty canvas moves it"). Nothing there can scroll, so the
        drag can't be an accident. A one-finger drag that starts on a window
        only ever scrolls that window's content.
+     *Pointer (2026-12-01, #691):* D418 replaces the canvas with a conventional
+     app shell, superseding the canvas scrolling rules above.
 
 378. **macOS batched UDP sends in GotaTun (owner, 2026-11-09, #260):** The
      Mac build turns on batched sends through Apple's private `sendmsg_x`.
@@ -5744,9 +5788,332 @@ access (#341 B19).
      - **Heading size.** One H1 per window: 20 px desktop, 22 px phone.
      - **Row heights.** One-line rows are 32 px, two-line rows are 44 px
        (D372 points here).
-     - **Phone tab bar.** Four tabs the person chooses plus More (a scrolling
-       variant is compared on a real phone before final).
+     - **Phone tab bar.** ~~Four tabs the person chooses plus More~~ *(Amended
+       2026-12-01/02 below)* (a scrolling variant is compared on a real phone
+       before final).
+       - *Amended (owner, 2026-12-01/02, #691):* No "More" tab on the phone
+         tab bar ("we don't need the more thing on the tab bar, that should
+         be in settings"). The tab bar holds the top-level items only; the
+         rest is reached from Settings and search. The phone tab bar is a
+         floating rounded capsule ("we just need the shape and aesthetics"
+         of a liquid-glass bar, not the glass effect).
      - **Phone search.** A fixed Search button on the bottom bar; pull-down
        only as an extra on lists.
      - **Desktop sidebar.** Three scroll blocks (Workspaces, sections, Inbox)
        when the window is at least about 560 px high; one scroll otherwise.
+
+418. **The canvas is replaced by a conventional app shell (owner, 2026-12-01,
+     #691; supersedes the canvas, camera and zoom parts of D118, D119, D125,
+     D159, D177, D178, D179, D180, D183, D212, D238, D248, D275, D312, D358,
+     D374 A17 and D377):** the owner decided to replace the infinite canvas
+     with a conventional app shell ("let's replace it and grill for the new
+     design extensively"):
+     - **Windows and scrolling columns.** Tiles are called **windows**.
+       Columns of stacked windows scroll sideways (niri-like).
+     - **Flat sections and generic Workspaces.** Sections are flat.
+       Workspaces are generic and can hold any window from any section
+       ("i want the mesh access rules next to a terminal next to a container
+       window").
+     - **No top bar.** There is no top bar.
+     - **Launch and saving.** Launch reopens the last workspace. Workspaces
+       save automatically.
+     - **Maximise and drag/drop.** Maximise with fluid drag/drop previews.
+     - **Closing and no tabs.** ⌘W closes the focused window. There are no
+       tabs.
+     - **Shared Rust layout core.** Layout logic lives in the Rust core,
+       shared by Mac, iOS and web.
+     - **Terminal keyboard capture.** Terminals keep a keyboard-capture mode.
+     - **Encrypted sync on coordinators.** Layouts and Workspaces are saved
+       on the coordinators end-to-end encrypted.
+     - **Rollout order.** Console ships first on web and Mac after the mockup
+       is approved.
+     - **Headings and numbers fonts (owner, 2026-12-01/02).** Victor Mono is
+       the default headings font and applies to every heading level. Numbers
+       have a separate font setting.
+     - **Frame-rate meter.** The frame-rate meter lives in Settings →
+       Developer.
+     - **Focus rings.** Focus rings show only for Tab navigation.
+     - **Horizontal scrollbars.** Horizontal scrollbars are hidden.
+     - **Active window accent in lines mode.** The active window's accent is
+       drawn on its title pill in lines mode.
+     - **Shared progressive-blur edge component (owner, 2026-12-01/02).**
+       Use one shared edge component with no solid bands and no blur bands:
+       progressive blur under the phone large title (~48 px), under window
+       headers (~32 px), mirrored behind the phone tab bar, and at the
+       sidebar top and bottom. Drive strength and height from tokens. Under
+       Reduce Transparency, switch to a soft fade. The effect must keep
+       120/60 fps or fall back to the fade.
+
+419. **QR unlock, the first slice (owner, 2026-12-01, #609; follows D152, D153
+     and D405):**
+     - **Split.** Unlock a signed-in device now. QR sign-in comes later, as its
+       own auth job.
+     - **Location.** The confirmation shows the network address now. An offline
+       location database comes later; the candidates come to the owner as a
+       foundation choice.
+     - **Key.** Memory only. A restart locks Secrets again.
+     - **Browser.** The browser runs the Rust core compiled to WebAssembly
+       (owner: "wasm").
+     - **Approval.** A passkey tap on the phone for each approval.
+     - **Binding.** `wasm-bindgen` is accepted as the browser binding (owner,
+       2026-12-01).
+
+420. **Small answers (owner, 2026-12-02, #580, #723):**
+     - **Very large displays.** Screens up to 4K are sent as H.264. 5K and 6K
+       are offered over HEVC only after we check that our viewer and the
+       browser can play it. Until then 5K and 6K are scaled down to 4K
+       (owner: "agreed").
+     - **A custom mesh domain** (D165, not built yet) asks for an explicit
+       confirmation when it is not the server's own domain (owner: "sure").
+     - **Mesh domain, re-confirmed.** D165 stands: names are under the domain
+       the server runs on, otherwise `.internal` (owner: "how many times will
+       we decide that this should be the domain the server is on? others
+       .internal").
+
+421. **Answers on relays, access rules, the app shell and sqlx (owner,
+     2026-12-02, #676, #580, #691, #473):** the owner chose the recommended
+     option unless a quote says otherwise.
+     - **Full packets on a narrow relay leg.** A packet that does not fit in
+       one QUIC datagram is sent as two unreliable datagrams and joined again
+       at the receiving node. Wide legs keep whole datagrams and the WebSocket
+       path stays. Measured at 80 ms and 3% loss: 9.85 Mbit/s and 160 ms p99,
+       against 4.28 Mbit/s and 1,022 ms (repaired stream) and 8.79 Mbit/s and
+       1,237 ms (WebSocket).
+     - **New hosts with an old OpenSSH.** A host whose `ssh-keygen` cannot
+       verify signatures (older than 8.1) is refused with a clear message.
+     - **Rules decide who opens a machine** in the app and in SSH; who added
+       it gives no private access by itself. A visible starter rule gives each
+       person their own machines. This is D237's "ownership is a label".
+     - **"Asks first" or "unattended" is on each rule.** The global approval
+       setting of D297 goes; the switch on each machine stays. Who answers
+       does not change (D297, D302).
+     - **A Mac's screen.** Adding a Mac asks once "Control it when nobody is
+       there?" and writes one visible rule. No rule means no screen access.
+       The machine's Screen sharing switch starts on; off stops everything.
+     - **A clicked item that is not on screen** opens in the focused window.
+       How a click opens a new window on the web is still open.
+     - **Replacing a window's content is not closing it (amends D218):** only
+       an explicit Close ends an idle shell.
+     - **Settings on the Mac** are all in the main window.
+     - **iPad** is designed by available width and ships after Mac and iPhone.
+     - **Splits use a spring resize everywhere; the water droplet goes
+       (supersedes D190):** "water droplet split style is very hard to get
+       right and we never got it right. unless you can get it right on one
+       try without blocking other work, it's not worth goign there again."
+     - **sqlx goes, and the D379 check may use production's data:** "get rid
+       of the sqlx? it's just my own data so production wuld really be a
+       hosted cloud. you're free to copy it to test."
+
+422. **Browser tab as a mesh peer, small answers (owner, 2026-12-02, #580;
+     follows D163):**
+     - **Fallback.** When the mesh path fails while the person types, the tab
+       returns to the server path silently. The connection details show which
+       path is used ("agreed").
+     - **Hidden tab.** A hidden tab sleeps and reconnects when the person
+       returns ("agreed, please extensively measure battery. our resource
+       footprint should be as minimal as possible").
+
+423. **App shell headers and answers, admin window, browser peer (owner,
+     2026-12-02, #691, #686, #580):** the owner agreed to the recommended
+     option unless a quote says otherwise.
+     - **The title pill shows the current heading (amends the blur part of
+       D418).** "We should replace the title pill with the current heading so
+       we take up less vertical space and tapping the heading should just
+       behave like the machine pill does with the overflow menu and its
+       actions." While the content scrolls, the pill shows the current heading
+       and changes with the torph animation. Progressive blur starts at the
+       lower end of the header, never as a band, and nothing behind it takes a
+       pointer. *Corrected by D424:* this entry first said that no window has
+       a separate heading; the owner did not mean that.
+     - **Title pills have one format** (`web-api → Logs`). No middle dots in
+       text.
+     - **Drag.** While a window is dragged, no other element reacts (hover,
+       click, cursor).
+     - **Guided flows** open as a window that becomes the result.
+     - **Lists.** Up and Down select, Right goes to the details, Left goes
+       back, Return runs the main action. Typing filters, with "the same
+       engine as our search engine which should be extremely performant at an
+       incredible amount of items".
+     - **Palette.** Return jumps, ⌘Return opens a new window beside it,
+       ⌥Return opens a separate app or browser window.
+     - **Option-click (Alt-click) on a row** opens a new window on the web.
+       ⌘-click keeps the browser's meaning. The menu entry stays.
+     - **Mac app.** System structure with our look; first a working app.
+     - **One workspace is shown in one app window;** opening it again brings
+       that window forward. What a separate window opens is still open.
+     - **iPhone.** A two-finger sideways swipe in a terminal steps between
+       windows. The edge and middle swipes are still open.
+     - **Before the canvas goes:** Console, Mesh, Settings, Add hosts, Docs and
+       app windows work on desktop and phone and meet the speed targets.
+     - **Access rules are one list** with a filter (changes the headings of
+       D252): "we need to carefully design this ux to hand-hold the user when
+       adding/removing a new rule". The word for a rule is still open.
+     - **Admin window (amends the 15 minutes of D333 and the decisions that
+       repeat it):** 60 minutes after the last passkey by default,
+       configurable ("agreed but configurable"). Ordinary use never extends
+       it. Actions that ask each time do not change.
+     - **Browser tab as a mesh peer:** automatic once it measures faster and
+       battery stays low; until then behind a Developer switch. "We need to
+       discuss the ux of when and how it happens."
+
+424. **Headings, rule explanations, the joined tab, saved views, the server's
+     trust (owner, 2026-12-02, #691, #686, #580):** the owner agreed unless a
+     quote says otherwise.
+     - **Headings (corrects D423).** "I am not saying we shouldn't display
+       headings alongwith the pill. we should, in most cases, but in
+       consoles/terminal style things it doesn't make sense. it does make
+       sense when it's information, not when it's interactive things like
+       consoles (app-windows, containers, terminals, etc)."
+     - **A rule explains itself.** "Hovering over the access rule or maybe
+       expanding it (etiher a preview or a expansion) should explain point-wise
+       what it means in broader detail but still keep the wording very very
+       human readable and concise", and "we defniteiely also need to have a
+       markdown notes section".
+     - **Adding a rule** is step by step: "agreed but we need to carefully
+       design the UI around this too!" **Removing a rule** first shows who
+       loses access.
+     - **Browser tab on the mesh.** It joins when the first terminal opens. It
+       is shown under the account ("identity is the account!"). The path is
+       shown "just int the connections tab".
+     - **No handoff feature.** "Workspaces are exactly this and it doesn't make
+       sense to have both. besides everything should be automatically saved
+       (the view basically) so opening from another device should really just
+       get me back to where i was autoamtaically."
+     - **The server (direction; D8 holds for now).** "We are decoupling much of
+       the functionality from the server such taht the server won't see any
+       traffic. not that we consider server as compromised. it's more about
+       never caring if the server is compromised or not! it's trusted for now
+       and we are slowly moving to an untrusted design."
+
+425. **Approval links on every surface, additive rules, one search core, the
+     test server (owner, 2026-12-02, #686, #580, #691):**
+     - **No surface skips a passkey check (extends D371, D333).** "every action
+       on every surface for MCP, API, CLI, and apps, all of them should have a
+       proper verified way to pass on authorization links for highly destructive
+       actions. So, for the things that we ask for a passkey to tap on the web
+       UI, those will be converted to a QR code sign-in link that requires a
+       passkey to go." "through MCP CLI API or the apps, it doesn't mean that
+       they get to bypass that check."
+     - **Rules only add (changes D216).** "rules should be additive in nature
+       only yes". Adding a rule never takes access away. The options text the
+       owner answered: a visible starter rule holds the open Community default,
+       and narrowing replaces that rule in a separate, reviewed step.
+     - **Search.** "a 100 times yes!" to our own Rust search core for lists and
+       the palette on web, Mac and iPhone; in a browser it runs as WebAssembly
+       in a worker.
+     - **The test server** takes builds without asking the owner: "who cares
+       about the test server and why are you even asking? just do it".
+     - **The shell mockup** may be ported now, in parallel: "it is mostly really
+       good btw so you can already start parallely porting it".
+
+426. **Direct terminals, the extension, backgrounds, phone removal (owner,
+     2026-12-02, #580, #691):**
+     - **Sign-out** closes direct terminals at once: "agreed, ofc the program
+       keeps running, everything runs in our multiplexer remember?"
+     - **Permit length.** "if the server is out the last rules should still
+       apply so 15 mins is fine". How a machine applies its last rules to new
+       terminals in an outage is still open.
+     - **Reconnect** to your own terminal without a fresh permit: "agreed".
+     - **Browser client.** A public domain and your own node serve the same
+       signed files ("agreed"). Mesh names in ordinary tabs use published HTTPS
+       links or the native app ("agreed").
+     - **Extension.** It connects when needed and sleeps after: "yes, very
+       resource efficient". Pause stops it, sign-out revokes it ("agreed").
+       Installing: "relaeses on our website now with reliable auto-update and
+       public store listings once stable".
+     - **Background movement:** "slow movement while on charge, still while on
+       battery".
+     - **Removing a phone from the mesh:** "I should be able to remove it from
+       any device where i am admin and is a "ui" node".
+     - **iPhone left edge** stays iOS Back until the owner has tried it
+       ("sure").
+
+427. **Grill answers: server browser, extension, rules, keys, untrusted server,
+     the shell (owner, 2026-12-02, #580, #686, #691):** the owner agreed to the
+     recommended option unless a quote says otherwise.
+     - **One event route, several adapters.** "remember one event route,
+       multiple adapters." A passkey tap or an OIDC sign-in is one typed
+       challenge, and each adapter (web, CLI, API, MCP, apps) knows how to pass
+       it on: "this is why we need ways to relay what a passkey tap or an oidc
+       login means for every adapter through our event routes". Deleting a
+       host, removing a person and wiping data need a tap each time.
+     - **Server out.** Machines apply their last rules to new terminals for at
+       most 7 days (the grant key). The listener is on, on the mesh address
+       only.
+     - **Removing a device:** "i think it should be one button for any
+       device!" It ends mesh access and the Console sign-in.
+     - **Skills** must work for small models: "you should try with the latest
+       haiku, luna and older gemini models with reasoning turned off."
+     - **Server-side browser.** First use: a NAS page on one Linux host.
+       Reach: "it may reach anything, its just a browser that the user
+       controls! and later we can audit/log". Its own UI (tabs, address) syncs
+       state; only web pages are streamed: "we should sync state rather than
+       stream picture - of course webpages have to be streamed". Viewing and
+       driving come under "one umbrella" with app windows. AI agents: "it can
+       definitely act as me or use its own browser". Closing the window stops
+       the video and suspends the browser after 10 minutes. Text clipboard and
+       files first.
+     - **Extension.** Firefox from our site; Chrome through a private store
+       listing now. Clipboard: "should be automatically on".
+     - **Rules.** The word is "rule". An action is picked first. No duplicates:
+       "we must not allow adding dupes". Whoever may edit a rule edits its note.
+       End dates are Community; requests are Enterprise.
+     - **Keys and Owner.** CLI, API and MCP first. Revoking your own key needs
+       one confirmation. Manual mesh enrol goes. Only the Owner seat moves in a
+       transfer.
+     - **Untrusted server.** In an outage open shells continue and new root,
+       Secrets and Publish use expires. "why through the server? the server
+       should see nothing": no path may show the server any traffic. Recordings:
+       "only the people admins choose". The owner approves stable releases.
+     - **The shell.** "we shouldn't have a two row top band ever!": the pill
+       becomes the heading, the heading changes with the section scrolled to,
+       and the machine pill returns only at the very top. Progressive blur stays.
+       Section headings start at the card's edge and are larger than row text.
+       "please make sure every animation is 120 fps (8.3 ms)". The port to the
+       product is checked detail by detail by a Claude job with a UI audit at
+       several widths.
+
+428. **The follow terminal and second windows (owner, 2026-12-02, #691):**
+     the owner agreed to the recommended option unless a quote says otherwise.
+     - **Shape:** "floating card, make it resizeable with min and max sizes,
+       automatically remembers last arrangement and opsition". One at a time,
+       with a switcher, and "we need to also figure out how to quickly dock it.
+       opening a floating / quick terminal from search pallette should morph it
+       into th eterminral". The palette's top and bottom use the shared edge.
+     - It works over other apps on Mac, opens with Ctrl+` (rebindable; the Mac
+       global key is off until chosen), sleeps 10 seconds after it is hidden,
+       opens on the iPhone with a right-edge swipe ("love it!"), and "Dock here"
+       makes it a normal window ("Open in Console" is in the menu).
+     - **Second windows on Mac:** a full window with the sidebar closed. Each
+       section and workspace opens in one window; one-off windows stay on the
+       device. Cmd+W on the last item closes the window unless it is the last
+       one. Opening comes first, dragging between windows next.
+     - **No such feature on the web:** "we already have windows inside
+       infraternal on the web? i don't see the point of having in built
+       functinoality to open a new tab or a windwo?" This drops the Option-click
+       new window on the web.
+
+429. **Community and Enterprise, the line (owner, 2026-12-02, #643; amends D32,
+     D216, D411):** the owner agreed to the recommended option unless a quote
+     says otherwise.
+     - **"All features" is wrong.** "that's incorrect, we must make money!" The
+       wording is now: Community is the full product for one person and small
+       teams of up to six, "with unlimited hosts and tags". Enterprise is
+       control, proof and continuity for organisations. The text does not name
+       a private repository.
+     - **The rule.** One person works fully for free. Controlling other people
+       is paid. What that includes is still being settled with the owner.
+     - **Six people** stays, "but we must make it hard to remove". How is open.
+     - **The `ee` build flag** goes. An open or restricted first rule set is an
+       ordinary setting.
+     - **Screens.** Paid licence expiry and organisation "doesn't make sense
+       here" and leave the public repo. Whether a licence line stays is open.
+     - **Roles.** Owner, Admin and Member are free. Custom roles are paid.
+     - **Remote screen and server browser.** Use is free; team control is paid
+       (recording, forced view-only, approvals; shared profiles, site lists,
+       central policy). The website gets "a clear matrix".
+     - **Scale.** Running your own relays is free; managing a fleet is paid.
+       All HA stays paid (D416).
+     - **Extension.** First use is the toolbar button. A link opens in the
+       server browser on the machine chosen once per site, then remembered
+       (extends D427).

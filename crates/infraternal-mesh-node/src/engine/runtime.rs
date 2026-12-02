@@ -441,6 +441,13 @@ pub enum WorkerCommand {
         /// Result of updating the endpoint and spawning the handshake.
         reply: sync::SyncSender<io::Result<()>>,
     },
+    /// Send `key` a fresh handshake initiation at its current address, even over a live
+    /// session or an earlier initiation still in flight.
+    #[cfg(feature = "relay")]
+    Rehandshake {
+        /// Peer to ask.
+        key: PublicKey,
+    },
     /// Check the current direct endpoints after the physical network changes.
     #[cfg(feature = "relay")]
     RecheckDirect {
@@ -917,6 +924,17 @@ impl Worker {
             {
                 let _ = result.recv();
             }
+        })
+    }
+
+    /// Return a relay callback that sends `key` a fresh handshake at its current address,
+    /// even over a live session or an unanswered initiation.
+    #[cfg(feature = "relay")]
+    #[must_use]
+    pub fn rehandshaker(&self, key: PublicKey) -> Arc<dyn Fn() + Send + Sync> {
+        let commands = self.commands.clone();
+        Arc::new(move || {
+            let _ = commands.send(WorkerCommand::Rehandshake { key });
         })
     }
 
@@ -1852,6 +1870,8 @@ pub async fn run_worker<H: HostNet>(
                         let _ = reply.send(result);
                     }
                     #[cfg(feature = "relay")]
+                    WorkerCommand::Rehandshake { key } => state.rehandshake_all(vec![key]),
+                    #[cfg(feature = "relay")]
                     WorkerCommand::RecheckDirect { key, answered } => state.recheck_direct(key, answered),
                     WorkerCommand::RecoveryReport(reply) => {
                         let _ = reply.send(episodes.report());
@@ -2679,5 +2699,66 @@ mod relay_tests {
         assert_eq!(filter.oversized_relay_packet(&outgoing), Some(1104));
         assert_eq!(state.interface_mtu, 1280);
         let _ = state.stop().await;
+    }
+
+    /// `WorkerCommand::Rehandshake` sends a fresh WireGuard handshake initiation to the peer's
+    /// current relay shim immediately, even while an earlier initiation is still unanswered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_rehandshaker_sends_a_fresh_initiation_over_one_in_flight() {
+        use std::time::Duration;
+        use tokio::net::UdpSocket;
+
+        let peer_key = key(9);
+        let shim = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let shim_addr = shim.local_addr().unwrap();
+        let peer = Peer {
+            key: peer_key,
+            previous_key: None,
+            previous_active: false,
+            addresses: Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, 9),
+                ipv6: "fd01::9".parse().unwrap(),
+            },
+            endpoint: Some(shim_addr),
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let state = start_runtime(test_config(peer, 1, None)).await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run_worker::<TestHost>(rx, state));
+
+        let (reply, result) = sync::sync_channel(1);
+        tx.send(WorkerCommand::ForceHandshake {
+            key: peer_key,
+            endpoint: shim_addr,
+            reply,
+        })
+        .unwrap();
+        result.recv().unwrap().unwrap();
+
+        let mut buf = [0_u8; 256];
+        let first = tokio::time::timeout(Duration::from_secs(2), shim.recv(&mut buf))
+            .await
+            .expect("first handshake initiation must arrive")
+            .unwrap();
+        assert_eq!(first, 148, "WireGuard handshake initiation is 148 bytes");
+        assert_eq!(buf[0], 1, "type 1 is handshake initiation");
+
+        // While the first initiation is still unanswered (the engine's own retry is >= 5 s),
+        // Rehandshake must send a second initiation immediately.
+        tx.send(WorkerCommand::Rehandshake { key: peer_key })
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), shim.recv(&mut buf))
+            .await
+            .expect("Rehandshake must send a fresh initiation before the 5 s retry timer")
+            .unwrap();
+        assert_eq!(second, 148, "second initiation must be 148 bytes");
+        assert_eq!(buf[0], 1, "type 1 is handshake initiation");
+
+        let (reply, stopped) = sync::sync_channel(1);
+        tx.send(WorkerCommand::Stop(reply)).unwrap();
+        let _ = stopped.recv();
+        let _ = task.await;
     }
 }
