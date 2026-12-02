@@ -8,6 +8,7 @@ import type { ScopedApproval } from "../action-approval.on-demand";
 import type { MuxConnection } from "../connection";
 import { createSearchIndex } from "../search";
 import type { SettingsPanelContext } from "../canvas/views/settings-body.on-demand";
+import { ICON } from "../canvas/views/icons";
 import type { RowsSource } from "../canvas/settings-rows/source";
 import type { MeshSource } from "../canvas/mesh/source";
 import { mountShell, sectionLabel, type Shell } from "./index";
@@ -211,10 +212,10 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     { group: "Machines", title: "Add hosts", label: "Add hosts", hint: "", glyph: "+", open: (where) => mounted.open(addHostTarget, where) },
     ...(mounted.phone() ? [] : mounted.commands().map(({ label, icon, run }) => ({ group: "Window", title: label, label, hint: "this window", glyph: "", icon, open: run }))),
     ...(quick?.available() ? [
-      { group: "Window", title: "Toggle quick terminal", label: "Toggle quick terminal", hint: "Ctrl+`", glyph: "", icon: ICONS.terminal, before: takeAnchor, open: () => quick?.toggle("pointer", giveAnchor()) },
+      { group: "Window", title: "Toggle quick terminal", label: "Toggle quick terminal", hint: "Ctrl+`", glyph: "", icon: ICON.terminal, before: takeAnchor, open: () => quick?.toggle("pointer", giveAnchor()) },
       ...(quick.isOpen() && !mounted.phone() ? [{ group: "Window", title: "Dock quick terminal as a window", label: "Dock quick terminal as a window", hint: "Ctrl+Shift+`", glyph: "", icon: ICONS.splitRight, open: () => quick?.dock() }] : []),
       ...quick.sessions().map(({ ref, host, name }) => ({
-        group: "Quick terminal", title: `${name} on ${host}`, label: `${name} on ${host}`, hint: "card", glyph: "", icon: ICONS.terminal,
+        group: "Quick terminal", title: `${name} on ${host}`, label: `${name} on ${host}`, hint: "card", glyph: "", icon: ICON.terminal,
         before: takeAnchor, open: () => quick?.show(ref, giveAnchor()),
       })),
     ] : []),

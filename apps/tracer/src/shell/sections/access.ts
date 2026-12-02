@@ -79,7 +79,9 @@ function sentence(mesh: MeshSource, grant: Grant): HTMLElement {
 /** Render real network grants with the same instant matcher as the palette. */
 function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, canEdit: () => boolean): MountedView {
   const { body, signal, target } = context;
-  sectionHeading(context, route.title);
+  // The place first, as in the mockup: "Mesh → Access rules", "Settings → Access". Both lists have the heading Access.
+  context.setTitle(route.title, route.section === "mesh" ? "Mesh" : "Settings");
+  sectionHeading(context, "Access");
   const filter = el("input", "sh-access-search");
   filter.type = "search";
   filter.placeholder = "Filter rules";

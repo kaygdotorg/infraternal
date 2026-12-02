@@ -133,6 +133,8 @@ export function mountScopedApproval(body: HTMLElement, request: ScopedApproval, 
       if (approve) await finishActionApproval(request.token, start, signal);
       else await refuseActionApproval(request.token, signal);
       phase = approve ? "approved" : "refused";
+      // The answer stands at the page's top; the buttons are at its end, past a phone's fold.
+      body.scrollTo({ top: 0 });
       start = undefined;
     } catch (error: unknown) {
       if (signal.aborted) return;

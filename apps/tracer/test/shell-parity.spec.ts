@@ -184,10 +184,11 @@ test("a selected theme has one mark: its border, and no tick", async ({ page }) 
 });
 
 test("the first group of every page starts at the content's edge", async ({ page }) => {
-  for (const hash of ["#/console", "#/settings/layout", "#/mesh/access-rules", "#/mesh/nodes/1"]) {
+  // Under the tools of the access rules the group has its usual gap, as in the mockup.
+  for (const [hash, gap] of [["#/console", "0px"], ["#/settings/layout", "0px"], ["#/mesh/nodes/1", "0px"], ["#/mesh/access-rules", "24px"]] as const) {
     await open(page, 1440, hash);
     const margin = await page.locator(".sh-content:visible :is(.ui-kv-group, .ui-ts-title):visible").first().evaluate((title) => getComputedStyle(title).marginTop);
-    expect.soft(margin, `${hash} opens without a gap above its first group`).toBe("0px");
+    expect.soft(margin, `the gap above the first group of ${hash}`).toBe(gap);
   }
 });
 

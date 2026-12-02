@@ -469,8 +469,11 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   const validBackground = (v: string | null): v is "none" | "soft" | "mesh" | "themed" => v === "none" || v === "soft" || v === "mesh" || v === "themed";
   let backdropPalette: Theme | undefined;
   let background: string = validBackground(params.get("bg")) ? params.get("bg")! : !options.accountId && validBackground(readLocal("tracer.background")) ? readLocal("tracer.background")! : "none";
-  /** The terminal paints no background of its own where a window shows the canvas through it (and over the mesh). */
-  const translucentTerminal = (): boolean => background === "mesh" || background === "themed" || windowLevel > 1;
+  /**
+   * The terminal paints no background of its own where a window shows the canvas through it (and over the mesh), and in the
+   * app shell, whose cards have a fill that is not the theme's: the terminal would stand in them as a darker rectangle.
+   */
+  const translucentTerminal = (): boolean => stage.hasAttribute("data-shell") || background === "mesh" || background === "themed" || windowLevel > 1;
   /** Every terminal on the screen (they share the look), and the one that takes the keys. */
   const clients = new Set<TerminalClient>();
   let client: TerminalClient | undefined;

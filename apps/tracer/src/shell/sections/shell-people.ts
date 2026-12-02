@@ -9,6 +9,7 @@ import { sectionHeading } from "./section-heading";
 /** Start a roster read only when the window opens. The established panel owns its actions and cleanup. */
 export async function mountShellPeople(context: ViewContext, core: CoreScreen, invite = false): Promise<MountedView> {
   const { body, signal } = context;
+  context.setTitle(invite ? "Invite someone" : "People", invite ? "People" : "Settings");
   sectionHeading(context, "People");
   const status = el("p", "", "Loading people…");
   status.setAttribute("role", "status");

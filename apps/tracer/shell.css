@@ -64,6 +64,7 @@
 .sh-sidebar[data-one-scroll] .sh-block-inbox { position: sticky; z-index: calc(var(--z-content) + 1); bottom: 0; margin-top: auto; border-radius: var(--sh-radius); background: color-mix(in oklab, var(--sh-sidebar-bg) 70%, transparent); -webkit-backdrop-filter: blur(var(--sh-bar-blur)); backdrop-filter: blur(var(--sh-bar-blur)); }
 /* The sidebar's lists scroll under the wordmark and above the Inbox and the foot: the shared edge, in the sidebar's colour. */
 .sh-sidebar .sh-blocks { position: relative; }
+.sh-sidebar .ui-sidebar-name { line-height: 1.3; } /* room for descenders, which the name's overflow would cut */
 .sh-sidebar .ui-edge { --bg: var(--sh-sidebar-bg); }
 .sh-sidebar[data-one-scroll] .ui-inbox-list { display: none; }
 .sh-sidebar[data-one-scroll] .ui-sidebar-card[data-listed] .ui-inbox-list { display: grid; }
@@ -130,9 +131,9 @@
 .sh-root .sh-content > :is(.ui-kv, .ui-grouped-list):not(:is(.ui-kv, .ui-grouped-list) ~ *) > :first-child > .ui-kv-group:first-child,
 .sh-root .sh-content > :is(.sh-group, .ui-grouped-section):not(:is(.sh-group, .ui-grouped-section) ~ *) > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
 .sh-root .ui-grouped-section + .ui-grouped-section { margin-top: 0; }
-.sh-approval-banner { margin: 0 0 var(--sh-space-12); padding: var(--sh-space-12) var(--sh-space-16); border-radius: var(--sh-radius, 0.75rem); background: color-mix(in oklab, var(--fg) 5%, transparent); color: var(--fg); font-size: var(--text-body); }
-.sh-approval-banner[data-state="approved"] { background: color-mix(in oklab, var(--ok) 14%, transparent); }
-.sh-approval-banner[data-state="refused"], .sh-approval-banner[data-state="unavailable"] { background: color-mix(in oklab, var(--danger) 12%, transparent); }
+.sh-root .sh-content > .sh-approval-banner { margin: 0 0 var(--sh-space-12); padding: var(--sh-space-12) var(--sh-space-16); border-radius: var(--sh-radius, 0.75rem); background: color-mix(in oklab, var(--fg) 5%, transparent); color: var(--fg); font-size: var(--text-body); line-height: 1.45; }
+.sh-root .sh-content > .sh-approval-banner[data-state="approved"] { background: color-mix(in oklab, var(--ok) 14%, transparent); }
+.sh-root .sh-content > .sh-approval-banner:is([data-state="refused"], [data-state="unavailable"]) { background: color-mix(in oklab, var(--danger) 12%, transparent); }
 .sh-approval-note { margin: var(--sh-space-8) 0 var(--sh-space-12); color: var(--fg-2); font-size: var(--text-secondary); }
 .sh-approval > .ui-impact { margin-block: var(--sh-space-16); }
 @media (pointer: coarse) { .sh-root .ui-row-card { --ui-row-separator-inset: var(--sh-row-pad); } }
@@ -226,7 +227,7 @@
 .sh-root[data-phone] .ui-window-head { display: none; }
 .sh-root[data-phone] .sh-body > .sh-live-body { margin-block: env(safe-area-inset-top) var(--sh-dock-height, 6rem); padding-block-start: 0; }
 /* A terminal fills a phone down to the dock, and its first line clears the status bar (or keeps the page inset without one). */
-.sh-root[data-phone] .sh-live-body .terminal-host { padding-block-start: max(0px, calc(var(--sh-inset) - env(safe-area-inset-top))); }
+.sh-root[data-phone] .sh-live-body .terminal-host { padding-block: max(0px, calc(var(--sh-inset) - env(safe-area-inset-top))) var(--sh-space-8); }
 .sh-root[data-phone] .sh-body { --sh-title-top: 0px; --sh-clear: calc(max(var(--sh-space-16), env(safe-area-inset-top)) + var(--sh-lh-h1) + var(--sh-content-gap)); }
 .sh-root[data-phone] .sh-body:has(> .sh-h1[hidden]) { --sh-clear: max(var(--sh-space-16), env(safe-area-inset-top)); }
 .sh-root[data-phone] .sh-h1 { padding-top: max(var(--sh-space-16), env(safe-area-inset-top)); }
@@ -282,7 +283,7 @@
 
 /* ---- lists, details and settings inside a window (J1524 sections 6, 7 and 9) ------------------------------------- */
 .sh-content > .ui-kv .ui-kv-section + .ui-kv-section, .sh-content > .ui-kv + .ui-kv, .sh-content > :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) { margin-top: var(--sh-group-gap); }
-.sh-content > .ui-kv .ui-kv-row { min-height: var(--sh-row-one); align-content: center; padding-block: 0; }
+:is(.sh-content, .sh-approval) > .ui-kv .ui-kv-row { min-height: var(--sh-row-one); align-content: center; padding-block: 0; }
 .sh-root .ui-row-card > .ui-kv-row { padding-inline: var(--sh-row-pad); }
 .sh-root .ui-kv-key, .sh-root .ui-kv-value { font-size: var(--ui-size-label); line-height: var(--sh-lh-row); }
 /* A value that copies on a press is pressed anywhere in its row's height (28 with a pointer, 44 on touch). */
@@ -361,8 +362,8 @@
 .sh-access-search:focus { border-color: var(--accent); background: color-mix(in oklab, var(--fg) 6%, transparent); }
 /* A note under a card is read with the card (design-foundations 3.2: card to its note, 6). */
 .sh-root .ui-row-card + .ui-setting-note { margin-top: var(--sh-space-6); }
-/* A wrapped sentence keeps space above and below its chips; on one line the row stays its usual height. */
-.ui-grouped-leaf:has(.sh-rule-sentence) { padding-block: var(--sh-space-6); }
+/* A rule is a two-line row: its chips need the room, and a wrapped sentence keeps space above and below them. */
+.ui-grouped-leaf:has(.sh-rule-sentence) { min-height: var(--sh-row-two); padding-block: var(--sh-space-8); }
 .ui-grouped-title:has(> .sh-rule-sentence) { overflow: visible; white-space: normal; }
 .sh-rule-sentence {
   display: inline-flex;
@@ -375,4 +376,10 @@
 }
 .sh-rule-verb { color: var(--ui-text-secondary); font-weight: 450; }
 .sh-rule-qual { color: var(--fg); font-weight: 500; }
+.sh-subnav { margin-bottom: var(--sh-space-8); }
+.sh-back { padding-left: var(--sh-space-4); }
+.sh-back svg { width: var(--sh-icon); height: var(--sh-icon); }
+.sh-access-toolbar > a { text-decoration: none; }
 .sh-access-toolbar > [hidden] { display: none; }
+/* Under the tools the first group is a group like the others: it keeps the gap above its heading. */
+.sh-root .sh-content > .sh-access-toolbar ~ .ui-grouped-list > :first-child > .ui-kv-group:first-child { margin-top: var(--sh-h2-above); }
