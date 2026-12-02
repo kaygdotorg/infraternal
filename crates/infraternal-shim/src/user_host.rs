@@ -4,12 +4,13 @@
 //! person's login. A UID shared by people is never sufficient to select a host.
 use super::{
     CHUNK, Config, InputReply, Inputs, MAX_PEERS, Peer, ReplaySizeCheck, Request, SessionTerminal,
-    SocketPath, consume_peer, release_size_of_departed_typist, shim_peer_uid_allowed, socket,
+    SocketPath, consume_peer, release_size_of_departed_typist, scan_program_status,
+    shim_peer_uid_allowed, socket,
 };
 use crate::{
     frame::{
-        APPROXIMATE_SNAPSHOT, Decoder, Frame, MULTI_WRITER, SEQUENCED_INPUT, SESSION_OWNER,
-        SHARED_WRITER,
+        APPROXIMATE_SNAPSHOT, Decoder, Frame, MULTI_WRITER, PROGRAM_STATUS, SEQUENCED_INPUT,
+        SESSION_OWNER, SHARED_WRITER,
     },
     pty::Pty,
     ring::Ring,
@@ -807,7 +808,8 @@ impl Session {
                         | APPROXIMATE_SNAPSHOT
                         | SESSION_OWNER
                         | SHARED_WRITER
-                        | crate::frame::QUERY_REPLIES,
+                        | crate::frame::QUERY_REPLIES
+                        | PROGRAM_STATUS,
                     session: self.config.session,
                     pid: std::process::id(),
                     cols: self.config.cols,
@@ -842,6 +844,7 @@ impl Session {
                 Err(e) => return Err(e),
             }
         }
+        let oldest = self.peers.iter().filter_map(|p| p.deferred).min();
         if read_budget > 0
             && self.can_read()
             && (master.intersects(PollFlags::POLLIN | PollFlags::POLLHUP) || self.exit.is_some())
@@ -887,6 +890,14 @@ impl Session {
                     self.ring.head(),
                     used
                 );
+                scan_program_status(
+                    &mut self.pty,
+                    &bytes[..used],
+                    self.exit.is_none(),
+                    oldest.is_some(),
+                    &mut self.cursors,
+                    &mut self.input,
+                );
                 self.terminal.process(&bytes[..used])?;
                 trace_host!(
                     ParseDone,
@@ -897,8 +908,10 @@ impl Session {
                 );
                 self.ring.append(&bytes[..used])?;
             }
+            if self.drained && self.exit.is_some() {
+                self.pty.program_status.records.prompt_or_exit();
+            }
         }
-        let oldest = self.peers.iter().filter_map(|p| p.deferred).min();
         let mut disconnects = [false; MAX_PEERS];
         for (i, flags) in peers.iter().copied().enumerate() {
             let retained = self.peer_bytes();

@@ -176,6 +176,8 @@ pub(super) fn protect_login_process_at(path: &std::path::Path) -> io::Result<()>
 pub struct Pty {
     pub master: File,
     pub child: crate::child::OwnedChild,
+    /// Program metadata belongs to the PTY even while no viewer is attached.
+    pub(crate) program_status: crate::status_scanner::StatusScanner,
 }
 
 /// Publish a staged directory without replacing even an empty destination.
@@ -748,6 +750,7 @@ impl Pty {
         Ok(Self {
             master,
             child: crate::child::OwnedChild::Local(child),
+            program_status: Default::default(),
         })
     }
 
@@ -794,7 +797,11 @@ impl Pty {
         #[cfg(not(feature = "host-login"))]
         let child =
             crate::child::OwnedChild::Local(spawn_shell(&user, slave, session, false, readiness)?);
-        Ok(Self { master, child })
+        Ok(Self {
+            master,
+            child,
+            program_status: Default::default(),
+        })
     }
     pub fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()> {
         let size = Winsize {

@@ -1,5 +1,6 @@
 //! Frozen v1 local framing; lengths are validated before allocation [12][40].
 #![forbid(unsafe_code)]
+use crate::program_status::{MAX_RECORDS, Record};
 use std::io;
 
 /// Maximum type plus payload length, excluding the four-byte prefix.
@@ -33,6 +34,10 @@ pub const CLOSE_SESSION: u64 = 64;
 /// first `ReadFrom` or `SnapshotRequest`), so handshake replies never interleave
 /// with it, and only on a change.
 pub const ECHO_STATE: u64 = 256;
+/// Capability bit 9 selects a read-only connection for retained OSC 7501 metadata.
+pub const PROGRAM_STATUS: u64 = 1 << 9;
+/// Covers 64 maximally escaped records. Bound input before decoding JSON.
+const STATUS_BYTES: usize = 320 * 1024;
 /// The one defined [`Frame::EchoState`] flag: the terminal is in line mode with
 /// echo off (termios `ICANON` set and `ECHO` clear), which is how password
 /// prompts read a secret in every language. Every other bit is refused.
@@ -90,6 +95,10 @@ pub enum Frame {
     /// [`ECHO_HIDDEN`] is defined. It is not replayed: a new link starts as
     /// "echo on" and hears the current state once it streams.
     EchoState(u64, u8),
+    /// Request the current program records on a status-only link (0x25).
+    ProgramStatusRequest,
+    /// Retained program records as a bounded JSON array (0x26).
+    ProgramStatus(Vec<Record>),
     Error(u16, String),
 }
 /// Borrowed payload decoding for frame-scoped consumers; scalar layouts reuse
@@ -233,6 +242,9 @@ impl Frame {
         if let Self::Output(seq, bytes) = self {
             return Self::output_slices_into::<APPEND>(*seq, bytes, &[], wire);
         }
+        if let Self::ProgramStatus(records) = self {
+            return encode_program_status::<APPEND>(records, wire);
+        }
         let size = match self {
             Self::QueryReply(bytes) => {
                 if bytes.is_empty() || bytes.len() > 1024 {
@@ -274,6 +286,8 @@ impl Frame {
             };
         }
         match self {
+            Self::ProgramStatus(_) => (),
+            Self::ProgramStatusRequest => body.push(0x25),
             Self::Hello {
                 version,
                 caps,
@@ -453,6 +467,8 @@ impl Frame {
                 }
                 Self::EchoState(seq, flags)
             }
+            0x25 => Self::ProgramStatusRequest,
+            0x26 => return decode_program_status(p.0),
             0x7f => Self::Error(
                 p.u16()?,
                 String::from_utf8(p.bytes()).map_err(|_| invalid())?,
@@ -464,6 +480,48 @@ impl Frame {
         }
         Ok(frame)
     }
+}
+
+/// Encode validated records without leaving a partial frame on error.
+fn encode_program_status<const APPEND: bool>(
+    records: &[Record],
+    wire: &mut Vec<u8>,
+) -> io::Result<()> {
+    if !valid_program_status(records) {
+        return Err(invalid());
+    }
+    let bytes = serde_json::to_vec(records)?;
+    let length = u32::try_from(1 + bytes.len()).map_err(|_| invalid())?;
+    if bytes.len() > STATUS_BYTES {
+        return Err(invalid());
+    }
+    if !APPEND {
+        wire.clear();
+    }
+    wire.extend_from_slice(&length.to_le_bytes());
+    wire.push(0x26);
+    wire.extend_from_slice(&bytes);
+    Ok(())
+}
+
+/// Validate a bounded snapshot as strictly as a live report.
+fn decode_program_status(bytes: &[u8]) -> io::Result<Frame> {
+    if bytes.len() > STATUS_BYTES {
+        return Err(invalid());
+    }
+    let records: Vec<Record> = serde_json::from_slice(bytes)?;
+    if !valid_program_status(&records) {
+        return Err(invalid());
+    }
+    Ok(Frame::ProgramStatus(records))
+}
+
+/// An id appears once, and every field obeys the terminal report limits.
+fn valid_program_status(records: &[Record]) -> bool {
+    records.len() <= MAX_RECORDS
+        && records.iter().enumerate().all(|(index, record)| {
+            record.valid() && !records[..index].iter().any(|other| record.id == other.id)
+        })
 }
 
 /// Put a fresh input reply before wholly unstarted raw `Output` while keeping earlier replies ordered.

@@ -421,3 +421,20 @@ error.
 ### Readiness probe lifetime (test-only override, #355)
 
 A readiness probe ends 10 s after it starts. Debug builds only read an optional `<state>/test-readiness-lifetime-ms` (decimal milliseconds) to hold a probe longer for integration oracles; release builds never read it.
+
+### Program status (#209)
+
+A connection that selects capability bit 9 reads retained OSC 7501 records.
+It cannot select a writer or read PTY output. Send an empty request (0x25)
+after Hello and Attach. The reply (0x26) is a JSON array of up to 64 records
+in order of last update. The empty id is the terminal's root record. A reply
+includes the nearest inherited app when the record has none of its own.
+Metadata follows the live PTY and survives viewer detach and infraternal
+agent restart as long as the shim survives.
+
+The shim answers a complete OSC 7501 query on the PTY with a fixed capability
+reply. It uses the bounded internal reply queue, which leaves typing credits
+and reserved queue space alone. Repaint and raw replay cannot produce a reply
+or update retained state. RIS clears all records. OSC 133 A and owned process
+exit clear working and blocked records. All text comes from the terminal
+program. Consumers display it as plain text.

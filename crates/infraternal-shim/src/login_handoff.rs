@@ -105,6 +105,7 @@ pub(crate) fn adopt(
     Ok(crate::pty::Pty {
         master,
         child: crate::child::OwnedChild::login(peer),
+        program_status: Default::default(),
     })
 }
 

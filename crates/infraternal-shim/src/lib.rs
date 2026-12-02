@@ -36,6 +36,9 @@ mod locale;
 pub mod login;
 #[cfg(all(feature = "host-login", target_os = "linux"))]
 pub mod login_handoff;
+pub mod program_status;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod status_scanner;
 // The macOS record codec stays for the agent's Linux login code paths; its
 // receive refuses there, because host-login workers are Linux-only (D247).
 /// Code-signing identity for Mac refresh verification and desktop helper admission.

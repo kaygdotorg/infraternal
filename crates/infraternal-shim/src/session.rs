@@ -7,8 +7,8 @@
 use crate::{
     frame::{
         APPROXIMATE_SNAPSHOT, CLOSE_SESSION, Decoder, ECHO_HIDDEN, ECHO_STATE, Frame, FrameRef,
-        MAX_FRAME, MULTI_WRITER, QUERY_REPLIES, SEQUENCED_INPUT, SESSION_OWNER, SHARED_WRITER,
-        SHELL_CLEANUP,
+        MAX_FRAME, MULTI_WRITER, PROGRAM_STATUS, QUERY_REPLIES, SEQUENCED_INPUT, SESSION_OWNER,
+        SHARED_WRITER, SHELL_CLEANUP,
     },
     pty::Pty,
     ring::{DEFAULT_CAPACITY, Ring},
@@ -312,9 +312,10 @@ impl Peer {
                 | QUERY_REPLIES
                 | CLOSE_SESSION
                 | SHELL_CLEANUP
-                | ECHO_STATE);
-        if self.caps & (SESSION_OWNER | SHELL_CLEANUP) != 0 {
-            if self.caps != SESSION_OWNER && self.caps != SHELL_CLEANUP {
+                | ECHO_STATE
+                | PROGRAM_STATUS);
+        if self.caps & (SESSION_OWNER | SHELL_CLEANUP | PROGRAM_STATUS) != 0 {
+            if !matches!(self.caps, SESSION_OWNER | SHELL_CLEANUP | PROGRAM_STATUS) {
                 return Err(invalid_input());
             }
             self.writer = None;
@@ -1416,6 +1417,7 @@ fn run_configured(
                                 | QUERY_REPLIES
                                 | CLOSE_SESSION
                                 | ECHO_STATE
+                                | PROGRAM_STATUS
                                 // A private probe has no durable ended record.
                                 // Its ownership EOF could otherwise overtake
                                 // buffered output/Exited in the host relay.
@@ -1493,10 +1495,21 @@ fn run_configured(
                 }
             }
             if used > 0 {
+                scan_program_status(
+                    &mut pty,
+                    &bytes[..used],
+                    exit.is_none(),
+                    oldest.is_some(),
+                    &mut cursors,
+                    &mut input,
+                );
                 terminal.process(&bytes[..used]);
                 ring.append(&bytes[..used])?;
                 // A prompt usually turns echo off just before printing itself.
                 echo_hidden = None;
+            }
+            if drained && exit.is_some() {
+                pty.program_status.records.prompt_or_exit();
             }
         }
 
@@ -1628,6 +1641,22 @@ fn stop_shell(
     Ok(false)
 }
 
+/// Observe only live PTY bytes, and queue replies outside the viewer's typing cursor.
+fn scan_program_status(
+    pty: &mut Pty,
+    bytes: &[u8],
+    live: bool,
+    reserved: bool,
+    cursors: &mut Inputs,
+    input: &mut VecDeque<u8>,
+) {
+    pty.program_status.process(bytes, || {
+        if live {
+            let _ = cursors.reply(reserved, crate::program_status::QUERY_REPLY, input);
+        }
+    });
+}
+
 /// Stop exactly at an unaccepted input frame; trailing wire belongs to this peer.
 fn consume_peer(
     bytes: &[u8],
@@ -1708,6 +1737,13 @@ fn handle<'a>(
     }
     if p.attached && p.caps == SHELL_CLEANUP {
         return stop_shell(&frame, p, pty, config, exited);
+    }
+    if p.attached && p.caps == PROGRAM_STATUS {
+        if matches!(frame, FrameRef::Owned(Frame::ProgramStatusRequest)) && p.pending.is_empty() {
+            p.queue(&Frame::ProgramStatus(pty.program_status.records.snapshot()))?;
+            return Ok(false);
+        }
+        return Err(invalid());
     }
     if p.attached && p.caps == SESSION_OWNER {
         // A fixed zero State reply is a handshake barrier, never writer state.
