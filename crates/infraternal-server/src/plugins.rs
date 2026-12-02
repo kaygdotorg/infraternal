@@ -555,6 +555,8 @@ pub enum Dispatch {
 }
 // Four queued requests, one active call and four buffered replies bound admission.
 const MAX_PENDING_CALLS: usize = 9;
+/// Topic discovery retains its existing bound when a plugin admits larger calls or events.
+const MAX_SUBSCRIPTION_DISCOVERY_BYTES: usize = 64 * 1024;
 struct SocketEntry {
     entry: Arc<Entry>,
     epoch: u64,
@@ -1267,7 +1269,8 @@ impl SocketPlugins {
                     .clone()
                     .map(|entry| entry.plugin.descriptor().max_frame_len)
                     .max()
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .min(MAX_SUBSCRIPTION_DISCOVERY_BYTES);
                 if limit == 0 {
                     return Dispatch::Unhandled;
                 }
