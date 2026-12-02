@@ -377,30 +377,29 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
       return sendJson(response, 200, { ok: true });
     }
   }
-  // Shared layouts (D182): a copy sent to users or groups, and team layouts that stay linked (a revision per update).
+  // One-time layout copies arrive as inbox snapshots whenever the test double receives a share.
   if (url.pathname === "/__mock/shares") {
     if (request.method === "GET") {
       const person = url.searchParams.get("for") ?? "";
-      const groups = Object.entries(mockGroups).filter(([, members]) => members.includes(person)).map(([g]) => `group:${g}`);
-      const mine = mockShares.filter((x) => x.to.includes(`user:${person}`) || x.to.some((t) => groups.includes(t)));
-      return sendJson(response, 200, { shares: mine });
+      response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+      shareStreams.set(response, person);
+      response.once("close", () => { shareStreams.delete(response); });
+      sendShares(response, person);
+      return;
     }
     if (request.method === "POST") {
       const body = await readJson(request);
-      if (body === undefined || typeof body !== "object") return sendJson(response, 400, { error: "invalid request" });
-      const share = { ...(body as object), id: `sh${mockShares.length + 1}`, rev: 1 } as MockShare;
+      if (typeof body?.from !== "string" || !Array.isArray(body.to) || !Array.isArray(body.views)
+        || !body.to.every((recipient) => typeof recipient === "string" && recipient.startsWith("user:"))) {
+        return sendJson(response, 400, { error: "invalid request" });
+      }
+      const share: MockShare = { id: `sh${mockShares.length + 1}`, from: body.from, to: body.to, views: body.views };
       mockShares.push(share);
+      for (const [stream, person] of shareStreams) {
+        if (share.to.includes(`user:${person}`)) sendShares(stream, person);
+      }
       return sendJson(response, 200, { id: share.id });
     }
-  }
-  if (request.method === "POST" && url.pathname === "/__mock/shares/update") {
-    const body = (await readJson(request)) as { id?: string; key?: string; snapshot?: unknown } | undefined;
-    const share = mockShares.find((x) => x.id === body?.id);
-    const view = share?.views.find((v) => v.key === body?.key);
-    if (!share || !view || !share.publish) return sendJson(response, 404, { error: "not found" });
-    view.snapshot = body!.snapshot;
-    share.rev++;
-    return sendJson(response, 200, { rev: share.rev });
   }
   if (request.method === "GET" && url.pathname === "/__mock/setup-token") {
     return sendJson(response, 200, { setup_token: setupToken });
@@ -1505,14 +1504,22 @@ function makeMockOwner(): MockOwner {
   };
 }
 
-interface MockShare { id: string; from: string; to: string[]; publish: boolean; rev: number; views: Array<{ key: string; name: string; snapshot: unknown }> }
+/** The immutable layout copies in the test double. */
+interface MockShare { id: string; from: string; to: string[]; views: Array<{ key: string; name: string; snapshot: unknown }> }
 const mockShares: MockShare[] = [];
-const mockGroups: Record<string, string[]> = { ops: ["kayg", "asha"], sre: ["ravi", "asha"] };
+const shareStreams = new Map<ServerResponse, string>();
+
+/** Send the recipient's inbox and keep the connection open for the next update. */
+function sendShares(stream: ServerResponse, person: string): void {
+  const body = JSON.stringify({ shares: mockShares.filter((share) => share.to.includes(`user:${person}`)) });
+  stream.write(`data: ${DOCS_DATASET ? renameDataset(body) : body}\n\n`);
+}
 let accountToolbar: unknown;
 /** Puts the double back to a fresh state for the next test: no owner, no sessions, no sockets or counters, and the setup token renewed. */
 function resetMockState(): void {
   hostnameOverride = undefined;
   mockShares.length = 0;
+  for (const [stream, person] of shareStreams) sendShares(stream, person);
   accountToolbar = undefined;
   owner = undefined;
   activeAuthCookie = undefined;
