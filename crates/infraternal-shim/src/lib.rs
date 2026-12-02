@@ -261,6 +261,7 @@ pub fn reserve_proxy_descriptor(
 /// [`reserve_proxy_descriptor`] on Linux, so Command cannot allocate a private pipe there.
 /// Only standard input, output, error and the mapped descriptors survive exec. This hook
 /// marks all other descriptors CLOEXEC before mapping, preserving the private spawn-error pipe.
+/// It resets the signal policy before arming the signal that binds the child to its parent.
 /// Overlapping mappings are copied through temporary slots above every destination before
 /// credentials are dropped. Sources already at their targets have CLOEXEC cleared. The working
 /// directory is entered before remapping, while its pinned descriptor is intact and the parent

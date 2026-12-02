@@ -149,7 +149,6 @@ fn proxy_exec_excludes_unmapped_inheritable_descriptors() {
         pinned.as_raw_fd(), unrelated.as_raw_fd()
     )]);
     // Match spawn_proxy_command's production callback order exactly.
-    prepare_parent_bound_child(&mut child);
     prepare_proxy_child(
         &mut child,
         &cwd,

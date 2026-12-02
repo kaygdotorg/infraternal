@@ -1233,6 +1233,7 @@ pub(crate) fn prepare_proxy_child(
     #[cfg(target_os = "linux")]
     let owner = unistd::getpid();
     prepare_helper_child(command);
+    prepare_parent_bound_child(command);
     // SAFETY: the child policy resets signals and marks all unrelated
     // descriptors close-on-exec before this hook admits the mapped set.
     // This hook only joins the pre-opened cgroup, remaps pre-opened descriptors,

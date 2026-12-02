@@ -876,8 +876,6 @@ fn spawn_proxy_command(
     } else {
         None
     };
-    #[cfg(target_os = "linux")]
-    infraternal_shim::prepare_parent_bound_child(&mut command);
     infraternal_shim::prepare_proxy_child(
         &mut command,
         &working_directory,
