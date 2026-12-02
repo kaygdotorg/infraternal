@@ -1112,8 +1112,8 @@ pub(crate) async fn launch_rootless_person(
 }
 
 /// Launch one shim and return its first authenticated session. The ordered authentication, launch and
-/// handshake setup stays together; on Linux a failure or cancellation after the spawn hands the launch to
-/// its own cleanup (`Launch`).
+/// handshake setup stays together. A failure or cancellation after spawn leaves proof of the launch's
+/// lifetime with its cleanup.
 /// A rootless reservation retains its person fence through the readiness attempt.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn launch_configured(
@@ -1287,6 +1287,10 @@ async fn launch_configured(
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    if let Some(reservation) = &reservation {
+        reservation.inherit_proof(command.as_std_mut())?;
+    }
     let child = command
         .stdin(if program.is_empty() {
             Stdio::null()
@@ -1304,8 +1308,8 @@ async fn launch_configured(
         .and_then(crate::rootless_sessions::Reservation::spawned);
     #[cfg(target_os = "macos")]
     {
-        // A detached Mac shim stays discoverable by its durable record.
-        drop(record);
+        // Only the launch lineage can keep the durable pre-PTY marker locked.
+        drop(command);
         let mut child = child;
         if !program.is_empty() {
             child
@@ -1315,8 +1319,14 @@ async fn launch_configured(
                 .write_all(&program_bytes)
                 .await?;
         }
-        drop(command);
         let session = await_launch(&path, id, &watch, &mut child, detached).await;
+        if session.is_err()
+            && let Some(record) = record
+        {
+            // A still-running launcher remains attributable. Revocation can
+            // check the same proof after the caller or this process goes away.
+            let _ = crate::rootless_sessions::retire_unstarted(state, id, &record);
+        }
         // Scope launchers and directly owned login shims live until terminal exit.
         // Reap independently; waiting here would hold terminal.open until close.
         tokio::spawn(async move {

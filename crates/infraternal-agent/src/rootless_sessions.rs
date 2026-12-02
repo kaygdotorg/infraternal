@@ -20,6 +20,9 @@ use std::{
 pub(crate) struct Reservation {
     /// A failed or cancelled launch removes its unconsumed reservation first.
     path: Option<PathBuf>,
+    /// The pre-PTY marker held until its descriptor has reached the launcher.
+    #[cfg(target_os = "macos")]
+    proof: Option<(PathBuf, File)>,
     /// Release the person fence only after the record cleanup above.
     _person: crate::logins::PersonGuard,
 }
@@ -27,13 +30,28 @@ impl Reservation {
     /// The shim has started: the record must now survive this reservation. Returns its path so a
     /// launch that later fails can retire it once the terminal is proven stopped.
     pub(crate) fn spawned(&mut self) -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        drop(self.proof.take());
         self.path.take()
+    }
+
+    /// Transfer the lock to the launcher before it can detach.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn inherit_proof(&self, command: &mut std::process::Command) -> io::Result<()> {
+        let (_, file) = self.proof.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
+        let descriptor = infraternal_shim::inherit_lifeline(command, file)?;
+        command.arg("--lifeline-fd").arg(descriptor.to_string());
+        Ok(())
     }
 }
 impl Drop for Reservation {
     /// Remove an unconsumed record before the owned person fence is released.
     fn drop(&mut self) {
         if let Some(path) = &self.path {
+            let _ = fs::remove_file(path);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some((path, _file)) = self.proof.take() {
             let _ = fs::remove_file(path);
         }
     }
@@ -54,16 +72,23 @@ pub(crate) async fn reserve(
         .run(move || {
             let directory = state.join("infraternal-login-locks");
             let path = directory.join(format!("{}-{}.terminal", person.simple(), id.simple()));
+            let mut reservation = Reservation {
+                path: None,
+                #[cfg(target_os = "macos")]
+                proof: {
+                    let marker = infraternal_shim::launch_proof::path(&state, id.into_bytes());
+                    let lock = infraternal_shim::launch_proof::create(&marker)?;
+                    Some((marker, lock))
+                },
+                _person: person_guard,
+            };
             let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .custom_flags(nix::libc::O_NOFOLLOW)
                 .open(&path)?;
-            let reservation = Reservation {
-                path: Some(path),
-                _person: person_guard,
-            };
+            reservation.path = Some(path);
             #[cfg(test)]
             crate::durable_tests::hold(&state);
             file.sync_all()?;
@@ -194,6 +219,12 @@ async fn cleanup(state: &Path, person: uuid::Uuid) -> io::Result<Option<io::Erro
             ));
         }
         let path = sessions::rendezvous(state, id.into_bytes());
+        // An unavailable marker cannot prove exit. The authenticated stop
+        // path can still complete cleanup from the shim or its sealed record.
+        #[cfg(target_os = "macos")]
+        if matches!(retire_unstarted(state, id, &entry.path()), Ok(true)) {
+            continue;
+        }
         match stop(path.clone(), id.into_bytes()).await {
             // Keep ownership while a viewer retains the ended shim: retrying
             // revocation must not mistake that same socket for an old terminal.
@@ -207,6 +238,28 @@ async fn cleanup(state: &Path, person: uuid::Uuid) -> io::Result<Option<io::Erro
         }
     }
     Ok(failure)
+}
+
+/// Retire an attributed launch only with a locked marker proving it never reached the PTY boundary.
+///
+/// Remove endpoints before attribution. The marker stays available until the reservation is gone,
+/// including if the infraternal agent stops partway through the cleanup.
+#[cfg(target_os = "macos")]
+pub(crate) fn retire_unstarted(state: &Path, id: uuid::Uuid, record: &Path) -> io::Result<bool> {
+    let marker = infraternal_shim::launch_proof::path(state, id.into_bytes());
+    let Some(_proof) = infraternal_shim::launch_proof::completed(&marker)? else {
+        return Ok(false);
+    };
+    let socket = sessions::rendezvous(state, id.into_bytes());
+    let stop = socket.with_extension("stop");
+    for path in [&socket, &stop, record, &marker] {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
 }
 
 /// Hang guard for each step of stopping one person's shell (D352 principle,
@@ -331,6 +384,320 @@ async fn stop_live(path: &Path, id: [u8; 16]) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Rootless Mac launch proofs use a private state directory and never change the host login.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A stand-in launcher publishes its session and the PID of its test-owned process.
+    /// The post-PTY form consumes launch proof and gives the child no launch descriptor.
+    const PROOF_FIXTURE: &[u8] = br#"#!/bin/sh
+while [ "$#" -gt 1 ]; do
+    case "$1" in
+        --session) session=$2; shift ;;
+        --state) state=$2; shift ;;
+        --lifeline-fd) proof=$2; shift ;;
+    esac
+    shift
+done
+if [ -f "$state/start-pty" ]; then
+    marker="$state/infraternal-login-locks/$session.launch"
+    if [ -e "$marker" ]; then /bin/unlink "$marker" || exit 24; fi
+    (
+        if [ -n "$proof" ]; then eval "exec $proof>&-"; fi
+        : > "$state/pty-ready"
+        exec /bin/sleep 20
+    ) &
+    child=$!
+    attempts=0
+    while [ ! -f "$state/pty-ready" ]; do
+        [ "$attempts" -lt 200 ] || exit 25
+        attempts=$((attempts + 1))
+        /bin/sleep 0.01
+    done
+else
+    /bin/sleep 20 &
+    child=$!
+fi
+printf '%s %s\n' "$child" "$session" > "$state/holder.new"
+/bin/mv "$state/holder.new" "$state/holder"
+if [ -f "$state/start-pty" ]; then exit 23; fi
+"#;
+
+    /// Prepare a private login state with a launcher and the current server's grant.
+    fn fixture(
+        script: &[u8],
+    ) -> (
+        infraternal_test_support::SocketTempDir,
+        PathBuf,
+        PathBuf,
+        uuid::Uuid,
+    ) {
+        assert!(!nix::unistd::Uid::effective().is_root());
+        let directory = infraternal_test_support::SocketTempDir::new(
+            "state/sessions/00000000000000000000000000000000.stop",
+        )
+        .unwrap();
+        let root = sessions::state(Some(directory.path().join("state"))).unwrap();
+        let launcher = root.join("fixture-launcher");
+        fs::write(&launcher, script).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let person = uuid::Uuid::new_v4();
+        crate::logins::synchronize(&root, person).unwrap();
+        (directory, root, launcher, person)
+    }
+
+    /// Read the fixture's atomically published process identity after it has spawned.
+    async fn fixture_holder(state: &Path) -> (nix::unistd::Pid, uuid::Uuid) {
+        let path = state.join("holder");
+        let marker = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match fs::read_to_string(&path) {
+                    Ok(marker) => break marker,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("{error}"),
+                }
+                // sleep: the fixture creates its marker after starting the owned process.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the launcher starts its fixture process");
+        let (pid, id) = marker.trim().split_once(' ').unwrap();
+        (
+            nix::unistd::Pid::from_raw(pid.parse().unwrap()),
+            uuid::Uuid::parse_str(id).unwrap(),
+        )
+    }
+
+    /// Stop and observe exit of the process started by this fixture, by its published PID.
+    async fn stop_fixture_holder(pid: nix::unistd::Pid, id: uuid::Uuid) {
+        let mut exits = crate::process_exits::ProcessExits::default();
+        assert!(
+            exits
+                .watch(id.into_bytes(), u32::try_from(pid.as_raw()).unwrap())
+                .unwrap()
+        );
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), exits.changed())
+                .await
+                .unwrap()
+                .unwrap(),
+            [id.into_bytes()],
+        );
+    }
+
+    /// The launcher's exit cannot complete revocation once a terminal child may exist.
+    #[tokio::test]
+    async fn mac_launch_exit_cannot_retire_a_live_terminal_child() {
+        let (_directory, root, launcher, person) = fixture(PROOF_FIXTURE);
+        fs::write(root.join("start-pty"), []).unwrap();
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let error = launch(&launcher, &root, Manager::Detached, person, uid, 80, 24)
+            .await
+            .err()
+            .expect("the fixture launcher exits after starting its child");
+        assert!(error.to_string().contains("exit status: 23"), "{error}");
+        let (pid, id) = fixture_holder(&root).await;
+        let admission = crate::durable_io::admit().unwrap();
+        let before_exit = revoke(&root, person, None, admission).await;
+        stop_fixture_holder(pid, id).await;
+        assert!(
+            before_exit.is_err(),
+            "revocation must wait for proof of terminal exit"
+        );
+        infraternal_shim::ended::record(&sessions::rendezvous(&root, id.into_bytes()), 0, 0)
+            .unwrap();
+        let admission = crate::durable_io::admit().unwrap();
+        revoke(&root, person, None, admission).await.unwrap();
+    }
+
+    /// An abandoned pre-PTY launch can be retired after the launching runtime disappears.
+    #[test]
+    fn pre_pty_mac_launch_can_be_retired_after_agent_restart() {
+        let (_directory, root, launcher, person) = fixture(PROOF_FIXTURE);
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (pid, id) = runtime.block_on(async {
+            tokio::select! {
+                result = launch(&launcher, &root, Manager::Detached, person, uid, 80, 24) => {
+                    panic!("launch finished before cancellation: {:?}", result.err())
+                }
+                holder = fixture_holder(&root) => holder,
+            }
+        });
+        drop(runtime);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let admission = crate::durable_io::admit().unwrap();
+                assert!(revoke(&root, person, None, admission).await.is_err());
+                stop_fixture_holder(pid, id).await;
+                crate::logins::revoke(&root, Manager::Detached, person)
+                    .await
+                    .unwrap();
+            });
+    }
+
+    /// A spawned launcher that exits before creating a shim must leave revocation possible.
+    #[tokio::test]
+    async fn failed_mac_shim_launch_leaves_login_revocable() {
+        let (_directory, root, launcher, person) = fixture(b"#!/bin/sh\nexit 23\n");
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let error = launch(&launcher, &root, Manager::Detached, person, uid, 80, 24)
+            .await
+            .err()
+            .expect("fixture exited after spawn");
+        assert!(error.to_string().contains("exit status: 23"), "{error}");
+
+        let records = root.join("infraternal-login-locks");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fs::read_dir(&records).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "terminal")
+            }) {
+                // sleep: wait for the runtime to deliver the fixture launcher's pipe EOF.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("failed launch record is retired");
+        crate::logins::revoke(&root, Manager::Detached, person)
+            .await
+            .expect("revocation acknowledges the retired terminal");
+    }
+
+    /// Cancellation leaves a live shim attributable, so revocation can stop just that shim.
+    #[tokio::test]
+    async fn cancelled_mac_launch_keeps_its_live_shim_revocable() {
+        let (_directory, root, launcher, person) = fixture(
+            br#"#!/bin/sh
+while [ "$#" -gt 1 ]; do
+    case "$1" in
+        --session) session=$2; shift ;;
+        --state) state=$2; shift ;;
+    esac
+    shift
+done
+# The detached stand-in retains the launcher's writer until the stop request.
+/bin/sleep 20 &
+printf '%s %s\n' "$!" "$session" > "$state/holder.new"
+/bin/mv "$state/holder.new" "$state/holder"
+"#,
+        );
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let marker = root.join("holder");
+        let mut launching = Box::pin(launch(
+            &launcher,
+            &root,
+            Manager::Detached,
+            person,
+            uid,
+            80,
+            24,
+        ));
+        let marker = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut launching => panic!("shim returned before cancellation: {:?}", result.err()),
+                marker = async {
+                    loop {
+                        match fs::read_to_string(&marker) {
+                            Ok(marker) => break marker,
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => panic!("{error}"),
+                        }
+                        // sleep: wait until the private fixture's holder starts.
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } => marker,
+            }
+        })
+        .await
+        .expect("the launcher starts the holder");
+        drop(launching);
+        let (pid, id) = marker.trim().split_once(' ').unwrap();
+        let pid = nix::unistd::Pid::from_raw(pid.parse().unwrap());
+        let id = uuid::Uuid::parse_str(id).unwrap();
+        let mut exits = crate::process_exits::ProcessExits::default();
+        assert!(
+            exits
+                .watch(id.into_bytes(), u32::try_from(pid.as_raw()).unwrap())
+                .unwrap()
+        );
+        let owned = root.join("infraternal-login-locks").join(format!(
+            "{}-{}.terminal",
+            person.simple(),
+            id.simple()
+        ));
+        assert!(owned.exists());
+        let endpoint = sessions::rendezvous(&root, id.into_bytes()).with_extension("stop");
+        let listener = tokio::net::UnixListener::bind(endpoint).unwrap();
+
+        let unrelated = uuid::Uuid::new_v4();
+        let other_id = uuid::Uuid::new_v4();
+        crate::logins::synchronize(&root, unrelated).unwrap();
+        let guard = crate::logins::rootless_launch_guard(&root, unrelated)
+            .await
+            .unwrap();
+        let other_record = reserve(&root, unrelated, other_id, guard)
+            .await
+            .unwrap()
+            .spawned()
+            .unwrap();
+        let other_socket = sessions::rendezvous(&root, other_id.into_bytes());
+        let _unrelated = tokio::net::UnixListener::bind(&other_socket).unwrap();
+
+        let proof = async {
+            use tokio::io::AsyncReadExt;
+            let (mut peer, _) = listener.accept().await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), b'!');
+            nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+            assert_eq!(exits.changed().await.unwrap(), [id.into_bytes()]);
+            sessions::send(
+                &mut peer,
+                &Frame::Hello {
+                    version: 1,
+                    caps: SHELL_CLEANUP,
+                    session: id.into_bytes(),
+                    pid: std::process::id(),
+                    cols: 80,
+                    rows: 24,
+                    created: 0,
+                    head: 0,
+                    start: 0,
+                },
+            )
+            .await
+            .unwrap();
+            sessions::send(&mut peer, &Frame::ShellStopped)
+                .await
+                .unwrap();
+        };
+        let ((), revoked) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                proof,
+                crate::logins::revoke(&root, Manager::Detached, person)
+            )
+        })
+        .await
+        .expect("revocation reaches the surviving fixture shim");
+        revoked.unwrap();
+        assert!(!owned.exists());
+        assert!(other_record.exists());
+        assert!(other_socket.exists());
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

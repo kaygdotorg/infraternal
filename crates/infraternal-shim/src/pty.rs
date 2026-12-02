@@ -104,7 +104,8 @@ pub(crate) fn hold_lifeline(descriptor: i32) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "host-login")]
+/// Duplicate a checked inherited descriptor and keep the original out of child execs.
+#[cfg(any(feature = "host-login", target_os = "macos"))]
 pub(crate) fn duplicate_inherited_descriptor(descriptor: i32) -> io::Result<File> {
     if descriptor < 8 {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -694,7 +695,9 @@ impl Pty {
     ) -> io::Result<Self> {
         Self::spawn_with_command(uid, cols, rows, readiness, &[], child_thp)
     }
-    /// Open a PTY and start a literal command or the account login shell.
+    /// Start `program` (or the login shell when it is empty) on a new PTY for account `uid`.
+    ///
+    /// Every fallible step runs before the child is spawned, so an error means no child ran.
     pub fn spawn_with_command(
         uid: u32,
         cols: u16,
@@ -749,9 +752,12 @@ impl Pty {
         };
         #[cfg(target_os = "linux")]
         let mut command = linux_command(&user, slave, readiness, program, child_thp)?;
-        let child = command.spawn()?;
+        // Every fallible step comes before the spawn. An error from this builder then means no
+        // child ever ran, which is what lets the shim seal a failed start as an exit and release
+        // the person's attribution. Nothing after the spawn may fail.
         let master = File::from(terminal.master);
-        fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(errno)?;
+        set_master_nonblocking(&master)?;
+        let child = spawn_program(&mut command)?;
         Ok(Self {
             master,
             child: crate::child::OwnedChild::Local(child),
@@ -1326,6 +1332,34 @@ pub(crate) fn prepare_proxy_child(
     Ok(())
 }
 
+/// Spawn the terminal's program. Every spawn of the builder goes through here, so a test can
+/// see that a builder that failed never reached it, whichever step failed.
+fn spawn_program(command: &mut Command) -> io::Result<std::process::Child> {
+    #[cfg(test)]
+    SPAWNED.with(|spawned| spawned.set(true));
+    command.spawn()
+}
+
+/// Make the PTY master non-blocking. A test can make this step fail, to prove that the builder
+/// has started no child when any step before the spawn fails.
+fn set_master_nonblocking(master: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NONBLOCKING.with(std::cell::Cell::get) {
+        return Err(io::Error::other("injected non-blocking failure"));
+    }
+    fcntl(master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(errno)?;
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test on its own thread so the next builder call fails before its spawn.
+    static FAIL_NONBLOCKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set on the calling thread whenever the builder tries to spawn a child.
+    static SPAWNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Linux capability syscall header for the calling thread.
 #[cfg(target_os = "linux")]
 #[repr(C)]
 struct CapabilityHeader {
@@ -1333,15 +1367,53 @@ struct CapabilityHeader {
     pid: i32,
 }
 
+/// One 32-bit word of each Linux capability set.
 #[cfg(target_os = "linux")]
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct CapabilityData {
     effective: u32,
     permitted: u32,
     inheritable: u32,
 }
 
+/// Linux capability ABI with two 32-bit words per set.
+#[cfg(target_os = "linux")]
+const CAPABILITY_VERSION: u32 = 0x2008_0522;
+
+/// Strip the service's inheritable capabilities from a terminal child before exec.
+///
+/// The kernel also lowers every ambient bit removed from the inheritable set.
+/// Leave the other sets to normal exec credential handling, including root logins.
+/// This runs after fork, so it uses only direct syscalls and stack storage.
+#[cfg(target_os = "linux")]
+fn clear_terminal_capability_inheritance() -> io::Result<()> {
+    let mut header = CapabilityHeader {
+        version: CAPABILITY_VERSION,
+        pid: 0,
+    };
+    let mut data = [CapabilityData::default(); 2];
+    // SAFETY: both buffers use the fixed Linux capability ABI for the calling thread.
+    if unsafe { nix::libc::syscall(nix::libc::SYS_capget, &raw mut header, data.as_mut_ptr()) }
+        == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if data[0].inheritable == 0 && data[1].inheritable == 0 {
+        return Ok(());
+    }
+    for word in &mut data {
+        word.inheritable = 0;
+    }
+    // SAFETY: the kernel reads both initialized buffers and changes only the calling thread.
+    if unsafe { nix::libc::syscall(nix::libc::SYS_capset, &raw const header, data.as_ptr()) } == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Drop the proxy to its host account with only the capability needed for low ports.
 #[cfg(target_os = "linux")]
 fn drop_proxy_root(uid: u32, gid: u32) -> io::Result<()> {
     const CAP_NET_BIND_SERVICE: u32 = 10;
@@ -1378,7 +1450,7 @@ fn drop_proxy_root(uid: u32, gid: u32) -> io::Result<()> {
     unistd::setuid(unistd::Uid::from_raw(uid)).map_err(errno)?;
 
     let header = CapabilityHeader {
-        version: 0x2008_0522,
+        version: CAPABILITY_VERSION,
         pid: 0,
     };
     let data = [
@@ -1945,12 +2017,36 @@ mod descriptor_allowlist_tests {
         );
     }
 
-    /// The real PTY shell builder applies the allowlist (Linux; on macOS the
-    /// child is the private session-shell entry, covered by the Mac proof).
+    /// A failure of any step before the spawn starts no child (#629).
+    ///
+    /// The shim seals a failed start as an exit and releases the person's attribution, which
+    /// is only safe when the builder never spawned. The builder records every spawn it makes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_builder_failure_before_the_spawn_starts_no_child() {
+        let program = ["/bin/sh", "-c", "exit 0"].map(std::ffi::OsString::from);
+        SPAWNED.with(|spawned| spawned.set(false));
+        FAIL_NONBLOCKING.with(|fail| fail.set(true));
+        let result =
+            Pty::spawn_with_command(Uid::effective().as_raw(), 80, 24, false, &program, None);
+        FAIL_NONBLOCKING.with(|fail| fail.set(false));
+        assert!(result.is_err(), "the injected failure reaches the caller");
+        assert!(
+            !SPAWNED.with(std::cell::Cell::get),
+            "the builder spawned a child before it failed"
+        );
+    }
+
+    /// A Linux PTY program gets its terminal handles and starts without service capability inheritance.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_pty_program_inherits_only_its_terminal() {
         use std::io::Read as _;
+        if !super::capability_fixture::enter(
+            module_path!().to_owned() + "::a_pty_program_inherits_only_its_terminal",
+        ) {
+            return;
+        }
         let _serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1959,7 +2055,9 @@ mod descriptor_allowlist_tests {
         // output that is still pending when the terminal hangs up.
         let probe = format!(
             "exec 2>/dev/null; if [ -e /dev/fd/{} ]; then echo DESCRIPTOR-LEAKED; \
-             else echo DESCRIPTOR-CLEAN; fi; sleep 30",
+             else while read -r field value; do \
+             case \"$field\" in CapInh:|CapAmb:|CapEff:) printf '%s %s\\n' \"$field\" \"$value\";; esac; \
+             done </proc/self/status; echo DESCRIPTOR-CLEAN; fi; sleep 30",
             copy.as_raw_fd()
         );
         let program = ["/bin/sh", "-c", probe.as_str()].map(std::ffi::OsString::from);
@@ -1991,6 +2089,118 @@ mod descriptor_allowlist_tests {
         let _ = pty.child.wait();
         let text = String::from_utf8_lossy(&output);
         assert!(text.contains("DESCRIPTOR-CLEAN"), "{text}");
+        assert!(text.contains("CapInh: 0000000000000000"), "{text}");
+        assert!(text.contains("CapAmb: 0000000000000000"), "{text}");
+        if !Uid::effective().is_root() {
+            assert!(text.contains("CapEff: 0000000000000000"), "{text}");
+        }
+    }
+}
+
+/// A private Linux fixture that starts a test with a nonzero inheritable and ambient mask.
+///
+/// An ordinary account has no capabilities to raise, so a plain test starts with empty masks and
+/// never reaches the clearing code (#657). The test binary runs itself again, and the helper
+/// process enters a private user namespace that maps this account to itself, which gives it the
+/// capabilities it needs to raise one inheritable and ambient bit. The bit survives `exec` as
+/// the account's ambient capability. Nothing outside that namespace changes.
+#[cfg(all(test, target_os = "linux"))]
+mod capability_fixture {
+    use std::{ffi::CString, os::unix::process::CommandExt as _, process::Command};
+
+    /// `CAP_NET_BIND_SERVICE`, the capability the service itself keeps for low ports.
+    const BIT: u32 = 10;
+    /// Set in the helper process so that it runs the test body instead of starting another helper.
+    const MARKER: &str = "INFRATERNAL_CAPABILITY_FIXTURE";
+
+    /// Return true when the caller must run its test body, now in the capability-bearing helper.
+    /// In the first process this starts the helper for `name`, asserts that it passes, and returns false.
+    pub(super) fn enter(name: impl AsRef<str>) -> bool {
+        if std::env::var_os(MARKER).is_some() {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            for field in ["CapInh:", "CapAmb:"] {
+                assert!(
+                    status.lines().any(|line| line
+                        .strip_prefix(field)
+                        .is_some_and(|mask| !mask.trim().trim_start_matches('0').is_empty())),
+                    "the fixture must start with a nonzero {field} mask:\n{status}"
+                );
+            }
+            return true;
+        }
+        let name = name.as_ref();
+        let test = name
+            .split_once("::")
+            .map_or(name, |(_, rest)| rest)
+            .to_owned();
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let gid = nix::unistd::Gid::effective().as_raw();
+        // Prepare every buffer before fork: the callback below allocates nothing.
+        let uid_map = CString::new(format!("{uid} {uid} 1\n")).unwrap();
+        let gid_map = CString::new(format!("{gid} {gid} 1\n")).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", &test, "--test-threads=1", "--nocapture"])
+            .env(MARKER, "1");
+        // SAFETY: the callback runs after fork and uses only direct syscalls on prepared buffers.
+        unsafe {
+            command.pre_exec(move || {
+                if nix::libc::unshare(nix::libc::CLONE_NEWUSER) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                write_file(c"/proc/self/setgroups", b"deny")?;
+                write_file(c"/proc/self/uid_map", uid_map.as_bytes())?;
+                write_file(c"/proc/self/gid_map", gid_map.as_bytes())?;
+                let mut header = [0x2008_0522_u32, 0];
+                let mut data = [0_u32; 6];
+                if nix::libc::syscall(
+                    nix::libc::SYS_capget,
+                    header.as_mut_ptr(),
+                    data.as_mut_ptr(),
+                ) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Each word is effective, permitted, inheritable; the bit sits in the low word.
+                data[2] = 1 << BIT;
+                if nix::libc::syscall(nix::libc::SYS_capset, header.as_ptr(), data.as_ptr()) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE
+                if nix::libc::prctl(47, 2, nix::libc::c_ulong::from(BIT), 0, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command
+            .output()
+            .expect("start the capability fixture (it needs unprivileged user namespaces)");
+        assert!(
+            output.status.success(),
+            "{test} failed inside the capability fixture:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// Write one short procfs file with direct syscalls, safe to call between fork and exec.
+    fn write_file(path: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> {
+        // SAFETY: the path is NUL-terminated and the buffer is valid for its length.
+        unsafe {
+            let fd = nix::libc::open(path.as_ptr(), nix::libc::O_WRONLY);
+            if fd == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let written = nix::libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+            let error = std::io::Error::last_os_error();
+            nix::libc::close(fd);
+            if usize::try_from(written).ok() != Some(bytes.len()) {
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2194,6 +2404,7 @@ fn linux_command(
                 unistd::setgid(group).map_err(errno)?;
                 unistd::setuid(target_uid).map_err(errno)?;
             }
+            clear_terminal_capability_inheritance()?;
             // CStr uses the preallocated pointer without allocating after fork.
             // Validate home traversal as the target uid, after dropping root.
             unistd::chdir(directory.as_c_str()).map_err(errno)?;
@@ -2282,8 +2493,8 @@ fn shell_command(user: &User, inherited: bool, readiness: bool) -> io::Result<Co
     Ok(command)
 }
 
-// The broker inherits the host login environment/limits; legacy PTYs start
-// from the existing explicit environment. Both paths use the same shell setup.
+/// Build the Linux login shell with either the broker's host login environment
+/// or the standalone PTY's explicit environment. Both use the same shell setup.
 #[cfg(target_os = "linux")]
 fn shell_command(user: &User, inherited: bool, readiness: bool) -> io::Result<Command> {
     let name =
@@ -2357,6 +2568,7 @@ fn shell_command(user: &User, inherited: bool, readiness: bool) -> io::Result<Co
                 unistd::setgid(group).map_err(errno)?;
                 unistd::setuid(target_uid).map_err(errno)?;
             }
+            clear_terminal_capability_inheritance()?;
             // CStr uses the preallocated pointer without allocating after fork.
             // Validate home traversal as the target uid, after dropping root.
             unistd::chdir(directory.as_c_str()).map_err(errno)?;
@@ -2883,8 +3095,15 @@ mod child_environment_tests {
             .collect())
     }
 
+    /// Exercise the login-shell builder with the selected environment and no inherited capabilities.
     #[test]
     fn spawned_login_shell_receives_selected_environment_without_other_host_variables() {
+        if !super::capability_fixture::enter(
+            module_path!().to_owned()
+                + "::spawned_login_shell_receives_selected_environment_without_other_host_variables",
+        ) {
+            return;
+        }
         let expected = crate::locale::environment();
         let pty = Pty::spawn(Uid::effective().as_raw(), 80, 24).unwrap();
         let child = ChildGuard(pty.child);
@@ -2911,6 +3130,19 @@ mod child_environment_tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
+        let status = std::fs::read_to_string(format!("/proc/{}/status", child.0.id())).unwrap();
+        for field in ["CapInh:", "CapAmb:", "CapEff:"] {
+            if field == "CapEff:" && Uid::effective().is_root() {
+                continue;
+            }
+            assert!(
+                status.lines().any(|line| {
+                    line.strip_prefix(field)
+                        .is_some_and(|mask| mask.trim() == "0000000000000000")
+                }),
+                "the login shell must start with an empty {field} mask"
+            );
+        }
         for (name, value) in expected {
             let name = name.as_os_str().as_encoded_bytes();
             let value = value.as_os_str().as_encoded_bytes();

@@ -94,6 +94,9 @@ pub struct Config {
     pub command: Vec<std::ffi::OsString>,
     /// Automation has no persistent viewer; keep output until the existing one-shot exit deadline.
     pub retain_output: bool,
+    /// Durable pre-PTY proof for a person-attributed Mac launch.
+    #[cfg(target_os = "macos")]
+    pub(crate) launch_proof: Option<std::sync::Arc<crate::launch_proof::LaunchProof>>,
     pub session: [u8; 16],
     pub uid: u32,
     /// Private host-login worker endpoint; None retains legacy local startup.
@@ -118,6 +121,8 @@ impl Config {
             readiness: false,
             command: Vec::new(),
             retain_output: false,
+            #[cfg(target_os = "macos")]
+            launch_proof: None,
             session,
             uid,
             login_socket: None,
@@ -1443,10 +1448,18 @@ fn run_configured(
             None
         };
 
-    let mut pty = if let Some(pty) = prestarted {
-        pty
+    // From here a failure leaves no terminal child, so it is sealed as an exit and
+    // revocation finishes instead of waiting for a shim that is gone (#629).
+    #[cfg(target_os = "macos")]
+    if let Some(proof) = config.launch_proof.take()
+        && let Err(error) = proof.begin_pty()
+    {
+        return Err(seal_failed_start(&path, &config, cleanup.as_ref(), error));
+    }
+    let spawned = if let Some(pty) = prestarted {
+        Ok(pty)
     } else if config.readiness {
-        Pty::spawn_with_readiness(config.uid, config.cols, config.rows, true, child_thp)?
+        Pty::spawn_with_readiness(config.uid, config.cols, config.rows, true, child_thp)
     } else if config.login_socket.is_some() {
         Pty::spawn_with_login(
             config.uid,
@@ -1457,7 +1470,7 @@ fn run_configured(
             config.login_worker_pid,
             config.login_worker_parent,
             config.login_worker_proc.as_deref(),
-        )?
+        )
     } else {
         Pty::spawn_with_command(
             config.uid,
@@ -1466,8 +1479,16 @@ fn run_configured(
             false,
             &config.command,
             child_thp,
-        )?
+        )
     };
+    // A spawn that fails has started no child (the builder reaps one it cannot hand over).
+    #[cfg(any(feature = "host-login", target_os = "macos"))]
+    let mut pty = match spawned {
+        Ok(pty) => pty,
+        Err(error) => return Err(seal_failed_start(&path, &config, cleanup.as_ref(), error)),
+    };
+    #[cfg(not(any(feature = "host-login", target_os = "macos")))]
+    let mut pty = spawned?;
     #[cfg(feature = "host-login")]
     if let Some(mut placement) = placement {
         placement.write_all(nix::unistd::getpid().as_raw().to_string().as_bytes())?;
@@ -1683,17 +1704,10 @@ fn run_configured(
                 // Never leave descendants beyond the owning shim's lifetime.
                 crate::login::finish_children()?;
             }
-            crate::ended::record(&path.0, status, ring.head())?;
             #[cfg(any(feature = "host-login", target_os = "macos"))]
-            if let Some(cleanup) = &cleanup {
-                // An explicit state path can keep sockets in a separate Mac cache.
-                let state = config
-                    .state
-                    .as_deref()
-                    .or_else(|| path.0.parent().and_then(Path::parent))
-                    .ok_or(io::ErrorKind::InvalidInput)?;
-                cleanup.retire_attribution(state)?;
-            }
+            seal_exit(&path, &config, cleanup.as_ref(), status, ring.head())?;
+            #[cfg(not(any(feature = "host-login", target_os = "macos")))]
+            crate::ended::record(&path.0, status, ring.head())?;
             return Ok(());
         }
         // Borrow descriptors only through poll. Every queue and ownership
@@ -2045,6 +2059,50 @@ fn run_configured(
             release_size_of_departed_typist(&peers, &mut cursors);
         }
     }
+}
+
+/// Publish the exit record and release the person's attribution for a terminal that ended.
+///
+/// The record comes first: attribution may be released only after the sealed proof exists.
+#[cfg(any(feature = "host-login", target_os = "macos"))]
+fn seal_exit(
+    path: &SocketPath,
+    config: &Config,
+    cleanup: Option<&crate::cleanup::Cleanup>,
+    status: i32,
+    head: u64,
+) -> io::Result<()> {
+    crate::ended::record(&path.0, status, head)?;
+    if let Some(cleanup) = cleanup {
+        // An explicit state path can keep sockets in a separate Mac cache.
+        let state = config
+            .state
+            .as_deref()
+            .or_else(|| path.0.parent().and_then(Path::parent))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        cleanup.retire_attribution(state)?;
+    }
+    Ok(())
+}
+
+/// A person-attributed start failed after launch proof was withdrawn and before any child ran.
+///
+/// Without a record the shim's exit would leave attribution that nothing can ever prove
+/// stopped, and revocation would wait for ever. Seal an exit (status 1, no output) so the
+/// infraternal agent's stop check, or this shim's own release, finishes it. Sealing is best
+/// effort: when it fails the original error is returned and attribution stays (fail closed).
+#[cfg(any(feature = "host-login", target_os = "macos"))]
+#[cold]
+fn seal_failed_start(
+    path: &SocketPath,
+    config: &Config,
+    cleanup: Option<&crate::cleanup::Cleanup>,
+    error: io::Error,
+) -> io::Error {
+    if cleanup.is_some() {
+        let _ = seal_exit(path, config, cleanup, 1, 0);
+    }
+    error
 }
 
 #[cfg(any(feature = "host-login", target_os = "macos"))]
@@ -2613,5 +2671,90 @@ mod readiness_marker_checks {
             assert!(!marker.exists());
         }
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A person-attributed start that fails before any child runs must end in a sealed exit (#629).
+#[cfg(all(test, any(feature = "host-login", target_os = "macos")))]
+mod failed_start_checks {
+    use super::*;
+
+    /// Names the private state folder for the helper process that runs the shim.
+    const STATE: &str = "INFRATERNAL_FAILED_START_STATE";
+    /// Both identities are fixed: the person's record names the terminal it attributes.
+    const SESSION: [u8; 16] = [7; 16];
+    /// An account number no host assigns, so the PTY builder fails before it starts a child.
+    const NO_ACCOUNT: u32 = 4_000_000_000;
+
+    /// The shim seals an exit and releases the person's record, so revocation can finish.
+    ///
+    /// The shim sets process-wide state (umask, signal mask, subreaper), so the test runs it in
+    /// a second process: the test binary starts itself with the state folder in its environment.
+    #[test]
+    fn a_failed_start_seals_an_exit_and_releases_the_person() {
+        if let Some(state) = std::env::var_os(STATE) {
+            helper(&PathBuf::from(state));
+            return;
+        }
+        let directory = infraternal_test_support::SocketTempDir::new("failed").unwrap();
+        let state = directory.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let locks = state.join("infraternal-login-locks");
+        fs::create_dir(&locks).unwrap();
+        fs::set_permissions(&locks, fs::Permissions::from_mode(0o700)).unwrap();
+        let record = locks.join(format!(
+            "{}-{}.terminal",
+            "1".repeat(32),
+            SESSION.map(|byte| format!("{byte:02x}")).concat()
+        ));
+        fs::write(&record, []).unwrap();
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session::failed_start_checks::a_failed_start_seals_an_exit_and_releases_the_person",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(STATE, &state)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!record.exists(), "the person's record must be released");
+    }
+
+    /// Run the shim for a terminal whose account does not exist, and check what it leaves.
+    fn helper(state: &Path) {
+        let mut config = Config::new(SESSION, NO_ACCOUNT);
+        config.state = Some(state.to_owned());
+        // On macOS the launch carries its real pre-PTY marker, so the shim withdraws it
+        // (`begin_pty`) before the build that fails, as in a person-attributed launch.
+        #[cfg(target_os = "macos")]
+        let marker = {
+            let marker = crate::launch_proof::path(state, SESSION);
+            let file = crate::launch_proof::create(&marker).unwrap();
+            let descriptor = nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_DUPFD(50)).unwrap();
+            config.launch_proof = Some(std::sync::Arc::new(
+                crate::launch_proof::LaunchProof::inherit(state, SESSION, descriptor).unwrap(),
+            ));
+            // The marker is open in this process through `file`: keep it until the run ends.
+            (marker, file)
+        };
+        let error = run(config).expect_err("an unknown account cannot start a terminal");
+        assert!(error.to_string().contains("no login account"), "{error}");
+        let sessions = crate::runtime_dir::create_session_dir(state).unwrap().0;
+        let socket = sessions.join(format!(
+            "{}.sock",
+            SESSION.map(|byte| format!("{byte:02x}")).concat()
+        ));
+        assert_eq!(crate::ended::read(&socket).unwrap(), Some((1, 0)));
+        #[cfg(target_os = "macos")]
+        assert!(!marker.0.exists(), "the pre-PTY marker was withdrawn");
     }
 }

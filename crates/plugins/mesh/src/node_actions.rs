@@ -696,6 +696,10 @@ impl AgentPlugin for MeshNodePlugin {
                         "enforcement": access_enforcement(node),
                         "kernel_guard": kernel_guard_status(node),
                     });
+                    #[cfg(target_os = "linux")]
+                    if !crate::host_firewall::owns_system_listener_policy() {
+                        status["host_firewall_skipped"] = json!(true);
+                    }
                     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
                     if let Some(relays) = &self.relays {
                         let mut relay = relays.status();

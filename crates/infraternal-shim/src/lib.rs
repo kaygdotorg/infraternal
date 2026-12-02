@@ -55,6 +55,9 @@ pub use infraternal_code_identity as code_identity;
 /// Private macOS entry that starts the desktop helper as the console user (D203 C2, #146).
 #[cfg(all(feature = "desktop-user", target_os = "macos"))]
 pub mod desktop_user;
+/// Durable pre-PTY launch proof for rootless macOS revocation.
+#[cfg(target_os = "macos")]
+pub mod launch_proof;
 #[cfg(any(feature = "host-login", target_os = "macos"))]
 pub mod login_ready;
 /// The open-file limit of the server and the infraternal agent, and the shells that must not inherit a raised one (#562).
@@ -202,7 +205,7 @@ pub fn protect_login_process_at(path: &std::path::Path) -> std::io::Result<()> {
     pty::protect_login_process_at(path)
 }
 
-/// Admit the launch lifeline (the write end of a pipe) into the child by number, and return
+/// Admit the launch lifeline into the child by number, and return
 /// that number for `--lifeline-fd`. The parent keeps its own copy close-on-exec, so it never
 /// leaks to another child; drop the command after spawn, or this process holds the lifeline too.
 /// Register after `inherit_only_standard_descriptors`, which would otherwise close it.
