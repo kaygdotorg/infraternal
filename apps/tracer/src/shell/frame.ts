@@ -138,6 +138,19 @@ export function createWindowFrame(
   let menuLoading = false;
   let focusPending = false;
 
+  let place: string | undefined;
+  /**
+   * Never the same words twice in the top band (D427): a heading that repeats the pill is not drawn on a screen that has the
+   * pill, and the page starts where it was (shell.css). It stays for assistive technology. `parent` is the pill's first part.
+   */
+  function markRepeat(parent = place): void {
+    place = parent;
+    const words = heading.textContent?.trim().toLowerCase();
+    const repeats = [title, detail, parent ? `${parent} → ${title}` : undefined].some((said) => said && said.trim().toLowerCase() === words);
+    page.toggleAttribute("data-repeat", repeats);
+  }
+  markRepeat();
+
   /** The item's actions, with the keyboard switch first where the view can take every key. */
   const shownActions = (): CapsuleAction[] => [
     ...(mounted?.setCapture ? [{
@@ -187,9 +200,10 @@ export function createWindowFrame(
       detail = session;
       pill.setTitle(next, parent, session);
       if (ownTitle) heading.textContent = session ?? next;
+      markRepeat(parent);
       actions.metadataChanged();
     },
-    setPageHeading(next) { ownTitle = false; heading.textContent = next; },
+    setPageHeading(next) { ownTitle = false; heading.textContent = next; markRepeat(); },
     setIcon(next) { icon = next; card.setIcon(next); actions.metadataChanged(); },
     setStatus: card.setStatus,
     setActions(next) { itemActions = next; paintActions(); },

@@ -337,7 +337,7 @@ export function createFollowTerminal(host: FollowTerminalHost): FollowTerminal {
       ghostOpacity = 1 - unit(clamped / CONTENT_TO);
     } else if (anchor) {
       // Reduced motion: the card stays at its own box and the anchor's content crossfades into the terminal.
-      panel.style.transform = `translate3d(${rect.x}px, ${rect.y}px, 0)`;
+      panel.style.transform = `translate(${Math.round(rect.x)}px, ${Math.round(rect.y)}px)`;
       panel.style.borderRadius = "";
       inner.style.transform = "";
       opacity = 1;
@@ -345,7 +345,8 @@ export function createFollowTerminal(host: FollowTerminalHost): FollowTerminal {
       ghostOpacity = 1 - clamped;
     } else {
       // A card with nothing to grow from: a small rise and scale (never from nothing), or only a fade for reduced motion.
-      panel.style.transform = reduce ? `translate3d(${rect.x}px, ${rect.y}px, 0)` : `translate3d(${rect.x}px, ${(rect.y + (1 - clamped) * 8).toFixed(2)}px, 0) scale(${(0.97 + 0.03 * clamped).toFixed(4)})`;
+      // At rest it is on whole pixels with no scale, so its text is as sharp as a window's.
+      panel.style.transform = reduce || clamped >= 1 ? `translate(${Math.round(rect.x)}px, ${Math.round(rect.y)}px)` : `translate3d(${rect.x}px, ${(rect.y + (1 - clamped) * 8).toFixed(2)}px, 0) scale(${(0.97 + 0.03 * clamped).toFixed(4)})`;
       panel.style.borderRadius = "";
       inner.style.transform = "";
     }
@@ -477,7 +478,7 @@ export function createFollowTerminal(host: FollowTerminalHost): FollowTerminal {
       }
       rect = moveRect(from, dx, dy, b, l);
       // Only a transform moves the card: no layout, no repaint of its content.
-      panel.style.transform = `translate3d(${rect.x}px, ${rect.y}px, 0)`;
+      panel.style.transform = `translate(${Math.round(rect.x)}px, ${Math.round(rect.y)}px)`;
     };
     const onEnd = (): void => {
       head.removeEventListener("pointermove", onMove);
@@ -507,7 +508,7 @@ export function createFollowTerminal(host: FollowTerminalHost): FollowTerminal {
         rect = resizeRect(edge, from, move.clientX - startX, move.clientY - startY, b, l);
         panel.style.width = `${Math.round(rect.w)}px`;
         panel.style.height = `${Math.round(rect.h)}px`;
-        panel.style.transform = `translate3d(${rect.x}px, ${rect.y}px, 0)`;
+        panel.style.transform = `translate(${Math.round(rect.x)}px, ${Math.round(rect.y)}px)`;
       };
       const onEnd = (): void => {
         handle.removeEventListener("pointermove", onMove);

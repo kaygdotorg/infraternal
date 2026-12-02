@@ -3,6 +3,7 @@ import { createSplitHandle, type SplitHandle } from "../../../../packages/ui/src
 import { createFlip } from "../canvas/layout/flip";
 import { samePlace, type LayoutOperation, type ShellDestination, type ShellArrangement, type ShellDivider, type ShellLayout, type ShellPlace, type ShellTarget, type ShellWindow } from "./layout";
 import { nearestColumn, previewStrip, projectStrip, type StripDrop, type StripFrame, type StripRect, type StripResize } from "./layout-geometry";
+import { paintSideFade } from "./side-fade";
 import { bindStripWheel } from "./strip-wheel";
 import { startWindowDrag } from "./window-drag";
 
@@ -268,7 +269,18 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     for (const [id, element] of columns) if (!usedColumns.has(id)) { element.remove(); columns.delete(id); }
     for (const [key, drawn] of handles) if (!usedHandles.has(key)) { drawn.handle.dispose(); handles.delete(key); }
     if (!frame.covering && (placeChanged || previousCover || root.scrollLeft > frame.overflow)) root.scrollLeft = frame.scroll;
+    fadeSides();
     if (animate) flip.play(animate, true, { visualDuration: 0.2 });
+  }
+
+  /** Fades the content of the columns that the row's edges cut. The positions come from the layout, so nothing is measured. */
+  function fadeSides(): void {
+    const scrolls = frame.overflow >= 1 && !frame.covering && !host.compact();
+    const at = scrolls ? root.scrollLeft : 0;
+    for (const box of frame.columns) {
+      const element = columns.get(box.id);
+      if (element) paintSideFade(element, scrolls ? at - box.rect.x : 0, scrolls ? box.rect.x + box.rect.width - at - frame.surface.width : 0);
+    }
   }
 
   /** Saving scroll once at a snap avoids a write or render for every native scroll event. */
@@ -286,6 +298,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     stage: host.stage, row: root, signal, settled, reduced: () => reduced.matches,
     rests: () => !frame?.overflow || frame.covering || host.compact() ? [] : [...new Set(frame.columns.map(({ snap }) => snap))],
   });
+  root.addEventListener("scroll", () => { if (frame) fadeSides(); }, { signal, passive: true });
   if (Reflect.has(root, "onscrollend")) root.addEventListener("scrollend", settled, { signal });
   else root.addEventListener("scroll", () => {
     if (scrollTimer !== undefined) clearTimeout(scrollTimer);

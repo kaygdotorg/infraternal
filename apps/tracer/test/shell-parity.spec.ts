@@ -22,6 +22,8 @@ const PHONE = 640;
 /** Opens the shell with a mesh of four machines at one address. */
 async function open(page: Page, width: number, hash: string, theme = "ink"): Promise<void> {
   await page.setViewportSize({ width, height: width < PHONE ? 844 : 900 });
+  // The page before is left first: a reset ends its session, and it would sign this one out.
+  await page.goto("about:blank");
   await page.request.post("/__mock/reset");
   await page.request.post("/__mock/mesh", { data: { grants: [{ id: "g1", from: "build-01", to: "nix-cache" }] } });
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
@@ -143,6 +145,39 @@ for (const width of [390, 1440]) {
     expect(Math.abs(gap.end - gap.pad)).toBeLessThanOrEqual(1);
   });
 }
+
+for (const width of [1100, 1440]) {
+  test(`the top band never says the same words twice at ${width}`, async ({ page }) => {
+    for (const hash of PAGES) {
+      await open(page, width, hash);
+      const twice = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".sh-column > .ui-window")].filter((card) => card.getClientRects().length).flatMap((card) => {
+        const plain = (text: string | null | undefined): string => (text ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+        const heading = card.querySelector<HTMLElement>(".sh-h1");
+        const words = heading && heading.getBoundingClientRect().height > 2 ? plain(heading.textContent) : "";
+        return words && plain(card.querySelector(".ui-window-host")?.textContent) === words ? [words] : [];
+      }));
+      expect.soft(twice, hash).toEqual([]);
+    }
+  });
+}
+
+test("only the content of a window that the row's edge cuts fades", async ({ page }) => {
+  await open(page, 1024, "#/mesh");
+  await page.locator(".ui-grouped-row").first().click();
+  for (let i = 0; i < 2; i++) await page.locator(".sh-column > .ui-window:visible [data-action='split-right']").last().dispatchEvent("click", { altKey: true });
+  const row = page.locator(".sh-window-strip");
+  await expect.poll(() => row.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeGreaterThan(100);
+  await row.evaluate((el) => el.scrollTo({ left: 60, behavior: "instant" }));
+  await expect.poll(() => row.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    const all = [...el.querySelectorAll<HTMLElement>(".sh-column > .ui-window")].filter((card) => card.getClientRects().length).map((card) => {
+      const r = card.getBoundingClientRect();
+      const content = card.querySelector<HTMLElement>(".sh-body > :is(.sh-content, .sh-live-body)")!;
+      return { cut: r.left < box.left - 1 || r.right > box.right + 1, fades: getComputedStyle(content).maskImage.includes("gradient"), fill: getComputedStyle(card).maskImage };
+    });
+    return all.some(({ cut }) => cut) && all.every(({ cut, fades, fill }) => cut === fades && fill === "none");
+  })).toBe(true);
+});
 
 test("a selected theme has one mark: its border, and no tick", async ({ page }) => {
   await open(page, 390, "#/settings/themes");

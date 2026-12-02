@@ -197,7 +197,7 @@
 /* A phone: the card does not fit, so it is a near-full-height sheet from the right edge, above the floating bar. */
 .ui-follow-root[data-sheet="true"] .ui-follow-panel {
   left: auto; top: max(var(--sh-space-12), env(safe-area-inset-top)); right: max(var(--sh-space-8), env(safe-area-inset-right));
-  width: calc(100% - var(--sh-space-16)); bottom: calc(var(--sh-dock-height, 6rem) + var(--sh-space-8)); height: auto;
+  width: calc(100% - var(--sh-space-16)); bottom: var(--sh-dock-height, 6rem); height: auto;
 }
 .ui-follow-root[data-sheet="true"] .ui-follow-resize { display: none; }
 
