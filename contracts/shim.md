@@ -430,14 +430,17 @@ after Hello and Attach. The reply (0x26) is a JSON array of up to 64 records
 in order of last update. The empty id is the terminal's root record. A reply
 includes the nearest inherited app when the record has none of its own.
 Metadata follows the live PTY and survives viewer detach and infraternal
-agent restart as long as the shim survives.
+agent restart as long as the shim survives. The capture buffer and retained
+records have a combined 64 KiB heap limit. The shim drops the oldest record
+when it needs room for a new one.
 
-The shim answers a complete OSC 7501 query on the PTY with a fixed capability
-reply. It uses the bounded internal reply queue, which leaves typing credits
-and reserved queue space alone. Repaint and raw replay cannot produce a reply
-or update retained state. RIS clears all records. OSC 133 A and owned process
-exit clear working and blocked records. All text comes from the terminal
-program. Consumers display it as plain text.
+The shim keeps one fixed capability reply for an OSC 7501 query in a separate
+slot. Queued and deferred typing go first. The shim checks the foreground
+process group again before sending the reply. Repaint and raw replay cannot
+produce a reply or update retained state. RIS clears all records. OSC 133 A
+and owned process exit clear working and blocked records. A queued status
+response can drain before the shim retires, up to the existing exit deadline.
+All text comes from the terminal program. Consumers display it as plain text.
 
 ### Foreground session label (D236, #178)
 
@@ -452,5 +455,5 @@ subscribes to changes. The shim samples again after live output and sends
 only changes. All peers share the same limit of one sample attempt per
 second. An update that falls inside that interval waits for another live
 output batch or request. No timer runs between events. The sample never
-reads arguments. Consumers prefer a chosen name, then the program, then
-the folder.
+reads arguments. Only the session owner receives the OS-derived label.
+Consumers prefer a chosen name, then the program, then the folder.
