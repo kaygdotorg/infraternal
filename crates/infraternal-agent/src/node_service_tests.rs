@@ -750,3 +750,105 @@ async fn a_wildcard_address_is_never_listened_on() {
         );
     }
 }
+
+impl Fixture {
+    /// An attach permission for the fixture's session issued at `issued`, lasting
+    /// `lifetime` seconds, under `sign_in` when given.
+    fn permit_between(&self, issued: u64, lifetime: u64, sign_in: Option<Uuid>) -> Permission {
+        let permission = Permission::new(
+            Subject::Person(self.person),
+            self.host,
+            Grant::TerminalAttach {
+                session: self.session,
+            },
+            vec![Scope::Read, Scope::Write],
+            self.client_key(),
+            issued,
+            issued + lifetime,
+        );
+        match sign_in {
+            Some(id) => permission.under_sign_in(id),
+            None => permission,
+        }
+    }
+
+    /// `permission`, signed by the fixture's grant key.
+    fn sign(&self, permission: &Permission) -> Vec<u8> {
+        node_permission::sign(permission, &self.grant.certificate, &self.grant.key).unwrap()
+    }
+}
+
+/// When a sign-in ends, its direct connections close and its permissions are
+/// refused, while another sign-in's connection is untouched (provisional).
+#[tokio::test]
+async fn a_sign_out_closes_its_connections_and_refuses_its_permissions() {
+    let fixture = Fixture::new().await;
+    let signed_out = Uuid::new_v4();
+    let staying = Uuid::new_v4();
+    let leaving_key = PKey::generate_ed25519().unwrap();
+    let mut permission = fixture.permit_between(now(), 60, Some(signed_out));
+    permission.client_key = leaving_key.raw_public_key().unwrap().try_into().unwrap();
+    let mut leaving = fixture
+        .admit(&fixture.sign(&permission), &leaving_key, fixture.session)
+        .await
+        .unwrap();
+    let mut other = fixture
+        .admit(
+            &fixture.sign(&fixture.permit_between(now(), 60, Some(staying))),
+            &fixture.client,
+            fixture.session,
+        )
+        .await
+        .unwrap();
+    crate::node_sign_ins::end(signed_out);
+    closed(&mut leaving).await;
+    // The same permission is refused afterwards, and the other sign-in still works.
+    assert!(
+        fixture
+            .admit(&fixture.sign(&permission), &leaving_key, fixture.session)
+            .await
+            .is_err()
+    );
+    other
+        .send(&Frame::Input {
+            in_seq: 0,
+            bytes: b"x",
+        })
+        .await
+        .unwrap();
+}
+
+/// A permission the node admitted can be resumed after it expired, and one it
+/// never admitted cannot (provisional).
+#[tokio::test]
+async fn an_admitted_permission_resumes_after_it_expired_and_no_other_does() {
+    let fixture = Fixture::new().await;
+    let long_ago = now() - 3_000;
+    let admitted = fixture.permit_between(long_ago, 600, None);
+    let stranger = fixture.permit_between(long_ago, 600, None);
+    // The node admitted the first one while it was current.
+    fixture.service.resumable.admitted(&admitted);
+    assert!(
+        fixture
+            .admit(&fixture.sign(&admitted), &fixture.client, fixture.session)
+            .await
+            .is_ok()
+    );
+    assert!(
+        fixture
+            .admit(&fixture.sign(&stranger), &fixture.client, fixture.session)
+            .await
+            .is_err()
+    );
+    // A sign-out ends the right to resume.
+    let sign_in = Uuid::new_v4();
+    let under = fixture.permit_between(long_ago, 600, Some(sign_in));
+    fixture.service.resumable.admitted(&under);
+    crate::node_sign_ins::end(sign_in);
+    assert!(
+        fixture
+            .admit(&fixture.sign(&under), &fixture.client, fixture.session)
+            .await
+            .is_err()
+    );
+}

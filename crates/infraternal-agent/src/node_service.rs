@@ -257,6 +257,8 @@ pub struct NodeService {
     tls: Mutex<Option<([u8; 32], SslAcceptor)>>,
     /// Refusals so far, to sample the log.
     refusals: AtomicU64,
+    /// The permissions admitted, which a client may resume after they expire.
+    resumable: crate::node_sign_ins::Resumable,
 }
 
 /// One admitted connection counted against its subject until dropped.
@@ -316,6 +318,7 @@ impl NodeService {
             subjects: Arc::default(),
             tls: Mutex::new(None),
             refusals: AtomicU64::new(0),
+            resumable: crate::node_sign_ins::Resumable::default(),
         })
     }
 
@@ -484,13 +487,35 @@ impl NodeService {
         };
         let bytes = unhex(&admit.permission, MAX_PERMISSION).ok_or("malformed admission")?;
         let proof = unhex(&admit.proof, 64).ok_or("malformed admission")?;
-        let permission = node_permission::verify(&bytes, &self.node.roots, self.node.host, now())
-            .map_err(node_permission::Refused::reason)?;
+        // A permission that expired since the node admitted it may be resumed
+        // (provisional), never used for a first admission.
+        let (permission, resumed) =
+            match node_permission::verify(&bytes, &self.node.roots, self.node.host, now()) {
+                Ok(permission) => (permission, false),
+                Err(
+                    refused @ (node_permission::Refused::Time | node_permission::Refused::GrantKey),
+                ) => {
+                    let permission =
+                        node_permission::verify_at_issue(&bytes, &self.node.roots, self.node.host)
+                            .map_err(|_| refused.reason())?;
+                    if !self.resumable.may_resume(&permission) {
+                        return Err(refused.reason());
+                    }
+                    (permission, true)
+                }
+                Err(refused) => return Err(refused.reason()),
+            };
         node_permission::verify_proof(&permission.client_key, &exporter, &bytes, &proof)
             .map_err(node_permission::Refused::reason)?;
+        if permission.sign_in.is_some_and(crate::node_sign_ins::ended) {
+            return Err("the sign-in this permission was issued under has ended");
+        }
         if let Subject::Person(person) = permission.subject {
             crate::logins::refused(&self.node.state, person)
                 .map_err(|_| "this person's access to the node is revoked")?;
+        }
+        if !resumed {
+            self.resumable.admitted(&permission);
         }
         connection.budget.store(usize::MAX, Ordering::Relaxed);
         Ok(Admitted {
@@ -522,9 +547,26 @@ impl NodeService {
                 subject,
             }
         };
+        // The sign-in this permission was issued under, if the coordinator names
+        // one: its end closes the connection, and the shell goes on running.
+        let signed_out = match admitted.permission.sign_in {
+            Some(sign_in) => Some(
+                crate::node_sign_ins::watch(sign_in)
+                    .ok_or("the sign-in this permission was issued under has ended")?,
+            ),
+            None => None,
+        };
         // A closed or ended connection is ordinary, not a refusal: only the
         // service knows which it was, and its own checks log themselves.
-        let _ = handler.serve(admitted).await;
+        let serve = handler.serve(admitted);
+        if let Some(mut signed_out) = signed_out {
+            tokio::select! {
+                _ = serve => {}
+                _ = signed_out.wait_for(|ended| *ended) => {}
+            }
+        } else {
+            let _ = serve.await;
+        }
         Ok(())
     }
 }

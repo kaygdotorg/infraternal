@@ -126,6 +126,11 @@ pub struct Permission {
     pub issued_at: u64,
     /// Unix seconds after which a node admits nothing with it.
     pub expires_at: u64,
+    /// The sign-in the permission was issued under, named without the token:
+    /// when the coordinator says that sign-in ended, a node closes every
+    /// connection admitted under it and refuses new ones. Provisional (J1527).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<Uuid>,
 }
 
 impl Permission {
@@ -150,7 +155,15 @@ impl Permission {
             client_key,
             issued_at,
             expires_at,
+            sign_in: None,
         }
+    }
+
+    /// The same permission, issued under the sign-in `sign_in`.
+    #[must_use]
+    pub fn under_sign_in(mut self, sign_in: Uuid) -> Self {
+        self.sign_in = Some(sign_in);
+        self
     }
 
     /// Whether the permission includes `scope`.
@@ -238,6 +251,29 @@ fn signed_message(payload: &[u8]) -> Vec<u8> {
 /// # Errors
 /// The first check that fails.
 pub fn verify(bytes: &[u8], roots: &[X509], host: Uuid, now: u64) -> Result<Permission, Refused> {
+    check(bytes, roots, host, Some(now))
+}
+
+/// Check a permission as it was on the second it was issued: the signer, the
+/// signature, the version, the node and the shape, but not whether it has
+/// expired since. A node uses it only to let a client resume a connection that
+/// the node itself admitted under the same permission (provisional, J1527); it
+/// admits nothing new.
+///
+/// # Errors
+/// The first check that fails.
+pub fn verify_at_issue(bytes: &[u8], roots: &[X509], host: Uuid) -> Result<Permission, Refused> {
+    check(bytes, roots, host, None)
+}
+
+/// The checks of [`verify`], at `now`, or at the permission's own issue second
+/// when `now` is `None`.
+fn check(
+    bytes: &[u8],
+    roots: &[X509],
+    host: Uuid,
+    now: Option<u64>,
+) -> Result<Permission, Refused> {
     if bytes.len() > MAX_PERMISSION {
         return Err(Refused::Malformed);
     }
@@ -252,7 +288,17 @@ pub fn verify(bytes: &[u8], roots: &[X509], host: Uuid, now: u64) -> Result<Perm
         return Err(Refused::Malformed);
     }
     let certificate = X509::from_der(certificate).map_err(|_| Refused::Malformed)?;
-    verify_grant_key(&certificate, roots, now)?;
+    // At issue, the second to trust the signer at is the one the (still
+    // unverified) payload names; the signature check below binds it.
+    let at = match now {
+        Some(now) => now,
+        None => {
+            serde_json::from_slice::<Permission>(payload)
+                .map_err(|_| Refused::Malformed)?
+                .issued_at
+        }
+    };
+    verify_grant_key(&certificate, roots, at)?;
     let key = certificate.public_key().map_err(|_| Refused::GrantKey)?;
     let signed = Verifier::new_without_digest(&key)
         .and_then(|mut verifier| verifier.verify_oneshot(signature, &signed_message(payload)))
@@ -268,9 +314,12 @@ pub fn verify(bytes: &[u8], roots: &[X509], host: Uuid, now: u64) -> Result<Perm
         return Err(Refused::Node);
     }
     let lifetime = permission.expires_at.checked_sub(permission.issued_at);
-    if lifetime.is_none_or(|lifetime| lifetime == 0 || lifetime > MAX_LIFETIME)
-        || permission.issued_at > now.saturating_add(CLOCK_SKEW)
-        || permission.expires_at.saturating_add(CLOCK_SKEW) <= now
+    if lifetime.is_none_or(|lifetime| lifetime == 0 || lifetime > MAX_LIFETIME) {
+        return Err(Refused::Time);
+    }
+    if let Some(now) = now
+        && (permission.issued_at > now.saturating_add(CLOCK_SKEW)
+            || permission.expires_at.saturating_add(CLOCK_SKEW) <= now)
     {
         return Err(Refused::Time);
     }

@@ -1815,6 +1815,20 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                                 renewals.spawn_blocking(move || (call_id, renewal.action(&action, &input)));
                             }
                         }
+                        // The trusted server says a sign-in ended: close the direct
+                        // connections admitted under it (the shells keep running).
+                        #[cfg(all(feature = "remote", target_os = "linux"))]
+                        Frame::Call {call_id, action_id: "node.sign_in.end", input_json} if stream == 0 => {
+                            #[derive(Deserialize)]
+                            #[serde(deny_unknown_fields)]
+                            struct SignInEnd { sign_in: uuid::Uuid }
+                            let ok = input_json.len() <= infraternal_plugin_api::channel::MAX_CONTROL_JSON
+                                && serde_json::from_slice::<SignInEnd>(input_json).is_ok_and(|input| {
+                                    crate::node_sign_ins::end(input.sign_in);
+                                    true
+                                });
+                            reply(&control, Message::Result(stream, call_id, ok, b"{}".to_vec()))?;
+                        }
                         Frame::Call {call_id, action_id: action @ ("terminal.login.revoke" | "terminal.login.restore"), input_json} if stream == 0 => {
                             use infraternal_plugin_api::admission::OpenRefusal;
                             let input = if input_json.len() <= infraternal_plugin_api::channel::MAX_CONTROL_JSON {

@@ -400,7 +400,13 @@ fn the_payload_shape_is_the_contract() {
         client_key: [0xab; 32],
         issued_at: 10,
         expires_at: 20,
+        sign_in: None,
     };
+    let signed_in = permission.clone().under_sign_in(Uuid::from_bytes([5; 16]));
+    assert_eq!(
+        serde_json::to_value(&signed_in).unwrap()["sign_in"],
+        "05050505-0505-0505-0505-050505050505"
+    );
     assert_eq!(
         serde_json::to_value(&permission).unwrap(),
         serde_json::json!({

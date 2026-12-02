@@ -71,6 +71,9 @@ pub mod privilege_take_over;
 /// The listener where clients and nodes reach this node's services directly (#580).
 #[cfg(all(feature = "remote", target_os = "linux"))]
 pub mod node_service;
+/// Ended sign-ins and resumable permissions of the node listener (#580, provisional).
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub mod node_sign_ins;
 /// The terminal service behind the node listener (#580).
 #[cfg(all(feature = "remote", target_os = "linux"))]
 pub mod node_terminals;

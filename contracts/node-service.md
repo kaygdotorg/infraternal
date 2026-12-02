@@ -66,7 +66,8 @@ grant kinds.
   "scopes": ["read", "write"],
   "client_key": "<64 hexadecimal characters, the client's Ed25519 public key>",
   "issued_at": 0,
-  "expires_at": 0
+  "expires_at": 0,
+  "sign_in": "<uuid, optional, provisional: see section 7>"
 }
 ```
 
@@ -199,5 +200,40 @@ output  {"session_id": uuid, "permission": hex, "expires_at": u64,
   infraternal never edits a table it does not own (D386). The administrator
   opens TCP 7445 on the mesh interface; until then the client uses the server
   route.
-- Sign-out does not close an admitted direct connection. Revoking the person's
-  access does, because the node ends the shells.
+- Sign-out closes an admitted direct connection only as section 7 says.
+  Revoking the person's access ends the shells.
+
+## 7. Provisional behaviour
+
+The owner has not reviewed this section. It is built so the direct path is
+usable meanwhile, and each item can be changed without touching the rest.
+
+- **Sign-out closes direct connections.** A permission names the sign-in it was
+  issued under (`sign_in`: the first 16 bytes of a domain-separated SHA-256 of
+  the stored sign-in hash, never the token). The coordinator remembers which
+  nodes it gave a permission under each sign-in. When a logout ends that
+  sign-in it sends `node.sign_in.end {"sign_in": uuid}` once to each of them, on
+  the node's existing control channel (the trusted server stream, like
+  `terminal.login.revoke`). The node closes every connection admitted under the
+  sign-in; the shell keeps running. It keeps the sign-in on a list for 24
+  hours and refuses any permission that names it. The push is best effort and
+  is not retried. A server restart forgets whom to tell. A node it cannot reach
+  keeps its open connections, and new ones are admitted until their permission
+  expires (at most 960 seconds). The list is in the node's memory. Other ways a
+  sign-in ends (expiry, removal of the person) do not push.
+- **Permissions last 15 minutes and the client renews them silently.** The
+  limit of section 2 stays. A client asks `session.permit` again before its
+  permission expires, over the signed-in socket it already holds. Nothing is
+  built for this yet, because no client of the direct path is part of the
+  product.
+- **A client resumes without a new permission while the shell is still its
+  own.** A node remembers, in memory, each permission it admitted, with the
+  client key, for 24 hours. A connection that presents such a permission after
+  it expired is admitted again if the signer's certificate was valid when the
+  permission was issued, the client proves the same key, the sign-in has not
+  ended and the person's access is not revoked. It never admits a permission the
+  node did not admit itself. A restart of the node's infraternal agent forgets
+  the list, and the client then needs a new permission.
+- **The listener is on.** Every infraternal agent that runs as root starts the
+  listener on its mesh addresses, and only those, bound to the mesh interface,
+  when its mesh view is known. There is no setting that turns it off yet.
