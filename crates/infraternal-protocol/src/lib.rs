@@ -29,6 +29,8 @@ pub const SESSION_GONE_REASON: &str = "session ended";
 /// running on its host. A viewer shows "access ended, sign in again" and must not
 /// retry without a new sign-in; it is not "session ended" ([`CLOSE_SESSION_GONE`]).
 pub const CLOSE_ACCESS_ENDED: u16 = 4403;
+/// The reason sent with [`CLOSE_ACCESS_ENDED`].
+pub const ACCESS_ENDED_REASON: &str = "access ended, sign in again";
 
 const MAX_VARINT_BYTES: usize = 5;
 

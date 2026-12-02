@@ -24,7 +24,7 @@ import { selectionColors, THEMES } from "../../../packages/ui/src/themes";
 import { installWrapAwareSelection, type SelectableTerminal } from "./terminal-wrap-selection";
 import { pulseActivity } from "./perf-activity";
 import { PredictiveEcho, type PredictionPosition, type PredictiveEchoState } from "./predictive-echo";
-import { CLOSE_SESSION_GONE, type WireFrame } from "../../../packages/protocol/src/codec";
+import { CLOSE_ACCESS_ENDED, CLOSE_SESSION_GONE, type WireFrame } from "../../../packages/protocol/src/codec";
 import { MuxConnection, reconnectDelay, STABLE_CONNECTION_MS, type StreamHandler } from "./connection";
 import { onDemand } from "./on-demand";
 import { captureFocusIntent } from "../../../packages/ui/src/focus-intent";
@@ -1301,6 +1301,7 @@ export class TerminalClient {
         return;
       case "Close":
         if (frame.code === CLOSE_SESSION_GONE) { this.endSession(); return; }
+        if (frame.code === CLOSE_ACCESS_ENDED) { this.endAccess(); return; }
         // Every other stream close reattaches by itself, so its status never reads as an ending.
         this.setStatus(reattachReason(frame.reason));
         if (this.ownsConnection) this.conn.forceClose(frame.code, frame.reason);
@@ -1517,6 +1518,24 @@ export class TerminalClient {
     this.conn.closeStream(this.streamId);
     if (this.config.hooks?.onSessionGone) { this.setStatus(""); this.config.hooks.onSessionGone(this.sessionGoneStatus); }
     else this.setStatus("This session has ended. Open a new shell to continue.");
+  }
+
+  /**
+   * The person's access ended (the server's final Close 4403) while the shell keeps running on its host. Stop
+   * attaching like {@link endSession}, but say the truth: not that the session ended, and no "open a new shell"
+   * action, since the person must sign in again to reach the same shell.
+   */
+  private endAccess(): void {
+    if (this.sessionGone || this.closed) return;
+    this.sessionGone = true;
+    this.cancelStreamRetry();
+    if (this.attachmentConfirmed) this.conn.streamAttached(false);
+    this.attached = false;
+    this.attachmentConfirmed = false;
+    this.attachRequested = false;
+    this.staleWatch?.reset();
+    this.conn.closeStream(this.streamId);
+    this.setStatus("Access ended, sign in again. The session keeps running on its machine.");
   }
 
   /**

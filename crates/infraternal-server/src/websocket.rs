@@ -42,8 +42,8 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
 use infraternal_plugin_api::{ActionDef, Operation, Permission, PluginDescriptor, SocketHost};
 use infraternal_protocol::{
-    CLOSE_SESSION_GONE, DecodeError, Frame, MAX_FRAME_LEN, SESSION_GONE_REASON, decode_muxed_frame,
-    encode_muxed_frame_into,
+    ACCESS_ENDED_REASON, CLOSE_ACCESS_ENDED, CLOSE_SESSION_GONE, DecodeError, Frame, MAX_FRAME_LEN,
+    SESSION_GONE_REASON, decode_muxed_frame, encode_muxed_frame_into,
 };
 use rand::random;
 use serde::Deserialize;
@@ -2498,9 +2498,17 @@ where
                     };
                     state.close_logs.record(&close);
                     ended.insert(stream_id)?;
-                    let gone = Frame::Close {
-                        code: CLOSE_SESSION_GONE,
-                        reason: SESSION_GONE_REASON,
+                    // A refusal by the rules is not an ended session: say access ended.
+                    let gone = if account_refused {
+                        Frame::Close {
+                            code: CLOSE_ACCESS_ENDED,
+                            reason: ACCESS_ENDED_REASON,
+                        }
+                    } else {
+                        Frame::Close {
+                            code: CLOSE_SESSION_GONE,
+                            reason: SESSION_GONE_REASON,
+                        }
                     };
                     return send_frame(sink, stream_id, &gone, encode).await;
                 }
@@ -3559,12 +3567,12 @@ where
         let Some(attachment) = attachments.get(&stream) else {
             continue;
         };
-        let record = attachment.close_record(stream, CloseWho::Server, AGENT_STREAM_ENDED);
+        let record = attachment.close_record(stream, CloseWho::Server, ATTACH_REFUSED);
         close_terminal_stream(
             state,
             TerminalClose {
                 record,
-                code: CLOSE_SESSION_GONE,
+                code: CLOSE_ACCESS_ENDED,
             },
             attachments,
             ended,
