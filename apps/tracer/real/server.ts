@@ -147,6 +147,8 @@ export interface Bridge {
   attachCursors?: Array<{ stream: number; lastOutSeq: string; lastInSeq: string; at: number }>;
   /** Highest acknowledged input offset by stream. */
   acked: Map<number, bigint>;
+  /** Last grid the browser reported by stream: the size the shell's program is told to use (content-free). */
+  lastResize: Map<number, { cols: number; rows: number }>;
   /** Completed real PTY replays, including automatic rebinding on the same browser socket. */
   replays: number;
   /** Counts marked renderer answers without retaining terminal input. */
@@ -561,7 +563,7 @@ export async function startRealServer(options: {
     front.handleUpgrade(request, socket, head, (browser) => {
       activeBrowsers.add(browser);
       const upstream = new WebSocket(backend.replace("http:", "ws:") + (request.url ?? "/v1/ws"), { headers: { Origin: origin, Cookie: request.headers.cookie ?? "" } });
-      const bridge: Bridge = { id: bridges.length, closed: false, attached: new Map(), output: new Map(), acked: new Map(), replays: 0, replyAttempts: 0, detached: [], control: [], cookie: request.headers.cookie ?? "" };
+      const bridge: Bridge = { id: bridges.length, closed: false, attached: new Map(), output: new Map(), acked: new Map(), lastResize: new Map(), replays: 0, replyAttempts: 0, detached: [], control: [], cookie: request.headers.cookie ?? "" };
       // Harness stage markers contain only fixed labels and timestamps, never terminal text.
       bridge.markers = [];
       if (options.recordFlow) {
@@ -625,6 +627,7 @@ export async function startRealServer(options: {
             bridge.attachTimes?.push({ stream, at: Date.now() });
             bridge.attachCursors?.push({ stream, lastOutSeq: f.lastOutSeq.toString(), lastInSeq: f.lastInSeq.toString(), at: Date.now() });
           }
+          if (f.type === "Resize") bridge.lastResize.set(stream, { cols: f.cols, rows: f.rows });
           if (f.type === "Close" && stream !== 0) bridge.detached.push(stream);
           if (f.type === "Call") bridge.control.push({ dir: "up", type: "Call", detail: f.actionId, callId: f.callId, ...(options.timedControls ? { at: Date.now() } : {}) });
           if (f.type === "Subscribe") bridge.control.push({ dir: "up", type: "Subscribe", detail: (() => { try { return String((JSON.parse(text.decode(f.filterJson)) as { topic?: unknown }).topic); } catch { return "?"; } })() });
