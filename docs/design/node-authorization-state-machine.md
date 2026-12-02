@@ -80,15 +80,28 @@ At quiescence (every pending event run to completion):
 
 An end the node never received is not forgotten at 24 hours while an admitted
 stream can still exist. Each admitted stream also carries a local deadline: the
-pass's own expiry, or the grant key's end when that is sooner (D432). After that
+least of 7 days from admission or renewal, the signed `stream_until` and the grant key's end, measured on the boot clock (D432). After that
 the node closes the stream whether or not it heard from the server, so the cut
 holds on reachability **or** pass expiry, without the server.
 
 ## What the exhaustive model proves, and its mutants
 
-The model has about the states of two rule commits, three issues, one sign-out and
-one crash of each side, with every order. It holds I1 to I3 in every state and Q1
-to Q3 after running each state to rest. Each of these four mutants of the
-specification makes it fail, so the check can fail: issuing without comparing the
-revision; deleting the row without comparing it to the snapshot; the node
-presenting without checking the denial; a cut beyond the highest generation issued.
+`crates/infraternal-server/src/node_sign_in_model_tests.rs` explores two scopes
+breadth first, every order of every step, and checks the invariants in each state
+and the resting state after running the system's own steps to completion.
+
+- **Authority scope** (rule commits, issues, the grant-after-rows read, the
+  server-route viewer, sign-out, a crash of each side, ack loss, the account
+  fallback, the offline restart with and without a configured endpoint): about
+  2.9 million states.
+- **Time scope** (boot-clock ends, renewals, retention, give-up, a down link, a
+  wall-clock jump, resume with an expired permission): about 35 million states.
+
+Both hold in every state. Each named broken variant turns the model red:
+`GrantBeforeRows` (R), `NoRevisionBump`, `LoseQueuedEnd`, `NoViewerCut`,
+`AckBeforeDurable` (Q1), `FallbackToRoot` (A), `RestoreOnlyOnDial` (Q5),
+`ShortRetention` and `InheritedDenialDate` (Q1), `InheritedGiveUp` (D),
+`WallClockBound` (S), `NoRenewal` (Q6). The model found one design fault before
+the code did: a renewal of the newest generation also moved an older
+connection whose cut was still owed, past the cut's give-up time. A renewal now
+moves only the exact generation it names.

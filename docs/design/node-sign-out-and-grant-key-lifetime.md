@@ -105,7 +105,7 @@ list that is only sometimes current is not a control.
   - New connection with a permission already issued: at most 960 s after the
     sign-out (its own expiry), as today.
   - Connection already open: cut when the link heals and the end is delivered,
-    or at the connection's local bound of 7 days (the pass expiry, D432) by the
+    or at the connection's local end (least of 7 days from admission or renewal, the signed `stream_until` and the certificate end, D432; `contracts/node-service.md`) by the
     node's own clock, or when the shell ends or either side drops. The bound
     needs no coordinator and no renewal.
 - A bound for open connections needs the node to ask for a fresh permission every

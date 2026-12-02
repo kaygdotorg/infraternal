@@ -240,9 +240,15 @@ usable meanwhile, and each item can be changed without touching the rest.
   for 8 days (longer than any bound below, so a node that returns is still cut). The number of rows and of pending ends is bounded; at the bound
   the coordinator refuses a new permission (the client uses another path) rather
   than drop a record. A node the coordinator cannot reach keeps its open
-  connections until the end arrives or the connection reaches its local bound
-  of 7 days (the pass expiry, D432), whichever is first; the node closes it by
-  its own clock with no help from the coordinator. New connections are admitted
+  connections until the end arrives or the connection reaches its local end,
+  whichever is first; the node closes it by its own clock with no help from the
+  coordinator. The local end is the least of: 7 days from the admission (or from
+  the last accepted renewal), the permission's signed `stream_until`, and the end
+  of the grant key's certificate read from the verified chain. It is measured once
+  at admission on the boot clock (`CLOCK_BOOTTIME`, which counts suspend), so a
+  wall-clock change never moves it. At that end the person is told
+  "access ended, sign in again" (close code 4403, `contracts/wire.md`) and the
+  shell keeps running. New connections are admitted
   until their permission expires (at most 960 seconds by the node's clock). The node processes
   an expired permission only after reading a bounded payload and before it
   verifies it: the size bound comes first, the signature after.
@@ -255,6 +261,21 @@ usable meanwhile, and each item can be changed without touching the rest.
   runs as; a session the rules no longer allow gets
   `node.sign_in.end {"sign_in", "session", "through": N}` for that terminal only.
   A grant that cannot be read cuts nothing and is retried.
+- **`stream_until` is signed, mandatory and bounded.** Every permission carries
+  `stream_until` (unix seconds). A permission without it, or with one more than
+  7 days after its issue time, is refused; there is no older form. The
+  coordinator signs the least of 7 days from issue, the sign-in's natural expiry
+  and the grant certificate's end. "Sign-in natural expiry" is the `expires`
+  column of the sign-in's row (`sessions.expires`), read in
+  `websocket/session_permit.rs` when it signs; it slides to 30 days from now on
+  activity (`SESSION`, `auth/mod.rs`; `renewal_due` and `SQL_RENEW`,
+  `auth/sessions.rs`). While the coordinator reaches the node and the sign-in
+  lives it renews a day before the end with `node.sign_in.renew`, the same
+  signed source and the same sign-in, person, machine, account and generation.
+  A renewal moves only connections of exactly that generation, to at most 7 days
+  from the renewal, never beyond the signed bound or the certificate, and is
+  refused once a cut covers that generation. A renewal of the certificate itself
+  neither shortens nor extends an open connection.
 - **Authorizations are ordered.** Each permission carries a per-terminal
   `generation`, recorded with its row in one transaction under an unchanged rule
   revision. A cut says "through generation N": the node refuses and closes
