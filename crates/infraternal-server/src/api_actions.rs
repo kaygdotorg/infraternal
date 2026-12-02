@@ -1305,6 +1305,25 @@ mod tests {
         }
     }
 
+    /// A host clock set back never reopens a receipt: the store keeps the latest time it saw.
+    #[test]
+    fn a_clock_set_back_never_extends_a_review_token() {
+        use super::{REVIEW_TOKEN_SECONDS, ReviewRefusal, Reviews};
+        let mut reviews = Reviews::default();
+        let (action, binding) = ("remote.host.remove", r#"{"host_id":"a"}"#);
+        let token = reviews
+            .issue("key", action, binding.to_owned(), 1_000)
+            .unwrap();
+        // Something else sees a later time, then the clock goes back inside the old window.
+        reviews
+            .issue("other", action, binding.to_owned(), 1_000 + REVIEW_TOKEN_SECONDS + 5)
+            .unwrap();
+        assert_eq!(
+            reviews.spend(&token, "key", action, binding, 1_010),
+            Err(ReviewRefusal::Invalid)
+        );
+    }
+
     /// D28, J154 P2-2: a review token is spent once, by the same key, for the same action and
     /// input, before it expires; any presentation spends it.
     #[test]

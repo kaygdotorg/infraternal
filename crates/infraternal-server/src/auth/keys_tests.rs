@@ -409,6 +409,85 @@ async fn measure_key_actions_with_100k_activity_rows() {
     );
 }
 
+/// A host clock set back never extends a browser session: the process keeps the latest time
+/// it saw. A future API-key clock is separate and does not shorten sessions (see the test above).
+#[tokio::test]
+async fn a_host_clock_set_back_never_extends_a_browser_session() {
+    let f = fixture().await;
+    sqlx::query("UPDATE sessions SET expires=?")
+        .bind(NOW + 100)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(f.auth.api_list(&f.session, NOW + 50).await.is_ok());
+    assert!(f.auth.api_list(&f.session, NOW + 200).await.is_err());
+    // The clock goes back inside the old window: still refused, for both session paths.
+    assert!(f.auth.api_list(&f.session, NOW + 10).await.is_err());
+    assert!(f.auth.session(&f.session, NOW + 10).await.is_err());
+}
+
+/// A key seen as expired stays expired when a later read has an earlier clock, and the floor
+/// reaches the database with the next write, not with the reads.
+#[tokio::test]
+async fn a_key_seen_expired_never_reappears_and_reads_do_not_write() {
+    let f = fixture().await;
+    let id = insert_key(
+        &f.auth.pool,
+        "floor-fixture",
+        &f.user,
+        "runner",
+        &["status:read"],
+        NOW,
+        NOW + 3600,
+    )
+    .await;
+    let other = insert_key(
+        &f.auth.pool,
+        "floor-other",
+        &f.user,
+        "runner",
+        &["status:read"],
+        NOW,
+        NOW + 90_000,
+    )
+    .await;
+    sqlx::query("UPDATE server_settings SET api_key_time_high_water=?")
+        .bind(NOW)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let stored = async || -> i64 {
+        sqlx::query_scalar("SELECT api_key_time_high_water FROM server_settings")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap()
+    };
+    // Seen as expired through the list and through a review.
+    let listed = f.auth.api_list(&f.session, NOW + 7200).await.unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let review = f
+        .auth
+        .api_revoke(&f.session, &id, true, None, NOW + 7200)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(review["active"], false);
+    assert_eq!(stored().await, NOW, "reads must not write the database");
+    // The clock returns to the earlier time: the expired key is not active again.
+    let listed = f.auth.api_list(&f.session, NOW).await.unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let review = f
+        .auth
+        .api_revoke(&f.session, &id, true, None, NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(review["active"], false);
+    // The next write persists the floor.
+    revoke_fixture_key(&f.auth, &f.session, &other, NOW).await;
+    assert!(stored().await >= NOW + 7200);
+}
+
 /// Nearest-rank percentile of sorted microsecond samples, `per_mille` out of 1,000.
 fn percentile_us(sorted: &[u128], per_mille: usize) -> u128 {
     sorted[(sorted.len() * per_mille / 1_000).min(sorted.len() - 1)]
