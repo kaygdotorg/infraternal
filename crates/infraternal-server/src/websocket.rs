@@ -2185,32 +2185,40 @@ async fn call_embedded_node(
     action: ActionDef,
     input: Vec<u8>,
 ) -> Result<Vec<u8>, BrowserCallError> {
+    use infraternal_plugin_api::publication::{UnpublishRequest, valid_selector};
+
     let refused = |reason| BrowserCallError::Governed(action.id, ActionError::Refused(reason));
+    let request: UnpublishRequest = serde_json::from_slice(&input).map_err(|_| {
+        BrowserCallError::Governed(
+            action.id,
+            ActionError::Handler("Give a local port or exact published DNS name."),
+        )
+    })?;
+    if !valid_selector(&request.target) {
+        return Err(BrowserCallError::Governed(
+            action.id,
+            ActionError::Handler("Give a local port or exact published DNS name."),
+        ));
+    }
+    let target = request
+        .target
+        .parse::<std::num::NonZeroU16>()
+        .map_or(request.target, |port| port.to_string());
     let admission = gate
         .admit(&ActionCall {
             action,
-            target: None,
+            target: Some(target),
             grant: &OwnerGrant,
         })
         .await
         .map_err(refused)?;
-    let result = match admission.recheck(&OwnerGrant).await {
-        Ok(()) => agent
-            .call(action.id.to_owned(), input)
-            .await
-            .map_err(BrowserCallError::Agent),
-        Err(reason) => Err(refused(reason)),
-    };
-    // The node can return an application error in a successful transport reply.
-    let removed = result
-        .as_ref()
-        .ok()
-        .and_then(|reply| serde_json::from_slice::<serde_json::Value>(reply).ok())
-        .is_some_and(|reply| reply.get("data").is_some() && reply.get("error").is_none());
-    admission
-        .finish(removed.then_some(()).ok_or("publish removal failed"))
-        .await;
-    result
+    agent
+        .call_with_publication_admission(action.id.to_owned(), input, Some(admission))
+        .await
+        .map_err(|error| match error {
+            AgentError::Governed(reason) => refused(reason),
+            other => BrowserCallError::Agent(other),
+        })
 }
 
 /// Validates one browser frame and routes it without allocating a second terminal payload. A plugin call goes

@@ -4,9 +4,11 @@
 use crate::remote_link::RemoteLink;
 #[cfg(not(feature = "remote"))]
 type RemoteLink = ();
+use crate::action_authority::OwnerGrant;
 use crate::liveness::{Liveness, TICK};
 use crate::stream_close::{CloseWho, safe_agent_close_reason};
 use bytes::{Buf, Bytes, BytesMut};
+use infraternal_plugin_api::authority::{Admission, Refusal};
 pub use infraternal_plugin_api::login_access::LoginGrant;
 use infraternal_protocol::{
     DecodeError, Frame, MAX_FRAME_LEN, decode_muxed_frame, encode_muxed_frame_into,
@@ -104,6 +106,9 @@ pub(crate) enum AgentError {
     /// The terminal action was rejected by the embedded infraternal agent.
     #[error("terminal action failed")]
     Rejected,
+    /// A live browser publication grant stopped being usable before dispatch.
+    #[error("publication removal was refused")]
+    Governed(Refusal),
     /// The link already carries the most terminal streams it may (#562). The
     /// browser's attach is refused at once, instead of waiting for a reply the
     /// host will never send.
@@ -700,18 +705,38 @@ impl EmbeddedAgent {
         action_id: String,
         input_json: Vec<u8>,
     ) -> Result<Vec<u8>, AgentError> {
+        self.call_with_publication_admission(action_id, input_json, None)
+            .await
+    }
+
+    /// Preserve the browser proof until the actor is about to send the mutation.
+    pub(crate) async fn call_with_publication_admission(
+        &self,
+        action_id: String,
+        input_json: Vec<u8>,
+        admission: Option<Arc<dyn Admission>>,
+    ) -> Result<Vec<u8>, AgentError> {
         if action_id.len() > 128 || input_json.len() > infraternal_plugin_api::MAX_ACTION_BYTES {
             return Err(AgentError::Rejected);
         }
         let (reply, result) = oneshot::channel();
-        self.commands
+        if let Err(error) = self
+            .commands
             .send(Command::Call {
                 action_id,
                 input_json,
-                reply,
+                reply: ActionReply {
+                    reply,
+                    publication: admission,
+                },
             })
             .await
-            .map_err(|_| AgentError::Unavailable)?;
+        {
+            if let Command::Call { reply, .. } = error.0 {
+                reply.finish(Err(AgentError::Unavailable));
+            }
+            return Err(AgentError::Unavailable);
+        }
         result.await.map_err(|_| AgentError::Unavailable)?
     }
 
@@ -735,7 +760,10 @@ impl EmbeddedAgent {
             .send(Command::Call {
                 action_id: action_id.to_owned(),
                 input_json,
-                reply,
+                reply: ActionReply {
+                    reply,
+                    publication: None,
+                },
             })
             .await
             .map_err(|_| AgentError::Unavailable)?;
@@ -955,7 +983,7 @@ enum Command {
     Call {
         action_id: String,
         input_json: Vec<u8>,
-        reply: oneshot::Sender<Result<Vec<u8>, AgentError>>,
+        reply: ActionReply,
     },
     Attach {
         id: u64,
@@ -1306,12 +1334,76 @@ enum Incoming {
     Disconnected,
 }
 
+/// Keep the governed audit alive through the node result, even if the browser leaves after dispatch.
+struct ActionReply {
+    reply: oneshot::Sender<Result<Vec<u8>, AgentError>>,
+    publication: Option<Arc<dyn Admission>>,
+}
+
+impl ActionReply {
+    /// Ordinary machine-local commands keep their existing lifecycle.
+    async fn check_publication(&mut self) -> Result<(), AgentError> {
+        let Some(admission) = &self.publication else {
+            return Ok(());
+        };
+        tokio::select! {
+            biased;
+            () = self.reply.closed() => Err(AgentError::Unavailable),
+            result = admission.recheck(&OwnerGrant) => result.map_err(AgentError::Governed),
+        }?;
+        if self.reply.is_closed() {
+            return Err(AgentError::Unavailable);
+        }
+        Ok(())
+    }
+
+    fn finish(self, result: Result<Vec<u8>, AgentError>) {
+        let Self { reply, publication } = self;
+        let Some(admission) = publication else {
+            let _ = reply.send(result);
+            return;
+        };
+        // Audit storage must not hold the embedded transport actor.
+        tokio::spawn(async move {
+            let outcome = name_removed_publication(admission.as_ref(), result.as_deref().ok());
+            admission.finish(outcome).await;
+            let _ = reply.send(result);
+        });
+    }
+}
+
+/// Resolve the port selector to a trusted publication identity after the node returns it.
+fn name_removed_publication(
+    admission: &dyn Admission,
+    reply: Option<&[u8]>,
+) -> Result<(), &'static str> {
+    #[derive(Deserialize)]
+    struct Removed {
+        data: RemovedPublication,
+    }
+    #[derive(Deserialize)]
+    struct RemovedPublication {
+        port: std::num::NonZeroU16,
+        hostname: String,
+    }
+    let Some(removed) = reply.and_then(|json| serde_json::from_slice::<Removed>(json).ok()) else {
+        return Err("publish removal failed");
+    };
+    let target = if infraternal_plugin_api::publication::valid_selector(&removed.data.hostname) {
+        removed.data.hostname
+    } else {
+        removed.data.port.to_string()
+    };
+    admission.name_target(target);
+    Ok(())
+}
+
 /// A call sent to the infraternal agent and waiting for its result, by kind.
 enum PendingCall {
     #[cfg(feature = "remote")]
     Revoke(oneshot::Sender<Result<Revoked, AgentError>>),
     Preparation(oneshot::Sender<Result<Vec<u8>, AgentError>>),
-    Action(oneshot::Sender<Result<Vec<u8>, AgentError>>),
+    Action(ActionReply),
     Open(oneshot::Sender<Result<TerminalOpened, AgentError>>),
     #[cfg(feature = "remote")]
     Control(oneshot::Sender<Result<Vec<u8>, AgentError>>),
@@ -1326,7 +1418,8 @@ impl PendingCall {
             Self::Open(reply) => {
                 let _ = reply.send(Err(error));
             }
-            Self::Action(reply) | Self::Preparation(reply) => {
+            Self::Action(reply) => reply.finish(Err(error)),
+            Self::Preparation(reply) => {
                 let _ = reply.send(Err(error));
             }
             #[cfg(feature = "remote")]
@@ -2452,33 +2545,37 @@ async fn process_command(
         Command::Call {
             action_id,
             mut input_json,
-            reply,
+            mut reply,
         } => {
             prune_cancelled_preparations(pending);
             if ordinary_pending(pending) >= COMMAND_CAPACITY {
-                let _ = reply.send(Err(AgentError::Unavailable));
+                reply.finish(Err(AgentError::Unavailable));
                 return true;
             }
             let Some(call_id) = allocate_call_id(connection, pending, 0) else {
-                let _ = reply.send(Err(AgentError::Unavailable));
+                reply.finish(Err(AgentError::Unavailable));
                 return true;
             };
             if action_id == "terminal.startup" {
                 let Ok(mut input) = serde_json::from_slice::<serde_json::Value>(&input_json) else {
-                    let _ = reply.send(Err(AgentError::Rejected));
+                    reply.finish(Err(AgentError::Rejected));
                     return true;
                 };
                 let Some(object) = input.as_object_mut() else {
-                    let _ = reply.send(Err(AgentError::Rejected));
+                    reply.finish(Err(AgentError::Rejected));
                     return true;
                 };
                 // This identity is the actor's admitted host login, never browser JSON.
                 object.insert("uid".to_owned(), connection.execution_uid.into());
                 let Ok(json) = serde_json::to_vec(&input) else {
-                    let _ = reply.send(Err(AgentError::Rejected));
+                    reply.finish(Err(AgentError::Rejected));
                     return true;
                 };
                 input_json = json;
+            }
+            if let Err(error) = reply.check_publication().await {
+                reply.finish(Err(error));
+                return true;
             }
             let frame = Frame::Call {
                 call_id,
@@ -2486,7 +2583,7 @@ async fn process_command(
                 input_json: &input_json,
             };
             if !write_frame(connection, CONTROL_STREAM, &frame).await {
-                let _ = reply.send(Err(AgentError::Unavailable));
+                reply.finish(Err(AgentError::Unavailable));
                 return false;
             }
             pending.insert(call_id, PendingCall::Action(reply));
@@ -2939,6 +3036,14 @@ where
         .map_err(<D::Error as serde::de::Error>::custom)
 }
 
+fn bounded_action_result(json: Vec<u8>) -> Result<Vec<u8>, AgentError> {
+    if json.len() <= infraternal_plugin_api::MAX_ACTION_BYTES {
+        Ok(json)
+    } else {
+        Err(AgentError::Protocol)
+    }
+}
+
 // Incoming wire cases share actor-owned sequence accounting and bounded output senders.
 /// Applies one frame from the infraternal agent to this connection's state:
 /// attachments and routes, and the reply to the pending call it answers
@@ -2969,7 +3074,8 @@ async fn process_incoming(
                     PendingCall::Open(reply) => {
                         let _ = reply.send(Err(refused_open(&json)));
                     }
-                    PendingCall::Action(reply) | PendingCall::Preparation(reply) => {
+                    PendingCall::Action(reply) => reply.finish(Err(AgentError::Rejected)),
+                    PendingCall::Preparation(reply) => {
                         let _ = reply.send(Err(AgentError::Rejected));
                     }
                     #[cfg(feature = "remote")]
@@ -3049,13 +3155,9 @@ async fn process_incoming(
                 PendingCall::Control(reply) => {
                     let _ = reply.send(Ok(json));
                 }
-                PendingCall::Action(reply) | PendingCall::Preparation(reply) => {
-                    let result = if json.len() <= infraternal_plugin_api::MAX_ACTION_BYTES {
-                        Ok(json)
-                    } else {
-                        Err(AgentError::Protocol)
-                    };
-                    let _ = reply.send(result);
+                PendingCall::Action(reply) => reply.finish(bounded_action_result(json)),
+                PendingCall::Preparation(reply) => {
+                    let _ = reply.send(bounded_action_result(json));
                 }
             }
             true

@@ -325,8 +325,9 @@ impl ProxyController {
                 self.publish(request)
             }
             "proxy.unpublish" => {
-                let request: UnpublishRequest = serde_json::from_slice(input)
-                    .map_err(|_| infraternal_plugin_api::PluginError::Rejected)?;
+                let request: infraternal_plugin_api::publication::UnpublishRequest =
+                    serde_json::from_slice(input)
+                        .map_err(|_| infraternal_plugin_api::PluginError::Rejected)?;
                 self.unpublish(request)
             }
             _ => Err(infraternal_plugin_api::PluginError::UnknownAction),
@@ -414,10 +415,10 @@ impl ProxyController {
 
     fn unpublish(
         &self,
-        request: UnpublishRequest,
+        request: infraternal_plugin_api::publication::UnpublishRequest,
     ) -> Result<Vec<u8>, infraternal_plugin_api::PluginError> {
-        let UnpublishRequest { target } = request;
-        if !valid_unpublish_target(&target) {
+        let target = request.target;
+        if !infraternal_plugin_api::publication::valid_selector(&target) {
             return error_reply("usage", "Give a local port or exact published DNS name.");
         }
         let mut state = self
@@ -645,12 +646,6 @@ struct PublishRequest {
     confirm_public: bool,
     #[serde(default)]
     flat_name: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UnpublishRequest {
-    target: String,
 }
 
 struct DownloadedTraefikFactory {
@@ -1104,26 +1099,6 @@ fn find_publication(state: &ControllerState, target: &str) -> Option<u16> {
             .as_ref()
             .is_some_and(|route| route.hostname == target)
             .then_some(*port)
-    })
-}
-
-fn valid_unpublish_target(target: &str) -> bool {
-    if target.is_empty() || target.len() > 253 {
-        return false;
-    }
-    if target.bytes().all(|byte| byte.is_ascii_digit()) {
-        return target.parse::<u16>().is_ok_and(|port| port > 0);
-    }
-    target.split('.').all(|label| {
-        let bytes = label.as_bytes();
-        !bytes.is_empty()
-            && bytes.len() <= 63
-            && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-            && (bytes[bytes.len() - 1].is_ascii_lowercase()
-                || bytes[bytes.len() - 1].is_ascii_digit())
-            && bytes
-                .iter()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
     })
 }
 
