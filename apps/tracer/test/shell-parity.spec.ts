@@ -83,15 +83,15 @@ for (const theme of ["ink", "paper"]) for (const width of WIDTHS) {
   });
 }
 
-for (const size of [90, 130]) {
-  test(`the pages fit at a UI size of ${size} %`, async ({ page }) => {
-    test.setTimeout(300_000);
-    for (const width of [320, 390, 768, 1440]) for (const hash of PAGES) {
+for (const size of [90, 130]) for (const width of [320, 390, 768, 1440]) {
+  test(`the pages fit at ${width} and a UI size of ${size} %`, async ({ page }) => {
+    test.setTimeout(180_000);
+    for (const hash of PAGES) {
       await open(page, width, hash);
       await page.evaluate((scale) => { document.documentElement.style.setProperty("--ui-scale", String(scale)); window.dispatchEvent(new Event("resize")); }, size / 100);
       await settle(page, hash);
       const faults = (await audit(page, 0)).filter(({ kind }) => kind === "overflow" || kind === "clipped");
-      expect.soft(faults, `${hash} at ${width}, ${size} %`).toEqual([]);
+      expect.soft(faults, hash).toEqual([]);
     }
   });
 }
