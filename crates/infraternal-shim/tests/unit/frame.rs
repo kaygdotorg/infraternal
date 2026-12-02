@@ -537,6 +537,7 @@ fn query_reply_extension_is_bounded_and_fragment_safe() {
 }
 
 #[test]
+/// Every role and extension uses a distinct capability bit.
 fn capability_bits_are_distinct() {
     use crate::frame::{
         APPROXIMATE_SNAPSHOT, CLOSE_SESSION, MULTI_WRITER, PROGRAM_STATUS, QUERY_REPLIES,

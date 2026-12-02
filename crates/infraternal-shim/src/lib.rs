@@ -37,9 +37,12 @@ pub mod login;
 #[cfg(all(feature = "host-login", target_os = "linux"))]
 pub mod login_handoff;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Short foreground process and directory reports (D236).
 mod process_label;
+/// Bounded OSC 7501 report parsing and retained records (#209).
 pub mod program_status;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Streaming recognition of OSC 7501 on live PTY output.
 mod status_scanner;
 // The macOS record codec stays for the agent's Linux login code paths; its
 // receive refuses there, because host-login workers are Linux-only (D247).

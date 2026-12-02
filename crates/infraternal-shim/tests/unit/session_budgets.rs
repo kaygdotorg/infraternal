@@ -8,6 +8,7 @@ mod budgets {
     /// frame and sends it before anything newer, so the wire stays in order.
     #[cfg(feature = "process-per-user")]
     #[test]
+    /// A bounded flush resumes the existing frame before later frames.
     fn bounded_flush_keeps_partial_frame_and_wire_order() {
         let (stream, mut remote) = UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
@@ -139,6 +140,7 @@ mod budgets {
     /// (ignored by default; a performance measurement, not a pass/fail check).
     #[test]
     #[ignore = "real-PTY performance measurement; set ZDOTDIR to tests/profile"]
+    /// Measure the delay from accepted input to the PTY write.
     fn input_to_pty_write() {
         let mut pty = Pty::spawn(Uid::effective().as_raw(), 200, 60).unwrap();
         // Wait for the isolated profile prompt before entering a raw sink.

@@ -692,6 +692,7 @@ impl Pty {
     ) -> io::Result<Self> {
         Self::spawn_with_command(uid, cols, rows, readiness, &[], child_thp)
     }
+    /// Open a PTY and start a literal command or the account login shell.
     pub fn spawn_with_command(
         uid: u32,
         cols: u16,
@@ -757,6 +758,7 @@ impl Pty {
         })
     }
 
+    /// Open the PTY, then start its shell locally or through the login worker.
     fn spawn_login_configured(
         uid: u32,
         cols: u16,
