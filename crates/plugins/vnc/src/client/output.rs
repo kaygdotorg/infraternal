@@ -128,15 +128,7 @@ impl Output {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         self.entries.retain(|entry| !pointer(entry));
-        self.bytes = self
-            .entries
-            .iter()
-            .map(|entry| entry.body.bytes().len())
-            .sum();
-        self.projected = self.delivered.clone();
-        for entry in &self.entries {
-            self.projected.apply(entry.effect);
-        }
+        self.rebuild_projection();
         self.release_pointer(size);
         Ok(())
     }
@@ -185,28 +177,32 @@ impl Output {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         self.entries.retain(|entry| !entry.viewer);
-        self.bytes = self
-            .entries
-            .iter()
-            .map(|entry| entry.body.bytes().len())
-            .sum();
-        self.projected = Input::default();
-        // Earlier releases are ordered before any new viewer action. If any remain,
-        // the new viewer cannot have delivered input of its own yet.
-        if self.has_releases() {
-            return Ok(());
-        }
-        for index in (0..self.delivered.keys.len()).rev() {
-            let key = self.delivered.keys[index];
+        self.rebuild_projection();
+        // An earlier resize may have reserved a button release while keys remain held.
+        for index in (0..self.projected.keys.len()).rev() {
+            let key = self.projected.keys[index];
             self.short(&key_packet(key, false), false, Effect::Key(key, false));
         }
         self.release_pointer(size);
         Ok(())
     }
 
+    /// Recomputes the byte count and held input after pruning queued actions.
+    fn rebuild_projection(&mut self) {
+        self.bytes = self
+            .entries
+            .iter()
+            .map(|entry| entry.body.bytes().len())
+            .sum();
+        self.projected = self.delivered.clone();
+        for entry in &self.entries {
+            self.projected.apply(entry.effect);
+        }
+    }
+
     /// Clamps a release before writing it into the current framebuffer's coordinate space.
     fn release_pointer(&mut self, size: (u16, u16)) {
-        if let Some((x, y)) = self.delivered.pointer {
+        if let Some((x, y)) = self.projected.pointer {
             let (width, height) = size;
             let (x, y) = (x.min(width - 1), y.min(height - 1));
             self.short(&pointer_packet(x, y, 0), false, Effect::Pointer(x, y, 0));

@@ -554,6 +554,21 @@ fn resize_fences_stale_pointer_packets() {
     assert_eq!(&client.io.output[start..], &[3, 0, 0, 0, 0, 0, 0, 1, 0, 1]);
 }
 
+/// A queued resize release cannot hide a key that still needs releasing on detach.
+#[test]
+fn detach_releases_keys_behind_a_resize_button_release() {
+    let resize = [0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 255, 255, 255, 33];
+    let mut client = open_allowed(peer(&resize)).unwrap();
+    client.key(65, true).unwrap();
+    client.pointer(1, 0, 1).unwrap();
+    client.io.write_budget = Some(0);
+    assert!(matches!(client.receive().unwrap(), Event::Resize));
+    client.detach().unwrap();
+    client.io.write_budget = None;
+    client.flush_output().unwrap();
+    assert!(client.io.output.ends_with(&key_packet(65, false)));
+}
+
 /// A held key release must arm a finite deadline when the target stops taking writes.
 #[test]
 fn blocked_held_release_arms_a_deadline() {
