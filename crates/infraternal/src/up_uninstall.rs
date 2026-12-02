@@ -113,7 +113,7 @@ pub(super) fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Revi
         paths,
         conditional: Vec::new(),
         resuming: state.uninstalling.is_some(),
-        keeping: state.keeping,
+        keeping: state.keeps_data(),
     })
 }
 

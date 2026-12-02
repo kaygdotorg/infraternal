@@ -296,7 +296,7 @@ impl AgentPlugin for Removal {
         // either record its choice first or see the remote reply's lock.
         let (mut journal, state) =
             Journal::open_removal(&self.root, self.owner).map_err(|_| PluginError::Rejected)?;
-        if state.keeping || uninstall::host(&self.root, self.owner, &state).ok() != Some(host) {
+        if state.keeps_data() || uninstall::host(&self.root, self.owner, &state).ok() != Some(host) {
             return Err(PluginError::Rejected);
         }
         if let Err(error) = self.install_unit(&request.host) {
@@ -631,12 +631,12 @@ mod tests {
             .unwrap();
         fixture.assert_reply_holds_record();
         drop(reply);
-        let replay = fixture
+        let second_attempt = fixture
             .handler(true)
             .call_with_reply(UNINSTALL.id, &request)
             .unwrap();
-        assert!(replay.after_write.is_some());
-        drop(replay);
+        assert!(second_attempt.after_write.is_some());
+        drop(second_attempt);
         let (result, ran) = fixture.run(false);
         result.unwrap();
         assert!(ran);

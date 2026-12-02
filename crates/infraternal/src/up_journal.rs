@@ -73,6 +73,16 @@ enum Record {
     },
 }
 
+/// Data handling selected in the in-memory view of a removal record.
+#[derive(Default)]
+enum RemovalData {
+    /// The record does not request data preservation.
+    #[default]
+    Remove,
+    /// The record requests data preservation.
+    Keep,
+}
+
 /// A read-only view of the last complete transaction, used by both preflight and recovery.
 #[derive(Default)]
 pub(super) struct Snapshot {
@@ -88,11 +98,16 @@ pub(super) struct Snapshot {
     pub(super) committed: bool,
     /// Host retained before any local enrollment or service files were removed.
     pub(super) uninstalling: Option<uuid::Uuid>,
-    /// The recorded removal must preserve data.
-    pub(super) keeping: bool,
+    /// The data handling selected by the recorded removal.
+    removal_data: RemovalData,
 }
 
 impl Snapshot {
+    /// Say whether the recorded removal requests data preservation.
+    pub(super) fn keeps_data(&self) -> bool {
+        matches!(self.removal_data, RemovalData::Keep)
+    }
+
     /// Test ownership against the entry itself; symlink targets never grant deletion rights.
     pub(super) fn owns(&self, path: &Path) -> bool {
         !self.committed && self.recorded_inode(path)
@@ -280,7 +295,11 @@ fn snapshot(file: &mut File, root: &Path) -> io::Result<Snapshot> {
                 if state.committed && state.uninstalling.is_none() =>
             {
                 state.uninstalling = Some(host);
-                state.keeping = keep;
+                state.removal_data = if keep {
+                    RemovalData::Keep
+                } else {
+                    RemovalData::Remove
+                };
             }
             _ => return Err(invalid()),
         }
@@ -370,7 +389,7 @@ impl Journal {
         keep: bool,
     ) -> io::Result<()> {
         if let Some(recorded) = state.uninstalling {
-            if recorded != host || state.keeping != keep {
+            if recorded != host || state.keeps_data() != keep {
                 return Err(refused(
                     "A removal is already in progress with a different data retention choice.",
                 ));
