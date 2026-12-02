@@ -4,11 +4,13 @@ use crate::descriptor::{
     CHANNEL_GET, CHANNEL_SET, EDGE_WARNING, LATEST, UPDATE_APPLY, UPDATE_CANCEL, UPDATE_CHECK,
     UPDATE_HISTORY, UPDATE_ROLLBACK, UPDATE_SETTINGS, UPDATE_STATUS,
 };
+use crate::storage::{
+    Authority, CHANNEL_ENABLED_SQL, CHANNEL_SETTINGS_SQL, ReleaseStorage, SAVE_CHANNEL_SQL,
+};
 use crate::update::{Admission, Outcome, Updater};
 use infraternal_plugin_api::{Operation, SocketHost};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::SqlitePool;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -68,15 +70,6 @@ pub(crate) fn mac_request(input: &[u8]) -> Option<LatestInput> {
     matches!(parsed.platform, LatestPlatform::Macos).then_some(parsed)
 }
 
-/// Read both channel settings from one row so a concurrent change cannot split them.
-const CHANNEL_SETTINGS_SQL: &str = "SELECT enabled,COALESCE(json_extract(settings,'$.channel'),'stable') FROM plugin_settings WHERE role='server' AND plugin='release'";
-
-/// Read the switch under the writer lock before replacing the channel.
-const CHANNEL_ENABLED_SQL: &str = "SELECT COALESCE((SELECT enabled FROM plugin_settings WHERE role='server' AND plugin='release'),1)";
-
-/// Change only the channel so updates to other settings are preserved.
-const SAVE_CHANNEL_SQL: &str = "INSERT INTO plugin_settings(role,plugin,enabled,settings) VALUES('server','release',1,json_object('channel',?)) ON CONFLICT(role,plugin) DO UPDATE SET settings=json_set(plugin_settings.settings,'$.channel',?)";
-
 /// Read the release plugin's switch and channel from the server database, with the
 /// plugin's defaults (on, stable) when nothing is saved.
 ///
@@ -85,12 +78,8 @@ const SAVE_CHANNEL_SQL: &str = "INSERT INTO plugin_settings(role,plugin,enabled,
 /// # Errors
 /// A fixed public reason when the database cannot be read or an enabled plugin's
 /// saved channel is neither stable nor edge.
-pub async fn settings(pool: &SqlitePool) -> Result<(bool, String), &'static str> {
-    let saved = sqlx::query_as(CHANNEL_SETTINGS_SQL)
-        .fetch_optional(pool)
-        .await
-        .map_err(|_| "release unavailable")?;
-    checked_settings(saved)
+pub async fn settings(storage: &dyn ReleaseStorage) -> Result<(bool, String), &'static str> {
+    checked_settings(storage.channel_settings().await?)
 }
 
 /// Apply the shared defaults and validate the channel only when release is enabled.
@@ -115,7 +104,7 @@ pub async fn local_channel(
     new_channel: Option<String>,
     confirmed: bool,
 ) -> Result<String, &'static str> {
-    use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+    use infraternal_db::rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
     tokio::task::spawn_blocking(move || {
         let unavailable = |_| "release unavailable";
@@ -160,16 +149,16 @@ pub async fn local_channel(
 
 /// [`settings`] as the reader the updater takes.
 #[must_use]
-pub fn settings_reader(pool: SqlitePool) -> crate::update::Settings {
+pub fn settings_reader(storage: Arc<dyn ReleaseStorage>) -> crate::update::Settings {
     Arc::new(move || {
-        let pool = pool.clone();
-        Box::pin(async move { settings(&pool).await })
+        let storage = storage.clone();
+        Box::pin(async move { settings(storage.as_ref()).await })
     })
 }
 /// One stateless service serves local operator and authenticated socket adapters.
 #[derive(Clone)]
 pub struct ReleaseService {
-    pool: SqlitePool,
+    storage: Arc<dyn ReleaseStorage>,
     lookup: Arc<dyn ReleaseLookup>,
     writer_admission: Arc<Semaphore>,
     /// Applies a staged release and undoes the last update (S4); refuses until S4 is built in.
@@ -238,9 +227,9 @@ impl ReleaseService {
     /// Bind the service to the server database and its release lookup. Apply and rollback
     /// refuse until an applier is added with [`ReleaseService::with_applier`].
     #[must_use]
-    pub fn new(pool: SqlitePool, lookup: Arc<dyn ReleaseLookup>) -> Self {
+    pub fn new(storage: Arc<dyn ReleaseStorage>, lookup: Arc<dyn ReleaseLookup>) -> Self {
         Self {
-            pool,
+            storage,
             lookup,
             writer_admission: Arc::new(Semaphore::new(1)),
             applier: Arc::new(Unavailable),
@@ -265,13 +254,7 @@ impl ReleaseService {
             return Err("invalid input");
         }
         if let Some(host) = host {
-            let owner: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
-            )
-            .bind(host.user_id())
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|_| "release unavailable")?;
+            let owner = self.storage.owner(host.user_id().to_owned()).await?;
             if !owner {
                 return Err("not permitted");
             }
@@ -286,51 +269,11 @@ impl ReleaseService {
                 .acquire()
                 .await
                 .map_err(|_| "release unavailable")?;
-            let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool)
-                .await
-                .map_err(|_| "release unavailable")?;
-            let enabled: bool = sqlx::query_scalar(CHANNEL_ENABLED_SQL)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|_| "release unavailable")?;
-            if !enabled {
-                return Err("release unavailable");
-            }
-            sqlx::query(SAVE_CHANNEL_SQL)
-                .bind(&setting.channel)
-                .bind(&setting.channel)
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| "release unavailable")?;
-            // Writes may trigger authority changes. Recheck owner/freshness after the write, where rollback still protects the setting.
-            if let Some(host) = host {
-                let owner: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
-                )
-                .bind(host.user_id())
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|_| "release unavailable")?;
-                let now: i64 = sqlx::query_scalar("SELECT unixepoch()")
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|_| "release unavailable")?;
-                if !owner
-                    || !infraternal_plugin_api::fresh_session_tx(
-                        &mut tx,
-                        host.token_hash(),
-                        host.user_id(),
-                        now,
-                        infraternal_plugin_api::ADMIN_WINDOW_SECONDS,
-                    )
-                    .await
-                    .map_err(|_| "release unavailable")?
-                {
-                    return Err("not permitted");
-                }
-            }
-            tx.commit().await.map_err(|_| "release unavailable")?;
-            return Ok(json!({"channel":setting.channel}));
+            let channel = self
+                .storage
+                .save_channel(setting.channel, host.map(authority))
+                .await?;
+            return Ok(json!({"channel": channel}));
         }
         if action == UPDATE_CHECK.id {
             return self.update_check(input, host).await;
@@ -362,7 +305,7 @@ impl ReleaseService {
         if action == UPDATE_STATUS.id {
             return self.update_status().await;
         }
-        let (enabled, channel) = settings(&self.pool).await?;
+        let (enabled, channel) = settings(self.storage.as_ref()).await?;
         if !enabled {
             return Err("release unavailable");
         }
@@ -376,7 +319,7 @@ impl ReleaseService {
     /// Resolve the channel inside the same call that checks its metadata.
     async fn latest(&self, input: &[u8]) -> Result<Value, &'static str> {
         let input: LatestInput = serde_json::from_slice(input).map_err(|_| "invalid input")?;
-        let (enabled, channel) = settings(&self.pool).await?;
+        let (enabled, channel) = settings(self.storage.as_ref()).await?;
         if !enabled {
             return Err("release unavailable");
         }
@@ -387,7 +330,7 @@ impl ReleaseService {
             LatestPlatform::General => Err("invalid input"),
             LatestPlatform::Macos => {
                 let result = self.lookup.latest_mac(&channel).await?;
-                if settings(&self.pool).await? != (true, channel) {
+                if settings(self.storage.as_ref()).await? != (true, channel) {
                     return Err("the release channel changed during the check");
                 }
                 Ok(result)
@@ -403,28 +346,7 @@ impl ReleaseService {
     /// they act; the action itself is not a database write, so there is no commit to recheck at.
     async fn require_fresh(&self, host: Option<&dyn SocketHost>) -> Result<(), &'static str> {
         let Some(host) = host else { return Ok(()) };
-        let mut tx = self.pool.begin().await.map_err(|_| "release unavailable")?;
-        let owner: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
-        )
-        .bind(host.user_id())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| "release unavailable")?;
-        let now: i64 = sqlx::query_scalar("SELECT unixepoch()")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|_| "release unavailable")?;
-        let fresh = infraternal_plugin_api::fresh_session_tx(
-            &mut tx,
-            host.token_hash(),
-            host.user_id(),
-            now,
-            infraternal_plugin_api::ADMIN_WINDOW_SECONDS,
-        )
-        .await
-        .map_err(|_| "release unavailable")?;
-        if owner && fresh {
+        if self.storage.fresh(authority(host)).await? {
             Ok(())
         } else {
             Err("not permitted")
@@ -506,8 +428,9 @@ impl ReleaseService {
                 .acquire()
                 .await
                 .map_err(|_| "release unavailable")?;
-            sqlx::query("INSERT INTO plugin_settings(role,plugin,enabled,settings) VALUES('server','release',1,json_object('quiet_minutes',?)) ON CONFLICT(role,plugin) DO UPDATE SET settings=json_set(plugin_settings.settings,'$.quiet_minutes',?)")
-                .bind(minutes).bind(minutes).execute(&self.pool).await.map_err(|_| "release unavailable")?;
+            self.storage
+                .save_quiet(minutes, host.map(authority))
+                .await?;
             crate::update::notify_changed();
         }
         self.update_status().await
@@ -522,7 +445,7 @@ impl ReleaseService {
     /// reason. The channel shown is the saved setting, not the last check's.
     async fn update_status(&self) -> Result<Value, &'static str> {
         let mut state = self.lookup.update_status()?;
-        let off = match settings(&self.pool).await {
+        let off = match settings(self.storage.as_ref()).await {
             Ok((true, channel)) => {
                 state["channel"] = Value::String(channel);
                 None
@@ -531,7 +454,7 @@ impl ReleaseService {
             Err("invalid release channel setting") => Some(NO_CHANNEL),
             Err(reason) => return Err(reason),
         };
-        state["quiet_minutes"] = json!(quiet_minutes(&self.pool).await);
+        state["quiet_minutes"] = json!(quiet_minutes(self.storage.as_ref()).await);
         state["rollback"] =
             serde_json::to_value(self.applier.rollback_plan()).unwrap_or(Value::Null);
         if let Some(reason) = off
@@ -541,6 +464,14 @@ impl ReleaseService {
             state["reason"] = Value::String(reason.to_owned());
         }
         Ok(state)
+    }
+}
+
+/// Snapshot the socket's identity before sending a job to a database thread.
+fn authority(host: &dyn SocketHost) -> Authority {
+    Authority {
+        user: host.user_id().to_owned(),
+        token_hash: host.token_hash().to_owned(),
     }
 }
 
@@ -554,9 +485,8 @@ fn to_json(started: crate::applier::Started) -> Result<Value, &'static str> {
 /// Returns [`DEFAULT_QUIET_MINUTES`] (5 minutes) when no value is saved, the database read
 /// fails, or the saved value is outside `1..=MAX_QUIET_MINUTES`. Both `release.update.status`
 /// and the server's apply loop call this so they always agree.
-pub async fn quiet_minutes(pool: &SqlitePool) -> u32 {
-    let saved: Option<i64> = sqlx::query_scalar("SELECT json_extract(settings,'$.quiet_minutes') FROM plugin_settings WHERE role='server' AND plugin='release'")
-        .fetch_optional(pool).await.ok().flatten().flatten();
+pub async fn quiet_minutes(storage: &dyn ReleaseStorage) -> u32 {
+    let saved = storage.quiet().await;
     saved
         .and_then(|m| u32::try_from(m).ok())
         .filter(|m| (1..=MAX_QUIET_MINUTES).contains(m))

@@ -13,6 +13,9 @@ pub mod retention;
 pub mod service;
 #[cfg(feature = "server")]
 mod socket;
+/// Release preferences and commit-time authority on the server database.
+#[cfg(feature = "server")]
+pub mod storage;
 /// The server's own update check, download and staging (#211 S3).
 #[cfg(feature = "server")]
 pub mod update;

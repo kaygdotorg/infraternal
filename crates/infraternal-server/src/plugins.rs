@@ -1384,6 +1384,8 @@ pub async fn compiled(pool: &sqlx::SqlitePool) -> Result<PluginRuntime, PluginEr
     compiled_with_hosts(
         pool,
         None,
+        #[cfg(feature = "release")]
+        None,
         #[cfg(feature = "remote")]
         crate::remote_runtime::RemoteHosts::default(),
     )
@@ -1412,6 +1414,7 @@ fn control_plane(
 pub(crate) async fn compiled_with_hosts(
     pool: &sqlx::SqlitePool,
     public_origin: Option<&str>,
+    #[cfg(feature = "release")] database: Option<&infraternal_db::Database>,
     #[cfg(feature = "remote")] hosts: crate::remote_runtime::RemoteHosts,
 ) -> Result<PluginRuntime, PluginError> {
     #[cfg(feature = "mesh")]
@@ -1436,7 +1439,7 @@ pub(crate) async fn compiled_with_hosts(
         #[cfg(feature = "mesh")]
         mesh_plugin,
         #[cfg(feature = "release")]
-        Arc::new(crate::release_latest::plugin(pool.clone()).await?),
+        Arc::new(crate::release_latest::plugin(pool.clone(), database).await?),
         #[cfg(feature = "remote")]
         Arc::new(infraternal_plugin_remote::inventory::InventoryPlugin(
             Arc::new(crate::remote_inventory::Source {

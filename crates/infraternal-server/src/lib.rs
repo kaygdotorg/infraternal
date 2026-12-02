@@ -56,6 +56,9 @@ pub mod release_control;
 mod release_http;
 #[cfg(feature = "release")]
 mod release_latest;
+/// Binds release storage to the server database during the D379 port.
+#[cfg(feature = "release")]
+mod release_store;
 mod terminal_queries;
 pub(crate) mod terminal_startup;
 /// When someone last typed or attached, for the update quiet window (#211 S4).

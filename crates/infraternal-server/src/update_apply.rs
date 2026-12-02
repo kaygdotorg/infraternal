@@ -444,6 +444,7 @@ pub fn startup(data: &Path) -> Result<(), &'static str> {
 pub(crate) fn start(
     updater: Arc<Updater>,
     pool: sqlx::SqlitePool,
+    storage: Arc<dyn infraternal_plugin_release::storage::ReleaseStorage>,
     data: PathBuf,
     listen: SocketAddr,
     artifact: &'static str,
@@ -465,7 +466,15 @@ pub(crate) fn start(
                 return;
             }
         }
-        quiet_window(&updater, &pool, &data, artifact, timing.quiet).await;
+        quiet_window(
+            &updater,
+            &pool,
+            storage.as_ref(),
+            &data,
+            artifact,
+            timing.quiet,
+        )
+        .await;
     });
 }
 
@@ -607,11 +616,14 @@ impl Timing {
 /// Resolve the quiet window for one apply decision: the test/staging override when set,
 /// otherwise the owner's saved `quiet_minutes` setting (falling back to [`QUIET`] when
 /// none is saved or the saved value is out of range).
-async fn effective_quiet(pool: &sqlx::SqlitePool, quiet_override: Option<Duration>) -> Duration {
+async fn effective_quiet(
+    storage: &dyn infraternal_plugin_release::storage::ReleaseStorage,
+    quiet_override: Option<Duration>,
+) -> Duration {
     if let Some(quiet) = quiet_override {
         return quiet;
     }
-    let minutes = infraternal_plugin_release::service::quiet_minutes(pool).await;
+    let minutes = infraternal_plugin_release::service::quiet_minutes(storage).await;
     Duration::from_mins(u64::from(minutes))
 }
 
@@ -620,13 +632,14 @@ async fn effective_quiet(pool: &sqlx::SqlitePool, quiet_override: Option<Duratio
 async fn quiet_window(
     updater: &Updater,
     pool: &sqlx::SqlitePool,
+    storage: &dyn infraternal_plugin_release::storage::ReleaseStorage,
     data: &Path,
     artifact: &'static str,
     quiet_override: Option<Duration>,
 ) {
     quiet_window_with(
         data,
-        || effective_quiet(pool, quiet_override),
+        || effective_quiet(storage, quiet_override),
         crate::update_activity::idle_for,
         |window| switch_once(updater, pool, data, artifact, window),
     )

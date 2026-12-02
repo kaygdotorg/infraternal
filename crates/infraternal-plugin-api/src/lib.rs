@@ -389,6 +389,10 @@ pub trait Plugin: Send + Sync {
         registry: SubscriptionRegistry,
     ) -> Operation<'static, ()>;
 }
+/// Shared predicate for a live, unlocked session inside the commit-time admin window.
+#[cfg(feature = "socket-host")]
+pub const FRESH_SESSION_SQL: &str = "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>MAX(?,unixepoch()) AND fresh>MAX(?,unixepoch())-? AND fresh<=MAX(?,unixepoch()))";
+
 /// Check destructive authority at the transaction's commit boundary using SQLite's clock [28].
 /// The host and plugins share this query so freshness cannot diverge by adapter.
 ///
@@ -402,8 +406,15 @@ pub async fn fresh_session_tx(
     now: i64,
     fresh_seconds: i64,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>MAX(?,unixepoch()) AND fresh>MAX(?,unixepoch())-? AND fresh<=MAX(?,unixepoch()))")
-        .bind(token_hash).bind(user).bind(now).bind(now).bind(fresh_seconds).bind(now).fetch_one(&mut **tx).await
+    sqlx::query_scalar(FRESH_SESSION_SQL)
+        .bind(token_hash)
+        .bind(user)
+        .bind(now)
+        .bind(now)
+        .bind(fresh_seconds)
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await
 }
 
 /// A contract type name or inline settings schema, serialized as the existing string.

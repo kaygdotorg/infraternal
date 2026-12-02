@@ -2556,14 +2556,14 @@ name = "infraternal-plugin-release"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "infraternal-db",
  "infraternal-plugin-api",
  "infraternal-protocol",
+ "infraternal-test-support",
  "nix 0.32.0",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2",
- "sqlx",
  "tar",
  "tokio",
  "tracing",
