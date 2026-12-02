@@ -1393,8 +1393,13 @@ mod stale_relay_path_review_tests {
         store.write_private_key(&secret).unwrap();
         let identity = crate::dataplane::Identity {
             public_key: PairSecret::from_private(&secret).unwrap().public(),
-            interface: "inf0".into(),
             port: 51821,
+            compact_access: false,
+            #[cfg(feature = "mesh-dns")]
+            dns_names: false,
+            key_rotation: false,
+            authority_epoch: false,
+            rotation_continuity: false,
         };
         let node = crate::node::Node::with_identity_and_store_for_test(identity, store);
         let bus = NetworkChanges::new();
@@ -1412,11 +1417,18 @@ mod stale_relay_path_review_tests {
         .unwrap();
         let relay_port = relay.local_addr().unwrap().port();
         let host_creds = authority.issue(Purpose::Host(HostId([21; 16])));
+        let host_cert = host_creds.chain[0].as_ref().to_vec();
+        let host_key = host_creds.key.secret_der().to_vec();
+        let host_roots: Vec<Vec<u8>> = host_creds
+            .roots
+            .iter()
+            .map(|root| root.as_ref().to_vec())
+            .collect();
         let credentials: CredentialSource = Arc::new(move || {
             Ok(HostLeaf {
-                certificate: host_creds.certificate.clone(),
-                key: zeroize::Zeroizing::new(host_creds.key.clone()),
-                roots: host_creds.roots.clone(),
+                certificate: host_cert.clone(),
+                key: zeroize::Zeroizing::new(host_key.clone()),
+                roots: host_roots.clone(),
                 websocket: None,
             })
         });
