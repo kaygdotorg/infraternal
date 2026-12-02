@@ -9,7 +9,8 @@ use infraternal_plugin_api::{
     subscription_current,
 };
 use infraternal_plugin_secrets::workspace::{
-    Checkpoint, MAX_WORKSPACE_FRAME, SAVE_ACTION, STATE_TOPIC, SaveRequest, SaveResult, StateEvent,
+    Checkpoint, Envelope, MAX_WORKSPACE_FRAME, SAVE_ACTION, STATE_TOPIC, SaveRequest, SaveResult,
+    StateEvent,
 };
 use infraternal_protocol::{Frame, decode_muxed_frame, encode_muxed_frame_into};
 use serde::Deserialize;
@@ -155,13 +156,13 @@ impl Plugin for WorkspacePlugin {
                                 if !subscription_current(&registry, sub_id, generation) {
                                     continue;
                                 }
-                                if !valid_filter(filter_json) {
-                                    send(&replies, decoded.stream_id | 1, Frame::Event {sub_id, event_json: EVENT_REFUSED}).await
-                                } else {
+                                if valid_filter(filter_json) {
                                     // Register before the first durable read so an intervening write is never lost.
                                     changes.get_or_insert_with(|| store.changes.subscribe(host.user_id()));
                                     subscriptions.push(Subscription {id: sub_id, generation, sent: Delivered::Unsent});
                                     host.authorized(Box::pin(publish(&store, host.as_ref(), &replies, &registry, &mut subscriptions))).await
+                                } else {
+                                    send(&replies, decoded.stream_id | 1, Frame::Event {sub_id, event_json: EVENT_REFUSED}).await
                                 }
                             }
                             _ => Ok(()),
@@ -271,7 +272,7 @@ async fn publish(
     let state = envelope.ok().and_then(|envelope| {
         let head = envelope
             .as_ref()
-            .map(|body| body.checkpoint())
+            .map(Envelope::checkpoint)
             .transpose()
             .ok()?;
         Some((head, StateEvent { envelope }))

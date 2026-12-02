@@ -137,7 +137,7 @@ impl Store {
             return Err(auth::Error::Invalid);
         }
         let db = self.db.clone();
-        let changes = Arc::clone(&self.changes);
+        let notifications = Arc::clone(&self.changes);
         let admission = Arc::clone(&self.admission);
         let now = crate::runtime::unix_seconds().map_err(|_| auth::Error::Denied)?;
         DetachOnDrop::new(Box::pin(async move {
@@ -157,7 +157,7 @@ impl Store {
                 })
                 .await?;
             if changed {
-                changes.publish(&account, None);
+                notifications.publish(&account, None);
             }
             Ok(result)
         }))

@@ -627,13 +627,13 @@ mod tests {
     use crate::unlock::AccountDek;
 
     /// A deliberately non-idempotent append detects duplicate intent application.
-    fn append(layout: &mut Vec<u32>, intent: &u32) -> Result<(), Error> {
+    const APPEND: fn(&mut Vec<u32>, &u32) -> Result<(), Error> = |layout, intent| {
         if *intent == 0 {
             return Err(Error::Edit);
         }
         layout.push(*intent);
         Ok(())
-    }
+    };
 
     /// Recover a lost save reply through another writer's newer receipt.
     #[test]
@@ -643,27 +643,27 @@ mod tests {
         let mut a = Sync::default();
         let mut b = Sync::default();
         a.queue(1).unwrap();
-        let a1 = a.prepare(&key, append).unwrap().unwrap();
+        let a1 = a.prepare(&key, APPEND).unwrap().unwrap();
         let journal = a.journal(&key).unwrap();
         let mut a: Sync<u32> = Sync::restore(&key, &journal, a.checkpoint()).unwrap();
 
         b.queue(2).unwrap();
-        let b1 = b.prepare(&key, append).unwrap().unwrap();
+        let b1 = b.prepare(&key, APPEND).unwrap().unwrap();
         assert_eq!(b1.parent(), a1.parent());
         b.accept::<Vec<u32>>(&key, Some(a1)).unwrap();
-        let b2 = b.prepare(&key, append).unwrap().unwrap();
+        let b2 = b.prepare(&key, APPEND).unwrap().unwrap();
         // A was offline and missed its own save confirmation and the first head.
         a.accept::<Vec<u32>>(&key, Some(b2.clone())).unwrap();
-        assert_eq!(a.offline(&key, append).unwrap(), [1, 2]);
-        assert!(a.prepare(&key, append).unwrap().is_none());
+        assert_eq!(a.offline(&key, APPEND).unwrap(), [1, 2]);
+        assert!(a.prepare(&key, APPEND).unwrap().is_none());
 
         let minimum = a.checkpoint();
         a.queue(3).unwrap();
         let journal = a.journal(&key).unwrap();
         let mut restarted: Sync<u32> = Sync::restore(&key, &journal, minimum).unwrap();
-        assert_eq!(restarted.offline(&key, append).unwrap(), [1, 2, 3]);
+        assert_eq!(restarted.offline(&key, APPEND).unwrap(), [1, 2, 3]);
         assert_eq!(
-            restarted.prepare(&key, append).unwrap().unwrap().parent(),
+            restarted.prepare(&key, APPEND).unwrap().unwrap().parent(),
             Some(b2.checkpoint().unwrap())
         );
     }
@@ -677,8 +677,8 @@ mod tests {
         let mut b = Sync::default();
         a.queue(1).unwrap();
         b.queue(2).unwrap();
-        let b1 = b.prepare(&key, append).unwrap().unwrap();
-        let a1 = a.prepare(&key, append).unwrap().unwrap();
+        let b1 = b.prepare(&key, APPEND).unwrap().unwrap();
+        let a1 = a.prepare(&key, APPEND).unwrap().unwrap();
         a.accept::<Vec<u32>>(&key, Some(a1.clone())).unwrap();
         let old_journal = a.journal(&key).unwrap();
         let mut missing: Sync<u32> = Sync::restore(&key, &old_journal, a.checkpoint()).unwrap();
@@ -691,14 +691,14 @@ mod tests {
 
         b.accept::<Vec<u32>>(&key, Some(b1)).unwrap();
         b.queue(3).unwrap();
-        let b2 = b.prepare(&key, append).unwrap().unwrap();
+        let b2 = b.prepare(&key, APPEND).unwrap().unwrap();
         let mut forked: Sync<u32> = Sync::restore(&key, &old_journal, a.checkpoint()).unwrap();
         assert_eq!(
             forked.accept::<Vec<u32>>(&key, Some(b2)),
             Err(Error::Rollback)
         );
         a.queue(4).unwrap();
-        let a2 = a.prepare(&key, append).unwrap().unwrap();
+        let a2 = a.prepare(&key, APPEND).unwrap().unwrap();
         a.accept::<Vec<u32>>(&key, Some(a2)).unwrap();
         assert_eq!(a.accept::<Vec<u32>>(&key, Some(a1)), Err(Error::Rollback));
         assert!(matches!(
@@ -714,7 +714,7 @@ mod tests {
         let key = WorkspaceKey::new("alice", &dek).unwrap();
         let mut delayed = Sync::default();
         delayed.queue(1).unwrap();
-        let mut head = delayed.prepare(&key, append).unwrap().unwrap();
+        let mut head = delayed.prepare(&key, APPEND).unwrap().unwrap();
         let journal = delayed.journal(&key).unwrap();
         let mut returning: Sync<u32> = Sync::restore(&key, &journal, None).unwrap();
         returning
@@ -724,7 +724,7 @@ mod tests {
             let mut writer = Sync::default();
             writer.accept::<Vec<u32>>(&key, Some(head)).unwrap();
             writer.queue(intent).unwrap();
-            head = writer.prepare(&key, append).unwrap().unwrap();
+            head = writer.prepare(&key, APPEND).unwrap().unwrap();
         }
 
         let mut delayed: Sync<u32> = Sync::restore(&key, &journal, None).unwrap();
@@ -733,22 +733,22 @@ mod tests {
             Err(Error::ReceiptRetired)
         );
         assert!(matches!(
-            delayed.prepare(&key, append),
+            delayed.prepare(&key, APPEND),
             Err(Error::RecoveryRequired)
         ));
-        assert_eq!(delayed.offline(&key, append).unwrap(), [1]);
+        assert_eq!(delayed.offline(&key, APPEND).unwrap(), [1]);
         let recovered = delayed
-            .recover(&key, Some(head.clone()), DEFAULT_RESTORE_VIEW, append)
+            .recover(&key, Some(head.clone()), DEFAULT_RESTORE_VIEW, APPEND)
             .unwrap();
         assert_eq!(recovered.initial_view, (1..=140).collect::<Vec<_>>());
 
         // This returning writer already saw its own receipt, so it can continue.
         returning.accept::<Vec<u32>>(&key, Some(head)).unwrap();
         returning.queue(141).unwrap();
-        let head = returning.prepare(&key, append).unwrap().unwrap();
+        let head = returning.prepare(&key, APPEND).unwrap().unwrap();
         returning.accept::<Vec<u32>>(&key, Some(head)).unwrap();
         assert_eq!(
-            returning.offline(&key, append).unwrap(),
+            returning.offline(&key, APPEND).unwrap(),
             (1..=141).collect::<Vec<_>>()
         );
     }
@@ -760,12 +760,12 @@ mod tests {
         let key = WorkspaceKey::new("alice", &dek).unwrap();
         let mut writer = Sync::default();
         writer.queue(1).unwrap();
-        let backup = writer.prepare(&key, append).unwrap().unwrap();
+        let backup = writer.prepare(&key, APPEND).unwrap().unwrap();
         writer
             .accept::<Vec<u32>>(&key, Some(backup.clone()))
             .unwrap();
         writer.queue(2).unwrap();
-        let second = writer.prepare(&key, append).unwrap().unwrap();
+        let second = writer.prepare(&key, APPEND).unwrap().unwrap();
         writer.accept::<Vec<u32>>(&key, Some(second)).unwrap();
         writer.queue(3).unwrap();
         assert_eq!(
@@ -775,12 +775,12 @@ mod tests {
         let journal = writer.journal(&key).unwrap();
         let mut restored: Sync<u32> = Sync::restore(&key, &journal, writer.checkpoint()).unwrap();
         assert!(matches!(
-            restored.prepare(&key, append),
+            restored.prepare(&key, APPEND),
             Err(Error::RecoveryRequired)
         ));
 
         let mut recovery = restored
-            .recover(&key, Some(backup.clone()), DEFAULT_RESTORE_VIEW, append)
+            .recover(&key, Some(backup.clone()), DEFAULT_RESTORE_VIEW, APPEND)
             .unwrap();
         assert_eq!(recovery.initial_view, [1]);
         let archived: Sync<u32> = Sync::restore(
@@ -789,7 +789,7 @@ mod tests {
             recovery.archived_checkpoint,
         )
         .unwrap();
-        assert_eq!(archived.offline(&key, append).unwrap(), [1, 2, 3]);
+        assert_eq!(archived.offline(&key, APPEND).unwrap(), [1, 2, 3]);
         let checkpoint = recovery.current.checkpoint();
         assert_eq!(archived.pending_edits().copied().collect::<Vec<_>>(), [3]);
         assert!(archived.recovery_edits_complete(checkpoint));
@@ -802,7 +802,7 @@ mod tests {
         );
 
         recovery.current.queue(4).unwrap();
-        let next = recovery.current.prepare(&key, append).unwrap().unwrap();
+        let next = recovery.current.prepare(&key, APPEND).unwrap().unwrap();
         assert_eq!(next.parent(), Some(backup.checkpoint().unwrap()));
     }
 
