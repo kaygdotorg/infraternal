@@ -317,4 +317,3 @@ are recorded as before, not here.
 and output, named by the id with `_` for `.`. It speaks the 2026-07-28
 revision (`server/discover`, per-request `_meta`) and the `initialize`
 revisions up to 2025-11-25. The D314 `sessions` tools will join it.
-

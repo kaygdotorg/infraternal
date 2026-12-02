@@ -215,7 +215,7 @@ mod dispatch_order {
             )),
         };
         let (result, steps) = run(host, Effect::Write, Ok(1)).await;
-        assert_eq!(result, Err("not permitted"));
+        assert_eq!(result, Err(crate::CONFIRM_AGAIN));
         assert_eq!(steps, ["admit"]);
     }
 

@@ -590,42 +590,63 @@ impl Admission for Admitted {
         })
     }
 
+    fn finish_read(&self) -> Operation<'_, Result<(), Refusal>> {
+        Box::pin(async {
+            let result = self.complete_outcome(Ok(())).await;
+            if self.gate.is_local_operator() {
+                return Ok(());
+            }
+            self.note(result)
+        })
+    }
+
     fn finish(&self, outcome: Result<(), &'static str>) -> Operation<'_, ()> {
         Box::pin(async move {
-            self.finished.store(true, Ordering::Release);
-            let refused = *self
-                .refused
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (state, result) = match (outcome, refused) {
-                (Ok(()), _) => ("complete", ""),
-                (Err(_), Some(refusal)) => ("denied", refusal.code()),
-                (Err(reason), None) => ("failed", reason),
-            };
-            let target = self
-                .target
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            self.gate.log(
-                &self.action,
-                self.person.as_deref(),
-                target.as_deref(),
-                (state, result),
-            );
-            let Ok(now) = now() else { return };
-            if self.unrecorded {
-                return;
-            }
-            // The effect has already happened or not; a lost record is reported, not retried.
-            if self.record(state, result, now).await.is_err() {
-                tracing::warn!(
-                    action = self.action.id,
-                    "an action's audit entry could not be completed"
-                );
-            }
-            prune_if_due(&self.gate.pool, now).await;
+            let _ = self.complete_outcome(outcome).await;
         })
+    }
+}
+
+impl Admitted {
+    /// Record the result. Only the successful-read path withholds a reply on failure.
+    async fn complete_outcome(&self, outcome: Result<(), &'static str>) -> Result<(), Refusal> {
+        if self.finished.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let refused = *self
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (state, result) = match (outcome, refused) {
+            (Ok(()), _) => ("complete", ""),
+            (Err(_), Some(refusal)) => ("denied", refusal.code()),
+            (Err(reason), None) => ("failed", reason),
+        };
+        let target = self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.gate.log(
+            &self.action,
+            self.person.as_deref(),
+            target.as_deref(),
+            (state, result),
+        );
+        if self.unrecorded {
+            return Ok(());
+        }
+        let now = now()?;
+        // The effect has already happened or not; a lost record is reported, not retried.
+        if let Err(error) = self.record(state, result, now).await {
+            tracing::warn!(
+                action = self.action.id,
+                "an action's audit entry could not be completed"
+            );
+            return Err(unavailable(error));
+        }
+        prune_if_due(&self.gate.pool, now).await;
+        Ok(())
     }
 }
 

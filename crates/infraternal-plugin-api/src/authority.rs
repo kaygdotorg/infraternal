@@ -384,6 +384,14 @@ pub trait Admission: Send + Sync {
         grant: &'a dyn Grant,
     ) -> Operation<'a, Result<(), Refusal>>;
 
+    /// Record a successful read before releasing its result.
+    fn finish_read(&self) -> Operation<'_, Result<(), Refusal>> {
+        Box::pin(async {
+            self.finish(Ok(())).await;
+            Ok(())
+        })
+    }
+
     /// Complete this call's audit entry with what happened.
     fn finish(&self, outcome: Result<(), &'static str>) -> Operation<'_, ()>;
 }
@@ -415,9 +423,13 @@ where
     {
         result = Err(refusal.into());
     }
-    admission
-        .finish(result.as_ref().map(|_| ()).map_err(AuditReason::reason))
-        .await;
+    if call.action.proof() == Proof::Live && result.is_ok() {
+        admission.finish_read().await?;
+    } else {
+        admission
+            .finish(result.as_ref().map(|_| ()).map_err(AuditReason::reason))
+            .await;
+    }
     result
 }
 
