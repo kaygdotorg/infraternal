@@ -1626,7 +1626,7 @@ impl StreamAcceptor {
         tokio::select! {
             _ = io => {}
             _ = closing.changed() => {}
-            _ = tokio::time::sleep(lease_deadline) => {}
+            () = tokio::time::sleep(lease_deadline) => {}
             _ = revoked.wait_for(|is_revoked| *is_revoked) => {}
         }
         Ok(())
@@ -2290,7 +2290,7 @@ mod browser_relay_tests {
         assert_eq!(acceptor.stats().hosts, 1);
     }
 
-    /// Verify the relay enforces account_id, session_id, target_host_id, and pair_token binding.
+    /// Verify the relay enforces `account_id`, `session_id`, `target_host_id`, and `pair_token` binding.
     #[tokio::test]
     async fn browser_relay_refuses_mismatched_account_session_target_and_pair_token() {
         let acceptor = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
