@@ -31,7 +31,7 @@ Add `flood` for a bounded `yes` command. Add `cargo` with `BATTERY_CARGO_COMMAND
 
 For the reference, run a pinned ttyd binary with a real idle shell, bound to IPv4 loopback. Set `BATTERY_REFERENCE` to that HTTP URL and select `reference`. Use the same browser version, display and idle scene as `idle-one`. The reference only contains one terminal.
 
-For stock Firefox, set `BATTERY_GECKODRIVER` and, if needed, `BATTERY_FIREFOX`. Select `blank,idle-one,idle-three,hidden-three`. Select `hidden-sixty` for the hour-long hidden scene. The Firefox driver uses the existing QA software passkey for fixture enrollment. Its temporary credential remains in memory. This runner measures process and wire counters. It has no Gecko Profiler counters.
+For stock Firefox, set `BATTERY_GECKODRIVER` and, if needed, `BATTERY_FIREFOX`. The default states are `blank,idle-one,idle-three,hidden-three`. Select `hidden-sixty` for the hour-long hidden scene. The active, blur and small unfocused viewport scenes are also available. The Firefox driver uses the existing QA software passkey for fixture enrollment. Its temporary credential remains in memory. This runner measures process and wire counters. It has no Gecko Profiler counters.
 
 ```sh
 xvfb-run -a -s '-screen 0 1600x1000x24' bun real/j1566-firefox.ts > firefox.jsonl
@@ -48,14 +48,14 @@ The macOS run also samples `top` Power and process idle wakeups. Power is a plat
 
 - `hidden-sixty` keeps three live terminals in a real background tab for one hour. Use `BATTERY_TRIALS=1` for a single soak.
 - `frozen-three` freezes a real hidden tab through Chrome DevTools. The run measures the return to a live terminal after it resumes.
-- `discarded-three` requests a discard from Chrome's tab diagnostics. A return only counts if the reloaded document reports `wasDiscarded`.
+- `discarded-three` uses a temporary extension to request a discard through Chrome's Tabs API. Use a Chrome for Testing build that supports loading an unpacked extension. A return only counts if the reloaded document reports `wasDiscarded`.
 - `three-tabs` opens three tabs in the same authenticated profile. Each uses its own page connection.
 
 ## Interpret the fields
 
 - CPU percent uses one core as 100%. Process deltas include matching renderer, GPU and network processes. Process churn can hide CPU spent by a process that exited before the second snapshot.
 - Linux scheduler slices count switch-ins. They include preemption and are a proxy for wakeups. The main thread counter covers the renderer processes in the test browser. A separate worker counter appears when a matching worker thread survives both snapshots.
-- Chromium records browser-wide presentation feedback, renderer timers and animation callbacks with a DevTools trace. The trace adds work, and data loss makes its event counts unavailable. A browser presentation can include browser UI. On a virtual display it is feedback from the virtual compositor.
+- Chromium records browser-wide presentation feedback, renderer timers and animation callbacks with a DevTools trace. The trace adds work. Busy scenes use three short trace windows within the full CPU and wire sample. Trace rates use the time actually traced, and lost windows are excluded. A browser presentation can include browser UI. On a virtual display it is feedback from the virtual compositor.
 - Compare end-of-sample renderer PSS between one and three terminals in the same browser and fixture mode. Divide the PSS difference by two for the incremental memory per terminal. PSS is absent when Linux denies access.
 - Wire bytes include WebSocket framing and exclude TCP, IP and TLS. The loopback TLS front forwards native Ping and Pong. The regular functional relay answers those frames before they reach the browser. The ttyd reference uses DevTools data-frame counts. The fixture also counts all plaintext traffic crossing the TLS front and clusters it into bursts using a 100 ms gap. This measures demand on a link. Only a physical radio trace can count modem or Wi-Fi wakeups.
 - JS heap growth is the difference between two live snapshots. The fixture does not force garbage collection. The first 30 seconds after focus may contain cursor blink, which ends on its own. The ten-minute average includes this short phase.

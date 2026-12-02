@@ -10,14 +10,15 @@ import { setTimeout as wait } from "node:timers/promises";
 import { personName, startRealServer } from "./server";
 import { openWireFront } from "./j1566-wire";
 
-type State = "blank" | "idle-one" | "idle-three" | "hidden-three" | "hidden-sixty";
+const scenes = ["blank", "idle-one", "idle-three", "hidden-three", "hidden-sixty", "idle-phone", "typing", "flood", "cargo", "blur"] as const;
+type State = typeof scenes[number];
 const states = (process.env.BATTERY_STATES ?? "blank,idle-one,idle-three,hidden-three").split(",") as State[];
 const duration = Number(process.env.BATTERY_SECONDS ?? 600) * 1000;
 const trials = Number(process.env.BATTERY_TRIALS ?? 3);
 const ticks = Number(spawnSync("getconf", ["CLK_TCK"], { encoding: "utf8" }).stdout.trim());
 const terminal = '.cl[data-view="console"] .ui-window[data-status="live"]';
 if (process.platform !== "linux" || !(ticks > 0) || !Number.isFinite(duration) || duration <= 0 ||
-    !Number.isInteger(trials) || trials < 1 || states.some((state) => !["blank", "idle-one", "idle-three", "hidden-three", "hidden-sixty"].includes(state))) {
+    !Number.isInteger(trials) || trials < 1 || states.some((state) => !scenes.includes(state))) {
   throw new Error("Invalid Firefox run parameters");
 }
 
@@ -58,7 +59,12 @@ function counters(root: number) {
         } catch { /* Thread disappeared during enumeration. */ }
       }
     } catch { /* Process disappeared during enumeration. */ }
-    return [{ id, type, cpuTime: row.cpuTime, threads }];
+    let pssKiB: number | undefined;
+    try {
+      const match = readFileSync("/proc/" + id + "/smaps_rollup", "utf8").match(/^Pss:\s+(\d+) kB$/m);
+      if (match) pssKiB = Number(match[1]);
+    } catch { /* Linux can withhold proportional memory for a sandboxed process. */ }
+    return [{ id, type, cpuTime: row.cpuTime, threads, pssKiB }];
   });
 }
 
@@ -116,6 +122,13 @@ async function run(state: State, trial: number): Promise<void> {
     });
   const fill = async (css: string, text: string) => call("POST", "/element/" + await element(css) + "/value", { text });
   const click = async (css: string) => call("POST", "/element/" + await element(css) + "/click", {});
+  /** Send a native keyboard chord without altering the product page. */
+  const chord = async (...keys: string[]) => call("POST", "/actions", {
+    actions: [{ type: "key", id: "battery-keyboard", actions: [
+      ...keys.map((value) => ({ type: "keyDown", value })),
+      ...keys.toReversed().map((value) => ({ type: "keyUp", value })),
+    ] }],
+  });
   /** Mark the visible control, then use a trusted driver click for the passkey gesture. */
   const press = async (label: string) => {
     await until(() => js(`
@@ -135,13 +148,13 @@ async function run(state: State, trial: number): Promise<void> {
       "moz:firefoxOptions": { binary: process.env.BATTERY_FIREFOX ?? "/usr/bin/firefox" },
     } } });
     path = "/session/" + session.sessionId;
-    await call("POST", "/window/rect", { width: 1440, height: 900 });
+    await call("POST", "/window/rect", state === "idle-phone" ? { width: 393, height: 852 } : { width: 1440, height: 900 });
     if (state === "blank") {
       await call("POST", "/url", { url: "about:blank" });
     } else {
       server = await startRealServer({ latencyMs: 0, lean: true, address: "127.0.0.2", remoteListen: "127.0.0.1:0" });
       wire = await openWireFront(server.origin, server.backend);
-      await call("POST", "/url", { url: server.origin });
+      await call("POST", "/url", { url: server.origin + (state === "blur" ? "/?card=4" : "") });
       // Use the product's existing QA authenticator. Its credential exists only in this disposable tab.
       const software = readFileSync("../../scripts/real-device-qa-sw-authenticator.js", "utf8").replace("__SW_ORIGIN__", server.origin);
       await js(`
@@ -165,6 +178,20 @@ async function run(state: State, trial: number): Promise<void> {
         }
       }
       await click(terminal + " .terminal-host");
+      if (state === "idle-phone") {
+        await js("document.activeElement.blur()");
+        if (await js("return innerWidth >= 600 || document.activeElement.matches('.terminal-host textarea')")) {
+          throw new Error("Firefox did not reach a small, unfocused viewport");
+        }
+      }
+      if (state === "blur") {
+        await chord("\uE009", "\uE008", "k");
+        await until(() => js(`
+          const node = document.querySelector("#palette");
+          if (!node || !node.getBoundingClientRect().width) return false;
+          return Number.parseFloat(getComputedStyle(node).backdropFilter.match(/blur\\(([\\d.]+)px\\)/)?.[1] || "0") > 0;
+        `));
+      }
     }
     const measuredTab = await call("GET", "/window");
     let coverTab: string | undefined;
@@ -180,12 +207,33 @@ async function run(state: State, trial: number): Promise<void> {
     const before = counters(session.capabilities["moz:processID"]);
     const wireBefore = structuredClone(wire?.totals ?? {});
     const trafficBefore = structuredClone(wire?.traffic);
+    const time = state === "hidden-sixty" && process.env.BATTERY_SECONDS === undefined ? 3_600_000 : duration;
+    /** Drive the active workload while the clock and wire counters run. */
+    const work = async () => {
+      if (state === "typing") {
+        const input = "# battery fixture typing line";
+        const from = performance.now();
+        for (let index = 0; index * 200 < time; index++) {
+          const delay = from + index * 200 - performance.now();
+          if (delay > 0) await wait(delay);
+          await chord(input[index % (input.length + 1)] ?? "\uE007");
+        }
+      }
+      if (state === "flood" || state === "cargo") {
+        const command = state === "flood" ? "timeout " + Math.ceil(time / 1000 + 10) + " yes"
+          : process.env.BATTERY_CARGO_COMMAND;
+        if (!command) throw new Error("The cargo state needs a local build or replay");
+        await fill(terminal + " .terminal-host textarea", command);
+        await chord("\uE007");
+      }
+    };
     const started = performance.now();
-    await wait(state === "hidden-sixty" && process.env.BATTERY_SECONDS === undefined ? 3_600_000 : duration);
+    await Promise.all([wait(time), work()]);
     const elapsed = performance.now() - started;
     const after = counters(session.capabilities["moz:processID"]);
     const wireAfter = structuredClone(wire?.totals ?? {});
     const trafficAfter = structuredClone(wire?.traffic);
+    if (state === "flood" || state === "cargo") await chord("\uE009", "c");
     if (await call("GET", "/window") !== (coverTab ?? measuredTab)) throw new Error("Firefox session changed its active tab");
     console.log(JSON.stringify({ state, trial, elapsed, browser: "Firefox " + session.capabilities.browserVersion,
       visibilityBefore: expected, visibilityAfter: expected, processBefore: before, processAfter: after,

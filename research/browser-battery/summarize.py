@@ -50,7 +50,8 @@ def metrics(row):
             main_trace = True
             for key, value in trace["counts"].get(thread, {}).items():
                 counters[key] += value
-    use_trace = main_trace and trace.get("dataLoss") is False
+    trace_seconds = trace.get("seconds", seconds)
+    use_trace = main_trace and trace.get("dataLoss") is False and trace_seconds > 0
     wire = defaultdict(int)
     for opcode, after in row["wireAfter"].items():
         prior = row["wireBefore"].get(opcode, {})
@@ -67,10 +68,10 @@ def metrics(row):
         "network_pct": 100 * cpu["network"] / seconds if "network" in cpu else None,
         "main_switch_s": main / seconds if main is not None else None,
         "worker_switch_s": worker / seconds if worker is not None else None,
-        "main_tasks_s": (counters["RunTask"] or counters["ThreadControllerImpl::RunTask"]) / seconds if use_trace else None,
-        "timer_s": counters["TimerFire"] / seconds if use_trace else None,
-        "raf_s": counters["FireAnimationFrame"] / seconds if use_trace else None,
-        "present_s": trace["browserEvents"].get("Display::FrameDisplayed", 0) / seconds if use_trace else None,
+        "main_tasks_s": (counters["RunTask"] or counters["ThreadControllerImpl::RunTask"]) / trace_seconds if use_trace else None,
+        "timer_s": counters["TimerFire"] / trace_seconds if use_trace else None,
+        "raf_s": counters["FireAnimationFrame"] / trace_seconds if use_trace else None,
+        "present_s": trace["browserEvents"].get("Display::FrameDisplayed", 0) / trace_seconds if use_trace else None,
         "ws_frames_min": wire["frames"] * 60 / seconds,
         "ws_bytes_min": (wire["payloadBytes"] + wire["framingBytes"]) * 60 / seconds,
         "all_bytes_min": (traffic["bytesToBrowser"] + traffic["bytesFromBrowser"]) * 60 / seconds if traffic else None,
@@ -113,7 +114,8 @@ def main():
                 if row.get("failed"):
                     print(f"Excluded {row['state']} trial {row['trial']} ({row['kind']}).")
                     continue
-                samples[row["browser"]][row["state"]].append(metrics(row))
+                label = row["browser"] + (f" ({row['platform']})" if row.get("platform") else "")
+                samples[label][row["state"]].append(metrics(row))
     show(samples)
 
 

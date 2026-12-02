@@ -5,10 +5,11 @@
  */
 import { chromium, expect, type CDPSession, type Page } from "playwright/test";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import { promisify } from "node:util";
 import { readFileSync, readdirSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
@@ -127,13 +128,42 @@ async function trace(cdp: CDPSession) {
   };
   cdp.on("Tracing.dataCollected", collect);
   await cdp.send("Tracing.start", { categories: "toplevel,devtools.timeline,viz,cc,disabled-by-default-display.framedisplayed", transferMode: "ReportEvents" });
+  const started = performance.now();
   return async () => {
+    const seconds = (performance.now() - started) / 1000;
     const stopped = new Promise<boolean>((done) => cdp.once("Tracing.tracingComplete", (event) => done(event.dataLossOccurred)));
     await cdp.send("Tracing.end");
     const dataLoss = await stopped;
     cdp.off("Tracing.dataCollected", collect);
-    return { threads: Object.fromEntries(threads), counts, browserEvents, dataLoss };
+    return { threads: Object.fromEntries(threads), counts, browserEvents, dataLoss, seconds };
   };
+}
+
+/** Trace several short windows so busy scenes do not overflow the DevTools buffer. */
+async function traceWindows(cdp: CDPSession, duration: number) {
+  const started = performance.now();
+  const length = Math.min(12_000, duration / 5);
+  const aggregate: Awaited<ReturnType<Awaited<ReturnType<typeof trace>>>> =
+    { threads: {}, counts: {}, browserEvents: {}, dataLoss: false, seconds: 0 };
+  for (const fraction of [0, 1 / 3, 2 / 3]) {
+    const delay = started + duration * fraction - performance.now();
+    if (delay > 0) await wait(delay);
+    const finish = await trace(cdp);
+    await wait(length);
+    const row = await finish();
+    if (row.dataLoss) continue;
+    aggregate.seconds += row.seconds;
+    Object.assign(aggregate.threads, row.threads);
+    for (const [thread, values] of Object.entries(row.counts)) {
+      const into = aggregate.counts[thread] ??= {};
+      for (const [name, count] of Object.entries(values)) into[name] = (into[name] ?? 0) + count;
+    }
+    for (const [name, count] of Object.entries(row.browserEvents)) {
+      aggregate.browserEvents[name] = (aggregate.browserEvents[name] ?? 0) + count;
+    }
+  }
+  aggregate.dataLoss = aggregate.seconds === 0;
+  return aggregate;
 }
 
 /** Sample macOS Power and idle wakeups for only this browser's process IDs. */
@@ -167,7 +197,7 @@ async function heap(cdp: CDPSession): Promise<number> {
 }
 
 /** Select real canvas states. Hidden runs use a separate foreground tab. */
-async function prepare(page: Page, cdp: CDPSession, browserCdp: CDPSession, state: string, duration: number): Promise<() => Promise<void>> {
+async function prepare(page: Page, cdp: CDPSession, browserCdp: CDPSession, state: string, duration: number, discardUrl?: string): Promise<() => Promise<void>> {
   if (state === "blank" || state === "reference") return async () => {};
   if (splitStates.has(state)) {
     for (const direction of ["right", "down"]) {
@@ -190,10 +220,20 @@ async function prepare(page: Page, cdp: CDPSession, browserCdp: CDPSession, stat
     await foreground.bringToFront();
     await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("hidden");
     if (state === "discarded-three") {
-      await foreground.goto("chrome://discards");
-      const row = foreground.locator("tr").filter({ hasText: new URL(page.url()).host });
-      await row.getByText(/^\[?Discard\]?$/i).click({ timeout: 12_000 });
-      await expect(row.getByText(/^discarded/i).first()).toBeVisible();
+      if (!discardUrl) throw new Error("Discard control page was unavailable");
+      const url = page.url();
+      await foreground.goto(discardUrl);
+      const discarded = await foreground.evaluate(async (target) => {
+        type Tab = { id?: number; url?: string; active: boolean; discarded: boolean };
+        const tabs = (globalThis as unknown as { chrome: {
+          tabs: { query: (options: {}) => Promise<Tab[]>; discard: (id: number) => Promise<Tab | undefined> };
+        } }).chrome.tabs;
+        const matching = (await tabs.query({})).filter((tab) => tab.url === target && !tab.active);
+        if (matching.length !== 1 || matching[0]?.id === undefined) return false;
+        return (await tabs.discard(matching[0].id))?.discarded === true;
+      }, url);
+      if (!discarded) throw new Error("Chrome did not discard the inactive fixture tab");
+      await foreground.goto("about:blank");
     }
   }
   if (state === "three-tabs") {
@@ -258,14 +298,39 @@ async function stopChrome(child: ChildProcess): Promise<void> {
   } finally { time.abort(); }
 }
 
+/** Create a test-only extension page capable of discarding one tab in this disposable profile. */
+async function discardControl(profile: string) {
+  const directory = join(profile, "discard-control");
+  await mkdir(directory);
+  const { publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const key = publicKey.export({ type: "spki", format: "der" });
+  const hex = createHash("sha256").update(key).digest("hex").slice(0, 32);
+  const id = Array.from(hex, (ch) => String.fromCharCode(97 + Number.parseInt(ch, 16))).join("");
+  await writeFile(join(directory, "manifest.json"), JSON.stringify({
+    manifest_version: 3,
+    name: "Battery fixture tab control",
+    version: "1",
+    key: key.toString("base64"),
+    permissions: ["tabs"],
+  }));
+  await writeFile(join(directory, "discard.html"), "<!doctype html><title>Battery tab control</title>");
+  return { directory, url: "chrome-extension://" + id + "/discard.html" };
+}
+
 /** Launch ordinary Chrome in its own profile. Playwright's default context would emulate focus on all pages. */
-async function openChrome() {
+async function openChrome(needsDiscard: boolean) {
   const profile = await mkdtemp(join(tmpdir(), "battery-browser."));
+  const discard = needsDiscard ? await discardControl(profile).catch(async (error: unknown) => {
+    await rm(profile, { recursive: true, force: true });
+    throw error;
+  }) : undefined;
   const child = spawn(process.env.BATTERY_CHROMIUM ?? chromium.executablePath(), [
     "--user-data-dir=" + profile, "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1",
     "--ignore-certificate-errors", "--disable-background-networking", "--no-first-run",
     "--no-default-browser-check", "--use-mock-keychain", "--window-size=1440,900",
-    ...(process.platform === "linux" ? ["--no-sandbox"] : []), "about:blank",
+    ...(process.platform === "linux" ? ["--no-sandbox"] : []),
+    ...(discard ? ["--disable-extensions-except=" + discard.directory, "--load-extension=" + discard.directory] : []),
+    "about:blank",
   ], { detached: true, stdio: "ignore" });
   /** Close only the launched browser and this sample's profile. */
   async function close(): Promise<void> {
@@ -280,7 +345,7 @@ async function openChrome() {
       catch { /* Chrome writes its loopback port after the first window starts. */ }
       if (port && /^\d+$/.test(port)) {
         const browser = await chromium.connectOverCDP("http://127.0.0.1:" + port, { noDefaults: true });
-        return { browser, close };
+        return { browser, close, discardUrl: discard?.url };
       }
       if (child.exitCode !== null) break;
       await wait(100);
@@ -294,7 +359,7 @@ async function openChrome() {
 
 /** Start a clean browser and local server per sample. Close both even after a failed state check. */
 async function run(state: string, trial: number): Promise<void> {
-  const ownedChrome = await openChrome();
+  const ownedChrome = await openChrome(state === "discarded-three");
   const browser = ownedChrome.browser;
   let server: Awaited<ReturnType<typeof startRealServer>> | undefined;
   let wireFront: Awaited<ReturnType<typeof openWireFront>> | undefined;
@@ -335,7 +400,8 @@ async function run(state: string, trial: number): Promise<void> {
     const version = (await browserCdp.send("Browser.getVersion")).product;
     const gpu = (await browserCdp.send("SystemInfo.getInfo")).gpu.auxAttributes?.glRenderer;
     const duration = state === "hidden-sixty" && process.env.BATTERY_SECONDS === undefined ? 3_600_000 : seconds * 1000;
-    const workload = await prepare(page, cdp, browserCdp, state, duration);
+    const resumeUrl = page.url();
+    const workload = await prepare(page, cdp, browserCdp, state, duration, ownedChrome.discardUrl);
     // Allow the layout and old focus to settle before the sample.
     await wait(2000);
     const discarded = state === "discarded-three";
@@ -346,16 +412,20 @@ async function run(state: string, trial: number): Promise<void> {
     }
     const loadBefore = loadavg();
     const heapBefore = discarded ? undefined : await heap(cdp);
-    const stopTrace = await trace(browserCdp);
+    const shortTrace = ["flood", "cargo", "typing", "hidden-sixty"].includes(state);
+    const stopTrace = shortTrace ? undefined : await trace(browserCdp);
     const processBefore = await processCounters(browserCdp);
     const before = structuredClone(remote ? await remote.stats() : { wire, traffic });
     if (frozen) await cdp.send("Page.setWebLifecycleState", { state: "frozen" });
     const started = performance.now();
-    const [, , power] = await Promise.all([wait(duration), workload(), macPower(processBefore, duration)]);
+    const [, , power, sampled] = await Promise.all([
+      wait(duration), workload(), macPower(processBefore, duration),
+      shortTrace ? traceWindows(browserCdp, duration) : undefined,
+    ]);
     const elapsed = performance.now() - started;
     const after = structuredClone(remote ? await remote.stats() : { wire, traffic });
     const processAfter = await processCounters(browserCdp);
-    const recording = await stopTrace();
+    const recording = sampled ?? await stopTrace!();
     const heapAfter = discarded || frozen ? undefined : await heap(cdp);
     const visibilityAfter = discarded || frozen ? "hidden" : await page.evaluate(() => document.visibilityState);
     const expected = state === "hidden-three" || extended.has(state) ? "hidden" : "visible";
@@ -366,13 +436,19 @@ async function run(state: string, trial: number): Promise<void> {
       const returning = performance.now();
       if (frozen) await cdp.send("Page.setWebLifecycleState", { state: "active" });
       await page.bringToFront();
-      await page.waitForLoadState("domcontentloaded");
-      const wasDiscarded = await page.evaluate(() => Boolean((document as Document & { wasDiscarded?: boolean }).wasDiscarded));
-      if (discarded && !wasDiscarded) throw new Error("The browser did not discard and reload the selected tab");
-      const live = await page.locator(windows).first().waitFor({ timeout: 30_000 }).then(() => true, () => false);
+      let returned = page;
+      let wasDiscarded = false;
+      if (discarded) {
+        await expect.poll(async () => {
+          returned = context.pages().find((candidate) => candidate.url() === resumeUrl && !candidate.isClosed()) ?? page;
+          return returned.evaluate(() => Boolean((document as Document & { wasDiscarded?: boolean }).wasDiscarded)).catch(() => false);
+        }, { timeout: 15_000 }).toBe(true);
+        wasDiscarded = true;
+      }
+      const live = await returned.locator(windows).first().waitFor({ timeout: 30_000 }).then(() => true, () => false);
       recovery = { wasDiscarded, live, liveMs: live ? performance.now() - returning : undefined };
     }
-    console.log(JSON.stringify({ state, trial, elapsed, browser: version, source: process.env.BATTERY_SOURCE_SHA, gpu, loadBefore, loadAfter: loadavg(),
+    console.log(JSON.stringify({ state, trial, elapsed, browser: version, source: process.env.BATTERY_SOURCE_SHA, platform: process.platform, gpu, loadBefore, loadAfter: loadavg(),
       visibilityBefore, visibilityAfter, heapBefore, heapAfter, processBefore, processAfter,
       wireBefore: before.wire, wireAfter: after.wire, trafficBefore: before.traffic, trafficAfter: after.traffic,
       recording, power, recovery }));
