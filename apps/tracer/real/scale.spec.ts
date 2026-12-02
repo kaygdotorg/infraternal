@@ -54,7 +54,9 @@ let close: () => Promise<void>;
 /** Sessions that were told to print: stopped again at the end, because a session outlives the server's own shutdown and `top` would run on for hours. */
 let printing: string[] = [];
 let cookies = "";
+/** The page profile of the first open (`REAL_SCALE_PROFILE_OPEN=1`), running from enrolment until the first window is live. */
 let openProfile: CDPSession | undefined;
+/** Wall-clock start of `openProfile`, for its per-second figures. */
 let openProfileAt = 0;
 
 test.beforeAll(async () => {
@@ -95,6 +97,7 @@ test.afterAll(async () => {
   await close?.();
 });
 
+/** Creates the test account with a virtual passkey and opens the app on its first Console window. */
 async function enrol(p: Page): Promise<void> {
   const cdp = await p.context().newCDPSession(p);
   await cdp.send("WebAuthn.enable");
@@ -207,7 +210,8 @@ const gridsInPage = (p: Page): Promise<string[]> => p.evaluate(() => [...documen
  * 2. in the windows the keyboard walks through, `stty size` prints the grid of that window.
  */
 async function checkSizesAgree(): Promise<void> {
-  await page.waitForTimeout(1500); // a resize sent just after the last attach must have arrived
+  // sleep: a resize sent just after the last attach must reach the server before its record is read.
+  await page.waitForTimeout(1500);
   const told = server.bridges.flatMap((bridge) => [...bridge.lastResize.values()].map((size) => `${size.cols}x${size.rows}`)).sort();
   const drawn = (await gridsInPage(page)).sort();
   console.log(`SCALE ${LABEL} n=${N} sizes ${JSON.stringify({ drawn: drawn.length, told: told.length, distinctDrawn: [...new Set(drawn)] })}`);
@@ -231,6 +235,7 @@ async function checkSizesAgree(): Promise<void> {
       probed.push(`${grid}=>${seen}`);
       expect(seen, "the program sees the grid the window draws").toBe(grid);
       await page.keyboard.press(WALK_BACK);
+      // sleep: the window step animates; the next probe must land in the window it ended on.
       await page.waitForTimeout(260);
     }
   } finally {
