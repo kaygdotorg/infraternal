@@ -38,16 +38,9 @@
 .sh-window-divider { position: absolute; z-index: 2; }
 .sh-window-divider[data-axis="x"] { transform: translateX(-50%); }
 .sh-window-divider[data-axis="y"] { transform: translateY(-50%); }
-.sh-window-drag-guard {
-  position: fixed;
-  inset: 0;
-  z-index: calc(var(--z-overlay, 200) - 1);
-  cursor: grabbing;
-  touch-action: none;
-}
 /* Drag: the live copy, the one preview surface and the lifted source. Nothing re-blurs under the copy: a move is only a
    transform. The surface is out of flow and contained, so its width and height cost no layout beyond itself. */
-.sh-ghost { position: fixed; z-index: var(--z-toast); top: 0; left: 0; margin: var(--sh-space-12) 0 0 var(--sh-space-12); pointer-events: none; will-change: transform; }
+.sh-ghost { position: fixed; z-index: var(--z-toast); top: 0; left: 0; margin: var(--sh-space-12) 0 0 var(--sh-space-12); pointer-events: none; will-change: translate; }
 .sh-ghost.ui-pill { display: inline-flex; align-items: center; height: var(--sh-control); max-inline-size: min(18rem, 50vw); padding-inline: var(--sh-space-12); background: var(--overlay-solid); font: var(--ui-type-button); }
 .sh-root .sh-ghost-window > .ui-window { transform: scale(var(--sh-ghost-scale)); transform-origin: top left; border: 1px solid var(--overlay-line); border-radius: var(--sh-radius-window); background: var(--bg); box-shadow: 0 0.25rem 0.75rem rgb(0 0 0 / 0.28); opacity: 0.92; animation: sh-lift var(--t-pop) var(--ease-out); }
 @keyframes sh-lift { from { transform: scale(1); opacity: 0.4; } }
@@ -58,7 +51,6 @@
 .sh-root .ui-window[data-lifted] { opacity: 0.45; }
 :root[data-shell-dragging] .sh-window-track > .sh-column { transition: translate var(--t-pop) var(--ease-out); }
 @media (prefers-reduced-motion: reduce) { .sh-window-track > .sh-column, .sh-drop { transition: opacity var(--t-press) var(--ease-out) !important; } .sh-root .sh-ghost-window > .ui-window { animation: none; } }
-:root[data-shell-dragging], :root[data-shell-dragging] * { cursor: grabbing !important; -webkit-user-select: none; user-select: none; }
 
 .sh-dock { display: none; }
 /* The floating bar: rounded capsules inset from the edges, over the content. The dock takes no touches; its capsules do. */

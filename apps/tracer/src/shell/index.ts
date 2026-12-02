@@ -46,7 +46,7 @@ const sectionRank = (section: string): number => section === "settings" ? 2 : se
 export interface ShellStripHost {
   window(item: ShellWindow): HTMLElement | undefined;
   compact(): boolean;
-  workspaceAt(clientX: number, clientY: number): { id: string; rect: DOMRect; label: string } | undefined;
+  workspaceRows(): { id: string; rect: DOMRect; label: string }[];
   addToWorkspace(target: WindowTarget, id: string): void;
 }
 
@@ -157,7 +157,7 @@ export function mountShell(options: ShellOptions): Shell {
   root.className = "sh-root";
   const area = document.createElement("div");
   area.className = "sh-main";
-  area.dataset.style = "lines";
+  root.dataset.style = area.dataset.style = "lines";
   const narrow = matchMedia("(max-width: 639px)");
   let sidebarOpen = !narrow.matches;
   let capture: string | undefined;
@@ -525,7 +525,7 @@ export function mountShell(options: ShellOptions): Shell {
       slots.set(item.id, { item, frame, offTitle: strip.bindTitle(pill, item.id) });
     }
     // Deactivate the old terminal before the new one takes the common input tray.
-    area.dataset.style = options.windowEdges?.() ?? "lines";
+    root.dataset.style = area.dataset.style = options.windowEdges?.() ?? "lines";
     const covering = arrangement.maximised;
     for (const [id, slot] of slots) if (id !== arrangement.focus) slot.frame.present(false, !document.hidden && !narrow.matches && (!covering || covering === id));
     const focused = arrangement.focus ? slots.get(arrangement.focus) : undefined;
@@ -547,6 +547,7 @@ export function mountShell(options: ShellOptions): Shell {
     const phone = narrow.matches;
     const covered = !phone && Boolean(layout.active().maximised);
     root.toggleAttribute("data-phone", phone);
+    document.documentElement.toggleAttribute("data-shell-phone", phone);
     root.toggleAttribute("data-phone-sidebar", phone && sidebarOpen);
     root.toggleAttribute("data-sidebar-closed", !phone && !sidebarOpen);
     root.toggleAttribute("data-covered", covered);
@@ -602,16 +603,14 @@ export function mountShell(options: ShellOptions): Shell {
   const strip = options.createStrip({
     window: (item) => slots.get(item.id)?.frame.root,
     compact: () => narrow.matches,
-    workspaceAt(x, y) {
-      if (!options.workspaces) return undefined;
-      for (const row of sidebar.root.querySelectorAll<HTMLElement>('.sh-block-workspaces :is(.bm-leaf[data-id^="workspace:"], .bm-head)')) {
+    workspaceRows() {
+      if (!options.workspaces) return [];
+      return [...sidebar.root.querySelectorAll<HTMLElement>('.sh-block-workspaces :is(.bm-leaf[data-id^="workspace:"], .bm-head)')].map((row) => {
         const rect = row.getBoundingClientRect();
-        if (x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom) continue;
         const id = row.dataset.id?.slice("workspace:".length) ?? "";
         const name = layout.saved().workspaces[id]?.name;
         return { id, rect, label: name ? `Add to ${name}` : "New workspace" };
-      }
-      return undefined;
+      }).filter(({ rect }) => rect.width > 0 && rect.height > 0);
     },
     addToWorkspace: (target, id) => options.workspaces?.put(target, id || undefined),
   });
@@ -807,6 +806,7 @@ export function mountShell(options: ShellOptions): Shell {
       root.remove();
       delete core.stage.dataset.shell;
       delete document.documentElement.dataset.shellType;
+      delete document.documentElement.dataset.shellPhone;
       delete document.documentElement.dataset.focusArrows;
     },
   };

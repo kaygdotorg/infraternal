@@ -204,7 +204,7 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
   /** One tab stop in the whole sidebar: the row of what is on screen. */
   const roving = (at?: HTMLElement): void => {
     const here = at ?? rowOf(active) ?? rows()[0];
-    for (const row of blocks.querySelectorAll<HTMLElement>(`${ROWS}, .bm-subhead[tabindex]`)) row.tabIndex = row === here ? 0 : -1;
+    for (const row of blocks.querySelectorAll<HTMLElement>(`${ROWS}, .bm-subhead[tabindex]`)) { const index = row === here ? 0 : -1; if (row.tabIndex !== index || !row.hasAttribute("tabindex")) row.tabIndex = index; }
   };
   const keys = (row: HTMLElement): void => { roving(row); row.focus({ preventScroll: true }); row.scrollIntoView({ block: "nearest" }); };
 

@@ -4,6 +4,7 @@
  * that glides between the places it could land and says what each does, and the source lifted out of the light. The
  * strip decides where it may land; this file draws it. A move only writes a transform, and nothing runs at rest.
  */
+import { raiseDragShield } from "../../../../packages/ui/src/drag-shield";
 import type { StripRect } from "./layout-geometry";
 
 /** A place under the pointer, in viewport pixels, and the words for it. */
@@ -45,16 +46,13 @@ function copyOf(source: HTMLElement): HTMLElement {
 
 /** Starts drawing a drag from an event that has already passed the press slop. Returns a function that cancels it. */
 export function startWindowDrag(host: WindowDragHost, first: PointerEvent): () => void {
-  const guard = document.createElement("div");
   const zone = document.createElement("div");
   const words = document.createElement("span");
   const ghost = document.createElement("div");
-  guard.className = "sh-window-drag-guard";
   zone.className = "sh-drop";
   words.className = "sh-drop-label";
   zone.append(words);
   zone.setAttribute("role", "status");
-  guard.setAttribute("aria-hidden", "true");
   ghost.className = "sh-ghost";
   ghost.setAttribute("aria-hidden", "true");
   ghost.inert = true;
@@ -67,37 +65,43 @@ export function startWindowDrag(host: WindowDragHost, first: PointerEvent): () =
   } else {
     ghost.classList.add("ui-pill");
     ghost.textContent = host.label;
-    // A thing that moves by itself has the pointer already, so it needs no guard and no name.
-    ghost.hidden = guard.hidden = !host.label;
+    // A thing that moves by itself has the pointer already, so it needs no name.
+    ghost.hidden = !host.label;
   }
-  host.stage.append(guard, zone, ghost);
+  const lower = raiseDragShield("grabbing", host.stage);
+  host.stage.append(zone, ghost);
   document.documentElement.dataset.shellDragging = "";
   const events = new AbortController();
   let point = { x: first.clientX, y: first.clientY };
   let scheduled = 0;
   let over = false;
+  let drawnZone = "";
 
   /** Moves the copy and the preview to the last point, and keeps the strip scrolling while the point is at its edge. */
   function paint(): void {
     scheduled = 0;
-    ghost.style.translate = `${point.x}px ${point.y}px`;
+    // The strip measures before anything is written, so a frame never lays the page out twice.
     const moved = host.nudge(point.x);
     const place = host.aim(point.x, point.y);
     over = Boolean(place);
-    if (place) {
+    ghost.style.translate = `${point.x}px ${point.y}px`;
+    const next = place ? [place.rect.x, place.rect.y, place.rect.width, place.rect.height, place.label].join() : "";
+    if (next === drawnZone) {
+      // The place under the pointer is the same one: nothing to draw.
+    } else if (place) {
       // The surface appears in place; it only glides from one place to the next.
       const appears = zone.dataset.on === undefined;
-      if (appears) zone.style.transition = "none";
+      zone.style.transitionProperty = appears ? "opacity" : "";
       zone.style.translate = `${place.rect.x}px ${place.rect.y}px`;
       zone.style.width = `${place.rect.width}px`;
       zone.style.height = `${place.rect.height}px`;
-      if (appears) { void zone.offsetWidth; zone.style.transition = ""; }
       zone.dataset.on = "";
       if (words.textContent !== place.label) words.textContent = place.label;
     } else {
       delete zone.dataset.on;
       words.textContent = "";
     }
+    drawnZone = next;
     if (moved) scheduled = requestAnimationFrame(paint);
   }
   /** Input can arrive faster than the display: only the latest point is painted. */
@@ -114,7 +118,7 @@ export function startWindowDrag(host: WindowDragHost, first: PointerEvent): () =
     if (scheduled) cancelAnimationFrame(scheduled);
     if (source) delete source.dataset.lifted;
     host.end(drop && over);
-    guard.remove();
+    lower();
     zone.remove();
     ghost.remove();
     delete document.documentElement.dataset.shellDragging;
