@@ -11,8 +11,9 @@
 //! limit, and runs it from a second link to the installed program, or from a copy where a
 //! link cannot cross filesystems. Either outlives the removal of the installed one.
 //!
-//! The order is what makes it safe. Nothing is removed until the reply is written; then the
-//! install journal records the removal, durably. From that record the unit runs the same
+//! The install journal records the removal before the agent replies. Its lock gives the
+//! writer time to send the reply before the unit stops the service. The unit can still
+//! continue from the record after a disconnect or crash. It runs the same
 //! journaled removal as `infraternal uninstall --system`: shells, mesh interface, firewall
 //! rules and unit, files, and the journal last. A reboot, a failure or a stop at any point
 //! leaves the unit and the record, and the next run continues. The unit removes itself only
@@ -233,7 +234,7 @@ impl Removal {
         std::os::unix::fs::symlink(Path::new("/").join(UNIT), &wants)?;
         sync_folder(wanted)?;
 
-        // `--no-block`: the unit waits for the record that follows this reply.
+        // `--no-block`: the unit waits for the journal record below.
         for arguments in [
             &["daemon-reload"][..],
             &["start", "--no-block", UNIT_NAME][..],
@@ -255,20 +256,20 @@ impl Removal {
     }
 }
 
-/// Record in the install journal that this enrollment is being removed.
+/// Sync the removal intent and keep the journal locked until the reply leaves the writer.
 ///
 /// The removal unit may be reading the journal at this moment, so a busy journal is retried
 /// for a bounded time.
-fn record_removal(root: &Path, owner: u32, host: Uuid) -> io::Result<()> {
+fn record_removal(root: &Path, owner: u32, host: Uuid) -> io::Result<Journal> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match Journal::open_removal(root, owner) {
             Ok((mut journal, state)) => {
-                return if state.uninstalling.is_none() {
-                    journal.start_removal(host)
-                } else {
-                    Ok(())
-                };
+                if uninstall::host(root, owner, &state)? != host {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                journal.ensure_removal(host, state.uninstalling)?;
+                return Ok(journal);
             }
             Err(error) if Instant::now() >= deadline => return Err(error),
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
@@ -287,9 +288,8 @@ impl AgentPlugin for Removal {
         Err(PluginError::Rejected)
     }
 
-    /// Accept a removal of exactly this journaled enrollment. The unit is installed and
-    /// started before the reply, so a start that fails is reported instead of "accepted",
-    /// and the removal is recorded only after the reply is written.
+    /// Accept removal of exactly this enrollment once the unit has started and intent is durable.
+    /// The journal lock gives the writer time to send its reply before the unit can stop it.
     fn call_with_reply(&mut self, action: &str, input: &[u8]) -> Result<ActionReply, PluginError> {
         let request = decode_request(input)?;
         if action != UNINSTALL.id {
@@ -324,16 +324,23 @@ impl AgentPlugin for Removal {
                 after_write: None,
             });
         }
-        let (root, owner) = (self.root.clone(), self.owner);
+        let journal = match record_removal(&self.root, self.owner, host) {
+            Ok(journal) => journal,
+            Err(error) => {
+                // A failed sync can leave a complete entry. Keep the boot unit
+                // available to resume it if the journal proves it owns the install.
+                eprintln!("infraternal uninstall: the removal was not recorded: {error}");
+                return Ok(ActionReply {
+                    json: br#"{"state":"failed","cleanup":"not-started"}"#.to_vec(),
+                    after_write: None,
+                });
+            }
+        };
         Ok(ActionReply {
             json: reply(r#"{"state":"accepted","cleanup":"pending","left":["#, &left),
-            after_write: Some(Box::new(move || {
-                // One synced append, once in an installation's life. It stays on this
-                // thread: the agent may be told to stop as soon as the server has the reply.
-                if let Err(error) = record_removal(&root, owner, host) {
-                    eprintln!("infraternal uninstall: the removal was not recorded: {error}");
-                }
-            })),
+            // A failed write drops the same lock. The durable request then
+            // resumes in the helper even if this process has stopped.
+            after_write: Some(Box::new(move || drop(journal))),
         })
     }
 }
@@ -381,9 +388,8 @@ pub(crate) fn run_if_requested() -> Option<ExitCode> {
 /// the reviewed installation, then `cleanup` the unit.
 ///
 /// With nothing left to remove (no journal, or another enrollment's), only the unit is
-/// cleaned up. A removal that is never recorded, because the reply was never written, does
-/// nothing and leaves the unit idle until the server asks again. Every error leaves the unit
-/// and the record in place, and the service manager runs this again.
+/// cleaned up. A request that fails before recording leaves the unit idle until another request.
+/// Errors during removal keep the unit and record in place for the service manager to retry.
 fn finish_removal(
     root: &Path,
     owner: u32,
@@ -547,11 +553,10 @@ mod tests {
         }
     }
 
-    /// #715: the handler accepts only its own enrollment, installs an enabled unit with
-    /// unlimited restarts that runs a second link to the program, and records the removal
-    /// only after the reply.
+    /// The handler syncs the correct removal before accepting it and keeps the journal locked
+    /// until the reply has left its writer (#715).
     #[test]
-    fn the_up_handler_installs_a_persistent_unit_and_records_after_the_reply() {
+    fn the_up_handler_records_before_reply_and_installs_a_persistent_unit() {
         let fixture = Installed::new();
         let mut handler = fixture.handler(true);
         let calls = || fs::read_to_string(fixture.root.join("calls")).unwrap_or_default();
@@ -604,11 +609,39 @@ mod tests {
         );
         let inode = |path: &str| fs::metadata(fixture.root.join(path)).unwrap().ino();
         assert_eq!(inode(PROGRAM), inode("var/lib/infraternal/bin/infraternal"));
-        // Until the reply is written nothing is recorded, and a run changes nothing.
+        assert!(fixture.recorded());
+        assert!(Journal::open_removal(&fixture.root, fixture.owner).is_err());
+        (accepted.after_write.unwrap())();
         let (result, ran) = fixture.run(false);
         result.unwrap();
-        assert!(!ran && fixture.root.join(UNIT).exists());
-        (accepted.after_write.unwrap())();
+        assert!(ran);
+        fixture.assert_gone();
+    }
+
+    /// Dropping a reply at a disconnect releases the lock and leaves the durable request for the unit.
+    #[test]
+    fn a_lost_reply_leaves_the_journaled_removal_for_the_unit() {
+        let fixture = Installed::new();
+        let request = Installed::request(fixture.host, false);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(fixture.root.join(".infraternal-up.journal"))
+            .unwrap()
+            .write_all(br#"{"Uninstalling":{"host":"#)
+            .unwrap();
+        assert!(!fixture.recorded());
+        let reply = fixture
+            .handler(true)
+            .call_with_reply(UNINSTALL.id, &request)
+            .unwrap();
+        assert!(fixture.recorded());
+        drop(reply);
+        let replay = fixture
+            .handler(true)
+            .call_with_reply(UNINSTALL.id, &request)
+            .unwrap();
+        assert!(replay.after_write.is_some());
+        drop(replay);
         let (result, ran) = fixture.run(false);
         result.unwrap();
         assert!(ran);
@@ -663,12 +696,13 @@ mod tests {
     fn keep_removes_the_unit_before_it_records_the_removal() {
         for recorded in [false, true] {
             let fixture = Installed::new();
-            let reply = fixture
-                .handler(true)
-                .call_with_reply(UNINSTALL.id, &Installed::request(fixture.host, false))
-                .unwrap();
             if recorded {
-                (reply.after_write.unwrap())();
+                fixture.accept();
+            } else {
+                fixture
+                    .handler(true)
+                    .install_unit(&fixture.host.simple().to_string())
+                    .unwrap();
             }
             let calls = std::cell::RefCell::new(Vec::new());
             let stopped = uninstall::remove_at(
@@ -777,7 +811,7 @@ mod tests {
         let fixture = Installed::new();
         fixture
             .handler(true)
-            .call_with_reply(UNINSTALL.id, &Installed::request(fixture.host, false))
+            .install_unit(&fixture.host.simple().to_string())
             .unwrap();
         assert!(fixture.root.join(UNIT).exists());
         uninstall::remove_system(

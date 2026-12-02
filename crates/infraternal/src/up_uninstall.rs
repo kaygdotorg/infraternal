@@ -114,7 +114,7 @@ pub(super) fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Revi
 }
 
 /// Read the still-owned enrollment or the host journaled before removal started.
-fn host(root: &Path, owner: u32, state: &Snapshot) -> io::Result<Uuid> {
+pub(super) fn host(root: &Path, owner: u32, state: &Snapshot) -> io::Result<Uuid> {
     if !state.committed {
         return Err(io::ErrorKind::NotFound.into());
     }
@@ -239,9 +239,7 @@ pub(super) fn remove_at(
     if keep {
         infraternal_plugin_api::uninstall_state::check_destination(&data, &backup, owner)?;
     }
-    if state.uninstalling.is_none() {
-        journal.start_removal(expected)?;
-    }
+    journal.ensure_removal(expected, state.uninstalling)?;
     if state.recorded_inode(&root.join(UNIT)) {
         manager(&["stop", SERVICE_NAME])?;
     }

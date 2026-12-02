@@ -353,8 +353,19 @@ impl Journal {
         Ok((journal, state))
     }
 
-    /// Save the host before any deletion can remove its enrollment identity.
-    pub(super) fn start_removal(&mut self, host: uuid::Uuid) -> io::Result<()> {
+    /// Make this host's removal durable before acknowledging it or deleting its identity.
+    /// Sync a complete existing record too, in case the previous write's sync failed.
+    pub(super) fn ensure_removal(
+        &mut self,
+        host: uuid::Uuid,
+        recorded: Option<uuid::Uuid>,
+    ) -> io::Result<()> {
+        if let Some(recorded) = recorded {
+            if recorded != host {
+                return Err(invalid());
+            }
+            return self.file.sync_all();
+        }
         // Drop an incomplete previous append before the next durable record.
         let mut reader = &self.file;
         reader.seek(SeekFrom::Start(0))?;
