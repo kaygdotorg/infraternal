@@ -1999,9 +1999,8 @@ async fn removing_account_ends_linked_console_sign_in() {
         crate::embedded::EmbeddedAgent::from_test_socket(socket),
         crate::remote_runtime::RemoteHosts::from_source(None),
     );
-    let action = TapAction::PeopleRemove {
-        id: member_id.clone(),
-    };
+    let action: TapAction =
+        serde_json::from_value(json!({"kind":"people.remove","id":member_id})).unwrap();
     sqlx::query("UPDATE sessions SET fresh=?,tap_action=? WHERE token_hash=?")
         .bind(NOW)
         .bind(super::action_tap::digest(&action))
