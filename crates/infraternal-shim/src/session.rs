@@ -693,6 +693,7 @@ mod input_ack_order_tests {
         settle_capability_reply(
             &mut pending,
             || Some(old),
+            || true,
             |_| Err(io::ErrorKind::WouldBlock.into()),
         )
         .unwrap();
@@ -700,12 +701,104 @@ mod input_ack_order_tests {
         settle_capability_reply(
             &mut pending,
             || Some(current),
+            || panic!("mode of another group was read"),
             |_| {
                 panic!("stale reply reached new group");
             },
         )
         .unwrap();
         assert_eq!(pending, None);
+    }
+
+    /// Run `script` on a real PTY, answer `queries` capability queries once it
+    /// prints `READY`, type `typed`, and return the output up to `until`.
+    fn answer_queries_on_pty(script: &str, queries: usize, typed: &[u8], until: &[u8]) -> Vec<u8> {
+        let command = ["/bin/sh", "-c", script].map(std::ffi::OsString::from);
+        let mut pty = Pty::spawn_with_command(
+            Uid::effective().as_raw(),
+            80,
+            24,
+            false,
+            &command,
+            crate::pty::disable_shim_thp().unwrap(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let read_until = |master: &fs::File, mark: &[u8]| {
+            let mut output = Vec::new();
+            while !output.windows(mark.len()).any(|part| part == mark) {
+                let mut byte = [0];
+                match (&*master).read(&mut byte) {
+                    Ok(n) if n > 0 => output.push(byte[0]),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "no mark in {output:?}");
+                        // sleep: wait for the real program to reach its next step
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    other => panic!("PTY read {other:?} after {output:?}"),
+                }
+            }
+            output
+        };
+        read_until(&pty.master, b"READY");
+        for _ in 0..queries {
+            scan_program_status(&mut pty, b"\x1b]7501;?\x07", true);
+            assert!(pty.capability_reply.is_some());
+            flush_program_status_reply(&mut pty).unwrap();
+            assert_eq!(pty.capability_reply, None);
+        }
+        (&pty.master).write_all(typed).unwrap();
+        let output = read_until(&pty.master, until);
+        pty.child.kill().unwrap();
+        pty.child.wait().unwrap();
+        output
+    }
+
+    /// Unread replies used to fill the kernel's line buffer, and the typed line
+    /// was then discarded. The line reader must get exactly what was typed.
+    #[test]
+    fn j1692_line_reader_gets_typed_input_intact() {
+        for mode in ["icanon -echo", "icanon echo"] {
+            let output = answer_queries_on_pty(
+                &format!(
+                    "stty {mode}; printf READY; IFS= read -r line; printf '<%s>' \"$line\"; sleep 9"
+                ),
+                128,
+                b"owner-typed-intact\n",
+                b">",
+            );
+            assert!(
+                output.ends_with(b"<owner-typed-intact>"),
+                "{mode}: {output:?}"
+            );
+        }
+    }
+
+    /// Echo without line editing would print the reply on the user's screen.
+    #[test]
+    fn j1692_echoing_reader_sees_no_reply() {
+        let output = answer_queries_on_pty(
+            "stty -icanon echo; printf READY; sleep 9",
+            1,
+            b"typed",
+            b"typed",
+        );
+        assert_eq!(output, b"typed");
+    }
+
+    /// The mode check must not cost a raw program its answer, before its typing.
+    #[test]
+    fn j1692_raw_reader_still_gets_its_reply() {
+        let output = answer_queries_on_pty(
+            "stty raw -echo; printf READY; head -c 85; sleep 9",
+            1,
+            b"typed",
+            b"typed",
+        );
+        assert_eq!(
+            output,
+            [crate::program_status::QUERY_REPLY, b"typed"].concat()
+        );
     }
 
     /// Keep a fresh Ack before a wholly unsent flood frame and retain both exact wire frames.
@@ -1755,27 +1848,33 @@ fn can_write_capability(pty: &Pty, peers: &[Peer], exit: Option<i32>) -> bool {
             .any(|p| p.deferred.is_some() || !p.trailing.is_empty())
 }
 
-/// Call only after human input has had its turn. Recheck the group at each
-/// attempt, including a retry after EAGAIN. A successful short write consumes
-/// the reply: a later foreground job or keystroke must never see its tail.
+/// Call only after human input has had its turn. Recheck the group and the
+/// input mode at each attempt, including a retry after EAGAIN. A successful
+/// short write consumes the reply: a later foreground job or keystroke must
+/// never see its tail. Both checks run only while a reply is pending, so
+/// ordinary typing and output never pay for them.
 fn flush_program_status_reply(pty: &mut Pty) -> io::Result<()> {
     settle_capability_reply(
         &mut pty.capability_reply,
         || nix::unistd::tcgetpgrp(&pty.master).ok(),
+        || reads_raw_input(&pty.master),
         |bytes| (&pty.master).write(bytes),
     )
 }
 
-/// Keep only a blocked attempt for the same foreground process group.
+/// Keep only a blocked attempt for the same foreground process group that
+/// still reads raw input. Any other reply is dropped, never held for later: a
+/// program that asks before it enters raw mode gets no answer.
 fn settle_capability_reply(
     reply: &mut Option<nix::unistd::Pid>,
     foreground: impl FnOnce() -> Option<nix::unistd::Pid>,
+    raw: impl FnOnce() -> bool,
     write: impl FnOnce(&[u8]) -> io::Result<usize>,
 ) -> io::Result<()> {
     let Some(group) = reply.take() else {
         return Ok(());
     };
-    if foreground() != Some(group) {
+    if foreground() != Some(group) || !raw() {
         return Ok(());
     }
     match write(crate::program_status::QUERY_REPLY) {
@@ -2171,6 +2270,28 @@ fn echo_is_hidden(master: &impl AsFd) -> bool {
     use nix::sys::termios::{LocalFlags, tcgetattr};
     tcgetattr(master).is_ok_and(|modes| {
         modes.local_flags & (LocalFlags::ICANON | LocalFlags::ECHO) == LocalFlags::ICANON
+    })
+}
+
+/// Whether the terminal hands each input byte to its program unchanged and
+/// unseen: line editing (canonical mode) and echo are both off. Programs that
+/// query the terminal set this state first; every other reader gets lines.
+///
+/// An automatic reply must not enter a canonical line. It would become part
+/// of the text the user is typing, and unread replies fill the kernel's fixed
+/// line buffer, after which the kernel accepts keystrokes and discards them
+/// (4,095 bytes on Linux, about 1 KiB on macOS). With echo on, the reply would
+/// be printed as text.
+///
+/// One `tcgetattr` ioctl, no allocation. Failure reads as false: a missing
+/// reply is harmless, a lost keystroke is not. A program can change the mode
+/// between this check and the write; the kernel offers no atomic form.
+fn reads_raw_input(master: &impl AsFd) -> bool {
+    use nix::sys::termios::{LocalFlags, tcgetattr};
+    tcgetattr(master).is_ok_and(|modes| {
+        !modes
+            .local_flags
+            .intersects(LocalFlags::ICANON | LocalFlags::ECHO)
     })
 }
 
