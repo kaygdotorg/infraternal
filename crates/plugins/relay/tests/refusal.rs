@@ -16,6 +16,7 @@ use std::{
 use tokio::io::AsyncWriteExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+/// The name on the disposable relay certificate.
 const NAME: &str = "relay.mesh.test";
 
 /// Let the tracing formatter append to a buffer the test can inspect.

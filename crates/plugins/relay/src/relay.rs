@@ -689,6 +689,7 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Read the current host and link table.
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Table> {
         self.table
             .read()
