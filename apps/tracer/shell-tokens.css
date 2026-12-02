@@ -1,0 +1,159 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* App shell sizes from design-foundations.md. Shared controls inherit these tokens from the shell stage. */
+
+/* ---- type per platform (section 4.1, D174) --------------------------------
+   Set on the root, because the product's type roles are computed there. Pointer: 13 px rows, 12 px help, H1 20 px. */
+:root[data-shell-type] {
+  --ui-size-body: 0.875rem;        /* body and prose 14 */
+  --ui-size-label: 0.8125rem;      /* label, second value 13 */
+  --ui-size-button: 0.8125rem;     /* control text 13 */
+  --ui-size-eyebrow: 0.75rem;      /* group heading, caption 12 */
+  --ui-size-title: 1.25rem;        /* H1 20 */
+  --text-body: 0.8125rem;          /* row name 13 */
+  --text-secondary: 0.75rem;       /* secondary, help 12 */
+  --text-caption: 0.75rem;         /* smallest 12 */
+  --text-input: 0.8125rem;
+  --sh-lh-h1: 1.625rem;
+  --sh-lh-row: 1.25rem;
+  --sh-lh-small: 1rem;
+  --sh-size-term: 0.875rem;
+  --sh-edge-run: 2rem;             /* owner, 2026-12-01: the edge fades out over 32 under a window's header */
+}
+@media (pointer: coarse) {
+  /* Phone: body 17, labels 15, captions 13, H1 22. */
+  :root[data-shell-type] {
+    --ui-size-body: 1.0625rem;
+    --ui-size-label: 0.9375rem;
+    --ui-size-button: 1rem;
+    --ui-size-eyebrow: 0.8125rem;
+    --ui-size-title: 1.375rem;
+    --text-body: 1.0625rem;
+    --text-secondary: 0.9375rem;
+    --text-caption: 0.8125rem;
+    --text-input: 1rem;
+    --sh-edge-run: 3rem;             /* owner, 2026-12-01: 48 on a phone */
+    --sh-lh-h1: 1.75rem;
+    --sh-lh-row: 1.5rem;
+    --sh-lh-small: 1.25rem;
+    --sh-size-term: 0.8125rem;
+  }
+}
+
+.terminal-screen[data-shell] {
+  /* Layout widths the code reads (tokens.ts). Sidebar: section 8. Window floors: grill section 3.1 (own). */
+  --sh-sidebar-standard: 16.5rem;  /* 264 */
+  --sh-sidebar-min: 12.5rem;       /* 200 */
+  --sh-sidebar-max: 27.5rem;       /* 440 */
+  --sh-min-terminal: 25rem;        /* own */
+  --sh-min-logs: 22.5rem;          /* own */
+  --sh-min-list: 16.25rem;         /* own */
+  --sh-min-list-narrow: 13.75rem;  /* own */
+  --sh-min-details: 20rem;         /* own */
+  --sh-min-form: 22.5rem;          /* own */
+  --sh-min-window-height: 8.75rem; /* own */
+  --sh-window-gap: 0.75rem;        /* 12, section 10 */
+  --sh-snap-radius: 0.625rem;      /* own */
+  --sh-edge-swipe: 1.75rem;        /* own */
+  --sh-swipe-distance: 3.75rem;    /* own */
+
+  /* The 4 px scale (section 3.1). */
+  --sh-space-2: 0.125rem;
+  --sh-space-4: 0.25rem;
+  --sh-space-6: 0.375rem;
+  --sh-space-8: 0.5rem;
+  --sh-space-12: 0.75rem;
+  --sh-space-16: 1rem;
+  --sh-space-24: 1.5rem;
+
+  /* Named gaps (sections 3.2 and 3.3) and the window header (section 9). */
+  --sh-gap-icon: var(--sh-space-8);
+  --sh-mark-gap: var(--sh-gap-icon);
+  --sh-gap-stack: var(--sh-space-2);
+  --sh-gap-heading: var(--sh-space-8);
+  --sh-group-gap: var(--sh-space-16);
+  --sh-inset: var(--sh-space-16);
+  --sh-head-top: var(--sh-space-12);
+  --sh-head-block: calc(var(--sh-head-top) + var(--sh-control)); /* own: the header's height */
+  --sh-edge-run-side: 1.25rem;     /* own: the same in the sidebar's lists, 20 */
+  --sh-title-gap: var(--sh-space-12);
+  --sh-content-gap: var(--sh-space-12);
+  --sh-sidebar-pad: var(--sh-space-12);
+
+  /* Controls (section 6): pointer 32, visible icon button 28. */
+  --sh-control: 2rem;
+  --sh-icon-button: 1.75rem;
+  --sh-menu-row: 1.75rem;
+  --sh-segment: 1.5rem;
+  --sh-dock-button: 2.75rem;
+
+  /* Rows (section 7) and the sidebar (section 8). */
+  --sh-row-one: 2rem;              /* 32 */
+  --sh-row-two: 2.75rem;           /* 44 */
+  --sh-row-pad: var(--sh-space-12);
+  --sh-tree-indent: 1rem;          /* 16 */
+
+  /* Icons (section 5): 16, drawn with a 1.5 px line on screen (stroke = 1.5 × 24 / size; question 2). */
+  --sh-icon: 1rem;
+  --sh-stroke: 2.25;
+
+  /* The sidebar's three blocks (section 14.5). */
+  --sh-block-workspaces: calc(var(--row) * 6);
+  --sh-block-app-min: 10.5rem;     /* 168 */
+  --sh-block-inbox: 7rem;          /* 112: heading and three rows */
+  --sh-block-inbox-open: 40%;
+
+  /* Phone tab bar (section 14): 11 px labels are the one exception to the 13 px caption; 72 px slots show four and a half. */
+  --sh-tab-height: 3rem;           /* own: icons only, 48 */
+  --sh-bar-inset: 0.75rem;         /* own: the floating bar's distance from the sides, 12 */
+  --sh-bar-bottom: max(0.75rem, calc(env(safe-area-inset-bottom) - 0.5rem)); /* own: it floats over the home indicator's strip */
+  --sh-bar-pad: 0.25rem;           /* own: capsule round its items, 4 */
+  --sh-bar-height: calc(var(--sh-tab-height) + 2 * var(--sh-bar-pad) + 2px); /* own: the capsule, 62 */
+  --sh-search-size: 3.5rem;        /* own: the round Search button, 56; the bar's labels get the room */
+  --sh-bar-tint: 68%;              /* own: how much of the page colour the capsules keep */
+  --sh-bar-blur: 1.25rem;          /* own: 20 */
+  --sh-tab-label: 0.6875rem;       /* 11 */
+  --sh-tab-icon: 1.5rem;           /* 24 */
+  --sh-trail: 1.125rem;            /* own: the sidebar's trailing column, one chevron wide */
+  --sh-meter-space: 1.5rem;        /* own: the frame meter's line, 22 px with a pointer */
+  --sh-meter-space-phone: 1rem;    /* own: its 14 px line on touch */
+
+  /* Type roles, from the sizes above. */
+  --sh-type-h1: 600 var(--ui-size-title)/var(--sh-lh-h1) var(--sh-heading-font, var(--font-ui));
+  --sh-type-brand: italic 600 var(--ui-size-body)/var(--sh-lh-row) var(--font-ui);
+  --sh-type-row: 500 var(--text-body)/var(--sh-lh-row) var(--font-ui);
+  --sh-type-detail: 450 var(--text-secondary)/var(--sh-lh-small) var(--font-ui);
+  --sh-type-group: 600 var(--text-caption)/var(--sh-lh-small) var(--font-ui);
+  --sh-group-tracking: 0.05em;
+  --sh-type-term: var(--fw-body, 500) var(--sh-size-term)/1.5 var(--sh-term-font, var(--font-mono));
+
+  /* Lines, fades and shape (section 10: window radius 18, card 12, control 8). */
+  --sh-line: var(--line);
+  --sh-fade: var(--sh-space-24);
+  --sh-toggle-clear: calc(var(--sh-inset) + var(--sh-icon-button) + var(--sh-space-8)); /* own: the toggle's right edge and a gap */
+  --sh-radius: var(--r-md);
+  --sh-radius-window: var(--r-lg);
+}
+
+@media (pointer: coarse) {
+  .terminal-screen[data-shell] {
+    --sh-control: 2.75rem;         /* 44 */
+    --sh-icon-button: 2.25rem;     /* 36 visible, 44 hit */
+    --sh-menu-row: 2.75rem;
+    --sh-segment: 2.75rem;
+    --sh-row-one: 2.75rem;         /* 44 */
+    --sh-row-two: 3.75rem;         /* 60 */
+    --sh-row-pad: var(--sh-space-16);
+    --sh-icon: 1.25rem;            /* 20 */
+    --sh-stroke: 1.8;
+  }
+}
+
+/* Shared components of the new shell (packages/ui/shell.css). Hit width: section 10. */
+:root {
+  --ui-split-hit: 0.75rem;
+  /* The width of the hairline between two windows in the lines style; the split handle is centred on it. */
+  --sh-hairline: 1px;
+  --ui-split-mark-width: 0.1875rem;
+  --ui-split-mark-length: 4rem;
+}
+@media (pointer: coarse) { :root { --ui-split-hit: 1.5rem; } }

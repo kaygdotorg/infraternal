@@ -166,3 +166,9 @@ Attribution and complete licence texts ship with the production build.
     `/licenses/MIT.txt`).
   - Copyright (c) 2016 keeperofdakeys. Copyright for portions is held by The Rust
     Project Developers as part of The Rust Project.
+
+### Torph
+
+The Tracer title pill uses Torph 0.1.4 under the MIT license. The license
+ships with the Tracer web assets as `licenses/Torph-MIT.txt`.
+[Source](https://github.com/lochie/torph)

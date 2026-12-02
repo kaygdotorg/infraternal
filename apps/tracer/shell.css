@@ -1,0 +1,175 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* App shell chrome. The layout strip and dock own their styles. */
+/* The shell is the whole screen: the single-terminal and canvas chrome of the core screen stand down. */
+.terminal-screen[data-shell] > :is(.panes, .sidebar-toggle, .connection-status, .test-double-badge) { display: none !important; }
+/* There is no top bar. Its middle pill stays in layout, unseen: the shortcuts panel (`?`) grows from that spot. */
+.terminal-screen[data-shell] > .top { visibility: hidden !important; pointer-events: none; }
+/* The core screen's own tree measures itself, so its sidebar is made invisible rather than removed from layout. */
+.terminal-screen[data-shell] > .sidebar { visibility: hidden !important; pointer-events: none; }
+.terminal-screen[data-shell] { --sh-sidebar-bg: color-mix(in oklab, var(--fg) 3.5%, var(--bg)); background: var(--bg); }
+
+/* No fill of its own: the theme's background (solid or gradient) lies behind the windows, as in the current app. */
+.sh-root { position: absolute; inset: 0; display: grid; grid-template-columns: var(--sh-sidebar, var(--sh-sidebar-standard)) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.sh-root[data-sidebar-closed] { grid-template-columns: 0 minmax(0, 1fr); }
+
+/* ---- icon buttons of the shell -------------------------------------------------------------------------------- */
+.sh-icon-button { position: relative; display: grid; flex: none; place-items: center; width: var(--sh-icon-button); height: var(--sh-icon-button); padding: 0; border: 0; border-radius: var(--r-pill); background: none; color: var(--fg-2); cursor: pointer; transition: background-color var(--t-press) var(--ease-out), color var(--t-press) var(--ease-out), transform var(--t-press) var(--ease-out); }
+/* On touch the target is 44 px whatever is drawn (J1524 section 6). */
+@media (pointer: coarse) { .sh-icon-button::after { content: ""; position: absolute; inset: calc((var(--sh-icon-button) - var(--sh-control)) / 2); } }
+.sh-icon-button svg { width: var(--sh-icon); height: var(--sh-icon); fill: none; stroke: currentColor; stroke-width: var(--sh-stroke); stroke-linecap: round; stroke-linejoin: round; }
+.sh-icon-button:active:not(:disabled) { transform: scale(var(--ui-press-scale)); }
+.sh-icon-button:disabled { color: var(--fg-3); opacity: 0.5; cursor: default; }
+@media (hover: hover) and (pointer: fine) { .sh-icon-button:hover:not(:disabled) { background: var(--hover); color: var(--fg); } }
+[data-focus-ring="on"] .sh-icon-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ---- sidebar (J1524 sections 8 and 14.5) ------------------------------------------------------------------------ */
+.sh-sidebar { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: var(--sh-sidebar-pad); padding-top: max(var(--sh-sidebar-pad), env(safe-area-inset-top)); padding-left: max(var(--sh-sidebar-pad), env(safe-area-inset-left)); background: var(--sh-sidebar-bg); }
+.sh-root:not([data-phone])[data-sidebar-closed] .sh-sidebar { visibility: hidden; padding: 0; overflow: hidden; }
+.sh-brand { display: flex; flex: none; align-items: center; gap: var(--sh-space-8); min-height: var(--sh-control); }
+/* One left edge: the wordmark, the headings and icons of the tree, the Inbox and the person. */
+.sh-wordmark { flex: 1; min-width: 0; padding-left: var(--sh-space-8); overflow: hidden; font: var(--sh-type-brand); white-space: nowrap; text-overflow: ellipsis; }
+/* Three blocks that are neighbours, never nested: workspaces, the app's items in the middle, the Inbox. */
+.sh-blocks { display: flex; flex: 1; flex-direction: column; gap: var(--sh-space-12); min-height: 0; padding-block: var(--sh-space-12); }
+.sh-block { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.sh-block:empty, .sh-block[hidden] { display: none; }
+.sh-block-workspaces { flex: none; max-height: var(--sh-block-workspaces); }
+.sh-block-app { display: flex; flex: 1 1 auto; flex-direction: column; min-height: var(--sh-block-app-min); container-type: size; }
+.sh-block-app > .sh-tree { flex: none; margin-block: auto; }
+.sh-block-inbox { flex: none; max-height: var(--sh-block-inbox); }
+.sh-block-inbox:has([data-expanded="true"]) { max-height: var(--sh-block-inbox-open); }
+/* The Inbox card keeps its own shape; its heading reads like the other block's, and its rows start on the same left edge. */
+.sh-block-inbox > .ui-sidebar-card { margin: 0; padding: var(--sh-space-6) 0; }
+.sh-block-inbox .ui-sidebar-card-header { padding-inline: var(--sh-space-8); font: var(--sh-type-group); letter-spacing: var(--sh-group-tracking); text-transform: uppercase; }
+.sh-block-inbox .ui-inbox-row { gap: var(--sh-gap-icon); min-height: var(--row); padding-inline: var(--sh-space-8); font: 450 var(--text-body)/var(--sh-lh-row) var(--font-ui); }
+/* One trailing column in the sidebar (owner, 2026-12-01): the Inbox's count sits on the same centre as its chevrons. */
+.sh-block-inbox :is(.ui-inbox-count, .ui-inbox-chevron), .sh-tree .bm-meta { min-width: var(--sh-trail); text-align: center; }
+.sh-block-inbox :is(.ui-inbox-count, .ui-inbox-chevron) { width: var(--sh-trail); }
+.sh-block-inbox .ui-inbox-count { display: flex; justify-content: center; }
+.sh-block-inbox .ui-inbox-glyph { width: var(--sh-icon); height: var(--sh-icon); stroke-width: var(--sh-stroke); }
+/* The other way to centre (`items=fixed`): the closed list is centred and stays; an opened section grows downwards. */
+.sh-sidebar[data-items="fixed"] .sh-block-app > .sh-tree { margin-block: max(0px, calc(50cqh - var(--sh-section-count) * var(--row) / 2)) auto; }
+/* A short window or a phone: one scroll for everything, and the Inbox is one row with its count. */
+.sh-sidebar[data-one-scroll] .sh-blocks { overflow-y: auto; overscroll-behavior: contain; }
+.sh-sidebar[data-one-scroll] .sh-block { flex: none; min-height: auto; max-height: none; overflow: visible; container-type: normal; }
+.sh-sidebar[data-one-scroll] .sh-block-app > .sh-tree { margin-block: 0; }
+/* In one scroll the Inbox stays above the foot, whatever the scroll. */
+/* Held there as a card of glass over the list, not a solid strip. */
+.sh-sidebar[data-one-scroll] .sh-block-inbox { position: sticky; z-index: calc(var(--z-content) + 1); bottom: 0; margin-top: auto; border-radius: var(--sh-radius); background: color-mix(in oklab, var(--sh-sidebar-bg) 70%, transparent); -webkit-backdrop-filter: blur(var(--sh-bar-blur)); backdrop-filter: blur(var(--sh-bar-blur)); }
+/* The sidebar's lists scroll under the wordmark and above the Inbox and the foot: the shared edge, in the sidebar's colour. */
+.sh-sidebar .sh-blocks { position: relative; }
+.sh-sidebar .ui-edge { --bg: var(--sh-sidebar-bg); }
+.sh-sidebar[data-one-scroll] .ui-inbox-list { display: none; }
+.sh-sidebar[data-one-scroll] .ui-sidebar-card[data-listed] .ui-inbox-list { display: grid; }
+
+.sh-tree .bm-head { color: var(--fg-2); }
+.sh-tree .bm-sec.sh-current > .bm-head { color: var(--fg); }
+.sh-tree :is(.bm-head, .bm-subhead, .bm-leaf) { gap: var(--sh-mark-gap); padding-inline: var(--sh-space-8); font: 500 var(--text-body)/var(--sh-lh-row) var(--font-ui); }
+.sh-tree .bm-leaf { font-weight: 450; }
+.sh-tree .bm-meta { font: var(--sh-type-detail); font-variant-numeric: tabular-nums; }
+.sh-block-workspaces .bm-head { font: var(--sh-type-group); letter-spacing: var(--sh-group-tracking); text-transform: uppercase; }
+.sh-tree .bm-sec.sh-current > .bm-head .bm-line-mark { color: var(--fg); }
+.sh-tree .bm-leaf[aria-current] { background: color-mix(in oklab, var(--fg) 8%, transparent); }
+.sh-tree .bm-leaf[aria-current] .bm-line-mark { color: var(--accent); }
+.sh-tree :is(.bm-head, .bm-leaf):focus-visible { background: var(--hover); }
+.sh-tree .bm-label, .sh-tree .bm-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The person and search, on the same left edge. */
+.sh-sidebar > .ui-sidebar-foot { padding-inline: var(--sh-space-8); padding-bottom: env(safe-area-inset-bottom); box-shadow: none; }
+.sh-sidebar-title { display: none; }
+/* The drag handle: faded and always there, on the sidebar's right edge, level with the items (the owner's sketch). */
+/* The handle floats in the middle of the gap beside the sidebar, never on its border (owner, 2026-12-01): between the
+   rows and the border where the windows are flush, between the border and the first window where they stand apart. */
+.sh-sidebar > .sh-sidebar-edge { position: absolute; z-index: var(--z-chrome); top: 0; bottom: 0; right: calc((var(--sh-sidebar-pad) - var(--ui-split-hit)) / 2); }
+.sh-root:has(.sh-main[data-style="cards"]) .sh-sidebar > .sh-sidebar-edge { right: calc((var(--sh-window-gap) + var(--ui-split-hit)) / -2); }
+.sh-root[data-sidebar-closed] .sh-sidebar-edge { display: none; }
+/* The sidebar's toggle is a pill like the other buttons (owner, 2026-12-01), both when it hides and when it shows. */
+.sh-root :is(.sh-sidebar-close, .sh-sidebar-open) { width: var(--sh-control); height: var(--sh-control); border: 1px solid var(--overlay-line); border-radius: var(--r-pill); }
+.sh-sidebar-open { position: absolute; z-index: var(--z-chrome); display: none; top: max(var(--sh-head-top), env(safe-area-inset-top)); left: max(var(--sh-inset), env(safe-area-inset-left)); }
+.sh-root[data-sidebar-closed] .sh-sidebar-open { display: grid; }
+/* The Inbox's count, on the toggle that opens the sidebar. */
+.sh-badge { position: absolute; top: calc(var(--sh-space-4) * -1); right: calc(var(--sh-space-4) * -1); display: grid; place-items: center; min-width: var(--sh-icon); height: var(--sh-icon); padding-inline: var(--sh-space-4); border-radius: var(--r-pill); background: var(--accent); color: var(--bg); font: 600 var(--text-caption)/1 var(--font-ui); font-variant-numeric: tabular-nums; pointer-events: none; }
+.sh-root[data-sidebar-closed] .sh-column:first-child > .ui-window:first-child > .ui-window-head { padding-left: calc(var(--sh-inset) + var(--sh-icon-button) + var(--sh-space-8)); }
+
+/* Window controls */
+.sh-root .ui-window-actions { gap: 0; padding-inline: var(--sh-space-2); }
+.sh-root .ui-window-action { width: var(--sh-icon-button); height: var(--sh-icon-button); }
+.sh-root :is(.ui-window-action, .ui-window-mark) svg.is-line, .sh-root .ui-window-action svg { width: var(--sh-icon); height: var(--sh-icon); stroke-width: var(--sh-stroke); }
+:root[data-shell-type] .ui-window-menu-item svg { stroke-width: var(--sh-stroke); }
+/* A breadcrumb's parent stays in narrow headers (the product hides only a terminal's user name there). */
+.sh-root .ui-window-user[data-parent] { display: inline; white-space: pre; }
+:root[data-shell-type] :is(h1, h2, h3, .group-label, .ui-ts-title, .ui-kv-group, .ui-sidebar-card-header, .sh-block-workspaces .bm-head) { font-family: var(--sh-heading-font, var(--font-ui)); }
+/* Numbers (numbers.ts marks them) have their own font, with figures of one width. */
+:root[data-shell-type] [data-num], :root[data-shell-type] .perf-hud-fps { font-family: var(--sh-number-font, var(--font-ui)); font-variant-numeric: tabular-nums; }
+.sh-h1 { flex: none; margin: 0; padding: var(--sh-title-gap) var(--sh-inset) 0; overflow: hidden; font: var(--sh-type-h1); letter-spacing: var(--ui-tracking); white-space: nowrap; text-overflow: ellipsis; }
+/* A group heading: caps, on the row text edge, 8 above its card; 16 above it (J1524 sections 3.2 and 9). */
+.sh-root .ui-kv-group { margin: 0; padding: 0 calc(var(--sh-row-pad) + 1px) var(--sh-gap-heading); font: var(--sh-type-group); letter-spacing: var(--sh-group-tracking); }
+.sh-root .ui-grouped-section + .ui-grouped-section { margin-top: 0; }
+@media (pointer: coarse) { .sh-root .ui-row-card { --ui-row-separator-inset: var(--sh-row-pad); } }
+.terminal-screen[data-shell][data-shader-bg] { background: transparent; }
+.terminal-screen[data-shell][data-shader-bg] > .sh-root { z-index: var(--z-content); }
+.terminal-screen[data-shell][data-shader-bg] .sh-sidebar {
+  background: color-mix(in oklab, var(--bg) calc(var(--gradient-window-tint, var(--look-tint, 0.5)) * 100%), transparent);
+  -webkit-backdrop-filter: blur(var(--look-card-blur, 16px));
+  backdrop-filter: blur(var(--look-card-blur, 16px));
+}
+.terminal-screen[data-shell][data-shader-bg] .sh-column > .ui-window {
+  background: color-mix(in oklab, var(--bg) calc(var(--gradient-window-tint, var(--look-tint, 0.5)) * 100%), transparent);
+  -webkit-backdrop-filter: blur(var(--look-blur, 12px));
+  backdrop-filter: blur(var(--look-blur, 12px));
+  color: var(--gradient-window-fg, var(--fg));
+}
+:root[data-look-gradient] .terminal-screen[data-shell][data-shader-bg] .sh-column > .ui-window {
+  --fg: var(--gradient-window-fg);
+  --fg-2: var(--gradient-window-fg2);
+  --accent: var(--gradient-window-accent);
+  --ok: var(--gradient-window-ok);
+}
+
+/* Scroll bars are drawn only while scrolling, in every browser and whatever it reports for hover and pointer: an
+   unconditional version of the shared rule (packages/ui/styles.css), because a Linux browser that says no hover drew a
+   classic grey bar with arrow buttons in the sidebar (owner's check, 2026-12-02). */
+.sh-root *::-webkit-scrollbar, [data-shell] .palette *::-webkit-scrollbar { width: 0.5rem; height: 0.5rem; background: transparent; }
+.sh-root *::-webkit-scrollbar-button, [data-shell] .palette *::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+.sh-root *::-webkit-scrollbar-track, [data-shell] .palette *::-webkit-scrollbar-track, .sh-root *::-webkit-scrollbar-corner { background: transparent; }
+.sh-root *::-webkit-scrollbar-thumb, [data-shell] .palette *::-webkit-scrollbar-thumb { background: transparent; border-radius: var(--r-xs); transition: background-color var(--t-panel) var(--ease-out); }
+.sh-root [data-scrolling]::-webkit-scrollbar-thumb, [data-shell] .palette [data-scrolling]::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--fg-2) 45%, transparent); }
+
+/* Keep fixed controls and the edge above the scroller's own stacking context. */
+.sh-root .ui-window { position: relative; min-inline-size: 0; min-block-size: 0; }
+.sh-root .ui-window[hidden] { display: none; }
+.sh-root .ui-window-head { position: absolute; z-index: calc(var(--z-content) + 2); inset-block-start: 0; inset-inline: 0; padding: var(--sh-head-top) var(--sh-inset) 0; gap: var(--sh-space-8); }
+.sh-root .ui-window-body { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.sh-root :is(.sh-content, .sh-live-body) { box-sizing: border-box; flex: 1; min-height: 0; min-width: 0; isolation: isolate; }
+.sh-root .sh-live-body { display: flex; flex-direction: column; padding-block-start: var(--sh-head-block); overflow: hidden; }
+.sh-root .sh-live-body .terminal-host { flex: 1; min-block-size: 0; }
+.sh-root .sh-content { padding: var(--sh-head-block) var(--sh-inset) var(--sh-inset); overflow: hidden auto; overscroll-behavior-y: contain; }
+.sh-root .sh-content > .sh-h1 { padding-inline: 0; margin: 0 0 var(--sh-content-gap); }
+.sh-root .sh-header-edge::after { content: none; }
+.sh-root .sh-header-edge { z-index: calc(var(--z-content) + 1); }
+.sh-root .ui-window-user[data-parent] { display: inline; }
+.sh-root .ui-window-user[data-parent], .sh-root .ui-window-title { min-width: 0; }
+.sh-root .ui-window-host { overflow: hidden; text-overflow: ellipsis; }
+.sh-root .sh-block { scrollbar-width: thin; }
+.sh-root .sh-block-inbox:empty { display: none; }
+
+:root[data-shell-type] .ui-window-menu-item { height: auto; min-height: var(--sh-menu-row, 1.75rem); white-space: normal; padding-block: 0.25rem; }
+:root[data-shell-type] .ui-window-menu-item > span { min-width: 0; overflow-wrap: anywhere; }
+:root[data-shell-type] .ui-window-menu { min-width: 0; overflow-y: auto; }
+@media (pointer: coarse) { :root[data-shell-type] .ui-window-menu-item { min-height: 2.75rem; } }
+
+.sh-root[data-phone] { grid-template-columns: minmax(0, 1fr); overflow: hidden; }
+.sh-root[data-phone] .sh-main { grid-row: 1; grid-column: 1; }
+.sh-root[data-phone] .ui-window-head { display: none; }
+.sh-root[data-phone] .sh-live-body { padding-block: env(safe-area-inset-top) var(--sh-dock-height, 6rem); }
+.sh-root[data-phone] .sh-content { padding-block: max(var(--sh-space-16), env(safe-area-inset-top)) var(--sh-dock-height, 6rem); }
+.sh-root[data-phone] .sh-sidebar { position: absolute; z-index: var(--z-sidebar); inset: 0; transform: none; transition: transform var(--t-panel) var(--ease-drawer); }
+.sh-root[data-phone][data-sidebar-closed] .sh-sidebar { transform: translateX(-100%); }
+.sh-root[data-phone] .sh-sidebar-edge { display: none; }
+.sh-root[data-phone] .sh-sidebar-open { display: none; }
+@media (prefers-reduced-motion: reduce) { .sh-root[data-phone] .sh-sidebar { transition: none; } }
+
+.sh-main { position: relative; min-inline-size: 0; min-block-size: 0; }
+.sh-root[data-phone] .sh-sidebar { visibility: visible; }
+.sh-root[data-phone][data-sidebar-closed] .sh-sidebar { pointer-events: none; }
+.sh-root[data-phone] .sh-h1 { white-space: normal; overflow-wrap: anywhere; }
+.sh-root[data-phone] :is(.sh-content, .sh-live-body) { overscroll-behavior-x: none; }
+.sh-root .ui-window-mark > svg.is-line { fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }

@@ -45,6 +45,10 @@ export interface GroupedListOptions {
   onSelect(id: string, source: "pointer" | "keyboard"): void;
   /** Return or double click on a row. */
   onOpen?(id: string): void;
+  /** Opens on one pointer click and ignores the second click of a double-click. */
+  activateOnClick?: boolean;
+  /** Consumes a search key. Return false to keep the normal list action. */
+  onType?(key: string): boolean | void;
   /** Left or Right arrow: the owner moves the keys to the parent or child window. */
   onExit?(direction: "left" | "right"): void;
   /** The row's menu and swipe actions. */
@@ -144,17 +148,26 @@ export function createGroupedList(options: GroupedListOptions): GroupedList {
     if (event.detail === 0) return;
     leafOf(row).focus({ preventScroll: true });
     choose(row.dataset.id, "pointer");
+    if (options.activateOnClick && event.detail === 1) options.onOpen?.(row.dataset.id);
   }, { signal });
   root.addEventListener("dblclick", (event) => {
     const row = (event.target as Element).closest<HTMLElement>(".ui-grouped-row");
-    if (row?.dataset.id) options.onOpen?.(row.dataset.id);
+    if (!options.activateOnClick && row?.dataset.id && (event.target as Element).closest(".ui-grouped-leaf")) options.onOpen?.(row.dataset.id);
   }, { signal });
   root.addEventListener("keydown", (event) => {
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
     const row = (event.target as Element).closest<HTMLElement>(".ui-grouped-row");
     if (!row?.dataset.id) return;
     const list = rows().filter((item) => item.getClientRects().length > 0);
     const index = list.indexOf(row);
+    if (options.onType && !event.isComposing
+      && (event.key.length === 1 || event.key === "Backspace" || event.key === "Escape")
+      && options.onType(event.key) !== false) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (event.shiftKey) return;
     const step = event.key === "ArrowDown" ? index + 1 : event.key === "ArrowUp" ? index - 1
       : event.key === "Home" ? 0 : event.key === "End" ? list.length - 1 : undefined;
     if (step !== undefined) {

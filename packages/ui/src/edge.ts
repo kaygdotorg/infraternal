@@ -29,6 +29,12 @@ export interface EdgeOptions {
    * blurred slab stands behind the title.
    */
   inset?(): number;
+  /**
+   * Takes the pointer over the whole of the edge and what lies between it and the side (owner, 2026-12-02: no click,
+   * hover or focus may reach content under the blur). Wheel and touch drags on it scroll the scroller, so the edge never
+   * traps a scroll. Only while content is beyond that side.
+   */
+  shield?: boolean;
 }
 
 /** A laid edge. `update` places it again after the layout around it changed. */
@@ -93,6 +99,7 @@ export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
     const beyond = options.side === "top" ? scroller.scrollTop > 0.5 : scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 0.5;
     const on = beyond && size > 0 && scroller.clientHeight > 0;
     root.toggleAttribute("data-on", on);
+    if (shield) shield.hidden = !on;
     // The scroller's own fade (data-edge-keep in the style sheet) only applies while content is beyond this side.
     scroller.toggleAttribute(options.side === "top" ? "data-edge-top-on" : "data-edge-bottom-on", on);
   };
@@ -102,11 +109,42 @@ export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
     const inset = Math.max(0, options.inset?.() ?? 0);
     const top = options.side === "top" ? scroller.offsetTop + inset : scroller.offsetTop + scroller.offsetHeight - size - inset;
     root.style.cssText = `top:${top}px;left:${scroller.offsetLeft}px;width:${scroller.offsetWidth}px;height:${size}px;--ui-edge-run:${run}px`;
+    if (shield) {
+      const shieldTop = options.side === "top" ? scroller.offsetTop : top;
+      shield.style.cssText = `top:${shieldTop}px;left:${scroller.offsetLeft}px;width:${scroller.offsetWidth}px;height:${size + inset}px`;
+    }
     // The fade that stands in for the blur is the scroller's own mask, so it needs the same two lengths.
     scroller.style.setProperty(`--ui-edge-${options.side}`, `${size + inset}px`);
     scroller.style.setProperty(`--ui-edge-${options.side}-run`, `${run}px`);
     show();
   };
+  // The shield: a sibling over the band that takes the pointer and hands scrolling on to the scroller.
+  const shield = options.shield ? document.createElement("div") : undefined;
+  let glide = 0;
+  if (shield) {
+    shield.className = "ui-edge-shield";
+    shield.setAttribute("aria-hidden", "true");
+    root.after(shield);
+    shield.addEventListener("wheel", (event) => { scroller.scrollBy({ left: event.deltaX, top: event.deltaY }); event.preventDefault(); }, { passive: false });
+    let touch: { y: number; t: number; v: number } | undefined;
+    shield.addEventListener("touchstart", (event) => { cancelAnimationFrame(glide); const t = event.touches[0]!; touch = { y: t.clientY, t: event.timeStamp, v: 0 }; }, { passive: true });
+    shield.addEventListener("touchmove", (event) => {
+      if (!touch) return;
+      const t = event.touches[0]!, dy = touch.y - t.clientY;
+      scroller.scrollTop += dy;
+      touch.v = dy / Math.max(1, event.timeStamp - touch.t);
+      touch = { y: t.clientY, t: event.timeStamp, v: touch.v };
+      event.preventDefault();
+    }, { passive: false });
+    shield.addEventListener("touchcancel", () => { touch = undefined; }, { passive: true });
+    shield.addEventListener("touchend", () => {
+      // A flick carries on and slows down, as a native scroll does.
+      let v = touch?.v ?? 0; touch = undefined;
+      let last = performance.now();
+      const step = (now: number): void => { scroller.scrollTop += v * (now - last); v *= 0.95; last = now; if (Math.abs(v) > 0.02) glide = requestAnimationFrame(step); };
+      if (Math.abs(v) > 0.05) glide = requestAnimationFrame(step);
+    }, { passive: true });
+  }
   const onScroll = (): void => { show(); sample(document.documentElement); };
   scroller.addEventListener("scroll", onScroll, { passive: true });
   const sizes = new ResizeObserver(update);
@@ -119,10 +157,12 @@ export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
     root,
     update,
     dispose() {
+      cancelAnimationFrame(glide);
       scroller.removeEventListener("scroll", onScroll);
       sizes.disconnect();
       children.disconnect();
       root.remove();
+      shield?.remove();
     },
   };
 }

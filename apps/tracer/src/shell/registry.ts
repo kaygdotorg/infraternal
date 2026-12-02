@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** The contract between the shell frame and each section's live views. */
 
+import type { CapsuleAction } from "../../../../packages/ui/src/toolbar-capsule";
+import type { WindowStatus } from "../../../../packages/ui/src/window-card";
+
 /** Identifies which part of the app owns a window. */
 export type SectionId = string;
 
@@ -26,9 +29,13 @@ export interface ViewContext {
   readonly target: WindowTarget;
   readonly body: HTMLElement;
   readonly stage: HTMLElement;
+  readonly pill: HTMLButtonElement;
   readonly signal: AbortSignal;
   setTitle(title: string, parent?: string): void;
   setHeading(heading?: string): void;
+  setIcon(icon: string): void;
+  setStatus(status: WindowStatus): void;
+  setActions(actions: readonly CapsuleAction[]): void;
   focus(): void;
   close(): void;
   replaceTarget(target: WindowTarget): void;
@@ -40,6 +47,7 @@ export interface ViewContext {
 /** A live view receives presentation changes and releases its own resources when removed. */
 export interface MountedView {
   setActive?(active: boolean): void;
+  setCapture?(active: boolean): void;
   setVisible?(visible: boolean): void;
   focus?(): void;
   dispose(): void;
@@ -53,6 +61,8 @@ export interface WindowDefinition {
   readonly icon: string;
   readonly route?: WindowRoute;
   readonly persist?: boolean;
+  /** A terminal or remote desktop fills the body and owns its own scroll surface. */
+  readonly interactive?: boolean;
   /** Supplies a navigation entry for a supported live target. */
   readonly navigation?: () => string | undefined;
   mount(context: ViewContext): MountedView | Promise<MountedView>;
