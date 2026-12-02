@@ -2023,6 +2023,56 @@ mod shim_environment_tests {
             PathBuf::from("no-such-launcher-j146")
         );
     }
+
+    /// Metadata requests to an older shim that does not advertise `PROGRAM_STATUS`
+    /// or `SESSION_LABEL` must fail with `Unsupported` without sending `Attach(0)`.
+    #[tokio::test]
+    async fn j1710_metadata_roles_refuse_old_shim_without_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let path = std::env::temp_dir().join(format!("j1710-m10-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let id = [0x33; 16];
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let hello = Frame::Hello {
+                    version: 1,
+                    caps: 0,
+                    session: id,
+                    pid: std::process::id(),
+                    cols: 80,
+                    rows: 24,
+                    created: 0,
+                    head: 0,
+                    start: 0,
+                }
+                .encode()
+                .unwrap();
+                stream.write_all(&hello).await.unwrap();
+                let mut byte = [0u8; 1];
+                let read = stream.read(&mut byte).await.unwrap();
+                assert_eq!(
+                    read, 0,
+                    "client sent a fallback frame to an old shim without metadata caps"
+                );
+            }
+        });
+
+        let status_err = program_status(path.clone(), id).await.unwrap_err();
+        assert_eq!(status_err.kind(), io::ErrorKind::Unsupported);
+
+        let label_err = match watch_session_label(path.clone(), id).await {
+            Ok(_) => panic!("old shim accepted SESSION_LABEL"),
+            Err(err) => err,
+        };
+        assert_eq!(label_err.kind(), io::ErrorKind::Unsupported);
+
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 /// Linux session-launch, cleanup and readiness unit tests.

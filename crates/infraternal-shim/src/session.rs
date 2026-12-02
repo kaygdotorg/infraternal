@@ -803,6 +803,210 @@ mod input_ack_order_tests {
         );
     }
 
+    /// Metadata roles are exclusive on attach, refuse data or cross-role frames,
+    /// and hold exit retirement while a final reply is still queued.
+    #[test]
+    fn j1710_metadata_roles_are_exclusive_and_refuse_data_frames() {
+        for combined in [
+            PROGRAM_STATUS | SESSION_LABEL,
+            PROGRAM_STATUS | SEQUENCED_INPUT,
+            PROGRAM_STATUS | MULTI_WRITER,
+            PROGRAM_STATUS | SESSION_OWNER,
+            PROGRAM_STATUS | SHELL_CLEANUP,
+            SESSION_LABEL | SEQUENCED_INPUT,
+            SESSION_LABEL | ECHO_STATE,
+            SESSION_LABEL | SESSION_OWNER,
+            SESSION_LABEL | SHELL_CLEANUP,
+        ] {
+            let (mut p, _client) = peer();
+            p.attached = false;
+            p.caps = 0;
+            assert_eq!(
+                p.attach(combined).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "combined caps {combined:#x} must be refused"
+            );
+        }
+
+        let command = ["/bin/true"].map(std::ffi::OsString::from);
+        let mut pty = Pty::spawn_with_command(
+            Uid::effective().as_raw(),
+            80,
+            24,
+            false,
+            &command,
+            crate::pty::disable_shim_thp().unwrap(),
+        )
+        .unwrap();
+        let mut terminal = Terminal::new(80, 24).unwrap();
+        let ring = Ring::new(4096);
+        let mut config = Config::new([0; 16], Uid::effective().as_raw());
+        let mut input = VecDeque::new();
+        let mut cursors = Inputs::default();
+
+        for (role, forbidden) in [
+            (
+                PROGRAM_STATUS,
+                vec![
+                    Frame::Input(b"a".to_vec()),
+                    Frame::ReadFrom(0),
+                    Frame::SessionLabelRequest,
+                    Frame::Resize(80, 24),
+                ],
+            ),
+            (
+                SESSION_LABEL,
+                vec![
+                    Frame::Input(b"a".to_vec()),
+                    Frame::ReadFrom(0),
+                    Frame::ProgramStatusRequest,
+                    Frame::Resize(80, 24),
+                ],
+            ),
+        ] {
+            let (mut p, _client) = peer();
+            p.attached = false;
+            p.caps = 0;
+            p.cursor = None;
+            p.attach(role).unwrap();
+            assert_eq!(p.writer, None);
+            assert!(!p.blocks_exit());
+            p.pending.push(1);
+            assert!(p.blocks_exit());
+            p.pending.clear();
+
+            for frame in forbidden {
+                let err = handle(
+                    frame,
+                    &mut p,
+                    &mut pty,
+                    &mut terminal,
+                    &ring,
+                    &mut config,
+                    &mut input,
+                    &mut cursors,
+                    false,
+                    false,
+                )
+                .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+        let _ = pty.child.wait();
+    }
+
+    /// Solo shim exit and PTY drain clear transient working status while
+    /// keeping sticky done status on a subsequent `ProgramStatusRequest`.
+    #[test]
+    fn j1710_solo_shim_exit_drain_clears_transient_status() {
+        let state = crate::fixture_state::fixture_state();
+
+        let id = [0x42; 16];
+        let mut config = Config::new(id, Uid::effective().as_raw());
+        config.state = Some(state.clone());
+        config.command = [
+            "/bin/sh",
+            "-c",
+            "printf '\\033]7501;state=working:id=w\\007\\033]7501;state=done:id=d\\007'",
+        ]
+        .map(std::ffi::OsString::from)
+        .into();
+
+        let sock = state
+            .join("sessions")
+            .join(format!("{}.sock", "42".repeat(16)));
+        let shim = std::thread::spawn(move || run_with_retention(config, Duration::from_secs(5)));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock.exists() {
+            assert!(Instant::now() < deadline, "shim socket did not appear");
+            // sleep: wait for the shim thread to bind its rendezvous socket
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let read_one = |stream: &mut UnixStream, decoder: &mut Decoder| -> Frame {
+            let mut buf = [0u8; 4096];
+            loop {
+                if let Some(frame) = decoder.next_frame().unwrap() {
+                    return frame;
+                }
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "unexpected EOF waiting for shim frame");
+                decoder.push(&buf[..n]).unwrap();
+            }
+        };
+
+        // Hold ownership so the shim stays alive after child exit until we query status.
+        let mut owner = UnixStream::connect(&sock).unwrap();
+        owner
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut owner_dec = Decoder::default();
+        assert!(matches!(
+            read_one(&mut owner, &mut owner_dec),
+            Frame::Hello { .. }
+        ));
+        owner
+            .write_all(&Frame::Attach(SESSION_OWNER).encode().unwrap())
+            .unwrap();
+        owner
+            .write_all(&Frame::InputStateRequest.encode().unwrap())
+            .unwrap();
+        assert_eq!(
+            read_one(&mut owner, &mut owner_dec),
+            Frame::InputState(0, 0)
+        );
+
+        // Wait for Frame::Exited on a data peer to prove exit + PTY drain completed.
+        let mut viewer = UnixStream::connect(&sock).unwrap();
+        viewer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut viewer_dec = Decoder::default();
+        assert!(matches!(
+            read_one(&mut viewer, &mut viewer_dec),
+            Frame::Hello { .. }
+        ));
+        viewer.write_all(&Frame::Attach(0).encode().unwrap()).unwrap();
+        viewer
+            .write_all(&Frame::ReadFrom(0).encode().unwrap())
+            .unwrap();
+        loop {
+            if matches!(read_one(&mut viewer, &mut viewer_dec), Frame::Exited(0, _)) {
+                break;
+            }
+        }
+        drop(viewer);
+
+        // Now query ProgramStatus: transient `working` must be cleared, `done` kept.
+        let mut status = UnixStream::connect(&sock).unwrap();
+        status
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut status_dec = Decoder::default();
+        assert!(matches!(
+            read_one(&mut status, &mut status_dec),
+            Frame::Hello { .. }
+        ));
+        status
+            .write_all(&Frame::Attach(PROGRAM_STATUS).encode().unwrap())
+            .unwrap();
+        status
+            .write_all(&Frame::ProgramStatusRequest.encode().unwrap())
+            .unwrap();
+        let Frame::ProgramStatus(records) = read_one(&mut status, &mut status_dec) else {
+            panic!("expected ProgramStatus frame");
+        };
+        assert_eq!(records.len(), 1, "transient working status survived exit");
+        assert_eq!(records[0].id, "d");
+        assert_eq!(records[0].state, crate::program_status::State::Done);
+
+        drop(status);
+        drop(owner);
+        shim.join().unwrap().unwrap();
+        let _ = fs::remove_dir_all(&state);
+    }
+
     /// Keep a fresh Ack before a wholly unsent flood frame and retain both exact wire frames.
     #[test]
     fn ack_passes_an_unstarted_output_frame() {

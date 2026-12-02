@@ -1976,6 +1976,41 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    /// Shared-host PTY exit and drain clear transient working status while
+    /// preserving sticky done status.
+    #[test]
+    fn j1710_user_host_exit_drain_clears_transient_status() {
+        let state = crate::fixture_state::fixture_state();
+        let mut config = Config::new([99; 16], Uid::effective().as_raw());
+        config.state = Some(state.clone());
+        config.command = [
+            "/bin/sh",
+            "-c",
+            "printf '\\033]7501;state=working:id=w\\007\\033]7501;state=done:id=d\\007'",
+        ]
+        .map(std::ffi::OsString::from)
+        .into();
+        let mut session = Session::new(config, 65536).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(session.exit.is_some() && session.drained) {
+            assert!(Instant::now() < deadline, "shared-host PTY did not drain");
+            session
+                .service(PollFlags::POLLIN | PollFlags::POLLHUP, &[], false)
+                .unwrap();
+            session.observe_exit().unwrap();
+            if !(session.exit.is_some() && session.drained) {
+                // sleep: wait for the real child process to exit and flush the PTY
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let records = session.pty.program_status.records.records();
+        assert_eq!(records.len(), 1, "transient working status survived exit");
+        assert_eq!(records[0].id, "d");
+        assert_eq!(records[0].state, crate::program_status::State::Done);
+        drop(session);
+        fs::remove_dir_all(state).unwrap();
+    }
+
     /// Capability queries do not spend the bytes reserved for human input.
     #[test]
     fn j1692_capability_flood_does_not_fill_typing_queue() {

@@ -279,4 +279,112 @@ mod tests {
         scanner.process(b"\x1bPq\x1bc", no_query);
         assert_eq!(scanner.records.records(), []);
     }
+
+    /// `StatusScanner` agrees with `terminal_limits::Limits` and `carry::Carry`
+    /// on ground recovery, opaque-string isolation, ESC interrupts, CAN/SUB
+    /// cancellation, C0-in-ESC handling, RIS resets, and over-limit OSC recovery.
+    #[test]
+    fn j1710_status_scanner_matches_limits_and_carry_boundaries() {
+        use crate::{
+            carry::Carry,
+            terminal_limits::{Action, Limits, STRING_BYTES},
+        };
+
+        let over_limit = {
+            let mut v = b"\x1b]7501;state=done:id=big:extra=".to_vec();
+            v.resize(STRING_BYTES + 64, b'x');
+            v.extend_from_slice(b"\x1b\\\x1b]7501;state=done:id=after\x07");
+            v
+        };
+
+        let cases: &[(&str, &[u8], usize, &[&str])] = &[
+            (
+                "dcs-opaque-then-st",
+                b"\x1bP1$q\x1b]7501;state=done:id=after_dcs\x07",
+                0,
+                &["after_dcs"],
+            ),
+            (
+                "apc-pm-sos-opaque-embedded-ignored",
+                b"\x1b_]7501;state=done:id=bad1\x07\x1b\\\x1b^]7501;?\x07\x1b\\\x1bX]7501;state=done:id=bad2\x07\x1b\\",
+                0,
+                &[],
+            ),
+            (
+                "c0-inside-esc-before-osc",
+                b"\x1b\x00\x07]7501;state=done:id=c0\x07",
+                0,
+                &["c0"],
+            ),
+            (
+                "can-and-sub-cancel-osc-and-opaque",
+                b"\x1b]7501;state=done:id=can\x18\x1b]7501;state=done:id=sub\x1a\x1bPq\x18\x1b]7501;state=done:id=ok\x07",
+                0,
+                &["ok"],
+            ),
+            (
+                "ris-clears-prior-records",
+                b"\x1b]7501;state=done:id=old\x07\x1bc\x1b]7501;state=done:id=new\x07",
+                0,
+                &["new"],
+            ),
+            (
+                "osc-esc-non-st-restarts",
+                b"\x1b]7501;state=done:id=cut\x1b]7501;state=done:id=kept\x1b\\",
+                0,
+                &["kept"],
+            ),
+            ("over-limit-osc-recovers", &over_limit, 0, &["after"]),
+        ];
+
+        for &(name, stream, expected_queries, expected_ids) in cases {
+            for chunk_size in [1, 3, stream.len()] {
+                let mut scanner = StatusScanner::default();
+                let mut limits = Limits::default();
+                let mut carry = Carry::default();
+                let mut queries = 0;
+
+                for chunk in stream.chunks(chunk_size) {
+                    scanner.process(chunk, || queries += 1);
+                    for &byte in chunk {
+                        match limits.byte(byte) {
+                            Action::Keep => {
+                                carry.advance(byte);
+                            }
+                            Action::Restart => {
+                                carry.advance(0x1b);
+                                carry.advance(byte);
+                            }
+                            Action::Start(introducer) => {
+                                carry.advance(0x1b);
+                                carry.advance(introducer);
+                            }
+                            Action::Drop => {}
+                        }
+                    }
+                }
+
+                assert_eq!(queries, expected_queries, "{name} chunk={chunk_size}");
+                let ids: Vec<&str> = scanner
+                    .records
+                    .records()
+                    .iter()
+                    .map(|r| r.id.as_str())
+                    .collect();
+                assert_eq!(ids, expected_ids, "{name} chunk={chunk_size}");
+                assert!(
+                    carry.at_ground(),
+                    "{name} chunk={chunk_size}: Carry not at ground"
+                );
+                assert!(
+                    limits.carry_suffix().is_empty(),
+                    "{name} chunk={chunk_size}: Limits has pending carry suffix"
+                );
+                assert!(
+                    scanner.scan == Scan::Ground,
+                    "{name} chunk={chunk_size}: StatusScanner not at ground"
+                );
+            }
+        }
+    }
 }
