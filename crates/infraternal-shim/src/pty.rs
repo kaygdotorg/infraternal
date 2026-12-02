@@ -176,6 +176,12 @@ pub(super) fn protect_login_process_at(path: &std::path::Path) -> io::Result<()>
 pub struct Pty {
     pub master: File,
     pub child: crate::child::OwnedChild,
+    /// Program metadata belongs to the PTY even while no viewer is attached.
+    pub(crate) program_status: crate::status_scanner::StatusScanner,
+    /// The shared sampling budget for all readers of this PTY's live labels.
+    pub(crate) session_label: crate::process_label::LabelSampler,
+    /// At most one fixed capability reply, tied to the foreground group.
+    pub(crate) capability_reply: Option<nix::unistd::Pid>,
 }
 
 /// Publish a staged directory without replacing even an empty destination.
@@ -688,6 +694,7 @@ impl Pty {
     ) -> io::Result<Self> {
         Self::spawn_with_command(uid, cols, rows, readiness, &[], child_thp)
     }
+    /// Open a PTY and start a literal command or the account login shell.
     pub fn spawn_with_command(
         uid: u32,
         cols: u16,
@@ -748,9 +755,13 @@ impl Pty {
         Ok(Self {
             master,
             child: crate::child::OwnedChild::Local(child),
+            program_status: crate::status_scanner::StatusScanner::default(),
+            session_label: crate::process_label::LabelSampler::new(user.dir),
+            capability_reply: None,
         })
     }
 
+    /// Open the PTY, then start its shell locally or through the login worker.
     fn spawn_login_configured(
         uid: u32,
         cols: u16,
@@ -794,7 +805,13 @@ impl Pty {
         #[cfg(not(feature = "host-login"))]
         let child =
             crate::child::OwnedChild::Local(spawn_shell(&user, slave, session, false, readiness)?);
-        Ok(Self { master, child })
+        Ok(Self {
+            master,
+            child,
+            program_status: crate::status_scanner::StatusScanner::default(),
+            session_label: crate::process_label::LabelSampler::new(user.dir),
+            capability_reply: None,
+        })
     }
     pub fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()> {
         let size = Winsize {

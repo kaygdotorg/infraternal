@@ -7,8 +7,8 @@
 use crate::{
     frame::{
         APPROXIMATE_SNAPSHOT, CLOSE_SESSION, Decoder, ECHO_HIDDEN, ECHO_STATE, Frame, FrameRef,
-        MAX_FRAME, MULTI_WRITER, QUERY_REPLIES, SEQUENCED_INPUT, SESSION_OWNER, SHARED_WRITER,
-        SHELL_CLEANUP,
+        MAX_FRAME, MULTI_WRITER, PROGRAM_STATUS, QUERY_REPLIES, SEQUENCED_INPUT, SESSION_LABEL,
+        SESSION_OWNER, SHARED_WRITER, SHELL_CLEANUP, SessionLabel,
     },
     pty::Pty,
     ring::{DEFAULT_CAPACITY, Ring},
@@ -233,7 +233,20 @@ struct Peer {
     /// The echo state this peer was last told with [`Frame::EchoState`]; a new
     /// link starts at "echo on" (false), so only a hidden state needs a report.
     echo_hidden_told: bool,
+    /// A label-only peer arms the watch with an explicit request.
+    label_watch: Option<Box<LabelWatch>>,
 }
+
+/// The last output turn sampled and last value sent to one label peer.
+struct LabelWatch {
+    /// Cursor sampled for this peer. Output advances it without waking a timer.
+    head: u64,
+    /// Last sent value, including a missing foreground process.
+    label: Option<SessionLabel>,
+    /// Whether the PTY had drained and its owned process had exited.
+    exited: bool,
+}
+
 /// Gives up the session size once the writer that owns it has no attached
 /// peer left (D74 as amended by the owner on 2026-11-16, #521).
 ///
@@ -266,9 +279,27 @@ fn release_size_of_departed_typist<'a>(
 }
 
 impl Peer {
-    #[cfg(feature = "process-per-user")]
+    /// An in-flight status or label reply must reach the peer before exit retirement.
+    /// The same one-shot deadline bounds status, label, and output delivery.
+    fn blocks_exit(&self) -> bool {
+        (self.cursor.is_some() && (!self.exited_sent || !self.pending.is_empty()))
+            || (matches!(self.caps, PROGRAM_STATUS | SESSION_LABEL) && !self.pending.is_empty())
+    }
+
+    /// Heap bytes retained for this peer's wire buffers and label watch state,
+    /// accounted against the shared host's per-session `PEER_BYTES` budget.
+    #[cfg(all(feature = "process-per-user", target_os = "linux"))]
     fn buffer_bytes(&self) -> usize {
-        self.decoder.allocated_bytes() + self.pending.capacity() + self.trailing.capacity()
+        self.decoder.allocated_bytes()
+            + self.pending.capacity()
+            + self.trailing.capacity()
+            + self.label_watch.as_ref().map_or(0, |watch| {
+                std::mem::size_of::<LabelWatch>()
+                    + watch
+                        .label
+                        .as_ref()
+                        .map_or(0, SessionLabel::allocated_bytes)
+            })
     }
     /// Capacity cannot hide a malformed range. Shared requests reserve space
     /// before acceptance; neither geometry nor durable ownership changes here.
@@ -297,6 +328,37 @@ impl Peer {
         }
         Ok(unseen > 0 && (reserved || unseen > available))
     }
+    /// After live PTY output, report a changed label if the peer can take it.
+    /// An idle or blocked peer consumes no timer, queue, or extra OS lookup.
+    fn report_label(
+        &mut self,
+        pty: &mut Pty,
+        config: &Config,
+        head: u64,
+        exited: bool,
+    ) -> io::Result<()> {
+        let Some(watch) = self.label_watch.as_mut() else {
+            return Ok(());
+        };
+        if !self.pending.is_empty() || (watch.head == head && watch.exited == exited) {
+            return Ok(());
+        }
+        watch.head = head;
+        watch.exited = exited;
+        let label = if exited {
+            None
+        } else {
+            pty.session_label
+                .report(&pty.master, config.command.is_empty())
+        };
+        if watch.label.as_ref() != label {
+            let label = label.cloned();
+            watch.label.clone_from(&label);
+            self.queue(&Frame::SessionLabel(label))?;
+        }
+        Ok(())
+    }
+
     /// Ownership links never enter writer replacement or output backpressure.
     fn attach(&mut self, caps: u64) -> io::Result<()> {
         if self.attached {
@@ -312,9 +374,14 @@ impl Peer {
                 | QUERY_REPLIES
                 | CLOSE_SESSION
                 | SHELL_CLEANUP
-                | ECHO_STATE);
-        if self.caps & (SESSION_OWNER | SHELL_CLEANUP) != 0 {
-            if self.caps != SESSION_OWNER && self.caps != SHELL_CLEANUP {
+                | ECHO_STATE
+                | PROGRAM_STATUS
+                | SESSION_LABEL);
+        if self.caps & (SESSION_OWNER | SHELL_CLEANUP | PROGRAM_STATUS | SESSION_LABEL) != 0 {
+            if !matches!(
+                self.caps,
+                SESSION_OWNER | SHELL_CLEANUP | PROGRAM_STATUS | SESSION_LABEL
+            ) {
                 return Err(invalid_input());
             }
             self.writer = None;
@@ -614,8 +681,390 @@ mod input_ack_order_tests {
             request: None,
             replay_awaits_size: ReplaySizeCheck::default(),
             echo_hidden_told: false,
+            label_watch: None,
         };
         (peer, client)
+    }
+
+    /// A blocked reply belongs to the group that was foreground at the query.
+    #[test]
+    fn j1692_capability_retry_drops_after_group_changes() {
+        let old = nix::unistd::Pid::from_raw(10);
+        let current = nix::unistd::Pid::from_raw(11);
+        let mut pending = Some(old);
+        settle_capability_reply(
+            &mut pending,
+            || Some(old),
+            || true,
+            |_| Err(io::ErrorKind::WouldBlock.into()),
+        )
+        .unwrap();
+        assert_eq!(pending, Some(old));
+        settle_capability_reply(
+            &mut pending,
+            || Some(current),
+            || panic!("mode of another group was read"),
+            |_| {
+                panic!("stale reply reached new group");
+            },
+        )
+        .unwrap();
+        assert_eq!(pending, None);
+    }
+
+    /// Run `script` on a real PTY, answer `queries` capability queries once it
+    /// prints `READY`, type `typed`, and return the output up to `until`.
+    fn answer_queries_on_pty(script: &str, queries: usize, typed: &[u8], until: &[u8]) -> Vec<u8> {
+        let command = ["/bin/sh", "-c", script].map(std::ffi::OsString::from);
+        let mut pty = Pty::spawn_with_command(
+            Uid::effective().as_raw(),
+            80,
+            24,
+            false,
+            &command,
+            crate::pty::disable_shim_thp().unwrap(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let read_until = |master: &fs::File, mark: &[u8]| {
+            let mut output = Vec::new();
+            while !output.windows(mark.len()).any(|part| part == mark) {
+                let mut byte = [0];
+                match (&*master).read(&mut byte) {
+                    Ok(n) if n > 0 => output.push(byte[0]),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "no mark in {output:?}");
+                        // sleep: wait for the real program to reach its next step
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    other => panic!("PTY read {other:?} after {output:?}"),
+                }
+            }
+            output
+        };
+        read_until(&pty.master, b"READY");
+        for _ in 0..queries {
+            scan_program_status(&mut pty, b"\x1b]7501;?\x07", true);
+            assert!(pty.capability_reply.is_some());
+            flush_program_status_reply(&mut pty).unwrap();
+            assert_eq!(pty.capability_reply, None);
+        }
+        (&pty.master).write_all(typed).unwrap();
+        let output = read_until(&pty.master, until);
+        pty.child.kill().unwrap();
+        pty.child.wait().unwrap();
+        output
+    }
+
+    /// Unread replies used to fill the kernel's line buffer, and the typed line
+    /// was then discarded. The line reader must get exactly what was typed.
+    #[test]
+    fn j1692_line_reader_gets_typed_input_intact() {
+        for mode in ["icanon -echo", "icanon echo"] {
+            let output = answer_queries_on_pty(
+                &format!(
+                    "stty {mode}; printf READY; IFS= read -r line; printf '<%s>' \"$line\"; sleep 9"
+                ),
+                128,
+                b"owner-typed-intact\n",
+                b">",
+            );
+            assert!(
+                output.ends_with(b"<owner-typed-intact>"),
+                "{mode}: {output:?}"
+            );
+        }
+    }
+
+    /// Echo without line editing would print the reply on the user's screen.
+    #[test]
+    fn j1692_echoing_reader_sees_no_reply() {
+        let output = answer_queries_on_pty(
+            "stty -icanon echo; printf READY; sleep 9",
+            1,
+            b"typed",
+            b"typed",
+        );
+        assert_eq!(output, b"typed");
+    }
+
+    /// The mode check must not cost a raw program its answer, before its typing.
+    #[test]
+    fn j1692_raw_reader_still_gets_its_reply() {
+        let output = answer_queries_on_pty(
+            "stty raw -echo; printf READY; head -c 85; sleep 9",
+            1,
+            b"typed",
+            b"typed",
+        );
+        assert_eq!(
+            output,
+            [crate::program_status::QUERY_REPLY, b"typed"].concat()
+        );
+    }
+
+    /// Metadata roles are exclusive on attach, refuse data or cross-role frames,
+    /// and hold exit retirement while a final reply is still queued.
+    #[test]
+    fn j1710_metadata_roles_are_exclusive_and_refuse_data_frames() {
+        for combined in [
+            PROGRAM_STATUS | SESSION_LABEL,
+            PROGRAM_STATUS | SEQUENCED_INPUT,
+            PROGRAM_STATUS | MULTI_WRITER,
+            PROGRAM_STATUS | SESSION_OWNER,
+            PROGRAM_STATUS | SHELL_CLEANUP,
+            SESSION_LABEL | SEQUENCED_INPUT,
+            SESSION_LABEL | ECHO_STATE,
+            SESSION_LABEL | SESSION_OWNER,
+            SESSION_LABEL | SHELL_CLEANUP,
+        ] {
+            let (mut p, _client) = peer();
+            p.attached = false;
+            p.caps = 0;
+            assert_eq!(
+                p.attach(combined).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "combined caps {combined:#x} must be refused"
+            );
+        }
+
+        let command = ["/bin/true"].map(std::ffi::OsString::from);
+        let mut pty = Pty::spawn_with_command(
+            Uid::effective().as_raw(),
+            80,
+            24,
+            false,
+            &command,
+            crate::pty::disable_shim_thp().unwrap(),
+        )
+        .unwrap();
+        let mut terminal = Terminal::new(80, 24).unwrap();
+        let ring = Ring::new(4096);
+        let mut config = Config::new([0; 16], Uid::effective().as_raw());
+        let mut input = VecDeque::new();
+        let mut cursors = Inputs::default();
+
+        for (role, forbidden) in [
+            (
+                PROGRAM_STATUS,
+                vec![
+                    Frame::Input(b"a".to_vec()),
+                    Frame::ReadFrom(0),
+                    Frame::SessionLabelRequest,
+                    Frame::Resize {
+                        cols: 80,
+                        rows: 24,
+                        px_w: 0,
+                        px_h: 0,
+                    },
+                ],
+            ),
+            (
+                SESSION_LABEL,
+                vec![
+                    Frame::Input(b"a".to_vec()),
+                    Frame::ReadFrom(0),
+                    Frame::ProgramStatusRequest,
+                    Frame::Resize {
+                        cols: 80,
+                        rows: 24,
+                        px_w: 0,
+                        px_h: 0,
+                    },
+                ],
+            ),
+        ] {
+            let (mut p, _client) = peer();
+            p.attached = false;
+            p.caps = 0;
+            p.cursor = None;
+            p.attach(role).unwrap();
+            assert_eq!(p.writer, None);
+            assert!(!p.blocks_exit());
+            p.pending.push(1);
+            assert!(p.blocks_exit());
+            p.pending.clear();
+
+            for frame in forbidden {
+                let err = handle(
+                    frame,
+                    &mut p,
+                    &mut pty,
+                    &mut terminal,
+                    &ring,
+                    &mut config,
+                    &mut input,
+                    &mut cursors,
+                    false,
+                    false,
+                )
+                .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+        let _ = pty.child.wait();
+    }
+
+    /// Solo shim exit and PTY drain clear transient working status while
+    /// keeping sticky done status on a subsequent `ProgramStatusRequest`.
+    ///
+    /// Runs in a dedicated child test process because `run_with_retention`
+    /// installs process-wide signal and child-reaping state that would
+    /// otherwise race with parallel unit tests that spawn child processes.
+    #[test]
+    fn j1710_solo_shim_exit_drain_clears_transient_status() {
+        const FIXTURE: &str = "INFRATERNAL_SOLO_SHIM_EXIT_DRAIN_FIXTURE";
+        if std::env::var_os(FIXTURE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::input_ack_order_tests::j1710_solo_shim_exit_drain_clears_transient_status",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated solo-shim fixture failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        // Block SIGCHLD on the test thread before spawning the shim thread so
+        // every thread in this isolated child process has SIGCHLD masked and
+        // `run_with_retention`'s signalfd always receives the PTY exit signal.
+        let mut sigchld = SigSet::empty();
+        sigchld.add(Signal::SIGCHLD);
+        sigchld.thread_block().unwrap();
+
+        let state = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT")
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .join(format!("j1710-m11-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&state);
+        fs::create_dir_all(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let id = [0x42; 16];
+        let mut config = Config::new(id, Uid::effective().as_raw());
+        config.state = Some(state.clone());
+        config.command = [
+            "/bin/sh",
+            "-c",
+            "printf '\\033]7501;state=working:id=w\\007\\033]7501;state=done:id=d\\007'; IFS= read -r _",
+        ]
+        .map(std::ffi::OsString::from)
+        .into();
+
+        let sock = state
+            .join("sessions")
+            .join(format!("{}.sock", "42".repeat(16)));
+        let shim = std::thread::spawn(move || run_with_retention(config, Duration::from_secs(5)));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock.exists() {
+            assert!(Instant::now() < deadline, "shim socket did not appear");
+            // sleep: wait for the shim thread to bind its rendezvous socket
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let read_one = |stream: &mut UnixStream,
+                        decoder: &mut Decoder,
+                        queue: &mut VecDeque<Frame>|
+         -> Frame {
+            let mut buf = [0u8; 4096];
+            loop {
+                if let Some(frame) = queue.pop_front() {
+                    return frame;
+                }
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "unexpected EOF waiting for shim frame");
+                queue.extend(decoder.feed(&buf[..n]).unwrap());
+            }
+        };
+
+        // Hold ownership so the shim stays alive after child exit until we query status.
+        let mut owner = UnixStream::connect(&sock).unwrap();
+        owner
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (mut owner_dec, mut owner_q) = (Decoder::default(), VecDeque::new());
+        assert!(matches!(
+            read_one(&mut owner, &mut owner_dec, &mut owner_q),
+            Frame::Hello { .. }
+        ));
+        owner
+            .write_all(&Frame::Attach(SESSION_OWNER).encode().unwrap())
+            .unwrap();
+        owner
+            .write_all(&Frame::InputStateRequest.encode().unwrap())
+            .unwrap();
+        assert_eq!(
+            read_one(&mut owner, &mut owner_dec, &mut owner_q),
+            Frame::InputState(0, 0)
+        );
+
+        // Release the child and wait for Frame::Exited to prove exit + PTY drain completed.
+        let mut viewer = UnixStream::connect(&sock).unwrap();
+        viewer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (mut viewer_dec, mut viewer_q) = (Decoder::default(), VecDeque::new());
+        assert!(matches!(
+            read_one(&mut viewer, &mut viewer_dec, &mut viewer_q),
+            Frame::Hello { .. }
+        ));
+        viewer
+            .write_all(&Frame::Attach(0).encode().unwrap())
+            .unwrap();
+        viewer
+            .write_all(&Frame::ReadFrom(0).encode().unwrap())
+            .unwrap();
+        viewer
+            .write_all(&Frame::Input(b"\n".to_vec()).encode().unwrap())
+            .unwrap();
+        loop {
+            if matches!(
+                read_one(&mut viewer, &mut viewer_dec, &mut viewer_q),
+                Frame::Exited(0, _)
+            ) {
+                break;
+            }
+        }
+        drop(viewer);
+
+        // Now query ProgramStatus: transient `working` must be cleared, `done` kept.
+        let mut status = UnixStream::connect(&sock).unwrap();
+        status
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (mut status_dec, mut status_q) = (Decoder::default(), VecDeque::new());
+        assert!(matches!(
+            read_one(&mut status, &mut status_dec, &mut status_q),
+            Frame::Hello { .. }
+        ));
+        status
+            .write_all(&Frame::Attach(PROGRAM_STATUS).encode().unwrap())
+            .unwrap();
+        status
+            .write_all(&Frame::ProgramStatusRequest.encode().unwrap())
+            .unwrap();
+        let Frame::ProgramStatus(records) = read_one(&mut status, &mut status_dec, &mut status_q)
+        else {
+            panic!("expected ProgramStatus frame");
+        };
+        assert_eq!(records.len(), 1, "transient working status survived exit");
+        assert_eq!(records[0].id, "d");
+        assert_eq!(records[0].state, crate::program_status::State::Done);
+
+        drop(status);
+        drop(owner);
+        shim.join().unwrap().unwrap();
+        let _ = fs::remove_dir_all(&state);
     }
 
     /// Keep a fresh Ack before a wholly unsent flood frame and retain both exact wire frames.
@@ -918,6 +1367,7 @@ pub fn run_with_prestarted_login(
         pid,
         pin,
         config.login_worker_parent,
+        std::env::var_os(crate::login_handoff::HOME_VARIABLE).map(PathBuf::from),
     )?;
     run_configured(config, retention, group, Some(pty))
 }
@@ -1059,6 +1509,9 @@ fn run_configured(
         if exit.is_none()
             && let Some(status) = pty.child.try_wait()?
         {
+            if drained {
+                pty.program_status.records.prompt_or_exit();
+            }
             exit_deadline = Some(Instant::now() + retention.min(crate::ended::MAX_RETENTION));
             exit = Some(
                 status
@@ -1148,6 +1601,7 @@ fn run_configured(
             }
             // Before output, so a flood cannot starve the report.
             p.report_echo(&pty, ring.head(), &mut echo_hidden)?;
+            p.report_label(&mut pty, &config, ring.head(), exit.is_some() && drained)?;
             if p.pending.is_empty()
                 && let Some(request) = p.request.take()
             {
@@ -1221,10 +1675,7 @@ fn run_configured(
                 || (drained
                     && !config.retain_output
                     && !owned
-                    && peers
-                        .iter()
-                        .filter(|p| p.cursor.is_some())
-                        .all(|p| p.exited_sent && p.pending.is_empty())))
+                    && !peers.iter().any(Peer::blocks_exit)))
         {
             #[cfg(feature = "host-login")]
             if !Uid::effective().is_root() && config.login_socket.is_none() {
@@ -1257,7 +1708,7 @@ fn run_configured(
                     p.pending.is_empty() && p.cursor.is_some_and(|seq| seq == ring.head())
                 }));
         let ready = {
-            let has_input = !input.is_empty();
+            let has_input = !input.is_empty() || can_write_capability(&pty, &peers, exit);
             // Stack slots preserve the allocation-free readiness loop. Disabled
             // PTYs are omitted because level-triggered HUP would otherwise spin.
             let mut fds: [PollFd<'_>; MAX_PEERS + 6] =
@@ -1406,6 +1857,7 @@ fn run_configured(
                             request: None,
                             replay_awaits_size: ReplaySizeCheck::default(),
                             echo_hidden_told: false,
+                            label_watch: None,
                         };
                         next.queue(&Frame::Hello {
                             version: 1,
@@ -1416,6 +1868,8 @@ fn run_configured(
                                 | QUERY_REPLIES
                                 | CLOSE_SESSION
                                 | ECHO_STATE
+                                | PROGRAM_STATUS
+                                | SESSION_LABEL
                                 // A private probe has no durable ended record.
                                 // Its ownership EOF could otherwise overtake
                                 // buffered output/Exited in the host relay.
@@ -1438,7 +1892,7 @@ fn run_configured(
                 Err(e) => return Err(e),
             }
         }
-        if ready.2.contains(PollFlags::POLLOUT) {
+        if ready.2.contains(PollFlags::POLLOUT) && !input.is_empty() {
             {
                 let (first, second) = input.as_slices();
                 let bytes = if first.is_empty() { second } else { first };
@@ -1493,10 +1947,14 @@ fn run_configured(
                 }
             }
             if used > 0 {
+                scan_program_status(&mut pty, &bytes[..used], exit.is_none());
                 terminal.process(&bytes[..used]);
                 ring.append(&bytes[..used])?;
                 // A prompt usually turns echo off just before printing itself.
                 echo_hidden = None;
+            }
+            if drained && exit.is_some() {
+                pty.program_status.records.prompt_or_exit();
             }
         }
 
@@ -1551,6 +2009,15 @@ fn run_configured(
                 p.attached = false;
                 release_size_of_departed_typist(&peers, &mut cursors);
             }
+        }
+        // A peer serviced above may have just typed into the PTY. Even when
+        // its immediate write filled the kernel queue, its remaining input
+        // must drain before a best-effort capability response.
+        if ready.2.contains(PollFlags::POLLOUT)
+            && input.is_empty()
+            && can_write_capability(&pty, &peers, exit)
+        {
+            flush_program_status_reply(&mut pty)?;
         }
         // Coexisting ordinary/shared sockets use the same durable input cursor.
         // Replacement stays within a mode, including legacy writer zero. Decide
@@ -1626,6 +2093,69 @@ fn stop_shell(
     }
     p.stopping = true;
     Ok(false)
+}
+
+/// Observe live PTY output and coalesce capability queries to one fixed reply.
+fn scan_program_status(pty: &mut Pty, bytes: &[u8], live: bool) {
+    let mut queried = false;
+    pty.program_status.process(bytes, || queried = true);
+    if queried && live {
+        pty.capability_reply = nix::unistd::tcgetpgrp(&pty.master)
+            .ok()
+            .filter(|group| group.as_raw() > 0);
+    }
+}
+
+/// A reply owns no typing credit. Deferred user input still gets first choice.
+fn can_write_capability(pty: &Pty, peers: &[Peer], exit: Option<i32>) -> bool {
+    exit.is_none()
+        && pty.capability_reply.is_some()
+        && !peers
+            .iter()
+            .any(|p| p.deferred.is_some() || !p.trailing.is_empty())
+}
+
+/// Call only after human input has had its turn. Recheck the group and the
+/// input mode at each attempt, including a retry after EAGAIN. A successful
+/// short write consumes the reply: a later foreground job or keystroke must
+/// never see its tail. Both checks run only while a reply is pending, so
+/// ordinary typing and output never pay for them.
+fn flush_program_status_reply(pty: &mut Pty) -> io::Result<()> {
+    settle_capability_reply(
+        &mut pty.capability_reply,
+        || nix::unistd::tcgetpgrp(&pty.master).ok(),
+        || reads_raw_input(&pty.master),
+        |bytes| (&pty.master).write(bytes),
+    )
+}
+
+/// Keep only a blocked attempt for the same foreground process group that
+/// still reads raw input. Any other reply is dropped, never held for later: a
+/// program that asks before it enters raw mode gets no answer.
+fn settle_capability_reply(
+    reply: &mut Option<nix::unistd::Pid>,
+    foreground: impl FnOnce() -> Option<nix::unistd::Pid>,
+    raw: impl FnOnce() -> bool,
+    write: impl FnOnce(&[u8]) -> io::Result<usize>,
+) -> io::Result<()> {
+    let Some(group) = reply.take() else {
+        return Ok(());
+    };
+    if foreground() != Some(group) || !raw() {
+        return Ok(());
+    }
+    match write(crate::program_status::QUERY_REPLY) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if error.kind() == io::ErrorKind::WouldBlock
+                || error.kind() == io::ErrorKind::Interrupted =>
+        {
+            *reply = Some(group);
+            Ok(())
+        }
+        Err(error) if error.raw_os_error() == Some(nix::libc::EIO) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Stop exactly at an unaccepted input frame; trailing wire belongs to this peer.
@@ -1708,6 +2238,32 @@ fn handle<'a>(
     }
     if p.attached && p.caps == SHELL_CLEANUP {
         return stop_shell(&frame, p, pty, config, exited);
+    }
+    if p.attached && p.caps == SESSION_LABEL {
+        if matches!(frame, FrameRef::Owned(Frame::SessionLabelRequest)) && p.pending.is_empty() {
+            let label = if exited {
+                None
+            } else {
+                pty.session_label
+                    .report(&pty.master, config.command.is_empty())
+                    .cloned()
+            };
+            p.label_watch = Some(Box::new(LabelWatch {
+                head: ring.head(),
+                label: label.clone(),
+                exited,
+            }));
+            p.queue(&Frame::SessionLabel(label))?;
+            return Ok(false);
+        }
+        return Err(invalid());
+    }
+    if p.attached && p.caps == PROGRAM_STATUS {
+        if matches!(frame, FrameRef::Owned(Frame::ProgramStatusRequest)) && p.pending.is_empty() {
+            p.queue(&Frame::ProgramStatus(pty.program_status.records.snapshot()))?;
+            return Ok(false);
+        }
+        return Err(invalid());
     }
     if p.attached && p.caps == SESSION_OWNER {
         // A fixed zero State reply is a handshake barrier, never writer state.
@@ -1981,6 +2537,28 @@ fn echo_is_hidden(master: &impl AsFd) -> bool {
     use nix::sys::termios::{LocalFlags, tcgetattr};
     tcgetattr(master).is_ok_and(|modes| {
         modes.local_flags & (LocalFlags::ICANON | LocalFlags::ECHO) == LocalFlags::ICANON
+    })
+}
+
+/// Whether the terminal hands each input byte to its program unchanged and
+/// unseen: line editing (canonical mode) and echo are both off. Programs that
+/// query the terminal set this state first; every other reader gets lines.
+///
+/// An automatic reply must not enter a canonical line. It would become part
+/// of the text the user is typing, and unread replies fill the kernel's fixed
+/// line buffer, after which the kernel accepts keystrokes and discards them
+/// (4,095 bytes on Linux, about 1 KiB on macOS). With echo on, the reply would
+/// be printed as text.
+///
+/// One `tcgetattr` ioctl, no allocation. Failure reads as false: a missing
+/// reply is harmless, a lost keystroke is not. A program can change the mode
+/// between this check and the write; the kernel offers no atomic form.
+fn reads_raw_input(master: &impl AsFd) -> bool {
+    use nix::sys::termios::{LocalFlags, tcgetattr};
+    tcgetattr(master).is_ok_and(|modes| {
+        !modes
+            .local_flags
+            .intersects(LocalFlags::ICANON | LocalFlags::ECHO)
     })
 }
 

@@ -396,6 +396,45 @@ pub async fn connect_writer(path: PathBuf, id: [u8; 16], writer: u32) -> io::Res
     Ok(session)
 }
 
+/// Read retained OSC 7501 records from the authenticated session shim.
+///
+/// # Errors
+/// Returns handshake, timeout or invalid response errors.
+pub async fn program_status(
+    path: PathBuf,
+    id: [u8; 16],
+) -> io::Result<Vec<infraternal_shim::program_status::Record>> {
+    timeout(HANDSHAKE, async {
+        let mut session = connect_with(path, id, infraternal_shim::frame::PROGRAM_STATUS).await?;
+        send(&mut session.peer, &Frame::ProgramStatusRequest).await?;
+        match Reader::default().read(&mut session.peer).await? {
+            Frame::ProgramStatus(records) => Ok(records),
+            _ => Err(invalid("unexpected shim status response")),
+        }
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+/// Subscribe to the current D236 label and changes prompted by live PTY output.
+///
+/// Read `Frame::SessionLabel` on the returned peer with `Reader`. This connection
+/// cannot affect terminal geometry, output credit or typing ownership.
+/// Only the session owner can receive these OS-derived labels. Callers must
+/// check ownership before subscribing on someone's behalf.
+///
+/// # Errors
+/// Returns authentication, handshake or write errors.
+pub async fn watch_session_label(path: PathBuf, id: [u8; 16]) -> io::Result<Session> {
+    timeout(HANDSHAKE, async {
+        let mut session = connect_with(path, id, infraternal_shim::frame::SESSION_LABEL).await?;
+        send(&mut session.peer, &Frame::SessionLabelRequest).await?;
+        Ok(session)
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
 /// Keep ownership independent of the replaceable, credit-funded data link.
 /// # Errors
 /// Returns authentication/handshake failures. Old shims select no owner capability.
@@ -493,9 +532,14 @@ async fn handshake(path: PathBuf, id: [u8; 16], requested: Option<u64>) -> io::R
             return Err(invalid("shim identity or ring range mismatch"));
         }
         let supports_owner = caps & infraternal_shim::frame::SESSION_OWNER != 0;
-        let caps = caps & requested.unwrap_or(0);
-        if requested.is_some() {
-            send(&mut peer, &Frame::Attach(caps)).await?;
+        let selected = caps & requested.unwrap_or(0);
+        if let Some(requested) = requested {
+            // A metadata role must never fall back to a writer role.
+            use infraternal_shim::frame::{PROGRAM_STATUS, SESSION_LABEL};
+            if matches!(requested, PROGRAM_STATUS | SESSION_LABEL) && selected != requested {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            send(&mut peer, &Frame::Attach(selected)).await?;
         }
         Ok(Session {
             id,
@@ -504,7 +548,7 @@ async fn handshake(path: PathBuf, id: [u8; 16], requested: Option<u64>) -> io::R
             head,
             size: (cols, rows),
             pid,
-            caps,
+            caps: selected,
             supports_owner,
         })
     })
@@ -1978,6 +2022,55 @@ mod shim_environment_tests {
             on_path("no-such-launcher-j146"),
             PathBuf::from("no-such-launcher-j146")
         );
+    }
+
+    /// Metadata requests to an older shim that does not advertise `PROGRAM_STATUS`
+    /// or `SESSION_LABEL` must fail with `Unsupported` without sending `Attach(0)`.
+    #[tokio::test]
+    async fn j1710_metadata_roles_refuse_old_shim_without_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let path = std::env::temp_dir().join(format!("j1710-m10-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let id = [0x33; 16];
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let hello = Frame::Hello {
+                    version: 1,
+                    caps: 0,
+                    session: id,
+                    pid: std::process::id(),
+                    cols: 80,
+                    rows: 24,
+                    created: 0,
+                    head: 0,
+                    start: 0,
+                }
+                .encode()
+                .unwrap();
+                stream.write_all(&hello).await.unwrap();
+                let mut byte = [0u8; 1];
+                let read = stream.read(&mut byte).await.unwrap();
+                assert_eq!(
+                    read, 0,
+                    "client sent a fallback frame to an old shim without metadata caps"
+                );
+            }
+        });
+
+        let status_err = program_status(path.clone(), id).await.unwrap_err();
+        assert_eq!(status_err.kind(), io::ErrorKind::Unsupported);
+
+        let Err(label_err) = watch_session_label(path.clone(), id).await else {
+            panic!("old shim accepted SESSION_LABEL");
+        };
+        assert_eq!(label_err.kind(), io::ErrorKind::Unsupported);
+
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }
 
