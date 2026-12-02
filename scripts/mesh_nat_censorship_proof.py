@@ -793,6 +793,7 @@ def peer_view(node: object) -> dict[str, object]:
 
 def tcp_load_with_paths(
     sender: str, receiver: str, address: str, seconds: float, nodes: list[object],
+    relay: object,
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     """Sample both live path selections during the DPI transfer using the same clock as ping."""
     samples = []
@@ -801,8 +802,10 @@ def tcp_load_with_paths(
         transfer = executor.submit(tcp_load, sender, receiver, address, seconds)
         while not transfer.done():
             elapsed_ms = round((time.monotonic() - start) * 1000, 3)
-            a, b = (peer_view(node) for node in nodes)
-            samples.append({"elapsed_ms": elapsed_ms, "a": a, "b": b})
+            a, b = (relay_status(node) for node in nodes)
+            forwarded = (relay_status(relay).get("serving") or {}).get("forwarded")
+            samples.append({"elapsed_ms": elapsed_ms, "a": a, "b": b,
+                            "relay_forwarded": forwarded})
             # Only the benchmark asks for these snapshots. The mesh has no sampling timer.
             time.sleep(0.2)
         return transfer.result(), samples
@@ -1302,7 +1305,7 @@ def run_relay_profile(
         duration = DPI_LOAD_SECONDS if scenario.dpi_handshakes else LOAD_SECONDS
         if scenario.dpi_handshakes:
             load, row["paths_during_load"] = tcp_load_with_paths(
-                topology.nodes["A"], topology.nodes["B"], target, duration, members,
+                topology.nodes["A"], topology.nodes["B"], target, duration, members, relay,
             )
         else:
             load = tcp_load(topology.nodes["A"], topology.nodes["B"], target, duration)
