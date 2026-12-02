@@ -5,6 +5,8 @@
 pub use infraternal_plugin_api::{VERSION, release_version};
 /// Each account's live browser sockets, and taking over the longest-hidden one when the account is full (#523).
 mod account_sockets;
+/// The one authority check for governed actions and their audit entry (D318, D333, #686).
+mod action_authority;
 pub mod auth;
 #[cfg(feature = "remote")]
 pub mod ca;
@@ -67,7 +69,7 @@ pub mod update_apply;
 #[cfg(feature = "release")]
 mod update_writer_clock;
 #[cfg(feature = "release")]
-pub use release_latest::release_service;
+pub use release_latest::{local_release_latest, release_service};
 #[cfg(feature = "parser-checks")]
 #[doc(hidden)]
 pub use terminal_queries::verify_terminal_query_sample;

@@ -1,6 +1,9 @@
 //! Presents declared release actions for an existing server, requiring deliberate edge confirmation [16,201,202,226].
 use crate::cli::output::{Exit, emit};
-use infraternal_plugin_release::descriptor::{CHANNEL_GET, CHANNEL_SET, EDGE_WARNING, LATEST};
+use infraternal_plugin_release::{
+    descriptor::{CHANNEL_SET, EDGE_WARNING, LATEST},
+    service::local_channel,
+};
 use serde_json::json;
 use std::{
     io::{BufRead, IsTerminal, Read, Write},
@@ -37,7 +40,7 @@ fn confirmed(channel: Option<&str>, yes: bool) -> bool {
         .is_ok()
         && answer.trim() == "yes"
 }
-/// Refuse implicit server creation and use the same service as the socket API.
+/// Refuse implicit server creation and use the same channel rules as the socket API.
 ///
 /// `infraternal server update …` commands are handed to [`crate::server_update_cli::run`],
 /// which talks to the running server instead of its database, and `server update adopt`
@@ -97,13 +100,6 @@ pub(crate) fn run(
         matches.get_one::<String>("channel").map(String::as_str)
     };
     let yes = !latest && matches.get_flag("yes");
-    let action = if latest {
-        LATEST.id
-    } else if channel.is_some() {
-        CHANNEL_SET.id
-    } else {
-        CHANNEL_GET.id
-    };
     let data = crate::server_data_directory(
         matches.get_one::<String>("data").map(String::as_str),
         infraternal_status::Roots::detect,
@@ -117,10 +113,7 @@ pub(crate) fn run(
             Exit::Failed,
         );
     };
-    let input = channel.map_or_else(
-        || json!({}),
-        |channel| json!({"channel":channel,"confirmed":confirmed(Some(channel),yes)}),
-    );
+    let confirmation = confirmed(channel, yes);
     let result = crate::block_on(&runtime, async {
         use std::os::unix::fs::MetadataExt;
         let directory =
@@ -138,24 +131,12 @@ pub(crate) fn run(
         {
             return Err("existing server storage is unsafe");
         }
-        let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&file)
-            .create_if_missing(false)
-            .foreign_keys(true)
-            .busy_timeout(std::time::Duration::from_secs(5));
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .idle_timeout(None)
-            .max_lifetime(None)
-            .connect_with(options)
-            .await
-            .map_err(|_| "existing server unavailable")?;
-        let bytes = serde_json::to_vec(&input).map_err(|_| "invalid input")?;
-        let result = infraternal_server::release_service(pool.clone(), &data)
-            .call(action, &bytes, None)
-            .await;
-        pool.close().await;
-        result
+        let channel = local_channel(file, channel.map(str::to_owned), confirmation).await?;
+        if latest {
+            infraternal_server::local_release_latest(&data, &channel).await
+        } else {
+            Ok(json!({"channel": channel}))
+        }
     });
     match result {
         Ok(value) => present(value, &command, json_output),

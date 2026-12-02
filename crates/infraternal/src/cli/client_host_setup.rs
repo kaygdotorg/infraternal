@@ -1,15 +1,16 @@
 //! Runs direct SSH setup locally and sends only join coordinates to the server.
 
 use super::{
-    ActionFailure, bearer_header, bootstrap_event_failure, host_header, host_setup_failure,
-    status_failure, tls_stream,
+    ActionFailure, bearer_header, bootstrap_event_failure, challenge_failure, host_header,
+    host_setup_failure, is_challenge, status_failure, tls_stream,
 };
 use crate::{
     cli::output::{Exit, Progress, interrupted_notice},
     sign_in,
 };
 use futures_util::{SinkExt, StreamExt};
-use hyper::header::AUTHORIZATION;
+use hyper::header::{AUTHORIZATION, HeaderValue};
+use infraternal_plugin_api::authority::{SURFACE_HEADER, Surface};
 use infraternal_plugin_api::present::{OutputStyle, Tone};
 use infraternal_plugin_ssh::{
     direct_setup::{
@@ -575,6 +576,11 @@ async fn connect(server: &Url, api_key: &str) -> Result<SetupSocket, ActionFailu
         AUTHORIZATION,
         bearer_header(api_key).map_err(|()| protocol_failure())?,
     );
+    // The server's audit names the client surface, as for every other CLI action.
+    request.headers_mut().insert(
+        SURFACE_HEADER,
+        HeaderValue::from_static(Surface::Cli.label()),
+    );
     let stream = tokio::time::timeout(REQUEST_TIMEOUT, tls_stream(server))
         .await
         .ok()
@@ -660,6 +666,9 @@ async fn invite(
 /// Keep existing setup failure and exit code presentation.
 fn decode_event(text: &str) -> Result<Value, ActionFailure> {
     let event: Value = serde_json::from_str(text).map_err(|_| protocol_failure())?;
+    if is_challenge(&event) {
+        return Err(challenge_failure(event));
+    }
     if event["step"] == "failed" {
         return Err(host_setup_failure(event));
     }

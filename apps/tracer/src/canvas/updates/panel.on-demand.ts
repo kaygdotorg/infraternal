@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The inside of Settings › Machines › Updates (#211, S5): what this server's automatic update is doing, the two settings that
- * steer it, the buttons the owner can press, and the history. It is drawn from an `UpdatesSource` and repaints when the source
+ * The inside of Settings › Machines › Updates (#211, S5): what this server's update is doing, the settings that steer it,
+ * the buttons the owner can press, and the history. It is drawn from an `UpdatesSource` and repaints when the source
  * says something changed, so the window needs nothing else.
  *
  *   Status       ✓ Up to date                       one row, the value is the state; pressing it checks now
@@ -9,11 +9,12 @@
  *   Last checked 2 minutes ago
  *   [Update now] [Check now] [Roll back]            only the buttons that can act are enabled
  *   Channel      ( Stable | Edge )                  the shared settings rows
+ *   Automatic updates  [on]
  *   Quiet window  5 min
  *   History      0.5.0 installed · from 0.4.2 · 2 hours ago
  *
  * Roll back is offered for 24 hours after an install, asks first and says what is lost (D295). Switching to Edge asks first too and
- * names the risk. Every call needs the owner and a fresh sign-in; the server says no in a sentence and the window shows it under the
+ * names the risk. Every call needs the owner or an administrator, and a change needs a fresh sign-in; the server says no in a sentence and the window shows it under the
  * buttons: an update never raises a toast (owner, 2026-11-22). On demand (D188): Settings loads this with the window.
  */
 import { createKeyValueList, type KeyValueRow } from "../../../../../packages/ui/src/kv-list";
@@ -28,6 +29,8 @@ import { ago, buttons, edgeConfirm, historyLine, rollbackConfirm, rollbackOffere
 
 /** The channel: stable by default, edge opt-in and "may break" (D185, D186). */
 const CHANNEL: ValueSpec = { kind: "choice", default: "stable", options: [{ id: "stable", label: "Stable" }, { id: "edge", label: "Edge" }] };
+/** Whether a downloaded update installs by itself (D251: on unless the owner turns it off). */
+const AUTOMATIC: ValueSpec = { kind: "switch", default: true };
 /** How long nothing may be typed before an update applies (the quiet window of the plan: 5 minutes). */
 const QUIET: ValueSpec = { kind: "duration", unit: "min", default: 5, min: 1, max: 120 };
 
@@ -76,6 +79,12 @@ export function renderUpdates(cx: Ctx, pane: HTMLElement, source: UpdatesSource)
       });
     },
   });
+  const automatic = createSettingRow({
+    id: "update-automatic", title: "Automatic updates", spec: AUTOMATIC, value: source.facts().automatic,
+    explain: "Install a downloaded update by itself once nobody is typing. When off, it waits until you choose Update now.",
+    layout: "inline",
+    onSave: (v: SettingValue) => source.setAutomatic(v === true).then(() => undefined, refuse),
+  });
   const quiet = createSettingRow({
     id: "update-quiet", title: "Quiet window", spec: QUIET, value: source.facts().quietMinutes,
     explain: "An update installs only after nobody has typed or opened a session for this long.",
@@ -83,9 +92,11 @@ export function renderUpdates(cx: Ctx, pane: HTMLElement, source: UpdatesSource)
     onSave: (v: SettingValue) => source.setQuietMinutes(Number(v)).then(() => undefined, refuse),
   });
   channel.root.classList.add("ui-list-tint");
+  automatic.root.classList.add("ui-list-tint");
   quiet.root.classList.add("ui-list-tint");
-  settings.append(channel.root, quiet.root);
+  settings.append(channel.root, automatic.root, quiet.root);
   if (channel.note) settingsNote.append(channel.note);
+  if (automatic.note) settingsNote.append(automatic.note);
   if (quiet.note) settingsNote.append(quiet.note);
 
   const historyHead = heading("History");
@@ -94,7 +105,7 @@ export function renderUpdates(cx: Ctx, pane: HTMLElement, source: UpdatesSource)
   root.append(status.root, detail, actions, refusal, settings, settingsNote, historyHead, history.root, older);
   pane.append(root);
 
-  /** Runs one owner action; a refusal (not the owner, no fresh sign-in, nothing to do) is said under the buttons, in the server's sentence. */
+  /** Runs one update action; a refusal (not permitted, no fresh sign-in, nothing to do) is said under the buttons, in the server's sentence. */
   const run = (work: () => Promise<void>): void => {
     refusal.hidden = true;
     void work().catch((error: unknown) => { refusal.textContent = refuse(error); refusal.hidden = false; });
@@ -105,13 +116,13 @@ export function renderUpdates(cx: Ctx, pane: HTMLElement, source: UpdatesSource)
   back.addEventListener("click", () => {
     const { rollback } = source.facts();
     if (!rollback.available || !rollbackOffered(rollback, Date.now())) return;
-    mountConfirmTip(back, { ...rollbackConfirm(rollback.to, rollback.lost), named: true, onConfirm: () => run(() => source.rollback()) });
+    mountConfirmTip(back, { ...rollbackConfirm(rollback.to, rollback.lost), named: true, onConfirm: () => run(() => source.rollback(rollback)) });
   });
 
   const paint = (): void => {
     const facts = source.facts();
     const now = Date.now();
-    const line = statusLine(facts.state, facts.quietMinutes);
+    const line = statusLine(facts.state, facts.quietMinutes, facts.automatic);
     const can = buttons(facts, now);
     const rows: KeyValueRow[] = [
       { key: "Status", value: line.value, ...(line.mark ? { mark: line.mark } : {}), ...(line.meter !== undefined ? { meter: line.meter } : {}),
@@ -129,6 +140,7 @@ export function renderUpdates(cx: Ctx, pane: HTMLElement, source: UpdatesSource)
     back.dataset.tip = rollbackOffered(facts.rollback, now) && facts.rollback.available ? `Go back to ${facts.rollback.to}` : "Roll back is offered for 24 hours after an update";
     // A value the owner is typing is left alone: only a different stored value is put on screen.
     if (channel.value() !== facts.channel) channel.set(facts.channel);
+    if (automatic.value() !== facts.automatic) automatic.set(facts.automatic);
     if (quiet.value() !== facts.quietMinutes) quiet.set(facts.quietMinutes);
     history.set(facts.history.slice(0, HISTORY_SHOWN).map((entry): KeyValueRow => {
       const text = historyLine(entry, now);
@@ -140,5 +152,5 @@ export function renderUpdates(cx: Ctx, pane: HTMLElement, source: UpdatesSource)
   };
   paint();
   const stop = source.onChange(paint);
-  return () => { stop(); channel.dispose(); quiet.dispose(); status.dispose(); history.dispose(); root.remove(); };
+  return () => { stop(); channel.dispose(); automatic.dispose(); quiet.dispose(); status.dispose(); history.dispose(); root.remove(); };
 }

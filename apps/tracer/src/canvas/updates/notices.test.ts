@@ -16,6 +16,12 @@ describe("the Inbox item", () => {
     expect(double.facts().state.kind).toBe("applying");
   });
 
+  test("with automatic updates off the item says it waits", () => {
+    const item = inboxItemFor("0.5.0", 5, createUpdatesDouble("manual"), () => undefined, false);
+    expect(item.body).toContain("Automatic updates are off");
+    expect(item.body).not.toContain("by itself once");
+  });
+
   test("a refusal is said, not thrown", async () => {
     const double = createUpdatesDouble("ready");
     double.refuseNext("Only the owner can do this.");
