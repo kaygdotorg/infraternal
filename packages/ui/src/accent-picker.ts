@@ -23,7 +23,7 @@ const MIN_CONTRAST = 3;
 export const isAccent = (value: string): boolean => COLOUR.test(value);
 
 /** Builds the picker. `value` is "" for the theme's own accent; `onChange` runs only on a person's choice. */
-export function createAccentPicker(value: string, onChange: (colour: string) => void): HTMLElement {
+export function createAccentPicker(value: string, onChange: (colour: string) => void): HTMLElement & { setValue(colour: string): void } {
   let chosen = isAccent(value) ? value.toLowerCase() : "";
   const row = document.createElement("fieldset");
   row.className = "ui-accent";
@@ -72,5 +72,13 @@ export function createAccentPicker(value: string, onChange: (colour: string) => 
   const choose = (colour: string): void => { chosen = colour; update(); onChange(chosen); };
   custom.addEventListener("input", () => choose(custom.value));
   update();
-  return row;
+  return Object.assign(row, {
+    /** Applies a saved colour without sending another edit. */
+    setValue(colour: string) {
+      const next = isAccent(colour) ? colour.toLowerCase() : "";
+      if (chosen === next) return;
+      chosen = next;
+      update();
+    },
+  });
 }

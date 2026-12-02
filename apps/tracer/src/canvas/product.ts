@@ -50,7 +50,8 @@ import { onRoutesSource } from "./mesh/networks";
 import { createRowsDocs } from "./settings-rows/docs-adapter";
 import { createProductRows } from "./settings-rows/product-source";
 
-import { MemoryCanvasStore, type CanvasStore } from "./model/store";
+import type { CanvasStore } from "./model/store";
+import { FORMAT, VERSION, type CanvasDocument } from "./model/schema";
 import type { ConnectionSnapshot } from "../shell/sections/connection";
 import type { HostSetupHandoffs } from "../shell/sections/add-host";
 import type { EncryptedWorkspaceBinding } from "../shell/workspaces";
@@ -228,7 +229,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
       }
     }
   });
-  const store: CanvasStore = options.previewStore ?? (options.showShell ? new MemoryCanvasStore() : new ServerCanvasStore(connection, options.accountId, (definitive, _delayed, capacity) => {
+  const store: CanvasStore = options.previewStore ?? new ServerCanvasStore(connection, options.accountId, (definitive, _delayed, capacity) => {
     if (disposed) return;
     if (capacity) core.toast.show({ message: "This tab has too many unsaved layout changes. Connect before making more.", tone: "error", duration: 0 });
     else if (definitive) core.toast.show({ message: "That layout change was not saved. The saved layout is back.", tone: "error", duration: 5000 });
@@ -238,7 +239,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     if (!disposed) lookBridge()?.lookRefused(look);
   }, () => {
     if (!disposed) core.toast.show({ message: "A layout change may not have saved. The saved layout is shown.", tone: "error", duration: 5000 });
-  }));
+  });
   const pendingNotice = mountToast(core.stage, { aboveNotifications: true });
   // Shown only when an edit is still unsaved after about a second, so a normal move never flashes it (D358).
   const pendingWatch = watchPendingNotice(() => store.pending === true, {
@@ -333,7 +334,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   const mesh = createLazyMeshApi({ transport: connectionTransport(connection), pins: savedMesh?.layout.type === "graph" ? savedMesh.layout.pinned : {} });
   // A saved layout with a group needs the grouped module before its views are built (D212). Any other canvas starts the
   // fetch in createCanvas and does not wait for it.
-  if (saved && docHasGroups(saved)) await loadGroups();
+  if (!options.showShell && saved && docHasGroups(saved)) await loadGroups();
   // The account model and the Settings → Account rows are their own chunk (#330): they stay out of the critical class. It is
   // fetched with the card's code once the canvas is up, or at once when Settings → Account opens first. The shell rows below
   // are all that Settings needs synchronously: a row whose text is still undefined stays hidden and draws when the chunk lands.
@@ -390,9 +391,30 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     void loadAccount().then((session) => session.model.refresh?.()).catch(() => undefined);
   } } : {}) };
   if (options.showShell) {
+    const bridge = lookBridge();
+    let lookDocument: CanvasDocument = store.current?.() ?? saved ?? { format: FORMAT, version: VERSION, revision: 0, views: [] };
+    // Workspaces have their own store. Submit only a look edit against the latest canvas projection.
+    const offLookEdit = bridge?.onChange(() => {
+      const look = bridge.snapshot();
+      if (!look) return;
+      const before = store.current?.() ?? lookDocument;
+      lookDocument = { ...before, look };
+      void store.save(lookDocument, undefined, before);
+    });
+    /** Apply the journal projection and confirm it only once the store has no pending edits. */
+    const readLook = (): void => {
+      lookDocument = store.current?.() ?? lookDocument;
+      bridge?.apply(lookDocument.look);
+      if (store.pending !== true) bridge?.confirmed(lookDocument.look);
+    };
+    const offLookRead = store.subscribe(readLook);
+    readLook();
     /** The experimental frame uses the existing connection, with independent teardown. */
     const release = (): void => {
       disposed = true;
+      offLookEdit?.();
+      offLookRead();
+      store.dispose?.();
       offShellWelcome();
       offHosts?.();
       disposeTakeover(); offPending?.(); pendingWatch.dispose(); pendingNotice.dispose();
