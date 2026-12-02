@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/** Product-side bridge for a terminal action on a signed-in, visible tab. */
+import { EXTENSION_CHANNEL, isMuxBuffer, record } from "./channel";
+
+/** Configuration and account actions available through the browser profile. */
+export type ProfileRequest =
+  | { type: "status" | "identity" }
+  | { type: "pause" | "resume" | "signed-out"; id: string }
+  | { type: "redeem"; ticket: string };
+
+/** Open a one-use channel only when a product action needs the extension. */
+function requestPort(request: ProfileRequest | { type: "open"; id: string; ticket: string }): MessagePort {
+  const { port1, port2 } = new MessageChannel();
+  window.postMessage({ channel: EXTENSION_CHANNEL, request }, location.origin, [port2]);
+  return port1;
+}
+
+/** Run an explicit profile action with a deadline for tabs without the extension content script. */
+export function requestBrowserProfile(request: ProfileRequest): Promise<unknown> {
+  const port = requestPort(request);
+  return new Promise((resolve, reject) => {
+    // This one-shot deadline exists only while a user action is waiting for its response.
+    const deadline = setTimeout(() => finish(new Error("Browser extension unavailable")), 2500);
+    /** Dispose the bridge on success, denial, or timeout. */
+    function finish(error?: Error, result?: unknown): void {
+      clearTimeout(deadline);
+      port.postMessage({ type: "close" });
+      port.close();
+      if (error) reject(error);
+      else resolve(result);
+    }
+    port.onmessage = ({ data }) => {
+      const message = record(data);
+      if (message?.type === "result") finish(undefined, message.result);
+      else finish(new Error("Browser profile action refused"));
+    };
+  });
+}
+
+/** Open the extension's binary mux channel. A close event follows refusal, worker eviction, or pause. */
+export class ExtensionTerminalSocket extends EventTarget {
+  binaryType: BinaryType = "arraybuffer";
+  readyState: number = WebSocket.CONNECTING;
+  onopen: ((event: Event) => void) | null = null;
+  onmessage: ((event: MessageEvent<ArrayBuffer>) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  private readonly port: MessagePort;
+  private readonly deadline: ReturnType<typeof setTimeout>;
+
+  /** The tab obtains its one-use, session-bound ticket before constructing the socket. */
+  constructor(id: string, ticket: string) {
+    super();
+    this.port = requestPort({ type: "open", id, ticket });
+    // Bound outstanding admission only. A ready or closed port owns no deadline.
+    this.deadline = setTimeout(() => this.close(), 12_000);
+    this.port.onmessage = ({ data }) => {
+      const message = record(data);
+      if (message?.type === "closed") {
+        this.close();
+      } else if (message?.type === "ready" && this.readyState === WebSocket.CONNECTING) {
+        clearTimeout(this.deadline);
+        this.readyState = WebSocket.OPEN;
+        const event = new Event("open");
+        this.onopen?.(event);
+        this.dispatchEvent(event);
+      } else if (this.readyState === WebSocket.OPEN && message?.type === "bytes" && isMuxBuffer(message.bytes)) {
+        const event = new MessageEvent("message", { data: message.bytes });
+        this.onmessage?.(event);
+        this.dispatchEvent(event);
+      }
+    };
+  }
+
+  /** Send bounded binary frames used by the product's regular terminal multiplexer. */
+  send(data: ArrayBuffer | ArrayBufferView<ArrayBuffer>): void {
+    if (this.readyState !== WebSocket.OPEN) throw new DOMException("Socket is closed", "InvalidStateError");
+    const bytes = ArrayBuffer.isView(data)
+      ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
+      : data;
+    if (!isMuxBuffer(bytes)) throw new RangeError("Invalid mesh frame size");
+    this.port.postMessage({ type: "bytes", bytes });
+  }
+
+  /** Release the port and report closure exactly once so the terminal can resume on its fallback. */
+  close(code = 1000, reason = ""): void {
+    if (this.readyState === WebSocket.CLOSED) return;
+    this.readyState = WebSocket.CLOSED;
+    clearTimeout(this.deadline);
+    this.port.postMessage({ type: "close" });
+    this.port.close();
+    const event = new CloseEvent("close", { code, reason });
+    this.onclose?.(event);
+    this.dispatchEvent(event);
+  }
+}
