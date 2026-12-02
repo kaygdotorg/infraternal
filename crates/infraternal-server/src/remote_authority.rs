@@ -727,6 +727,7 @@ impl EnrollmentStore {
 
     /// Preserve the synchronous revocation contract for callers that require a
     /// durable host receipt. Only this request's watch is retained while offline.
+    #[cfg(any(feature = "ssh", feature = "mesh-transport-proof", test))]
     pub(crate) async fn commit_revocation(
         &self,
         transaction: sqlx::Transaction<'static, sqlx::Sqlite>,

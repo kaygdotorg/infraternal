@@ -1355,11 +1355,7 @@ mod tests {
                 Some("hosts:read"),
                 false,
             ),
-            (
-                infraternal_plugin_remote::REMOVE,
-                Some("hosts:write"),
-                false,
-            ),
+            (infraternal_plugin_remote::REMOVE, Some("hosts:write"), true),
             (
                 infraternal_plugin_ssh::manifest::START,
                 Some("hosts:write"),

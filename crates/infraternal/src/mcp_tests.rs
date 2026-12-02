@@ -163,13 +163,13 @@ async fn the_tools_are_the_governed_registry_entries() {
     };
     assert!(read("release_update_status"));
     assert!(!read("release_update_apply"));
-    // A roll back discards what was written since the database copy (J1494 S5).
+    // Rollback can discard writes since the backup. Person and host removal drop access.
     for tool in tools {
         assert_eq!(
             tool["annotations"]["destructiveHint"],
             matches!(
                 tool["name"].as_str(),
-                Some("release_update_rollback" | "people_remove_request")
+                Some("release_update_rollback" | "people_remove_request" | "remote_host_remove")
             ),
             "{}",
             tool["name"]

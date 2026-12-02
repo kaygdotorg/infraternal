@@ -123,7 +123,7 @@ impl Auth {
                 session.device,
                 Command::MeshMemberRemove {
                     intent,
-                    mesh: service,
+                    mesh: std::sync::Arc::new(service),
                 },
                 ApprovalSource {
                     address,
@@ -172,7 +172,7 @@ impl PeopleCommands {
                 approver: hash(token),
                 verified,
             };
-            (mesh.clone(), proof)
+            (std::sync::Arc::clone(mesh), proof)
         };
         let store = self.clone();
         let auth = auth.clone();

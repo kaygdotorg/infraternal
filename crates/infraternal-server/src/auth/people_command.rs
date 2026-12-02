@@ -137,7 +137,7 @@ enum Command {
     MeshMemberRemove {
         intent: infraternal_plugin_mesh::api::MeshDeletionTarget,
         #[serde(skip)]
-        mesh: infraternal_plugin_mesh::api::MeshService,
+        mesh: Arc<infraternal_plugin_mesh::api::MeshService>,
     },
     /// The exact root SSH target awaiting an owner tap (D339).
     #[cfg(feature = "ssh")]
