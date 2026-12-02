@@ -96,6 +96,20 @@ for (const size of [90, 130]) {
   });
 }
 
+test("a selected theme has one mark: its border, and no tick", async ({ page }) => {
+  await open(page, 390, "#/settings/themes");
+  await expect(page.locator(".ui-theme[data-selected]:visible")).toHaveCount(1);
+  await expect(page.locator(".sh-root :is(.ui-theme-tick, .ui-sp-tick):visible")).toHaveCount(0);
+});
+
+test("the first group of every page starts at the content's edge", async ({ page }) => {
+  for (const hash of ["#/console", "#/settings/layout", "#/mesh/access-rules", "#/mesh/nodes/1"]) {
+    await open(page, 1440, hash);
+    const margin = await page.locator(".sh-content:visible :is(.ui-kv-group, .ui-ts-title):visible").first().evaluate((title) => getComputedStyle(title).marginTop);
+    expect.soft(margin, `${hash} opens without a gap above its first group`).toBe("0px");
+  }
+});
+
 test("the arrows preview a row, Escape goes back and Return keeps it", async ({ page }) => {
   await open(page, 1440, "#/console");
   const at = page.url();
@@ -249,7 +263,7 @@ test("the Quick Terminal is one card that drags, resizes, docks and grows out of
   await expect(card).toBeVisible();
   // The copy of the search leaves when the card is its own size.
   await expect(page.locator(".ui-follow-ghost")).toHaveCount(0);
-  await expect.poll(() => card.evaluate((el) => Math.abs(el.getBoundingClientRect().width - el.offsetWidth))).toBeLessThan(0.5);
+  await expect.poll(() => card.evaluate((el: HTMLElement) => Math.abs(el.getBoundingClientRect().width - el.offsetWidth))).toBeLessThan(0.5);
   const at = (await card.boundingBox())!;
   expect(at.x).not.toBeCloseTo(palette.x, 0);
   // Drag by the header's empty part.

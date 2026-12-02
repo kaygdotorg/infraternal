@@ -119,7 +119,9 @@
 /* One scale: H1, H2 at 1.2 times the row text, row, caption. An H2 (a group's heading) stands on its card's outer left
    edge, is not capitals, and has more room above than below. */
 .sh-root :is(.ui-kv-group, .ui-ts-title) { margin: var(--sh-h2-above) 0 0; padding: 0 0 var(--sh-h2-below); font: var(--sh-type-h2); letter-spacing: var(--ui-tracking); text-transform: none; color: var(--fg); }
-.sh-root .sh-content > :is(.sh-group, section):first-of-type > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
+/* The first group of any page stands right under the H1 (or its tools), at one distance on every page. */
+.sh-root .sh-content > :is(.ui-kv, .ui-grouped-list):not(:is(.ui-kv, .ui-grouped-list) ~ *) > :first-child > .ui-kv-group:first-child,
+.sh-root .sh-content > :is(.sh-group, .ui-grouped-section):not(:is(.sh-group, .ui-grouped-section) ~ *) > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
 .sh-root .ui-grouped-section + .ui-grouped-section { margin-top: 0; }
 @media (pointer: coarse) { .sh-root .ui-row-card { --ui-row-separator-inset: var(--sh-row-pad); } }
 .terminal-screen[data-shell][data-shader-bg] { background: transparent; }
@@ -268,7 +270,7 @@
 .sh-root .ui-setting .ui-tab::after { content: ""; position: absolute; inset-inline: 0; inset-block: calc((var(--sh-segment) - var(--sh-control)) / 2); }
 .sh-root .ui-setting .ui-tabs-capsule { top: var(--sh-space-2); bottom: var(--sh-space-2); }
 /* A changed switch shows its state; no undo button stands beside it, and no tick beside a chosen theme (owner, 2026-12-02). */
-.sh-root :is(.ui-setting-reset, .ui-theme-tick, .ui-sp-tick, .ui-theme-meta) { display: none; }
+.sh-root :is(.ui-setting-reset, .ui-theme[data-selected] .ui-theme-tick, .ui-sp-tick, .ui-theme-meta) { display: none; }
 .sh-root .ui-theme-strip { padding-top: var(--sh-space-4); }
 .sh-root .ui-setting[data-found] { animation-duration: 300ms; }
 @media (pointer: coarse) { .sh-root .ui-row-card > .ui-setting { min-height: var(--sh-row-two); } }
