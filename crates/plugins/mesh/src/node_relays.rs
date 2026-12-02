@@ -647,6 +647,20 @@ impl RelayManager {
         }
     }
 
+    /// The relay and carrier selected for this pair. A connected standby alone does not
+    /// establish that the pair uses a relay.
+    pub(super) fn active_relay(&self, node: NodeId) -> Option<(String, &'static str)> {
+        let state = lock(&self.state);
+        let paths = state.paths.as_ref()?;
+        let (slot, transport) = paths.running.active_carrier(label(node))?;
+        let name = paths
+            .specs
+            .get(paths.running.relay_index(slot))?
+            .name
+            .clone();
+        Some((name, transport))
+    }
+
     /// The relays this node knows, the role it serves and its relayed pairs, for
     /// `mesh.status` and `relay status`.
     pub(super) fn status(&self) -> serde_json::Value {

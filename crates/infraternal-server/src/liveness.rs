@@ -692,6 +692,7 @@ mod tests {
         );
     }
 
+    /// Checks both loopback allowance boundaries from probe issuance [D300].
     #[tokio::test(start_paused = true)]
     async fn host_link_doubts_on_the_first_miss_and_retires_on_the_second() {
         let mut route = Liveness::host_link();
@@ -701,6 +702,7 @@ mod tests {
         tokio::time::advance(TICK).await;
         route.ping();
         let budget = route.budget;
+        assert_eq!(budget, Duration::from_millis(250));
         tokio::time::advance(budget).await;
         assert!(
             !route.doubt_started(),
