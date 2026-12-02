@@ -6,11 +6,11 @@
 use super::{discard_name, invalid, read, word};
 use crate::wire::{PixelFormat, VERSION_3_8};
 use openssl::bn::{BigNum, BigNumContext};
-use openssl::hash::{MessageDigest, hash};
+use openssl::hash::{DigestBytes, MessageDigest, hash};
 use openssl::rand::rand_bytes;
 use openssl::symm::{Cipher, Crypter, Mode};
 use std::io::{self, Read, Write};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Built-in Mac protocol banner observed before the standard version reply.
 const APPLE_BANNER: &[u8; 12] = b"RFB 003.889\n";
@@ -141,9 +141,10 @@ fn send_credentials(
             .map_err(crypto_error)?,
     );
     let mut key = hash(MessageDigest::md5(), &secret).map_err(crypto_error)?;
-    let mut sealed =
-        Crypter::new(Cipher::aes_128_ecb(), Mode::Encrypt, &key, None).map_err(crypto_error)?;
-    key.fill(0);
+    let mut sealed = setup_cipher_and_wipe(&mut key, |key| {
+        Crypter::new(Cipher::aes_128_ecb(), Mode::Encrypt, key, None)
+    })
+    .map_err(crypto_error)?;
     sealed.pad(false);
     let mut fields = Zeroizing::new([0; FIELD_BYTES * 2]);
     rand_bytes(&mut fields[..]).map_err(crypto_error)?;
@@ -167,7 +168,46 @@ fn send_credentials(
     stream.flush()
 }
 
+/// Clears the digest handed to OpenSSL before returning either setup result.
+fn setup_cipher_and_wipe<T, E>(
+    digest: &mut DigestBytes,
+    setup: impl FnOnce(&[u8]) -> Result<T, E>,
+) -> Result<T, E> {
+    let result = setup(digest);
+    digest[..].zeroize();
+    result
+}
+
 /// Uses a stable diagnostic even if the platform crypto library fails.
 fn crypto_error(_: openssl::error::ErrorStack) -> io::Error {
     io::Error::other("Screen Sharing credential exchange failed")
+}
+
+#[cfg(test)]
+mod tests {
+    //! The disposable digest can be inspected at the cipher setup boundary.
+
+    use super::*;
+
+    /// Cipher setup clears the exact storage passed to OpenSSL, even on a setup error.
+    #[test]
+    fn setup_wipes_derived_digest_on_success_and_failure() {
+        for key_length in [16, 15] {
+            let mut digest = hash(MessageDigest::md5(), b"synthetic shared value").unwrap();
+            assert!(digest.iter().any(|&byte| byte != 0));
+            let result = setup_cipher_and_wipe(&mut digest, |key| {
+                Crypter::new(
+                    Cipher::aes_128_ecb(),
+                    Mode::Encrypt,
+                    &key[..key_length],
+                    None,
+                )
+            });
+            assert_eq!(result.is_ok(), key_length == 16);
+            assert!(
+                digest.iter().all(|&byte| byte == 0),
+                "derived digest still present"
+            );
+        }
+    }
 }
