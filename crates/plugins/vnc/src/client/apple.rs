@@ -12,7 +12,7 @@ use openssl::symm::{Cipher, Crypter, Mode};
 use std::io::{self, Read, Write};
 use zeroize::{Zeroize, Zeroizing};
 
-/// Built-in Mac protocol banner observed before the standard version reply.
+/// Built-in Mac protocol version that reaches `ServerInit` when echoed exactly.
 const APPLE_BANNER: &[u8; 12] = b"RFB 003.889\n";
 /// Account login that uses the legacy Apple credential exchange.
 const APPLE_ACCOUNT_LOGIN: u8 = 30;
@@ -37,7 +37,9 @@ pub(super) fn login(
     if &version != APPLE_BANNER && &version != VERSION_3_8 {
         return Err(invalid("Unsupported built-in Screen Sharing banner"));
     }
-    stream.write_all(VERSION_3_8)?;
+    // The login window on macOS 26.5.2 stalls after account authentication
+    // if a peer offers the Apple version and the client replies with RFB 3.8.
+    stream.write_all(&version)?;
     stream.flush()?;
 
     let count = usize::from(read::<1>(stream)?[0]);
