@@ -1,8 +1,7 @@
 /** Mounts the authenticated terminal shell, theme controls, host tree, and mobile key tray. */
 import { rankByTitle } from "./palette-rank";
 import { paletteSearchDocument, paletteSearchMatches, paletteSearchWords, type PaletteSearchDocument } from "./palette-search";
-import { createPaletteIndex } from "./palette-index";
-import type { SearchIndex } from "./search-contract";
+import type { createPaletteIndex } from "./palette-index";
 import type { WindowPlacement } from "./shell/registry";
 import { bindInputToolbar } from "../../../packages/ui/src/input-toolbar";
 import { branchedMenu, type BranchSection, type BranchedMenu, type BranchedOptions } from "../../../packages/ui/src/branched";
@@ -154,7 +153,7 @@ export interface CoreScreen {
    */
   addPaletteSearch(search: (query: string) => Promise<PaletteEntry[]>): () => void;
   /** Uses the shared search catalogue during this shell's lifetime. */
-  usePaletteIndex(create: () => SearchIndex): () => void;
+  usePaletteIndex(create: () => ReturnType<typeof createPaletteIndex>): () => void;
   /** Refreshes visible contextual rows after authoritative data changes, keeping the query and selected action. */
   refreshPalette(): void;
   /**
@@ -661,7 +660,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   let extraRows: PaletteEntry[] = [];
   let searchTurn = 0;
   let visibleEntries: PaletteEntry[] = [];
-  let createIndex: (() => SearchIndex) | undefined;
+  let createIndex: (() => ReturnType<typeof createPaletteIndex>) | undefined;
   let paletteIndex: ReturnType<typeof createPaletteIndex> | undefined;
   let indexedRows: PaletteEntry[] = [];
   let indexedQuery: string | undefined;
@@ -745,7 +744,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   /** Replaces the worker catalogue only when its scope or its providers change. */
   const indexEntries = (): void => {
     if (!createIndex) return;
-    paletteIndex ??= createPaletteIndex(createIndex());
+    paletteIndex ??= createIndex();
     paletteIndex.replace(scopedEntries ?? entries);
     indexedQuery = undefined;
     indexedRows = [];
@@ -1151,12 +1150,13 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       event.preventDefault();
     }
   });
-  paletteResults.addEventListener("scroll", () => {
+  /** Installed only for the opted-in shell, which uses paged search results. */
+  const scrollIndex = (): void => {
     if (palette.hidden || !indexedMore || indexPending) return;
     if (paletteResults.scrollHeight - paletteResults.scrollTop - paletteResults.clientHeight <= 64) {
       loadIndexPage(paletteInput.value, visibleEntries[selected]?.action);
     }
-  }, { passive: true });
+  };
   // Hover selects the row under a moving pointer, so a font row previews on hover like it does
   // on arrow keys. Only real movement counts: arrowing scrolls rows under a resting pointer, and
   // that must not steal the selection back.
@@ -1872,9 +1872,11 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     usePaletteIndex(create) {
       if (!palette.hidden) setPalette(false);
       createIndex = create;
+      paletteResults.addEventListener("scroll", scrollIndex, { passive: true });
       return () => {
         if (createIndex !== create) return;
         if (!palette.hidden) setPalette(false);
+        paletteResults.removeEventListener("scroll", scrollIndex);
         createIndex = undefined;
       };
     },
@@ -1987,6 +1989,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       keyblur.classList.remove("is-away");
     },
     dispose() {
+      if (createIndex) paletteResults.removeEventListener("scroll", scrollIndex);
       closeIndex();
       toast.dispose();
       overlayWatch.disconnect();

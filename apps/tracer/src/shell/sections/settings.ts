@@ -13,6 +13,7 @@ import { onUpdatesSource } from "../../canvas/updates/source";
 import type { SettingsPanelContext } from "../../canvas/views/settings-body.on-demand";
 import type { PaletteEntry } from "../../core-screen";
 import { onDemand } from "../../on-demand";
+import { createPaletteIndex } from "../../palette-index";
 import type { SearchIndex } from "../../search-contract";
 import { createListSearch } from "../list-search";
 import { appShellEnabled, setAppShellEnabled } from "../preferences";
@@ -365,7 +366,8 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
   const offEntries = deps.rows.outline?.onEntries?.(refresh);
   const offRoutes = onRoutesSource(refresh);
   const offUpdates = onUpdatesSource(refresh);
-  const stopIndex = deps.createSearchIndex && deps.core.usePaletteIndex(deps.createSearchIndex);
+  const search = deps.createSearchIndex;
+  const stopIndex = search && deps.core.usePaletteIndex(() => createPaletteIndex(search()));
   return () => {
     stopProvider();
     stopIndex?.();
