@@ -185,6 +185,23 @@ pub fn start<T: DeviceTransports>(
     }
 }
 
+/// Point `key` at `endpoint` in `device`; returns `false` if the peer was removed.
+#[cfg(feature = "relay")]
+async fn point_at<T: DeviceTransports>(
+    device: &Device<T>,
+    key: &x25519::PublicKey,
+    endpoint: SocketAddr,
+) -> bool {
+    let pointed = device
+        .write(async |device| {
+            device
+                .modify_peer(key, |peer| peer.set_endpoint(Some(endpoint)))
+                .await
+        })
+        .await;
+    matches!(pointed, Ok(true))
+}
+
 /// Ask `key` at `endpoint` until it answers there; `false` if the engine no longer has the peer.
 #[cfg(feature = "relay")]
 async fn prove<T: DeviceTransports>(
@@ -193,23 +210,20 @@ async fn prove<T: DeviceTransports>(
     endpoint: SocketAddr,
 ) -> bool {
     let key = x25519::PublicKey::from(key.0);
+    // Point at `endpoint` before the unwaited initiation too so it goes to the direct path
+    // rather than a held relay shim, and evicts any pre-move initiation from the engine's
+    // two-slot handshake history (#580, J1716).
+    if !point_at(device, &key, endpoint).await || device.rehandshake_all(&[key]).await.is_err() {
+        return false;
+    }
     let mut pause = MISMATCH_PAUSE;
     loop {
-        // The first of the two initiations; nothing waits for it alone.
-        if device.rehandshake_all(&[key]).await.is_err() {
-            return false;
-        }
         // Relayed data may have moved the engine's endpoint back to the shim since
-        // `move_direct` or the previous attempt; re-point right before the waited initiation
-        // (#580, J1707 P2).
-        let pointed = device
-            .write(async |device| {
-                device
-                    .modify_peer(&key, |peer| peer.set_endpoint(Some(endpoint)))
-                    .await
-            })
-            .await;
-        if !matches!(pointed, Ok(true)) {
+        // `move_direct` or the previous attempt; re-point right before the waited initiation.
+        // Sending one initiation per attempt keeps the previous attempt's initiation in the
+        // engine's two-slot history so a late first reply (e.g. a 1-2 s radio wake) still
+        // completes the proof (#580, J1716).
+        if !point_at(device, &key, endpoint).await {
             return false;
         }
         match tokio::time::timeout(ATTEMPT, device.rehandshake(&key)).await {

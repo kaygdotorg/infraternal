@@ -727,7 +727,7 @@ impl Engine {
                 .map_err(|_| io::ErrorKind::BrokenPipe)?;
             result.recv().map_err(|_| io::ErrorKind::BrokenPipe)??;
             let proof: infraternal_mesh_node::relay_path::DirectProof =
-                Box::pin(async move { proof.await.unwrap_or(false) });
+                Box::pin(async move { proof.await.ok() });
             Ok(proof)
         })
     }
@@ -1945,21 +1945,13 @@ impl RuntimeState {
             drop(guard);
             pre_admitted = true;
         }
+        #[cfg(feature = "relay")]
+        let overwritten: BTreeSet<PublicKey> = changed
+            .iter()
+            .map(|peer| PublicKey(*peer.public_key.as_bytes()))
+            .filter(|key| !kept.contains(key))
+            .collect();
         if !changed.is_empty() || !retired.is_empty() {
-            // Drop running direct proofs for retired or re-addressed peers before writing peers
-            // so an in-flight proof cannot overwrite the snapshot's endpoint (#580, J1707 P1).
-            #[cfg(feature = "relay")]
-            {
-                for key in &retired {
-                    self.proofs.remove(key);
-                }
-                for peer in &changed {
-                    let key = PublicKey(*peer.public_key.as_bytes());
-                    if !kept.contains(&key) {
-                        self.proofs.remove(&key);
-                    }
-                }
-            }
             // One device transaction: packet workers never see a half-applied snapshot.
             //
             // `add_or_update_peers` overwrites every field of a changed peer, including the
@@ -2000,6 +1992,12 @@ impl RuntimeState {
             self.installed_keys.remove(&key);
         }
         self.installed_keys.extend(added);
+        // Drop running direct proofs only after the device write succeeds, using the same
+        // rule as Mac `apply`: retired peers and changed peers whose address was not kept
+        // (#580, J1716).
+        #[cfg(feature = "relay")]
+        self.proofs
+            .retain(|key, _| self.installed_keys.contains(key) && !overwritten.contains(key));
         self.config = Some(config);
         let _ = self.rehandshake_all(readdressed);
         Ok(self.info.clone())
@@ -4026,12 +4024,11 @@ mod tests {
             "an old relay reply or a reply over the relay must leave the direct proof pending"
         );
         // A reply from another address of the peer does not prove this one. The engine is
-        // pointed at the direct address again and asks once more.
+        // pointed at the direct address again and asks once more (one initiation per retry).
         other
             .send_to(&response, initiator)
             .await
             .expect("deliver the reply elsewhere");
-        let _ = held_handshake_response(&direct, &mut peer).await;
         let (response, _) = held_handshake_response(&direct, &mut peer).await;
         assert!(proof.try_recv().is_err(), "only the direct address counts");
         direct
@@ -4121,6 +4118,184 @@ mod tests {
         .await
         .expect("an unwatched proof ends at once");
         state.stop().await;
+    }
+
+    /// Linux `apply`, `engine_stopped`, and `stop` clear running direct proofs, and
+    /// `direct_proof` retries within `ATTEMPT` (2 s) while still accepting a late first reply
+    /// arriving after the retry (e.g. a 1-2 s radio wake; #580, J1716 variants 4, 6, 7).
+    #[cfg(feature = "relay")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_proof_lifecycle_and_late_first_reply() {
+        use super::{
+            Health, LinuxPacketIo, PacketFilter, PendingDevice, RuntimeInfo, RuntimeState, bind_udp,
+        };
+        use gotatun::{
+            noise::{Tunn, index_table::IndexTable, rate_limiter::RateLimiter},
+            x25519::{PublicKey as EngineKey, StaticSecret},
+        };
+        use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
+        use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+
+        let direct = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("direct path");
+        let newer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("newer path");
+        let direct_addr = direct.local_addr().expect("direct address");
+        let newer_addr = newer.local_addr().expect("newer address");
+        let node_secret = StaticSecret::from([31; 32]);
+        let peer_secret = StaticSecret::from([32; 32]);
+        let remote_key = EngineKey::from(&peer_secret);
+        let peer_key = PublicKey(*remote_key.as_bytes());
+        let mut peer = Tunn::new(
+            peer_secret,
+            EngineKey::from(&node_secret),
+            None,
+            None,
+            IndexTable::from_os_rng(),
+            Arc::new(RateLimiter::new(&remote_key, 100)),
+        );
+        let mut config = one_peer_config(Some(direct_addr));
+        config
+            .peers
+            .get_mut(&NodeId(1))
+            .expect("test peer")
+            .peer
+            .key = peer_key;
+        let (_kernel, device_fd) = socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+        )
+        .expect("TUN stand-in");
+        let health = Arc::new(Health::default());
+        let filter = Arc::new(
+            PacketFilter::new(
+                &config,
+                infraternal_mesh::proxy_ports::MeshProxyIngress::default(),
+            )
+            .expect("compile the fixture policy"),
+        );
+        let tun = LinuxPacketIo::new(
+            crate::gotatun_tun::LinuxTun::from_fd(device_fd, true, Arc::clone(&health.refused))
+                .expect("register the fixture tunnel"),
+            filter,
+        );
+        let (factory, port) = bind_udp(
+            Request {
+                port: 0,
+                allow_fallback: true,
+            },
+            node_secret.clone(),
+        )
+        .await
+        .expect("engine socket");
+        let mut state = RuntimeState {
+            tun: Some(tun),
+            installed_keys: std::collections::BTreeSet::new(),
+            device: None,
+            handshakes: tokio::task::JoinSet::new(),
+            pending: Some(PendingDevice {
+                factory,
+                private_key: node_secret,
+            }),
+            config: Some(config.clone()),
+            info: RuntimeInfo {
+                interface: "test-tun".to_owned(),
+                port,
+                thp_disabled: true,
+                offloads_enabled: true,
+                probes: None,
+            },
+            health,
+            restart_at: None,
+            walks: crate::candidate_walks::Walks::default(),
+            relayed: BTreeMap::new(),
+            proofs: BTreeMap::new(),
+        };
+        state.start_device(&config).await.expect("start the engine");
+
+        // Variant 7 + late first reply: attempt 2 arrives within 3.5 s (fails if ATTEMPT is 6 s),
+        // and a late reply to attempt 1 still completes the proof after attempt 2 sent.
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        state
+            .prove_direct(peer_key, direct_addr, None, answered)
+            .await;
+        let _ = held_handshake_response(&direct, &mut peer).await;
+        let (first_reply, initiator) = held_handshake_response(&direct, &mut peer).await;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(3500),
+            held_handshake_response(&direct, &mut peer),
+        )
+        .await
+        .expect("second proof attempt must fire within 3.5 s (ATTEMPT = 2 s)");
+        direct
+            .send_to(&first_reply, initiator)
+            .await
+            .expect("deliver late first reply");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), proof)
+                .await
+                .expect("late first reply must still complete the proof")
+                .expect("proof channel stays open")
+        );
+
+        // Variant 4: `apply` re-addressing a peer drops its running proof after the device write.
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        state
+            .prove_direct(peer_key, direct_addr, None, answered)
+            .await;
+        let mut next = config.clone();
+        next.version = 2;
+        next.peers
+            .get_mut(&NodeId(1))
+            .expect("test peer")
+            .peer
+            .endpoint = Some(newer_addr);
+        state
+            .apply(next, &BTreeMap::new())
+            .await
+            .expect("apply updated endpoint");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), proof)
+                .await
+                .expect("apply must abort the running proof")
+                .is_err()
+        );
+        assert!(state.proofs.is_empty());
+
+        // Variant 6: `engine_stopped` and `stop` clear running proofs.
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        state
+            .prove_direct(peer_key, newer_addr, None, answered)
+            .await;
+        state.engine_stopped().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), proof)
+                .await
+                .expect("engine_stopped must abort the running proof")
+                .is_err()
+        );
+        assert!(state.proofs.is_empty());
+
+        state
+            .start_device(&config)
+            .await
+            .expect("restart the engine");
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        state
+            .prove_direct(peer_key, direct_addr, None, answered)
+            .await;
+        state.stop().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), proof)
+                .await
+                .expect("stop must abort the running proof")
+                .is_err()
+        );
+        assert!(state.proofs.is_empty());
     }
 
     /// A freshly started Linux `GotaTun` device (first `apply` from `device = None`) installs

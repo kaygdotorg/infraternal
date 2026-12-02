@@ -979,8 +979,7 @@ impl Worker {
                 })
                 .map_err(|_| io::ErrorKind::BrokenPipe)?;
             result.recv().map_err(|_| io::ErrorKind::BrokenPipe)??;
-            let proof: crate::relay_path::DirectProof =
-                Box::pin(async move { proof.await.unwrap_or(false) });
+            let proof: crate::relay_path::DirectProof = Box::pin(async move { proof.await.ok() });
             Ok(proof)
         })
     }
@@ -1365,14 +1364,6 @@ impl<H: HostNet> RuntimeState<H> {
             drop(admission);
             pre_admitted = true;
         }
-        // Drop running direct proofs for retired or re-addressed peers before writing peers so
-        // an in-flight proof cannot overwrite the snapshot's endpoint (#580, J1707 P1).
-        #[cfg(feature = "relay")]
-        {
-            let readdressed = walks::readdressed(old_config.as_ref(), &config);
-            self.proofs
-                .retain(|key, _| admitted.contains(key) && !readdressed.contains(key));
-        }
         // An authority replacement may have reached this path because the installed keys
         // disagreed with the snapshot. Rebuild from the complete list in that case.
         #[cfg(feature = "relay")]
@@ -1390,18 +1381,23 @@ impl<H: HostNet> RuntimeState<H> {
             )
             .await
         } else {
-            replace_peers::<H>(device, peers).await
+            replace_peers::<H>(device, peers)
+                .await
+                .map(|()| BTreeSet::new())
         };
-        if let Err(error) = peers_applied {
-            if rollback_on_failure {
-                if pre_admitted {
-                    let mut admission = self.admission.write().await;
-                    admission.set_peers(previous_admitted);
+        let overwritten = match peers_applied {
+            Ok(overwritten) => overwritten,
+            Err(error) => {
+                if rollback_on_failure {
+                    if pre_admitted {
+                        let mut admission = self.admission.write().await;
+                        admission.set_peers(previous_admitted);
+                    }
+                    rollback_device::<H>(device, old_config.as_ref(), old_mtu, utun).await;
                 }
-                rollback_device::<H>(device, old_config.as_ref(), old_mtu, utun).await;
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         let mut added = BTreeSet::new();
         let mut changed = BTreeSet::new();
         let mut removed = BTreeSet::new();
@@ -1466,10 +1462,17 @@ impl<H: HostNet> RuntimeState<H> {
         #[cfg(feature = "relay")]
         {
             self.base_budgets = base_budgets;
+            // Drop running direct proofs only after the transaction succeeds, using the same
+            // rule as Linux `apply`: retired peers and changed peers whose address was not kept
+            // (#580, J1716).
+            self.proofs
+                .retain(|key, _| admitted.contains(key) && !overwritten.contains(key));
             self.relayed.retain(|key, _| admitted.contains(key));
             self.left_shims.retain(|key, _| admitted.contains(key));
             self.relay_mtus.retain(|key, _| admitted.contains(key));
         }
+        #[cfg(not(feature = "relay"))]
+        let _ = overwritten;
         #[cfg(feature = "mesh-dns")]
         {
             let resolver = self
@@ -3141,8 +3144,7 @@ mod relay_tests {
                 "an answer that did not come from the direct endpoint proved it"
             );
         }
-        // It asks the direct endpoint once more, and that answer counts.
-        let _ = answer_initiation(&paths.direct, &mut paths.tunnel).await;
+        // It asks the direct endpoint once more (one initiation per retry), and that answer counts.
         let (reply, _) = answer_initiation(&paths.direct, &mut paths.tunnel).await;
         paths.direct.send_to(&reply, engine).await.unwrap();
         assert!(
@@ -3313,5 +3315,87 @@ mod relay_tests {
                 .unwrap()
         );
         let _ = paths.state.stop().await;
+    }
+
+    /// Snapshot `apply`, `replace_authority`, and `stop` drop running direct proofs for
+    /// affected peers (after the device write in `apply`; #580, J1716 variants 3, 5, 6).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_apply_replace_authority_and_stop_abort_running_direct_proofs() {
+        use std::time::Duration;
+
+        let mut paths = two_paths().await;
+        let newer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let newer_addr = newer.local_addr().unwrap();
+
+        // Variant 3: `apply` re-addressing a peer drops its running proof.
+        let left = paths
+            .state
+            .move_direct(paths.key, paths.direct_addr)
+            .await
+            .unwrap();
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        paths
+            .state
+            .prove_direct(paths.key, paths.direct_addr, left, answered)
+            .await;
+        let _ = answer_initiation(&paths.direct, &mut paths.tunnel).await;
+        let mut next = paths.state.config.clone().unwrap();
+        next.version = 2;
+        next.peers.values_mut().next().unwrap().peer.endpoint = Some(newer_addr);
+        let budgets = PathBudgets {
+            route_mtus: BTreeMap::new(),
+            interface_mtu: 1280,
+        };
+        paths
+            .state
+            .apply(next.clone(), budgets.clone(), &BTreeMap::new())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), proof)
+                .await
+                .expect("apply must abort the running proof")
+                .is_err()
+        );
+        assert!(paths.state.proofs.is_empty());
+
+        // Variant 5: `replace_authority` clears running proofs.
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        paths
+            .state
+            .prove_direct(paths.key, paths.direct_addr, left, answered)
+            .await;
+        let mut replaced = next.clone();
+        replaced.version = 3;
+        replaced.peers.values_mut().next().unwrap().peer.endpoint = Some(paths.direct_addr);
+        paths
+            .state
+            .replace_authority(replaced, budgets)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), proof)
+                .await
+                .expect("replace_authority must abort the running proof")
+                .is_err()
+        );
+        assert!(paths.state.proofs.is_empty());
+
+        // Variant 6: `stop` clears running proofs.
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        paths
+            .state
+            .prove_direct(paths.key, paths.direct_addr, left, answered)
+            .await;
+        let _ = paths.state.stop().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), proof)
+                .await
+                .expect("stop must abort the running proof")
+                .is_err()
+        );
+        assert!(paths.state.proofs.is_empty());
     }
 }
