@@ -66,6 +66,9 @@ pub(super) async fn permit(
     let host = request.host_id;
     // Ownership first, as on the server path: nobody learns about another
     // person's machine.
+    // D421: who added the machine no longer decides who may use it. This check
+    // stays only until the access-rules slice replaces it; add no other check on
+    // `owner_id` here.
     owns_remote_host(state, user, host)
         .await
         .map_err(|()| unavailable())?;

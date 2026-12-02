@@ -3510,6 +3510,9 @@ async fn terminal_agent(
 ///
 /// Run this before telling a person anything about a host the browser named: a host ID from the
 /// browser is untrusted, and a non-owner must learn nothing about it, not even that it exists.
+///
+/// D421: the person who added a machine no longer decides who may use it. The access-rules slice
+/// replaces this check; do not add other checks on `remote_hosts.owner_id`.
 #[cfg(feature = "remote")]
 async fn owns_remote_host(state: &WebSocketState, user: &str, host: uuid::Uuid) -> Result<(), ()> {
     let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND owner_id=? AND revoked_at IS NULL AND mode IN ('rootless','rootful'))")
