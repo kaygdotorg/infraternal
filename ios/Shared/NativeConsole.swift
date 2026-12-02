@@ -1,6 +1,7 @@
 /// Person sign-in and terminal transport shared by the Mac and iPhone apps.
 
 import AuthenticationServices
+import Network
 import Security
 import SwiftUI
 #if os(macOS)
@@ -67,16 +68,19 @@ private enum ConsoleFailure: Error {
 }
 
 /// The network layer sends explicit credentials only to the URLs supplied by Rust.
-private final class ConsoleNetwork: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+private final class ConsoleNetwork: Sendable {
     /// Both HTTP and the WebSocket use one ephemeral session with no cookie or credential cache.
-    private lazy var session: URLSession = {
+    private let session: URLSession
+
+    /// Initialize once before refresh and sign-out can call into the same transport.
+    init() {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = 20
-        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
-    }()
+        session = URLSession(configuration: config, delegate: ConsoleRedirects(), delegateQueue: nil)
+    }
 
     /// Create the system request from the validated Rust request.
     private func request(_ core: HttpRequest) throws -> URLRequest {
@@ -108,27 +112,19 @@ private final class ConsoleNetwork: NSObject, URLSessionWebSocketDelegate, @unch
         return socket
     }
 
-    /// Stop a redirect before forwarding any credential or verifier.
+    /// Invalidate the session when its Console is torn down to release the delegate.
+    func close() { session.invalidateAndCancel() }
+}
+
+/// Reject redirects so the initiating origin is the only receiver of a credential.
+private final class ConsoleRedirects: NSObject, URLSessionTaskDelegate {
+    /// Refuse the proposed URL before URLSession makes a second request.
     func urlSession(
         _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
     ) {
         completionHandler(nil)
     }
-
-    /// No app-level callback is needed once the binary pump sees socket failure.
-    func urlSession(
-        _ session: URLSession, webSocketTask: URLSessionWebSocketTask,
-        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?
-    ) {}
-
-    /// URLSession owns the transport handshake.
-    func urlSession(
-        _ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?
-    ) {}
-
-    /// Invalidate the session when its Console is torn down to release the delegate.
-    func close() { session.invalidateAndCancel() }
 }
 
 /// Retains the window that started the system authentication sheet.
@@ -167,6 +163,10 @@ final class NativeConsoleModel: NSObject, ObservableObject {
     @Published private(set) var busy = false
     /// Feedback from the current action or connection.
     @Published private(set) var status = ""
+    /// Offer a manual retry when the bounded reconnect burst is spent.
+    @Published private(set) var canRetry = false
+    /// Keep the warning visible while switching or reconnecting.
+    @Published private(set) var inputUnconfirmed = false
     /// The shared native screen fed by the Rust transport.
     let screen = NativeTerminalScreen()
 
@@ -188,8 +188,12 @@ final class NativeConsoleModel: NSObject, ObservableObject {
     private var outbox: AsyncStream<Data>.Continuation?
     /// Whether Keychain restoration has been attempted.
     private var restored = false
-    /// Whether the user will need to check typing after a writer replacement.
-    private var inputUnconfirmed = false
+    /// Wait for the path monitor's first event before starting network work.
+    private var pathAvailable = false
+    /// Ignore late path events or teardown from a previous foreground task.
+    private var pathMonitorID: ObjectIdentifier?
+    /// Only a stable connection replenishes the automatic retry budget.
+    private var connectedAt: ContinuousClock.Instant?
 
     /// Prefill the machine's server when it is already known.
     init(origin: String) {
@@ -204,6 +208,40 @@ final class NativeConsoleModel: NSObject, ObservableObject {
         guard let person, let identity else { return nil }
         return "native-console-selection|\(person.server())|\(identity.userId)"
     }
+
+    /// Follow route changes while this Console is active. An offline route arms no timer.
+    func monitorPath() async {
+        let monitor = NWPathMonitor()
+        let id = ObjectIdentifier(monitor)
+        pathMonitorID = id
+        pathAvailable = false
+        let (paths, changes) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        monitor.pathUpdateHandler = { path in changes.yield(path.status == .satisfied) }
+        monitor.start(queue: .init(label: "org.infraternal.console.path"))
+        defer {
+            changes.finish()
+            monitor.pathUpdateHandler = nil
+            monitor.cancel()
+            if pathMonitorID == id {
+                pathMonitorID = nil
+                pathAvailable = false
+            }
+        }
+        for await available in paths {
+            guard !Task.isCancelled, pathMonitorID == id else { return }
+            pathAvailable = available
+            retryConnection()
+        }
+    }
+
+    /// A route change or explicit action starts another bounded burst.
+    func retryConnection() {
+        canRetry = false
+        revision += 1
+    }
+
+    /// Acknowledge the warning independently of the connection status.
+    func dismissInputWarning() { inputUnconfirmed = false }
 
     /// Run only while the Console is visible and the app is active.
     func watch() async {
@@ -220,12 +258,17 @@ final class NativeConsoleModel: NSObject, ObservableObject {
                 status = "Couldn’t read your saved sign-in."
             }
         }
-        var retry = 1
+        var attempt: UInt8 = 0
         while !Task.isCancelled {
             guard let person, !busy else {
                 // SwiftUI restarts this task when sign-in supplies a credential.
                 return
             }
+            guard pathAvailable else {
+                status = "Waiting for a network connection…"
+                return
+            }
+            connectedAt = nil
             do {
                 try await verify(person)
                 try Task.checkCancellation()
@@ -233,7 +276,6 @@ final class NativeConsoleModel: NSObject, ObservableObject {
                     apply(try terminal.select(session: saved))
                 }
                 try await pump(person)
-                retry = 1
             } catch ClientError.ServerReply(let status) where status == 401 {
                 clearSession()
                 self.status = "Your sign-in ended. Sign in again."
@@ -242,9 +284,15 @@ final class NativeConsoleModel: NSObject, ObservableObject {
                 if Task.isCancelled { return }
                 status = "Reconnecting…"
             }
-            // A broken route should not keep the radios or server awake.
-            try? await Task.sleep(for: .seconds(retry))
-            retry = min(15, retry * 2)
+            if let connectedAt, connectedAt.duration(to: .now) >= .seconds(30) { attempt = 0 }
+            guard let delay = terminalRetryDelay(attempt: attempt, online: pathAvailable) else {
+                status = "Couldn’t connect to the server."
+                canRetry = true
+                return
+            }
+            do { try await Task.sleep(for: .seconds(delay)) }
+            catch { return }
+            attempt += 1
         }
     }
 
@@ -379,6 +427,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
         hosts = []
         connected = false
         ready = false
+        canRetry = false
         inputUnconfirmed = false
         screen.reset()
         revision += 1
@@ -451,6 +500,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
             switch event {
             case .connected:
                 connected = true
+                connectedAt = .now
                 status = ""
             case let .sessions(ids): sessions = ids
             case let .hosts(hosts): self.hosts = hosts
@@ -469,8 +519,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
             case .ready:
                 ready = true
                 changed = true
-                status = inputUnconfirmed ? "Check your last input. The server didn’t confirm it." : ""
-                inputUnconfirmed = false
+                status = ""
             case .catchingUp:
                 ready = false
                 status = "Catching up…"
@@ -544,10 +593,20 @@ struct NativeConsole: View {
                     .disabled(model.busy || model.origin.isEmpty)
             }
             if !model.status.isEmpty { Text(model.status).font(.footnote) }
+            if model.canRetry { Button("Retry", action: model.retryConnection) }
+            if model.inputUnconfirmed {
+                HStack {
+                    Text("Check your last input. The server didn’t confirm it.").font(.footnote)
+                    Button("Dismiss", action: model.dismissInputWarning)
+                }
+            }
         }
         .padding()
         .task(id: phase == .active ? model.revision : -1) {
             if phase == .active { await model.watch() }
+        }
+        .task(id: phase == .active) {
+            if phase == .active { await model.monitorPath() }
         }
     }
 }

@@ -2,7 +2,7 @@
 //! I/O and applies ordered updates to the terminal view before returning credit.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -17,10 +17,25 @@ const REPLAY_CREDIT: u32 = 1024 * 1024 + 64 * 1024;
 const MAX_PENDING_INPUT: usize = 1024 * 1024;
 /// The wire limit on the payload of a single Input frame.
 const MAX_INPUT_FRAME: usize = 16 * 1024;
+/// Leave room in the server's eight-request FIFO for resize and other control work.
+const INPUT_FLIGHT: usize = 4;
+/// Renew the leg-A connection before its retained writers approach the D214 limit.
+const LAST_NATIVE_STREAM: u32 = 127;
+/// Bound admitted and filtered IDs together across an entire inventory walk.
+const MAX_HOST_INVENTORY: usize = 4096;
 /// Requests a resumable connection on the next wire frame.
 const RESUME_NEXT: u64 = 1;
 /// Keep host inventory replies separate from open actions.
 const HOST_LIST_CALL: u32 = u32::MAX;
+
+/// Delay before the next reconnect attempt. An offline or exhausted Console waits for a path event.
+#[uniffi::export]
+pub fn terminal_retry_delay(attempt: u8, online: bool) -> Option<u32> {
+    if !online {
+        return None;
+    }
+    [1, 2, 4, 8].get(usize::from(attempt)).copied()
+}
 
 /// An operation the client could not safely apply.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -132,6 +147,10 @@ struct Attachment {
     output: u64,
     /// Confirmed byte cursor of this connection's writer.
     ack: u64,
+    /// Last offered byte cursor, including bytes that may have reached a disconnected writer.
+    sent: u64,
+    /// End offsets of the in-flight frames. Small typing frames use the same budget as paste.
+    flight: VecDeque<u64>,
     /// Retained unacknowledged input starting at `ack`.
     pending: Zeroizing<Vec<u8>>,
     /// Index of the first live byte in `pending`.
@@ -312,11 +331,6 @@ impl TerminalClient {
         if bytes.len() > MAX_PENDING_INPUT - retained {
             return Err(TerminalError::InputLimit);
         }
-        let seq = attachment
-            .ack
-            .checked_add(retained as u64)
-            .ok_or(TerminalError::InvalidFrame)?;
-        attachment.send_input(&bytes, seq, &mut output)?;
         if attachment.pending.len() + bytes.len() > MAX_PENDING_INPUT {
             attachment.pending.copy_within(attachment.head.., 0);
             attachment.pending[retained..].zeroize();
@@ -324,6 +338,7 @@ impl TerminalClient {
             attachment.head = 0;
         }
         attachment.pending.extend_from_slice(&bytes);
+        attachment.flush_input(&mut output)?;
         Ok(output)
     }
 
@@ -402,11 +417,15 @@ impl State {
 
     /// Change selections while leaving the previous shell running on its host.
     fn select(&mut self, id: Uuid, update: &mut TerminalUpdate) -> Result<(), TerminalError> {
+        let renew = self.stream >= LAST_NATIVE_STREAM;
         if let Some(previous) = &self.attachment {
             if previous.id == id {
                 return Ok(());
             }
-            if self.welcomed {
+            if previous.has_pending_input() {
+                update.events.push(TerminalEvent::InputUnconfirmed);
+            }
+            if self.welcomed && !renew {
                 update.push(
                     previous.stream,
                     &Frame::Close {
@@ -415,6 +434,12 @@ impl State {
                     },
                 )?;
             }
+        }
+        if renew {
+            self.resume = None;
+            self.stream = 0;
+            self.disconnect();
+            update.events.push(TerminalEvent::Disconnected);
         }
         self.stream = if self.stream == 0 {
             1
@@ -428,6 +453,8 @@ impl State {
             stream: self.stream,
             output: 0,
             ack: 0,
+            sent: 0,
+            flight: VecDeque::new(),
             pending: Zeroizing::new(Vec::new()),
             head: 0,
             ready: false,
@@ -509,13 +536,16 @@ impl State {
                 ..
             } if !self.welcomed => {
                 let resumed = self.resume.as_ref().is_some_and(|r| r.id == *connection_id);
-                if let Some(attachment) = &mut self.attachment
-                    && !resumed
-                {
-                    if attachment.head < attachment.pending.len() {
-                        update.events.push(TerminalEvent::InputUnconfirmed);
+                if !resumed {
+                    self.stream = 0;
+                    if let Some(attachment) = &mut self.attachment {
+                        if attachment.has_pending_input() {
+                            update.events.push(TerminalEvent::InputUnconfirmed);
+                        }
+                        attachment.reset_input();
+                        attachment.stream = 1;
+                        self.stream = 1;
                     }
-                    attachment.reset_input();
                 }
                 self.resume = Some(Resume {
                     id: *connection_id,
@@ -601,6 +631,9 @@ impl State {
             return Err(TerminalError::InvalidFrame);
         }
         for mut host in page.hosts {
+            if self.host_ids.len() == MAX_HOST_INVENTORY {
+                break;
+            }
             let id = uuid(&host.id)?;
             if !self.host_ids.insert(id) || host.name.is_empty() || host.name.len() > 1024 {
                 return Err(TerminalError::InvalidFrame);
@@ -610,7 +643,7 @@ impl State {
                 self.hosts.push(host);
             }
         }
-        if let Some(next) = next {
+        if let Some(next) = next.filter(|_| self.host_ids.len() < MAX_HOST_INVENTORY) {
             host_page(Some(next), update)?;
         } else {
             self.host_ids.clear();
@@ -623,31 +656,41 @@ impl State {
 }
 
 impl Attachment {
+    /// Whether leaving this writer needs a visible warning.
+    fn has_pending_input(&self) -> bool {
+        self.head < self.pending.len()
+    }
+
     /// A fresh writer starts at zero. Unconfirmed old bytes must never be sent to it.
     fn reset_input(&mut self) {
         self.ack = 0;
+        self.sent = 0;
+        self.flight.clear();
         self.pending.zeroize();
         self.head = 0;
     }
 
-    /// Package input in protocol-sized chunks without confusing a resend with new typing.
-    fn send_input(
-        &self,
-        bytes: &[u8],
-        mut seq: u64,
-        update: &mut TerminalUpdate,
-    ) -> Result<(), TerminalError> {
-        for chunk in bytes.chunks(MAX_INPUT_FRAME) {
+    /// Offer a bounded number of chunks and grant more only as the writer confirms them.
+    fn flush_input(&mut self, update: &mut TerminalUpdate) -> Result<(), TerminalError> {
+        let sent =
+            usize::try_from(self.sent - self.ack).map_err(|_| TerminalError::InvalidFrame)?;
+        let bytes = &self.pending[self.head + sent..];
+        for chunk in bytes
+            .chunks(MAX_INPUT_FRAME)
+            .take(INPUT_FLIGHT - self.flight.len())
+        {
             update.push(
                 self.stream,
                 &Frame::Input {
-                    in_seq: seq,
+                    in_seq: self.sent,
                     bytes: chunk,
                 },
             )?;
-            seq = seq
+            self.sent = self
+                .sent
                 .checked_add(chunk.len() as u64)
                 .ok_or(TerminalError::InvalidFrame)?;
+            self.flight.push_back(self.sent);
         }
         Ok(())
     }
@@ -664,14 +707,20 @@ impl Attachment {
                 let count = in_seq_acked
                     .checked_sub(self.ack)
                     .and_then(|n| usize::try_from(n).ok())
-                    .filter(|n| *n <= self.pending.len() - self.head)
+                    .filter(|_| in_seq_acked <= self.sent)
                     .ok_or(TerminalError::InvalidFrame)?;
                 self.pending[self.head..self.head + count].zeroize();
                 self.head += count;
                 self.ack = in_seq_acked;
+                while self.flight.front().is_some_and(|end| *end <= self.ack) {
+                    self.flight.pop_front();
+                }
                 if self.head == self.pending.len() {
                     self.pending.clear();
                     self.head = 0;
+                }
+                if self.ready {
+                    self.flush_input(update)?;
                 }
             }
             Frame::Output { out_seq, bytes } if out_seq == self.output => {
@@ -730,7 +779,9 @@ impl Attachment {
                     return Err(TerminalError::InvalidFrame);
                 }
                 if !self.ready {
-                    self.send_input(&self.pending[self.head..], self.ack, update)?;
+                    self.sent = self.ack;
+                    self.flight.clear();
+                    self.flush_input(update)?;
                     if let Some(grid) = grid {
                         grid.report(self.stream, update)?;
                     }
@@ -952,5 +1003,144 @@ mod tests {
             }
         ));
         assert_eq!(fence(&client, 5).messages, [] as [Vec<u8>; 0]);
+    }
+
+    /// The review regression: the old writer's input must stay visible as unconfirmed.
+    #[test]
+    fn switching_warns_before_discarding_pending_input() {
+        let client = TerminalClient::new();
+        client.select(SHELL.into()).unwrap();
+        client.connect().unwrap();
+        welcome(&client, 1);
+        fence(&client, 0);
+        client.input(b"x".to_vec()).unwrap();
+        let next = client.select(Uuid::from_u128(2).to_string()).unwrap();
+        assert!(matches!(
+            next.events.as_slice(),
+            [
+                TerminalEvent::InputUnconfirmed,
+                TerminalEvent::Selected { .. },
+                TerminalEvent::CatchingUp
+            ]
+        ));
+    }
+
+    /// Selecting beyond the reserved writer budget retires the socket and its proof.
+    #[test]
+    fn writer_budget_renews_the_connection_without_old_input() {
+        let client = TerminalClient::new();
+        client.connect().unwrap();
+        welcome(&client, 1);
+        for id in 1..=u128::from(LAST_NATIVE_STREAM.div_ceil(2)) {
+            assert_eq!(
+                client
+                    .select(Uuid::from_u128(id).to_string())
+                    .unwrap()
+                    .messages
+                    .len(),
+                if id == 1 { 2 } else { 3 }
+            );
+        }
+        let next = client.select(SHELL.into()).unwrap();
+        assert!(matches!(
+            next.events.first(),
+            Some(TerminalEvent::Disconnected)
+        ));
+        assert!(next.messages.is_empty());
+        let hello = client.connect().unwrap();
+        let decoded = decode_muxed_frame(&hello.messages[0]).unwrap();
+        assert!(matches!(decoded.frame, Frame::Hello { caps: 0, .. }));
+        let attached = welcome(&client, 2);
+        let frame = decode_muxed_frame(&attached.messages[2]).unwrap();
+        assert_eq!(frame.stream_id, 1);
+        assert!(matches!(
+            frame.frame,
+            Frame::AttachTerm { last_in_seq: 0, .. }
+        ));
+    }
+
+    /// A slow writer deliberately parks all input. Each ACK admits only the next chunk.
+    /// Reattaching the same writer repeats that bound and uses its confirmed offset.
+    #[test]
+    fn slow_writer_keeps_paste_and_replay_under_the_request_budget() {
+        let client = TerminalClient::new();
+        client.select(SHELL.into()).unwrap();
+        client.connect().unwrap();
+        welcome(&client, 1);
+        fence(&client, 0);
+        let paste = vec![b'x'; MAX_INPUT_FRAME * (INPUT_FLIGHT + 3)];
+        assert_eq!(client.input(paste).unwrap().messages.len(), INPUT_FLIGHT);
+        assert!(client.input(b"end".to_vec()).unwrap().messages.is_empty());
+        let first = receive(
+            &client,
+            1,
+            &Frame::Ack {
+                in_seq_acked: MAX_INPUT_FRAME as u64,
+            },
+        );
+        assert_eq!(first.messages.len(), 1);
+        assert!(matches!(
+            decode_muxed_frame(&first.messages[0]).unwrap().frame,
+            Frame::Input { in_seq, .. } if in_seq == (INPUT_FLIGHT * MAX_INPUT_FRAME) as u64
+        ));
+        client.connect().unwrap();
+        welcome(&client, 1);
+        let replay = fence(&client, 0);
+        assert_eq!(replay.messages.len(), INPUT_FLIGHT);
+        assert!(matches!(
+            decode_muxed_frame(&replay.messages[0]).unwrap().frame,
+            Frame::Input { in_seq, .. } if in_seq == MAX_INPUT_FRAME as u64
+        ));
+        let mut delivered = INPUT_FLIGHT;
+        for chunk in 2..=(INPUT_FLIGHT + 3) {
+            let next = receive(
+                &client,
+                1,
+                &Frame::Ack {
+                    in_seq_acked: (chunk * MAX_INPUT_FRAME) as u64,
+                },
+            );
+            assert!(next.messages.len() <= 1);
+            delivered += next.messages.len();
+        }
+        assert_eq!(delivered, INPUT_FLIGHT + 3);
+    }
+
+    /// A valid next cursor cannot make one walk retain more than the inventory limit.
+    #[test]
+    fn host_walk_stops_at_the_total_inventory_limit() {
+        let mut state = State::default();
+        for page in 0..MAX_HOST_INVENTORY.div_ceil(128) {
+            let mut update = TerminalUpdate::default();
+            let first = page * 128 + 1;
+            let hosts: Vec<_> = (first..first + 128).map(|n| serde_json::json!({
+                "id": Uuid::from_u128(n as u128).to_string(), "name": "Host", "online": false
+            })).collect();
+            let reply = serde_json::json!({"hosts":hosts,"next":hosts[127]["id"]});
+            state
+                .host_page_reply(true, reply.to_string().as_bytes(), &mut update)
+                .unwrap();
+            if first + 127 == MAX_HOST_INVENTORY {
+                assert!(update.messages.is_empty());
+                assert!(state.host_ids.is_empty());
+                assert!(
+                    matches!(update.events.as_slice(), [TerminalEvent::Hosts { hosts }] if hosts.is_empty())
+                );
+            } else {
+                assert_eq!(update.messages.len(), 1);
+            }
+        }
+    }
+
+    /// There is no timed retry offline or after a fixed burst on a usable path.
+    #[test]
+    fn reconnect_delay_requires_network_and_stops_after_four_retries() {
+        assert_eq!(
+            (0..5)
+                .map(|n| terminal_retry_delay(n, true))
+                .collect::<Vec<_>>(),
+            [Some(1), Some(2), Some(4), Some(8), None]
+        );
+        assert!((0..5).all(|n| terminal_retry_delay(n, false).is_none()));
     }
 }
