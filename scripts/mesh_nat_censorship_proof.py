@@ -69,6 +69,9 @@ the app's HTTPS route on the fixture core with no route to the host network.
 comparison of QUIC and HTTPS on the same NAT profile. `--quic-cuts 20` makes
 20 fresh symmetric-NAT pairs, waits for the TCP standby on both nodes, and drops
 the only QUIC carrier while the pair is carrying traffic.
+`--direct-cuts 20` makes 20 full-cone pairs and cuts direct UDP after each pair
+has been idle. Only the sender starts traffic after the cut. Run with
+`INFRATERNAL_MESH_ENGINE=gotatun` and `INFRATERNAL_MESH_ENGINE=kernel` to cover both engines.
 
 NAT model
 ---------
@@ -89,6 +92,7 @@ import os
 import platform
 import queue
 import re
+import runpy
 import select
 import shutil
 import signal
@@ -109,6 +113,10 @@ FIRST_PACKET_TIMEOUT_SECONDS = 75.0
 REBIND_TIMEOUT_SECONDS = 90.0
 # How long the loaded TCP stream runs.
 LOAD_SECONDS = 8.0
+# Cover the direct selector's dwell and the two handshake attempts while driving traffic.
+DPI_LOAD_SECONDS = 24.0
+# Span the existing WireGuard keepalive interval when comparing idle costs.
+DIRECT_CUT_IDLE_SECONDS = 30
 # The documentation prefix that plays the public internet.
 CORE_PREFIX = "198.51.100"
 # Where the server's own node sits on the public core in the product model.
@@ -661,14 +669,18 @@ class Pinger:
             if (at - rtt / 1000 if sent_after else at) >= start:
                 return at - start
 
-    def take(self) -> list[float]:
-        """Drain and return every round-trip time collected so far, in milliseconds."""
+    def samples(self) -> list[tuple[float, float]]:
+        """Drain the monotonic receive time and round trip of every reply."""
         values = []
         while True:
             try:
-                values.append(self.replies.get_nowait()[1])
+                values.append(self.replies.get_nowait())
             except queue.Empty:
                 return values
+
+    def take(self) -> list[float]:
+        """Drain and return every round-trip time collected so far, in milliseconds."""
+        return [rtt for _, rtt in self.samples()]
 
     def stop(self) -> None:
         """Stop ping and its reader."""
@@ -686,17 +698,20 @@ def percentile(values: list[float], fraction: float) -> float | None:
     return round(ordered[max(0, math.ceil(fraction * len(ordered)) - 1)], 3)
 
 
-RECEIVER = r"""import hashlib,json,socket,sys
+RECEIVER = r"""import hashlib,json,socket,sys,time
 s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
 s.bind((sys.argv[1],5201));s.listen(1);print('ready',flush=True);s.settimeout(30)
-c,_=s.accept();c.settimeout(30);h=hashlib.sha256();n=0
+c,_=s.accept();c.settimeout(30);h=hashlib.sha256();n=0;last=None;gap=0
 try:
  while True:
   b=c.recv(262144)
   if not b:break
+  now=time.monotonic()
+  if last is not None:gap=max(gap,now-last)
+  last=now
   h.update(b);n+=len(b)
 except OSError:pass
-print(json.dumps({'bytes':n,'sha256':h.hexdigest()}),flush=True)
+print(json.dumps({'bytes':n,'sha256':h.hexdigest(),'tcp_receive_gap_ms':round(gap*1000,3)}),flush=True)
 """
 
 SENDER = r"""import hashlib,json,socket,sys,time
@@ -731,6 +746,7 @@ def tcp_load(sender: str, receiver: str, address: str, seconds: float) -> dict[s
             "received_bytes": received.get("bytes"),
             "checksum_equal": received.get("bytes") == sent.get("bytes") and received.get("sha256") == sent.get("sha256"),
             "error": sent.get("error"),
+            "tcp_receive_gap_ms": received.get("tcp_receive_gap_ms"),
         }
         if sent.get("seconds") and received.get("bytes"):
             result["mbit_per_s"] = round(received["bytes"] * 8 / sent["seconds"] / 1e6, 1)
@@ -1024,11 +1040,64 @@ def cut_quic(topology: Topology, members: list, pinger: Pinger, port: int, phase
     }
 
 
+def cut_direct(
+    topology: Topology, members: list, pingers: list[Pinger], target: str, phase_ms: int,
+) -> dict:
+    """Cut direct UDP after the installed pair has settled, leaving its relay reachable."""
+    from mesh_agent_fixture import switch_growth, thread_switches
+
+    pinger = pingers[-1]
+    # sleep: wait beyond the 5.5 s install grace before testing an established pair.
+    time.sleep(6 + phase_ms / 1000)
+    if pinger.first_after(time.monotonic(), 1) is None:
+        raise RuntimeError("the direct path did not settle before the cut")
+    if any(relay_status(node).get("relayed") for node in members):
+        raise RuntimeError("the pair used a relay before the cut")
+    pinger.stop()
+    before = [thread_switches(node.pid) for node in members]
+    # sleep: measure the settled pair with no test traffic and cover a keepalive.
+    time.sleep(DIRECT_CUT_IDLE_SECONDS)
+    idle_switches = [switch_growth(sample, thread_switches(node.pid))
+                     for sample, node in zip(before, members, strict=True)]
+    if any(relay_status(node).get("relayed") for node in members):
+        raise RuntimeError("the pair switched paths during the idle window")
+    # One direction is enough to interrupt all requests from A. B stays passive, as it
+    # would for a service waiting for a client. Its route to the relay remains usable.
+    started = time.monotonic()
+    apply_nft(topology.nodes["A"], f"""table ip direct_cut {{
+        chain output {{
+            type filter hook output priority filter; policy accept;
+            ip daddr {topology.public_address["B"]} meta l4proto udp counter drop
+        }}
+    }}""")
+    installed = time.monotonic()
+    pinger = Pinger(topology.nodes["A"], target)
+    pingers.append(pinger)
+    first = pinger.first_after(installed, 2, sent_after=True)
+    via = [next((pair.get("via") for pair in relay_status(node).get("relayed", [])
+                 if pair.get("via")), None) for node in members]
+    rules = json.loads(ns(topology.nodes["A"], "nft", "-j", "list", "table", "ip", "direct_cut"))
+    blocked = sum(expr["counter"]["packets"] for item in rules["nftables"]
+                  for expr in item.get("rule", {}).get("expr", []) if "counter" in expr)
+    if blocked == 0:
+        raise RuntimeError("the fixture did not intercept any direct UDP")
+    return {
+        "phase_ms": phase_ms,
+        "blocked_direct_packets": blocked,
+        "idle_window_s": DIRECT_CUT_IDLE_SECONDS,
+        "idle_context_switches": idle_switches,
+        "first_reply_ms": round((installed - started + first) * 1000, 3)
+        if first is not None else None,
+        "via": via,
+    }
+
+
 def run_relay_profile(
     scenario: Scenario, binary: str, coordinator_path: str, scratch: str, relay_fixture: str,
     relay_https_fixture: str | None = None,
     block_quic_relay: bool = False,
     cut_phase_ms: int | None = None,
+    direct_cut_phase_ms: int | None = None,
 ) -> dict[str, object]:
     """The relay model: candidates plus a relay node on the public core (module docs)."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1084,7 +1153,14 @@ def run_relay_profile(
         members = nodes[1:]
         identities = [json.loads(node.stdout.readline()) for node in members]
         ports = {"A": identities[0]["port"], "B": identities[1]["port"]}
-        row["engine"] = (members[0].call("mesh.status", {}).get("engine_selection") or {}).get("engine")
+        engines = [(node.call("mesh.status", {}).get("engine_selection") or {}).get("engine")
+                   for node in members]
+        row["engine"] = engines[0]
+        row["peer_engines"] = engines
+        if direct_cut_phase_ms is not None:
+            expected_engine = os.environ.get("INFRATERNAL_MESH_ENGINE", engines[0])
+            if expected_engine is None or engines != [expected_engine] * 2:
+                raise RuntimeError("both peers must use the selected Linux mesh engine")
         row["listen_ports"] = ports
         topology.configure(ports)
         listed = {"relays": [{"name": RELAY_NAME, "port": served["serving"], "addresses": [SERVER_ADDRESS]}]}
@@ -1128,17 +1204,36 @@ def run_relay_profile(
         if cut_phase_ms is not None:
             row["quic_cut"] = cut_quic(topology, members, pinger, served["serving"], cut_phase_ms)
             return row
+        if direct_cut_phase_ms is not None:
+            row["direct_cut"] = cut_direct(topology, members, pingers, target, direct_cut_phase_ms)
+            return row
         pinger.take()
         # sleep: one second of unloaded pings gives the at-rest round-trip baseline.
         time.sleep(1.0)
         rest = pinger.take()
         row["rtt_p50_ms_rest"] = percentile(rest, 0.5)
         pinger.stop()
+        delivery_start = time.monotonic()
         loaded = Pinger(topology.nodes["A"], target, interval=0.02)
         pingers.append(loaded)
-        load = tcp_load(topology.nodes["A"], topology.nodes["B"], target, LOAD_SECONDS)
-        samples = loaded.take()
+        duration = DPI_LOAD_SECONDS if scenario.dpi_handshakes else LOAD_SECONDS
+        load = tcp_load(topology.nodes["A"], topology.nodes["B"], target, duration)
         loaded.stop()
+        delivery_end = time.monotonic()
+        replies = loaded.samples()
+        samples = [rtt for _, rtt in replies]
+        if scenario.dpi_handshakes:
+            received_at = [at for at, _ in replies]
+            gaps = [(after - before) * 1000
+                    for before, after in zip(received_at, received_at[1:])]
+            row["delivery"] = {
+                "replies": len(replies),
+                "longest_inter_reply_ms": round(max(gaps), 3) if gaps else None,
+                "leading_gap_ms": round(((received_at[0] if replies else delivery_end)
+                                         - delivery_start) * 1000, 3),
+                "trailing_gap_ms": round((delivery_end - (received_at[-1] if replies else delivery_start))
+                                          * 1000, 3),
+            }
         row["throughput"] = load
         row["loaded_p99_ms"] = percentile(samples, 0.99)
         row["relay_node_after_load"] = relay_status(relay)
@@ -1186,13 +1281,15 @@ def run_profile(
     relay_https_fixture: str | None = None,
     block_quic_relay: bool = False,
     cut_phase_ms: int | None = None,
+    direct_cut_phase_ms: int | None = None,
 ) -> dict[str, object]:
     """Build the network, start both nodes, connect them as production would, and measure."""
     if model == "product":
         return run_product_profile(scenario, binary, coordinator_path, scratch)
     if model == "relay":
         return run_relay_profile(scenario, binary, coordinator_path, scratch, relay_fixture,
-                                 relay_https_fixture, block_quic_relay, cut_phase_ms)
+                                 relay_https_fixture, block_quic_relay, cut_phase_ms,
+                                 direct_cut_phase_ms)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from mesh_agent_fixture import BinaryNode, CoordinatorFixture
 
@@ -1301,7 +1398,7 @@ def inner(args: argparse.Namespace) -> int:
     try:
         row = run_profile(scenario, args.binary, args.coordinator, args.scratch, args.model,
                           args.relay_fixture, args.relay_https_fixture, args.block_quic_relay,
-                          args.cut_phase_ms)
+                          args.cut_phase_ms, args.direct_cut_phase_ms)
     except Exception as error:
         row = {"scenario": scenario.name, "harness_error": f"{type(error).__name__}: {error}"}
     print("ROW " + json.dumps(row, sort_keys=True), flush=True)
@@ -1314,8 +1411,16 @@ def outer(args: argparse.Namespace) -> int:
     scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
     selected = [scenario_named(name) for name in args.scenario] if args.scenario else list(SCENARIOS)
     rows = []
-    if args.quic_cuts:
-        selected *= args.quic_cuts
+    selected *= args.quic_cuts or args.direct_cuts or 1
+    kernel_tools = {}
+    if args.direct_cuts and os.environ.get("INFRATERNAL_MESH_ENGINE") == "kernel":
+        # Check tool ownership before unshare remaps the host's root uid.
+        verifier = runpy.run_path(str(Path(__file__).with_name("verify-privileged")))
+        name = verifier["TEST_ROOT_OWNED_NFT_ENV"]
+        checked = verifier["sandbox_test_environment"](Path(__file__).resolve().parents[1])
+        if name not in checked:
+            raise RuntimeError("the kernel fixture needs the host's validated nftables tools")
+        kernel_tools[name] = checked[name]
     for trial, scenario in enumerate(selected):
         # Short per-profile directory: node sockets live under it and Unix paths stop at 108 bytes.
         state = scratch / f"{trial:02d}"
@@ -1332,8 +1437,10 @@ def outer(args: argparse.Namespace) -> int:
             command.append("--block-quic-relay")
         if args.quic_cuts:
             command += ["--cut-phase-ms", str((trial * 137) % 1000)]
+        if args.direct_cuts:
+            command += ["--direct-cut-phase-ms", str((trial * 137) % 1000)]
         started = time.monotonic()
-        environment = {**os.environ, "TMPDIR": str(state)}
+        environment = {**os.environ, **kernel_tools, "TMPDIR": str(state)}
         if args.model == "relay":
             # The relay model needs a test-support build anyway; give its nodes a private host
             # firewall root, so a machine with a real install in /var/lib/infraternal still works.
@@ -1354,8 +1461,9 @@ def outer(args: argparse.Namespace) -> int:
         row["node_logs"] = [str(path) for path in logs]
         rows.append(row)
         print(json.dumps({key: row.get(key) for key in (
-            "scenario", "direct", "relayed", "first_packet_ms", "rtt_p50_ms_rest", "loaded_p99_ms",
-            "rebind_recovery_ms", "after_idle_first_packet_ms", "quic_cut", "harness_error", "wall_seconds")}), flush=True)
+            "scenario", "engine", "direct", "relayed", "first_packet_ms", "rtt_p50_ms_rest", "loaded_p99_ms",
+            "rebind_recovery_ms", "after_idle_first_packet_ms", "quic_cut", "direct_cut", "harness_error",
+            "wall_seconds")}), flush=True)
         if args.report:
             write_report(args, rows)
     if args.quic_cuts:
@@ -1366,6 +1474,14 @@ def outer(args: argparse.Namespace) -> int:
         p99 = percentile(recovered, 0.99) if len(recovered) == len(rows) else None
         print(json.dumps({"cuts": len(rows), "recovered": len(recovered), "p99_ms": p99}))
         return int(p99 is None or p99 >= 2_000)
+    if args.direct_cuts:
+        cuts = [row.get("direct_cut") or {} for row in rows]
+        recovered = [cut["first_reply_ms"] for cut in cuts
+                     if cut.get("first_reply_ms") is not None and cut.get("via") == [RELAY_NAME] * 2]
+        spread = {"min_ms": min(recovered, default=None), "p50_ms": percentile(recovered, 0.5),
+                  "p95_ms": percentile(recovered, 0.95), "max_ms": max(recovered, default=None)}
+        print(json.dumps({"cuts": len(cuts), "recovered": len(recovered), **spread}))
+        return int(len(cuts) != len(recovered) or spread["max_ms"] >= 2_000)
     if args.relay_https_fixture:
         for row in rows:
             if "harness_error" in row:
@@ -1416,6 +1532,8 @@ def main() -> None:
     parser.add_argument("--block-quic-relay", action="store_true", help="drop UDP to the fixture relay port only")
     parser.add_argument("--quic-cuts", type=int, default=0, help="repeat the live symmetric-NAT QUIC cut")
     parser.add_argument("--cut-phase-ms", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--direct-cuts", type=int, default=0, help="repeat a silent cut of established direct UDP")
+    parser.add_argument("--direct-cut-phase-ms", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.list:
@@ -1437,6 +1555,12 @@ def main() -> None:
         if args.scenario and args.scenario != ["symmetric-both"]:
             parser.error("--quic-cuts uses the symmetric-both profile")
         args.scenario = ["symmetric-both"]
+    if args.direct_cuts:
+        if args.direct_cuts < 0 or args.quic_cuts or args.model != "relay" or args.block_quic_relay:
+            parser.error("--direct-cuts needs an initially reachable QUIC relay")
+        if args.scenario and args.scenario != ["full-cone-both"]:
+            parser.error("--direct-cuts uses the full-cone-both profile")
+        args.scenario = ["full-cone-both"]
     raise SystemExit(inner(args) if args.inner else outer(args))
 
 
