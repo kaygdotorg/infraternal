@@ -1351,31 +1351,11 @@ async fn confirm_preferred_login(
 }
 
 async fn restore_login_access(actor: &EmbeddedAgent, person: Uuid) -> Result<(), Failure> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Restored {
-        restored: bool,
-    }
-    let unavailable = || {
+    actor.restore_login(person).await.map_err(|_| {
         Failure::install(
             "The host's login access could not be restored. Check its service and add the host again.",
         )
-    };
-    let input =
-        serde_json::to_vec(&serde_json::json!({"person": person})).map_err(|_| unavailable())?;
-    let reply = tokio::time::timeout(
-        Duration::from_secs(10),
-        actor.call("terminal.login.restore".into(), input),
-    )
-    .await
-    .map_err(|_| unavailable())?
-    .map_err(|_| unavailable())?;
-    if reply.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{')
-        || !serde_json::from_slice::<Restored>(&reply).is_ok_and(|reply| reply.restored)
-    {
-        return Err(unavailable());
-    }
-    Ok(())
+    })
 }
 
 fn cookie(authority: &Authority) -> Result<&str, Failure> {
