@@ -81,7 +81,7 @@ test("sign-out removes the shell route from the current history entry", async ({
   await page.goto(`${fixture}#/settings/connection`);
   const shell = page.locator(".sh-root");
   await expect(shell.getByRole("heading", { name: "Connection" })).toBeVisible();
-  await shell.locator(".ui-sidebar-foot-user").click();
+  await shell.locator(".ui-sidebar-user").click();
   await page.getByRole("menuitem", { name: "Sign out" }).click();
   await page.locator(".ui-confirm-yes").click();
   await expect(shell).toHaveCount(0);
