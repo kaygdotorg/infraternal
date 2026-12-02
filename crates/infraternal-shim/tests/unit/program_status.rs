@@ -165,6 +165,7 @@ fn bounded_lru_and_prompt_lifetimes() {
 }
 
 #[test]
+/// A record reconstructed from a frame still obeys the terminal report limits.
 fn decoded_metadata_obeys_report_invariants() {
     let Some(Report::Replace(mut record)) = parse(b"state=working:id=a", 26) else {
         panic!("valid report");

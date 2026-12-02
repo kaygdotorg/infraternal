@@ -445,7 +445,7 @@ A connection that selects capability bit 10 reads short labels from the
 session's PTY. Send an empty request (0x27) after Hello and Attach. A reply
 (0x28) starts with a presence byte. Zero is the whole payload when a sample
 is unavailable. One is followed by the program's byte length (u8), its
-executable basename (zero bytes while the shell owns the PTY), and the
+executable basename (zero bytes when a program label is unavailable), and the
 directory basename through the end of the frame. Both strings use UTF-8 and
 are at most 240 bytes. The first request returns the current sample and
 subscribes to changes. The shim samples again after live output and sends

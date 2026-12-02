@@ -314,4 +314,5 @@ fn descendant(child: &str, parent: &str) -> bool {
 
 #[cfg(test)]
 #[path = "../tests/unit/program_status.rs"]
+/// Checks report, record-store and wire invariants.
 mod tests;
