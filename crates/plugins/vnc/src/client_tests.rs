@@ -822,6 +822,40 @@ fn mac_login_refuses_a_password_only_downgrade() {
     assert_eq!(peer.output, b"RFB 003.008\n");
 }
 
+/// The account probe checks the carrier before it asks for credentials or writes a greeting.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn mac_login_rejects_wrong_carrier_before_credential_fetch() {
+    use std::fs::{self, DirBuilder};
+    use std::os::unix::{fs::DirBuilderExt as _, net::UnixListener};
+
+    let directory = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("vnc-carrier-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&directory).unwrap();
+    let path = directory.join("console");
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut fetches = 0;
+    let result = Client::probe_mac_login(
+        &path,
+        nix::unistd::geteuid().as_raw(),
+        std::process::id() + 1,
+        || {
+            fetches += 1;
+            Err(io::Error::other("fixture supplied no credentials"))
+        },
+    );
+    let (mut peer, _) = listener.accept().unwrap();
+    let mut bytes = Vec::new();
+    peer.read_to_end(&mut bytes).unwrap();
+    fs::remove_dir_all(directory).unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(fetches, 0);
+    assert_eq!(bytes, [] as [u8; 0]);
+}
+
 /// Uses Latin-1 for base clipboard messages and keeps contents out of debug output.
 #[test]
 fn clipboard_uses_latin1_and_redacts_debug() {
