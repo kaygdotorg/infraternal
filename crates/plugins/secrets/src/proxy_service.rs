@@ -443,6 +443,7 @@ pub(crate) fn now() -> Result<i64, Refusal> {
     i64::try_from(seconds).map_err(|_| Refusal::Expired)
 }
 
+/// Exercises admitted requests, audit records, and refusal paths.
 #[cfg(test)]
 #[path = "proxy_service_tests.rs"]
 mod tests;

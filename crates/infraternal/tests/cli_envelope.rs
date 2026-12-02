@@ -27,6 +27,7 @@ const STATES: [&str; 9] = [
     "unknown",
 ];
 
+/// Run the shipped CLI with controlled input and capture its output.
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_infraternal"))
         .args(args)

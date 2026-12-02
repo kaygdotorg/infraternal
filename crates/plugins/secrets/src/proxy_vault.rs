@@ -539,6 +539,7 @@ impl Injection {
     }
 }
 
+/// Checks key storage and durable host decisions.
 #[cfg(test)]
 #[path = "proxy_vault_tests.rs"]
 mod tests;

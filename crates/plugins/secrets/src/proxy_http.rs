@@ -172,6 +172,7 @@ pub(crate) fn authorization_header(
     Some((name, value))
 }
 
+/// Checks request header assembly and credential echo filtering.
 #[cfg(test)]
 #[path = "proxy_http_tests.rs"]
 mod tests;

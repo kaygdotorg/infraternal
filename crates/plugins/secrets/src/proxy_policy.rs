@@ -522,6 +522,7 @@ impl Authority {
     }
 }
 
+/// Checks identity binding and the grant lifecycle.
 #[cfg(test)]
 #[path = "proxy_policy_tests.rs"]
 mod tests;
