@@ -1973,6 +1973,11 @@ mod descriptor_allowlist_tests {
     #[test]
     fn a_pty_program_inherits_only_its_terminal() {
         use std::io::Read as _;
+        if !super::capability_fixture::enter(
+            module_path!().to_owned() + "::a_pty_program_inherits_only_its_terminal",
+        ) {
+            return;
+        }
         let _serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2020,6 +2025,110 @@ mod descriptor_allowlist_tests {
         if !Uid::effective().is_root() {
             assert!(text.contains("CapEff: 0000000000000000"), "{text}");
         }
+    }
+}
+
+/// A private Linux fixture that starts a test with a nonzero inheritable and ambient mask.
+///
+/// An ordinary account has no capabilities to raise, so a plain test starts with empty masks and
+/// never reaches the clearing code (#657). The test binary runs itself again, and the helper
+/// process enters a private user namespace that maps this account to itself, which gives it the
+/// capabilities it needs to raise one inheritable and ambient bit. The bit survives `exec` as
+/// the account's ambient capability. Nothing outside that namespace changes.
+#[cfg(all(test, target_os = "linux"))]
+mod capability_fixture {
+    use std::{ffi::CString, os::unix::process::CommandExt as _, process::Command};
+
+    /// `CAP_NET_BIND_SERVICE`, the capability the service itself keeps for low ports.
+    const BIT: u32 = 10;
+    /// Set in the helper process so that it runs the test body instead of starting another helper.
+    const MARKER: &str = "INFRATERNAL_CAPABILITY_FIXTURE";
+
+    /// Return true when the caller must run its test body, now in the capability-bearing helper.
+    /// In the first process this starts the helper for `name`, asserts that it passes, and returns false.
+    pub(super) fn enter(name: impl AsRef<str>) -> bool {
+        if std::env::var_os(MARKER).is_some() {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            for field in ["CapInh:", "CapAmb:"] {
+                assert!(
+                    status.lines().any(|line| line
+                        .strip_prefix(field)
+                        .is_some_and(|mask| !mask.trim().trim_start_matches('0').is_empty())),
+                    "the fixture must start with a nonzero {field} mask:\n{status}"
+                );
+            }
+            return true;
+        }
+        let name = name.as_ref();
+        let test = name
+            .split_once("::")
+            .map_or(name, |(_, rest)| rest)
+            .to_owned();
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let gid = nix::unistd::Gid::effective().as_raw();
+        // Prepare every buffer before fork: the callback below allocates nothing.
+        let uid_map = CString::new(format!("{uid} {uid} 1\n")).unwrap();
+        let gid_map = CString::new(format!("{gid} {gid} 1\n")).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", &test, "--test-threads=1", "--nocapture"])
+            .env(MARKER, "1");
+        // SAFETY: the callback runs after fork and uses only direct syscalls on prepared buffers.
+        unsafe {
+            command.pre_exec(move || {
+                if nix::libc::unshare(nix::libc::CLONE_NEWUSER) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                write_file(c"/proc/self/setgroups", b"deny")?;
+                write_file(c"/proc/self/uid_map", uid_map.as_bytes())?;
+                write_file(c"/proc/self/gid_map", gid_map.as_bytes())?;
+                let mut header = [0x2008_0522_u32, 0];
+                let mut data = [0_u32; 6];
+                if nix::libc::syscall(
+                    nix::libc::SYS_capget,
+                    header.as_mut_ptr(),
+                    data.as_mut_ptr(),
+                ) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Each word is effective, permitted, inheritable; the bit sits in the low word.
+                data[2] = 1 << BIT;
+                if nix::libc::syscall(nix::libc::SYS_capset, header.as_ptr(), data.as_ptr()) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE
+                if nix::libc::prctl(47, 2, BIT as nix::libc::c_ulong, 0, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command
+            .output()
+            .expect("start the capability fixture (it needs unprivileged user namespaces)");
+        assert!(
+            output.status.success(),
+            "{test} failed inside the capability fixture:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// Write one short procfs file with direct syscalls.
+    unsafe fn write_file(path: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> {
+        let fd = nix::libc::open(path.as_ptr(), nix::libc::O_WRONLY);
+        if fd == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let written = nix::libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+        let error = std::io::Error::last_os_error();
+        nix::libc::close(fd);
+        if written < 0 || written as usize != bytes.len() {
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -2917,6 +3026,12 @@ mod child_environment_tests {
     /// Exercise the login-shell builder with the selected environment and no inherited capabilities.
     #[test]
     fn spawned_login_shell_receives_selected_environment_without_other_host_variables() {
+        if !super::capability_fixture::enter(
+            module_path!().to_owned()
+                + "::spawned_login_shell_receives_selected_environment_without_other_host_variables",
+        ) {
+            return;
+        }
         let expected = crate::locale::environment();
         let pty = Pty::spawn(Uid::effective().as_raw(), 80, 24).unwrap();
         let child = ChildGuard(pty.child);
