@@ -111,7 +111,7 @@ let
   cargoDeps = rustPlatform.importCargoLock {
     lockFile = ../Cargo.lock;
     # Fixed source hashes for commits pinned in Cargo.lock; required in the sandbox.
-    outputHashes."gotatun-0.10.3" = "sha256-OOEvQ5ZgpXtv/tDavHBOX+PDi6FBMI6tj4jEAUqVLI4=";
+    outputHashes."gotatun-0.10.3" = "sha256-2UEz9IFdI9UQbgEzPORV+dENNBz67iaObQdVl/OLyoM=";
     outputHashes."keepass-0.0.0-placeholder-version" = "sha256-8GMf0XfBU473VSwfEeYCBC4jgR/3dlkGwVHC+lJEc/I=";
   };
   bunDeps = stdenv.mkDerivation {
