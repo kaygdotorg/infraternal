@@ -105,6 +105,8 @@ struct Worker {
     /// replaces an older one.
     pending: Arc<Mutex<Option<(Size, Rect)>>>,
     stop: Arc<AtomicBool>,
+    /// Parks producer work while no viewer can consume pictures.
+    viewing: Arc<Viewing>,
     /// The viewer needs a keyframe.
     force_keyframe: Arc<AtomicBool>,
     /// The viewer's connection is backed up, so the encoder should back off.
@@ -146,6 +148,8 @@ impl Worker {
         let update = Arc::clone(&pending);
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&stop);
+        let viewing = Arc::new(Viewing::new());
+        let viewer = Arc::clone(&viewing);
         let force_keyframe = Arc::new(AtomicBool::new(false));
         let force = Arc::clone(&force_keyframe);
         let congested = Arc::new(Congestion::default());
@@ -165,6 +169,7 @@ impl Worker {
                     Production {
                         pending: &update,
                         stop: &cancelled,
+                        viewing: &viewer,
                         force_keyframe: &force,
                         congested: &pressure,
                         frames: &sender,
@@ -179,6 +184,7 @@ impl Worker {
                     Production {
                         pending: &update,
                         stop: &cancelled,
+                        viewing: &viewer,
                         force_keyframe: &force,
                         congested: &pressure,
                         frames: &sender,
@@ -196,6 +202,7 @@ impl Worker {
                     Production {
                         pending: &update,
                         stop: &cancelled,
+                        viewing: &viewer,
                         force_keyframe: &force,
                         congested: &pressure,
                         frames: &sender,
@@ -211,6 +218,7 @@ impl Worker {
             rect,
             pending,
             stop,
+            viewing,
             force_keyframe,
             congested,
             screen,
@@ -230,8 +238,51 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.viewing.changed.notify();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+    }
+}
+
+/// Passes viewer presence from the control loop to the capture producer.
+/// The producer waits on the change signal only while the viewer is absent.
+struct Viewing {
+    active: AtomicBool,
+    changed: Wake,
+}
+
+impl Viewing {
+    /// Capture starts with its first viewer present.
+    fn new() -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            changed: Wake::default(),
+        }
+    }
+
+    /// Reports whether frames and geometry work have a consumer.
+    fn active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Wakes the idle producer when the viewer returns.
+    fn set(&self, active: bool) {
+        self.active.store(active, Ordering::Release);
+        self.changed.notify();
+    }
+
+    /// Waits for a viewer or retirement without waking at a polling interval.
+    fn wait(&self, stop: &AtomicBool) -> io::Result<bool> {
+        loop {
+            let generation = self.changed.generation()?;
+            if stop.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            if self.active() {
+                return Ok(true);
+            }
+            self.changed.wait(generation, None)?;
         }
     }
 }
@@ -290,6 +341,8 @@ impl Congestion {
 struct Production<'a> {
     pending: &'a Mutex<Option<(Size, Rect)>>,
     stop: &'a Arc<AtomicBool>,
+    /// The producer parks without closing its capture while the viewer is away.
+    viewing: &'a Viewing,
     force_keyframe: &'a AtomicBool,
     congested: &'a Congestion,
     frames: &'a Frames,
@@ -329,6 +382,12 @@ enum Taken {
     Ended(io::Error),
 }
 impl Frames {
+    /// Discards pictures made for the old viewer and keeps any recorded end.
+    fn discard(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.backlog = Backlog::default();
+        }
+    }
     /// Offers one encoded frame body, queued now. See [`Backlog::push`]: on
     /// anything but `Queued` the caller must ask for a keyframe.
     fn push(&self, body: Vec<u8>) -> Admission {
@@ -443,6 +502,7 @@ fn produce(
     let Production {
         pending,
         stop,
+        viewing,
         force_keyframe,
         congested,
         frames,
@@ -456,7 +516,7 @@ fn produce(
     let mut next_frame = Instant::now();
     let mut needs_keyframe = true;
     let mut fingerprint = None;
-    while !stop.load(Ordering::Acquire) {
+    while viewing.wait(stop)? {
         if let Some(rate) = congested.take() {
             let _ = encoder.call(Kind::Congested, &Congestion::body(rate))?;
         }
@@ -618,6 +678,7 @@ mod startup_recovery_tests {
                 Production {
                     pending: &worker_pending,
                     stop: &worker_stop,
+                    viewing: &Viewing::new(),
                     force_keyframe: &worker_force,
                     congested: &worker_congested,
                     frames: &frames,
@@ -707,6 +768,7 @@ fn produce_surface(
     let Production {
         pending,
         stop,
+        viewing,
         force_keyframe,
         congested,
         frames,
@@ -725,7 +787,28 @@ fn produce_surface(
     };
     let mut native = open(&start, rect)?;
     let mut recovery = SurfaceRecovery::new();
+    let mut native_viewing = true;
     while !stop.load(Ordering::Acquire) {
+        let active = viewing.active();
+        if active != native_viewing {
+            let body = if active {
+                br#"{"active":true}"#.as_slice()
+            } else {
+                br#"{"active":false}"#.as_slice()
+            };
+            let (kind, _) = native.call(Kind::Viewer, body)?;
+            if kind != Kind::State {
+                return Err(io::Error::other("Desktop viewer change was refused."));
+            }
+            native_viewing = active;
+            recovery = SurfaceRecovery::new();
+        }
+        if !native_viewing {
+            if !viewing.wait(stop)? {
+                break;
+            }
+            continue;
+        }
         if let Some(rate) = congested.take() {
             let _ = native.call(Kind::Congested, &Congestion::body(rate))?;
         }
@@ -761,6 +844,9 @@ fn produce_surface(
         }
         // A backlog past its age bound has dropped what waited; only an IDR can
         // follow (the recovery refuses deltas until then).
+        if !viewing.active() {
+            continue;
+        }
         if frames.push(body) == Admission::Queued {
             wake.notify();
         } else {
@@ -885,6 +971,17 @@ fn run(
                         && let Some(stream) = &mut stream
                     {
                         stream.update(serde_json::from_slice(&payload)?, actual(&body)?);
+                    } else if kind == Kind::Viewer
+                        && reply == Kind::State
+                        && let Some(stream) = &stream
+                    {
+                        let active = serde_json::from_slice::<protocol::Activity>(&payload)?.active;
+                        stream.viewing.set(active);
+                        if active {
+                            reconcile = Instant::now();
+                        } else {
+                            stream.frames.discard();
+                        }
                     }
                     protocol::write(socket, reply, &body)?;
                 }
@@ -897,7 +994,8 @@ fn run(
                 }
                 continue;
             };
-            if Instant::now() >= reconcile {
+            let viewing = stream.viewing.active();
+            if viewing && Instant::now() >= reconcile {
                 crate::measurement::record("helper_reconcile_begin", 0, 0, 0);
                 let (kind, geometry) = native.call(Kind::Status, b"{}")?;
                 crate::measurement::record("helper_reconcile_end", 0, 0, 0);
@@ -915,9 +1013,11 @@ fn run(
             }
             let had_frame = match stream.frames.take() {
                 Taken::Frame(frame) => {
-                    crate::measurement::helper_frame("helper_socket_begin", &frame);
-                    protocol::write(socket, Kind::Video, &frame)?;
-                    crate::measurement::helper_frame("helper_socket_end", &frame);
+                    if viewing {
+                        crate::measurement::helper_frame("helper_socket_begin", &frame);
+                        protocol::write(socket, Kind::Video, &frame)?;
+                        crate::measurement::helper_frame("helper_socket_end", &frame);
+                    }
                     true
                 }
                 Taken::Empty => false,
@@ -929,7 +1029,8 @@ fn run(
             if !had_request && !had_frame {
                 wake.wait(
                     generation,
-                    (!stream.screen).then(|| reconcile.saturating_duration_since(Instant::now())),
+                    (viewing && !stream.screen)
+                        .then(|| reconcile.saturating_duration_since(Instant::now())),
                 )?;
             }
         }

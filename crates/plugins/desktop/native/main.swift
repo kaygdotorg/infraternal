@@ -235,6 +235,12 @@ private final class Session {
     /// that reply so video can never be mistaken for the answer to the start request.
     var surfacePending = false
 
+    /// Starts the idle geometry refresh only for an attached window viewer.
+    func startFollowingWindow() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in self?.geometry?.follow() }
+    }
+
     /// Ends sharing: restores the window's size, stops input, capture and encoding, and clears the target.
     /// Returns a state dictionary with `restored` telling whether the window was put back.
     func stop() -> [String: Any] {
@@ -280,7 +286,7 @@ private final class Session {
                 if encoderMode { try encoder.configure(width:w,height:h) }
                 // Reconcile only while streaming. Local activity defers following;
                 // managed windows never retry a native resize, including at idle.
-                if !surfaceMode { timer = Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in self?.geometry?.follow() } }
+                if geometry != nil { startFollowingWindow() }
                 return (66,state())
             } catch { _ = stop(); throw error }
         case 3:
@@ -322,8 +328,14 @@ private final class Session {
             try control.setActive(active)
             return (68,["state":"on","control":active,"control_visible":control.controlVisible])
         case 11:
-            guard let active = body["active"] as? Bool else { throw HelperFailure.invalid }
-            if !active { geometry?.suspendResize() }
+            guard geometry != nil || screen != nil, let active = body["active"] as? Bool else { throw HelperFailure.invalid }
+            geometry?.setViewerActive(active)
+            surface?.setViewerActive(active)
+            if active {
+                if geometry != nil { startFollowingWindow() }
+            } else {
+                timer?.invalidate(); timer = nil
+            }
             return (68,["state":"on","viewer":active])
         case 9:
             // `kbit_s` is the server's measurement of the viewer's link, when it has one.

@@ -423,13 +423,8 @@ pub fn validate_command(kind: Kind, payload: &[u8]) -> io::Result<()> {
             .map_err(|_| invalid())?
             .validate()?,
         Kind::Control | Kind::Viewer => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Control {
-                active: bool,
-            }
-            let control: Control = serde_json::from_slice(payload).map_err(|_| invalid())?;
-            let _ = control.active;
+            let activity: Activity = serde_json::from_slice(payload).map_err(|_| invalid())?;
+            let _ = activity.active;
         }
         Kind::Resize => serde_json::from_slice::<Size>(payload)
             .map_err(|_| invalid())?
@@ -455,4 +450,12 @@ pub fn validate_command(kind: Kind, payload: &[u8]) -> io::Result<()> {
         _ => return Err(invalid()),
     }
     Ok(())
+}
+
+/// The on/off request shared by control and viewer lifecycle commands.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Activity {
+    /// Whether the named activity should run.
+    pub active: bool,
 }
