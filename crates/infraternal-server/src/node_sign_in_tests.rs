@@ -64,8 +64,16 @@ impl World {
         .unwrap();
     }
 
-    /// Record a permission of `hash` for `session` on `host` under `grant`,
-    /// running as `account`.
+    /// Raise the committed rule revision, as a rule change does.
+    async fn rules_changed(&self) {
+        sqlx::query("UPDATE node_rule_state SET revision=revision+1")
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    /// Record and sign a permission of `hash` for `session` on `host` under
+    /// `grant`, running as `account`; returns its generation.
     async fn permit(
         &self,
         hash: &str,
@@ -73,9 +81,10 @@ impl World {
         host: Uuid,
         account: Option<&str>,
         grant: &LoginGrant,
-    ) {
+    ) -> u64 {
+        let revision = self.ends.revision().await.unwrap();
         self.ends
-            .authorize(
+            .issue(
                 &Authorization {
                     sign_in: sign_in_id(hash),
                     session,
@@ -86,10 +95,12 @@ impl World {
                     grant,
                     opens: true,
                 },
+                revision,
                 1_000,
+                Some,
             )
             .await
-            .unwrap();
+            .unwrap()
     }
 }
 
@@ -120,7 +131,7 @@ fn a_sign_in_has_a_stable_id_that_is_not_its_hash() {
 }
 
 /// A named account is allowed by a list entry, by any-account, or by the person's
-/// own name; the node's default account by any non-empty grant. A shell that runs
+/// own name; the node's default account only by any-account. A shell that runs
 /// as the own name stays allowed when the rule becomes an explicit entry of the
 /// same name (the effective authorization did not change).
 #[test]
@@ -139,8 +150,17 @@ fn an_account_is_allowed_by_effective_authorization_not_by_rule_shape() {
         },
         Some("kay")
     ));
-    assert!(allows_account(&own, None));
-    assert!(!allows_account(&LoginGrant::default(), None));
+    // The node's default account, and one that is not known, fail closed: only
+    // any-account reaches them.
+    assert!(!allows_account(&own, None));
+    assert!(!allows_account(&accounts(&["kay"]), None));
+    assert!(allows_account(
+        &LoginGrant {
+            any_account: true,
+            ..LoginGrant::default()
+        },
+        None
+    ));
 }
 
 /// A sign-out takes every row of the sign-in into whole-sign-in ends, one for each
@@ -162,11 +182,7 @@ async fn a_sign_out_ends_the_sign_in_on_every_node_that_holds_a_session_of_it() 
         .execute(&world.pool)
         .await
         .unwrap();
-    world
-        .ends
-        .reconcile(2_000, false, &reading(None))
-        .await
-        .unwrap();
+    world.ends.reconcile(2_000, &reading(None)).await.unwrap();
     let mut due = world.ends.claim_due(2_000, 64).await.unwrap();
     due.sort_by_key(|end| end.host);
     let mut hosts: Vec<_> = due.iter().map(|end| end.host).collect();
@@ -190,17 +206,9 @@ async fn an_expired_sign_in_is_ended_without_being_announced() {
     world
         .permit("h", session, host, None, &accounts(&["x"]))
         .await;
-    world
-        .ends
-        .reconcile(1_499, false, &reading(None))
-        .await
-        .unwrap();
+    world.ends.reconcile(1_499, &reading(None)).await.unwrap();
     assert_eq!(world.ends.counts().await, (1, 0), "alive until its expiry");
-    world
-        .ends
-        .reconcile(1_500, false, &reading(None))
-        .await
-        .unwrap();
+    world.ends.reconcile(1_500, &reading(None)).await.unwrap();
     assert_eq!(world.ends.counts().await, (0, 1));
 }
 
@@ -234,24 +242,30 @@ async fn a_rule_change_cuts_exactly_the_sessions_it_no_longer_allows() {
     world
         .permit("h", default, host, None, &accounts(&["b"]))
         .await;
-    // Now only "a" is allowed: "b" must go, the sessions running as "a" stay,
-    // and the default account (any non-empty grant) stays.
+    // Now only "a" is allowed: "b" must go and so must the shell whose account is
+    // the node's default (only any-account reaches it); the sessions running as
+    // "a" stay.
     world
         .ends
-        .reconcile(2_000, true, &reading(Some(accounts(&["a"]))))
+        .reconcile(2_000, &reading(Some(accounts(&["a"]))))
         .await
         .unwrap();
     let due = world.ends.claim_due(2_000, 64).await.unwrap();
     assert_eq!(
-        due.iter().map(|end| end.session).collect::<Vec<_>>(),
-        vec![Some(second)],
-        "exactly the session running as b"
+        due.iter().map(|end| end.session).collect::<BTreeSet<_>>(),
+        BTreeSet::from([Some(second), Some(default)]),
+        "exactly the sessions running as b and as the default account"
     );
-    assert_eq!(world.ends.counts().await.0, 3, "the others keep their rows");
+    assert!(
+        due.iter().all(|end| end.through >= 1),
+        "each cut names its generation"
+    );
+    assert_eq!(world.ends.counts().await.0, 2, "the others keep their rows");
     // Then nothing is allowed: everything left goes, each by its own session.
+    world.rules_changed().await;
     world
         .ends
-        .reconcile(2_001, true, &reading(Some(LoginGrant::default())))
+        .reconcile(2_001, &reading(Some(LoginGrant::default())))
         .await
         .unwrap();
     let rest: BTreeSet<_> = world
@@ -262,7 +276,7 @@ async fn a_rule_change_cuts_exactly_the_sessions_it_no_longer_allows() {
         .into_iter()
         .filter_map(|end| end.session)
         .collect();
-    assert_eq!(rest, BTreeSet::from([first, third, default]));
+    assert_eq!(rest, BTreeSet::from([first, third]));
     assert_eq!(world.ends.counts().await.0, 0);
 }
 
@@ -279,11 +293,7 @@ async fn an_unreadable_rule_cuts_nothing_and_a_same_name_rule_does_not_cut() {
         ..LoginGrant::default()
     };
     world.permit("h", session, host, Some("kay"), &own).await;
-    world
-        .ends
-        .reconcile(2_000, true, &reading(None))
-        .await
-        .unwrap();
+    world.ends.reconcile(2_000, &reading(None)).await.unwrap();
     assert_eq!(
         world.ends.counts().await,
         (1, 0),
@@ -291,7 +301,7 @@ async fn an_unreadable_rule_cuts_nothing_and_a_same_name_rule_does_not_cut() {
     );
     world
         .ends
-        .reconcile(2_001, true, &reading(Some(accounts(&["kay"]))))
+        .reconcile(2_001, &reading(Some(accounts(&["kay"]))))
         .await
         .unwrap();
     assert_eq!(
@@ -322,7 +332,7 @@ async fn closed_terminals_and_abandoned_permissions_drop_their_rows_without_ends
     // `fresh` is issued later than the others (the permit helper stamps 1_000).
     world
         .ends
-        .authorize(
+        .issue(
             &Authorization {
                 sign_in: sign_in_id("h"),
                 session: fresh,
@@ -333,13 +343,15 @@ async fn closed_terminals_and_abandoned_permissions_drop_their_rows_without_ends
                 grant: &accounts(&["x"]),
                 opens: true,
             },
+            1,
             1_000 + ORPHAN_GRACE,
+            Some,
         )
         .await
         .unwrap();
     world
         .ends
-        .reconcile(1_000 + ORPHAN_GRACE, false, &reading(None))
+        .reconcile(1_000 + ORPHAN_GRACE, &reading(None))
         .await
         .unwrap();
     assert_eq!(
@@ -377,7 +389,10 @@ async fn at_capacity_a_new_permission_is_refused_and_nothing_is_dropped() {
         grant: &grant,
         opens: true,
     };
-    assert_eq!(world.ends.authorize(&new, 1_000).await, Err(Refused::Full));
+    assert_eq!(
+        world.ends.issue(&new, 1, 1_000, Some).await,
+        Err(Refused::Full)
+    );
     assert_eq!(
         world.ends.counts().await,
         before,
@@ -396,7 +411,10 @@ async fn at_capacity_a_new_permission_is_refused_and_nothing_is_dropped() {
     .execute(&world.pool)
     .await
     .unwrap();
-    assert_eq!(world.ends.authorize(&new, 1_000).await, Err(Refused::Full));
+    assert_eq!(
+        world.ends.issue(&new, 1, 1_000, Some).await,
+        Err(Refused::Full)
+    );
 }
 
 /// Pending ends are in the database: a second engine on the same database, as
@@ -410,11 +428,7 @@ async fn pending_ends_survive_a_restart_and_an_acknowledged_end_is_forgotten() {
     world
         .permit("h", session, host, None, &accounts(&["x"]))
         .await;
-    world
-        .ends
-        .reconcile(2_000, false, &reading(None))
-        .await
-        .unwrap();
+    world.ends.reconcile(2_000, &reading(None)).await.unwrap();
     let restarted = NodeEnds::on(world.pool.clone());
     let due = restarted.claim_due(2_000, 64).await.unwrap();
     assert_eq!(due.len(), 1);
@@ -439,11 +453,7 @@ async fn failed_ends_back_off_and_are_dropped_after_a_day() {
     world
         .permit("h", session, host, None, &accounts(&["x"]))
         .await;
-    world
-        .ends
-        .reconcile(2_000, false, &reading(None))
-        .await
-        .unwrap();
+    world.ends.reconcile(2_000, &reading(None)).await.unwrap();
     let mut now = 2_000;
     let mut end = world.ends.claim_due(now, 64).await.unwrap().remove(0);
     assert!(
@@ -528,7 +538,7 @@ async fn a_slow_node_does_not_block_another() {
             .await;
     }
     let (told, mut hear) = tokio::sync::mpsc::unbounded_channel();
-    let send: Sender = Arc::new(move |host, _, _| {
+    let send: Sender = Arc::new(move |host, _, _, _| {
         let told = told.clone();
         Box::pin(async move {
             if host == slow {
@@ -552,7 +562,7 @@ async fn a_slow_node_does_not_block_another() {
 #[tokio::test]
 async fn an_idle_engine_wakes_only_for_events() {
     let world = World::new().await;
-    let send: Sender = Arc::new(|_, _, _| Box::pin(async { true }));
+    let send: Sender = Arc::new(|_, _, _, _| Box::pin(async { true }));
     let task = tokio::spawn(world.ends.clone().run(send, reading(None)));
     let wait_for = |passes: u64| {
         let ends = world.ends.clone();
@@ -577,5 +587,202 @@ async fn an_idle_engine_wakes_only_for_events() {
         tokio::task::yield_now().await;
     }
     assert_eq!(world.ends.passes(), 2);
+    task.abort();
+}
+
+/// A permission is recorded only if the rule revision is still the one its grant
+/// was read under; a refused signature records nothing and leaves an older row of
+/// the same terminal alone, and the generation does not advance (J1668 round 4).
+#[tokio::test]
+async fn a_permission_is_recorded_only_under_the_revision_its_grant_was_read() {
+    let world = World::new().await;
+    world.sign_in("h", 9_000).await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    let first = world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    assert_eq!(first, 1);
+    let grant = accounts(&["a"]);
+    let authorization = Authorization {
+        sign_in: sign_in_id("h"),
+        session,
+        host,
+        person: &world.person,
+        session_hash: "h",
+        account: Some("a"),
+        grant: &grant,
+        opens: false,
+    };
+    let revision = world.ends.revision().await.unwrap();
+    // The signer refuses: nothing changes, the older row stays.
+    assert_eq!(
+        world
+            .ends
+            .issue::<u64>(&authorization, revision, 1_000, |_| None)
+            .await,
+        Err(Refused::Unavailable)
+    );
+    assert_eq!(world.ends.counts().await.0, 1);
+    // A rule change between the read and the record refuses the permission.
+    world.rules_changed().await;
+    assert_eq!(
+        world
+            .ends
+            .issue(&authorization, revision, 1_000, Some)
+            .await,
+        Err(Refused::Unavailable)
+    );
+    // Under the new revision it is recorded, as generation 2 (the refused ones used none).
+    let revision = world.ends.revision().await.unwrap();
+    assert_eq!(
+        world
+            .ends
+            .issue(&authorization, revision, 1_000, Some)
+            .await,
+        Ok(2)
+    );
+}
+
+/// A restored rule issues the next generation under the same sign-in: the cut
+/// named the old generation only, so the new permission is above it.
+#[tokio::test]
+async fn a_restored_rule_issues_the_next_generation_above_the_cut() {
+    let world = World::new().await;
+    world.sign_in("h", 9_000).await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    let old = world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    world.rules_changed().await;
+    world
+        .ends
+        .reconcile(2_000, &reading(Some(LoginGrant::default())))
+        .await
+        .unwrap();
+    let cut = world.ends.claim_due(2_000, 64).await.unwrap();
+    assert_eq!(cut.len(), 1);
+    assert_eq!(
+        (cut[0].session, cut[0].through),
+        (Some(session), i64::try_from(old).unwrap())
+    );
+    // The rule is restored; the same sign-in is issued a new generation above the cut.
+    world.rules_changed().await;
+    let restored = world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    assert!(restored > old, "{restored} must be above the cut {old}");
+    // A delayed repeat of the old cut raises nothing above itself.
+    world.ends.finish(&cut[0], false, 2_000).await.unwrap();
+    let again = world.ends.claim_due(2_005, 64).await.unwrap();
+    assert_eq!(again[0].through, cut[0].through);
+}
+
+/// An acknowledgement removes an end only if it still cuts no further than what
+/// was sent: a larger cut recorded meanwhile stays and is due at once.
+#[tokio::test]
+async fn an_acknowledgement_never_forgets_a_larger_cut() {
+    let world = World::new().await;
+    world.sign_in("h", 9_000).await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    world.rules_changed().await;
+    world
+        .ends
+        .reconcile(2_000, &reading(Some(LoginGrant::default())))
+        .await
+        .unwrap();
+    let sent = world.ends.claim_due(2_000, 64).await.unwrap().remove(0);
+    // While it is out, the terminal is issued again and cut further.
+    world.rules_changed().await;
+    let later = world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    world
+        .ends
+        .reconcile(2_001, &reading(Some(LoginGrant::default())))
+        .await
+        .unwrap();
+    world.ends.finish(&sent, true, 2_002).await.unwrap();
+    let left = world.ends.claim_due(2_002, 64).await.unwrap();
+    assert_eq!(left.len(), 1, "the larger cut stays");
+    assert_eq!(left[0].through, i64::try_from(later).unwrap());
+}
+
+/// The first recorded permission wakes an idle engine, so it arms the sign-in's
+/// expiry timer instead of waiting for an unrelated event.
+#[tokio::test]
+async fn the_first_permission_wakes_an_idle_engine_to_arm_its_timer() {
+    let world = World::new().await;
+    world.sign_in("h", 4_000_000_000).await;
+    let send: Sender = Arc::new(|_, _, _, _| Box::pin(async { true }));
+    let task = tokio::spawn(
+        world
+            .ends
+            .clone()
+            .run(send, reading(Some(accounts(&["a"])))),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while world.ends.passes() < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while world.ends.passes() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the permission woke the engine");
+    assert_eq!(
+        world.ends.next_wake().await,
+        Ok(Some(4_000_000_000)),
+        "the expiry is armed"
+    );
+    task.abort();
+}
+
+/// A rule committed while the engine was down is applied when it starts: the
+/// revision is durable, so no wake is needed.
+#[tokio::test]
+async fn a_restart_applies_a_rule_committed_while_the_engine_was_down() {
+    let world = World::new().await;
+    world.sign_in("h", 4_000_000_000).await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    world
+        .permit("h", session, host, Some("a"), &accounts(&["a"]))
+        .await;
+    // The engine applied everything once, then the rules changed and the process stopped.
+    sqlx::query("UPDATE node_rule_state SET applied=revision")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.rules_changed().await;
+    let (told, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    let send: Sender = Arc::new(move |_, _, session, through| {
+        let told = told.clone();
+        Box::pin(async move {
+            let _ = told.send((session, through));
+            true
+        })
+    });
+    let restarted = NodeEnds::on(world.pool.clone());
+    let task = tokio::spawn(restarted.run(send, reading(Some(LoginGrant::default()))));
+    let cut = tokio::time::timeout(Duration::from_secs(10), heard.recv())
+        .await
+        .expect("the start reconciled the committed revision");
+    assert_eq!(cut, Some((Some(session), 1)));
     task.abort();
 }

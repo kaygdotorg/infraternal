@@ -3392,9 +3392,6 @@ async fn open_terminal(
     let grant = crate::login_access::grant(&state.pool, user_id, host)
         .await
         .map_err(|_| crate::embedded::AgentError::Unavailable)?;
-    // Kept for the shell's record: a later attach is checked against it.
-    #[cfg(feature = "remote")]
-    let shell_account = account.clone();
     let opened = match tokio::time::timeout(
         connect_timeout,
         agent.open_for_with_metadata(
@@ -3458,7 +3455,9 @@ async fn open_terminal(
                 uuid::Uuid::from_bytes(session_id),
                 host,
                 user_id,
-                shell_account.as_deref(),
+                // The account the host resolved (it may differ from the one asked
+                // for: the default account, or a fallback to root), never the request.
+                opened.account.as_deref(),
                 crate::node_sign_in::unix_now(),
             )
             .await;
@@ -3468,8 +3467,7 @@ async fn open_terminal(
 }
 
 /// Whether the person's rules, read now, still allow the account the shell
-/// `session` on `host` runs as. A shell with no recorded account (or the node's
-/// default account) is left to the node, which checks the grant it is given.
+/// `session` on `host` runs as. An account that is not known fails closed.
 #[cfg(feature = "remote")]
 async fn shell_account_allowed(
     state: &WebSocketState,
@@ -3477,19 +3475,21 @@ async fn shell_account_allowed(
     host: uuid::Uuid,
     session: [u8; 16],
 ) -> bool {
-    match state
+    let Ok(recorded) = state
         .remote_hosts
         .grant_keys()
         .ends()
         .shell_account(uuid::Uuid::from_bytes(session))
         .await
-    {
-        Ok(Some(Some(account))) => crate::login_access::grant(&state.pool, user_id, Some(host))
-            .await
-            .is_ok_and(|grant| crate::node_sign_in::allows_account(&grant, Some(&account))),
-        Ok(_) => true,
-        Err(()) => false,
-    }
+    else {
+        return false;
+    };
+    // No record, or the host's default account, is an account that is not known
+    // to be allowed: only any-account reaches it.
+    let recorded = recorded.flatten();
+    crate::login_access::grant(&state.pool, user_id, Some(host))
+        .await
+        .is_ok_and(|grant| crate::node_sign_in::allows_account(&grant, recorded.as_deref()))
 }
 
 /// The browser identifies the session. Only the account's persisted row selects its host.

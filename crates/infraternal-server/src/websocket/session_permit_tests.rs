@@ -366,7 +366,7 @@ async fn a_logout_ends_the_sign_in_on_the_node_that_holds_a_permission() {
     fixture.state.auth.logout(TOKEN).await.unwrap();
     let reader: crate::node_sign_in::GrantReader =
         std::sync::Arc::new(|_, _| Box::pin(async { None }));
-    ends.reconcile(crate::node_sign_in::unix_now(), false, &reader)
+    ends.reconcile(crate::node_sign_in::unix_now(), &reader)
         .await
         .unwrap();
     let due = ends
@@ -426,8 +426,43 @@ async fn an_attach_is_checked_against_the_accounts_the_shell_runs_as() {
         fixture.ask(fixture.host, Some(session)).await.is_err(),
         "the shell's own account is no longer allowed"
     );
+    // An account that is not known (no record, or the node's default) fails closed
+    // for a person limited to named accounts.
     sqlx::query("UPDATE node_shells SET account=NULL WHERE session=?")
         .bind(session.as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(
+        fixture.ask(fixture.host, Some(session)).await.is_err(),
+        "unknown account: closed"
+    );
+    sqlx::query("DELETE FROM node_shells WHERE session=?")
+        .bind(session.as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(
+        fixture.ask(fixture.host, Some(session)).await.is_err(),
+        "no record: closed"
+    );
+    // The recorded account the rules allow attaches.
+    sqlx::query("INSERT INTO node_shells(session,host,person,account,created_at) VALUES (?,?,?,'other',unixepoch())")
+        .bind(session.as_bytes().as_slice())
+        .bind(fixture.host.as_bytes().as_slice())
+        .bind(fixture.person.to_string())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(fixture.ask(fixture.host, Some(session)).await.is_ok());
+    // Any-account reaches the default account again.
+    sqlx::query("UPDATE node_shells SET account=NULL WHERE session=?")
+        .bind(session.as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO login_rules (subject, account_kind, account, host_id, created_at) VALUES (?, 'any', NULL, NULL, unixepoch())")
+        .bind(fixture.person.to_string())
         .execute(&fixture.pool)
         .await
         .unwrap();

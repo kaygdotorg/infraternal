@@ -104,6 +104,16 @@ pub(super) async fn permit(
                 crate::remote_runtime::AdmissionRefused::Unavailable => OpenRefusal::Unavailable,
             })
         })?;
+    // The committed rule revision, read before the grant: the permission is
+    // recorded only if the rules did not change in between, so a rule commit is
+    // never missed by the engine that cuts sessions the rules no longer allow.
+    let revision = state
+        .remote_hosts
+        .grant_keys()
+        .ends()
+        .revision()
+        .await
+        .map_err(|_| unavailable())?;
     // Login access (D235 Q14), fresh for every permission: a person who lost
     // it gets no new one.
     let login = crate::login_access::grant(&state.pool, user, Some(host))
@@ -121,23 +131,23 @@ pub(super) async fn permit(
         {
             return Err(unavailable());
         }
-        // An attach runs as the account the shell already runs as: the person's
-        // current rules must allow that account, not merely some login. A shell
-        // this server did not open directly has no recorded account; it needs a
-        // non-empty grant, which is checked above.
+        // An attach runs as the account the shell already runs as, and the person's
+        // rules must allow that account now. A shell with no recorded account (or
+        // the node's default one, the host's execution account) is not known to be
+        // any account the person may use, so it needs any-account: unknown fails
+        // closed.
         let recorded = state
             .remote_hosts
             .grant_keys()
             .ends()
             .shell_account(session)
             .await
-            .map_err(|()| unavailable())?;
-        if let Some(account) = &recorded {
-            shell_account.clone_from(account);
-            if !crate::node_sign_in::allows_account(&login, account.as_deref()) {
-                return Err(AgentError::OpenRefused(OpenRefusal::Permission));
-            }
+            .map_err(|()| unavailable())?
+            .flatten();
+        if !crate::node_sign_in::allows_account(&login, recorded.as_deref()) {
+            return Err(AgentError::OpenRefused(OpenRefusal::Permission));
         }
+        shell_account = recorded;
         Grant::TerminalAttach { session }
     } else {
         #[cfg(feature = "ssh")]
@@ -181,42 +191,44 @@ pub(super) async fn permit(
         .min(issued_at.saturating_add(MAX_LIFETIME));
     let opens = matches!(grant, Grant::TerminalOpen { .. });
     let sign_in = crate::node_sign_in::sign_in_id(&crate::auth::hash(token));
-    // Recorded before signing, so a permission that exists is always on record
-    // (what a sign-out or a rule change must cut), and refused when the record is
-    // full: nothing recorded is ever dropped to make room. A server that cannot
-    // sign takes the row back.
+    // Recorded and signed in one transaction, so a permission that exists is
+    // always on record under its generation, a failed signature records nothing
+    // and leaves an older permission's row alone, and a full record refuses the
+    // permission instead of dropping a row.
     let ends = state.remote_hosts.grant_keys().ends();
     let hash = crate::auth::hash(token);
-    ends.authorize(
-        &crate::node_sign_in::Authorization {
-            sign_in,
-            session,
-            host,
-            person: user,
-            session_hash: &hash,
-            account: shell_account.as_deref(),
-            grant: &login,
-            opens,
-        },
-        issued_at,
-    )
-    .await
-    .map_err(|_| unavailable())?;
-    let Some(signed) = state.remote_hosts.grant_keys().sign(
-        Permission::new(
-            Subject::Person(person),
-            host,
-            grant,
-            vec![Scope::Read, Scope::Write],
-            key,
+    let signed = ends
+        .issue(
+            &crate::node_sign_in::Authorization {
+                sign_in,
+                session,
+                host,
+                person: user,
+                session_hash: &hash,
+                account: shell_account.as_deref(),
+                grant: &login,
+                opens,
+            },
+            revision,
             issued_at,
-            expires_at,
+            |generation| {
+                state.remote_hosts.grant_keys().sign(
+                    Permission::new(
+                        Subject::Person(person),
+                        host,
+                        grant,
+                        vec![Scope::Read, Scope::Write],
+                        key,
+                        issued_at,
+                        expires_at,
+                    )
+                    .under_sign_in(sign_in)
+                    .at_generation(generation),
+                )
+            },
         )
-        .under_sign_in(sign_in),
-    ) else {
-        ends.withdraw(sign_in, session, host).await;
-        return Err(unavailable());
-    };
+        .await
+        .map_err(|_| unavailable())?;
     let roots = signed
         .roots
         .iter()

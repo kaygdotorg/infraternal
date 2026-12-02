@@ -598,7 +598,8 @@ async fn removing_a_login_rule_ends_the_direct_sessions_it_allowed() {
         .await
         .unwrap();
     for (session, account) in [(cut, "deploy"), (kept, "stay")] {
-        ends.authorize(
+        let revision = ends.revision().await.unwrap();
+        ends.issue(
             &Authorization {
                 sign_in: crate::node_sign_in::sign_in_id("bob-token"),
                 session,
@@ -609,13 +610,15 @@ async fn removing_a_login_rule_ends_the_direct_sessions_it_allowed() {
                 grant: &grant,
                 opens: true,
             },
+            revision,
             crate::node_sign_in::unix_now(),
+            Some,
         )
         .await
         .unwrap();
     }
     let (told, mut heard) = tokio::sync::mpsc::unbounded_channel();
-    let send: Sender = Arc::new(move |_, _, session| {
+    let send: Sender = Arc::new(move |_, _, session, _| {
         let told = told.clone();
         Box::pin(async move {
             let _ = told.send(session);

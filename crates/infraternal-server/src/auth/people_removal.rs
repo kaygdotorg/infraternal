@@ -273,6 +273,8 @@ async fn erase_credentials(
     ] {
         sqlx::query(sql).bind(person).execute(&mut **tx).await?;
     }
+    // The person's rules are gone: the sessions they held on nodes are owed a check.
+    crate::node_sign_in::bump_rules(&mut **tx).await?;
     Ok(())
 }
 

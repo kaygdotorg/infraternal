@@ -705,6 +705,14 @@ impl MeshSshPlugin {
         {
             return Err(CONFIRM_AGAIN);
         }
+        // The revision rises in the transaction that changes the rules, so a pass
+        // that cuts the sessions they no longer allow is owed even if the process
+        // stops right after the commit.
+        if action != "mesh-ssh.login-rules" {
+            crate::node_sign_in::bump_rules(&mut tx)
+                .await
+                .map_err(|_| REFUSED)?;
+        }
         tx.commit().await.map_err(|_| REFUSED)?;
         if action != "mesh-ssh.login-rules" {
             self.changed();

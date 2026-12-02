@@ -170,6 +170,15 @@ impl Terminals {
                     .await
                     .map_err(|_| refused("this host refused a new terminal"))?;
             }
+            // The coordinator recorded this account as the one the shell runs as, and
+            // authorizes later attaches against it. A host that does not have the
+            // account would fall back to root, a different account than recorded, so
+            // a direct open refuses instead.
+            if let Some(name) = &account
+                && crate::logins::account_uid(name).is_none()
+            {
+                return Err(refused("this host has no such account"));
+            }
             daemon::open_direct_shell(
                 &self.executable,
                 &self.state,

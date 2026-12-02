@@ -54,7 +54,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -71,9 +71,10 @@ const IN_FLIGHT: usize = 16;
 const BATCH: i64 = 64;
 /// Seconds to wait before each further delivery attempt; the last repeats.
 const RETRY_AFTER: [u64; 4] = [5, 30, 300, 1_800];
-/// Seconds after which an undelivered end is dropped: the node's own memory of
-/// an end lasts the same time, so a later delivery would change nothing.
-const GIVE_UP_AFTER: u64 = 86_400;
+/// Seconds after which an undelivered end is dropped: 8 days. A connection on a
+/// node runs at most 7 days without the coordinator's word (D432), and the node
+/// keeps a denial 8 days, so after this nothing an end could still cut remains.
+const GIVE_UP_AFTER: u64 = 8 * 86_400;
 /// How long one delivery may take before it counts as failed.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Seconds a claimed end is hidden from other passes (longer than a send).
@@ -87,9 +88,9 @@ const WHOLE: [u8; 16] = [0; 16];
 
 /// A boxed future.
 pub(crate) type Boxed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
-/// Delivers one end to a node: `(host, sign_in, session)`; `true` when the node
+/// Delivers one end to a node: `(host, sign_in, session, through)`; `true` when the node
 /// acknowledged it (it is then durable on the node).
-pub(crate) type Sender = Arc<dyn Fn(Uuid, Uuid, Option<Uuid>) -> Boxed<bool> + Send + Sync>;
+pub(crate) type Sender = Arc<dyn Fn(Uuid, Uuid, Option<Uuid>, u64) -> Boxed<bool> + Send + Sync>;
 /// Reads a person's login grant on a node now; `None` when it cannot be read.
 pub(crate) type GrantReader = Arc<dyn Fn(String, Uuid) -> Boxed<Option<LoginGrant>> + Send + Sync>;
 
@@ -106,7 +107,8 @@ pub(crate) fn sign_in_id(session_hash: &str) -> Uuid {
 }
 
 /// Whether `grant` lets the person run a shell as `account` (`None`: the node's
-/// default account, which any non-empty grant reaches). The own-username rule
+/// default account or an account that is not known, which only any-account
+/// reaches). The own-username rule
 /// counts by name here: the node resolves it to an ordinary account, and a shell
 /// that runs as that name was opened under it.
 pub(crate) fn allows_account(grant: &LoginGrant, account: Option<&str>) -> bool {
@@ -116,7 +118,10 @@ pub(crate) fn allows_account(grant: &LoginGrant, account: Option<&str>) -> bool 
                 || grant.accounts.contains(name)
                 || grant.own_username.as_deref() == Some(name)
         }
-        None => *grant != LoginGrant::default(),
+        // The node's default account is the host's execution account, which a
+        // grant reaches only as any account. A shell whose account is not known
+        // is treated the same way: it fails closed.
+        None => grant.any_account,
     }
 }
 
@@ -167,6 +172,8 @@ pub(crate) struct End {
     pub(crate) host: Uuid,
     /// Attempts made so far.
     attempts: u32,
+    /// Every generation up to this one is cut ([`i64::MAX`]: the whole sign-in).
+    pub(crate) through: i64,
 }
 
 /// The durable record of what each sign-in may do on each node, and the engine
@@ -177,8 +184,6 @@ pub(crate) struct NodeEnds {
     pool: OnceLock<SqlitePool>,
     /// Wakes the engine; one stored wake covers any number of events.
     wake: Notify,
-    /// Set when the login rules or a person changed since the last pass.
-    rules: AtomicBool,
     /// Passes the engine has run (tests read it).
     passes: AtomicU64,
 }
@@ -218,11 +223,27 @@ impl NodeEnds {
         self.wake.notify_one();
     }
 
-    /// Wake the engine because the login rules or a person changed: every
-    /// admitted session is checked against the rules as they are now.
-    pub(crate) fn rules_changed(&self) {
-        self.rules.store(true, Ordering::SeqCst);
-        self.wake.notify_one();
+    /// The login rules or a person changed outside a transaction that could carry
+    /// the revision (a machine's owner or removal changed, say): raise the
+    /// committed revision, then wake the engine. A change made in a transaction
+    /// bumps the revision in it ([`bump_rules`]) and is only woken here. If the
+    /// process stops before the bump lands, the engine's start owes every revision
+    /// again, so nothing is lost.
+    pub(crate) fn rules_changed(self: &Arc<Self>) {
+        let engine = Arc::clone(self);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.wake.notify_one();
+            return;
+        };
+        runtime.spawn(async move {
+            if let Ok(pool) = engine.pool() {
+                let _ =
+                    sqlx::query("UPDATE node_rule_state SET revision=revision+1 WHERE singleton=1")
+                        .execute(pool)
+                        .await;
+            }
+            engine.wake.notify_one();
+        });
     }
 
     /// How many passes the engine has run.
@@ -231,22 +252,52 @@ impl NodeEnds {
         self.passes.load(Ordering::SeqCst)
     }
 
-    /// Record what a permission relies on, before it is signed, and refuse it
-    /// when the bounds are reached: nothing already recorded is ever dropped to
-    /// make room. A row that exists already (a permission for the same sign-in,
-    /// terminal and node) is replaced, which needs no room.
+    /// The committed login-rule revision.
     ///
     /// # Errors
-    /// [`Refused::Full`] at the bounds, [`Refused::Unavailable`] on a database
-    /// error.
-    pub(crate) async fn authorize(
+    /// Reports a database error.
+    pub(crate) async fn revision(&self) -> Result<i64, Refused> {
+        let pool = self.pool()?;
+        sqlx::query_scalar("SELECT revision FROM node_rule_state WHERE singleton=1")
+            .fetch_one(pool)
+            .await
+            .map_err(|_| Refused::Unavailable)
+    }
+
+    /// Record a permission and sign it, in one transaction: the way to issue one.
+    ///
+    /// `revision` is the rule revision the caller read the person's grant under. The
+    /// permission is recorded only if the revision is still that one at commit, so a
+    /// rule change committed between the read and the record is never missed (the
+    /// caller refuses and the client retries or uses another path). The terminal's
+    /// generation rises by one, and `sign` is given it and must sign it into the
+    /// permission; if `sign` returns `None` nothing is recorded and an older row of
+    /// the same sign-in is untouched. A new row is refused at the bounds and nothing
+    /// recorded is ever dropped to make room; a row that replaces an existing one needs
+    /// no room. Once committed the engine is woken, so the first tracked sign-in arms
+    /// its expiry timer.
+    ///
+    /// # Errors
+    /// [`Refused::Full`] at the bounds, [`Refused::Unavailable`] when the revision
+    /// moved, `sign` refused or the database failed.
+    pub(crate) async fn issue<T>(
         &self,
         authorization: &Authorization<'_>,
+        revision: i64,
         now: u64,
-    ) -> Result<(), Refused> {
+        sign: impl FnOnce(u64) -> Option<T>,
+    ) -> Result<T, Refused> {
         let pool = self.pool()?;
         let failed = |_| Refused::Unavailable;
         let mut tx = pool.begin().await.map_err(failed)?;
+        let current: i64 =
+            sqlx::query_scalar("SELECT revision FROM node_rule_state WHERE singleton=1")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(failed)?;
+        if current != revision {
+            return Err(Refused::Unavailable);
+        }
         let (sign_in, session, host) = (
             authorization.sign_in.as_bytes().to_vec(),
             authorization.session.as_bytes().to_vec(),
@@ -274,12 +325,20 @@ impl NodeEnds {
                 return Err(Refused::Full);
             }
         }
+        let generation: i64 = sqlx::query_scalar(
+            "INSERT INTO node_generations(session, generation) VALUES (?, 1) \
+             ON CONFLICT(session) DO UPDATE SET generation = generation + 1 RETURNING generation",
+        )
+        .bind(&session)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(failed)?;
         let grant = serde_json::to_string(authorization.grant).map_err(|_| Refused::Unavailable)?;
         let created = i64::try_from(now).map_err(|_| Refused::Unavailable)?;
         sqlx::query(
             "INSERT OR REPLACE INTO node_authorizations \
-             (sign_in,session,host,person,session_hash,account,grant_json,created_at) \
-             VALUES (?,?,?,?,?,?,?,?)",
+             (sign_in,session,host,person,session_hash,account,grant_json,created_at,generation,rule_rev) \
+             VALUES (?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(&sign_in)
         .bind(&session)
@@ -289,6 +348,8 @@ impl NodeEnds {
         .bind(authorization.account)
         .bind(grant)
         .bind(created)
+        .bind(generation)
+        .bind(revision)
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
@@ -306,22 +367,12 @@ impl NodeEnds {
             .await
             .map_err(failed)?;
         }
+        // Signing is CPU work inside the transaction; a refusal rolls everything back.
+        let signed = sign(u64::try_from(generation).map_err(|_| Refused::Unavailable)?)
+            .ok_or(Refused::Unavailable)?;
         tx.commit().await.map_err(failed)?;
-        Ok(())
-    }
-
-    /// Take back a row whose permission could not be signed. Failing to delete
-    /// is harmless: the row names no connection and the pass drops it with its
-    /// terminal.
-    pub(crate) async fn withdraw(&self, sign_in: Uuid, session: Uuid, host: Uuid) {
-        let Ok(pool) = self.pool() else { return };
-        let _ =
-            sqlx::query("DELETE FROM node_authorizations WHERE sign_in=? AND session=? AND host=?")
-                .bind(sign_in.as_bytes().as_slice())
-                .bind(session.as_bytes().as_slice())
-                .bind(host.as_bytes().as_slice())
-                .execute(pool)
-                .await;
+        self.wake.notify_one();
+        Ok(signed)
     }
 
     /// The account the shell `session` runs as: `Some(account)` when this
@@ -365,18 +416,15 @@ impl NodeEnds {
     }
 
     /// One pass over what can end: sign-ins whose session is gone, terminals that
-    /// closed, and (when `rules` is set) sessions the rules no longer allow.
-    /// `grants` reads a person's grant on a node now. Nothing is cut on a read
-    /// error; a database error is reported so the caller tries again.
+    /// closed, and, while the committed rule revision is ahead of the applied one,
+    /// sessions the rules no longer allow. `grants` reads a person's grant on a node
+    /// now. Returns whether the pass was complete: a grant that could not be read
+    /// cuts nothing and leaves the revision unapplied, so the next pass reads it
+    /// again.
     ///
     /// # Errors
     /// Reports a database error; no half-done change is kept.
-    pub(crate) async fn reconcile(
-        &self,
-        now: u64,
-        rules: bool,
-        grants: &GrantReader,
-    ) -> Result<(), ()> {
+    pub(crate) async fn reconcile(&self, now: u64, grants: &GrantReader) -> Result<bool, ()> {
         let pool = self.pool().map_err(|_| ())?;
         let at = i64::try_from(now).map_err(|_| ())?;
         let give_up = i64::try_from(now.saturating_add(GIVE_UP_AFTER)).map_err(|_| ())?;
@@ -385,9 +433,10 @@ impl NodeEnds {
         // Sign-ins that ended: one end for the whole sign-in on each node, in the
         // same transaction that drops the rows, so nothing is lost between them.
         sqlx::query(concat!(
-            "INSERT OR IGNORE INTO node_ends(sign_in,session,host,due_at,attempts,give_up_at) \
-             SELECT DISTINCT a.sign_in,?2,a.host,?1,0,?3 FROM node_authorizations a WHERE ",
-            dead!()
+            "INSERT INTO node_ends(sign_in,session,host,due_at,attempts,give_up_at,through) \
+             SELECT DISTINCT a.sign_in,?2,a.host,?1,0,?3,9223372036854775807 FROM node_authorizations a WHERE ",
+            dead!(),
+            " ON CONFLICT(sign_in,session,host) DO UPDATE SET through=excluded.through, due_at=?1"
         ))
         .bind(at)
         .bind(WHOLE.as_slice())
@@ -426,15 +475,33 @@ impl NodeEnds {
         }
         drop_finished!("node_authorizations");
         drop_finished!("node_shells");
+        // The revision this pass applies is read in the same transaction as the
+        // row sets below are decided from, so a rule change after it is a later pass.
+        let (revision, applied): (i64, i64) =
+            sqlx::query_as("SELECT revision, applied FROM node_rule_state WHERE singleton=1")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| ())?;
         tx.commit().await.map_err(|_| ())?;
-        if rules {
-            self.narrow(grants, now).await?;
+        if applied >= revision {
+            return Ok(true);
         }
-        Ok(())
+        let complete = self.narrow(grants, now).await?;
+        if complete {
+            sqlx::query("UPDATE node_rule_state SET applied=MAX(applied, ?) WHERE singleton=1")
+                .bind(revision)
+                .execute(pool)
+                .await
+                .map_err(|_| ())?;
+        }
+        Ok(complete)
     }
 
     /// Cut exactly the admitted sessions the rules, read now, no longer allow.
-    async fn narrow(&self, grants: &GrantReader, now: u64) -> Result<(), ()> {
+    /// Each is cut through its own generation, and its row is deleted only if it is
+    /// still the one that was decided on, so a newer permission survives. Returns
+    /// whether every grant could be read.
+    async fn narrow(&self, grants: &GrantReader, now: u64) -> Result<bool, ()> {
         let pool = self.pool().map_err(|_| ())?;
         let at = i64::try_from(now).map_err(|_| ())?;
         let give_up = i64::try_from(now.saturating_add(GIVE_UP_AFTER)).map_err(|_| ())?;
@@ -442,6 +509,7 @@ impl NodeEnds {
             .fetch_all(pool)
             .await
             .map_err(|_| ())?;
+        let mut complete = true;
         for pair in pairs {
             let person: String = pair.get("person");
             let host: Vec<u8> = pair.get("host");
@@ -450,11 +518,12 @@ impl NodeEnds {
             };
             // Read outside any transaction; an unreadable grant cuts nothing.
             let Some(grant) = grants(person.clone(), node).await else {
+                complete = false;
                 continue;
             };
             let mut tx = pool.begin().await.map_err(|_| ())?;
             let rows = sqlx::query(
-                "SELECT sign_in,session,account FROM node_authorizations WHERE person=? AND host=?",
+                "SELECT sign_in,session,account,generation FROM node_authorizations WHERE person=? AND host=?",
             )
             .bind(&person)
             .bind(&host)
@@ -468,31 +537,35 @@ impl NodeEnds {
                 }
                 let sign_in: Vec<u8> = row.get("sign_in");
                 let session: Vec<u8> = row.get("session");
+                let generation: i64 = row.get("generation");
                 sqlx::query(
-                    "INSERT OR IGNORE INTO node_ends(sign_in,session,host,due_at,attempts,give_up_at) \
-                     VALUES (?,?,?,?,0,?)",
+                    "INSERT INTO node_ends(sign_in,session,host,due_at,attempts,give_up_at,through) \
+                     VALUES (?,?,?,?,0,?,?) \
+                     ON CONFLICT(sign_in,session,host) DO UPDATE SET through=MAX(through, excluded.through), due_at=excluded.due_at",
                 )
                 .bind(&sign_in)
                 .bind(&session)
                 .bind(&host)
                 .bind(at)
                 .bind(give_up)
+                .bind(generation)
                 .execute(&mut *tx)
                 .await
                 .map_err(|_| ())?;
                 sqlx::query(
-                    "DELETE FROM node_authorizations WHERE sign_in=? AND session=? AND host=?",
+                    "DELETE FROM node_authorizations WHERE sign_in=? AND session=? AND host=? AND generation=?",
                 )
                 .bind(&sign_in)
                 .bind(&session)
                 .bind(&host)
+                .bind(generation)
                 .execute(&mut *tx)
                 .await
                 .map_err(|_| ())?;
             }
             tx.commit().await.map_err(|_| ())?;
         }
-        Ok(())
+        Ok(complete)
     }
 
     /// Claim the ends due at `now` (up to `limit`): they are hidden from other
@@ -512,7 +585,7 @@ impl NodeEnds {
             .await
             .map_err(|_| ())?;
         let rows = sqlx::query(
-            "SELECT sign_in,session,host,attempts FROM node_ends WHERE due_at<=? ORDER BY due_at LIMIT ?",
+            "SELECT sign_in,session,host,attempts,through FROM node_ends WHERE due_at<=? ORDER BY due_at LIMIT ?",
         )
         .bind(at)
         .bind(limit)
@@ -535,6 +608,7 @@ impl NodeEnds {
             else {
                 continue;
             };
+            let through: i64 = row.get("through");
             due.push(End {
                 sign_in,
                 session: Uuid::from_slice(&session)
@@ -542,14 +616,17 @@ impl NodeEnds {
                     .filter(|session| session.as_bytes() != &WHOLE),
                 host,
                 attempts: u32::try_from(row.get::<i64, _>("attempts")).unwrap_or(u32::MAX),
+                through,
             });
         }
         tx.commit().await.map_err(|_| ())?;
         Ok(due)
     }
 
-    /// Record the outcome of one delivery: an acknowledged end is forgotten, an
-    /// unacknowledged one is tried again after its next wait.
+    /// Record the outcome of one delivery: an acknowledged end is forgotten only if
+    /// it still cuts no further than what was sent (a larger cut recorded meanwhile
+    /// stays and is sent again at once); an unacknowledged one is tried again after
+    /// its next wait.
     ///
     /// # Errors
     /// Reports a database error; the claim then lapses and the end is retried.
@@ -557,13 +634,27 @@ impl NodeEnds {
         let pool = self.pool().map_err(|_| ())?;
         let session = end.session.map_or(WHOLE, Uuid::into_bytes);
         if delivered {
-            sqlx::query("DELETE FROM node_ends WHERE sign_in=? AND session=? AND host=?")
-                .bind(end.sign_in.as_bytes().as_slice())
-                .bind(session.as_slice())
-                .bind(end.host.as_bytes().as_slice())
-                .execute(pool)
-                .await
-                .map_err(|_| ())?;
+            sqlx::query(
+                "DELETE FROM node_ends WHERE sign_in=? AND session=? AND host=? AND through<=?",
+            )
+            .bind(end.sign_in.as_bytes().as_slice())
+            .bind(session.as_slice())
+            .bind(end.host.as_bytes().as_slice())
+            .bind(end.through)
+            .execute(pool)
+            .await
+            .map_err(|_| ())?;
+            // A larger cut that arrived while this one was out is due at once.
+            sqlx::query(
+                "UPDATE node_ends SET due_at=?, attempts=0 WHERE sign_in=? AND session=? AND host=?",
+            )
+            .bind(i64::try_from(now).map_err(|_| ())?)
+            .bind(end.sign_in.as_bytes().as_slice())
+            .bind(session.as_slice())
+            .bind(end.host.as_bytes().as_slice())
+            .execute(pool)
+            .await
+            .map_err(|_| ())?;
         } else {
             let wait = RETRY_AFTER[usize::try_from(end.attempts)
                 .unwrap_or(usize::MAX)
@@ -623,19 +714,21 @@ impl NodeEnds {
 
     /// The engine: run passes on events and at the single earliest time that
     /// matters, delivering ends concurrently (at most [`IN_FLIGHT`], each with its
-    /// own timeout). It stops with the runtime.
+    /// own timeout). It stops with the runtime. At start every revision is owed
+    /// again, so a restart reconciles whatever was committed while it was down.
     pub(crate) async fn run(self: Arc<Self>, send: Sender, grants: GrantReader) {
+        if let Ok(pool) = self.pool() {
+            let _ = sqlx::query("UPDATE node_rule_state SET applied=0 WHERE singleton=1")
+                .execute(pool)
+                .await;
+        }
         let slots = Arc::new(Semaphore::new(IN_FLIGHT));
         loop {
             self.passes.fetch_add(1, Ordering::SeqCst);
             let now = unix_now();
-            let rules = self.rules.swap(false, Ordering::SeqCst);
-            let mut failed = false;
-            if self.reconcile(now, rules, &grants).await.is_err() {
-                // Check the rules again with the retry.
-                self.rules.fetch_or(rules, Ordering::SeqCst);
-                failed = true;
-            }
+            // An incomplete pass (a grant that could not be read, a database error)
+            // is tried again soon; a complete one waits for an event or a timer.
+            let mut failed = !self.reconcile(now, &grants).await.unwrap_or(false);
             match self.claim_due(now, BATCH).await {
                 Ok(batch) => {
                     for end in batch {
@@ -644,9 +737,10 @@ impl NodeEnds {
                         };
                         let (engine, send) = (self.clone(), send.clone());
                         tokio::spawn(async move {
+                            let through = u64::try_from(end.through).unwrap_or(u64::MAX);
                             let delivered = tokio::time::timeout(
                                 SEND_TIMEOUT,
-                                send(end.host, end.sign_in, end.session),
+                                send(end.host, end.sign_in, end.session, through),
                             )
                             .await
                             .unwrap_or(false);
@@ -681,10 +775,23 @@ impl NodeEnds {
     }
 }
 
+/// Raise the committed rule revision inside the transaction that changes login
+/// rules or people, so the change and its revision commit together and a restart
+/// can tell a pass is owed.
+///
+/// # Errors
+/// Reports a database error; the caller's transaction should fail.
+pub(crate) async fn bump_rules(connection: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE node_rule_state SET revision=revision+1 WHERE singleton=1")
+        .execute(connection)
+        .await
+        .map(|_| ())
+}
+
 /// The delivery used by the server: one `node.sign_in.end` call on the node's
 /// control channel, acknowledged only when the node stored the end durably.
 pub(crate) fn sender(hosts: crate::remote_runtime::RemoteHosts) -> Sender {
-    Arc::new(move |host, sign_in, session| {
+    Arc::new(move |host, sign_in, session, through| {
         let hosts = hosts.clone();
         Box::pin(async move {
             let Some(actor) = hosts.actor(host).await else {
@@ -693,6 +800,7 @@ pub(crate) fn sender(hosts: crate::remote_runtime::RemoteHosts) -> Sender {
             let mut input = serde_json::json!({"sign_in": sign_in});
             if let Some(session) = session {
                 input["session"] = serde_json::json!(session);
+                input["through"] = serde_json::json!(through);
             }
             let Ok(input) = serde_json::to_vec(&input) else {
                 return false;
