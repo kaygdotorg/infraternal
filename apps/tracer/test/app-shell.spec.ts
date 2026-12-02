@@ -87,3 +87,17 @@ test("sign-out removes the shell route from the current history entry", async ({
   await expect(shell).toHaveCount(0);
   expect(new URL(page.url()).hash).toBe("");
 });
+
+test("opted-in Search opens and releases its catalogue with the palette", async ({ page }) => {
+  await page.request.post("/__mock/reset");
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  await page.goto(`${fixture}#/console`);
+  await expect(page.locator(".sh-root")).toBeVisible({ timeout: 15000 });
+  await page.keyboard.press("Control+Shift+K");
+  const search = page.getByRole("searchbox");
+  await search.fill("Window materials");
+  await expect(page.getByRole("option", { name: /Window materials/ }).first()).toBeVisible();
+  await search.press("Escape");
+  await expect(search).toBeHidden();
+  await expect.poll(() => page.workers().some((worker) => worker.url().includes("search.worker"))).toBe(false);
+});
