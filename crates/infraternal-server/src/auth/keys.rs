@@ -450,29 +450,107 @@ impl Auth {
         now >= last.saturating_add(KEY_PRUNE_INTERVAL)
     }
 
-    /// Apply retention as part of key activity without a background worker.
-    async fn finish_key_audit(&self, mut tx: Transaction<'_, Sqlite>, now: i64) -> Result<()> {
+    /// Apply retention as part of key activity without an idle worker. The request's own
+    /// transaction commits first and never holds the delete. The first batch runs inline,
+    /// which finishes the usual hourly amount; a larger backlog continues in a task that ends
+    /// with the backlog.
+    async fn finish_key_audit(&self, tx: Transaction<'_, Sqlite>, now: i64) -> Result<()> {
         let due = self.key_audit_due(now);
-        if due {
-            prune_key_activity(&mut tx, now).await?;
-        }
         tx.commit().await?;
         if due {
             self.key_audit_pruned_at.fetch_max(now, Ordering::Relaxed);
+            if self.prune_key_activity(now, 1).await? {
+                let auth = self.clone();
+                tokio::spawn(async move {
+                    // A failed pass retries with the next hourly one.
+                    let _ = auth.prune_key_activity(now, usize::MAX).await;
+                });
+            }
         }
         Ok(())
     }
+
+    /// Delete key Activity past D430's limit in small transactions, oldest first.
+    ///
+    /// Rows enter `mesh_audit` in time order, so the table is read from the oldest row and
+    /// stops at the first row that is new enough: nothing past it is read. Each batch reads
+    /// at most [`KEY_PRUNE_BATCH`] rows by primary key and deletes the old key rows among
+    /// them in one short writer transaction. The writer is released and the task sleeps
+    /// [`KEY_PRUNE_YIELD`] between batches, so another write waits for one batch at most.
+    /// `max_batches` bounds the work done by this call. Returns whether rows remain to scan.
+    ///
+    /// Invariants. A row at or after the first new-enough row is never deleted, so a recent
+    /// row is never lost. A key row older than the limit that sits behind a newer row (a
+    /// clock that stepped back) waits until the rows in front of it age out; it is never
+    /// deleted early. `cursor` always names a retained row or is 0, so a row id reused after
+    /// the table emptied is still read: ids only grow past the highest existing row.
+    pub(crate) async fn prune_key_activity(&self, now: i64, max_batches: usize) -> Result<bool> {
+        if self.key_prune.running.swap(true, Ordering::Acquire) {
+            return Ok(false);
+        }
+        let result = self.prune_key_activity_batches(now, max_batches).await;
+        self.key_prune.running.store(false, Ordering::Release);
+        result
+    }
+
+    /// The batch loop of [`Self::prune_key_activity`], run while its `running` flag is held.
+    async fn prune_key_activity_batches(&self, now: i64, max_batches: usize) -> Result<bool> {
+        let cutoff = now.saturating_sub(KEY_AUDIT_AGE);
+        for batch in 0..max_batches {
+            if batch > 0 {
+                // sleep: lets a waiting writer take the lock between prune batches.
+                tokio::time::sleep(KEY_PRUNE_YIELD).await;
+            }
+            let mut tx = begin_immediate(&self.pool).await?;
+            let cursor = self.key_prune.cursor.load(Ordering::Relaxed);
+            let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+                "SELECT id,action,occurred_at FROM mesh_audit WHERE id>? ORDER BY id LIMIT ?",
+            )
+            .bind(cursor)
+            .bind(KEY_PRUNE_BATCH)
+            .fetch_all(&mut *tx)
+            .await?;
+            let scanned = rows.len();
+            let (mut doomed, mut kept, mut reached_new) = (Vec::new(), cursor, false);
+            for (id, action, occurred_at) in rows {
+                if occurred_at >= cutoff {
+                    reached_new = true;
+                    break;
+                }
+                if action == "keys.list" || action == "keys.revoke" {
+                    doomed.push(id);
+                } else {
+                    kept = id;
+                }
+            }
+            if !doomed.is_empty() {
+                sqlx::query("DELETE FROM mesh_audit WHERE id IN (SELECT value FROM json_each(?))")
+                    .bind(json!(doomed).to_string())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            self.key_prune.cursor.store(kept, Ordering::Relaxed);
+            if reached_new || scanned < usize::try_from(KEY_PRUNE_BATCH).unwrap_or(usize::MAX) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
-/// Delete only key Activity records beyond D430's limit. Other Activity has its own policy.
-async fn prune_key_activity(tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<()> {
-    sqlx::query(
-        "DELETE FROM mesh_audit WHERE action IN ('keys.list','keys.revoke') AND occurred_at<?",
-    )
-    .bind(now.saturating_sub(KEY_AUDIT_AGE))
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
+/// Rows read per prune transaction. At this size a batch commits in well under 2 ms.
+const KEY_PRUNE_BATCH: i64 = 200;
+/// Pause between prune batches so a waiting writer takes the lock.
+const KEY_PRUNE_YIELD: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Progress of the batched key Activity prune; in memory, so a restart rescans from the start.
+#[derive(Default)]
+pub(crate) struct KeyPrune {
+    /// Highest retained row already known to be older than the limit, or 0.
+    cursor: std::sync::atomic::AtomicI64,
+    /// Set while a prune holds the right to run; a second caller returns at once.
+    pub(super) running: std::sync::atomic::AtomicBool,
 }
 
 /// Write the Activity receipt in the same transaction as the revocation.

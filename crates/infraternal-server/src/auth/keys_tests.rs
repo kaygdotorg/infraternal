@@ -496,6 +496,107 @@ async fn a_key_seen_expired_never_reappears_and_reads_do_not_write() {
     assert!(stored().await >= NOW + 7200);
 }
 
+/// Add one Activity row; rows are numbered in insertion order, as production writes them.
+async fn audit_row(pool: &SqlitePool, user: &str, action: &str, resource: &str, at: i64) {
+    sqlx::query("INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) VALUES(?,?,?,0,?,'{}')")
+        .bind(user)
+        .bind(action)
+        .bind(resource)
+        .bind(at)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Resources of the rows still in Activity, in row order.
+async fn audit_resources(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_scalar("SELECT resource FROM mesh_audit ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// The prune deletes old key rows in bounded batches and leaves recent and unrelated rows.
+#[tokio::test]
+async fn key_activity_prune_works_in_bounded_batches() {
+    let f = fixture().await;
+    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+    let old = NOW - 91 * 86_400;
+    for i in 0..1_000 {
+        audit_row(&f.auth.pool, &f.user, "keys.list", "old-key", old + i).await;
+        if i % 3 == 0 {
+            audit_row(&f.auth.pool, &f.user, "mesh.node.name", "old-other", old + i).await;
+        }
+    }
+    for _ in 0..50 {
+        audit_row(&f.auth.pool, &f.user, "keys.revoke", "recent", NOW).await;
+    }
+    let before = audit_resources(&f.auth.pool).await.len();
+    // One batch reads 200 rows, so it deletes fewer than 200 and says that rows remain.
+    assert!(f.auth.prune_key_activity(NOW, 1).await.unwrap());
+    let after_one = audit_resources(&f.auth.pool).await.len();
+    assert!(before - after_one > 0 && before - after_one <= 200);
+    assert!(!f.auth.prune_key_activity(NOW, usize::MAX).await.unwrap());
+    let left = audit_resources(&f.auth.pool).await;
+    assert!(left.iter().all(|r| r != "old-key"));
+    assert_eq!(left.iter().filter(|r| *r == "old-other").count(), 334);
+    assert_eq!(left.iter().filter(|r| *r == "recent").count(), 50);
+}
+
+/// A row behind a newer one waits; nothing recent is ever deleted; ids reused after the table
+/// emptied are still read.
+#[tokio::test]
+async fn key_activity_prune_handles_out_of_order_rows_and_reused_ids() {
+    let f = fixture().await;
+    sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+    let old = NOW - 91 * 86_400;
+    audit_row(&f.auth.pool, &f.user, "keys.list", "front-old", old).await;
+    audit_row(&f.auth.pool, &f.user, "keys.list", "recent", NOW - 10).await;
+    audit_row(&f.auth.pool, &f.user, "keys.list", "behind-old", old).await;
+    f.auth.prune_key_activity(NOW, usize::MAX).await.unwrap();
+    // The old row behind the recent one is not read yet, and the recent row stays.
+    assert_eq!(audit_resources(&f.auth.pool).await, ["recent", "behind-old"]);
+    // Time passes: the front has aged, so both go.
+    f.auth.prune_key_activity(NOW + 91 * 86_400, usize::MAX).await.unwrap();
+    assert!(audit_resources(&f.auth.pool).await.is_empty());
+    // The table emptied; new rows reuse low ids and are still pruned.
+    audit_row(&f.auth.pool, &f.user, "keys.revoke", "reused", old).await;
+    f.auth.prune_key_activity(NOW, usize::MAX).await.unwrap();
+    assert!(audit_resources(&f.auth.pool).await.is_empty());
+}
+
+/// Random orders of old and recent rows: a recent row is never deleted, and every key row
+/// before the first recent row is.
+#[tokio::test]
+async fn key_activity_prune_never_deletes_a_recent_row() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    for trial in 0..20 {
+        let f = fixture().await;
+        sqlx::query("DELETE FROM mesh_audit").execute(&f.auth.pool).await.unwrap();
+        let mut rows = Vec::new();
+        for i in 0..700 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let recent = (seed >> 33) % 20 == 0 && i > 300 || i > 600;
+            let key = (seed >> 40) % 3 != 0;
+            let at = if recent { NOW - 5 } else { NOW - 91 * 86_400 };
+            let action = if key { "keys.list" } else { "mesh.node.name" };
+            audit_row(&f.auth.pool, &f.user, action, &format!("r{i}"), at).await;
+            rows.push((format!("r{i}"), key, recent));
+        }
+        f.auth.prune_key_activity(NOW, usize::MAX).await.unwrap();
+        let left = audit_resources(&f.auth.pool).await;
+        let first_recent = rows.iter().position(|row| row.2).unwrap();
+        for (i, (name, key, recent)) in rows.iter().enumerate() {
+            let kept = left.contains(name);
+            if *recent || !key || i >= first_recent {
+                assert!(kept, "trial {trial}: {name} must stay");
+            } else {
+                assert!(!kept, "trial {trial}: {name} is old, a key row, and before the first recent row");
+            }
+        }
+    }
+}
+
 /// Nearest-rank percentile of sorted microsecond samples, `per_mille` out of 1,000.
 fn percentile_us(sorted: &[u128], per_mille: usize) -> u128 {
     sorted[(sorted.len() * per_mille / 1_000).min(sorted.len() - 1)]
@@ -588,7 +689,12 @@ async fn measure_concurrent_writer_during_key_activity_delete() {
                     .await
                     .unwrap();
                 revoke_ms.push(began.elapsed().as_secs_f64() * 1e3);
-                // sleep: collect probe writes after the revoke too.
+                // The remainder of a large backlog runs in a task: keep probing until it ends.
+                while f.auth.key_prune.running.load(std::sync::atomic::Ordering::Acquire) {
+                    // sleep: poll for the end of the background prune.
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // sleep: collect probe writes after the prune too.
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 waits.extend(probe.await.unwrap());
