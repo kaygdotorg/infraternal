@@ -1490,8 +1490,8 @@ export class TerminalClient {
       // Even one uncertain byte makes the entire batch wait. Sending its tail first could change a command.
       input = this.sentInSeq > this.ackedInSeq || this.retainedInput ? "hold" : "send";
     } else if (!previous && !sessionId) {
-      // The replacement has no session identity to prove it selected the same login.
-      input = "hold";
+      // A Retry before the first RPC still belongs to the first open. A replacement login needs consent.
+      input = this.openStarted || this.retainedInput ? "hold" : "send";
     }
     this.cancelStreamRetry();
     this.streamRetryAttempt = 0;
@@ -1537,7 +1537,11 @@ export class TerminalClient {
     this.attached = false;
     this.attachmentConfirmed = false;
     this.attachRequested = false;
-    this.staleWatch?.reset();
+    this.restartWriter(false);
+    if (this.heldKeys > 0) {
+      this.heldKeys = 0;
+      this.config.hooks?.onInputHeld?.(0);
+    }
     // The server keeps absorbing this stream's in-flight frames until this Close (contracts/wire.md §4).
     this.conn.closeStream(this.streamId);
     if (this.config.hooks?.onSessionGone) { this.setStatus(""); this.config.hooks.onSessionGone(this.sessionGoneStatus); }
@@ -1545,8 +1549,8 @@ export class TerminalClient {
   }
 
   /**
-   * Starts the output cursor at zero so the replacement attaches from the start. Only a proven same-session Retry
-   * whose queued bytes never went to the wire can keep the batch in the active queue.
+   * Starts the output cursor at zero. A Retry before the first open and a proven same-session Retry can keep
+   * never-sent bytes in the active queue.
    */
   private restartCursors(input: "send" | "hold" | "drop" = "drop"): void {
     this.cursorEpoch += 1;

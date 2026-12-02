@@ -15,7 +15,7 @@ interface Probe {
   closed: boolean;
   nextInSeq: bigint;
   ackedInSeq: bigint;
-  sessionId?: Uint8Array;
+  sessionId: Uint8Array | undefined;
   /** A fresh writer for the same session (#569): input at zero, unacknowledged typing kept for consent. */
   restartWriter(retain: boolean): void;
   showInputResendNotice(): void;
@@ -23,8 +23,8 @@ interface Probe {
   discardRetainedInput(): void;
   resendUnacknowledgedInput(): void;
   handleInput(text: string): void;
-  openSession(): void;
   streamHandler(): StreamHandler;
+  releaseReplayResponsesAfterPaint(): void;
 }
 
 /** Keep transport and renderer out of these state-transition checks; execute production consent methods. */
@@ -97,16 +97,60 @@ test("review: saved typing can be declined without closing the live shell", () =
 });
 
 /** Uses the terminal's ordinary retarget path for a retry or a different shell. */
-function retarget(client: Probe, session = "00000000-0000-0000-0000-000000000000"): void {
+function retarget(client: Probe, session: string | null = "00000000-0000-0000-0000-000000000000"): void {
   const original = Object.getOwnPropertyDescriptor(globalThis, "matchMedia");
   try {
     Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: () => ({ matches: false }) });
-    (client as unknown as TerminalClient).retarget(session);
+    const terminal = client as unknown as TerminalClient;
+    if (session === null) terminal.openNewSession(); else terminal.retarget(session);
   } finally {
     if (original) Object.defineProperty(globalThis, "matchMedia", original);
     else Reflect.deleteProperty(globalThis, "matchMedia");
   }
 }
+
+test("Try again before the first Welcome leaves typing queued for the first open", () => {
+  const f = fixture();
+  f.client.sessionId = undefined;
+  f.client.handleInput("first");
+  retarget(f.client, null);
+  expect(f.queue.length).toBe(5);
+  expect(f.client.retainedInput).toBeUndefined();
+  f.client.attachmentConfirmed = true;
+  f.client.resendUnacknowledgedInput();
+  expect(f.sent).toEqual([{ type: "Input", inSeq: 0n, bytes: new TextEncoder().encode("first") }]);
+});
+
+test("a permanently gone session clears both batches and retires the consent action", () => {
+  const f = waiting();
+  const held = f.client.retainedInput!;
+  const staleAction = f.notice().action!;
+  f.client.attachmentConfirmed = false;
+  f.client.handleInput("unsent");
+  (f.client as unknown as TerminalClient).markSessionGone(3);
+  expect(held.every((byte) => byte === 0)).toBe(true);
+  expect(f.client.retainedInput).toBeUndefined();
+  expect(f.queue.length).toBe(0);
+  expect((f.client as unknown as TerminalClient).hasPendingInputResend()).toBe(false);
+  expect(f.dismissals()).toBe(1);
+  staleAction.onSelect();
+  expect(f.sent).toEqual([]);
+});
+
+test("New shell from a known ended session drops both old input batches", () => {
+  const f = waiting();
+  const held = f.client.retainedInput!;
+  const staleAction = f.notice().action!;
+  f.client.attachmentConfirmed = false;
+  f.client.handleInput("unsent");
+  Object.assign(f.client, { pendingExit: { status: 0, finalSeq: 0n } });
+  retarget(f.client, null);
+  expect(f.client.sessionId).toBeUndefined();
+  expect(f.queue.length).toBe(0);
+  expect(held.every((byte) => byte === 0)).toBe(true);
+  staleAction.onSelect();
+  expect(f.sent).toEqual([]);
+});
 
 test("mixed delivery holds the whole line and consent sends it in order", () => {
   const f = fixture();
@@ -182,23 +226,34 @@ for (const refusal of [undefined, "host_upgrading"]) {
     let calls = 0;
     Object.assign(f.client, {
       sessionId: undefined,
-      config: { hostId: "6f1d0a52-7c3e-4b8a-9d21-0a5e4c7b1f30", hooks: {} },
-      conn: { isOpen: true, retryForInput() {}, call() {
+      config: { hostId: "6f1d0a52-7c3e-4b8a-9d21-0a5e4c7b1f30", hooks: {}, status: { textContent: "" } },
+      tryAttach() { Object.assign(f.client, { attached: true,receivedOutSeq: 0n, lastOutSeq: 0n, replayResponseFence: 0n }); },
+      startPings() {},
+      conn: { isOpen: true, retryForInput() {}, streamAttached() {}, call() {
         calls++;
         if (calls === 1 && refusal) return Promise.reject(new ActionRefused("refused", refusal));
+        if (calls === 2) return Promise.resolve({ session_id: "11111111-1111-1111-1111-111111111111", account: "replacement-login" });
         return new Promise(() => {});
       } },
     });
-    f.client.openSession();
+    const stream = f.client.streamHandler();
+    stream.onWelcome(false);
     f.client.handleInput("before");
     if (refusal) await Promise.resolve();
-    else f.client.streamHandler().onDisconnected(false);
+    stream.onDisconnected(false);
     expect(f.queue.length).toBe(6);
     expect(f.client.retainedInput).toBeUndefined();
-    f.client.openSession();
+    stream.onWelcome(false);
     expect(calls).toBe(2);
     expect(new TextDecoder().decode(f.client.retainedInput)).toBe("before");
     expect(f.queue.length).toBe(0);
+    await Promise.resolve();
+    expect((f.client as unknown as TerminalClient).sessionUuid).toBe("11111111-1111-1111-1111-111111111111");
+    expect(f.sent).toEqual([]);
+    f.client.releaseReplayResponsesAfterPaint();
+    expect(f.sent).toEqual([]);
+    f.notice().action!.onSelect();
+    expect(f.sent).toEqual([{ type: "Input", inSeq: 0n, bytes: new TextEncoder().encode("before") }]);
   });
 }
 

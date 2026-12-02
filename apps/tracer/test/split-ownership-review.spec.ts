@@ -127,26 +127,31 @@ test("the split keeps buffered typing when Try again replaces a pending open", a
 });
 
 for (const stale of [{ account: "previous-login" }, { reason: "no_login" }]) {
-  test(`Retry retires the prior ${stale.account ? "success" : "refusal"} without releasing old typing`, async ({ page }) => {
-    const shot = await scenario(page);
-    const target = await shot.split();
-    await expect.poll(() => shot.opens.length).toBe(1);
-    await page.keyboard.type("before");
-    await target.getByRole("button", { name: "Try again" }).click({ timeout: 18_000 });
-    await expect.poll(() => shot.opens.length).toBe(2);
-    await target.locator(".terminal-host textarea").last().focus();
-    await page.keyboard.type("after");
-    shot.opens[0]!(stale);
-    shot.opens[1]!({ account: "replacement-login" });
-    await expect(target).toHaveAttribute("data-status", "live");
-    const received = shot.input.filter(({ streamId }) => streamId === shot.attachments[1]).map(({ text }) => text).join("");
-    expect({ sessions: shot.attachedSessions, text: received }).toEqual({
-      sessions: ["a1234567-abcd-4abc-8abc-000000000002"], text: "after",
+  for (const staleFirst of [true, false]) {
+    test(`Retry retires the prior ${stale.account ? "success" : "refusal"} ${staleFirst ? "before" : "after"} the current reply`, async ({ page }) => {
+      const shot = await scenario(page);
+      const target = await shot.split();
+      await expect.poll(() => shot.opens.length).toBe(1);
+      await page.keyboard.type("before");
+      await target.getByRole("button", { name: "Try again" }).click({ timeout: 18_000 });
+      await expect.poll(() => shot.opens.length).toBe(2);
+      await target.locator(".terminal-host textarea").last().focus();
+      await page.keyboard.type("after");
+      if (staleFirst) shot.opens[0]!(stale);
+      shot.opens[1]!({ account: "replacement-login" });
+      await expect(target).toHaveAttribute("data-status", "live");
+      if (!staleFirst) shot.opens[0]!(stale);
+      const received = shot.input.filter(({ streamId }) => streamId === shot.attachments[1]).map(({ text }) => text).join("");
+      expect({ sessions: shot.attachedSessions, text: received }).toEqual({
+        sessions: ["a1234567-abcd-4abc-8abc-000000000002"], text: "after",
+      });
+      await target.getByRole("button", { name: "Send again" }).click();
+      await expect(target.getByRole("button", { name: "Send again" })).toHaveCount(0);
+      await expect.poll(() => shot.input.map(({ text }) => text).join("")).toBe("afterbefore");
+      expect(shot.attachedSessions).toEqual(["a1234567-abcd-4abc-8abc-000000000002"]);
+      expect(shot.input.every(({ streamId }) => streamId === shot.attachments[1])).toBe(true);
     });
-    await target.getByRole("button", { name: "Discard" }).click();
-    await expect(target.getByRole("button", { name: "Send again" })).toHaveCount(0);
-    expect(shot.input.map(({ text }) => text).join("")).toBe("after");
-  });
+  }
 }
 
 test("Retry keeps typing when the same shell has not finished its first replay", async ({ page }) => {
@@ -189,6 +194,28 @@ for (const reason of ["no_login", "permission", "host_upgrading", "unavailable"]
     expect(shot.input.every(({ streamId }) => streamId === shot.attachments[1])).toBe(true);
   });
 }
+
+test("a refused replacement keeps the earlier saved batch through the next Retry", async ({ page }) => {
+  const shot = await scenario(page, true);
+  const target = await shot.split();
+  await expect.poll(() => shot.opens.length).toBe(1);
+  await page.keyboard.type("first");
+  shot.opens[0]!({ reason: "host_upgrading" });
+  const retry = target.getByRole("button", { name: "Try again" });
+  await retry.click();
+  await expect.poll(() => shot.opens.length).toBe(2);
+  await target.locator(".terminal-host textarea").last().focus();
+  await page.keyboard.type("second");
+  shot.opens[1]!({ reason: "no_login" });
+  await retry.click();
+  await expect.poll(() => shot.opens.length).toBe(3);
+  shot.opens[2]!({ account: "replacement-login" });
+  await expect(target).toHaveAttribute("data-status", "live");
+  expect(shot.input).toEqual([]);
+  await target.getByRole("button", { name: "Send again" }).click();
+  await expect.poll(() => shot.input.map(({ text }) => text).join("")).toBe("firstsecond");
+  expect(shot.input.every(({ streamId }) => streamId === shot.attachments[1])).toBe(true);
+});
 
 test("closing a pending split drops its bytes despite a late open result", async ({ page }) => {
   const shot = await scenario(page);
