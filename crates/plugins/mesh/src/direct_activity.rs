@@ -14,7 +14,7 @@ use nix::{
     fcntl::{FcntlArg, OFlag, fcntl},
     sys::socket::{NetlinkAddr, SockProtocol, recvfrom},
 };
-use std::{fmt::Write as _, io, path::PathBuf, sync::Arc};
+use std::{fmt::Write as _, io, os::fd::OwnedFd, path::PathBuf, sync::Arc};
 use tokio::io::unix::AsyncFd;
 
 /// The application-owned table is local to this network namespace.
@@ -37,7 +37,7 @@ pub(crate) struct Activity {
 
 /// Each watch has its own group while a previous socket finishes closing.
 pub(crate) struct Listener {
-    socket: AsyncFd<Socket>,
+    socket: AsyncFd<OwnedFd>,
     group: u16,
 }
 
@@ -57,7 +57,7 @@ impl Activity {
         fcntl(&socket, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
         Ok(Self {
             receiver: Arc::new(Listener {
-                socket: AsyncFd::new(socket)?,
+                socket: AsyncFd::new(socket.into_fd())?,
                 group,
             }),
             nft,
