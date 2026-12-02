@@ -153,8 +153,11 @@ function columnPreview(frame: StripFrame, index: number, scroll: number, width: 
   };
 }
 
-/** Query the committed frame without changing any saved sizes or window identities. */
-export function previewStrip(frame: StripFrame, x: number, y: number, scroll: number, scrollTop: (id: string) => number, moving?: string, width = frame.inner.width / 4): StripPreview | undefined {
+/**
+ * Query the committed frame without changing any saved sizes or window identities. With `edge`, in pixels, only that much
+ * of a column's sides takes a drop: a floating card docks there and is only moved anywhere else.
+ */
+export function previewStrip(frame: StripFrame, x: number, y: number, scroll: number, scrollTop: (id: string) => number, moving?: string, width = frame.inner.width / 4, edge?: number): StripPreview | undefined {
   if (!hit(frame.surface, x, y)) return undefined;
   if (moving && y < 24) return { drop: { type: "maximise" }, rect: frame.surface };
   if (frame.covering) return undefined;
@@ -164,7 +167,9 @@ export function previewStrip(frame: StripFrame, x: number, y: number, scroll: nu
     if (trackX < rect.x) return columnPreview(frame, index, scroll, width, moving);
     if (trackX >= rect.x + rect.width) continue;
     const across = (trackX - rect.x) / rect.width;
-    if (across < 0.22 || across > 0.78) return columnPreview(frame, index + Number(across > 0.5), scroll, width, moving);
+    const zone = Math.min(0.22, (edge ?? Infinity) / rect.width);
+    if (edge !== undefined && across >= zone && across <= 1 - zone) return undefined;
+    if (across < zone || across > 1 - zone) return columnPreview(frame, index + Number(across > 0.5), scroll, width, moving);
     const top = scrollTop(column.id);
     const window = column.windows.find((item) => hit(item.rect, trackX, y + top));
     if (!window || window.window.id === moving) return undefined;
@@ -176,5 +181,6 @@ export function previewStrip(frame: StripFrame, x: number, y: number, scroll: nu
       rect: type === "centre" ? box : { ...box, y: box.y + (type === "below" ? box.height / 2 : 0), height: box.height / 2 },
     };
   }
-  return columnPreview(frame, frame.columns.length, scroll, width, moving);
+  // Past the last column a floating card is only put down.
+  return edge !== undefined ? undefined : columnPreview(frame, frame.columns.length, scroll, width, moving);
 }

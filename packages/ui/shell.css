@@ -176,89 +176,40 @@
 .ui-shader-backdrop[hidden] { display: none; }
 .ui-shader-backdrop-fallback, .ui-shader-backdrop-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .ui-shader-backdrop-canvas[hidden] { display: none; }
-/* ---- Follow-around terminal overlay -------------------------------------------------------------------------- */
+/* ---- The Quick Terminal: one floating card (D428) --------------------------------------------------------------- */
 .ui-follow-root { position: absolute; inset: 0; z-index: var(--z-overlay); pointer-events: none; overflow: hidden; }
 .ui-follow-root[hidden] { display: none; }
-.ui-follow-scrim { position: absolute; inset: 0; pointer-events: auto; background: rgb(0 0 0 / 0.24); }
-.ui-follow-root[data-pinned="true"] .ui-follow-scrim,
-.ui-follow-root[data-variant="pip"]:not([data-tucked="true"]) .ui-follow-scrim { pointer-events: none; background: transparent; }
-.sh-root[data-phone] .ui-follow-root[data-variant="pip"][data-open="true"]:not([data-tucked="true"]) .ui-follow-scrim { pointer-events: auto; background: rgb(0 0 0 / 0.32); }
-
+/* The card is placed by transform (left and top stay 0); its size is set by the script, and a morph scales its frame. */
 .ui-follow-panel {
-  position: absolute;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  pointer-events: auto;
-  overflow: hidden;
-  border: 1px solid var(--overlay-line);
-  border-radius: var(--r-lg);
-  box-shadow: var(--large-shadow, var(--shadow));
+  position: absolute; left: 0; top: 0; display: block; min-width: 0; min-height: 0; pointer-events: auto; overflow: hidden;
+  transform-origin: 0 0; border: 1px solid var(--overlay-line); border-radius: var(--r-lg); box-shadow: var(--large-shadow, var(--shadow));
 }
 .ui-follow-panel[hidden] { display: none; }
+/* The content layer: the header and the terminal at the card's own size. While the frame morphs it is counter-scaled. */
+.ui-follow-inner { position: absolute; left: 0; top: 0; display: flex; flex-direction: column; width: 100%; height: 100%; transform-origin: 0 0; }
+.ui-follow-ghost { position: absolute; left: 0; top: 0; z-index: 1; transform-origin: 0 0; pointer-events: none; overflow: hidden; border-radius: inherit; }
+/* The resize strips are the windows' own (.ui-window-resize); on the card they sit above its content. */
+.ui-follow-resize { z-index: 2; }
+/* A header drag moves the card: grab cursors, and the hit target is the header's empty part. */
+.ui-follow-root:not([data-sheet="true"]) .ui-follow-head { cursor: grab; }
+.ui-follow-panel[data-dragging] .ui-follow-head { cursor: grabbing; }
+.ui-follow-panel[data-dragging] { box-shadow: var(--large-shadow, var(--shadow)); }
+/* A phone: the card does not fit, so it is a near-full-height sheet from the right edge, above the floating bar. */
+.ui-follow-root[data-sheet="true"] .ui-follow-panel {
+  left: auto; top: max(var(--sh-space-12), env(safe-area-inset-top)); right: max(var(--sh-space-8), env(safe-area-inset-right));
+  width: calc(100% - var(--sh-space-16)); bottom: calc(var(--sh-dock-height, 6rem) + var(--sh-space-8)); height: auto;
+}
+.ui-follow-root[data-sheet="true"] .ui-follow-resize { display: none; }
 
-/* Variant 1 (Recommended default): Right Slide-Over Drawer */
-.ui-follow-root[data-variant="drawer"] .ui-follow-panel {
-  top: max(var(--sh-window-gap), env(safe-area-inset-top));
-  right: max(var(--sh-window-gap), env(safe-area-inset-right));
-  bottom: max(var(--sh-window-gap), env(safe-area-inset-bottom));
-}
-.sh-root[data-phone] .ui-follow-root[data-variant="drawer"] .ui-follow-panel {
-  left: 10%;
-  width: auto;
-  right: max(var(--sh-space-8), env(safe-area-inset-right));
-  bottom: calc(var(--sh-dock-height, 6rem) + var(--sh-space-8));
-}
-
-/* Top drop-down visor */
-.ui-follow-root[data-variant="visor"] .ui-follow-panel {
-  top: max(var(--sh-window-gap), env(safe-area-inset-top));
-  left: 50%;
-  margin-left: calc(min(100% - var(--sh-window-gap) * 2, 70rem) / -2);
-  width: min(calc(100% - var(--sh-window-gap) * 2), 70rem);
-}
-.sh-root[data-phone] .ui-follow-root[data-variant="visor"] .ui-follow-panel {
-  left: var(--sh-space-8);
-  right: var(--sh-space-8);
-  margin-left: 0;
-  width: auto;
-}
-
-/* Floating card */
-.ui-follow-root[data-variant="pip"] .ui-follow-head { cursor: grab; }
-.ui-follow-root[data-variant="pip"] .ui-follow-head:active { cursor: grabbing; }
-.sh-root[data-phone] .ui-follow-root[data-variant="pip"] .ui-follow-panel {
-  left: var(--sh-space-12);
-  right: var(--sh-space-12);
-  bottom: calc(var(--sh-dock-height, 6rem) + var(--sh-space-12));
-  height: 52%;
-}
-
-/* Header & controls */
+/* Header and controls */
 .ui-follow-head {
-  display: flex;
-  flex: none;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sh-space-8);
+  display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--sh-space-8);
   padding: var(--sh-space-8) var(--sh-space-12);
-  border-bottom: 1px solid var(--sh-line);
 }
 .ui-follow-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sh-space-6);
-  min-width: 0;
-  max-width: 100%;
-  height: var(--sh-control);
-  padding-inline: var(--sh-space-8);
-  border: 1px solid var(--overlay-line);
-  border-radius: var(--r-pill);
-  background: transparent;
-  color: var(--fg);
-  font: 500 var(--ui-size-button)/normal var(--font-ui);
-  cursor: pointer;
+  display: inline-flex; align-items: center; gap: var(--sh-space-6); min-width: 0; max-width: 100%; height: var(--sh-control);
+  padding-inline: var(--sh-space-8); border: 1px solid var(--overlay-line); border-radius: var(--r-pill); background: transparent;
+  color: var(--fg); font: 500 var(--ui-size-button)/normal var(--font-ui); cursor: pointer;
 }
 .ui-follow-pill:hover { background: var(--hover); }
 .ui-follow-mark, .ui-follow-chevron { display: grid; place-items: center; flex: none; color: var(--fg-2); }
@@ -268,50 +219,25 @@
 .ui-follow-actions { display: flex; flex: none; align-items: center; gap: var(--sh-space-2); }
 .ui-follow-action[data-active="true"] { color: var(--accent); background: var(--accent-soft); }
 .ui-follow-action[hidden] { display: none; }
+/* The phone has no use for keyboard capture in the header: it lives in the menu. */
+.ui-follow-root[data-sheet="true"] .ui-follow-action[aria-label^="Send all keys"], .ui-follow-root[data-sheet="true"] .ui-follow-action[aria-label^="Stop sending"] { display: none; }
 
-/* Terminal body inside follow overlay */
+/* Terminal body inside the card */
 .ui-follow-body { display: flex; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .ui-follow-body > .sh-body { flex: 1; min-width: 0; min-height: 0; }
 .ui-follow-body .sh-term { padding: var(--sh-space-12) var(--sh-inset); }
 
-/* Resize handle */
-.ui-follow-resize { position: absolute; z-index: var(--z-chrome); touch-action: none; }
-.ui-follow-root[data-variant="drawer"] .ui-follow-resize { top: 0; bottom: 0; left: 0; width: var(--sh-space-8); cursor: ew-resize; }
-.ui-follow-root[data-variant="visor"] .ui-follow-resize { left: 0; right: 0; bottom: 0; height: var(--sh-space-12); cursor: ns-resize; display: grid; place-items: center; }
-.ui-follow-root[data-variant="visor"] .ui-follow-resize::after { content: ""; width: 2.25rem; height: var(--sh-space-4); border-radius: var(--r-pill); background: color-mix(in oklab, var(--fg) 22%, transparent); }
-.ui-follow-root[data-variant="pip"] .ui-follow-resize { right: 0; bottom: 0; width: var(--sh-space-16); height: var(--sh-space-16); cursor: nwse-resize; }
-.sh-root[data-phone] .ui-follow-root[data-variant="drawer"] .ui-follow-resize,
-.sh-root[data-phone] .ui-follow-root[data-variant="pip"] .ui-follow-resize { display: none; }
+/* While dragging or resizing the card, one transparent layer under it takes the pointer: nothing behind it reacts. */
+.ui-follow-shield { position: absolute; inset: 0; pointer-events: auto; }
+.ui-follow-shield[hidden] { display: none; }
 
-/* Tucked mini-card on iPhone PiP */
-.ui-follow-tucked {
-  position: absolute;
-  right: max(var(--sh-space-12), env(safe-area-inset-right));
-  bottom: calc(var(--sh-dock-height, 6rem) + var(--sh-space-12));
-  display: flex;
-  align-items: center;
-  gap: var(--sh-space-8);
-  max-width: calc(100% - var(--sh-space-24));
-  padding: var(--sh-space-6) var(--sh-space-8) var(--sh-space-6) var(--sh-space-12);
-  border: 1px solid var(--overlay-line);
-  border-radius: var(--r-lg);
-  box-shadow: var(--shadow);
-  pointer-events: auto;
-}
-.ui-follow-tucked[hidden] { display: none; }
-.ui-follow-tuck-open { display: flex; align-items: center; gap: var(--sh-space-8); min-width: 0; padding: 0; border: 0; background: none; color: var(--fg); text-align: left; cursor: pointer; }
-.ui-follow-tuck-text { display: flex; flex-direction: column; min-width: 0; }
-.ui-follow-tuck-label { font: 500 var(--ui-size-label)/var(--sh-lh-small) var(--font-ui); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ui-follow-tuck-preview { color: var(--fg-2); font: 400 var(--text-caption)/var(--sh-lh-small) var(--font-ui); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 14rem; }
-
-/* While resizing or dragging the follow overlay, keep everything under the pointer inert (D423). */
-:root[data-shell-dragging] :is(.ui-window *, .sh-sidebar *, .sh-dock *) { pointer-events: none !important; }
-
-/* The follow-around terminal is a companion: the page behind is neither dimmed nor shut (J1575; owner check 2026-12-02).
-   On a phone a barely visible scrim only takes the tap outside that closes it. */
-.ui-follow-scrim { background: transparent; pointer-events: none; }
-.ui-follow-title { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { .ui-follow-panel { transition: none; } }
+.ui-follow-title { display: block; min-width: 0; }
+/* On a phone the machine's name is whole; the session part makes way. */
 .sh-root[data-phone] .ui-follow-session { display: none; }
+/* The header is the card's own, above the body, so the terminal starts one content gap below it. */
+.ui-follow-body .sh-body { --sh-title-top: 0px; }
+
 .ui-impact {
   display: flex;
   flex-direction: column;

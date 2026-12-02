@@ -11,9 +11,10 @@ import { ICON, lineIcon, viewIcon } from "../canvas/views/icons";
 import type { CoreScreen } from "../core-screen";
 import { createWindowFrame, type WindowFrame } from "./frame";
 import { bindShellKeys, type Direction } from "./shell-keys";
+import { attachPaletteEdges } from "./palette-edges";
 import { arrangeActions, neighbour } from "./window-arrange";
 import { followPaletteViewport, keyboardUp } from "./palette-viewport";
-import type { ShellLayout, ShellPlace, ShellWindow } from "./layout";
+import type { ShellDestination, ShellLayout, ShellPlace, ShellWindow } from "./layout";
 import type { WindowPlacement, WindowRegistry, WindowTarget } from "./registry";
 import { formatAddress, parseAddress, type ShellAddress } from "./route";
 import { createShellSidebar, type RowSource } from "./sidebar";
@@ -59,6 +60,8 @@ export interface ShellOptions {
   createStrip(host: ShellStripHost): ShellStrip;
   /** This resolves after the signed-in store has applied the initial saved view. */
   restored?: Promise<unknown>;
+  /** Makes a terminal window the Quick Terminal's card. Absent where the card cannot show it. */
+  float?(target: WindowTarget, tile: DOMRect, radius: number): (() => void) | undefined;
   windowEdges?(): "lines" | "cards";
   refreshInbox?(): void;
   /** What the menus offer for named workspaces. Absent while this account cannot save one. */
@@ -92,6 +95,12 @@ export interface Shell {
   windows(): Array<{ id: string; name: string; detail?: string; icon: string }>;
   /** The item actions of the focused window. */
   actions(): readonly CapsuleAction[];
+  /** Shows where the Quick Terminal's card would dock while it is dragged. */
+  dragCard(event: PointerEvent, drop: (destination: ShellDestination) => void): void;
+  /** Puts a target at a place in the row and gives it the keys. Returns the window's id. */
+  insert(target: WindowTarget, to: ShellDestination): string | undefined;
+  /** A window's element. */
+  tile(id: string): HTMLElement | undefined;
   /** What the palette offers for the window with the keys: its menu, and the splits of its header. */
   commands(): { id: string; label: string; icon: string; run(): void }[];
   activeSection(): string | undefined;
@@ -445,8 +454,9 @@ export function mountShell(options: ShellOptions): Shell {
   /** Builds window menu actions without reading or recreating the content. */
   const frameActions = (id: string) => ({
     activate() { if (edit({ type: "focus", id })) writeAddress(true); },
-    maximise: () => maximise(id),
-    close: () => close(id),
+    // A pointer sees the windows glide; a key does not.
+    maximise: () => { if (triggeredByKeyboard()) maximise(id); else strip.glide(() => maximise(id)); },
+    close: () => { if (triggeredByKeyboard()) close(id); else strip.glide(() => close(id)); },
     split: (direction: "right" | "down") => openNear(id, direction === "right" ? "split-right" : "split-down"),
     place: (direction: "right" | "down") => openNear(id, direction === "right" ? "beside" : "below"),
     metadataChanged: () => { for (const listener of listeners) listener(); },
@@ -454,9 +464,12 @@ export function mountShell(options: ShellOptions): Shell {
     actionMenu() {
       const current = slots.get(id)?.item.target;
       const url = current ? link(current) : undefined;
+      const tile = narrow.matches ? undefined : slots.get(id)?.frame.root;
+      const float = current && tile ? options.float?.(current, tile.getBoundingClientRect(), Number.parseFloat(getComputedStyle(tile).borderTopLeftRadius) || 0) : undefined;
       const inSection = "section" in layout.current().current;
       return [
         ...(url ? [{ id: "copy-link", label: "Copy link", icon: ICONS.link, run: () => copyLink(url) }] : []),
+        ...(current && tile && float ? [{ id: "float", label: "Float as quick terminal", icon: ICONS.terminal, run() { close(id); float(); } }] : []),
         ...(current ? options.workspaces?.add(current) ?? [] : []),
         ...(options.workspaces?.save() ?? []),
         { id: "maximise", label: layout.active().maximised === id ? "Restore" : "Maximise", icon: layout.active().maximised === id ? ICONS.restore : ICONS.expand, run: () => maximise(id) },
@@ -645,6 +658,7 @@ export function mountShell(options: ShellOptions): Shell {
   window.addEventListener("resize", watchKeyboard, { signal });
   watchKeyboard();
   const palette = core.stage.querySelector<HTMLElement>("#palette");
+  const stopEdges = palette ? attachPaletteEdges(palette).dispose : undefined;
   const stopPalette = palette ? followPaletteViewport(core.stage, palette, () => narrow.matches, () => root.querySelector<HTMLElement>(".sh-dock")?.offsetHeight ?? 0) : undefined;
 
   /** Goes to the window in a direction. Past the first column is the sidebar, and right of the sidebar are the windows. */
@@ -744,6 +758,16 @@ export function mountShell(options: ShellOptions): Shell {
       const frame = slots.get(id)?.frame;
       return frame ? [{ id, name: frame.title, ...(frame.detail ? { detail: frame.detail } : {}), ...(frame.passed ? { passed: frame.passed } : {}), icon: frame.icon }] : [];
     })),
+    dragCard: (event, drop) => strip.dragCard(event, drop),
+    insert(target, to) {
+      const place = layout.current().current;
+      const id = crypto.randomUUID();
+      if (!layout.commit({ type: "arrange", place, operation: { type: "insert", id, target, column: crypto.randomUUID(), to } }).changed) return undefined;
+      focus(id);
+      writeAddress();
+      return id;
+    },
+    tile: (id) => slots.get(id)?.frame.root,
     commands() {
       const id = layout.active().focus;
       const frame = id ? slots.get(id)?.frame : undefined;
@@ -767,6 +791,7 @@ export function mountShell(options: ShellOptions): Shell {
       offLayout();
       offKeys();
       stopPalette?.();
+      stopEdges?.();
       strip.dispose();
       sidebar.dispose();
       for (const { frame, offTitle } of slots.values()) { offTitle(); frame.dispose(); }

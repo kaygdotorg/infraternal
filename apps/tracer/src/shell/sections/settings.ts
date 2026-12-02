@@ -21,7 +21,7 @@ import { appShellEnabled } from "../preferences";
 import { setAppShellEnabled } from "../preferences.on-demand";
 import type { MountedView, ViewContext, WindowPlacement, WindowRegistry, WindowTarget } from "../registry";
 import { suffixRoute } from "../route";
-import { quickTerminalEnabled, quickTerminalShape, setQuickTerminalEnabled, setQuickTerminalShape } from "./quick-terminal";
+import { quickTerminalEnabled, setQuickTerminalEnabled } from "./quick-terminal";
 import { mountFrameMeter } from "../settings-meter";
 
 /** The existing signed-in Settings services and the shell's opener. */
@@ -235,25 +235,17 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         spec: { kind: "switch", default: false },
         onSave: (on) => setQuickTerminalEnabled(on === true),
       });
-      const shape = createSettingRow({
-        id: "quick-terminal-shape", title: "Quick Terminal shape", explain: "", layout: "inline", value: quickTerminalShape(),
-        spec: { kind: "choice", default: "drawer", options: [
-          { id: "drawer", label: "Drawer" }, { id: "visor", label: "Visor" }, { id: "pip", label: "Floating" },
-        ] },
-        onSave: (choice) => setQuickTerminalShape(String(choice)),
-      });
-      shape.root.classList.add("ui-list-tint");
       drawer.root.classList.add("ui-list-tint");
       row.root.classList.add("ui-list-tint");
       shellSwitch.root.classList.add("ui-list-tint");
       group.card.append(row.root);
-      shell.card.append(shellSwitch.root, drawer.root, shape.root);
+      shell.card.append(shellSwitch.root, drawer.root);
       if (shellSwitch.note) shell.root.append(shellSwitch.note);
       context.body.append(shell.root, group.root);
       /** Matches the meter state when another Developer window changes it. */
       const sync = (): void => { row.set(Boolean(stopMeter)); };
       meterListeners.add(sync);
-      return { dispose() { meterListeners.delete(sync); shellSwitch.dispose(); drawer.dispose(); shape.dispose(); row.dispose(); } };
+      return { dispose() { meterListeners.delete(sync); shellSwitch.dispose(); drawer.dispose(); row.dispose(); } };
     },
   });
 

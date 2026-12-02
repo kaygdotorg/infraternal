@@ -282,6 +282,8 @@ export interface PaletteEntry {
   label: string;
   hint: string;
   action?: string;
+  /** Runs just before the palette closes for this row, while it can still be measured. */
+  before?(): void;
   /** Opens a navigable result using the placement requested from the palette. */
   open?(where: WindowPlacement): void;
   swatch?: Theme;
@@ -1072,6 +1074,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       if (entry) {
         if (entry.open) {
           const placement = event.metaKey || event.ctrlKey ? "beside" : "current";
+          entry.before?.();
           setPalette(false);
           entry.open(placement);
         } else {
@@ -1109,6 +1112,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     if (!result) return;
     const entry = visibleEntries[visibleOptions.indexOf(result)];
     if (entry?.open) {
+      entry.before?.();
       setPalette(false);
       entry.open("current");
     } else if (!runAction(result.dataset.action ?? "", "pointer")) setPalette(false);

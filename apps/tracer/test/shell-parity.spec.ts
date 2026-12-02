@@ -234,3 +234,88 @@ test("the keys go to a window, move it and put the layout back", async ({ page }
   await page.keyboard.press("Control+Shift+Backslash");
   await expect(page.locator(".sh-root[data-sidebar-closed]")).toHaveCount(1);
 });
+
+test("the Quick Terminal is one card that drags, resizes, docks and grows out of the search", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("infraternal.quick-terminal", "1"));
+  await open(page, 1440, "#/mesh");
+  await page.keyboard.press("Control+Shift+KeyK");
+  await page.locator("#palette-input").fill("on test-host");
+  const palette = (await page.locator("#palette").boundingBox())!;
+  const row = page.locator("#palette .result", { hasText: "on test-host" }).first();
+  await expect(row).toBeVisible();
+  await expect(page.locator("#palette .palette-input")).toHaveCSS("border-bottom-width", "0px");
+  await row.click();
+  const card = page.locator(".ui-follow-panel");
+  await expect(card).toBeVisible();
+  // The copy of the search leaves when the card is its own size.
+  await expect(page.locator(".ui-follow-ghost")).toHaveCount(0);
+  await expect.poll(() => card.evaluate((el) => Math.abs(el.getBoundingClientRect().width - el.offsetWidth))).toBeLessThan(0.5);
+  const at = (await card.boundingBox())!;
+  expect(at.x).not.toBeCloseTo(palette.x, 0);
+  // Drag by the header's empty part.
+  await page.mouse.move(at.x + at.width / 2, at.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(at.x + at.width / 2 - 100, at.y - 60, { steps: 5 });
+  await page.mouse.up();
+  const moved = (await card.boundingBox())!;
+  expect(moved.x).toBeCloseTo(at.x - 100, 0);
+  expect(moved.width).toBeCloseTo(at.width, 0);
+  // Resize from the west edge.
+  await page.mouse.move(moved.x + 1, moved.y + 200);
+  await page.mouse.down();
+  await page.mouse.move(moved.x + 61, moved.y + 200, { steps: 4 });
+  await page.mouse.up();
+  expect((await card.boundingBox())!.width).toBeCloseTo(moved.width - 60, 0);
+  // It is remembered, and a key hides and shows it at once.
+  await page.keyboard.press("Control+Shift+KeyK");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Control+Backquote");
+  await expect(card).toBeHidden();
+  await page.keyboard.press("Control+Backquote");
+  expect((await card.boundingBox())!.width).toBeCloseTo(moved.width - 60, 0);
+  // A window behind it can be used at the same time.
+  const list = page.locator(".sh-column > .ui-window:visible").first();
+  await list.locator(".ui-window-pill").click();
+  await page.keyboard.press("Escape");
+  await expect(card).toBeVisible();
+  await page.keyboard.press("Control+Shift+Backquote");
+  await expect(card).toBeHidden();
+  await expect(page.locator(".sh-column > .ui-window:visible")).toHaveCount(2);
+  // A header drag to a column's edge docks it there; anywhere else it is only put down.
+  await page.keyboard.press("Control+Backquote");
+  await expect(card).toBeVisible();
+  const back = (await card.boundingBox())!;
+  const first = (await list.boundingBox())!;
+  await page.mouse.move(back.x + back.width / 2, back.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(first.x + first.width / 2, 400, { steps: 4 });
+  await expect(page.locator(".sh-drop[data-on]")).toHaveCount(0);
+  await page.mouse.move(first.x + 12, 400, { steps: 4 });
+  await expect(page.locator(".sh-drop-label")).toHaveText("New column here");
+  await page.mouse.up();
+  await expect(card).toBeHidden();
+  await expect(page.locator(".sh-column > .ui-window:visible")).toHaveCount(3);
+});
+
+test("the Quick Terminal's sheet follows a swipe from the right edge", async ({ browser }) => {
+  const context = await browser.newContext({ hasTouch: true });
+  const page = await context.newPage();
+  await page.addInitScript(() => localStorage.setItem("infraternal.quick-terminal", "1"));
+  await open(page, 390, "#/mesh");
+  const touch = (type: string, x: number): Promise<void> => page.evaluate(([kind, at]) => {
+    const target = document.elementFromPoint(380, 400)!;
+    const point = new Touch({ identifier: 1, target: (window as unknown as { swipeTarget?: Element }).swipeTarget ??= target, clientX: at as number, clientY: 400 });
+    const last = kind === "touchend";
+    (window as unknown as { swipeTarget: Element }).swipeTarget.dispatchEvent(new TouchEvent(kind as string, { bubbles: true, cancelable: true, touches: last ? [] : [point], changedTouches: [point] }));
+  }, [type, x] as const);
+  await touch("touchstart", 386);
+  await touch("touchmove", 360);
+  await touch("touchmove", 286);
+  const card = page.locator(".ui-follow-panel");
+  const half = (await card.boundingBox())!;
+  expect(half.x).toBeGreaterThan(270);
+  await touch("touchmove", 120);
+  await touch("touchend", 120);
+  await expect.poll(async () => Math.round((await card.boundingBox())!.x)).toBe(8);
+  await context.close();
+});

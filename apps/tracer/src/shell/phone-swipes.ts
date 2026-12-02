@@ -11,6 +11,9 @@ interface SwipeHost {
   readonly back?: () => boolean;
   readonly canGoBack?: () => boolean;
   readonly quickTerminal?: (() => void) | undefined;
+  /** The Quick Terminal's sheet follows the finger, from 0 to 1, and is let go with the finger's speed. */
+  readonly quickPeek?: ((progress: number) => void) | undefined;
+  readonly quickSettle?: ((open: boolean, velocity: number) => void) | undefined;
 }
 
 /** Swift movement can complete a shorter edge drag. */
@@ -19,6 +22,8 @@ const EDGE_FLICK = 0.5;
 const EDGE_WIDTH = 24;
 /** Travel required to step between windows or open a sidebar. */
 const SWIPE_DISTANCE = 48;
+/** The Quick Terminal's sheet is the screen's width less these gaps, so it moves as far as the finger does. */
+const SHEET_GAPS = 16;
 
 /** A finger remains identified even as another finger leaves the surface. */
 interface Finger { readonly id: number; readonly x: number; readonly y: number }
@@ -34,6 +39,9 @@ interface Swipe {
   readonly width: number;
   readonly page: HTMLElement | undefined;
   dx: number;
+  /** Pixels for each millisecond at the last move, for the sheet that carries it on. */
+  speed: number;
+  at: number;
   claimed: boolean;
 }
 
@@ -74,9 +82,10 @@ export function bindPhoneSwipes(host: SwipeHost, enabled: () => boolean, reduced
   let settle: Animation | undefined;
 
   /** Release inline styles at once so a resting terminal keeps crisp text. */
-  function clear(): Swipe | undefined {
+  function clear(cancelled = true): Swipe | undefined {
     const previous = swipe;
     swipe = undefined;
+    if (previous?.kind === "quick" && previous.claimed && cancelled) host.quickSettle?.(false, 0);
     if (previous?.page) {
       previous.page.style.removeProperty("transform");
       previous.page.style.removeProperty("opacity");
@@ -95,7 +104,7 @@ export function bindPhoneSwipes(host: SwipeHost, enabled: () => boolean, reduced
     settle?.cancel();
     swipe = {
       kind, start: Array.from(event.touches, finger), time: event.timeStamp,
-      width: bounds.width, page: kind === "back" ? host.shown() : undefined, dx: 0, claimed: false,
+      width: bounds.width, page: kind === "back" ? host.shown() : undefined, dx: 0, speed: 0, at: event.timeStamp, claimed: false,
     };
   }
 
@@ -126,7 +135,10 @@ export function bindPhoneSwipes(host: SwipeHost, enabled: () => boolean, reduced
       interrupt();
     }
     event.preventDefault();
+    swipe.speed = (swipe.dx - dx) / Math.max(1, event.timeStamp - swipe.at);
+    swipe.at = event.timeStamp;
     swipe.dx = dx;
+    if (kind === "quick") host.quickPeek?.(Math.min(1, Math.max(0, -dx) / Math.max(1, width - SHEET_GAPS)));
     if (page) {
       const share = Math.min(1, Math.max(0, dx) / Math.max(1, width));
       if (!reduced.matches) page.style.transform = `translateX(${share * width}px)`;
@@ -137,7 +149,7 @@ export function bindPhoneSwipes(host: SwipeHost, enabled: () => boolean, reduced
   /** Commit once when a tracked finger lifts, or return the interrupted page to rest. */
   function end(event: TouchEvent): void {
     if (!swipe || swipe.start.every((item) => follow(event.touches, item))) return;
-    const result = clear();
+    const result = clear(false);
     if (!result?.claimed) return;
     const { kind, page, dx, width } = result;
     if (kind === "back") {
@@ -147,9 +159,12 @@ export function bindPhoneSwipes(host: SwipeHost, enabled: () => boolean, reduced
       const frames = reduced.matches ? [{ opacity: 0.8 }, { opacity: 1 }]
         : [{ transform: `translateX(${travel}px)` }, { transform: "none" }];
       settle = page?.animate(frames, { duration: 180, easing: "ease-out" });
+    } else if (kind === "quick" && host.quickSettle) {
+      // Past a third of the way, or still moving open: it opens and carries the finger's speed on.
+      const progress = Math.max(0, -dx) / Math.max(1, width - SHEET_GAPS);
+      host.quickSettle(progress > 0.33 || (progress > 0.1 && result.speed > 0.3), Math.max(0, result.speed));
     } else if (Math.abs(dx) >= SWIPE_DISTANCE) {
       if (kind === "step") host.step(dx < 0);
-      else if (kind === "quick") host.quickTerminal?.();
       else host.toggleSidebar();
     }
   }
@@ -157,6 +172,6 @@ export function bindPhoneSwipes(host: SwipeHost, enabled: () => boolean, reduced
   host.root.addEventListener("touchstart", start, { signal, passive: true });
   host.root.addEventListener("touchmove", move, { signal, passive: false });
   host.root.addEventListener("touchend", end, { signal, passive: true });
-  host.root.addEventListener("touchcancel", clear, { signal, passive: true });
+  host.root.addEventListener("touchcancel", () => { clear(); }, { signal, passive: true });
   return () => { events.abort(); clear(); settle?.cancel(); };
 }

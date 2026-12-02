@@ -1,13 +1,15 @@
 /** Draws desktop window columns and compact pages using the same stable frame elements. */
 import { createSplitHandle, type SplitHandle } from "../../../../packages/ui/src/split-handle";
 import { createFlip } from "../canvas/layout/flip";
-import { samePlace, type LayoutOperation, type ShellArrangement, type ShellDivider, type ShellLayout, type ShellPlace, type ShellTarget, type ShellWindow } from "./layout";
+import { samePlace, type LayoutOperation, type ShellDestination, type ShellArrangement, type ShellDivider, type ShellLayout, type ShellPlace, type ShellTarget, type ShellWindow } from "./layout";
 import { nearestColumn, previewStrip, projectStrip, type StripDrop, type StripFrame, type StripRect, type StripResize } from "./layout-geometry";
 import { bindStripWheel } from "./strip-wheel";
 import { startWindowDrag } from "./window-drag";
 
 /** Near an edge of the row, in pixels, a drag scrolls it by this much each frame. */
 const EDGE_PX = 56, NUDGE_PX = 18;
+/** How much of a column's side, in pixels, takes a floating card. */
+const CARD_EDGE_PX = 42;
 
 /** The composition root supplies its real frames and workspace targets. */
 export interface StripHost {
@@ -35,6 +37,10 @@ export interface ShellStrip {
   reveal(id: string, smooth?: boolean): void;
   bindTitle(element: HTMLElement, id: string): () => void;
   dragTarget(event: PointerEvent, target: ShellTarget, label?: string): void;
+  /** Shows where a floating card would dock while it is dragged, and gives the place when it is let go at a column's edge. */
+  dragCard(event: PointerEvent, drop: (destination: ShellDestination) => void): void;
+  /** Moves every window from its old place to its new one around a change made with a pointer. */
+  glide(change: () => void): void;
   dispose(): void;
 }
 
@@ -333,7 +339,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
   }
 
   /** Start a pointer-owned drag. The guard keeps all unrelated controls quiet until release. */
-  function drag(first: PointerEvent, moving?: ShellWindow, target?: ShellTarget, label?: string): void {
+  function drag(first: PointerEvent, moving?: ShellWindow, target?: ShellTarget, label?: string, card?: (to: ShellDestination) => void): void {
     if (cancelDrag || host.compact() || !root.isConnected || !frame) return;
     const place = host.layout.current().current;
     let drop: StripDrop | undefined;
@@ -342,13 +348,13 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     cancelDrag = startWindowDrag({
       stage: root.closest<HTMLElement>(".sh-root") ?? document.body,
       ...(source ? { source } : {}),
-      label: label?.trim() || target?.kind || "Window",
+      label: card ? "" : label?.trim() || target?.kind || "Window",
       copyWidth: host.listWidth,
       aim(x, y) {
-        const workspace = host.workspaceAt?.(x, y);
+        const workspace = card ? undefined : host.workspaceAt?.(x, y);
         if (workspace) { part(); drop = { type: "workspace", id: workspace.id }; return { rect: workspace.rect, label: workspace.label }; }
         const area = bounds();
-        const at = previewStrip(frame, x - area.left, y - area.top, root.scrollLeft, (id) => columns.get(id)?.scrollTop ?? 0, moving?.id, insertWidth());
+        const at = previewStrip(frame, x - area.left, y - area.top, root.scrollLeft, (id) => columns.get(id)?.scrollTop ?? 0, moving?.id, insertWidth(), card && CARD_EDGE_PX);
         part(at?.part);
         drop = at?.drop;
         return at && { rect: { ...at.rect, x: area.left + at.rect.x, y: area.top + at.rect.y }, label: words(at.drop, Boolean(moving)) };
@@ -365,7 +371,8 @@ export function mountShellStrip(host: StripHost): ShellStrip {
         // The windows fly from where they stepped aside to their new places.
         const rects = reduced.matches ? undefined : flip.measure(track.querySelectorAll<HTMLElement>(".sh-column > .ui-window"));
         part();
-        if (commit && drop) commitDrop(drop, place, moving, target);
+        if (commit && drop && card) { if (drop.type === "layout") card(drop.destination); }
+        else if (commit && drop) commitDrop(drop, place, moving, target);
         if (rects) flip.play(rects);
       },
     }, first);
@@ -421,6 +428,13 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       }
     },
     dragTarget(event, target, label) { drag(event, undefined, target, label); },
+    dragCard(event, drop) { drag(event, undefined, undefined, undefined, drop); },
+    glide(change) {
+      if (reduced.matches || host.compact()) { change(); return; }
+      const rects = flip.measure(track.querySelectorAll<HTMLElement>(".sh-column > .ui-window"));
+      change();
+      flip.play(rects, true);
+    },
     dispose() {
       events.abort();
       cancelDrag?.();

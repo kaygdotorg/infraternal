@@ -15,6 +15,7 @@ export interface WindowDragHost {
   readonly stage: HTMLElement;
   /** The window being moved. Without one, the drag carries a name. */
   readonly source?: HTMLElement;
+  /** The name under the pointer. Empty for a thing that moves by itself, like the Quick Terminal's card. */
   readonly label: string;
   /** The width the copy is drawn at, in pixels, when the window is wider. */
   copyWidth(): number;
@@ -66,6 +67,8 @@ export function startWindowDrag(host: WindowDragHost, first: PointerEvent): () =
   } else {
     ghost.classList.add("ui-pill");
     ghost.textContent = host.label;
+    // A thing that moves by itself has the pointer already, so it needs no guard and no name.
+    ghost.hidden = guard.hidden = !host.label;
   }
   host.stage.append(guard, zone, ghost);
   document.documentElement.dataset.shellDragging = "";

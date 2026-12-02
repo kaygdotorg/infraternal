@@ -34,6 +34,9 @@ export interface PhoneHost {
   back?(): boolean;
   canGoBack?(): boolean;
   quickTerminal?: (() => void) | undefined;
+  /** The Quick Terminal's sheet follows a swipe from the right edge. */
+  quickPeek?(progress: number): void;
+  quickSettle?(open: boolean, velocity: number): void;
   actions?(): readonly CapsuleAction[];
   resized?(px: number): void;
 }
