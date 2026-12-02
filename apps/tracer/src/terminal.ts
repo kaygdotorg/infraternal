@@ -538,7 +538,7 @@ export class TerminalClient {
       config.host.dataset.cols = String(cols); config.host.dataset.rows = String(rows);
       this.prediction?.layoutChanged();
       this.wakeTerminal();
-      this.lastSize = terminalSize(config.host, cols, rows);
+      this.lastSize = this.terminalSize(cols, rows);
       if (this.attached) this.sendFrame(this.streamId, { type: "Resize", ...this.lastSize });
       this.linkController?.invalidateBuffer();
     });
@@ -2241,10 +2241,28 @@ export class TerminalClient {
         this.terminal.resize(cols, rows);
       } else if (first && this.attached) {
         // The grid already had the fitted size, so no resize event follows: report it here, once.
-        this.lastSize = terminalSize(this.config.host, cols, rows);
+        this.lastSize = this.terminalSize(cols, rows);
         this.sendFrame(this.streamId, { type: "Resize", ...this.lastSize });
       }
     });
+  }
+
+  /**
+   * The size sent with a Resize: the fitted grid, and the pixels of that grid (columns x cell width, rows x cell
+   * height, in CSS pixels, within the wire bounds). The pixels follow the grid, not the host element, so a host taller
+   * than the 300-row limit still reports the cell size the program sees, and a host that changes while the grid does not
+   * adds no frame. Without renderer metrics yet, the host rectangle stands in. The result is safe to send again on reattach.
+   */
+  private terminalSize(cols: number, rows: number): ScreenSize & { pxW: number; pxH: number } {
+    let width: number, height: number;
+    try {
+      const metrics = this.cellMetrics();
+      width = cols * metrics.width;
+      height = rows * metrics.height;
+    } catch {
+      ({ width, height } = this.config.host.getBoundingClientRect());
+    }
+    return { cols, rows, pxW: clamp(Math.round(width), 0, RESIZE_LIMITS.pixels), pxH: clamp(Math.round(height), 0, RESIZE_LIMITS.pixels) };
   }
 
   private cellMetrics(): { width: number; height: number; naturalWidth: number; baseline: number } {
@@ -3063,17 +3081,6 @@ export class TerminalClient {
     this.ghostty.renderer?.setCursorBlink(false);
     this.syncCursorLayer();
   }
-}
-
-/** Measures pixels for an already fitted grid. The cached size is safe to send again on reattach. */
-function terminalSize(host: HTMLElement, cols: number, rows: number): ScreenSize & { pxW: number; pxH: number } {
-  const { width, height } = host.getBoundingClientRect();
-  return {
-    cols,
-    rows,
-    pxW: clamp(Math.round(width), 0, RESIZE_LIMITS.pixels),
-    pxH: clamp(Math.round(height), 0, RESIZE_LIMITS.pixels),
-  };
 }
 
 function terminalBufferText(terminal: Terminal, maxRows: number): string {

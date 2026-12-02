@@ -139,7 +139,9 @@ leg B only, contracts/bootstrap.md §4).
 
 The browser terminal server accepts `Resize` with 1–500 columns, 1–300 rows,
 and 0–16,384 pixels per axis. The viewer fits its grid within these bounds
-before sending or resending its size.
+before sending or resending its size. `px_w` and `px_h` are the pixels of that
+grid (columns x cell width, rows x cell height), so pixels divided by cells is the
+cell size even when the grid is capped.
 
 The core Mesh inventory uses `Subscribe` and `Event` on control stream 0 with
 the additive JSON contract in contracts/mesh-api.md. It does not allocate new
