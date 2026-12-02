@@ -12,8 +12,9 @@
 @media (hover: hover) { .ui-split:hover > .ui-split-mark { opacity: 1; } }
 .ui-split[data-dragging] > .ui-split-mark { opacity: 1; background: var(--accent); }
 [data-focus-ring="on"] .ui-split:focus-visible > .ui-split-mark { opacity: 1; background: var(--accent); }
-:root[data-split-drag="x"], :root[data-split-drag="x"] * { cursor: col-resize !important; }
-:root[data-split-drag="y"], :root[data-split-drag="y"] * { cursor: row-resize !important; }
+
+/* ---- Drag shield (drag-shield.ts): one clear sheet takes the pointer during a drag ------------------------------ */
+.ui-drag-shield { position: fixed; z-index: 2147483647; inset: 0; touch-action: none; -webkit-user-select: none; user-select: none; }
 
 /* ---- Grouped list (grouped-list.ts) ---------------------------------------------------------------------------- */
 .ui-grouped-list { display: flex; flex-direction: column; gap: var(--sh-group-gap, 1rem); }
@@ -125,6 +126,12 @@
   [data-switch="compact"] .ui-switch:checked::after { transform: translate(1rem, -50%); }
 }
 
+/* The lengths an edge writes on its scroller are read by the scroller's own mask and by nothing inside it: they do not
+   inherit, so that writing one never restyles what the scroller holds. */
+@property --ui-edge-top { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --ui-edge-top-run { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --ui-edge-bottom { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --ui-edge-bottom-run { syntax: "<length>"; inherits: false; initial-value: 0px; }
 /* ---- Edge (edge.ts): content under something fixed blurs more the nearer it is; no band, no line ----------------- */
 .ui-edge { --ui-edge-blur: 14px; --ui-edge-wash: 78%; position: absolute; z-index: var(--z-content); visibility: hidden; pointer-events: none; }
 .ui-edge[data-on] { visibility: visible; }

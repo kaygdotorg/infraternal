@@ -8,6 +8,11 @@
 .terminal-screen[data-shell] > .sidebar { visibility: hidden !important; pointer-events: none; }
 .terminal-screen[data-shell] { --sh-sidebar-bg: color-mix(in oklab, var(--fg) 3.5%, var(--bg)); background: var(--bg); }
 
+/* The sidebar's width is read by the shell's own grid only. It does not inherit: an inherited property on an ancestor of
+   everything restyles every element of the page each time a drag writes it (#691, D427). `*` keeps the fallback below. */
+@property --sh-sidebar { syntax: "*"; inherits: false; }
+/* No `:has()` on the shell's outer boxes (`:root`, the screen, `.sh-root`): the browser re-checks it, and restyles what it
+   reaches, on every change below them. What such a rule would ask is an attribute that the shell writes. */
 /* No fill of its own: the theme's background (solid or gradient) lies behind the windows, as in the current app. */
 .sh-root { position: absolute; inset: 0; display: grid; grid-template-columns: var(--sh-sidebar, var(--sh-sidebar-standard)) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
 .sh-root[data-sidebar-closed] { grid-template-columns: 0 minmax(0, 1fr); }
@@ -33,7 +38,9 @@
 .sh-block { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .sh-block:empty, .sh-block[hidden] { display: none; }
 .sh-block-workspaces { flex: none; max-height: var(--sh-block-workspaces); }
-.sh-block-app { display: flex; flex: 1 1 auto; flex-direction: column; min-height: var(--sh-block-app-min); container-type: size; }
+.sh-block-app { display: flex; flex: 1 1 auto; flex-direction: column; min-height: var(--sh-block-app-min); contain: size layout style; }
+/* A query container restyles what is in it at every size it takes; only the way of centring that asks for its height is one. */
+.sh-sidebar[data-items="fixed"] .sh-block-app { container-type: size; }
 .sh-block-app > .sh-tree { flex: none; margin-block: auto; }
 .sh-block-inbox { flex: none; max-height: var(--sh-block-inbox); }
 .sh-block-inbox:has([data-expanded="true"]) { max-height: var(--sh-block-inbox-open); }
@@ -50,7 +57,7 @@
 .sh-sidebar[data-items="fixed"] .sh-block-app > .sh-tree { margin-block: max(0px, calc(50cqh - var(--sh-section-count) * var(--row) / 2)) auto; }
 /* A short window or a phone: one scroll for everything, and the Inbox is one row with its count. */
 .sh-sidebar[data-one-scroll] .sh-blocks { overflow-y: auto; overscroll-behavior: contain; }
-.sh-sidebar[data-one-scroll] .sh-block { flex: none; min-height: auto; max-height: none; overflow: visible; container-type: normal; }
+.sh-sidebar[data-one-scroll] .sh-block { flex: none; min-height: auto; max-height: none; overflow: visible; container-type: normal; contain: none; }
 .sh-sidebar[data-one-scroll] .sh-block-app > .sh-tree { margin-block: 0; }
 /* In one scroll the Inbox stays above the foot, whatever the scroll. */
 /* Held there as a card of glass over the list, not a solid strip. */
@@ -83,7 +90,7 @@
 /* The handle floats in the middle of the gap beside the sidebar, never on its border (owner, 2026-12-01): between the
    rows and the border where the windows are flush, between the border and the first window where they stand apart. */
 .sh-sidebar > .sh-sidebar-edge { position: absolute; z-index: var(--z-chrome); top: 0; bottom: 0; right: calc((var(--sh-sidebar-pad) - var(--ui-split-hit)) / 2); }
-.sh-root:has(.sh-main[data-style="cards"]) .sh-sidebar > .sh-sidebar-edge { right: calc((var(--sh-window-gap) + var(--ui-split-hit)) / -2); }
+.sh-root[data-style="cards"] .sh-sidebar > .sh-sidebar-edge { right: calc((var(--sh-window-gap) + var(--ui-split-hit)) / -2); }
 .sh-root[data-sidebar-closed] .sh-sidebar-edge { display: none; }
 /* The sidebar's toggle is a pill like the other buttons (owner, 2026-12-01), both when it hides and when it shows. */
 .sh-root :is(.sh-sidebar-close, .sh-sidebar-open) { width: var(--sh-control); height: var(--sh-control); border: 1px solid var(--overlay-line); border-radius: var(--r-pill); }
@@ -98,8 +105,8 @@
 .sh-root .ui-window-pill { max-width: 100%; font: 500 var(--ui-size-button)/normal var(--font-ui); cursor: grab; }
 /* With several item actions in the header, the window's own actions fold into one menu sooner, so the title keeps its room. */
 @container (max-width: 34rem) {
-  .sh-root .ui-capsule:not([hidden]):has(> :nth-child(2)) ~ .ui-window-actions[data-collapsible] > .ui-window-action:not(.ui-window-more) { display: none; }
-  .sh-root .ui-capsule:not([hidden]):has(> :nth-child(2)) ~ .ui-window-actions[data-collapsible] > .ui-window-action.ui-window-more { display: grid; }
+  .sh-root .ui-capsule[data-several] ~ .ui-window-actions[data-collapsible] > .ui-window-action:not(.ui-window-more) { display: none; }
+  .sh-root .ui-capsule[data-several] ~ .ui-window-actions[data-collapsible] > .ui-window-action.ui-window-more { display: grid; }
 }
 .sh-root .ui-window-actions { gap: 0; padding-inline: var(--sh-space-2); }
 /* A previewed window: its title is in italics and the header says what keeps it. */
@@ -127,6 +134,9 @@
 .terminal-screen[data-shell][data-shader-bg] { background: transparent; }
 .terminal-screen[data-shell][data-shader-bg] > .sh-root { z-index: var(--z-content); }
 .terminal-screen[data-shell][data-shader-bg] .sh-sidebar { background: color-mix(in oklab, var(--bg) calc(var(--gradient-window-tint, var(--look-tint, 0.5)) * 100%), transparent); isolation: isolate; }
+/* The windows' area is a stacking context of its own there and comes later; the sidebar stays above it, so the handle on its
+   edge can be grabbed across its whole width. */
+.terminal-screen[data-shell][data-shader-bg] .sh-root:not([data-phone]) .sh-sidebar { z-index: 1; }
 /* Glass on a layer under the lists, so their edges are not inside a backdrop root. */
 .terminal-screen[data-shell][data-shader-bg] .sh-sidebar::before { content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; -webkit-backdrop-filter: blur(var(--look-card-blur, 16px)); backdrop-filter: blur(var(--look-card-blur, 16px)); }
 .terminal-screen[data-shell][data-shader-bg] .sh-column > .ui-window {
@@ -157,7 +167,11 @@
   content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none;
   -webkit-backdrop-filter: blur(var(--look-blur, 12px)); backdrop-filter: blur(var(--look-blur, 12px));
 }
-:root[data-shell-dragging] .sh-root .ui-window::before { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+/* A backdrop blur is made again for every size its box takes. Over the smooth still gradients of the shader backgrounds the
+   blur changes no pixel anyone can see (the difference map on #691), so while a divider or the sidebar's edge is dragged the
+   glass there is the fill alone, and the blur is back the moment the pointer lets go. The progressive blur at the edges stays. */
+:root[data-shield$="-resize"] .terminal-screen[data-shell][data-shader-bg] .sh-column > .ui-window::before,
+:root[data-shield$="-resize"] .terminal-screen[data-shell][data-shader-bg] .sh-sidebar::before { -webkit-backdrop-filter: none; backdrop-filter: none; }
 .sh-root .ui-window[hidden] { display: none; }
 .sh-root .ui-window-head { position: absolute; z-index: calc(var(--z-content) + 2); top: 0; right: 0; left: 0; gap: var(--sh-space-8); padding: var(--sh-head-top) var(--sh-inset) 0; }
 .sh-root .ui-window-body { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
@@ -292,17 +306,14 @@
 .sh-root[data-phone] :is(.ui-kv-value, .sh-dock-name, .sh-column .ui-tab, .ui-select) { font-size: var(--text-secondary); }
 .sh-root[data-phone] .sh-content:not(:has(.ui-theme-strip)) { touch-action: pan-y; }
 .sh-root[data-phone] .sh-content > * { min-width: 0; max-width: 100%; }
-:root[data-shell-type]:has(.sh-root[data-phone]), :root[data-shell-type]:has(.sh-root[data-phone]) body { overscroll-behavior-x: none; }
+:root[data-shell-phone], :root[data-shell-phone] body { overscroll-behavior-x: none; }
 :root[data-shell-type], :root[data-shell-type] body { background: var(--bg); }
 
 /* Line icons keep one width at every size. */
 .terminal-screen[data-shell] svg :is(path, circle, rect, line, polyline, polygon, ellipse) { vector-effect: non-scaling-stroke; stroke-width: calc(1.5px * var(--ui-scale, 1)) !important; }
 
-/* While something is dragged, nothing under the pointer reacts. */
-:root[data-shell-dragging] :is(.ui-window *, .sh-dock *), .sh-root:has(.ui-split[data-dragging]) :is(.ui-window *, .sh-dock *) { pointer-events: none !important; }
-.sh-root:has(.ui-split[data-dragging]) { cursor: col-resize; }
-.sh-root:has(.ui-split[data-axis="y"][data-dragging]) { cursor: row-resize; }
-.sh-root:has(.ui-split[data-dragging]) * { cursor: inherit !important; }
+/* While something is dragged, nothing under the pointer reacts: one clear sheet takes the pointer and shows the drag's
+   cursor (packages/ui drag-shield.ts). */
 
 /* Search: a much darker dim behind it, and on a phone it stays clear of the keyboard, the status bar and the bars. */
 .terminal-screen[data-shell] .palette-scrim { background: rgb(0 0 0 / 0.62); }

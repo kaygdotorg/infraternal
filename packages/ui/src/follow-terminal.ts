@@ -507,7 +507,7 @@ export function createFollowTerminal(host: FollowTerminalHost): FollowTerminal {
       shield.style.cursor = getComputedStyle(handle).cursor;
       shield.hidden = false;
       const startX = event.clientX, startY = event.clientY, from = { ...rect }, b = bounds(), l = limits();
-      // One size per animation frame, whatever the pointer's rate: each size lays the terminal out once (D427).
+      // One size per animation frame, whatever the pointer's rate: each size lays the terminal out once (#691, D427).
       let frame = 0, last: PointerEvent | undefined;
       const apply = (): void => {
         cancelAnimationFrame(frame);

@@ -35,6 +35,8 @@ export function createToolbarCapsule(label: string, actions: readonly CapsuleAct
   root.setAttribute("aria-label", label);
   const set = (next: readonly CapsuleAction[]): void => {
     root.hidden = next.length === 0;
+    // Said as an attribute: a `:has()` on the capsule re-evaluates its window's header on every change inside it.
+    root.toggleAttribute("data-several", next.length > 1);
     root.replaceChildren(...next.map((action) => {
       const button = document.createElement("button");
       button.type = "button";

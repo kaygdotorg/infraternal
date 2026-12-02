@@ -85,6 +85,30 @@ function sample(root: HTMLElement): void {
   requestAnimationFrame(tick);
 }
 
+/** An edge as the shared size watch sees it: measured with the others, then written with the others. */
+interface Laid { measure(): () => void }
+/** The edges each watched box belongs to. */
+const watched = new Map<Element, Set<Laid>>();
+/** One watch for every edge on the page: all edges whose boxes changed are measured first and written after, so a resize
+ *  of many windows lays the page out once, not once per edge (#691, D427). */
+const sizes = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver((entries) => {
+  const due = new Set<Laid>();
+  for (const entry of entries) for (const laid of watched.get(entry.target) ?? []) due.add(laid);
+  const writes = [...due].map((laid) => laid.measure());
+  for (const write of writes) write();
+});
+/** Watches a box for an edge. */
+function watchSize(box: Element, laid: Laid): void {
+  const all = watched.get(box);
+  if (all) { all.add(laid); return; }
+  watched.set(box, new Set([laid]));
+  sizes?.observe(box);
+}
+/** Stops watching every box for an edge. */
+function unwatch(laid: Laid): void {
+  for (const [box, all] of watched) if (all.delete(laid) && !all.size) { watched.delete(box); sizes?.unobserve(box); }
+}
+
 /** Lays an edge over one side of `scroller`. The scroller's parent must be positioned. */
 export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
   const root = document.createElement("div");
@@ -95,29 +119,46 @@ export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
   scroller.after(root);
   scroller.dataset[options.side === "top" ? "edgeTop" : "edgeBottom"] = "";
   let size = 0;
-  const show = (): void => {
-    const beyond = options.side === "top" ? scroller.scrollTop > 0.5 : scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 0.5;
-    const on = beyond && size > 0 && scroller.clientHeight > 0;
+  /** Whether the edge shows now, so that a scroll that changes nothing writes nothing. */
+  let shown: boolean | undefined;
+  /** What was last written, for the same reason. */
+  let placed = "";
+  /** Reads whether content is beyond this side. */
+  const beyond = (): boolean => size > 0 && scroller.clientHeight > 0 && (options.side === "top" ? scroller.scrollTop > 0.5 : scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 0.5);
+  const write = (on: boolean): void => {
+    if (on === shown) return;
+    shown = on;
     root.toggleAttribute("data-on", on);
     if (shield) shield.hidden = !on;
     // The scroller's own fade (data-edge-keep in the style sheet) only applies while content is beyond this side.
     scroller.toggleAttribute(options.side === "top" ? "data-edge-top-on" : "data-edge-bottom-on", on);
   };
-  const update = (): void => {
+  const show = (): void => write(beyond());
+  /** Reads everything the edge depends on; the returned call writes it. The edge is placed by its distances from the
+   *  parent's sides, which a resize of the parent does not change, so a resize usually writes nothing. */
+  const measure = (): (() => void) => {
     size = Math.max(0, options.size());
     const run = Math.max(0, Math.min(size, options.run()));
     const inset = Math.max(0, options.inset?.() ?? 0);
-    const top = options.side === "top" ? scroller.offsetTop + inset : scroller.offsetTop + scroller.offsetHeight - size - inset;
-    root.style.cssText = `top:${top}px;left:${scroller.offsetLeft}px;width:${scroller.offsetWidth}px;height:${size}px;--ui-edge-run:${run}px`;
-    if (shield) {
-      const shieldTop = options.side === "top" ? scroller.offsetTop : top;
-      shield.style.cssText = `top:${shieldTop}px;left:${scroller.offsetLeft}px;width:${scroller.offsetWidth}px;height:${size + inset}px`;
-    }
-    // The fade that stands in for the blur is the scroller's own mask, so it needs the same two lengths.
-    scroller.style.setProperty(`--ui-edge-${options.side}`, `${size + inset}px`);
-    scroller.style.setProperty(`--ui-edge-${options.side}-run`, `${run}px`);
-    show();
+    const parent = scroller.parentElement;
+    const left = scroller.offsetLeft, right = (parent?.clientWidth ?? 0) - left - scroller.offsetWidth;
+    const near = options.side === "top" ? scroller.offsetTop : (parent?.clientHeight ?? 0) - scroller.offsetTop - scroller.offsetHeight;
+    const on = beyond();
+    return () => {
+      const next = [near, left, right, size, run, inset].join();
+      if (next !== placed) {
+        placed = next;
+        root.style.cssText = `${options.side}:${near + inset}px;left:${left}px;right:${right}px;height:${size}px;--ui-edge-run:${run}px`;
+        if (shield) shield.style.cssText = `${options.side}:${near}px;left:${left}px;right:${right}px;height:${size + inset}px`;
+        // The fade that stands in for the blur is the scroller's own mask, so it needs the same two lengths.
+        scroller.style.setProperty(`--ui-edge-${options.side}`, `${size + inset}px`);
+        scroller.style.setProperty(`--ui-edge-${options.side}-run`, `${run}px`);
+      }
+      write(on);
+    };
   };
+  const laid: Laid = { measure };
+  const update = (): void => measure()();
   // The shield: a sibling over the band that takes the pointer and hands scrolling on to the scroller.
   const shield = options.shield ? document.createElement("div") : undefined;
   let glide = 0;
@@ -151,10 +192,14 @@ export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
     sample(document.documentElement);
   };
   scroller.addEventListener("scroll", onScroll, { passive: true });
-  const sizes = new ResizeObserver(update);
-  sizes.observe(scroller);
-  for (const child of scroller.children) sizes.observe(child);
-  const children = new MutationObserver(() => { for (const child of scroller.children) sizes.observe(child); show(); });
+  watchSize(scroller, laid);
+  for (const child of scroller.children) watchSize(child, laid);
+  const children = new MutationObserver(() => {
+    // Boxes that left are let go, so that a long-lived scroller (a log) does not keep every line it ever held.
+    for (const [box, all] of watched) if (box !== scroller && all.has(laid) && box.parentElement !== scroller && all.delete(laid) && !all.size) { watched.delete(box); sizes?.unobserve(box); }
+    for (const child of scroller.children) watchSize(child, laid);
+    show();
+  });
   children.observe(scroller, { childList: true });
   update();
   return {
@@ -163,7 +208,7 @@ export function attachEdge(scroller: HTMLElement, options: EdgeOptions): Edge {
     dispose() {
       cancelAnimationFrame(glide);
       scroller.removeEventListener("scroll", onScroll);
-      sizes.disconnect();
+      unwatch(laid);
       children.disconnect();
       root.remove();
       shield?.remove();

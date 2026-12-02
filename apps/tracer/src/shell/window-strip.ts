@@ -25,8 +25,8 @@ export interface StripHost {
   listWidth(): number;
   /** Sideways wheel events over this element move the row. */
   readonly stage: HTMLElement;
-  /** The workspace row of the sidebar under a point, with the words for a drop on it. */
-  workspaceAt?(clientX: number, clientY: number): { id: string; rect: DOMRect; label: string } | undefined;
+  /** The workspace rows of the sidebar, where they are now and the words for a drop on each. Read once per drag. */
+  workspaceRows?(): { id: string; rect: DOMRect; label: string }[];
   addToWorkspace?(target: ShellTarget, id: string): void;
   refuse?(message: string): void;
 }
@@ -115,6 +115,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
   let scrollTimer: ReturnType<typeof setTimeout> | undefined;
   let cancelDrag: (() => void) | undefined;
   let suppressClick = false;
+  let parted: number | undefined;
 
   /** Apply a stable-ID action and keep the generated slot IDs separate from resource IDs. */
   function apply(operation: LayoutOperation, place = host.layout.current().current): boolean {
@@ -315,6 +316,8 @@ export function mountShellStrip(host: StripHost): ShellStrip {
 
   /** Columns at and after `index` step aside, so the row shows where the window will go. */
   function part(index?: number): void {
+    if (index === parted) return;
+    parted = index;
     const first = index === undefined ? undefined : frame.columns[index];
     for (const [at, { id }] of frame.columns.entries()) {
       const column = columns.get(id);
@@ -356,7 +359,20 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     if (cancelDrag || host.compact() || !root.isConnected || !frame) return;
     const place = host.layout.current().current;
     let drop: StripDrop | undefined;
-    const bounds = (): DOMRect => root.getBoundingClientRect();
+    // Everything a move needs is measured when the drag starts, and again only if the page or a scroll changes it: a move
+    // reads no layout, so it can never force one (#691, D427).
+    const measure = () => ({
+      area: root.getBoundingClientRect(), scroll: root.scrollLeft,
+      tops: new Map([...columns].map(([id, column]) => [id, column.scrollTop])),
+      rows: card ? [] : host.workspaceRows?.() ?? [], insert: insertWidth(),
+    });
+    let known: ReturnType<typeof measure> | undefined = measure();
+    const geometry = (): ReturnType<typeof measure> => known ??= measure();
+    const watched = new AbortController();
+    /** What scrolled is read again for the next frame; the row itself keeps its own number, which the drag writes. */
+    const stale = (event: Event): void => { if (event.target !== root) known = undefined; else if (known) known.scroll = root.scrollLeft; };
+    window.addEventListener("resize", stale, { signal: watched.signal });
+    window.addEventListener("scroll", stale, { signal: watched.signal, passive: true, capture: true });
     const source = moving && host.window(moving);
     cancelDrag = startWindowDrag({
       stage: root.closest<HTMLElement>(".sh-root") ?? document.body,
@@ -364,23 +380,27 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       label: card ? "" : label?.trim() || target?.kind || "Window",
       copyWidth: host.listWidth,
       aim(x, y) {
-        const workspace = card ? undefined : host.workspaceAt?.(x, y);
+        const { area, scroll, tops, rows, insert } = geometry();
+        const workspace = rows.find(({ rect }) => x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom);
         if (workspace) { part(); drop = { type: "workspace", id: workspace.id }; return { rect: workspace.rect, label: workspace.label }; }
-        const area = bounds();
-        const at = previewStrip(frame, x - area.left, y - area.top, root.scrollLeft, (id) => columns.get(id)?.scrollTop ?? 0, moving?.id, insertWidth(), card && CARD_EDGE_PX);
+        const at = previewStrip(frame, x - area.left, y - area.top, scroll, (id) => tops.get(id) ?? 0, moving?.id, insert, card && CARD_EDGE_PX);
         part(at?.part);
         drop = at?.drop;
         return at && { rect: { ...at.rect, x: area.left + at.rect.x, y: area.top + at.rect.y }, label: words(at.drop, Boolean(moving)) };
       },
       nudge(x) {
-        const area = bounds();
-        const before = root.scrollLeft;
+        const g = geometry();
+        const { area, scroll: before } = g;
         const speed = x <= area.right && x > area.right - EDGE_PX ? NUDGE_PX : x >= area.left && x < area.left + EDGE_PX ? -NUDGE_PX : 0;
-        if (speed) root.scrollLeft = Math.max(0, Math.min(frame.overflow, before + speed));
-        return root.scrollLeft !== before;
+        const next = speed ? Math.max(0, Math.min(frame.overflow, before + speed)) : before;
+        if (next === before) return false;
+        g.scroll = next;
+        root.scrollLeft = next;
+        return true;
       },
       end(commit) {
         cancelDrag = undefined;
+        watched.abort();
         // The windows fly from where they stepped aside to their new places.
         const rects = reduced.matches ? undefined : flip.measure(track.querySelectorAll<HTMLElement>(".sh-column > .ui-window"));
         part();
