@@ -1215,19 +1215,21 @@ mod tests {
     fn session_events_require_welcome_preserve_list_and_enforce_limits() {
         let client = TerminalClient::new();
         client.connect().unwrap();
-        let snapshot = br#"{"kind":"terminal.sessions.snapshot","session_ids":["00000000-0000-0000-0000-000000000001"]}"#;
-        let mut raw = Vec::new();
-        encode_muxed_frame_into(
+        let snapshot = br#"{"type":"terminal.sessions.snapshot","session_ids":["00000000-0000-0000-0000-000000000001"]}"#;
+        let before = receive(
+            &client,
             0,
             &Frame::Event {
                 sub_id: 1,
                 event_json: snapshot,
             },
-            &mut raw,
-        )
-        .unwrap();
-        assert!(client.receive(raw).is_err(), "Event before Welcome must fail");
+        );
+        assert!(
+            matches!(before.events.as_slice(), [TerminalEvent::Disconnected]),
+            "Event before Welcome must disconnect"
+        );
 
+        client.connect().unwrap();
         welcome(&client, 1);
         let first = receive(
             &client,
@@ -1247,7 +1249,7 @@ mod tests {
             0,
             &Frame::Event {
                 sub_id: 1,
-                event_json: br#"{"kind":"terminal.sessions.unavailable","session_ids":[]}"#,
+                event_json: br#"{"type":"terminal.sessions.unavailable","session_ids":[]}"#,
             },
         );
         assert!(
@@ -1259,21 +1261,22 @@ mod tests {
             .map(|n| Uuid::from_u128(n as u128).to_string())
             .collect();
         let big = serde_json::json!({
-            "kind": "terminal.sessions.snapshot",
+            "type": "terminal.sessions.snapshot",
             "session_ids": too_many,
         })
         .to_string();
-        let mut raw_big = Vec::new();
-        encode_muxed_frame_into(
+        let over = receive(
+            &client,
             0,
             &Frame::Event {
                 sub_id: 1,
                 event_json: big.as_bytes(),
             },
-            &mut raw_big,
-        )
-        .unwrap();
-        assert!(client.receive(raw_big).is_err());
+        );
+        assert!(
+            matches!(over.events.as_slice(), [TerminalEvent::Disconnected]),
+            "oversized session snapshot must disconnect"
+        );
     }
 
     /// Resize suppresses pixel-only changes and coalesces bursts while input is in flight
@@ -1281,10 +1284,9 @@ mod tests {
     #[test]
     fn resize_coalesces_pixel_changes_and_paces_around_in_flight_input() {
         let client = TerminalClient::new();
-        let id = Uuid::from_u128(0x55);
         client.connect().unwrap();
         welcome(&client, 1);
-        client.select(id.to_string()).unwrap();
+        client.select(SHELL.into()).unwrap();
         fence(&client, 0);
 
         // Out-of-bounds dimensions are refused.
