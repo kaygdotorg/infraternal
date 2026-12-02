@@ -183,3 +183,32 @@ test("overlapping preparations settle both host confirmations", async ({ page })
   await prompt.getByRole("button", { name: "Keep host", exact: true }).click();
   for (const host of HOSTS) await expect.poll(() => fixture.calls).toContain(`refused:${host.id}`);
 });
+
+test("a lost Finish waits for the same committed removal receipt", async ({ page }) => {
+  const fixture = await open(page, { held: true, theme: "ink" });
+  const host = HOSTS[0];
+  let releaseReceipt!: () => void;
+  const committed = new Promise<void>((resolve) => { releaseReceipt = resolve; });
+  let removedRequest: string | undefined;
+  await page.route("**/auth/action-approve-finish", async (route) => {
+    removedRequest = (route.request().postDataJSON() as { token: string }).token;
+    await route.abort("connectionclosed");
+  });
+  await page.route("**/auth/action-approval-result", async (route) => {
+    const request = route.request().postDataJSON() as { token: string; wait?: boolean };
+    expect(request.token).toEqual(removedRequest);
+    fixture.calls.push(request.wait ? "wait-for-receipt" : "read-receipt");
+    if (!request.wait) return route.fulfill({ json: { state: "pending" } });
+    await committed;
+    return route.fulfill({ json: {
+      state: "done", action: "remote.host.remove", target: host.id, outcome: "success", audit_id: 123,
+    } });
+  });
+  await remove(page, host.name);
+  await page.getByRole("button", { name: "Confirm with passkey", exact: true }).click();
+  await expect.poll(() => fixture.calls).toContain("wait-for-receipt");
+  const message = page.locator(".ui-toast").filter({ hasText: "Access revoked. Refresh the host list to check cleanup." });
+  await expect(message).toHaveCount(0);
+  releaseReceipt();
+  await expect(message).toHaveCount(1);
+});
