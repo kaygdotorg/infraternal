@@ -120,7 +120,9 @@ fn partial_update_resumes_at_its_saved_boundary() {
         client.frame().unwrap().bgra(),
         &[3, 2, 1, 255, 6, 5, 4, 255]
     );
-    client.pointer(1, 0, 0).unwrap();
+    client
+        .pointer(client.frame.geometry_revision(), 1, 0, 0)
+        .unwrap();
     client.io.input.get_mut().extend([8, 7, 0]);
     assert!(matches!(client.receive().unwrap(), Event::Frame));
     assert_eq!(
@@ -201,12 +203,16 @@ fn detach_retires_partial_viewer_packet() {
 fn blocked_attachment() -> (Client<Peer>, usize) {
     let mut client = open_allowed(peer(&[])).unwrap();
     client.key(65, true).unwrap();
-    client.pointer(1, 0, 1).unwrap();
+    client
+        .pointer(client.frame.geometry_revision(), 1, 0, 1)
+        .unwrap();
     let boundary = client.io.output.len();
     client.io.write_budget = Some(0);
     client.key(65, false).unwrap();
     client.key(66, true).unwrap();
-    client.pointer(0, 0, 2).unwrap();
+    client
+        .pointer(client.frame.geometry_revision(), 0, 0, 2)
+        .unwrap();
     client.send_clipboard("old").unwrap();
     (client, boundary)
 }
@@ -321,7 +327,9 @@ fn attachment_transitions_drop_actions_on_a_blocked_unix_socket() {
             })
             .unwrap();
         client.key(65, true).unwrap();
-        client.pointer(1, 0, 1).unwrap();
+        client
+            .pointer(client.frame.geometry_revision(), 1, 0, 1)
+            .unwrap();
         assert!(drain(&mut target).ends_with(&[4, 1, 0, 0, 0, 0, 0, 65, 5, 1, 0, 1, 0, 0]));
 
         let mut padding = 0;
@@ -338,7 +346,9 @@ fn attachment_transitions_drop_actions_on_a_blocked_unix_socket() {
             }
         }
         client.key(66, true).unwrap();
-        client.pointer(0, 0, 2).unwrap();
+        client
+            .pointer(client.frame.geometry_revision(), 0, 0, 2)
+            .unwrap();
         client.send_clipboard("old").unwrap();
         match transition {
             0 => client.detach().unwrap(),
@@ -373,7 +383,10 @@ fn grants_separate_control_and_clipboard_and_detach_releases_input() {
         io::ErrorKind::PermissionDenied
     );
     assert_eq!(
-        client.pointer(1, 0, 1).unwrap_err().kind(),
+        client
+            .pointer(client.frame.geometry_revision(), 1, 0, 1)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::PermissionDenied
     );
     assert_eq!(
@@ -396,7 +409,9 @@ fn grants_separate_control_and_clipboard_and_detach_releases_input() {
     );
     client.key(0x41, true).unwrap();
     client.key(0x41, true).unwrap();
-    client.pointer(1, 0, 1).unwrap();
+    client
+        .pointer(client.frame.geometry_revision(), 1, 0, 1)
+        .unwrap();
     client.detach().unwrap();
     assert!(
         client
@@ -418,7 +433,10 @@ fn grants_separate_control_and_clipboard_and_detach_releases_input() {
     client.send_clipboard("a").unwrap();
     assert!(client.io.output.ends_with(&[6, 0, 0, 0, 0, 0, 0, 1, b'a']));
     assert_eq!(
-        client.pointer(1, 0, 1).unwrap_err().kind(),
+        client
+            .pointer(client.frame.geometry_revision(), 1, 0, 1)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::PermissionDenied
     );
 }
@@ -439,7 +457,9 @@ fn reads_fragmented_raw_frame_and_writes_input() {
         &[3, 2, 1, 255, 6, 5, 4, 255]
     );
     client.key(0x41, true).unwrap();
-    client.pointer(1, 0, 1).unwrap();
+    client
+        .pointer(client.frame.geometry_revision(), 1, 0, 1)
+        .unwrap();
     assert_eq!(
         &client.io.output[client.io.output.len() - 14..],
         &[4, 1, 0, 0, 0, 0, 0, 0x41, 5, 1, 0, 1, 0, 0],
@@ -534,6 +554,85 @@ fn resize_survives_a_full_output_queue() {
     assert!(client.io.output.ends_with(&[3, 0, 0, 0, 0, 0, 0, 1, 0, 1]));
     assert!(matches!(client.receive().unwrap(), Event::Frame));
     assert_eq!(client.frame().unwrap().size(), (1, 1));
+}
+
+/// Resizing discards queued pointer coordinates from the previous framebuffer.
+#[test]
+fn resize_fences_stale_pointer_packets() {
+    let resize = [0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 255, 255, 255, 33];
+    let mut client = open_allowed(peer(&resize)).unwrap();
+    let start = client.io.output.len();
+    client.io.write_budget = Some(0);
+    client
+        .pointer(client.frame.geometry_revision(), 1, 0, 1)
+        .unwrap();
+    assert!(matches!(client.receive().unwrap(), Event::Resize));
+    assert_eq!(
+        client
+            .pointer(client.frame.geometry_revision(), 0, 0, 0)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    client.io.write_budget = None;
+    client.flush_output().unwrap();
+    assert_eq!(&client.io.output[start..], &[3, 0, 0, 0, 0, 0, 0, 1, 0, 1]);
+}
+
+/// A queued resize release cannot hide a key that still needs releasing on detach.
+#[test]
+fn detach_releases_keys_behind_a_resize_button_release() {
+    let resize = [0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 255, 255, 255, 33];
+    let mut client = open_allowed(peer(&resize)).unwrap();
+    client.key(65, true).unwrap();
+    client
+        .pointer(client.frame.geometry_revision(), 1, 0, 1)
+        .unwrap();
+    client.io.write_budget = Some(0);
+    assert!(matches!(client.receive().unwrap(), Event::Resize));
+    client.detach().unwrap();
+    client.io.write_budget = None;
+    client.flush_output().unwrap();
+    assert!(client.io.output.ends_with(&key_packet(65, false)));
+}
+
+/// Coordinates calculated from the old frame stay fenced after the new frame is ready.
+#[test]
+fn stale_geometry_stays_fenced_after_refresh() {
+    let resize = [0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 255, 255, 255, 33];
+    let picture = [0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 3, 2, 1, 0];
+    let mut client = open_allowed(peer(&[resize.as_slice(), &picture].concat())).unwrap();
+    let old = client.frame.geometry_revision();
+    assert!(matches!(client.receive().unwrap(), Event::Resize));
+    assert!(matches!(client.receive().unwrap(), Event::Frame));
+    let output = client.io.output.len();
+    assert_eq!(
+        client.pointer(old, 0, 0, 0).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput,
+    );
+    assert_eq!(client.io.output.len(), output);
+    let current = client.frame().unwrap().geometry_revision();
+    client.pointer(current, 0, 0, 0).unwrap();
+    assert!(client.io.output.ends_with(&pointer_packet(0, 0, 0)));
+}
+
+/// A held key release must arm a finite deadline when the target stops taking writes.
+#[test]
+fn blocked_held_release_arms_a_deadline() {
+    let frame = [
+        0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 1, 2, 3, 0, 4, 5, 6, 0,
+    ];
+    let mut client = open_allowed(peer(&frame)).unwrap();
+    assert!(matches!(client.receive().unwrap(), Event::Frame));
+    client.key(65, true).unwrap();
+    client.io.write_budget = Some(0);
+    client.detach().unwrap();
+    let deadline = client.receive_deadline().unwrap();
+    assert_eq!(
+        client.receive_at(|| deadline).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(!client.has_pending_output());
 }
 
 /// A large update yields between reads and a first full rectangle needs no pixel scratch.
@@ -765,12 +864,16 @@ fn mac_login_uses_the_account_exchange() {
     input.extend([0, 0, 0, 3, 0x1b, b'[', b'm']);
     let mut peer = peer(&[]);
     peer.input = Cursor::new(input);
-    let login = super::apple::login(&mut peer, || {
-        Ok((
-            Zeroizing::new("fixture".into()),
-            Zeroizing::new("test-only".into()),
-        ))
-    })
+    let login = super::apple::login(
+        &mut peer,
+        || {
+            Ok((
+                Zeroizing::new("fixture".into()),
+                Zeroizing::new("test-only".into()),
+            ))
+        },
+        |_| panic!("no session choice was offered"),
+    )
     .unwrap();
     assert_eq!(
         login,
@@ -807,6 +910,131 @@ fn mac_login_uses_the_account_exchange() {
     assert_eq!(&fields[64..74], b"test-only\0");
 }
 
+/// Adds a scripted session exchange after a valid Apple login and extended name.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+fn mac_choice_peer(exchange: &[u8]) -> Peer {
+    let mut input = b"RFB 003.889\n\x01\x1e".to_vec();
+    input.extend([0, 2, 0, 128]);
+    input.extend([255; 128]);
+    input.extend([0; 127]);
+    input.push(8);
+    input.extend([0, 0, 0, 0, 0, 2, 0, 1]);
+    input.extend(PixelFormat::XRGB8888_LE.to_wire());
+    input.extend(22_u32.to_be_bytes());
+    let mut capabilities = [0; 22];
+    capabilities[5] = 4;
+    input.extend(capabilities);
+    input.extend(exchange);
+    let mut peer = peer(&[]);
+    peer.input = Cursor::new(input);
+    peer
+}
+
+/// Supplies only throwaway credentials to the scripted session exchanges.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+fn fixture_mac_credentials() -> (zeroize::Zeroizing<String>, zeroize::Zeroizing<String>) {
+    (
+        zeroize::Zeroizing::new("fixture".into()),
+        zeroize::Zeroizing::new("test-only".into()),
+    )
+}
+
+/// A full Apple offer must get an explicit selection before login finishes.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn mac_login_answers_the_post_init_offer() {
+    let mut peer = mac_choice_peer(&[
+        0, 10, 0, 1, 0, 0, 0, 4, 0, 0, 0, 0, // Only the login session is offered.
+        0, 6, 0, 1, 0, 0, 0, 2, // Pending approval.
+        0, 6, 0, 1, 0, 0, 0, 4, // Granted.
+    ]);
+    super::apple::login(
+        &mut peer,
+        || Ok(fixture_mac_credentials()),
+        |offer| {
+            assert!(!offer.share_display);
+            assert!(offer.login_session);
+            Some(MacSessionChoice::LoginSession)
+        },
+    )
+    .unwrap();
+    let mut command = [0; 74];
+    command[..10].copy_from_slice(&[0, 72, 0, 1, 0, 0, 0, 0, 2, 0]);
+    assert_eq!(peer.output.len(), 270 + command.len());
+    assert!(peer.output.ends_with(&command));
+}
+
+/// Console requests preserve the Mac's denial and never retry as a different choice.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn mac_login_does_not_retry_a_refused_share() {
+    let mut peer = mac_choice_peer(&[
+        0, 12, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, b'x', 0, // Request-only share.
+        0, 6, 0, 1, 0, 0, 0, 1, // Denied.
+    ]);
+    assert_eq!(
+        super::apple::login(
+            &mut peer,
+            || Ok(fixture_mac_credentials()),
+            |offer| {
+                assert!(offer.request_share);
+                assert!(!offer.share_display);
+                assert!(!offer.login_session);
+                Some(MacSessionChoice::RequestShare)
+            }
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::PermissionDenied,
+    );
+    let request = &peer.output[270..];
+    assert_eq!(request.len(), 74);
+    assert_eq!(&request[..12], &[0, 72, 0, 1, 0, 0, 0, 0, 0, 0, b'x', 0]);
+}
+
+/// Oversized offers, unoffered actions, and cancellation send no selection bytes.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn mac_login_rejects_invalid_or_cancelled_choices_before_writing() {
+    let mut bad = mac_choice_peer(&[0, 75]);
+    let no_prompt = |_| panic!("oversized offer must not reach the selector");
+    assert_eq!(
+        super::apple::login(&mut bad, || Ok(fixture_mac_credentials()), no_prompt)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData,
+    );
+    assert_eq!(bad.output.len(), 270);
+    for choice in [None, Some(MacSessionChoice::ShareDisplay)] {
+        let mut peer = mac_choice_peer(&[0, 10, 0, 1, 0, 0, 0, 4, 0, 0, 0, 0]);
+        assert_eq!(
+            super::apple::login(&mut peer, || Ok(fixture_mac_credentials()), |_| choice)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+        assert_eq!(peer.output.len(), 270);
+    }
+}
+
+/// A short extended name that declares session choice cannot bypass that choice.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn mac_login_rejects_a_truncated_choice_marker() {
+    let mut peer = mac_choice_peer(&[]);
+    let input = peer.input.get_mut();
+    let size = input.len() - 26;
+    input[size..size + 4].copy_from_slice(&6_u32.to_be_bytes());
+    input.truncate(size + 10);
+    let result = super::apple::login(
+        &mut peer,
+        || Ok(fixture_mac_credentials()),
+        |_| panic!("truncated extension must not ask for selection"),
+    );
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(peer.output.len(), 270);
+}
+
 /// Unavailable Apple account login refuses before asking for stored credentials.
 #[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
 #[test]
@@ -815,9 +1043,13 @@ fn mac_login_refuses_a_password_only_downgrade() {
         let mut peer = peer(&[]);
         peer.input = Cursor::new([&banner[..], b"\x01\x02"].concat());
         assert_eq!(
-            super::apple::login(&mut peer, || panic!("credentials must not be requested"))
-                .unwrap_err()
-                .kind(),
+            super::apple::login(
+                &mut peer,
+                || panic!("credentials must not be requested"),
+                |_| panic!("selector must not be called")
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidData,
         );
         assert_eq!(&peer.output, banner);
@@ -837,9 +1069,13 @@ fn mac_login_rejects_unknown_banners_before_credential_fetch() {
         let mut peer = peer(&[]);
         peer.input = Cursor::new([&banner[..], b"\x01\x1e"].concat());
         assert_eq!(
-            super::apple::login(&mut peer, || panic!("credentials must not be requested"))
-                .unwrap_err()
-                .kind(),
+            super::apple::login(
+                &mut peer,
+                || panic!("credentials must not be requested"),
+                |_| panic!("selector must not be called")
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidData,
         );
         assert_eq!(peer.output, [] as [u8; 0]);
@@ -855,40 +1091,6 @@ fn standard_console_rejects_the_apple_banner() {
         matches!(Client::open(&mut stream), Err(error) if error.kind() == io::ErrorKind::InvalidData)
     );
     assert_eq!(stream.output, [] as [u8; 0]);
-}
-
-/// The account probe checks the carrier before it asks for credentials or writes a greeting.
-#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
-#[test]
-fn mac_login_rejects_wrong_carrier_before_credential_fetch() {
-    use std::fs::{self, DirBuilder};
-    use std::os::unix::{fs::DirBuilderExt as _, net::UnixListener};
-
-    let directory = std::env::temp_dir()
-        .canonicalize()
-        .unwrap()
-        .join(format!("vnc-carrier-{}", std::process::id()));
-    DirBuilder::new().mode(0o700).create(&directory).unwrap();
-    let path = directory.join("console");
-    let listener = UnixListener::bind(&path).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let mut fetches = 0;
-    let result = Client::probe_mac_login(
-        &path,
-        nix::unistd::geteuid().as_raw(),
-        std::process::id() + 1,
-        || {
-            fetches += 1;
-            Err(io::Error::other("fixture supplied no credentials"))
-        },
-    );
-    let (mut peer, _) = listener.accept().unwrap();
-    let mut bytes = Vec::new();
-    peer.read_to_end(&mut bytes).unwrap();
-    fs::remove_dir_all(directory).unwrap();
-    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-    assert_eq!(fetches, 0);
-    assert_eq!(bytes, [] as [u8; 0]);
 }
 
 /// Uses Latin-1 for base clipboard messages and keeps contents out of debug output.

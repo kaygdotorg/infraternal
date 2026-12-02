@@ -114,6 +114,25 @@ impl Output {
             .any(|entry| matches!(entry.effect, Effect::Request))
     }
 
+    /// True while a holder-generated key or button release is still queued.
+    pub(super) fn has_releases(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            !entry.viewer && matches!(entry.effect, Effect::Key(..) | Effect::Pointer(..))
+        })
+    }
+
+    /// Drops old coordinate packets and queues any delivered button release on the new size.
+    pub(super) fn fence_pointer(&mut self, size: (u16, u16)) -> io::Result<()> {
+        let pointer = |entry: &Entry| matches!(entry.effect, Effect::Pointer(..));
+        if self.offset != 0 && self.entries.front().is_some_and(pointer) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.entries.retain(|entry| !pointer(entry));
+        self.rebuild_projection();
+        self.release_pointer(size);
+        Ok(())
+    }
+
     /// Refuses extra distinct holds so all releases fit in reserved slots.
     pub(super) fn allows_key(&self, key: u32) -> bool {
         self.projected.keys.len() < MAX_HELD_KEYS || self.projected.keys.contains(&key)
@@ -158,31 +177,36 @@ impl Output {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         self.entries.retain(|entry| !entry.viewer);
+        self.rebuild_projection();
+        // An earlier resize may have reserved a button release while keys remain held.
+        for index in (0..self.projected.keys.len()).rev() {
+            let key = self.projected.keys[index];
+            self.short(&key_packet(key, false), false, Effect::Key(key, false));
+        }
+        self.release_pointer(size);
+        Ok(())
+    }
+
+    /// Recomputes the byte count and held input after pruning queued actions.
+    fn rebuild_projection(&mut self) {
         self.bytes = self
             .entries
             .iter()
             .map(|entry| entry.body.bytes().len())
             .sum();
-        self.projected = Input::default();
-        // Earlier releases are ordered before any new viewer action. If any remain,
-        // the new viewer cannot have delivered input of its own yet.
-        if self
-            .entries
-            .iter()
-            .any(|entry| matches!(entry.effect, Effect::Key(..) | Effect::Pointer(..)))
-        {
-            return Ok(());
+        self.projected = self.delivered.clone();
+        for entry in &self.entries {
+            self.projected.apply(entry.effect);
         }
-        for index in (0..self.delivered.keys.len()).rev() {
-            let key = self.delivered.keys[index];
-            self.short(&key_packet(key, false), false, Effect::Key(key, false));
-        }
-        if let Some((x, y)) = self.delivered.pointer {
+    }
+
+    /// Clamps a release before writing it into the current framebuffer's coordinate space.
+    fn release_pointer(&mut self, size: (u16, u16)) {
+        if let Some((x, y)) = self.projected.pointer {
             let (width, height) = size;
             let (x, y) = (x.min(width - 1), y.min(height - 1));
             self.short(&pointer_packet(x, y, 0), false, Effect::Pointer(x, y, 0));
         }
-        Ok(())
     }
 
     /// Writes only at known packet boundaries and records completed input effects.

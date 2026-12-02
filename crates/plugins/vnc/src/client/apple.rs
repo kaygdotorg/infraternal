@@ -12,6 +12,11 @@ use openssl::symm::{Cipher, Crypter, Mode};
 use std::io::{self, Read, Write};
 use zeroize::{Zeroize, Zeroizing};
 
+/// The optional exchange that asks which desktop to open.
+#[path = "apple_session.rs"]
+mod session;
+pub use session::{MacSessionChoice, MacSessionOffer};
+
 /// Built-in Mac protocol version that reaches `ServerInit` when echoed exactly.
 const APPLE_BANNER: &[u8; 12] = b"RFB 003.889\n";
 /// Account login that uses the legacy Apple credential exchange.
@@ -19,12 +24,12 @@ const APPLE_ACCOUNT_LOGIN: u8 = 30;
 /// Two NUL-terminated account fields with random padding.
 const FIELD_BYTES: usize = 64;
 
-/// Redacted proof that account login reached the framebuffer description.
+/// Redacted proof of login and any required session grant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacLogin {
-    /// Width announced by the service before any display selection.
+    /// Width announced before session selection. Zero means geometry is pending.
     pub width: u16,
-    /// Height announced by the service before any display selection.
+    /// Height announced before session selection. Zero means geometry is pending.
     pub height: u16,
 }
 
@@ -32,6 +37,7 @@ pub struct MacLogin {
 pub(super) fn login(
     stream: &mut (impl Read + Write),
     credentials: impl FnOnce() -> io::Result<(Zeroizing<String>, Zeroizing<String>)>,
+    choose: impl FnOnce(MacSessionOffer) -> Option<MacSessionChoice>,
 ) -> io::Result<MacLogin> {
     let version = read::<12>(stream)?;
     if &version != APPLE_BANNER && &version != VERSION_3_8 {
@@ -61,7 +67,7 @@ pub(super) fn login(
         ));
     }
 
-    // A shared connection to the physical console, without changing displays.
+    // Request shared mode and let the Mac offer a session choice.
     stream.write_all(&[0xc1])?;
     stream.flush()?;
     let header = read::<24>(stream)?;
@@ -71,9 +77,17 @@ pub(super) fn login(
             .map_err(|_| invalid("Invalid Mac pixel format"))?,
     )
     .map_err(|_| invalid("Unsupported Mac pixel format"))?;
-    discard_name(stream, &header[20..24])?;
     let (width, height) = (word(&header[..2]), word(&header[2..4]));
-    if width == 0 || height == 0 {
+    if (width == 0) != (height == 0) {
+        return Err(invalid("The Mac announced invalid picture dimensions"));
+    }
+    let selected = if &version == APPLE_BANNER {
+        session::select_after_init(stream, &header[20..24], choose)?
+    } else {
+        discard_name(stream, &header[20..24])?;
+        false
+    };
+    if width == 0 && !selected {
         return Err(invalid("The Mac announced an empty picture"));
     }
     Ok(MacLogin { width, height })

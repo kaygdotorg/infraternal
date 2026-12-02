@@ -34,7 +34,24 @@ mod output;
 #[path = "client/apple.rs"]
 mod apple;
 #[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
-pub use apple::MacLogin;
+pub use apple::{MacLogin, MacSessionChoice, MacSessionOffer};
+
+/// Pinned transport for the opt-in remote Mac account probe.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+#[path = "client/mac_carrier.rs"]
+mod mac_carrier;
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+pub use mac_carrier::{MacHostPin, MacSshTarget, probe_mac_login};
+
+/// Credential rebinding for an interrupted Mac connection.
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+#[path = "client/mac_redial.rs"]
+mod mac_redial;
+#[cfg(all(feature = "apple-login", any(target_os = "linux", target_os = "macos")))]
+pub use mac_redial::{
+    MacRedialAttempt, MacRedialAuthority, MacRedialFence, MacRedialLease, MacRedialResult,
+    MacSavedCredential, MacSessionBinding, MacUnlockApproval, probe_mac_redial,
+};
 
 /// Admission for the named local console process.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -93,6 +110,8 @@ pub struct Access {
 pub struct Framebuffer {
     /// Width and height in target pixels.
     size: (u16, u16),
+    /// Connection-local tag carried by pointer actions for these coordinates.
+    geometry_revision: u64,
     /// Packed, opaque BGRA rows.
     pixels: Vec<u8>,
 }
@@ -107,6 +126,10 @@ impl Framebuffer {
         let len = count
             .checked_mul(4)
             .ok_or_else(|| invalid("RFB framebuffer bytes overflow"))?;
+        self.geometry_revision = self
+            .geometry_revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("RFB geometry revision expired"))?;
         if self.pixels.capacity() < len {
             self.pixels = Vec::new();
             self.pixels = vec![0; len];
@@ -116,6 +139,12 @@ impl Framebuffer {
         }
         self.size = (width, height);
         Ok(())
+    }
+
+    /// The connection-local geometry revision to use for pointer actions on this frame.
+    #[must_use]
+    pub fn geometry_revision(&self) -> u64 {
+        self.geometry_revision
     }
 
     /// Validates a raw rectangle before reserving or slicing its pixel payload.
@@ -182,6 +211,23 @@ impl std::fmt::Debug for Event {
 
 /// A connected RFB client with one retained picture and at most one update in flight.
 ///
+/// Whether an admitted target has supplied its current full picture.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PictureStage {
+    /// Initial negotiation may accept input while the first refresh is in flight.
+    #[cfg(any(
+        test,
+        feature = "test-support",
+        target_os = "linux",
+        target_os = "macos"
+    ))]
+    Starting,
+    /// Discard old coordinates until the refreshed picture arrives.
+    Resizing,
+    /// The latest picture is available and its coordinates are current.
+    Ready,
+}
+
 /// A byte stream alone cannot enter the unauthenticated local console protocol.
 ///
 /// ```compile_fail
@@ -206,8 +252,10 @@ pub struct Client<S> {
     access: Access,
     /// Absolute deadline for startup or a resize refresh.
     full_deadline: Option<Instant>,
-    /// True once a completed refresh can serve a snapshot.
-    ready: bool,
+    /// Absolute deadline for a holder-generated input release.
+    release_deadline: Option<Instant>,
+    /// Owns the snapshot and pointer fence state.
+    picture: PictureStage,
     /// True after a successful framebuffer request and before its reply.
     requested: bool,
     /// True after an I/O or protocol error, which can leave the stream mid-message.
@@ -250,7 +298,8 @@ impl<S: Read + Write> Client<S> {
             close_transport: |_| {},
             access: Access::default(),
             full_deadline: Some(deadline),
-            ready: false,
+            release_deadline: None,
+            picture: PictureStage::Starting,
             requested: false,
             failed: false,
         };
@@ -261,7 +310,7 @@ impl<S: Read + Write> Client<S> {
     /// Borrows the latest complete picture for a joining viewer.
     #[must_use]
     pub fn frame(&self) -> Option<&Framebuffer> {
-        (self.ready && !self.failed).then_some(&self.frame)
+        (self.picture == PictureStage::Ready && !self.failed).then_some(&self.frame)
     }
 
     /// Requests another update after the holder has processed the previous reply.
@@ -273,7 +322,7 @@ impl<S: Read + Write> Client<S> {
         if self.requested || self.output.has_request() {
             return Ok(());
         }
-        self.request(self.ready)
+        self.request(self.picture == PictureStage::Ready)
     }
 
     /// Polls one server message from a nonblocking transport.
@@ -289,18 +338,23 @@ impl<S: Read + Write> Client<S> {
         self.receive_at(Instant::now)
     }
 
-    /// The earliest deadline for a full refresh or a started reply.
+    /// The earliest deadline for a full refresh, a started reply or input release.
     #[must_use]
     pub fn receive_deadline(&self) -> Option<Instant> {
-        match (self.full_deadline, self.pending.deadline()) {
-            (Some(full), Some(message)) => Some(full.min(message)),
-            (full, message) => full.or(message),
-        }
+        [
+            self.full_deadline,
+            self.pending.deadline(),
+            self.release_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Polls with a monotonic clock supplied by the caller or test.
     fn receive_at(&mut self, now: impl Fn() -> Instant) -> io::Result<Event> {
         self.check_live()?;
+        self.check_release_deadline(now())?;
         if let Err(error) = self.pending.poll(
             &mut self.io,
             &mut self.frame,
@@ -319,7 +373,7 @@ impl<S: Read + Write> Client<S> {
         let mut pending = std::mem::take(&mut self.pending);
         let result = if pending.direct_frame() {
             self.requested = false;
-            self.ready = true;
+            self.picture = PictureStage::Ready;
             self.full_deadline = None;
             Ok(Event::Frame)
         } else {
@@ -356,6 +410,7 @@ impl<S: Read + Write> Client<S> {
             self.retire();
             return Err(error);
         }
+        self.arm_release_deadline(Instant::now());
         self.flush_pending()
     }
 
@@ -378,12 +433,28 @@ impl<S: Read + Write> Client<S> {
         self.flush_pending()
     }
 
-    /// Accepts the controller’s absolute position and button mask.
+    /// Accepts an absolute pointer event for the geometry published with its frame.
     ///
     /// # Errors
-    /// Refuses a viewer without control, invalid coordinates or a failed stream.
-    pub fn pointer(&mut self, x: u16, y: u16, buttons: u8) -> io::Result<()> {
+    /// Refuses a viewer without control, stale geometry, invalid coordinates or a failed stream.
+    /// While a resize refresh is in flight, returns would-block without queuing input.
+    pub fn pointer(
+        &mut self,
+        geometry_revision: u64,
+        x: u16,
+        y: u16,
+        buttons: u8,
+    ) -> io::Result<()> {
         require(self.access.control)?;
+        if self.picture == PictureStage::Resizing {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if geometry_revision != self.frame.geometry_revision() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RFB pointer uses an old framebuffer geometry",
+            ));
+        }
         if x >= self.frame.size.0 || y >= self.frame.size.1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -463,7 +534,11 @@ impl<S: Read + Write> Client<S> {
     /// the connection.
     pub fn flush_output(&mut self) -> io::Result<()> {
         self.check_live()?;
+        self.check_release_deadline(Instant::now())?;
         let result = self.output.flush(&mut self.io, &mut self.requested);
+        if self.release_deadline.is_some() && !self.output.has_releases() {
+            self.release_deadline = None;
+        }
         if result
             .as_ref()
             .is_err_and(|error| error.kind() != io::ErrorKind::WouldBlock)
@@ -473,6 +548,29 @@ impl<S: Read + Write> Client<S> {
         result
     }
 
+    /// Starts one release budget. Later revocation or resize never extends it.
+    fn arm_release_deadline(&mut self, now: Instant) {
+        if self.output.has_releases() {
+            self.release_deadline
+                .get_or_insert(now + packet::MESSAGE_TIMEOUT);
+        }
+    }
+
+    /// Retires a connection that could not deliver its holder-generated release.
+    fn check_release_deadline(&mut self, now: Instant) -> io::Result<()> {
+        if self
+            .release_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.retire();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "RFB input release expired",
+            ));
+        }
+        Ok(())
+    }
+
     /// Drops pending data and closes the transport before any further writes.
     fn retire(&mut self) {
         self.failed = true;
@@ -480,6 +578,7 @@ impl<S: Read + Write> Client<S> {
         self.output = Output::default();
         self.pending.reset();
         self.full_deadline = None;
+        self.release_deadline = None;
         (self.close_transport)(&self.io);
     }
 
@@ -541,7 +640,7 @@ impl<S: Read + Write> Client<S> {
         self.requested = false;
         let header = read::<3>(packet)?;
         let count = word(&header[1..3]);
-        if count == 0 && self.ready {
+        if count == 0 && self.picture == PictureStage::Ready {
             return Ok(Event::Unchanged);
         }
         for _ in 0..count {
@@ -566,9 +665,11 @@ impl<S: Read + Write> Client<S> {
                 }
                 DESKTOP_SIZE => {
                     self.frame.resize(width, height)?;
+                    self.output.fence_pointer(self.frame.size)?;
+                    self.arm_release_deadline(now);
+                    self.picture = PictureStage::Resizing;
                     self.full_deadline
                         .get_or_insert(now + packet::MESSAGE_TIMEOUT);
-                    self.ready = false;
                     self.request(false)?;
                     return Ok(Event::Resize);
                 }
@@ -577,7 +678,7 @@ impl<S: Read + Write> Client<S> {
         }
         // Alpha starts at zero and is set for each pixel the server supplies.
         // Check coverage only on the first picture and after size changes.
-        if !self.ready
+        if self.picture != PictureStage::Ready
             && self
                 .frame
                 .pixels
@@ -588,7 +689,7 @@ impl<S: Read + Write> Client<S> {
         {
             return Err(invalid("RFB full refresh did not cover the framebuffer"));
         }
-        self.ready = true;
+        self.picture = PictureStage::Ready;
         self.full_deadline = None;
         Ok(Event::Frame)
     }
