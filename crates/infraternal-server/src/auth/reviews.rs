@@ -40,6 +40,12 @@ pub(crate) enum ReviewRefusal {
 }
 
 impl Reviews {
+    /// Check that a spent receipt leaves no pending state.
+    #[cfg(all(test, feature = "remote"))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+
     /// Issue a short-lived receipt for this actor, action and target.
     pub(crate) fn issue(
         &mut self,

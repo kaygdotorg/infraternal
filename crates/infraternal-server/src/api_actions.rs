@@ -1343,7 +1343,7 @@ mod tests {
                 "a refused presentation spends the token"
             );
         }
-        assert!(reviews.open.is_empty());
+        assert!(reviews.is_empty());
     }
 
     #[test]

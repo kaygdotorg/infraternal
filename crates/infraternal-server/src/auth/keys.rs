@@ -143,7 +143,7 @@ async fn lookup_target(
     .fetch_optional(&mut **tx)
     .await?;
     Ok(row.map(|row| {
-        let dead = row.get("dead");
+        let dead: bool = row.get("dead");
         KeyTarget {
             id: row.get("token_hash"),
             device: row.get("device"),
@@ -413,7 +413,10 @@ impl Auth {
 }
 
 /// Delete only key Activity records beyond D430's limit. Other Activity has its own policy.
-pub(crate) async fn prune_key_activity(tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<()> {
+pub(crate) async fn prune_key_activity(
+    tx: &mut Transaction<'_, Sqlite>,
+    now: i64,
+) -> std::result::Result<(), sqlx::Error> {
     sqlx::query(
         "DELETE FROM mesh_audit WHERE action IN ('keys.list','keys.revoke') AND occurred_at<?",
     )

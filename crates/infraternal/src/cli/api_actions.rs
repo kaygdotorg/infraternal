@@ -221,7 +221,9 @@ fn command_input(
 ) -> Result<Value, ActionFailure> {
     match action.id {
         "server.status" | "sessions.list" | "people.list" => Ok(json!({})),
-        "keys.list" => Ok(json!({"after": matches.get_one::<i64>("after")})),
+        "keys.list" => Ok(matches
+            .get_one::<i64>("after")
+            .map_or_else(|| json!({}), |after| json!({"after": after}))),
         "keys.revoke" => {
             let id = matches
                 .get_one::<String>("id")
