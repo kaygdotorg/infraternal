@@ -16,6 +16,11 @@ const MAX_PENDING: usize = 1024;
 /// Includes the base64 coordinator snapshot and all pending edits.
 const MAX_CACHE_BYTES: usize = 3 * MAX_WORKSPACE_BYTES;
 
+/// Keeps the recovery archive small enough to write alongside the active journal.
+const MAX_HISTORY_BYTES: usize = MAX_CACHE_BYTES;
+/// An active journal, recent confirmed edits, and their outer JSON fields.
+const MAX_ENCRYPTED_JOURNAL_BYTES: usize = MAX_CACHE_BYTES + MAX_HISTORY_BYTES + 256;
+
 /// Persistent random identity, serialized as decimal digits in the journal.
 type WriterId = u128;
 
@@ -57,17 +62,106 @@ struct Journal<H, P> {
     blocked: bool,
 }
 
+/// The sealed local record includes the active writer and its recent confirmed edits.
+#[derive(Serialize, Deserialize)]
+struct Local<J, H> {
+    /// The live writer and its unconfirmed edits.
+    active: J,
+    /// Recent confirmed edits for a coordinator restore.
+    history: H,
+}
+
+/// A batch of edits this device observed committing at one revision.
+#[derive(Serialize, Deserialize)]
+struct Confirmed<P> {
+    /// Revision that confirmed this batch.
+    revision: u64,
+    /// Edits in their original order.
+    edits: P,
+    /// Serialized size, rebuilt when opening a journal.
+    #[serde(skip)]
+    bytes: usize,
+}
+
+/// Bounded local history. A saved snapshot still contains the full local view
+/// if older confirmed edits must leave the individual recovery list.
+#[derive(Serialize, Deserialize)]
+struct History<I> {
+    /// Recent confirmed batches in commit order.
+    batches: VecDeque<Confirmed<Vec<I>>>,
+    /// Latest omitted commit revision, so the adapter can flag partial recovery.
+    omitted_through: u64,
+    /// Total encoded bytes, excluding the small history wrapper.
+    #[serde(skip)]
+    bytes: usize,
+}
+
+impl<I: Serialize> History<I> {
+    /// Start with no confirmed history.
+    fn empty() -> Self {
+        Self {
+            batches: VecDeque::new(),
+            omitted_through: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Rebuild size accounting and reject inconsistent sealed history on restore.
+    fn validate(&mut self, revision: u64) -> Result<(), Error> {
+        let mut previous = self.omitted_through;
+        self.bytes = 0;
+        if previous > revision || self.batches.len() > MAX_PENDING {
+            return Err(Error::Invalid);
+        }
+        for batch in &mut self.batches {
+            if batch.revision <= previous
+                || batch.revision > revision
+                || batch.edits.is_empty()
+                || batch.edits.len() > MAX_PENDING
+            {
+                return Err(Error::Invalid);
+            }
+            previous = batch.revision;
+            batch.bytes = measure_size(batch)? + 1;
+            self.bytes += batch.bytes;
+            if self.bytes > MAX_HISTORY_BYTES {
+                return Err(Error::TooLarge);
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the newest confirmed batches. Old contents remain in the saved view.
+    fn record(&mut self, revision: u64, edits: Vec<I>, bytes: usize) {
+        self.batches.push_back(Confirmed {
+            revision,
+            edits,
+            bytes,
+        });
+        self.bytes += bytes;
+        while self.bytes > MAX_HISTORY_BYTES || self.batches.len() > MAX_PENDING {
+            let Some(oldest) = self.batches.pop_front() else {
+                break;
+            };
+            self.bytes -= oldest.bytes;
+            self.omitted_through = oldest.revision;
+        }
+    }
+}
+
 /// A borrowed journal excluding a confirmed prefix of pending edits.
 struct Pending<'a, I> {
     /// Pending edit queue.
     edits: &'a VecDeque<I>,
-    /// Number of confirmed edits to omit.
+    /// Number of edits to skip at the front.
     consumed: usize,
+    /// Maximum edits to serialize from that point.
+    limit: usize,
 }
 
 impl<I: Serialize> Serialize for Pending<'_, I> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.edits.iter().skip(self.consumed))
+        serializer.collect_seq(self.edits.iter().skip(self.consumed).take(self.limit))
     }
 }
 
@@ -94,6 +188,8 @@ impl Write for JournalSize {
 pub struct Sync<I> {
     /// The current writer's durable state.
     state: Journal<Option<Envelope>, VecDeque<I>>,
+    /// This device's recently confirmed edits.
+    history: History<I>,
     /// Last authenticated identity. Retain it independently of the journal.
     checkpoint: Option<Checkpoint>,
 }
@@ -107,7 +203,7 @@ pub enum RestoreView {
     Local,
 }
 
-/// Provisional initial view after restore. The client can switch this preference here.
+/// Open the coordinator view after a restore, as decided in D432.
 pub const DEFAULT_RESTORE_VIEW: RestoreView = RestoreView::Coordinator;
 
 /// New sync state plus the old journal, which the caller saves before using it.
@@ -122,7 +218,7 @@ pub struct Recovery<I, T> {
     pub initial_view: T,
 }
 
-impl<I> Default for Sync<I> {
+impl<I: Serialize> Default for Sync<I> {
     /// Create a new writer only when there is no existing journal for it.
     fn default() -> Self {
         Self {
@@ -134,6 +230,7 @@ impl<I> Default for Sync<I> {
                 attempt: None,
                 blocked: false,
             },
+            history: History::empty(),
             checkpoint: None,
         }
     }
@@ -149,10 +246,14 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         sealed: &str,
         minimum: Option<Checkpoint>,
     ) -> Result<Self, Error> {
-        let bytes = decode(sealed, MAX_CACHE_BYTES)?;
+        let bytes = decode(sealed, MAX_ENCRYPTED_JOURNAL_BYTES)?;
         let plaintext = key.decrypt(&key.aad(b"journal", 0, None), &bytes)?;
-        let state: Journal<Option<Envelope>, VecDeque<I>> =
+        let Local {
+            active: state,
+            mut history,
+        }: Local<Journal<Option<Envelope>, VecDeque<I>>, History<I>> =
             serde_json::from_slice(&plaintext).map_err(|_| Error::Invalid)?;
+        check_size(&state)?;
         let checkpoint = state
             .head
             .as_ref()
@@ -168,7 +269,12 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
         {
             return Err(Error::Invalid);
         }
-        Ok(Self { state, checkpoint })
+        history.validate(checkpoint.map_or(0, |head| head.revision))?;
+        Ok(Self {
+            state,
+            history,
+            checkpoint,
+        })
     }
 
     /// Seal the current journal. The caller writes it atomically before sending
@@ -177,9 +283,18 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
     /// # Errors
     /// Refuses a journal above its byte limit or a serialization/sealing failure.
     pub fn journal(&self, key: &WorkspaceKey<'_>) -> Result<String, Error> {
-        let plaintext =
-            Zeroizing::new(serde_json::to_vec(&self.state).map_err(|_| Error::Invalid)?);
-        key.encrypt(&key.aad(b"journal", 0, None), &plaintext, MAX_CACHE_BYTES)
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(&Local {
+                active: &self.state,
+                history: &self.history,
+            })
+            .map_err(|_| Error::Invalid)?,
+        );
+        key.encrypt(
+            &key.aad(b"journal", 0, None),
+            &plaintext,
+            MAX_ENCRYPTED_JOURNAL_BYTES,
+        )
     }
 
     /// Last authenticated coordinator head, for separate checkpoint storage.
@@ -191,6 +306,25 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
     /// Iterate over durable, unconfirmed edits for explicit recovery review.
     pub fn pending_edits(&self) -> impl ExactSizeIterator<Item = &I> {
         self.state.pending.iter()
+    }
+
+    /// Offer this device's confirmed edits after the restored revision, then
+    /// its unconfirmed edits. Preview conflicts before applying the selection.
+    pub fn recovery_edits(&self, restored: Option<Checkpoint>) -> impl Iterator<Item = &I> {
+        let revision = restored.map_or(0, |head| head.revision);
+        self.history
+            .batches
+            .iter()
+            .filter(move |batch| batch.revision > revision)
+            .flat_map(|batch| batch.edits.iter())
+            .chain(self.pending_edits())
+    }
+
+    /// Whether every recent edit after the restore point is still individually
+    /// selectable. The full archived view remains available in either case.
+    #[must_use]
+    pub fn recovery_edits_complete(&self, restored: Option<Checkpoint>) -> bool {
+        self.history.omitted_through <= restored.map_or(0, |head| head.revision)
     }
 
     /// Append one edit only if the resulting journal can be persisted.
@@ -281,11 +415,25 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
             pending: Pending {
                 edits: &self.state.pending,
                 consumed,
+                limit: usize::MAX,
             },
             attempt,
             blocked: false,
         })?;
-        self.state.pending.drain(..consumed);
+        if let Some(receipt) = receipt.filter(|_| consumed != 0) {
+            let batch = Confirmed {
+                revision: receipt.revision,
+                edits: Pending {
+                    edits: &self.state.pending,
+                    consumed: 0,
+                    limit: consumed,
+                },
+                bytes: 0,
+            };
+            let bytes = measure_size(&batch)? + 1;
+            let edits = self.state.pending.drain(..consumed).collect();
+            self.history.record(receipt.revision, edits, bytes);
+        }
         self.state.first = first;
         self.state.writer = writer;
         self.state.attempt = attempt;
@@ -395,6 +543,11 @@ impl<I: Serialize + DeserializeOwned> Sync<I> {
 
 /// Confirm that the exact journal representation fits before mutating durable state.
 fn check_size(state: &impl Serialize) -> Result<(), Error> {
+    measure_size(state).map(|_| ())
+}
+
+/// Measure the serialized size without retaining another copy of the record.
+fn measure_size(state: &impl Serialize) -> Result<usize, Error> {
     let mut size = JournalSize::default();
     serde_json::to_writer(&mut size, state).map_err(|_| {
         if size.0 > MAX_CACHE_BYTES {
@@ -402,7 +555,8 @@ fn check_size(state: &impl Serialize) -> Result<(), Error> {
         } else {
             Error::Invalid
         }
-    })
+    })?;
+    Ok(size.0)
 }
 
 /// Retire the least recently written receipt. Its revision remains a durable
@@ -636,7 +790,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(archived.offline(&key, append).unwrap(), [1, 2, 3]);
+        let checkpoint = recovery.current.checkpoint();
         assert_eq!(archived.pending_edits().copied().collect::<Vec<_>>(), [3]);
+        assert!(archived.recovery_edits_complete(checkpoint));
+        assert_eq!(
+            archived
+                .recovery_edits(checkpoint)
+                .copied()
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
 
         recovery.current.queue(4).unwrap();
         let next = recovery.current.prepare(&key, append).unwrap().unwrap();

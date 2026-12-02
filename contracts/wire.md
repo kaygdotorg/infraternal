@@ -1047,6 +1047,10 @@ revision prevents a delayed sender from replaying an edit whose receipt may
 have expired. A client that detects a retired receipt ambiguity, a missing
 known head, rollback or a conflicting known checkpoint pauses saves. Explicit
 recovery archives the previous encrypted journal and starts a new writer at
-the authenticated coordinator head. The provisional first view is the
-coordinator view. Opening the archived local view or recovering its edits is
-an explicit choice. Do not silently merge the archive or retry its old parent.
+the authenticated coordinator head. D432 opens the restored coordinator
+view and offers this device's newer edits for recovery. The encrypted
+local history includes recently confirmed edits after the restored revision
+and edits still pending. The client exposes whether it holds all such
+confirmed edits for individual selection. It keeps the full archived view
+for recovery if older edits exceeded the local history bound. Do not
+silently merge the archive or retry its old parent.
