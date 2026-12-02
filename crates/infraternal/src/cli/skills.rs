@@ -52,7 +52,7 @@ pub fn render_action(action: &ActionDefinition) -> Result<String, serde_json::Er
     }
 
     output.push_str("\n\n## Inputs\n");
-    render_inputs(&mut output, &action.input_schema, &action.cli_hidden_inputs);
+    render_inputs(&mut output, action);
 
     output.push_str("\n\n## Outputs and JSON shape\n\n```json\n");
     output.push_str(&serde_json::to_string_pretty(&action.output_schema)?);
@@ -154,11 +154,13 @@ fn file_stem(command: &[String]) -> String {
         .to_owned()
 }
 
-fn render_inputs(output: &mut String, schema: &JsonSchema, hidden: &[String]) {
+/// Print operands and flags with the spelling used by the generated CLI.
+fn render_inputs(output: &mut String, action: &ActionDefinition) {
+    let schema = &action.input_schema;
     let mut visible = schema
         .properties
         .iter()
-        .filter(|(name, _)| !hidden.iter().any(|hidden| hidden == *name))
+        .filter(|(name, _)| !action.cli_hidden_inputs.contains(name))
         .peekable();
     if visible.peek().is_none() {
         output.push_str("\nNo inputs.\n");
@@ -166,16 +168,16 @@ fn render_inputs(output: &mut String, schema: &JsonSchema, hidden: &[String]) {
     }
     for (name, property) in visible {
         let required = schema.required.iter().any(|field| field == name);
-        let position = if name == "command" && property.schema_type == JsonSchemaType::Array {
-            "positional"
+        let (spelling, position) = if action.cli_positionals.contains(name) {
+            (name.clone(), "positional")
         } else {
-            "option"
+            (format!("--{}", name.replace('_', "-")), "option")
         };
         let description = property.description.as_deref().unwrap_or("No description.");
         let value_type = schema_type(property);
         let _ = write!(
             output,
-            "\n- `{name}` ({position}, {value_type}, {}): {description}",
+            "\n- `{spelling}` ({position}, {value_type}, {}): {description}",
             if required { "required" } else { "optional" }
         );
     }
@@ -230,6 +232,21 @@ mod tests {
     use super::render_action;
     use super::{commands, write_all};
     use crate::cli::actions::registry;
+
+    /// Session operands must match the CLI and must not appear as flags.
+    #[test]
+    #[cfg(all(feature = "plugin-agent", target_os = "linux"))]
+    fn session_skill_uses_registered_operands_and_flags() {
+        let registry = registry().expect("registered action metadata");
+        let new = registry.find(&["sessions", "new"]).expect("new action");
+        let skill = super::render_action(new.action).expect("render new session skill");
+        assert!(skill.contains("`machine` (positional, string, required)"));
+        assert!(skill.contains("`--name` (option, string, required)"));
+        let send = registry.find(&["sessions", "send"]).expect("send action");
+        let skill = super::render_action(send.action).expect("render send session skill");
+        assert!(skill.contains("`target` (positional, string, required)"));
+        assert!(skill.contains("`text` (positional, string, required)"));
+    }
 
     #[test]
     #[cfg(feature = "plugin-server")]

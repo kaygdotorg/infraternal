@@ -842,6 +842,7 @@ fn skill_action() -> ActionDefinition {
         ),
     )
     .with_cli_handler(CliHandler::Skill)
+    .with_cli_positionals(["command"])
     .with_example("skill status", "Print the generated skill for status.")
 }
 
