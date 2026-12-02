@@ -386,7 +386,9 @@ async fn approve_people_command(
 
 /// Show a link, short code and terminal QR using the saved server origin.
 fn print_action_approval(server: &Url, fragment: &str, reply: &Value) -> Option<()> {
-    let request = reply["request"].as_str()?;
+    let request = reply["request_id"]
+        .as_str()
+        .or_else(|| reply["request"].as_str())?;
     if !infraternal_sign_in::server_capability_has_shape(request, 43) {
         return None;
     }
@@ -774,6 +776,7 @@ fn bootstrap_event_failure(event: Value) -> ActionFailure {
             Exit::NotAllowed,
             "The saved server key is no longer authorized. Sign in again with hosts:write.",
         ),
+        "approval needed" => (Exit::NotAllowed, "Root host setup needs passkey approval."),
         _ => (Exit::Failed, "The server refused the host setup request."),
     };
     let details = event["error"]

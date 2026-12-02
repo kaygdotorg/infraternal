@@ -7,7 +7,7 @@ use crate::descriptor::{
 use crate::update::{Admission, Outcome, Updater};
 use infraternal_plugin_api::{
     ActionDef, Operation, SocketHost,
-    authority::{self, ActionCall, ServerAdmin},
+    authority::{self, ActionCall, ActionError, ServerAdmin},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -225,12 +225,36 @@ impl ReleaseService {
         input: &[u8],
         host: Option<&dyn SocketHost>,
     ) -> Result<Value, &'static str> {
+        self.call_event(action, input, host)
+            .await
+            .map_err(ActionError::message)
+    }
+
+    /// Call the same route while retaining a challenge for the wire adapter.
+    pub(crate) async fn call_event(
+        &self,
+        action: &str,
+        input: &[u8],
+        host: Option<&dyn SocketHost>,
+    ) -> Result<Value, ActionError> {
         if input.len() > 1024 || input.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-            return Err("invalid input");
+            return Err(ActionError::Handler("invalid input"));
         }
         if let Some(definition) = UPDATE_ACTIONS.iter().find(|update| update.id == action) {
             return self.update(*definition, input, host).await;
         }
+        self.call_legacy(action, input, host)
+            .await
+            .map_err(ActionError::from)
+    }
+
+    /// Release checks and channel preferences use the legacy handler.
+    async fn call_legacy(
+        &self,
+        action: &str,
+        input: &[u8],
+        host: Option<&dyn SocketHost>,
+    ) -> Result<Value, &'static str> {
         if action == LATEST.id {
             return self.latest_for(input, host).await;
         }
@@ -373,7 +397,7 @@ impl ReleaseService {
         definition: ActionDef,
         input: &[u8],
         host: Option<&dyn SocketHost>,
-    ) -> Result<Value, &'static str> {
+    ) -> Result<Value, ActionError> {
         // No caller, nobody to admit. The local operator is a host like every other caller.
         let host = host.ok_or("not permitted")?;
         let target = self.named_target(definition.id, input).await;
@@ -384,7 +408,11 @@ impl ReleaseService {
                 target,
                 grant: &ServerAdmin,
             },
-            |admission| self.run_update(definition.id, input, admission),
+            |admission| async move {
+                self.run_update(definition.id, input, admission)
+                    .await
+                    .map_err(ActionError::from)
+            },
         )
         .await
     }

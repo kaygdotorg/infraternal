@@ -1,7 +1,10 @@
 //! Additive owner-authenticated bootstrap WebSocket; #78 runtime injects the trusted backend [63][138][139].
 
 #[cfg(feature = "remote")]
-use crate::api_actions::{ActionGuard, AuthorizedKey};
+use crate::{
+    action_authority::{Caller, Gate},
+    api_actions::{ActionGuard, AuthorizedKey},
+};
 use crate::{
     auth::Auth,
     ssh_key::{SshKeySource, UnavailableSshKey},
@@ -16,6 +19,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+#[cfg(feature = "remote")]
+use infraternal_plugin_api::authority::{
+    ActionCall, Challenge, ChallengeDelivery, ChallengeEvent, Grant, Refusal, SURFACE_HEADER,
+    Surface,
+};
+#[cfg(feature = "remote")]
+use infraternal_plugin_ssh::model::{InstallMode, TargetAddress};
 use infraternal_plugin_ssh::{
     auth_once::{OneUseAuth, TargetAuth},
     bootstrap::{Batch, Bootstrap},
@@ -53,7 +63,7 @@ struct ApiKeyCaller {
     /// Observed address from the trusted runtime, absent in standalone fixtures.
     address: Option<std::net::IpAddr>,
     /// The label claimed by the calling adapter.
-    surface: infraternal_plugin_api::authority::Surface,
+    surface: Surface,
 }
 
 /// Mount an additive router with a trusted runtime backend; unavailable enrollment fails before mutation.
@@ -236,9 +246,9 @@ async fn upgrade(
             Some(ApiKeyCaller {
                 identity,
                 address: source.map(|axum::Extension(source)| source.0),
-                surface: infraternal_plugin_api::authority::Surface::reported(
+                surface: Surface::reported(
                     headers
-                        .get(infraternal_plugin_api::authority::SURFACE_HEADER)
+                        .get(SURFACE_HEADER)
                         .and_then(|value| value.to_str().ok()),
                 ),
             }),
@@ -429,6 +439,78 @@ async fn authorized_api_key(api: &Api, identity: &AuthorizedKey, owner: &str) ->
             .await
 }
 
+/// Only the current owner may approve scoped root provisioning.
+#[cfg(feature = "remote")]
+struct RootInstallOwner;
+
+#[cfg(feature = "remote")]
+impl Grant for RootInstallOwner {
+    fn held<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'static, sqlx::Sqlite>,
+        person: &'a str,
+    ) -> infraternal_plugin_api::Operation<'a, Result<bool, Refusal>> {
+        Box::pin(async move {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1 AND removed_at IS NULL)",
+            )
+            .bind(person)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| Refusal::Unavailable)
+        })
+    }
+}
+
+/// A validated scoped root intent uses the governed route before any runner work.
+/// J1615 attaches delivery to this event and later claims the same approved request.
+#[cfg(feature = "remote")]
+async fn scoped_root_challenge(
+    api: &Api,
+    caller: &ApiKeyCaller,
+    targets: &[Target],
+    carries_secret: bool,
+) -> Result<ChallengeEvent<'static>, &'static str> {
+    let [target] = targets else {
+        return Err("Choose one host for root setup.");
+    };
+    if carries_secret
+        || target.credential.is_some()
+        || !matches!(&target.address, TargetAddress::Manual(_))
+    {
+        return Err("Root setup with an access key needs one SSH address and no sign-in details.");
+    }
+    target
+        .validate()
+        .map_err(|_| "invalid host setup request")?;
+    let action = infraternal_plugin_ssh::manifest::START
+        .with_api_access(infraternal_plugin_ssh::manifest::START.api_scope, true);
+    let gate = Gate {
+        pool: api.auth.pool().clone(),
+        surface: caller.surface,
+        caller: Caller::Key {
+            auth: api.auth.clone(),
+            person: caller.identity.person_id.clone(),
+            key_hash: caller.identity.key_id.clone(),
+        },
+        refusal: Arc::default(),
+    };
+    let result = gate
+        .admit(&ActionCall {
+            action,
+            target: Some(target.id.clone()),
+            grant: &RootInstallOwner,
+        })
+        .await;
+    match result {
+        Err(Refusal::Challenge(challenge @ Challenge::APPROVE_ACTION)) => {
+            Ok(ChallengeEvent::new(action.id, challenge))
+        }
+        Err(refusal) => Err(refusal.message()),
+        Ok(_) => Err(Refusal::Unavailable.message()),
+    }
+}
+
 /// Keep the shared socket writer available in default builds without key support.
 async fn socket_authorized(
     api: &Api,
@@ -593,7 +675,8 @@ async fn run(
                 // JSON is retained by batch state, helper tasks or replay history.
                 drop(text);
                 #[cfg(feature = "remote")]
-                let mut api_key_audit = if let Some(identity) = key_identity {
+                let mut api_key_audit = if let Some(caller) = &api_key {
+                    let identity = &caller.identity;
                     let action = &infraternal_plugin_ssh::manifest::START;
                     // One row per add-host target, each naming the target only by a valid
                     // host identifier. The batch admits at most 100 targets, the 32 KiB
@@ -634,20 +717,32 @@ async fn run(
                     {
                         // One tap names one root target. No SSH connection or
                         // credential lookup happens before this check admits it.
-                        let caller = api_key.as_ref().ok_or(SocketFailure::AuthorityUnavailable)?;
-                        let valid = targets.len() == 1 && credential.is_none() && auth_once.is_empty();
-                        let mut decision = if valid {
-                            api.auth.admit_scoped_root_install(identity, &targets[0], caller.address, caller.surface, authorized_at).await
-                        } else {
-                            Err(crate::auth::Error::Invalid)
+                        let challenge = match scoped_root_challenge(
+                            &api, caller, targets, credential.is_some() || !auth_once.is_empty(),
+                        ).await {
+                            Ok(challenge) => challenge,
+                            Err(error) => {
+                                let reply = serde_json::json!({"error":error});
+                                send_live(socket, &api, &owner, token, &mut revocation, Some(reply.to_string()), key_identity).await?;
+                                continue 'connection;
+                            }
                         };
+                        let mut decision = api.auth.admit_scoped_root_install(
+                            identity, &targets[0], caller.address, caller.surface, authorized_at,
+                        ).await;
                         if let Ok(crate::auth::RootDecision::Needed(delivery)) = &decision {
                             let mut approval = api.auth.action_approval_events(&delivery.request_id);
                             let expires = delivery.expires;
                             let remain = expires.saturating_sub(authorized_at);
                             let deadline = tokio::time::sleep(Duration::from_secs(remain.clamp(0, 600).unsigned_abs()));
                             tokio::pin!(deadline);
-                            send_live(socket, &api, &owner, token, &mut revocation, Some(delivery.legacy_event().to_string()), key_identity).await?;
+                            let event = challenge.with_delivery(ChallengeDelivery {
+                                request_id: delivery.request_id.clone(),
+                                approval_url: delivery.approval_url.clone(),
+                                user_code: delivery.user_code.clone(),
+                                expires,
+                            });
+                            send_live(socket, &api, &owner, token, &mut revocation, serde_json::to_string(&event).ok(), key_identity).await?;
                             // Subscribe before rechecking to cover an approval
                             // sent between the response and the start of the wait.
                             loop {
@@ -689,7 +784,7 @@ async fn run(
                                 root_approval = Some(request);
                                 None
                             }
-                            Ok(crate::auth::RootDecision::Needed(delivery)) => Some(delivery.legacy_event()),
+                            Ok(crate::auth::RootDecision::Needed(_)) => return Err(SocketFailure::AuthorityUnavailable),
                             Err(crate::auth::Error::Conflict) => Some(serde_json::json!({"error":"This exact root install was already claimed."})),
                             Err(crate::auth::Error::Throttled) => Some(serde_json::json!({"error":"rate_limited"})),
                             Err(_) => Some(serde_json::json!({"error":"Root install approval is unavailable."})),

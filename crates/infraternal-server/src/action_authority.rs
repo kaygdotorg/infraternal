@@ -10,10 +10,10 @@
 //!    expired nor revoked, or a local uid that is root or the server's own account.
 //! 2. **Does the caller hold the grant on the target?** The action's [`Grant`], evaluated in the
 //!    same transaction. A key also needs the action's scope.
-//! 3. **Is the proof enough (D333)?** A browser change needs a passkey tap in the last 15
-//!    minutes. A key inside its scope needs no further tap and can never start a tap-each-time
-//!    action. The local operator needs neither a grant nor a tap (D400): that account can already
-//!    replace the server's binary and database.
+//! 3. **Is the proof enough (D333, D425)?** An ordinary browser change needs a recent passkey
+//!    tap. An in-scope key needs no further tap for an ordinary change. The local operator needs
+//!    neither a grant nor a tap for ordinary operations (D400). A tap-each-time action needs
+//!    its own bound approval regardless of surface.
 //!
 //! An admitted caller is asked again at the handler's commit points ([`Admission::check`] and
 //! [`Admission::recheck`]), so revocation, expiry and a closed window take effect during slow work.
@@ -32,7 +32,7 @@
 use crate::auth::Auth;
 use infraternal_plugin_api::{
     ADMIN_WINDOW_SECONDS, ActionDef, Operation,
-    authority::{ActionCall, Admission, Grant, Proof, Refusal, Surface},
+    authority::{ActionCall, Admission, Challenge, Grant, Proof, Refusal, Surface},
     fresh_session_tx,
     storage::begin_immediate,
 };
@@ -141,7 +141,7 @@ impl Gate {
     /// Admit one call, or record why not.
     ///
     /// A remote call whose attempt cannot be recorded does not run. The local operator's call
-    /// runs even then (D400): that account can already do everything on this machine, and this
+    /// runs ordinary actions even then (D400): that account can do recovery on this machine, and this
     /// socket is the way back when the database cannot be written, for example on a full disk.
     /// Its attempt and outcome are then only in the log.
     ///
@@ -149,7 +149,9 @@ impl Gate {
     /// The check's refusal, or [`Refusal::Unavailable`] when it could not be made or recorded.
     pub(crate) async fn admit(&self, call: &ActionCall<'_>) -> Result<Arc<dyn Admission>, Refusal> {
         match self.admit_recorded(call).await {
-            Err(Refusal::Unavailable) if self.is_local_operator() => {
+            Err(Refusal::Unavailable)
+                if self.is_local_operator() && call.action.proof() != Proof::EachTime =>
+            {
                 tracing::warn!(
                     action = call.action.id,
                     target = call.target.as_deref().unwrap_or_default(),
@@ -268,7 +270,10 @@ impl Gate {
                 if !caller_allowed(*uid, nix::unistd::geteuid().as_raw()) {
                     return Err(Refusal::NotPermitted);
                 }
-                // D400: no grant and no tap. The owner is who the change is recorded for.
+                if action.proof() == Proof::EachTime {
+                    return Err(Refusal::Challenge(Challenge::APPROVE_ACTION));
+                }
+                // D400: no grant and no tap for ordinary actions. Record the owner.
                 sqlx::query_scalar("SELECT id FROM users WHERE owner=1 ORDER BY id LIMIT 1")
                     .fetch_optional(&mut **tx)
                     .await
@@ -301,11 +306,11 @@ impl Gate {
                         .await
                         .map_err(unavailable)?;
                         if !fresh {
-                            return Err(Refusal::ProofRequired);
+                            return Err(Refusal::Challenge(Challenge::RENEW_ADMIN_WINDOW));
                         }
                     }
                     // Spent only by that action's own bound ceremony (D336), never here.
-                    Proof::EachTime => return Err(Refusal::ProofRequired),
+                    Proof::EachTime => return Err(Refusal::Challenge(Challenge::APPROVE_ACTION)),
                 }
                 Ok(Some(person.clone()))
             }
@@ -314,7 +319,11 @@ impl Gate {
                 person,
                 key_hash,
             } => {
-                let Some(scope) = action.api_scope.filter(|_| action.key_callable()) else {
+                let approval = action.proof() == Proof::EachTime;
+                let Some(scope) = action
+                    .api_scope
+                    .filter(|_| approval || action.key_callable())
+                else {
                     return Err(Refusal::NotPermitted);
                 };
                 let holder = auth
@@ -326,6 +335,9 @@ impl Gate {
                     || !grant.held(tx, person).await?
                 {
                     return Err(Refusal::NotPermitted);
+                }
+                if approval {
+                    return Err(Refusal::Challenge(Challenge::APPROVE_ACTION));
                 }
                 Ok(Some(person.clone()))
             }

@@ -104,8 +104,15 @@ impl Plugin for ReleasePlugin {
                                     }
                                 } else {
                                     host.authorized(Box::pin(async {
-                                        let value = service.call(action_id, input_json, Some(host.as_ref())).await;
-                                        reply(&replies, call_id, value).await
+                                        let value = service.call_event(action_id, input_json, Some(host.as_ref())).await;
+                                        if let Err(error) = &value
+                                            && let Some(challenge) = error.challenge_event(action_id)
+                                        {
+                                            let json = serde_json::to_vec(&challenge).map_err(|_| ())?;
+                                            send(&replies, 0, Frame::Result { call_id, ok: false, json: &json }).await
+                                        } else {
+                                            reply(&replies, call_id, value.map_err(infraternal_plugin_api::authority::ActionError::message)).await
+                                        }
                                     }))
                                     .await
                                 }

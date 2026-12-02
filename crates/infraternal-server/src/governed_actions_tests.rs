@@ -697,6 +697,11 @@ async fn a_browser_outside_the_admin_window_is_refused_every_update_write() {
     for (action, input) in &writes {
         let (ok, body) = server.web(&stale, action, input.clone()).await;
         assert!(!ok, "{action} ran without the admin window: {body}");
+        let expected = infraternal_plugin_api::authority::ChallengeEvent::new(
+            action,
+            infraternal_plugin_api::authority::Challenge::RENEW_ADMIN_WINDOW,
+        );
+        assert_eq!(body, serde_json::to_value(expected).unwrap(), "{action}");
     }
     assert!(!server.assigned(COVERED).await);
     let audit = server.audit().await;
@@ -1167,6 +1172,22 @@ async fn an_administrator_runs_every_update_action_on_all_five_surfaces() {
     update_parity("admin").await;
 }
 
+/// Fail when a declared governed action never reached this surface in the parity case.
+fn assert_catalogue_covered(
+    surface: &str,
+    called: std::collections::BTreeSet<&str>,
+    definitions: &[infraternal_plugin_api::ActionDef],
+) {
+    assert_eq!(
+        called,
+        definitions
+            .iter()
+            .map(|action| action.id)
+            .collect::<std::collections::BTreeSet<_>>(),
+        "{surface} action coverage"
+    );
+}
+
 /// Run the update sequence on every surface with `person`'s credentials and compare the answers,
 /// the effects and the audit.
 async fn update_parity(person: &str) {
@@ -1175,7 +1196,11 @@ async fn update_parity(person: &str) {
     for surface in SURFACES {
         let held = server.held(person).await;
         let before = server.channel.applied.seen().len();
-        let go = |action: &'static str, input: Value| server.run(surface, &held, action, input);
+        let mut called = std::collections::BTreeSet::new();
+        let mut go = |action: &'static str, input: Value| {
+            called.insert(action);
+            server.run(surface, &held, action, input)
+        };
         let status = go("release.update.status", json!({})).await.unwrap();
         let checked = go("release.update.check", json!({"version": OLDER}))
             .await
@@ -1204,6 +1229,11 @@ async fn update_parity(person: &str) {
         )
         .await
         .unwrap();
+        assert_catalogue_covered(
+            surface,
+            called,
+            &infraternal_plugin_release::descriptor::UPDATE_ACTIONS,
+        );
         seen.push(json!({
             "status": [status["current"], status["channel"]],
             "check": [checked["outcome"], checked["version"], settled(&checked["state"])],
@@ -1303,7 +1333,11 @@ async fn publish_parity(person: &str) {
         .unwrap();
     for surface in SURFACES {
         let held = server.held(person).await;
-        let go = |action: &'static str, input: Value| server.run(surface, &held, action, input);
+        let mut called = std::collections::BTreeSet::new();
+        let mut go = |action: &'static str, input: Value| {
+            called.insert(action);
+            server.run(surface, &held, action, input)
+        };
         let covered = json!({"node": format!("node-{COVERED}")});
         let marked = go(PUBLISH_MARK, covered.clone()).await.unwrap();
         assert_eq!(
@@ -1331,6 +1365,11 @@ async fn publish_parity(person: &str) {
                 "{surface} {node}"
             );
         }
+        assert_catalogue_covered(
+            surface,
+            called,
+            &infraternal_plugin_mesh::descriptor::PUBLISH_ACTIONS,
+        );
         let id = COVERED.to_string();
         assert_eq!(
             server.changes(surface).await,

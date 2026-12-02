@@ -320,6 +320,8 @@ pub enum MeshApiError {
     NotPermitted,
     /// Destructive browser authority expired before commit [28].
     FreshRequired,
+    /// A governed call needs a sign-in step from the action route.
+    Challenge(infraternal_plugin_api::authority::Challenge),
     /// A referenced object is absent or hidden from this caller.
     NotFound,
     /// A unique name, key, or nonempty-tag invariant would be violated.
@@ -333,12 +335,12 @@ pub enum MeshApiError {
 }
 
 impl From<infraternal_plugin_api::authority::Refusal> for MeshApiError {
-    /// The authority check's refusals. A missing grant and a closed admin window read the same on
-    /// every surface; the action audit tells them apart.
+    /// Translate the governed refusal to the Mesh action reply.
     fn from(refusal: infraternal_plugin_api::authority::Refusal) -> Self {
         use infraternal_plugin_api::authority::Refusal;
         match refusal {
-            Refusal::NotPermitted | Refusal::ProofRequired => Self::NotPermitted,
+            Refusal::Challenge(challenge) => Self::Challenge(challenge),
+            Refusal::NotPermitted => Self::NotPermitted,
             Refusal::Unavailable => Self::Storage,
         }
     }
@@ -350,7 +352,8 @@ impl infraternal_plugin_api::authority::AuditReason for MeshApiError {
             Self::InvalidInput => "invalid input",
             Self::Denied => "forbidden",
             Self::NotPermitted => "not permitted",
-            Self::FreshRequired => "confirm with your passkey again",
+            Self::FreshRequired => infraternal_plugin_api::CONFIRM_AGAIN,
+            Self::Challenge(challenge) => challenge.message(),
             Self::NotFound => "not found",
             Self::Conflict => "conflict",
             Self::Reserved => "reserved for the server",
@@ -366,7 +369,11 @@ impl MeshApiError {
     pub const fn wire_error(self) -> &'static [u8] {
         match self {
             Self::InvalidInput => br#"{"error":"invalid input"}"#,
-            Self::FreshRequired => br#"{"error":"confirm with your passkey again"}"#,
+            Self::FreshRequired
+            | Self::Challenge(infraternal_plugin_api::authority::Challenge::RENEW_ADMIN_WINDOW) => {
+                br#"{"error":"confirm with your passkey again"}"#
+            }
+            Self::Challenge(_) => br#"{"error":"approval needed"}"#,
             Self::Denied => br#"{"error":"forbidden"}"#,
             Self::NotPermitted => br#"{"error":"not permitted"}"#,
             Self::NotFound => br#"{"error":"not found"}"#,
