@@ -382,7 +382,6 @@ export class FakeMeshServer implements MeshTransport {
   /** A host name for a rename (the server's host rule is wider than a grant name's; this fake only bounds it). */
   private hostName(v: unknown): string { if (typeof v !== "string" || !v || v.length > 200) throw new ActionRefused(undefined, "invalid input"); return v; }
 
-  /** Answers one action, or throws the refusal the server would send. */
   /** The rule actions, in the shapes the Access pages read. */
   private ruleAnswer(action: string, input: Record<string, unknown>): Record<string, unknown> {
     const points = (...texts: string[]): { text: string }[] => texts.map((text) => ({ text }));
@@ -397,6 +396,7 @@ export class FakeMeshServer implements MeshTransport {
     }
   }
 
+  /** Answers one action, or throws the refusal the server would send. */
   private answer(action: string, input: Record<string, unknown>): Record<string, unknown> {
     if (this.state === "error") throw new Error("connection lost");
     if (this.state === "denied" || !this.access.view) throw new ActionRefused(undefined, "forbidden");
