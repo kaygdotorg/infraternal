@@ -3329,6 +3329,7 @@ async fn assert_native_console_revocation(f: &Fixture, token: &str) {
 /// `native-revoke`, and `native-sessions` `before` cursor plus expired-row exclusion.
 #[tokio::test]
 async fn native_sign_in_security_invariants() {
+    use super::native_sign_in::{Authorize, Redeem};
     let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     f.auth.set_test_http_time(NOW);

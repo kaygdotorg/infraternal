@@ -1683,6 +1683,7 @@ async fn removing_a_device_retires_it_at_once_with_nothing_to_uninstall() {
 
 /// Complete one native Console passkey handoff linked to an optional enrolled host/device.
 async fn redeem_native_console(f: &mut Fixture, host_id: Option<Uuid>) -> Result<Zeroizing<String>> {
+    use super::native_sign_in::{Authorize, Redeem};
     let verifier = random();
     let challenge = hash(&verifier);
     let action = TapAction::NativeSignIn {
