@@ -2055,7 +2055,7 @@ async fn browser_host_wait_returns_on_deadline_under_paused_clock() {
         .wait_for_browser_host_result(&f.auth, &f.session, &request, past_deadline)
         .await
         .unwrap();
-    assert_eq!(expired["state"], "ask_again");
+    assert_eq!(expired["state"], "expired");
     assert_eq!(
         f.auth.join_approval_waiters.available_permits(),
         permits_before
