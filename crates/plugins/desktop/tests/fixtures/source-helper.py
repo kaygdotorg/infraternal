@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import select
+import signal
 import socket
 import struct
 import sys
@@ -151,6 +152,19 @@ try:
             windows = [] if clip is not None else [{"window_id": index + 1, "owner_pid": 123, "title": "window " + str(index) + "x" * 200} for index in range(100)]
             send(65, {"windows": windows, "displays": [{"display_id": 1, "pixel_width": 1920, "pixel_height": 1080}], "permission_state": {"screen_recording": clip is None, "accessibility": clip is None}, "source": "recorded-native" if clip is not None else "fixture"})
         elif kind == 2:
+            gate_path = os.path.join(companion, "start-ack.sock")
+            if os.path.exists(gate_path):
+                # Hold native readiness until the observer sees the source close or releases Start.
+                # Let the fixture report EOF even when the component also sends SIGTERM.
+                signal.signal(signal.SIGTERM, lambda *_: None)
+                with socket.socket(socket.AF_UNIX) as gate:
+                    gate.connect(gate_path)
+                    ready, _, _ = select.select([connection, gate], [], [])
+                    if connection in ready:
+                        assert connection.recv(1) == b""
+                        gate.sendall(b"\x02")
+                        break
+                    assert gate.recv(1) == b"\x01"
             if clip is not None:
                 assert body["size"]["width"] == 960 and body["size"]["height"] == 600
             send(66, {"capture_rect": {"x": 0, "y": 0, "width": body["size"]["canvas_width"], "height": body["size"]["canvas_height"]}})

@@ -507,6 +507,53 @@ async fn known_session_reconnect_keeps_capture_resize_sequence_and_input_clock_r
     assert_eq!(fixture.bridge.status().active_work, 0);
 }
 
+/// Dropping the first requester closes the private pipe before its held Start reply.
+#[tokio::test]
+async fn dropped_requester_ends_start_before_the_native_reply() {
+    let fixture = Fixture::new();
+    let gate = tokio::net::UnixListener::bind(fixture.runtime.join("start-ack.sock")).unwrap();
+    fixture.bridge.set_enabled(true).await.unwrap();
+    let id = Uuid::from_u128(1);
+    fixture.bridge.prepare(id, start()).unwrap();
+    let pair = Pair::new().await;
+    let (requester, provider, opening) = pair.lanes(id, 42, Delivery::Reliable).await;
+    let serving = tokio::spawn(fixture.bridge.serve(&WIRE, opening, provider));
+    let (mut start, _) = tokio::time::timeout(Duration::from_secs(5), gate.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut premature_acceptance = requester.receive();
+    let readiness =
+        std::future::poll_fn(|context| Poll::Ready(premature_acceptance.as_mut().poll(context)))
+            .await;
+    assert!(readiness.is_pending());
+    drop(premature_acceptance);
+    // Keep the competing native timeout paused so only caller drop can close the
+    // pipe. The wall deadline bounds a broken test independently of Tokio time.
+    tokio::time::pause();
+    serving.abort();
+    assert!(serving.await.unwrap_err().is_cancelled());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut marker = [0];
+    while marker == [0] && std::time::Instant::now() < deadline {
+        match start.try_read(&mut marker) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::task::yield_now().await;
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    tokio::time::resume();
+    drop(start);
+    fixture.bridge.stop(id).await.unwrap();
+    assert_eq!(
+        marker,
+        [2],
+        "the source waited for the Start timeout after caller drop"
+    );
+}
+
 /// A capture with no replacement relay retires at the grace deadline [D416].
 #[tokio::test]
 async fn abandoned_detached_capture_retires_at_the_grace_deadline() {
