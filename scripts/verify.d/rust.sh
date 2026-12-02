@@ -490,8 +490,11 @@ rust_static_build_check() {
     python3 scripts/test-path-remap-flags.py || return $?
     python3 scripts/release/production_trust_test.py || return $?
 
+    # One Cargo job pool can run work for either target while the other links.
+    # Both images must build successfully before the artifact probes below.
+    scripts/static-cargo build --locked --release --package infraternal \
+        --target "${targets[0]}" --target "${targets[1]}" || return $?
     for target in "${targets[@]}"; do
-        scripts/static-cargo build --locked --release --package infraternal --target "$target" || return $?
         if [[ "$target" == x86_64-unknown-linux-musl ]]; then
             if [[ "$(uname -m)" == x86_64 ]]; then
                 CARGO_TARGET_DIR="$target_dir" python3 scripts/test-openssl-avx512-gcm.py || return $?

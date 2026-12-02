@@ -66,7 +66,7 @@ def main():
         result = subprocess.run(
             ["bash", "-c",
              'source "$1"; CARGO_TARGET_DIR=target; test_host=$2; uname() { echo "$test_host"; }; '
-             'scripts/auth-toolchain() { :; }; scripts/static-cargo() { :; }; '
+             'scripts/auth-toolchain() { :; }; scripts/static-cargo() { printf "BUILD %s\\n" "$*"; }; '
              'python3() { printf "PY %s\\n" "$*"; }; bun() { :; }; '
              'rust_check_static_binary() { :; }; '
              'prlimit() { printf "EXEC %s\\n" "$*"; }; '
@@ -77,6 +77,11 @@ def main():
             cwd=ROOT, capture_output=True, text=True, check=True,
         )
         binary = f"target/{native}-unknown-linux-musl/release/infraternal"
+        builds = [line for line in result.stdout.splitlines() if line.startswith("BUILD ")]
+        assert builds == [
+            "BUILD build --locked --release --package infraternal "
+            "--target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl"
+        ], result.stdout
         assert result.stdout.count(f"CLI {binary}\n") == 2, result.stdout
         assert result.stdout.count("EXEC ") == 1, result.stdout
         assert f"-- {binary} __key-memory-check" in result.stdout, result.stdout
