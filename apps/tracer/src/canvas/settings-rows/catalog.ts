@@ -114,7 +114,7 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
     { id: "certificates", title: "Certificates", settings: ["renew-early"], rowCard: true },
   ] },
   { id: "developer", title: "Developer", icon: "about", groups: [
-    { id: "shell", title: "App shell", settings: ["app-shell"], rowCard: true },
+    { id: "shell", title: "App Shell", settings: ["app-shell"], rowCard: true },
   ] },
   { id: "about", title: "About", icon: "about", groups: [
     { id: "version", title: "Version", panel: "about" },
