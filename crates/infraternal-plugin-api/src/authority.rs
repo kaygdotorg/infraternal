@@ -370,6 +370,10 @@ pub trait Admission: Send + Sync {
     /// Record the target the handler resolved, replacing what the input named.
     fn name_target(&self, target: String);
 
+    /// Record a refusal decided outside a database recheck so [`Admission::finish`] marks the
+    /// entry denied with that refusal's code.
+    fn note_refusal(&self, _refusal: Refusal) {}
+
     /// Check the same caller, proof and `grant` again, in a transaction of its own. Use it after
     /// slow work, right before an effect that is not a database write.
     ///

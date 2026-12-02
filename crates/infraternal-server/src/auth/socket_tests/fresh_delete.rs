@@ -348,3 +348,39 @@ async fn mesh_disable_preserves_an_accepted_deletion_commit() {
         answer["revision"].as_i64().unwrap()
     );
 }
+
+/// Disabling Mesh drops its commit fence before persisting settings, avoiding SQLite writer deadlocks.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn mesh_disable_releases_commit_guard_before_persisting() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let state = crate::websocket::WebSocketState::new(
+        f.auth.clone(),
+        f.auth.pool.clone(),
+        EmbeddedAgent::unavailable(),
+    )
+    .await
+    .unwrap();
+    let mesh = state.plugins.mesh_approval_runtime().unwrap();
+    // Hold SQLite's writer so persist_setting blocks after flipping the enabled flag.
+    let writer = f.auth.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let disable = tokio::spawn({
+        let plugins = state.plugins.clone();
+        async move { plugins.set_enabled("mesh", false).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mesh.active() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("disable must flip the flag before waiting on SQLite");
+    // If set_enabled held mesh_commit.write() across persist_setting, this read would deadlock.
+    let guard = tokio::time::timeout(Duration::from_secs(2), mesh.commit_guard())
+        .await
+        .expect("commit_guard must not block while persist_setting waits for SQLite");
+    assert!(guard.is_none());
+    drop(writer);
+    disable.await.unwrap().unwrap();
+}

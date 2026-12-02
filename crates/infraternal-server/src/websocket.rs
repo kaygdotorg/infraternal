@@ -2177,14 +2177,17 @@ fn token_hash(token: &[u8; 32]) -> [u8; 32] {
     Sha256::digest(token).into()
 }
 
-/// Check D432 when the queued browser call is ready to reach the node.
+/// Check D432 in the caller's task and pass a memory-only dispatch token to the embedded actor.
 /// The node-local CLI still calls its own component directly.
 async fn call_embedded_node(
+    auth: &crate::auth::Auth,
+    user_id: &str,
     gate: Gate,
     agent: &EmbeddedAgent,
     action: ActionDef,
     input: Vec<u8>,
 ) -> Result<Vec<u8>, BrowserCallError> {
+    use crate::embedded::CheckedPublication;
     use infraternal_plugin_api::publication::{UnpublishRequest, valid_selector};
 
     let refused = |reason| BrowserCallError::Governed(action.id, ActionError::Refused(reason));
@@ -2204,6 +2207,9 @@ async fn call_embedded_node(
         .target
         .parse::<std::num::NonZeroU16>()
         .map_or(request.target, |port| port.to_string());
+    // Subscribe before the durable check so any revocation landing during or after
+    // admission is visible to the actor's memory-only guard.
+    let revoked = auth.revocation_events(user_id);
     let admission = gate
         .admit(&ActionCall {
             action,
@@ -2212,8 +2218,29 @@ async fn call_embedded_node(
         })
         .await
         .map_err(refused)?;
+    let window_deadline = match gate.session_window_deadline().await {
+        Ok(deadline) => deadline,
+        Err(reason) => {
+            admission.note_refusal(reason);
+            admission.finish(Err("publish removal refused")).await;
+            return Err(refused(reason));
+        }
+    };
+    let Ok(now) = crate::runtime::unix_seconds() else {
+        admission.finish(Err("publish removal failed")).await;
+        return Err(BrowserCallError::Agent(AgentError::Unavailable));
+    };
+    let remaining = u64::try_from(window_deadline.saturating_sub(now)).unwrap_or_default();
+    let monotonic_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(remaining);
+    let checked = CheckedPublication {
+        admission,
+        revoked,
+        window_deadline,
+        monotonic_deadline,
+    };
     agent
-        .call_with_publication_admission(action.id.to_owned(), input, Some(admission))
+        .call_with_publication_admission(action.id.to_owned(), input, Some(checked))
         .await
         .map_err(|error| match error {
             AgentError::Governed(reason) => refused(reason),
@@ -2400,12 +2427,14 @@ where
                     },
                     refusal: Arc::default(),
                 });
+                let auth = state.auth.clone();
+                let person = user_id.to_owned();
                 let agent = state.agent.clone();
                 let input = input_json.to_vec();
                 pending_plugin_calls.submit(false, async move {
                     let result = tokio::time::timeout(BACKEND_TIMEOUT, async {
                         if let Some(gate) = gate {
-                            call_embedded_node(gate, &agent, action, input).await
+                            call_embedded_node(&auth, &person, gate, &agent, action, input).await
                         } else {
                             agent
                                 .call(action.id.to_owned(), input)

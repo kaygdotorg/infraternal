@@ -37,17 +37,153 @@ async fn publication_call(peer: &mut UnixStream, receive: &mut BytesMut) -> Byte
 
 #[tokio::test]
 async fn published_service_removal_checks_the_window_before_forwarding() {
-    exercise_publication_removal(false).await;
+    exercise_publication_removal(QueueCase::Normal).await;
 }
 
 /// A publication removal queued at the embedded actor must be refused if the window closes before dispatch.
 #[tokio::test]
 async fn publication_queued_at_the_node_cannot_outlive_the_window() {
-    exercise_publication_removal(true).await;
+    exercise_publication_removal(QueueCase::ExpireInQueue).await;
+}
+
+/// Revocation landing between caller admission and actor dispatch must stop the node write.
+#[tokio::test]
+async fn publication_revocation_between_check_and_write_stops_dispatch() {
+    exercise_publication_removal(QueueCase::RevokeInQueue).await;
+}
+
+/// A browser leaving while its Publish removal is queued must skip the node write and settle the audit.
+#[tokio::test]
+async fn publication_browser_disconnect_before_dispatch_skips_node_and_settles_audit() {
+    exercise_publication_removal(QueueCase::DisconnectInQueue).await;
+}
+
+/// Holding SQLite's writer during a Publish removal must not stall terminal traffic on the same host.
+#[tokio::test]
+async fn publication_writer_contention_does_not_stall_terminal_echo() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    sqlx::query("UPDATE sessions SET fresh=unixepoch() WHERE user_id=?")
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let agent = EmbeddedAgent::from_test_socket(socket);
+    let state =
+        crate::websocket::WebSocketState::new(f.auth.clone(), f.auth.pool.clone(), agent.clone())
+            .await
+            .unwrap()
+            .with_plugin_descriptors(infraternal_agent::plugins::descriptors());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, crate::websocket::router(state))
+            .await
+            .unwrap();
+    });
+    let mut receive = BytesMut::new();
+    let hello = read_leg_b_frame(&mut peer, &mut receive).await.unwrap();
+    assert!(matches!(
+        decode_muxed_frame(&hello).unwrap().frame,
+        Frame::Hello { .. }
+    ));
+    let hello = Frame::Hello {
+        version: 1,
+        caps: 0,
+        client_info: "publish-contention-fixture",
+    };
+    leg_b_send(&mut peer, 0, &hello).await;
+    let cookie = format!("__Host-infraternal={}", f.session);
+    let (mut browser, _) = connect_async(test_ws_request(address, &cookie))
+        .await
+        .unwrap();
+    assert_server_hello(&mut browser).await;
+    client_ws_send(&mut browser, 0, &hello).await;
+    read_welcome(&mut browser).await;
+
+    // Hold SQLite's sole writer while a Publish removal is submitted from the browser.
+    let writer = f.auth.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    client_ws_send(
+        &mut browser,
+        0,
+        &Frame::Call {
+            call_id: 1,
+            action_id: "proxy.unpublish",
+            input_json: br#"{"target":"3001"}"#,
+        },
+    )
+    .await;
+    // Ordinary host traffic on the same EmbeddedAgent must still complete while SQLite is held.
+    let echo = tokio::spawn({
+        let agent = agent.clone();
+        async move { agent.call("terminal.echo".to_owned(), b"{}".to_vec()).await }
+    });
+    let echo_frame = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let wire = read_leg_b_frame(&mut peer, &mut receive).await.unwrap();
+            match decode_muxed_frame(&wire).unwrap().frame {
+                Frame::Call {
+                    call_id,
+                    action_id: "terminal.echo",
+                    ..
+                } => return call_id,
+                Frame::Call {
+                    call_id,
+                    action_id: "terminal.login.prepare",
+                    ..
+                } => {
+                    leg_b_send(
+                        &mut peer,
+                        0,
+                        &Frame::Result {
+                            call_id,
+                            ok: false,
+                            json: b"{}",
+                        },
+                    )
+                    .await;
+                }
+                Frame::Ping { nonce, sent_us } => {
+                    leg_b_send(&mut peer, 0, &Frame::Pong { nonce, sent_us }).await;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("terminal echo must not stall behind SQLite writer contention");
+    leg_b_send(
+        &mut peer,
+        0,
+        &Frame::Result {
+            call_id: echo_frame,
+            ok: true,
+            json: br#"{"ok":true}"#,
+        },
+    )
+    .await;
+    let echo_reply = tokio::time::timeout(Duration::from_secs(5), echo)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(echo_reply, br#"{"ok":true}"#);
+    drop(writer);
+    server.abort();
+}
+
+/// Which boundary condition to exercise in the embedded actor queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueCase {
+    Normal,
+    ExpireInQueue,
+    RevokeInQueue,
+    DisconnectInQueue,
 }
 
 /// Exercise both the browser and the embedded node dispatch queues.
-async fn exercise_publication_removal(expire_in_node_queue: bool) {
+async fn exercise_publication_removal(case: QueueCase) {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
     sqlx::query("UPDATE sessions SET fresh=0 WHERE user_id=?")
@@ -116,13 +252,23 @@ async fn exercise_publication_removal(expire_in_node_queue: bool) {
     assert_eq!(reply["action_id"], "proxy.unpublish");
     assert_eq!(reply["code"], "proof_required");
 
-    sqlx::query("UPDATE sessions SET fresh=unixepoch() WHERE user_id=?")
+    let renewed_fresh_offset = if case == QueueCase::ExpireInQueue {
+        // Leave 5 seconds on the admin window so advancing paused time expires it in-queue without wall-clock races.
+        895_i64
+    } else {
+        0_i64
+    };
+    sqlx::query("UPDATE sessions SET fresh=unixepoch()-? WHERE user_id=?")
+        .bind(renewed_fresh_offset)
         .bind(&f.user)
         .execute(&f.auth.pool)
         .await
         .unwrap();
     let renewed_input: &[u8] = br#"{"target":"3001"}"#;
-    if expire_in_node_queue {
+    if case != QueueCase::Normal {
+        if case == QueueCase::ExpireInQueue {
+            tokio::time::pause();
+        }
         let resume = agent.pause_test_dispatch().await;
         client_ws_send(&mut browser, 0, &unpublish(2, renewed_input)).await;
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -132,16 +278,65 @@ async fn exercise_publication_removal(expire_in_node_queue: bool) {
         })
         .await
         .unwrap();
-        sqlx::query("UPDATE sessions SET fresh=0 WHERE user_id=?")
-            .bind(&f.user)
-            .execute(&f.auth.pool)
+        match case {
+            QueueCase::ExpireInQueue => {
+                tokio::time::advance(Duration::from_secs(6)).await;
+            }
+            QueueCase::RevokeInQueue => {
+                f.auth.logout(&f.session).await.unwrap();
+            }
+            QueueCase::DisconnectInQueue => {
+                use futures_util::StreamExt as _;
+                let _ = browser.close(None).await;
+                while browser.next().await.is_some() {}
+            }
+            QueueCase::Normal => unreachable!(),
+        }
+        resume.send(()).unwrap();
+        if case == QueueCase::DisconnectInQueue {
+            let sent = tokio::select! {
+                _ = publication_call(&mut peer, &mut receive) => true,
+                // sleep: allow the actor to process the queued call and confirm no frame is sent
+                () = tokio::time::sleep(Duration::from_millis(150)) => false,
+            };
+            assert!(
+                !sent,
+                "a disconnected browser call must not reach the publication writer"
+            );
+            let rows: Vec<(Option<String>, String, String)> = tokio::time::timeout(
+                Duration::from_secs(5),
+                async {
+                    loop {
+                        let rows: Vec<(Option<String>, String, String)> = sqlx::query_as(
+                            "SELECT target_id,state,result FROM action_audit WHERE action_id='proxy.unpublish' AND minute IS NULL",
+                        )
+                        .fetch_all(&f.auth.pool)
+                        .await
+                        .unwrap();
+                        if rows.iter().all(|(_, state, _)| state != "pending") && !rows.is_empty() {
+                            return rows;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                },
+            )
             .await
             .unwrap();
-        resume.send(()).unwrap();
+            server.abort();
+            assert_eq!(
+                rows,
+                [(
+                    Some("3001".to_owned()),
+                    "failed".to_owned(),
+                    "publish removal failed".to_owned()
+                )]
+            );
+            return;
+        }
         let reply = tokio::select! {
             _ = publication_call(&mut peer, &mut receive) => {
                 server.abort();
-                panic!("expired after browser admission but dispatched to the publication writer");
+                panic!("expired or revoked after browser admission but dispatched to the publication writer");
             }
             wire = read_client_frame(&mut browser) => wire,
             // sleep: bound test wait for the refused node dispatch reply
@@ -156,7 +351,12 @@ async fn exercise_publication_removal(expire_in_node_queue: bool) {
             panic!("expected node dispatch to refuse");
         };
         let body: serde_json::Value = serde_json::from_slice(json).unwrap();
-        assert_eq!(body["code"], "proof_required");
+        let expected_code = if case == QueueCase::RevokeInQueue {
+            "not_permitted"
+        } else {
+            "proof_required"
+        };
+        assert_eq!(body["code"], expected_code);
         let pending_rows: Vec<(Option<String>, String, String)> = sqlx::query_as(
             "SELECT target_id,state,result FROM action_audit WHERE action_id='proxy.unpublish' AND minute IS NULL",
         )
@@ -182,7 +382,7 @@ async fn exercise_publication_removal(expire_in_node_queue: bool) {
                 (
                     Some("3001".to_owned()),
                     "denied".to_owned(),
-                    "proof_required".to_owned()
+                    expected_code.to_owned()
                 ),
             ]
         );

@@ -285,6 +285,32 @@ impl Gate {
         ADMIN_WINDOW_SECONDS
     }
 
+    /// Return the session's remaining admin-window deadline in Unix seconds for memory-only
+    /// rechecks after durable admission.
+    ///
+    /// # Errors
+    /// Returns [`Refusal::NotPermitted`] when the session is gone or not a browser session, or
+    /// [`Refusal::Unavailable`] on a database error.
+    pub(crate) async fn session_window_deadline(&self) -> Result<i64, Refusal> {
+        let Caller::Session { person, token_hash } = &self.caller else {
+            return Err(Refusal::NotPermitted);
+        };
+        let row: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT fresh, expires FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1",
+        )
+        .bind(token_hash)
+        .bind(person)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        let Some((fresh, expires)) = row else {
+            return Err(Refusal::NotPermitted);
+        };
+        Ok(fresh
+            .saturating_add(Self::admin_window_seconds())
+            .min(expires))
+    }
+
     /// The check itself, inside the caller's writer transaction. Returns the account the call
     /// acts for.
     async fn verify(
@@ -589,6 +615,10 @@ impl Admission for Admitted {
             .target
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target);
+    }
+
+    fn note_refusal(&self, refusal: Refusal) {
+        let _ = self.note(Err(refusal));
     }
 
     fn recheck<'a>(&'a self, grant: &'a dyn Grant) -> Operation<'a, Result<(), Refusal>> {

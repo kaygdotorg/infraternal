@@ -4,11 +4,10 @@
 use crate::remote_link::RemoteLink;
 #[cfg(not(feature = "remote"))]
 type RemoteLink = ();
-use crate::action_authority::OwnerGrant;
 use crate::liveness::{Liveness, TICK};
 use crate::stream_close::{CloseWho, safe_agent_close_reason};
 use bytes::{Buf, Bytes, BytesMut};
-use infraternal_plugin_api::authority::{Admission, Refusal};
+use infraternal_plugin_api::authority::{Admission, Challenge, Refusal};
 pub use infraternal_plugin_api::login_access::LoginGrant;
 use infraternal_protocol::{
     DecodeError, Frame, MAX_FRAME_LEN, decode_muxed_frame, encode_muxed_frame_into,
@@ -709,16 +708,16 @@ impl EmbeddedAgent {
             .await
     }
 
-    /// Preserve the browser proof until the actor is about to send the mutation.
+    /// Preserve the caller-verified publication token until the actor is about to send the mutation.
     pub(crate) async fn call_with_publication_admission(
         &self,
         action_id: String,
         input_json: Vec<u8>,
-        admission: Option<Arc<dyn Admission>>,
+        publication: Option<CheckedPublication>,
     ) -> Result<Vec<u8>, AgentError> {
         if action_id.len() > 128 || input_json.len() > infraternal_plugin_api::MAX_ACTION_BYTES {
-            if let Some(admission) = admission {
-                admission.finish(Err("publish removal failed")).await;
+            if let Some(checked) = publication {
+                checked.admission.finish(Err("publish removal failed")).await;
             }
             return Err(AgentError::Rejected);
         }
@@ -728,10 +727,7 @@ impl EmbeddedAgent {
             .send(Command::Call {
                 action_id,
                 input_json,
-                reply: ActionReply {
-                    reply,
-                    publication: admission,
-                },
+                reply: ActionReply { reply, publication },
             })
             .await
         {
@@ -937,6 +933,7 @@ struct PersonLogin {
 
 /// A request to the embedded agent actor, answered on its own reply channel.
 enum Command {
+    /// Pause test dispatch inside the embedded actor so callers can enqueue work deterministically.
     #[cfg(test)]
     TestDispatchBarrier {
         entered: oneshot::Sender<()>,
@@ -1337,25 +1334,50 @@ enum Incoming {
     Disconnected,
 }
 
+/// Caller-verified publication dispatch token checked purely in memory before `write_frame`.
+///
+/// The durable SQLite check runs in the caller's task before enqueueing. Inside the embedded
+/// transport actor, only memory checks run (no SQLite, no lock across await): caller liveness,
+/// account revocation generation, and the admin window deadline.
+pub(crate) struct CheckedPublication {
+    /// Admitted audit handle settled on node reply or any early refusal.
+    pub(crate) admission: Arc<dyn Admission>,
+    /// Account revocation subscription captured before durable admission.
+    pub(crate) revoked: crate::auth::AccountSubscription,
+    /// Admin-window deadline in Unix seconds from the durable check.
+    pub(crate) window_deadline: i64,
+    /// Monotonic deadline matching the remaining admin window at admission.
+    pub(crate) monotonic_deadline: tokio::time::Instant,
+}
+
 /// Keep the governed audit alive through the node result, even if the browser leaves after dispatch.
 struct ActionReply {
     reply: oneshot::Sender<Result<Vec<u8>, AgentError>>,
-    publication: Option<Arc<dyn Admission>>,
+    publication: Option<CheckedPublication>,
 }
 
 impl ActionReply {
-    /// Ordinary machine-local commands keep their existing lifecycle.
-    async fn check_publication(&mut self) -> Result<(), AgentError> {
-        let Some(admission) = &self.publication else {
+    /// Check caller liveness, revocation, and window deadline in memory without touching SQLite.
+    fn check_publication(&self) -> Result<(), AgentError> {
+        let Some(checked) = &self.publication else {
             return Ok(());
         };
-        tokio::select! {
-            biased;
-            () = self.reply.closed() => Err(AgentError::Unavailable),
-            result = admission.recheck(&OwnerGrant) => result.map_err(AgentError::Governed),
-        }?;
         if self.reply.is_closed() {
             return Err(AgentError::Unavailable);
+        }
+        if checked.revoked.has_changed().unwrap_or(true) {
+            return Err(AgentError::Governed(Refusal::NotPermitted));
+        }
+        if tokio::time::Instant::now() >= checked.monotonic_deadline {
+            return Err(AgentError::Governed(Refusal::Challenge(
+                Challenge::RENEW_ADMIN_WINDOW,
+            )));
+        }
+        let now = crate::runtime::unix_seconds().map_err(|_| AgentError::Unavailable)?;
+        if now >= checked.window_deadline {
+            return Err(AgentError::Governed(Refusal::Challenge(
+                Challenge::RENEW_ADMIN_WINDOW,
+            )));
         }
         Ok(())
     }
@@ -1363,13 +1385,20 @@ impl ActionReply {
     /// Settle any governed publication audit and deliver the reply to the waiting caller.
     fn finish(self, result: Result<Vec<u8>, AgentError>) {
         let Self { reply, publication } = self;
-        let Some(admission) = publication else {
+        let Some(checked) = publication else {
             let _ = reply.send(result);
             return;
         };
+        let admission = checked.admission;
         // Audit storage must not hold the embedded transport actor.
         tokio::spawn(async move {
-            let outcome = name_removed_publication(admission.as_ref(), result.as_deref().ok());
+            let outcome = match &result {
+                Err(AgentError::Governed(refusal)) => {
+                    admission.note_refusal(*refusal);
+                    Err("publish removal refused")
+                }
+                _ => name_removed_publication(admission.as_ref(), result.as_deref().ok()),
+            };
             admission.finish(outcome).await;
             let _ = reply.send(result);
         });
@@ -2553,7 +2582,7 @@ async fn process_command(
         Command::Call {
             action_id,
             mut input_json,
-            mut reply,
+            reply,
         } => {
             prune_cancelled_preparations(pending);
             if ordinary_pending(pending) >= COMMAND_CAPACITY {
@@ -2581,7 +2610,7 @@ async fn process_command(
                 };
                 input_json = json;
             }
-            if let Err(error) = reply.check_publication().await {
+            if let Err(error) = reply.check_publication() {
                 reply.finish(Err(error));
                 return true;
             }
