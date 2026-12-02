@@ -75,7 +75,7 @@ async fn publication_revocation_between_check_and_write_stops_dispatch() {
         },
     )
     .await;
-    let action = infraternal_agent::plugins::descriptors()
+    let action = *infraternal_agent::plugins::descriptors()
         .into_iter()
         .flat_map(|plugin| plugin.actions)
         .find(|action| action.id == "proxy.unpublish")
