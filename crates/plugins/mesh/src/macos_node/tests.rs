@@ -371,6 +371,8 @@ fn recording_worker_with_replace_hook(
                     let _ = reply.send(Ok(()));
                 }
                 #[cfg(feature = "relay")]
+                WorkerCommand::Rehandshake { .. } => {}
+                #[cfg(feature = "relay")]
                 WorkerCommand::RecheckDirect { answered, .. } => {
                     let _ = answered.send(false);
                 }
