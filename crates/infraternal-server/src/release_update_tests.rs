@@ -989,7 +989,7 @@ async fn owner_controls_need_a_fresh_owner_and_reach_the_applier() {
     assert_eq!(shown["quiet_minutes"], 5);
     assert_eq!(
         shown["rollback"],
-        json!({"to":OLD,"copy_taken_at":1_700_000_000})
+        json!({"to":OLD,"copy_taken_at":1_700_000_000,"copy_id":"fixture-copy"})
     );
     let shown = call("release.update.settings", b"{\"quiet_minutes\":30}")
         .await
