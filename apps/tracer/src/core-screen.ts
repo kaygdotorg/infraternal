@@ -760,6 +760,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   };
   /** Queries the worker in the app shell, or the existing matcher for the canvas. */
   const renderPalette = (query = "", preserveAction?: string): void => {
+    if (!paletteIndex && createIndex) indexEntries();
     if (paletteIndex) {
       if (query === indexedQuery) {
         paintPalette(indexedRows, query.trim().length > 0, preserveAction);
@@ -803,6 +804,8 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       indexPending = false;
       indexedMore = false;
       paletteResults.removeAttribute("aria-busy");
+      paletteIndex?.close();
+      paletteIndex = undefined;
       paintPalette(indexedRows, query.trim().length > 0, preserveAction, "Couldn't search. Type again or reopen Search.");
     });
   };
@@ -894,7 +897,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     } else {
       paletteInput.removeAttribute("aria-activedescendant");
     }
-    if (!visibleEntries.length) {
+    if (status || !visibleEntries.length) {
       const empty = document.createElement("p");
       empty.className = "palette-empty";
       empty.setAttribute("role", "status");
