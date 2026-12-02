@@ -84,6 +84,7 @@ fn resize_refusal_session_probe() {
             request: None,
             replay_awaits_size: ReplaySizeCheck::default(),
             echo_hidden_told: false,
+            label_watch: None,
         };
         if case == "control" {
             peer.cursor = None;

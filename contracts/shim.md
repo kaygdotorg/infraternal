@@ -438,3 +438,19 @@ and reserved queue space alone. Repaint and raw replay cannot produce a reply
 or update retained state. RIS clears all records. OSC 133 A and owned process
 exit clear working and blocked records. All text comes from the terminal
 program. Consumers display it as plain text.
+
+### Foreground session label (D236, #178)
+
+A connection that selects capability bit 10 reads short labels from the
+session's PTY. Send an empty request (0x27) after Hello and Attach. A reply
+(0x28) starts with a presence byte. Zero is the whole payload when a sample
+is unavailable. One is followed by the program's byte length (u8), its
+executable basename (zero bytes while the shell owns the PTY), and the
+directory basename through the end of the frame. Both strings use UTF-8 and
+are at most 240 bytes. The first request returns the current sample and
+subscribes to changes. The shim samples again after live output and sends
+only changes. All peers share the same limit of one sample attempt per
+second. An update that falls inside that interval waits for another live
+output batch or request. No timer runs between events. The sample never
+reads arguments. Consumers prefer a chosen name, then the program, then
+the folder.

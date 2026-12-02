@@ -7,8 +7,8 @@
 use crate::{
     frame::{
         APPROXIMATE_SNAPSHOT, CLOSE_SESSION, Decoder, ECHO_HIDDEN, ECHO_STATE, Frame, FrameRef,
-        MAX_FRAME, MULTI_WRITER, PROGRAM_STATUS, QUERY_REPLIES, SEQUENCED_INPUT, SESSION_OWNER,
-        SHARED_WRITER, SHELL_CLEANUP,
+        MAX_FRAME, MULTI_WRITER, PROGRAM_STATUS, QUERY_REPLIES, SEQUENCED_INPUT, SESSION_LABEL,
+        SESSION_OWNER, SHARED_WRITER, SHELL_CLEANUP, SessionLabel,
     },
     pty::Pty,
     ring::{DEFAULT_CAPACITY, Ring},
@@ -233,7 +233,20 @@ struct Peer {
     /// The echo state this peer was last told with [`Frame::EchoState`]; a new
     /// link starts at "echo on" (false), so only a hidden state needs a report.
     echo_hidden_told: bool,
+    /// A label-only peer arms the watch with an explicit request.
+    label_watch: Option<Box<LabelWatch>>,
 }
+
+/// The last output turn sampled and last value sent to one label peer.
+struct LabelWatch {
+    /// Cursor sampled for this peer. Output advances it without waking a timer.
+    head: u64,
+    /// Last sent value, including a missing foreground process.
+    label: Option<SessionLabel>,
+    /// Whether the PTY had drained and its owned process had exited.
+    exited: bool,
+}
+
 /// Gives up the session size once the writer that owns it has no attached
 /// peer left (D74 as amended by the owner on 2026-11-16, #521).
 ///
@@ -297,6 +310,29 @@ impl Peer {
         }
         Ok(unseen > 0 && (reserved || unseen > available))
     }
+    /// After live PTY output, report a changed label if the peer can take it.
+    /// An idle or blocked peer consumes no timer, queue, or extra OS lookup.
+    fn report_label(&mut self, pty: &mut Pty, uid: u32, head: u64, exited: bool) -> io::Result<()> {
+        let Some(watch) = self.label_watch.as_mut() else {
+            return Ok(());
+        };
+        if !self.pending.is_empty() || (watch.head == head && watch.exited == exited) {
+            return Ok(());
+        }
+        watch.head = head;
+        watch.exited = exited;
+        let label = if exited {
+            None
+        } else {
+            pty.session_label.report(&pty.master, uid)
+        };
+        if watch.label != label {
+            watch.label.clone_from(&label);
+            self.queue(&Frame::SessionLabel(label))?;
+        }
+        Ok(())
+    }
+
     /// Ownership links never enter writer replacement or output backpressure.
     fn attach(&mut self, caps: u64) -> io::Result<()> {
         if self.attached {
@@ -313,9 +349,13 @@ impl Peer {
                 | CLOSE_SESSION
                 | SHELL_CLEANUP
                 | ECHO_STATE
-                | PROGRAM_STATUS);
-        if self.caps & (SESSION_OWNER | SHELL_CLEANUP | PROGRAM_STATUS) != 0 {
-            if !matches!(self.caps, SESSION_OWNER | SHELL_CLEANUP | PROGRAM_STATUS) {
+                | PROGRAM_STATUS
+                | SESSION_LABEL);
+        if self.caps & (SESSION_OWNER | SHELL_CLEANUP | PROGRAM_STATUS | SESSION_LABEL) != 0 {
+            if !matches!(
+                self.caps,
+                SESSION_OWNER | SHELL_CLEANUP | PROGRAM_STATUS | SESSION_LABEL
+            ) {
                 return Err(invalid_input());
             }
             self.writer = None;
@@ -615,6 +655,7 @@ mod input_ack_order_tests {
             request: None,
             replay_awaits_size: ReplaySizeCheck::default(),
             echo_hidden_told: false,
+            label_watch: None,
         };
         (peer, client)
     }
@@ -1152,6 +1193,7 @@ fn run_configured(
             }
             // Before output, so a flood cannot starve the report.
             p.report_echo(&pty, ring.head(), &mut echo_hidden)?;
+            p.report_label(&mut pty, config.uid, ring.head(), exit.is_some() && drained)?;
             if p.pending.is_empty()
                 && let Some(request) = p.request.take()
             {
@@ -1410,6 +1452,7 @@ fn run_configured(
                             request: None,
                             replay_awaits_size: ReplaySizeCheck::default(),
                             echo_hidden_told: false,
+                            label_watch: None,
                         };
                         next.queue(&Frame::Hello {
                             version: 1,
@@ -1421,6 +1464,7 @@ fn run_configured(
                                 | CLOSE_SESSION
                                 | ECHO_STATE
                                 | PROGRAM_STATUS
+                                | SESSION_LABEL
                                 // A private probe has no durable ended record.
                                 // Its ownership EOF could otherwise overtake
                                 // buffered output/Exited in the host relay.
@@ -1740,6 +1784,23 @@ fn handle<'a>(
     }
     if p.attached && p.caps == SHELL_CLEANUP {
         return stop_shell(&frame, p, pty, config, exited);
+    }
+    if p.attached && p.caps == SESSION_LABEL {
+        if matches!(frame, FrameRef::Owned(Frame::SessionLabelRequest)) && p.pending.is_empty() {
+            let label = if exited {
+                None
+            } else {
+                pty.session_label.report(&pty.master, config.uid)
+            };
+            p.label_watch = Some(Box::new(LabelWatch {
+                head: ring.head(),
+                label: label.clone(),
+                exited,
+            }));
+            p.queue(&Frame::SessionLabel(label))?;
+            return Ok(false);
+        }
+        return Err(invalid());
     }
     if p.attached && p.caps == PROGRAM_STATUS {
         if matches!(frame, FrameRef::Owned(Frame::ProgramStatusRequest)) && p.pending.is_empty() {

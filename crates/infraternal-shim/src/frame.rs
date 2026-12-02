@@ -36,12 +36,38 @@ pub const CLOSE_SESSION: u64 = 64;
 pub const ECHO_STATE: u64 = 256;
 /// Capability bit 9 selects a read-only connection for retained OSC 7501 metadata.
 pub const PROGRAM_STATUS: u64 = 1 << 9;
+/// Capability bit 10 selects a read-only connection for D236 labels.
+pub const SESSION_LABEL: u64 = 1 << 10;
+/// Maximum UTF-8 bytes in one short label.
+pub(crate) const MAX_LABEL_BYTES: usize = 240;
 /// Covers 64 maximally escaped records. Bound input before decoding JSON.
 const STATUS_BYTES: usize = 320 * 1024;
 /// The one defined [`Frame::EchoState`] flag: the terminal is in line mode with
 /// echo off (termios `ICANON` set and `ECHO` clear), which is how password
 /// prompts read a secret in every language. Every other bit is refused.
 pub const ECHO_HIDDEN: u8 = 1;
+
+/// Short, untrusted metadata read from the live foreground process (D236).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionLabel {
+    /// Executable basename of a foreground job, when the OS can supply it.
+    pub program: Option<String>,
+    /// Current directory basename, with `~` for the account's home directory.
+    pub folder: String,
+}
+
+impl SessionLabel {
+    /// Prefer the person's chosen name, then the foreground program, then the folder.
+    #[must_use]
+    pub fn name<'a>(&'a self, chosen: Option<&'a str>) -> &'a str {
+        chosen.or(self.program.as_deref()).unwrap_or(&self.folder)
+    }
+}
+
+/// Refuse empty or oversized labels and controls at the wire boundary.
+fn valid_label(label: &str) -> bool {
+    !label.is_empty() && label.len() <= MAX_LABEL_BYTES && !label.chars().any(char::is_control)
+}
 
 /// Frozen v1 messages. Byte vectors are owned only after length validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +125,10 @@ pub enum Frame {
     ProgramStatusRequest,
     /// Retained program records as a bounded JSON array (0x26).
     ProgramStatus(Vec<Record>),
+    /// Request an OS-derived report on a label-only link (0x27).
+    SessionLabelRequest,
+    /// The sampled label, absent when the foreground process is unavailable (0x28).
+    SessionLabel(Option<SessionLabel>),
     Error(u16, String),
 }
 /// Borrowed payload decoding for frame-scoped consumers; scalar layouts reuse
@@ -246,6 +276,17 @@ impl Frame {
             return encode_program_status::<APPEND>(records, wire);
         }
         let size = match self {
+            Self::SessionLabel(Some(label)) => {
+                if !valid_label(&label.folder)
+                    || label
+                        .program
+                        .as_deref()
+                        .is_some_and(|program| !valid_label(program))
+                {
+                    return Err(invalid());
+                }
+                3 + label.folder.len() + label.program.as_ref().map_or(0, String::len)
+            }
             Self::QueryReply(bytes) => {
                 if bytes.is_empty() || bytes.len() > 1024 {
                     return Err(invalid());
@@ -288,6 +329,20 @@ impl Frame {
         match self {
             Self::ProgramStatus(_) => (),
             Self::ProgramStatusRequest => body.push(0x25),
+            Self::SessionLabelRequest => body.push(0x27),
+            Self::SessionLabel(label) => {
+                body.push(0x28);
+                if let Some(label) = label {
+                    // The bound was checked above. Folder uses the remaining bytes.
+                    let program = label.program.as_deref().unwrap_or_default();
+                    body.push(1);
+                    body.push(u8::try_from(program.len()).map_err(|_| invalid())?);
+                    body.extend_from_slice(program.as_bytes());
+                    body.extend_from_slice(label.folder.as_bytes());
+                } else {
+                    body.push(0);
+                }
+            }
             Self::Hello {
                 version,
                 caps,
@@ -469,6 +524,8 @@ impl Frame {
             }
             0x25 => Self::ProgramStatusRequest,
             0x26 => return decode_program_status(p.0),
+            0x27 => Self::SessionLabelRequest,
+            0x28 => return decode_session_label(p.0),
             0x7f => Self::Error(
                 p.u16()?,
                 String::from_utf8(p.bytes()).map_err(|_| invalid())?,
@@ -480,6 +537,26 @@ impl Frame {
         }
         Ok(frame)
     }
+}
+
+/// Decode the presence byte and length-delimited program name before allocation.
+fn decode_session_label(bytes: &[u8]) -> io::Result<Frame> {
+    let (program, folder) = match bytes {
+        [0] => return Ok(Frame::SessionLabel(None)),
+        [1, length, label @ ..] => label
+            .split_at_checked(usize::from(*length))
+            .ok_or_else(invalid)?,
+        _ => return Err(invalid()),
+    };
+    let program = std::str::from_utf8(program).map_err(|_| invalid())?;
+    let folder = std::str::from_utf8(folder).map_err(|_| invalid())?;
+    if !(program.is_empty() || valid_label(program)) || !valid_label(folder) {
+        return Err(invalid());
+    }
+    Ok(Frame::SessionLabel(Some(SessionLabel {
+        program: (!program.is_empty()).then(|| program.to_owned()),
+        folder: folder.to_owned(),
+    })))
 }
 
 /// Encode validated records without leaving a partial frame on error.

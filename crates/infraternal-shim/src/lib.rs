@@ -36,6 +36,8 @@ mod locale;
 pub mod login;
 #[cfg(all(feature = "host-login", target_os = "linux"))]
 pub mod login_handoff;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod process_label;
 pub mod program_status;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod status_scanner;

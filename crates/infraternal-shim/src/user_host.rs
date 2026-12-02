@@ -10,7 +10,7 @@ use super::{
 use crate::{
     frame::{
         APPROXIMATE_SNAPSHOT, Decoder, Frame, MULTI_WRITER, PROGRAM_STATUS, SEQUENCED_INPUT,
-        SESSION_OWNER, SHARED_WRITER,
+        SESSION_LABEL, SESSION_OWNER, SHARED_WRITER,
     },
     pty::Pty,
     ring::Ring,
@@ -560,6 +560,12 @@ impl Session {
             {
                 p.input_reply = Some(InputReply::Ack);
             }
+            p.report_label(
+                &mut self.pty,
+                self.config.uid,
+                self.ring.head(),
+                self.exit.is_some() && self.drained,
+            )?;
             let current = p.buffer_bytes();
             wire_bytes = wire_bytes - before + current;
             before = current;
@@ -803,6 +809,7 @@ impl Session {
                     request: None,
                     replay_awaits_size: ReplaySizeCheck::default(),
                     echo_hidden_told: false,
+                    label_watch: None,
                 };
                 peer.queue(&Frame::Hello {
                     version: 1,
@@ -812,7 +819,8 @@ impl Session {
                         | SESSION_OWNER
                         | SHARED_WRITER
                         | crate::frame::QUERY_REPLIES
-                        | PROGRAM_STATUS,
+                        | PROGRAM_STATUS
+                        | SESSION_LABEL,
                     session: self.config.session,
                     pid: std::process::id(),
                     cols: self.config.cols,
@@ -1276,6 +1284,7 @@ mod tests {
             request: None,
             replay_awaits_size: ReplaySizeCheck::default(),
             echo_hidden_told: false,
+            label_watch: None,
             pending: Vec::new(),
             written: 0,
             exited_sent: false,

@@ -106,6 +106,7 @@ pub(crate) fn adopt(
         master,
         child: crate::child::OwnedChild::login(peer),
         program_status: Default::default(),
+        session_label: Default::default(),
     })
 }
 

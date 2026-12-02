@@ -563,3 +563,30 @@ fn capability_bits_are_distinct() {
     assert_eq!(CLOSE_SESSION, 64, "preserve the shipped close-session bit");
     assert_eq!(SHELL_CLEANUP, 128, "keep cleanup on the next free bit");
 }
+
+/// A D236 report keeps its boundaries through arbitrary fragmentation.
+#[test]
+fn session_label_has_canonical_bounded_fields() {
+    let report = Frame::SessionLabel(Some(crate::frame::SessionLabel {
+        program: Some("top".into()),
+        folder: "work".into(),
+    }));
+    let wire = report.encode().unwrap();
+    assert_eq!(&wire[4..], b"\x28\x01\x03topwork");
+    for split in 0..=wire.len() {
+        let mut decoder = Decoder::default();
+        let mut frames = decoder.feed(&wire[..split]).unwrap();
+        frames.extend(decoder.feed(&wire[split..]).unwrap());
+        assert_eq!(frames, vec![report.clone()]);
+    }
+    for raw in [
+        b"\x28\x00x".as_slice(),
+        b"\x28\x01\x05top",
+        b"\x28\x01\x00",
+        b"\x28\x01\x00\xff",
+        b"\x28\x01\x00break\n",
+        b"\x28\x02",
+    ] {
+        assert!(Frame::decode(raw).is_err());
+    }
+}

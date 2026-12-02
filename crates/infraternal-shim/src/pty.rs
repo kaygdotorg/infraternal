@@ -178,6 +178,8 @@ pub struct Pty {
     pub child: crate::child::OwnedChild,
     /// Program metadata belongs to the PTY even while no viewer is attached.
     pub(crate) program_status: crate::status_scanner::StatusScanner,
+    /// The shared sampling budget for all readers of this PTY's live labels.
+    pub(crate) session_label: crate::process_label::LabelSampler,
 }
 
 /// Publish a staged directory without replacing even an empty destination.
@@ -751,6 +753,7 @@ impl Pty {
             master,
             child: crate::child::OwnedChild::Local(child),
             program_status: Default::default(),
+            session_label: Default::default(),
         })
     }
 
@@ -801,6 +804,7 @@ impl Pty {
             master,
             child,
             program_status: Default::default(),
+            session_label: Default::default(),
         })
     }
     pub fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()> {
