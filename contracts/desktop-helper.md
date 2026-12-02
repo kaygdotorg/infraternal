@@ -46,14 +46,22 @@ Monotonic timestamps mark the owned-pixel capture request in the native host clo
 | 6 | daemon → helper | Status: `{}` |
 | 7 | daemon → helper | Keyframe: `{}`; request a fresh IDR only for an existing active capture |
 | 8 | daemon → helper | ReleaseInput: `{}`; release held remote input without stopping capture, including during local-input pause |
-| 10 | daemon → helper | Control: `{active:bool}`; server lease starts/stops the existing Mac indicator and clears held input |
 | 9 | daemon → helper | Congested: `{}` or `{kbit_s:u32}`; bounded network pressure feedback, lowers bitrate without lowering capture rate. `kbit_s` (at least 1) is the server's measurement of the viewer's link in kilobits per second: the encoder cuts straight to 85 percent of it and probes no higher for 60 s. Without it the encoder takes its fixed 70 percent step |
+| 10 | daemon → helper | Control: `{active:bool}`; the server lease controls the Mac indicator and clears held input |
+| 11 | daemon → helper | Viewer: `{active:bool}`; parks or resumes an existing Screen sharing capture. Replies with State `{"state":"on","viewer":bool}`. |
 | 65 | helper → daemon | Window inventory JSON |
 | 66 | helper → daemon | Geometry JSON: original/actual point frame, output pixel size, content rectangle, follow/letterbox reason |
 | 67 | helper → daemon | Input result JSON: accepted or local-input pause |
-| 68 | helper → daemon | Status/stop JSON; Status includes read-only `input:{pause_remaining_ms,control_visible}` |
+| 68 | helper → daemon | State JSON; Status includes read-only `input:{pause_remaining_ms,control_visible}`. Viewer includes `viewer:bool`. |
 | 69 | helper → daemon | Fixed public error JSON |
 | 70 | helper → daemon | Encoded frame (binary) |
+
+On relay detach, the node releases held input and sends Viewer with
+`active:false`. The helper keeps capture warm, parks geometry and encoding
+work, and withdraws window resize authority. On resume the private capture
+companion writes its State reply after parked output and before it encodes
+the new keyframe. The reader discards video read ahead at the boundary.
+Only a fresh viewer Size can grant native resize authority again.
 
 Scroll deltas `dx` and `dy` are signed 32-bit integers, matching the public
 wire and native event API. Coordinates and modifier bits retain their bounds.
