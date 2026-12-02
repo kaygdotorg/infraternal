@@ -1944,12 +1944,7 @@ async fn forget_unreachable_host_ends_linked_console_sign_in() {
 
     let mut revocations = f.auth.revocation_events(&f.user);
     let service = removal(&f);
-    let start = service.start_forget(&f.session, host, NOW).await.unwrap();
-    let review = str_field(&start, "review");
-    let result = service
-        .finish_forget_host(&f.session, host, review, NOW)
-        .await
-        .unwrap();
+    let result = service.forget_browser(&f.session, host, NOW).await.unwrap();
     assert_eq!(result["state"], "forgotten");
     assert!(f.auth.session(&console, NOW).await.is_err());
     assert!(revocations.has_changed().unwrap());
@@ -1996,15 +1991,26 @@ async fn removing_account_ends_linked_console_sign_in() {
     assert!(f.auth.session(&console, NOW).await.is_ok());
 
     let mut revocations = f.auth.revocation_events(&member_id);
-    let people = crate::auth::people::People::new(
-        f.auth.clone(),
-        crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
-        crate::remote_runtime::RemoteHosts::default(),
+    let (socket, _peer) = tokio::net::UnixStream::pair().unwrap();
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store.set_auth(f.auth.clone());
+    let people = crate::auth::people_removal::PeopleRemoval::new(
+        store,
+        crate::embedded::EmbeddedAgent::from_test_socket(socket),
+        crate::remote_runtime::RemoteHosts::from_source(None),
     );
-    let start = people.remove_start(&f.session, member, NOW).await.unwrap();
-    let review = str_field(&start, "review");
+    let action = TapAction::PeopleRemove {
+        id: member_id.clone(),
+    };
+    sqlx::query("UPDATE sessions SET fresh=?,tap_action=? WHERE token_hash=?")
+        .bind(NOW)
+        .bind(super::action_tap::digest(&action))
+        .bind(hash(&f.session))
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     people
-        .remove_finish(&f.session, member, review, NOW)
+        .remove(&f.auth, &f.session, member_id.clone(), NOW)
         .await
         .unwrap();
 
