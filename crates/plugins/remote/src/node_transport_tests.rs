@@ -57,3 +57,56 @@ async fn another_node_another_ca_or_another_kind_of_certificate_is_refused() {
     let (_, client) = handshake(&identity, &[], host).await;
     assert!(client.is_err());
 }
+
+/// Dial the node at `address` with a plain TLS 1.3 client that offers `alpn` (or none).
+async fn dial_with(address: SocketAddr, alpn: Option<&[u8]>) {
+    let mut config = SslConnector::builder(SslMethod::tls_client()).unwrap();
+    config.set_verify(SslVerifyMode::NONE);
+    if let Some(alpn) = alpn {
+        config.set_alpn_protos(alpn).unwrap();
+    }
+    let ssl = config
+        .build()
+        .configure()
+        .unwrap()
+        .verify_hostname(false)
+        .use_server_name_indication(false)
+        .into_ssl("")
+        .unwrap();
+    let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut stream = tokio_openssl::SslStream::new(ssl, Carrier::Tcp(socket)).unwrap();
+    // The client may or may not finish its own handshake; only the node's verdict counts.
+    let _ = Pin::new(&mut stream).connect().await;
+}
+
+/// A peer that offers no protocol, or another one, is refused by the node, so
+/// nothing but this contract's framing is ever spoken on the listener.
+#[tokio::test]
+async fn a_peer_that_does_not_select_the_node_protocol_is_refused() {
+    let ca = node_fixtures::root();
+    let identity = node_fixtures::host(&ca, Uuid::new_v4());
+    let config = acceptor(&identity).unwrap();
+    for offered in [
+        None,
+        Some(&b"\x08http/1.1"[..]),
+        Some(&b"\x12infraternal/node/2"[..]),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let node = async {
+            let (socket, _) = listener.accept().await?;
+            accept(socket, &config).await
+        };
+        let (node, ()) = tokio::join!(node, dial_with(address, offered));
+        assert!(node.is_err(), "{offered:?}");
+    }
+    // The right protocol, on the same dial, is accepted.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let node = async {
+        let (socket, _) = listener.accept().await?;
+        accept(socket, &config).await
+    };
+    let (node, ()) = tokio::join!(node, dial_with(address, Some(ALPN)));
+    assert!(node.is_ok());
+}

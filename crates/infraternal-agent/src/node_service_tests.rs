@@ -641,3 +641,99 @@ fn the_largest_valid_admission_fits_before_the_peer_is_admitted() {
     );
     assert!(unhex(&format!("{permission}ff"), MAX_PERMISSION).is_none());
 }
+
+/// A stand-in service that answers every admission and then holds the connection.
+struct Hold;
+
+impl Handler for Hold {
+    fn serves(&self, _: &Grant) -> bool {
+        true
+    }
+
+    fn serve(self: Arc<Self>, mut admitted: Admitted) -> Served {
+        Box::pin(async move {
+            admitted.accept(&serde_json::json!({})).await?;
+            // Held until the client closes, as a real service is.
+            while admitted.receive.next(&admitted.connection).await.is_ok() {}
+            Ok(())
+        })
+    }
+}
+
+/// One subject holds at most [`SUBJECT_CONNECTIONS`] admitted connections at a
+/// time, and a closed one frees its place, so one person cannot exhaust the
+/// node's handlers (D214).
+#[tokio::test]
+async fn a_subject_is_held_to_its_connection_bound() {
+    let directory = crate::socket_test_dir("state/x");
+    let state = sessions::state(Some(directory.path().join("state"))).unwrap();
+    let ca = node_fixtures::root();
+    let host = Uuid::new_v4();
+    let leaf = node_fixtures::host(&ca, host);
+    let service = NodeService::new(
+        Node {
+            host,
+            roots: vec![ca.certificate.clone()],
+            identity: Box::new(move || {
+                Ok(Identity {
+                    certificate: leaf.certificate.clone(),
+                    key: leaf.key.clone(),
+                })
+            }),
+            state,
+        },
+        vec![Arc::new(Hold)],
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (_mesh, views) = watch::channel(Some(view(IpAddr::from([127, 0, 0, 1]))));
+    let _accept = Owned(tokio::spawn(service.accept_on(listener, views)));
+    let grant = node_fixtures::grant_key(&ca);
+    let person = Uuid::new_v4();
+    let connect = || async {
+        let key = PKey::generate_ed25519().unwrap();
+        let permission = Permission::new(
+            Subject::Person(person),
+            host,
+            Grant::TerminalAttach {
+                session: Uuid::new_v4(),
+            },
+            vec![Scope::Read],
+            key.raw_public_key().unwrap().try_into().unwrap(),
+            now(),
+            now() + 60,
+        );
+        let signed = node_permission::sign(&permission, &grant.certificate, &grant.key).unwrap();
+        tokio::time::timeout(
+            BOUND,
+            Client::admit(
+                address,
+                host,
+                std::slice::from_ref(&ca.certificate),
+                &signed,
+                &key,
+                serde_json::Value::Null,
+                None,
+            ),
+        )
+        .await
+        .expect("admission hung")
+    };
+    let mut held = Vec::new();
+    for _ in 0..SUBJECT_CONNECTIONS {
+        held.push(connect().await.expect("within the bound"));
+    }
+    assert!(connect().await.is_err(), "one more than the bound");
+    drop(held.pop());
+    // The node notices the closed connection on its own schedule.
+    let mut freed = false;
+    for _ in 0..100 {
+        if connect().await.is_ok() {
+            freed = true;
+            break;
+        }
+        // sleep: the node frees the slot when it sees the close.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(freed, "a closed connection frees its place");
+}
