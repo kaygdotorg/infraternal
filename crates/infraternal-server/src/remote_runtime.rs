@@ -275,14 +275,12 @@ impl TerminalOpenGuard {
             None => return Err(AgentError::Unavailable),
         }
         actor.restore_login(person).await?;
-        sqlx::query(
-            "UPDATE remote_hosts SET login_restore_pending=0 WHERE id=? AND owner_id=?",
-        )
-        .bind(host.as_bytes().as_slice())
-        .bind(owner)
-        .execute(pool)
-        .await
-        .map_err(|_| AgentError::Unavailable)?;
+        sqlx::query("UPDATE remote_hosts SET login_restore_pending=0 WHERE id=? AND owner_id=?")
+            .bind(host.as_bytes().as_slice())
+            .bind(owner)
+            .execute(pool)
+            .await
+            .map_err(|_| AgentError::Unavailable)?;
         Ok(())
     }
 }

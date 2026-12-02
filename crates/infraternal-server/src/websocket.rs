@@ -3332,9 +3332,7 @@ async fn open_terminal(
         .await
         .map_err(|_| crate::embedded::AgentError::Unavailable)?;
     #[cfg(feature = "remote")]
-    if restore_pending
-        && let (Some(host), Some(admission)) = (host, &terminal_admission)
-    {
+    if restore_pending && let (Some(host), Some(admission)) = (host, &terminal_admission) {
         admission
             .restore_approved_login(&state.pool, host, person, &agent)
             .await?;
@@ -3487,7 +3485,11 @@ async fn terminal_agent(
 /// Run this before telling a person anything about a host the browser named: a host ID from the
 /// browser is untrusted, and a non-owner must learn nothing about it, not even that it exists.
 #[cfg(feature = "remote")]
-async fn owns_remote_host(state: &WebSocketState, user: &str, host: uuid::Uuid) -> Result<bool, ()> {
+async fn owns_remote_host(
+    state: &WebSocketState,
+    user: &str,
+    host: uuid::Uuid,
+) -> Result<bool, ()> {
     sqlx::query_scalar("SELECT login_restore_pending FROM remote_hosts WHERE id=? AND owner_id=? AND revoked_at IS NULL AND mode IN ('rootless','rootful')")
         .bind(host.as_bytes().as_slice()).bind(user).fetch_optional(&state.pool).await.map_err(|_|())?.ok_or(())
 }
