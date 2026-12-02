@@ -110,6 +110,8 @@ struct Entry {
     enabled: AtomicBool,
     epoch: AtomicU64,
     tasks: Mutex<Vec<Arc<Task>>>,
+    #[cfg(all(feature = "mesh", feature = "remote"))]
+    mesh_commit: tokio::sync::RwLock<()>,
 }
 
 /// The Mesh instance that reviewed an approval. Switching Mesh off retires it.
@@ -120,7 +122,6 @@ pub(crate) struct MeshApprovalRuntime {
     pub(crate) service: infraternal_plugin_mesh::api::MeshService,
     entry: Arc<Entry>,
     epoch: u64,
-    changes: watch::Receiver<()>,
 }
 
 #[cfg(all(feature = "mesh", feature = "remote"))]
@@ -131,10 +132,10 @@ impl MeshApprovalRuntime {
             && self.entry.epoch.load(Ordering::Acquire) == self.epoch
     }
 
-    /// End the wait as soon as the original writer's feature generation retires.
-    pub(crate) async fn retired(&self) {
-        let mut changes = self.changes.clone();
-        while self.active() && changes.changed().await.is_ok() {}
+    /// Order the irreversible commit and its notification against retirement.
+    pub(crate) async fn commit_guard(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let guard = self.entry.mesh_commit.read().await;
+        self.active().then_some(guard)
     }
 }
 // Wake socket lifecycle delivery even when a worker returns, panics or is cancelled.
@@ -264,6 +265,8 @@ impl PluginRuntime {
                     enabled: AtomicBool::new(enabled),
                     epoch: AtomicU64::new(1),
                     tasks: Mutex::new(Vec::new()),
+                    #[cfg(all(feature = "mesh", feature = "remote"))]
+                    mesh_commit: tokio::sync::RwLock::new(()),
                 })
             })
             .collect();
@@ -283,13 +286,11 @@ impl PluginRuntime {
     /// Use the Mesh plugin's own service so deletion wakes its live watchers.
     #[cfg(all(feature = "mesh", feature = "remote"))]
     pub(crate) fn mesh_approval_runtime(&self) -> Option<MeshApprovalRuntime> {
-        let changes = self.inner.changed.subscribe();
         let entry = self.device_mesh_entry()?;
         let runtime = MeshApprovalRuntime {
             service: self.inner.mesh.clone()?,
             entry: entry.clone(),
             epoch: entry.epoch.load(Ordering::Acquire),
-            changes,
         };
         runtime.active().then_some(runtime)
     }
@@ -462,6 +463,14 @@ impl PluginRuntime {
             self.persist_setting(id, enabled, host).await?;
         }
         let tasks = {
+            // A deletion holds the reader through commit and publication. Release
+            // this guard before persisting the switch, which may need SQLite's writer.
+            #[cfg(all(feature = "mesh", feature = "remote"))]
+            let _mesh_commit = if id == "mesh" && !enabled {
+                Some(entry.mesh_commit.write().await)
+            } else {
+                None
+            };
             let mut tasks = entry
                 .tasks
                 .lock()

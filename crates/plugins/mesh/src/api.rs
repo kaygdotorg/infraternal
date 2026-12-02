@@ -227,10 +227,20 @@ pub struct NodeIdInput {
     pub node_id: u64,
 }
 
+/// Keeps the host runtime's Mesh generation alive through commit and publication.
+pub type MeshDeletionCommit<'a> = infraternal_plugin_api::Operation<
+    'a,
+    Result<Option<tokio::sync::RwLockReadGuard<'a, ()>>, MeshApiError>,
+>;
+
 /// Rechecks the exact tap in the transaction that removes a Mesh member.
 pub trait MeshDeletionApproval: Send + Sync {
     /// Return the immutable target and account named by the approval.
     fn target(&self) -> (&str, &MeshDeletionTarget);
+    /// Fence retirement at commit. Deployments without a switchable runtime need no fence.
+    fn commit_guard(&self) -> MeshDeletionCommit<'_> {
+        Box::pin(async { Ok(None) })
+    }
     /// Recheck live authority and write the approval receipt under the writer lock.
     fn authorize<'a>(
         &'a self,
@@ -1333,6 +1343,7 @@ impl MeshService {
                 now,
                 json!({"node_id":id,"name":request.name,"host_id":request.host_id}),
                 None,
+                None,
             )
             .await?;
         Ok((
@@ -1382,6 +1393,7 @@ impl MeshService {
             now,
             json!({"node_id":id,"last_rtt_us":request.last_rtt_us}),
             Some(scopes.into_iter().collect()),
+            None,
         )
         .await
     }
@@ -1424,6 +1436,7 @@ impl MeshService {
             now,
             json!({"node_id":id,"name":request.name}),
             Some(scopes.into_iter().collect()),
+            None,
         )
         .await
     }
@@ -1458,7 +1471,6 @@ impl MeshService {
         if &current != reviewed {
             return Err(MeshApiError::Conflict);
         }
-        proof.authorize(&mut tx, now).await?;
         // Member removal and its reconnect refusal are one writer transaction.
         // Public unbound inventory has no host capability to retire.
         sqlx::query("INSERT INTO mesh_dataplane_removed(host) SELECT dataplane_host FROM mesh_nodes WHERE id=? AND dataplane_host IS NOT NULL ON CONFLICT(host) DO NOTHING").bind(id).execute(&mut *tx).await.map_err(|error| map_sql_error(error))?;
@@ -1482,6 +1494,7 @@ impl MeshService {
                 now,
                 json!({"node_id":id,"dependent_grants":reviewed.dependent_grants}),
                 Some(scopes.into_iter().collect()),
+                Some(proof),
             )
             .await?;
         Ok(revision)
@@ -1508,6 +1521,7 @@ impl MeshService {
             &request.name,
             now,
             json!({"name":request.name}),
+            None,
             None,
         )
         .await
@@ -1555,6 +1569,7 @@ impl MeshService {
             now,
             json!({"name":request.name,"new_name":request.new_name}),
             Some(changed_scopes),
+            None,
         )
         .await
     }
@@ -1588,6 +1603,7 @@ impl MeshService {
             &request.name,
             now,
             json!({"name":request.name}),
+            None,
             None,
         )
         .await
@@ -1648,6 +1664,7 @@ impl MeshService {
             now,
             detail,
             Some(changed_scopes),
+            None,
         )
         .await
     }
@@ -1695,6 +1712,7 @@ impl MeshService {
                 now,
                 json!({"name":request.name,"grant_id":id}),
                 Some(changed_scopes),
+                None,
             )
             .await?;
         Ok((
@@ -1761,6 +1779,7 @@ impl MeshService {
             now,
             json!({"name":request.name,"side":column}),
             Some(changed_scopes),
+            None,
         )
         .await
     }
@@ -1802,6 +1821,7 @@ impl MeshService {
             now,
             json!({"name":request.name}),
             Some(changed_scopes),
+            None,
         )
         .await
     }
@@ -1844,6 +1864,7 @@ impl MeshService {
             now,
             json!({"name":request.name,"new_name":request.new_name}),
             Some(changed_scopes),
+            None,
         )
         .await
     }
@@ -1914,6 +1935,7 @@ impl MeshService {
             now,
             json!({"name":request.name,"actions":request.actions}),
             None,
+            None,
         )
         .await
     }
@@ -1939,6 +1961,7 @@ impl MeshService {
             &request.user_id,
             now,
             json!({"user_id":request.user_id,"role":request.role}),
+            None,
             None,
         )
         .await
@@ -1967,6 +1990,7 @@ impl MeshService {
         now: i64,
         detail: Value,
         scopes: Option<BTreeSet<String>>,
+        deletion: Option<&dyn MeshDeletionApproval>,
     ) -> Result<u64, MeshApiError> {
         let revision: i64 = sqlx::query_scalar(
             "UPDATE mesh_state SET revision=revision+1 WHERE singleton=1 RETURNING revision",
@@ -1994,6 +2018,15 @@ impl MeshService {
         {
             return Err(MeshApiError::FreshRequired);
         }
+        // A queued deletion must see a retired generation. Once the SQLite
+        // worker accepts COMMIT, keep the result and publication owned here.
+        let _commit = if let Some(proof) = deletion {
+            let guard = proof.commit_guard().await?;
+            proof.authorize(&mut tx, now).await?;
+            guard
+        } else {
+            None
+        };
         tx.commit().await.map_err(|error| map_sql_error(error))?;
         let _ = self.updates.send(MeshChange {
             revision,

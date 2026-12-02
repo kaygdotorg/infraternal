@@ -28,6 +28,17 @@ impl MeshDeletionApproval for ApprovedMemberDeletion {
         (&self.grant.person, &self.target)
     }
 
+    /// Hold the issuing generation until SQLite commits and watchers see it.
+    fn commit_guard(&self) -> infraternal_plugin_mesh::api::MeshDeletionCommit<'_> {
+        Box::pin(async {
+            self.mesh
+                .commit_guard()
+                .await
+                .map(Some)
+                .ok_or(MeshApiError::Denied)
+        })
+    }
+
     /// Recheck both sessions and the passkey under the Mesh writer lock.
     fn authorize<'a>(
         &'a self,
@@ -35,9 +46,6 @@ impl MeshDeletionApproval for ApprovedMemberDeletion {
         now: i64,
     ) -> Operation<'a, std::result::Result<(), MeshApiError>> {
         Box::pin(async move {
-            if !self.mesh.active() {
-                return Err(MeshApiError::Denied);
-            }
             let person = &self.grant.person;
             super::super::require_live_session_tx(tx, &self.grant.key, person, now)
                 .await
@@ -164,11 +172,7 @@ impl PeopleCommands {
         let store = self.clone();
         let auth = auth.clone();
         tokio::spawn(async move {
-            let result = tokio::select! {
-                biased;
-                () = proof.mesh.retired() => Err(MeshApiError::Denied),
-                result = proof.mesh.service.delete_approved_member(&proof, now) => result,
-            };
+            let result = proof.mesh.service.delete_approved_member(&proof, now).await;
             store
                 .settle_run(&auth, &proof.grant, result.is_err(), now)
                 .await?;
