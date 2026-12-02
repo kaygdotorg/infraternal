@@ -8,6 +8,8 @@ export function mountFrameMeter(stage: HTMLElement): () => void {
   meter.setAttribute("aria-label", "Frame rate");
   meter.setAttribute("aria-live", "off");
   stage.append(meter);
+  // The windows leave room under their last line while it shows (clusters.css).
+  stage.dataset.frameMeter = "";
   let frame = 0;
   let start: number | undefined;
   let frames = 0;
@@ -40,5 +42,6 @@ export function mountFrameMeter(stage: HTMLElement): () => void {
     document.removeEventListener("visibilitychange", sync);
     cancelAnimationFrame(frame);
     meter.remove();
+    delete stage.dataset.frameMeter;
   };
 }
