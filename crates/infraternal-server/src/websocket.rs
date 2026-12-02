@@ -291,7 +291,7 @@ impl WebSocketState {
             let ends = hosts.grant_keys().ends().clone();
             ends.bind(pool.clone());
             let wake = ends.clone();
-            auth.on_sign_out(Arc::new(move |_| wake.poke()));
+            auth.on_sign_out(Arc::new(move || wake.poke()));
             tokio::spawn(ends.run(
                 crate::node_sign_in::sender(hosts.clone()),
                 crate::node_sign_in::grant_reader(pool.clone()),
@@ -2425,23 +2425,36 @@ where
                 NO_SESSION
             };
             let host_id = owned_host.flatten();
-            let Ok((input_acked, writer_stream)) = claim_writer(
-                state,
-                user_id,
-                connection_id,
-                stream_id,
-                &session,
-                Some(&crate::auth::hash(session_token)),
-            )
-            .await
-            else {
+            // An attach runs as the account the shell already runs as: when the
+            // rules no longer allow that account, the stream ends like a gone shell.
+            #[cfg(feature = "remote")]
+            let account_refused = match host_id {
+                Some(host) => !shell_account_allowed(state, user_id, host, session).await,
+                None => false,
+            };
+            #[cfg(not(feature = "remote"))]
+            let account_refused = false;
+            let claimed = if account_refused {
+                Err(())
+            } else {
+                claim_writer(
+                    state,
+                    user_id,
+                    connection_id,
+                    stream_id,
+                    &session,
+                    Some(&crate::auth::hash(session_token)),
+                )
+                .await
+            };
+            let Ok((input_acked, writer_stream)) = claimed else {
                 // A session that ended, or one this account never had, gets the final
                 // stream Close instead of losing the whole socket: the browser would
                 // reconnect and attach again at once, forever (#158). Every other
                 // refusal (authority, the writer limit, the database) still closes it.
                 let authority = authority_read(state, user_id, session_token).await;
                 if authority == AuthorityRead::Live
-                    && session_gone(&state.pool, user_id, &session).await?
+                    && (account_refused || session_gone(&state.pool, user_id, &session).await?)
                 {
                     let close = if owned_host.is_some() {
                         let mut close = CloseRecord::new(
@@ -3379,6 +3392,9 @@ async fn open_terminal(
     let grant = crate::login_access::grant(&state.pool, user_id, host)
         .await
         .map_err(|_| crate::embedded::AgentError::Unavailable)?;
+    // Kept for the shell's record: a later attach is checked against it.
+    #[cfg(feature = "remote")]
+    let shell_account = account.clone();
     let opened = match tokio::time::timeout(
         connect_timeout,
         agent.open_for_with_metadata(
@@ -3432,8 +3448,48 @@ async fn open_terminal(
         eprintln!("remote terminal open stage=session-persist result=unavailable");
         return Err(crate::embedded::AgentError::Unavailable);
     }
+    #[cfg(feature = "remote")]
+    if let Some(host) = host {
+        state
+            .remote_hosts
+            .grant_keys()
+            .ends()
+            .note_shell(
+                uuid::Uuid::from_bytes(session_id),
+                host,
+                user_id,
+                shell_account.as_deref(),
+                crate::node_sign_in::unix_now(),
+            )
+            .await;
+    }
     state.sessions_changed();
     Ok(opened)
+}
+
+/// Whether the person's rules, read now, still allow the account the shell
+/// `session` on `host` runs as. A shell with no recorded account (or the node's
+/// default account) is left to the node, which checks the grant it is given.
+#[cfg(feature = "remote")]
+async fn shell_account_allowed(
+    state: &WebSocketState,
+    user_id: &str,
+    host: uuid::Uuid,
+    session: [u8; 16],
+) -> bool {
+    match state
+        .remote_hosts
+        .grant_keys()
+        .ends()
+        .shell_account(uuid::Uuid::from_bytes(session))
+        .await
+    {
+        Ok(Some(Some(account))) => crate::login_access::grant(&state.pool, user_id, Some(host))
+            .await
+            .is_ok_and(|grant| crate::node_sign_in::allows_account(&grant, Some(&account))),
+        Ok(_) => true,
+        Err(()) => false,
+    }
 }
 
 /// The browser identifies the session. Only the account's persisted row selects its host.

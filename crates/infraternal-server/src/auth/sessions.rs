@@ -575,10 +575,18 @@ impl Auth {
         }
     }
 
-    /// Have `observer` told the stored hash of every sign-in a logout ends, once
-    /// per server; a second registration is ignored (#580, provisional).
+    /// Have `observer` told whenever sign-ins end (a logout, a person's removal, a
+    /// recovery), once per server; a second registration is ignored (#580).
     pub(crate) fn on_sign_out(&self, observer: super::SignOutObserver) {
         let _ = self.sign_out_observer.set(observer);
+    }
+
+    /// Tell the observer that sign-ins ended outside a logout (a person's
+    /// removal or a recovery), after the change committed.
+    pub(crate) fn sessions_ended(&self) {
+        if let Some(observer) = self.sign_out_observer.get() {
+            observer();
+        }
     }
 
     /// Revoke the current session immediately.
@@ -612,7 +620,7 @@ impl Auth {
             .await?;
             if let Some(user) = users.pop() {
                 if let Some(observer) = sign_out_observer.get() {
-                    observer(&session_hash);
+                    observer();
                 }
                 revocations.publish(&user, Some(session_hash));
             }

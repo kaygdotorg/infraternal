@@ -1454,11 +1454,10 @@ pub(crate) async fn compiled_with_hosts(
         #[cfg(feature = "desktop")]
         Arc::new(infraternal_plugin_desktop::server::DesktopServer::new(50)),
         #[cfg(all(feature = "ssh", feature = "mesh", feature = "remote"))]
-        Arc::new(crate::mesh_ssh::MeshSshPlugin::new(
-            pool.clone(),
-            hosts.ca_source(),
-            public_origin,
-        )),
+        Arc::new(
+            crate::mesh_ssh::MeshSshPlugin::new(pool.clone(), hosts.ca_source(), public_origin)
+                .with_ends(hosts.grant_keys().ends().clone()),
+        ),
     ];
     PluginRuntime::new(plugins, "server")
         .with_store(pool.clone())

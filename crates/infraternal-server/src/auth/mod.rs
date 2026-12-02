@@ -239,8 +239,9 @@ impl Pending {
     }
 }
 
-/// What is told the stored hash of a sign-in that a logout just ended.
-pub(crate) type SignOutObserver = Arc<dyn Fn(&str) + Send + Sync>;
+/// What is told that sign-ins ended (a logout, a removal, a recovery). It is
+/// told nothing more: whoever listens reads the database for what ended.
+pub(crate) type SignOutObserver = Arc<dyn Fn() + Send + Sync>;
 
 /// Shared auth library state. Configure the public HTTPS origin explicitly; proxy headers cannot change it.
 #[derive(Clone)]
@@ -254,7 +255,7 @@ pub struct Auth {
     db: Option<infraternal_db::Database>,
     webauthn: Arc<Webauthn>,
     origin: String,
-    /// Told the stored hash of each sign-in that a logout ended (#580, provisional).
+    /// Told when sign-ins ended, so direct node connections under them can be cut (#580).
     sign_out_observer: Arc<std::sync::OnceLock<SignOutObserver>>,
     system_service: bool,
     pending: Arc<Mutex<Pending>>,
