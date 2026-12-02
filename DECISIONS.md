@@ -6159,3 +6159,10 @@ access (#341 B19).
      - **Secrets.** "let's get the human side working first!": import and AutoFill.
      - **Docs** carry a matrix of what Community and Enterprise can do.
      - **Job names** start with CE or EE.
+
+431. **Screen sharing is the umbrella name (owner, 2026-12-02, #580, #146;
+     extends D421, D427; renames "app windows" and "remote screen" for people):**
+     the feature, the machine's switch and the action in rules are called
+     **Screen sharing**. Its three kinds are **Screen** (the whole screen),
+     **App** (one app's window) and **Browser** (the server browser). They open
+     in Console beside terminals. Older decisions keep their words.
