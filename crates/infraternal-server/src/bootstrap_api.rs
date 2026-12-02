@@ -45,6 +45,7 @@ struct Api {
     ssh_key: Arc<dyn SshKeySource>,
 }
 
+/// Admitted key and review context for one authenticated setup stream.
 #[cfg(feature = "remote")]
 #[derive(Clone)]
 struct ApiKeyCaller {
@@ -194,6 +195,7 @@ impl ConfirmationAuthority for LiveConfirmation {
     }
 }
 
+/// Authenticate one setup stream before allocating a socket or reading its target.
 async fn upgrade(
     State(api): State<Arc<Api>>,
     #[cfg(feature = "remote")] source: Option<axum::Extension<crate::runtime::ClientAddress>>,

@@ -588,6 +588,7 @@ async fn list_hosts(server: &Url, api_key: &str, input: Value) -> Result<Value, 
     ))
 }
 
+/// Bound setup time, including the root approval window where requested.
 async fn add_host(
     command: &str,
     server: &Url,
@@ -614,7 +615,7 @@ async fn add_host(
     Ok(result)
 }
 
-// Keep progress, captured failure detail and stream closure handling in one loop.
+/// Read approval and progress on the same setup stream until it settles.
 async fn add_host_stream(
     command: &str,
     server: &Url,
