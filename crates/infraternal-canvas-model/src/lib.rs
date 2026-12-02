@@ -13,3 +13,6 @@ pub mod reducer;
 
 /// Splitting of columns and row bands, used by the reducer; internal to this crate.
 mod tiling;
+
+/// The shared layout for the column-based app shell (D418, D421, D423, D424).
+pub mod shell;

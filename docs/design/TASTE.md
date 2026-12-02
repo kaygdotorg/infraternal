@@ -323,3 +323,13 @@ Related documents: `segmented-selection.md` and `toast.md` in this folder.
 | **Shaders have their own tab and move visibly.** An info panel says they use more power and holds "Animate only on power". Pictures can be added. | "I added the charger to my laptop and did not see the shader moving? maybe it is too slow?" | Pick each shader: movement is clear within 2 seconds. |
 | **No animation for keyboard actions.** A search pick with Enter opens at once; only a click or tap may morph. | "no, none for keyboard actions" | Enter on a result: full size in the first frame. |
 | **A panel closes toward where it came from.** The cheat sheet opened by a key just goes away; it never shrinks to the top of the page. | "it morphs / minimises back to the top which does not make sense?" | Open with Cmd+/ and close with Esc and a click outside. |
+
+## Owner additions, 2026-12-03 (#691, shell preview on a real iPhone)
+
+| Rule | Owner said | Check |
+|---|---|---|
+| **The background reaches every screen edge.** In Safari and in the home-screen app, the background, dims and sheets paint under the status bar and the bottom bar. Only content obeys the safe areas. | "you're not accounting for the ios safe areas?" | Real iPhone or simulator, Safari and home-screen app, light and dark: no solid band at the top or the bottom. |
+| **Phone pages keep their heading.** When the H1 scrolls away, it becomes one compact row below the status bar, inside the progressive blur. Never a two-row band (D427, D432). | "there's no sticky header when i scroll on mobile?" | Scroll every phone page; the heading stays and a tap scrolls to the top. |
+| **The Liquid tab bar has a rim of light.** A thin specular highlight follows the shape of the bar and the search orb. The bar takes its colour from what is behind it. The icon in the lens stays sharp and whole. | "there's no specular highlights on the tab bar that were there? what can we do to make it more like the ios tab bar? great job on the drag state btw." | Compare side by side with a native tab bar at device pixels, at rest and during a drag. |
+| **An animated shader never costs smoothness.** Frosted surfaces over a moving background keep the 8.3 ms frame. | "having a shader animating with the frosted preset causes a lot of lag, please measure and optimize this" | Measured frame times with the shader on: idle, scroll, drag and typing. |
+| **The phone web app feels like a real mobile app.** | "please pay attention to detail. we want our mobile web app/pwa to feel like a real mobile app." | Walk every phone page in Safari and as the home-screen app: edges, scrolling, press states, keyboard. |
