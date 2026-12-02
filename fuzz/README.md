@@ -136,6 +136,13 @@ never capture real browser cookies.
 of QR unlock (#609) up to 4 KiB of arbitrary text. Its seed is the code in
 `contracts/vectors/secrets/qr-unlock-v1.json`.
 
+Its seeds come from `python3 fuzz/seed_secrets_qr.py`: the scanned code, one valid
+`QrStart`, `QrRequest`, `QrApproval` and `QrAnswer`, and edge cases (an unknown
+field, a lifetime of 60 and of 61 seconds, a short nonce, a long ciphertext, a
+positional array). `crates/plugins/secrets/tests/qr_fuzz_seeds.rs` replays all of
+them on the stable toolchain. The corpus folder is ignored by git, so new seeds are
+added with `git add -f`.
+
   cargo +nightly fuzz run secrets_qr_parse corpus/secrets_qr_parse
 
 ## Campaign targets of 2026-11-21 (#561)
