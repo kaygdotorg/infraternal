@@ -14,11 +14,15 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { chromium, type Page } from "playwright";
 import { audit, measure, type Measures } from "./shell-measure";
 
+/** The origin that serves the approved mockup. */
 const MOCK = process.env.MOCK ?? "http://localhost:47100";
+/** The origin that serves the product build. */
 const PORT = process.env.PORT ?? "http://localhost:47210";
+/** The shared colour scheme used for both builds. */
 const THEME = process.env.THEME ?? "ink";
 /** The widths the owner asked for: three desktops and the two current phone widths. */
 const DESKTOP = [[1440, 900], [1100, 800], [820, 900]] as const;
+/** Phone viewports measured in CSS pixels. */
 const PHONE = [[393, 852], [375, 812]] as const;
 
 /** One state of the mockup and the product page that shows the same thing. */
@@ -52,8 +56,13 @@ async function terminal(page: Page): Promise<void> {
 /** Opens a terminal with two windows beside it and gives it the keys: the mockup's Console, whose first window is active. */
 async function terminals(page: Page): Promise<void> {
   await terminal(page);
-  for (let i = 0; i < 2; i++) { await page.locator(".sh-column > .ui-window:visible [data-action='split-right']").last().dispatchEvent("click"); await page.waitForTimeout(300); }
+  for (let i = 0; i < 2; i++) {
+    await page.locator(".sh-column > .ui-window:visible [data-action='split-right']").last().dispatchEvent("click");
+    // sleep: the split settles before its new window becomes the next split target.
+    await page.waitForTimeout(300);
+  }
   await page.locator(".sh-column > .ui-window:visible .terminal-host").first().dispatchEvent("pointerdown");
+  // sleep: the capture uses the focused window after its focus transition.
   await page.waitForTimeout(300);
 }
 /** Moves a window by its title towards a point of another one, and keeps the pointer down. */
@@ -65,11 +74,17 @@ async function drag(page: Page, from: number, to: number, fx: number, fy: number
   await page.mouse.move(pill.x + pill.width / 2 + 20, pill.y + pill.height / 2 + 20, { steps: 4 });
   await page.mouse.move(target.x + target.width * fx, target.y + target.height * fy, { steps: 12 });
 }
+/** Opens the first Mesh node and waits for the details. */
 const node = async (page: Page): Promise<void> => { await page.locator(".ui-grouped-row").first().click(); await page.locator(".ui-kv-row").first().waitFor(); };
+/** Opens Search through its visible button. */
 const search = async (page: Page): Promise<void> => { await page.getByRole("button", { name: "Search" }).first().click(); };
+/** Searches for the Quick Terminal results. */
 const quick = async (page: Page): Promise<void> => { await search(page); await page.locator("#palette-results, .palette input").first().waitFor(); await page.keyboard.type("quick terminal"); };
+/** Reports a mockup section with no live source. */
 const NO_SECTION = "the product has no such section yet (no server data behind it)";
+/** Reports a saved view that needs the account workspace binding. */
 const NO_WORKSPACES = "workspaces are a later slice: the product has no stored workspaces";
+/** Reports a preview state absent from the test server. */
 const NO_SERVER = "the server gives no such state";
 
 /** Every state of the mockup's list, in its order. */
@@ -189,6 +204,7 @@ async function addRule(page: Page): Promise<void> {
 /** Goes to an address of the open shell. */
 async function go(page: Page, hash: string): Promise<void> {
   await page.evaluate((to) => { location.hash = to; }, hash);
+  // sleep: wait out the route transition before measuring its window.
   await page.waitForTimeout(500);
 }
 
@@ -196,8 +212,10 @@ async function go(page: Page, hash: string): Promise<void> {
 async function openMock(page: Page, row: Row): Promise<void> {
   await page.goto(`${MOCK}/index.html?mock=1&proto=shell&${row.query}&theme=${THEME}&reset=1`);
   await page.waitForSelector("html[data-shell-ready]");
+  // sleep: the mockup's ready marker precedes its first window transition.
   await page.waitForTimeout(700);
   await row.mock?.(page);
+  // sleep: sample the state after the action's motion settles.
   await page.waitForTimeout(500);
 }
 
@@ -224,10 +242,13 @@ async function openPort(page: Page, row: Row): Promise<void> {
     const hash = row.hash!.replace(/\?.*/, "");
     if (hash !== "#/settings/themes") await go(page, hash);
   }
+  // sleep: the initial shell placement settles before the audit action.
   await page.waitForTimeout(700);
   await row.port?.(page);
+  // sleep: the audit compares the resting layout after the action.
   await page.waitForTimeout(600);
   if (row.size) await page.evaluate((scale) => { document.documentElement.style.setProperty("--ui-scale", String(scale)); dispatchEvent(new Event("resize")); }, row.size / 100);
+  // sleep: the changed UI scale is laid out before the screenshot.
   await page.waitForTimeout(200);
 }
 /** The address of an approval request, as the CLI prints it. */
@@ -235,6 +256,7 @@ const APPROVAL = `#action-approval=${"A".repeat(43)}`;
 
 /** The design of every kind of element on screen: for each set of classes, every value that its elements have. */
 type Looks = Record<string, Record<string, string[]>>;
+/** Captures comparable styles for the shared kinds of visible controls. */
 function looks(page: Page): Promise<Looks> {
   return page.evaluate(() => {
     const PROPS = ["font-size", "line-height", "font-weight", "letter-spacing", "color", "background-color", "border-top-left-radius", "border-top-width", "border-top-color", "padding", "column-gap", "row-gap", "min-height", "box-shadow", "backdrop-filter", "opacity", "transition-property", "transition-duration", "transition-timing-function", "animation-name", "animation-duration", "cursor"];
@@ -276,7 +298,9 @@ function compareLooks(mock: Looks, port: Looks): Delta[] {
 
 const [, , folder = "audit", ...names] = process.argv;
 mkdirSync(folder, { recursive: true });
+/** The renderer shared by both sides of every comparison. */
 const browser = await chromium.launch();
+/** The audit rows written with their screenshots and measurements. */
 const results: unknown[] = [];
 /** Puts the two pictures beside each other. */
 const pair = await browser.newPage();
