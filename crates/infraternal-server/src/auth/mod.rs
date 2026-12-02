@@ -34,7 +34,7 @@ mod people_removal;
 pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
 mod recovery;
 mod recovery_rotation;
-/// QR unlock of a signed-in device (#609, D418).
+/// QR unlock of a signed-in device (#609, D419).
 #[cfg(feature = "secrets")]
 mod secrets_unlock;
 mod security_settings;

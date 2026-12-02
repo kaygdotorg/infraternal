@@ -1,5 +1,5 @@
 //! The server's table of open QR unlock requests: who may see, answer and
-//! collect a request, how long it lives and how many there can be (#609, D418).
+//! collect a request, how long it lives and how many there can be (#609, D419).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
