@@ -169,6 +169,13 @@
 .sh-body > .sh-h1[hidden] { display: none; }
 .sh-body:has(> .sh-h1[hidden]) { --sh-clear: calc(var(--sh-title-top) + var(--sh-content-gap)); }
 .sh-root .sh-body > .sh-content { box-sizing: border-box; flex: 1; min-width: 0; min-height: 0; padding: var(--sh-clear) var(--sh-inset) var(--sh-inset); overflow: hidden auto; overscroll-behavior-y: contain; isolation: isolate; outline: none; }
+/* A documentation page: the reader's text on the shell's inset, title scale and edges. The content box is its container. */
+.sh-root .sh-docs { container-type: inline-size; }
+.sh-docs > .dr-page { margin: 0; padding: 0; }
+.sh-docs .doc h1 { margin: 0 0 var(--sh-content-gap); font: var(--sh-type-h1); letter-spacing: var(--ui-tracking); text-wrap: balance; }
+.sh-docs .doc h2 { letter-spacing: var(--ui-tracking); text-wrap: balance; }
+.sh-docs .doc :target { scroll-margin-top: 0; }
+.sh-docs .doc .toc { top: 0; }
 /* A terminal: the first line sits one content gap under the header; its H1 is for a screen reader. */
 .sh-root .sh-body > .sh-live-body { box-sizing: border-box; display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; padding-block-start: calc(var(--sh-head-block) + var(--sh-content-gap)); overflow: hidden; isolation: isolate; }
 .sh-body[data-kind="live"] > .sh-h1 { width: 1px; height: 1px; padding-block: 0; clip-path: inset(50%); }
@@ -327,6 +334,11 @@
 .sh-access-search { flex: 1 1 12rem; min-width: 0; }
 .sh-access-search::placeholder { color: var(--ui-text-secondary); }
 .sh-access-search:focus { border-color: var(--accent); background: color-mix(in oklab, var(--fg) 6%, transparent); }
+/* A note under a card is read with the card (design-foundations 3.2: card to its note, 6). */
+.sh-root .ui-row-card + .ui-setting-note { margin-top: var(--sh-space-6); }
+/* A wrapped sentence keeps the same space above and below its chips as between its lines and more. */
+.ui-grouped-leaf:has(.sh-rule-sentence) { padding-block: var(--sh-space-8); }
+.ui-grouped-title:has(> .sh-rule-sentence) { overflow: visible; white-space: normal; }
 .sh-rule-sentence {
   display: inline-flex;
   flex-wrap: wrap;

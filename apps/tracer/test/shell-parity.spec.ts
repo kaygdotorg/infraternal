@@ -96,6 +96,42 @@ for (const size of [90, 130]) {
   });
 }
 
+for (const width of [390, 1440]) {
+  test(`a documentation page has the shell's inset, title and edges at ${width}`, async ({ page }) => {
+    await open(page, width, "#/docs");
+    const title = page.locator(".sh-docs .doc h1:visible");
+    await expect(title).toBeVisible();
+    const at = await title.evaluate((h1) => {
+      const box = h1.getBoundingClientRect();
+      const card = h1.closest(".ui-window")!;
+      const header = card.querySelector(".ui-window-head")!.getBoundingClientRect();
+      return { inset: box.left - h1.closest(".sh-body")!.getBoundingClientRect().left, below: box.top - header.bottom, size: getComputedStyle(h1).fontSize, shell: getComputedStyle(h1.closest(".sh-body")!.querySelector(".sh-h1")!).fontSize };
+    });
+    expect(Math.abs(at.inset - 16)).toBeLessThanOrEqual(1);
+    expect(at.below, "the title starts under the header").toBeGreaterThanOrEqual(0);
+    expect(at.size, "the same title size as every other page").toBe(at.shell);
+    await page.locator(".sh-docs").evaluate((box) => { box.scrollTop = 420; });
+    await expect(page.locator('.sh-body:has(> .sh-docs) > .ui-edge[data-side="top"][data-on]')).toHaveCount(1);
+  });
+}
+
+for (const width of [390, 1440]) {
+  test(`the frame meter covers no button at ${width}`, async ({ page }) => {
+    await open(page, width, "#/settings/developer");
+    await page.getByRole("switch", { name: "Frame rate meter" }).click();
+    const meter = page.locator(".sh-frame-meter");
+    await expect(meter).toBeVisible();
+    const covered = await meter.evaluate((el) => {
+      const a = el.getBoundingClientRect();
+      return [...document.querySelectorAll("button, a, input, [role=switch]")].filter((other) => {
+        const b = other.getBoundingClientRect();
+        return b.width > 0 && getComputedStyle(other).visibility !== "hidden" && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+      }).map((other) => other.getAttribute("aria-label") ?? other.textContent);
+    });
+    expect(covered).toEqual([]);
+  });
+}
+
 test("a selected theme has one mark: its border, and no tick", async ({ page }) => {
   await open(page, 390, "#/settings/themes");
   await expect(page.locator(".ui-theme[data-selected]:visible")).toHaveCount(1);

@@ -43,6 +43,7 @@ function loadStyle(): Promise<void> {
 function goTo(page: Mounted, id: string | undefined): void {
   const target = id ? page.article.querySelector<HTMLElement>(`#${CSS.escape(id)}`) : null;
   // A little air above the heading, so it never touches the window's header pill.
+  // A scroller whose header floats over it starts its content lower by its padding, which is the same air.
   page.scroller.scrollTop = target ? Math.max(0, target.offsetTop - HEADING_AIR) : 0;
 }
 
@@ -92,18 +93,19 @@ export function mountDocsBody(cx: Ctx, slug: string, body: HTMLElement): () => v
 
 /** The live layout supplies navigation while the shared reader owns the page body. */
 export interface DocsReaderHost {
+  /** The box that already scrolls the window's content. Without one the reader brings its own. */
+  scroller?: HTMLElement;
   open(slug: string, heading?: string): boolean;
   failed(): void;
 }
 
 /** Mounts the existing reader in a live window and cancels its page request on close. */
 export function mountDocsReader(host: DocsReaderHost, slug: string, body: HTMLElement, heading?: string): () => void {
-  const scroller = document.createElement("div");
-  scroller.className = "dr-scroll";
+  const scroller = host.scroller ?? document.createElement("div");
   const article = document.createElement("article");
   article.className = "dr-page";
   scroller.append(article);
-  body.append(scroller);
+  if (!host.scroller) { scroller.className = "dr-scroll"; body.append(scroller); }
   const life = new AbortController();
   const { signal } = life;
   const ready = (async () => {
@@ -135,6 +137,6 @@ export function mountDocsReader(host: DocsReaderHost, slug: string, body: HTMLEl
     stopEnhancing();
     article.removeEventListener("click", onClick);
     if (mounted.get(slug) === page) mounted.delete(slug);
-    scroller.remove();
+    (host.scroller ? article : scroller).remove();
   };
 }

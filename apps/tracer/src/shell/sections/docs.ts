@@ -38,7 +38,10 @@ export function registerDocs(registry: WindowRegistry, toast: ToastController): 
       const slug = page || "index";
       const { mountDocsReader } = await onDemand(() => import("../../canvas/docs/docs-body.on-demand"));
       if (context.signal.aborted) return { dispose() {} };
+      // The page scrolls in the window's own content, so the header's blur, the bars' blur and the title pill work as on any page.
+      context.body.classList.add("sh-docs");
       const stop = mountDocsReader({
+        scroller: context.body,
         open(next, id) {
           if (!PAGE.test(next)) return false;
           context.open(pageTarget(next, id));

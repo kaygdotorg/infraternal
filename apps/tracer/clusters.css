@@ -774,5 +774,9 @@
 .terminal-screen[data-shell] .palette-scrim { background: rgb(0 0 0 / 0.62); }
 /* Mesh and Silk supply their own still layer, including the CSS fallback. */
 .terminal-screen[data-shell][data-shader-bg] > .backdrop { display: none; }
-.sh-frame-meter { position: absolute; z-index: var(--z-overlay); inset-block-start: max(0.5rem, env(safe-area-inset-top)); inset-inline-end: 0.75rem; pointer-events: none; font-family: var(--sh-number-font, var(--font-ui)); }
+/* The meter never covers a button: the bottom corner on a wide screen, beside the page's title on a phone. The last window
+   of a column can scroll its last line clear of it. */
+.sh-frame-meter.ui-pill { position: absolute; z-index: var(--z-chrome); inset-block-end: max(var(--sh-space-8), env(safe-area-inset-bottom)); inset-inline-end: var(--sh-space-12); pointer-events: none; height: auto; padding: var(--sh-space-2) var(--sh-space-8); font: var(--sh-type-detail, var(--ui-type-label)); font-family: var(--sh-number-font, var(--font-ui)); font-variant-numeric: tabular-nums; }
+.terminal-screen:has(> .sh-frame-meter) .sh-root:not([data-phone]) .sh-body > .sh-content { padding-bottom: calc(var(--sh-inset) + 2rem); }
+@media (max-width: 639px) { .sh-frame-meter.ui-pill { inset-block: max(var(--sh-space-8), env(safe-area-inset-top)) auto; } }
 .sh-frame-meter:empty { display: none; }

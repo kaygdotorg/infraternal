@@ -91,7 +91,7 @@ export function createWindowFrame(
   /** Where the fixed header ends: the heading starts there and scrolls under it. */
   const titleEnd = (): number => heading.offsetHeight ? heading.offsetTop : card.header.offsetHeight;
   const edges = definition.interactive ? [] : [
-    attachEdge(body, { side: "top", shield: true, run, size: () => heading.offsetHeight || titleEnd() ? titleEnd() + run() : 0 }),
+    attachEdge(body, { side: "top", shield: true, run, size: () => titleEnd() + run() }),
     attachEdge(body, { side: "bottom", shield: true, run, size: () => { const covered = under(); return covered ? covered + run() : 0; } }),
   ];
   stage.addEventListener("sh:edges", () => { for (const edge of edges) edge.update(); }, { signal });
@@ -110,7 +110,7 @@ export function createWindowFrame(
       if (heading.offsetHeight && part > 0.45) next = heading.textContent ?? undefined;
       // The last group can never reach the header, so the end of the page names it.
       const atEnd = scrolled + body.clientHeight >= body.scrollHeight - 2;
-      for (const group of body.querySelectorAll<HTMLElement>(".sh-group > h2, .ui-ts-title, h2.ui-kv-group")) {
+      for (const group of body.querySelectorAll<HTMLElement>(".sh-group > h2, .ui-ts-title, h2.ui-kv-group, .doc h1, .doc-body > h2")) {
         if (!group.getClientRects().length) continue;
         if (atEnd || group.getBoundingClientRect().top <= line) next = group.textContent ?? undefined;
         else break;
