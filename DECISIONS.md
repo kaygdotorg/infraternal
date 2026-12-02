@@ -5903,3 +5903,12 @@ access (#341 B19).
      - **sqlx goes, and the D379 check may use production's data:** "get rid
        of the sqlx? it's just my own data so production wuld really be a
        hosted cloud. you're free to copy it to test."
+
+422. **Browser tab as a mesh peer, small answers (owner, 2026-12-02, #580;
+     follows D163):**
+     - **Fallback.** When the mesh path fails while the person types, the tab
+       returns to the server path silently. The connection details show which
+       path is used ("agreed").
+     - **Hidden tab.** A hidden tab sleeps and reconnects when the person
+       returns ("agreed, please extensively measure battery. our resource
+       footprint should be as minimal as possible").
