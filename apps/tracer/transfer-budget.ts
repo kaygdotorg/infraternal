@@ -57,7 +57,8 @@ for (const name of await readdir(dist, { recursive: true })) {
   // (web_assets.rs). Every split chunk must have a content-hashed name, or a returning visit would revalidate (or miss) it. The
   // app's entry carries a fingerprint too (fingerprint.ts); the workers are named for their role (code loads them by that name)
   // and revalidate with a conditional request.
-  const entry = /^main\.[0-9a-f]{10}\.js$/.test(name) || name.endsWith(".worker.js") || name.endsWith(".worker.on-demand.js");
+  const entry = /^main\.[0-9a-f]{10}\.js$/.test(name) || name.endsWith(".worker.js") || name.endsWith(".worker.on-demand.js")
+    || name === "search/infraternal_search.js"; // The generated worker binding revalidates under its known name.
   if (!entry && !/^chunk-[0-9a-z]{8}\.js$/.test(name)) throw new Error(`${name} has no content-hashed chunk name`);
   const identity = (await stat(`${dist}/${name}`)).size;
   const gzip = await stat(`${dist}/${name}.gz`).then((file) => file.size).catch(() => identity);

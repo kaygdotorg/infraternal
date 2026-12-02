@@ -103,7 +103,10 @@ const entryName = names.get("main.js")!;
 /** The bundler's outputs with the entry under its hashed name. */
 const outputs = Object.fromEntries(Object.entries((build as unknown as { metafile: { outputs: Record<string, MetaOutput> } }).metafile.outputs).map(([path, out]) => [path.replace(/^\.\/main\.js$/, `./${entryName}`).replace(/^main\.js$/, entryName), out]));
 // The budget gate reads this: which chunks the first screen needs and which load later (D188).
-await Bun.write(`${dist}/chunks.json`, JSON.stringify(classifyChunks(outputs), null, 1));
+const classes = classifyChunks(outputs);
+// The generated binding is loaded by name from the worker after its first request.
+classes.onDemand.push("search/infraternal_search.js");
+await Bun.write(`${dist}/chunks.json`, JSON.stringify(classes, null, 1));
 // The first screen's code is fetched in parallel with the page instead of one import level per round trip (entry-preload.ts).
 // A device that has signed in before also gets the code of the screen it is about to open, so the terminal does not wait for the session answer.
 /** The files every visit needs at once: the entry and its static imports. */
