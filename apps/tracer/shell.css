@@ -281,3 +281,41 @@
   .sh-icon-button, .sh-float, .sh-tab-search, .sh-badge, .sh-dock-pill, .sh-sidebar-open, .sh-sidebar-close { transition: none; }
   .sh-icon-button:active, .sh-tab-search:active { transform: none; }
 }
+
+/* Access rules: one row of tools, and each rule a sentence. */
+.sh-access-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sh-space-8);
+  margin-bottom: var(--sh-space-12);
+}
+.sh-access-search {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: var(--sh-control);
+  padding: 0 var(--sh-space-12);
+  border: 1px solid var(--overlay-line);
+  border-radius: var(--r-pill);
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+  color: var(--fg);
+  font: 450 var(--text-input)/1 var(--font-ui);
+  letter-spacing: var(--ui-tracking);
+  outline: none;
+  transition: border-color var(--t-press) var(--ease-out), background-color var(--t-press) var(--ease-out);
+}
+.sh-access-search { flex: 1 1 12rem; min-width: 0; }
+.sh-access-search::placeholder { color: var(--ui-text-secondary); }
+.sh-access-search:focus { border-color: var(--accent); background: color-mix(in oklab, var(--fg) 6%, transparent); }
+.sh-rule-sentence {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sh-space-4);
+  min-width: 0;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.sh-rule-verb { color: var(--ui-text-secondary); font-weight: 450; }
+.sh-rule-qual { color: var(--fg); font-weight: 500; }
+.sh-access-toolbar > [hidden] { display: none; }
