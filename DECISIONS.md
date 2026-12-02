@@ -6027,3 +6027,48 @@ access (#341 B19).
        any device where i am admin and is a "ui" node".
      - **iPhone left edge** stays iOS Back until the owner has tried it
        ("sure").
+
+427. **Grill answers: server browser, extension, rules, keys, untrusted server,
+     the shell (owner, 2026-12-02, #580, #686, #691):** the owner agreed to the
+     recommended option unless a quote says otherwise.
+     - **One event route, several adapters.** "remember one event route,
+       multiple adapters." A passkey tap or an OIDC sign-in is one typed
+       challenge, and each adapter (web, CLI, API, MCP, apps) knows how to pass
+       it on: "this is why we need ways to relay what a passkey tap or an oidc
+       login means for every adapter through our event routes". Deleting a
+       host, removing a person and wiping data need a tap each time.
+     - **Server out.** Machines apply their last rules to new terminals for at
+       most 7 days (the grant key). The listener is on, on the mesh address
+       only.
+     - **Removing a device:** "i think it should be one button for any
+       device!" It ends mesh access and the Console sign-in.
+     - **Skills** must work for small models: "you should try with the latest
+       haiku, luna and older gemini models with reasoning turned off."
+     - **Server-side browser.** First use: a NAS page on one Linux host.
+       Reach: "it may reach anything, its just a browser that the user
+       controls! and later we can audit/log". Its own UI (tabs, address) syncs
+       state; only web pages are streamed: "we should sync state rather than
+       stream picture - of course webpages have to be streamed". Viewing and
+       driving come under "one umbrella" with app windows. AI agents: "it can
+       definitely act as me or use its own browser". Closing the window stops
+       the video and suspends the browser after 10 minutes. Text clipboard and
+       files first.
+     - **Extension.** Firefox from our site; Chrome through a private store
+       listing now. Clipboard: "should be automatically on".
+     - **Rules.** The word is "rule". An action is picked first. No duplicates:
+       "we must not allow adding dupes". Whoever may edit a rule edits its note.
+       End dates are Community; requests are Enterprise.
+     - **Keys and Owner.** CLI, API and MCP first. Revoking your own key needs
+       one confirmation. Manual mesh enrol goes. Only the Owner seat moves in a
+       transfer.
+     - **Untrusted server.** In an outage open shells continue and new root,
+       Secrets and Publish use expires. "why through the server? the server
+       should see nothing": no path may show the server any traffic. Recordings:
+       "only the people admins choose". The owner approves stable releases.
+     - **The shell.** "we shouldn't have a two row top band ever!": the pill
+       becomes the heading, the heading changes with the section scrolled to,
+       and the machine pill returns only at the very top. Progressive blur stays.
+       Section headings start at the card's edge and are larger than row text.
+       "please make sure every animation is 120 fps (8.3 ms)". The port to the
+       product is checked detail by detail by a Claude job with a UI audit at
+       several widths.
