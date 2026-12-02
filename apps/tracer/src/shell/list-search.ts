@@ -89,6 +89,16 @@ export function createListSearch(
     pending = more = false;
   };
 
+  /** Set text in one request, including paste, speech input and composed characters. */
+  const setQuery = (value: string): void => {
+    const next = value.trim() ? value : "";
+    if (next === query && index) return;
+    query = next;
+    if (!query) { close(); paint(); report("", ""); return; }
+    if (!index) { index = createIndex(); replace(); }
+    search();
+  };
+
   return {
     /** Sets the list's live source. */
     set(source: readonly ListGroup[]): void {
@@ -100,14 +110,13 @@ export function createListSearch(
     /** Accepts the shared list's printable keys and query editing keys. */
     type(key: string): boolean {
       if ((key === "Escape" || key === "Backspace" || key === " ") && !query) return false;
-      if (key === "Escape") query = "";
-      else if (key === "Backspace") query = Array.from(query).slice(0, -1).join("");
-      else query += key;
-      if (!query) { close(); paint(); report("", ""); return true; }
-      if (!index) { index = createIndex(); replace(); }
-      search();
+      setQuery(key === "Escape" ? "" : key === "Backspace" ? Array.from(query).slice(0, -1).join("") : query + key);
       return true;
     },
+    /** The exact query, so a companion field can follow keys typed on the list. */
+    get query(): string { return query; },
+    /** Accepts the current value from an explicit search field. */
+    setQuery,
     /** Loads another window when the user nears the end of the current one. */
     more(): void { if (more && !pending) search(true); },
     dispose: close,
