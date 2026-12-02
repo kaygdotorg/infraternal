@@ -460,7 +460,8 @@ export function mountShell(options: ShellOptions): Shell {
     if (capture && (capture !== arrangement.focus || document.hidden || nextKey !== arrangementKey)) setCapture();
     for (const [id, slot] of slots) {
       const next = previous.get(id);
-      const promoted = slot.item.provisional && next && !next.provisional;
+      const promoted = slot.item.provisional && slot.item.target.kind === "new-terminal"
+        && next?.target.kind === "terminal" && !next.provisional;
       if (nextKey === arrangementKey && next && (promoted || sameTarget(slot.item.target, next.target))) {
         slot.item = next;
       } else {
@@ -479,7 +480,9 @@ export function mountShell(options: ShellOptions): Shell {
         id: item.id, target: item.target, focus: () => focus(item.id),
         close: () => close(item.id), open, link,
         replaceTarget(target) {
-          if (layout.promote(item.id, target).changed) writeAddress(true);
+          const next = registry.get(target);
+          if (slots.get(item.id)?.frame !== frame || !next?.route) return;
+          if (layout.replaceTarget(item.id, target, next.persist !== false).changed) writeAddress(true);
         },
         setCapture(active) {
           if (active && arrangementKey === nextKey && layout.active().focus === item.id && slots.get(item.id)?.frame.captures) {

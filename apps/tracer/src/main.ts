@@ -25,6 +25,7 @@ import type { HumanTrace, PerformanceProbe, ProbeTraceSample } from "./perf-prob
 import { onDemand } from "./on-demand";
 import { deferredStylesReady } from "./deferred-styles";
 import { appShellEnabled } from "./shell/preferences";
+import type { ProductCanvas } from "./canvas/product";
 import { loadPhoneContext } from "./canvas/toolbar/phone-context-loader";
 // Ghostty and its WASM are fetched only once an authenticated user reaches the terminal.
 import type { TerminalClient } from "./terminal";
@@ -680,7 +681,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   if (useCanvas) {
     screen.setRecoveryPending(identity?.recovery_pending?.ready_at);
     try {
-      const [{ mountProductCanvas }, phoneContext] = await Promise.all([productCanvasPromise!, phoneContextPromise]);
+      const [{ mountProductCanvas, exposeProductTerminal }, phoneContext] = await Promise.all([productCanvasPromise!, phoneContextPromise]);
       const layoutReview = reviewLayout
         ? await import("./canvas/model/layout-review-double").then(({ createLayoutReviewDouble }) => createLayoutReviewDouble(
           activeUserId ?? "account", hostName, query.get("reviewSession") ?? "review-session", query.get("reviewWide") === "1",
@@ -710,28 +711,14 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         // Reload/reconnect regressions can select the real server store while retaining preview-only probes.
         ...(__CLUSTERS_PREVIEW__ && productTestMode && query.get("layout") !== "server" ? { previewStore: layoutReview?.store ?? new (await import("./canvas/model/store")).LocalCanvasStore(activeUserId ?? "account") } : {}),
         ...(productTestMode ? { onFirstClient: (client: TerminalClient) => {
-          window.__tracerProductTestDouble = {
-            isConnected: () => client.isConnected,
-            dropConnection: () => client.forceDrop(),
-            screenText: () => client.readScreenText(),
-            terminalLinks: () => client.linksOnScreen(),
-            rendererMetrics: () => client.rendererMetrics,
-            currentView: () => (productCanvas as unknown as { canvas?: { cx?: { state?: { currentView?: string } } } } | undefined)
-              ?.canvas?.cx?.state?.currentView ?? "",
-          };
+          if (generation === sessionGeneration) exposeProductTerminal(client, () => productCanvas?.canvas);
         } } : {}),
         onRecoveryPending: (readyAt) => { recoveryNoticeGeneration++; screen.setRecoveryPending(readyAt); },
         onRecoveryCompleted: (message) => { if (generation === sessionGeneration) endSession(message); },
       });
       if (generation !== sessionGeneration) { mounted.dispose(); return; }
       productCanvas = mounted;
-      if (layoutReview) window.__tracerLayoutReviewDouble = {
-        revisions: layoutReview.revision,
-        currentView: () => (productCanvas as unknown as { canvas?: { cx?: { state?: { currentView?: string }; views?: Map<string, unknown> } } } | undefined)?.canvas?.cx?.state?.currentView ?? "",
-        viewIds: () => [...((productCanvas as unknown as { canvas?: { cx?: { views?: Map<string, unknown> } } } | undefined)?.canvas?.cx?.views?.keys() ?? [])],
-        removeConsole: layoutReview.removeConsole,
-        skipRevision: layoutReview.skipRevision,
-      };
+      layoutReview?.expose(mounted.canvas);
     } catch (error: unknown) {
       if (generation !== sessionGeneration) return;
       console.error("canvas failed to start", error);
@@ -742,20 +729,9 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   }
   if (probeMode) {
     // The latency probe is a measuring tool for `?probe=1` pages, so its code loads only for them and stays off the first-screen budget.
-    const { PerformanceProbe } = await onDemand(() => import("./perf-probe.on-demand"));
+    const { mountPerformanceProbe } = await onDemand(() => import("./perf-probe.on-demand"));
     if (generation !== sessionGeneration) return;
-    performanceProbe = new PerformanceProbe(screen.probePanel, probeCount(query.get("n")));
-    window.__tracerPerformanceProbe = {
-      trace: () => performanceProbe?.traceSamples() ?? [],
-      scrollbackSummary: (prefix) => currentTerminal?.scrollbackSummary(prefix),
-      human: {
-        start: () => performanceProbe?.startHumanRecording(),
-        stop: () => performanceProbe?.stopHumanRecording(),
-        trace: () => performanceProbe?.humanTrace() ?? { keys: [], outputs: [], overlay: [], startColumn: 0, lastPaintedAt: 0, predictor: undefined },
-        cursorColumn: () => performanceProbe?.cursorColumn() ?? 0,
-        lastPaintedAt: () => performanceProbe?.lastPaintedAt() ?? 0,
-      },
-    };
+    performanceProbe = mountPerformanceProbe(screen.probePanel, query.get("n"), () => currentTerminal);
   }
   const probeHooks = performanceProbe?.hooks();
   // Session continuity across reloads (integration, #34): the tab remembers its
@@ -813,44 +789,12 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
     if (generation !== sessionGeneration) { client.dispose(); markLateTerminal(mockMode, "disposed"); return; }
     currentTerminal = client;
     screen.bindTerminal(client);
-    if (canvasMode && mockMode && query.get("fixture") !== "none") void seedItalicFixture(client);
     performanceProbe?.bind(client);
     if (mockMode) {
-      window.__tracerTestDouble = {
-        isConnected: () => currentTerminal?.isConnected === true,
-        dropConnection: () => currentTerminal?.forceDrop(),
-        screenText: () => currentTerminal?.readScreenText() ?? "",
-        graphemeText: () => currentTerminal?.readGraphemeText() ?? "",
-        selectionText: () => currentTerminal?.readSelectionText() ?? "",
-        injectInput: (data) => currentTerminal?.injectInput(data),
-        seedPrompt: () => currentTerminal?.seedPromptForTest() ?? Promise.resolve(),
-        writeText: (text) => currentTerminal?.writeTextForTest(text) ?? Promise.resolve(),
-        setPredictiveEcho: (enabled) => currentTerminal?.setPredictiveEchoForTest(enabled),
-        baselineScreenText: (bytes) => currentTerminal?.baselineScreenText(Uint8Array.from(bytes)) ?? Promise.resolve(""),
-        predictiveEcho: () => currentTerminal?.predictiveEchoState,
-        themeHistoryColors: () => currentTerminal?.readThemeHistoryColors() ?? { rows: 0, indexed: [], truecolor: [] },
-        rendererMetrics: () => currentTerminal?.rendererMetrics,
-        benchmarkFullRedraw: (iterations) => {
-          if (!currentTerminal) return undefined;
-          return (currentTerminal as unknown as { benchmarkFullRedraw: (count: number) => number[] }).benchmarkFullRedraw(iterations);
-        },
-        freezeCursorForTest: () => currentTerminal?.freezeCursorForTest(),
-        cursorLayerState: () => currentTerminal?.cursorLayerState,
-        benchmarkOutputAt10MBps: () => {
-          if (!currentTerminal) return undefined;
-          return (currentTerminal as unknown as {
-            benchmarkOutputAt10MBps: () => Promise<{
-              bytes: number;
-              elapsedMs: number;
-              writeCpuMs: number;
-              p95FrameMs: number;
-              maxFrameMs: number;
-              wasmMemoryBytes: number;
-            }>;
-          }).benchmarkOutputAt10MBps();
-        },
-        trace: () => performanceProbe?.traceSamples() ?? [],
-      };
+      const { exposeTerminalFixture, seedItalicFixture } = await onDemand(() => import("./terminal-fixture.on-demand"));
+      if (generation !== sessionGeneration) return;
+      exposeTerminalFixture(() => currentTerminal, () => performanceProbe?.traceSamples() ?? []);
+      if (canvasMode && query.get("fixture") !== "none") void seedItalicFixture(client);
     }
   } catch (error: unknown) {
     // A terminal that was cancelled, or that failed after the session ended, has nothing to tell the person on the sign-in screen.
@@ -906,16 +850,10 @@ function testScrollbackLimit(value: string | null): number | undefined {
   return Number.isInteger(limit) && limit >= 0 && limit <= 64_000_000 ? limit : undefined;
 }
 
-function probeCount(value: string | null): number {
-  if (!value) return 500;
-  const count = Number(value);
-  return Number.isInteger(count) && count >= 1 && count <= 5_000 ? count : 500;
-}
-
 let recoveryNoticeGeneration = 0;
 let canvasPrototype: { dispose(): void } | undefined;
 /** The product canvas: Console on real sessions (a lazy chunk, loaded after sign-in). */
-let productCanvas: { dispose(): void } | undefined;
+let productCanvas: ProductCanvas | undefined;
 /** The account owns the route from the start of shell loading, even before the mount is available. */
 let shellAccount: string | undefined;
 
@@ -969,6 +907,7 @@ function endSession(message = ""): void {
 }
 registerSignOut(() => endSession(), () => activeUserId, (value) => { if (coreScreen) coreScreen.stage.inert = value; }, (account) => peerSessions.forget(account), () => sessionGeneration);
 
+/** Revalidates the visible account before retaining any signed-in surface. */
 async function checkForegroundSession(): Promise<void> {
   if (checkingResume || !activeUserId) return;
   checkingResume = true;
@@ -1012,23 +951,4 @@ function mustGet<ElementType extends HTMLElement = HTMLElement>(selector: string
 
 function missingMount(): never {
   throw new Error("tracer mount point is missing");
-}
-
-/**
- * Preview only: writes a prompt line and italic, bold and bold-italic output into the fresh mock
- * terminal, so every font in the picker can be judged on slanted text (a font without a real italic
- * is slanted by the browser, which is part of what the owner compares). `?fixture=none` skips it.
- */
-async function seedItalicFixture(client: import("./terminal").TerminalClient): Promise<void> {
-  for (let attempt = 0; attempt < 40 && !client.isConnected; attempt++) await new Promise((resolve) => setTimeout(resolve, 100));
-  const text = [
-    "infraternal-dev:~$ printf '\\e[3mitalic\\e[0m'",
-    "\u001b[3mitalic: the quick brown fox jumps over the lazy dog\u001b[0m",
-    "\u001b[1mbold\u001b[0m regular \u001b[1;3mbold italic\u001b[0m \u001b[3m0123456789 -> => != ===\u001b[0m",
-    "",
-    "infraternal-dev:~$ ",
-  ].join("\r\n");
-  try {
-    await fetch("/__mock/text-output", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
-  } catch { /* a resumed session or a closed socket: the fixture is a convenience, never an error */ }
 }

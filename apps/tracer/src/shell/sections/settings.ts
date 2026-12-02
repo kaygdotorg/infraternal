@@ -14,9 +14,11 @@ import { onUpdatesSource } from "../../canvas/updates/source";
 import type { SettingsPanelContext } from "../../canvas/views/settings-body.on-demand";
 import type { PaletteEntry } from "../../core-screen";
 import { onDemand } from "../../on-demand";
+import { mountIndexedPalette } from "../../palette-index";
 import type { SearchIndex } from "../../search-contract";
 import { createListSearch } from "../list-search";
-import { appShellEnabled, setAppShellEnabled } from "../preferences";
+import { appShellEnabled } from "../preferences";
+import { setAppShellEnabled } from "../preferences.on-demand";
 import type { MountedView, ViewContext, WindowPlacement, WindowRegistry, WindowTarget } from "../registry";
 import { suffixRoute } from "../route";
 import { quickTerminalEnabled, quickTerminalShape, setQuickTerminalEnabled, setQuickTerminalShape } from "./quick-terminal";
@@ -361,7 +363,8 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
   const offEntries = deps.rows.outline?.onEntries?.(refresh);
   const offRoutes = onRoutesSource(refresh);
   const offUpdates = onUpdatesSource(refresh);
-  const stopIndex = deps.createSearchIndex && deps.core.usePaletteIndex(deps.createSearchIndex);
+  const search = deps.createSearchIndex;
+  const stopIndex = search && deps.core.usePaletteIndex((host, labelOf) => mountIndexedPalette(host, search, labelOf));
   return () => {
     stopProvider();
     stopIndex?.();

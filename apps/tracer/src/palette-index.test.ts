@@ -19,7 +19,7 @@ test("a refresh keeps row IDs stable and drops results from the old catalogue", 
     cancel() {},
     close() {},
   };
-  const palette = createPaletteIndex(worker);
+  const palette = createPaletteIndex(worker, (entry) => entry.label);
   const themes = row("Themes");
   palette.replace([themes, row("Layout")]);
   const id = rows[0]!.id;

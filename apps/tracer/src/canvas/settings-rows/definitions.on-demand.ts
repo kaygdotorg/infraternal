@@ -4,7 +4,8 @@
  * On demand (D188): the sidebar, the breadcrumb and the window frames need only where a setting lives (`catalog.ts`), so the wording and
  * the rules load with the first Settings window or the first ⌘K, never with the page.
  */
-import { defaultValue, type SettingValue, type ValueSpec } from "../../../../../packages/ui/src/setting-value";
+import { settingDisplay } from "../../../../../packages/ui/src/setting-row";
+import type { SettingValue, ValueSpec } from "../../../../../packages/ui/src/setting-value";
 
 /** One setting with a value that can be changed: it shows its default, its allowed range, a Reset and one line of help. */
 export interface SettingDef {
@@ -42,4 +43,4 @@ export const SETTING_DEFS: Readonly<Record<string, SettingDef>> = Object.fromEnt
 ] satisfies SettingDef[]).map((d) => [d.id, d]));
 
 /** The value a setting has until something stores another. */
-export const defaultOf = (s: SettingDef): SettingValue => defaultValue(s.spec);
+export const defaultOf = (s: SettingDef): SettingValue => settingDisplay.defaultValue(s.spec);

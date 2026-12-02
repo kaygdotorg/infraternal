@@ -8,6 +8,7 @@
  */
 import { hexToOklab, oklabToHex } from "../../../../../packages/ui/src/color";
 import { cssOklchBackdrop, sampleShaderBackdrop } from "../../../../../packages/ui/src/shader-backdrop";
+export { shaderBackdropBounds } from "../../../../../packages/ui/src/shader-backdrop";
 import { mix, type Theme } from "../../../../../packages/ui/src/themes";
 import { CUSTOM_ID, DEFAULT_CUSTOM, DEFAULT_CUSTOM_SOLID, isShaderBackground, MIN_STOPS, SOLID_CUSTOM_ID, type CustomGradient } from "./backgrounds";
 

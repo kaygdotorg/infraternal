@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Applies display preferences for the app shell's lifetime. */
 import { isAccent } from "../../../../packages/ui/src/accent-picker";
-import { fontById, loadFont, uiFontStack } from "../../../../packages/ui/src/fonts";
-import { contrast, repair } from "../../../../packages/ui/src/theme-audit";
+import { fontById } from "../../../../packages/ui/src/fonts";
+import { loadUiFont, uiFontStack } from "../../../../packages/ui/src/ui-fonts";
+import { glassColours } from "../../../../packages/ui/src/glass-rules.on-demand";
 import { THEMES } from "../../../../packages/ui/src/themes";
 import { DEFAULT_SHELL_APPEARANCE, lookBridge, themeStore } from "../canvas/themes/controller";
 
@@ -55,8 +56,8 @@ export function mountShellAppearance(stage: HTMLElement): () => void {
     const accent = look?.shellAppearance().accent ?? DEFAULT_SHELL_APPEARANCE.accent;
     const theme = THEMES[store?.selected().colors ?? "ink"] ?? THEMES.ink!;
     if (isAccent(accent)) {
-      const colour = repair(accent, theme.bg, 4.5);
-      const text = contrast(colour, "#000000") >= 4.5 ? "#000000" : "#ffffff";
+      const colour = glassColours.repair(accent, theme.bg, 4.5);
+      const text = glassColours.contrast(colour, "#000000") >= 4.5 ? "#000000" : "#ffffff";
       stage.style.setProperty("--accent", colour);
       stage.style.setProperty("--accent-soft", `color-mix(in oklab, ${colour} 16%, transparent)`);
       stage.style.setProperty("--accent-fg", text);
@@ -71,7 +72,7 @@ export function mountShellAppearance(stage: HTMLElement): () => void {
     for (const { id, property, standard } of ROLES) {
       if (id === "terminal") continue;
       const font = fontById(look?.shellAppearance()[id]) ?? fontById(standard)!;
-      void loadFont(font).catch(() => undefined);
+      void loadUiFont(font).catch(() => undefined);
       rootStyle.setProperty(property, uiFontStack(font));
     }
     applyAccent();

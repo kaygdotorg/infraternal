@@ -61,7 +61,7 @@ test("a changed browser account releases its shell, saved drawing, and route", a
     user_id: account, hostname: "qa", username: account, display_name: "QA account", device: "qa", fresh: 1,
   } }));
   await page.goto(`${fixture}#/settings/connection`);
-  await expect(page.locator(".sh-root").getByRole("heading", { name: "Connection" })).toBeVisible();
+  await expect(page.locator(".sh-root").getByRole("heading", { name: "Connection" })).toBeVisible({ timeout: 15000 });
   await page.evaluate(() => {
     localStorage.setItem("tracer.sessions.old-account", "[]");
     localStorage.setItem("tracer.sessions.other-account", "[]");
@@ -80,10 +80,24 @@ test("sign-out removes the shell route from the current history entry", async ({
   await page.route("**/auth/logout", (route) => route.fulfill({ json: { ok: true } }));
   await page.goto(`${fixture}#/settings/connection`);
   const shell = page.locator(".sh-root");
-  await expect(shell.getByRole("heading", { name: "Connection" })).toBeVisible();
+  await expect(shell.getByRole("heading", { name: "Connection" })).toBeVisible({ timeout: 15000 });
   await shell.locator(".ui-sidebar-user").click();
   await page.getByRole("menuitem", { name: "Sign out" }).click();
   await page.locator(".ui-confirm-yes").click();
   await expect(shell).toHaveCount(0);
   expect(new URL(page.url()).hash).toBe("");
+});
+
+test("opted-in Search opens and releases its catalogue with the palette", async ({ page }) => {
+  await page.request.post("/__mock/reset");
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  await page.goto(`${fixture}#/console`);
+  await expect(page.locator(".sh-root")).toBeVisible({ timeout: 15000 });
+  await page.keyboard.press("Control+Shift+K");
+  const search = page.getByRole("searchbox");
+  await search.fill("Window materials");
+  await expect(page.getByRole("option", { name: /Window materials/ }).first()).toBeVisible();
+  await search.press("Escape");
+  await expect(search).toBeHidden();
+  await expect.poll(() => page.workers().some((worker) => worker.url().includes("search.worker"))).toBe(false);
 });

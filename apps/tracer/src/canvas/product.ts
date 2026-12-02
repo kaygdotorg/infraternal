@@ -656,3 +656,15 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     },
   };
 }
+
+/** Publishes terminal inspection only after the explicit product fixture opens its first PTY. */
+export function exposeProductTerminal(client: TerminalClient, canvas: () => CanvasController | undefined): void {
+  window.__tracerProductTestDouble = {
+    isConnected: () => client.isConnected,
+    dropConnection: () => client.forceDrop(),
+    screenText: () => client.readScreenText(),
+    terminalLinks: () => client.linksOnScreen(),
+    rendererMetrics: () => client.rendererMetrics,
+    currentView: () => canvas()?.cx.state.currentView ?? "",
+  };
+}

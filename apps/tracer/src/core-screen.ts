@@ -1,8 +1,7 @@
 /** Mounts the authenticated terminal shell, theme controls, host tree, and mobile key tray. */
 import { rankByTitle } from "./palette-rank";
 import { paletteSearchDocument, paletteSearchMatches, paletteSearchWords, type PaletteSearchDocument } from "./palette-search";
-import { createPaletteIndex } from "./palette-index";
-import type { SearchIndex } from "./search-contract";
+import type { IndexedPalette, IndexedPaletteHost } from "./palette-index";
 import type { WindowPlacement } from "./shell/registry";
 import { bindInputToolbar } from "../../../packages/ui/src/input-toolbar";
 import { branchedMenu, type BranchSection, type BranchedMenu, type BranchedOptions } from "../../../packages/ui/src/branched";
@@ -154,7 +153,7 @@ export interface CoreScreen {
    */
   addPaletteSearch(search: (query: string) => Promise<PaletteEntry[]>): () => void;
   /** Uses the shared search catalogue during this shell's lifetime. */
-  usePaletteIndex(create: () => SearchIndex): () => void;
+  usePaletteIndex(mount: (host: IndexedPaletteHost, labelOf: (entry: PaletteEntry) => string) => IndexedPalette): () => void;
   /** Refreshes visible contextual rows after authoritative data changes, keeping the query and selected action. */
   refreshPalette(): void;
   /**
@@ -661,13 +660,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   let extraRows: PaletteEntry[] = [];
   let searchTurn = 0;
   let visibleEntries: PaletteEntry[] = [];
-  let createIndex: (() => SearchIndex) | undefined;
-  let paletteIndex: ReturnType<typeof createPaletteIndex> | undefined;
-  let indexedRows: PaletteEntry[] = [];
-  let indexedQuery: string | undefined;
-  let indexedMore = false;
-  let indexPending = false;
-  let indexTurn = 0;
+  let paletteIndex: IndexedPalette | undefined;
   let visibleOptions: HTMLButtonElement[] = [];
   let selected = 0;
   const headingByGroup = new Map<string, HTMLDivElement>();
@@ -731,25 +724,6 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       else { paletteSearchText.delete(entry); paletteOptionIds.delete(entry); rowCache.delete(entry); }
     }
   };
-  /** Cancels stale results, clears loading state and releases the closed palette's catalogue. */
-  const closeIndex = (): void => {
-    ++indexTurn;
-    paletteIndex?.close();
-    paletteIndex = undefined;
-    indexedRows = [];
-    indexedQuery = undefined;
-    indexedMore = false;
-    indexPending = false;
-    paletteResults.removeAttribute("aria-busy");
-  };
-  /** Replaces the worker catalogue only when its scope or its providers change. */
-  const indexEntries = (): void => {
-    if (!createIndex) return;
-    paletteIndex ??= createPaletteIndex(createIndex());
-    paletteIndex.replace(scopedEntries ?? entries);
-    indexedQuery = undefined;
-    indexedRows = [];
-  };
   /** Asks the searches for more rows for `query`; the list is drawn again when they answer, if the query is still the one typed. */
   const searchMore = (query: string): void => {
     const turn = ++searchTurn;
@@ -763,59 +737,18 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       clear();
       extraRows = lists.flat();
       extraRows.forEach((entry, index) => indexEntry(entry, 3000 + index));
-      if (!indexPending) renderPalette(paletteInput.value, visibleEntries[selected]?.action);
+      if (!paletteIndex?.pending) renderPalette(paletteInput.value, visibleEntries[selected]?.action);
     });
   };
   /** Queries the worker in the app shell, or the existing matcher for the canvas. */
   const renderPalette = (query = "", preserveAction?: string): void => {
-    if (!paletteIndex && createIndex) indexEntries();
-    if (paletteIndex) {
-      if (query === indexedQuery) {
-        paintPalette(indexedRows, query.trim().length > 0, preserveAction);
-        return;
-      }
-      indexedQuery = undefined;
-      indexedRows = [];
-      indexedMore = false;
-      loadIndexPage(query, preserveAction);
-      return;
-    }
+    if (paletteIndex) { paletteIndex.render(query, preserveAction); return; }
     const queryWords = paletteSearchWords(query);
     const needle = queryWords.join(" ");
     const hasQuery = queryWords.length > 0;
     const found = (scopedEntries ?? entries).filter((entry) => (hasQuery || !entry.queryOnly) && (paletteSearchMatches(paletteSearchText.get(entry)!, queryWords)));
     // A group with a row named by what was typed comes first (palette-rank.ts); nothing else is reordered.
     paintPalette(hasQuery ? rankByTitle(found, needle) : found, hasQuery, preserveAction);
-  };
-  /** Fetches one bounded worker result page and keeps it tied to the current query and catalogue. */
-  const loadIndexPage = (query: string, preserveAction?: string, advance = false): void => {
-    if (!paletteIndex) return;
-    const turn = ++indexTurn;
-    const offset = indexedRows.length;
-    indexPending = true;
-    paletteResults.setAttribute("aria-busy", "true");
-    if (!offset) paintPalette([], false, undefined, "Searching…");
-    void paletteIndex.search(query, offset).then((page) => {
-      if (turn !== indexTurn) return;
-      indexPending = false;
-      paletteResults.removeAttribute("aria-busy");
-      if (!page) return;
-      indexedRows = [...indexedRows, ...page.entries];
-      indexedQuery = query;
-      indexedMore = page.more;
-      const scrollTop = paletteResults.scrollTop;
-      paintPalette(indexedRows, query.trim().length > 0, preserveAction);
-      paletteResults.scrollTop = scrollTop;
-      if (advance && indexedRows.length > offset) selectPaletteOption(offset);
-    }, () => {
-      if (turn !== indexTurn) return;
-      indexPending = false;
-      indexedMore = false;
-      paletteResults.removeAttribute("aria-busy");
-      paletteIndex?.close();
-      paletteIndex = undefined;
-      paintPalette(indexedRows, query.trim().length > 0, preserveAction, "Couldn't search. Type again or reopen Search.");
-    });
   };
   /** Paints matching rows with the existing shared keyboard and pointer behaviour. */
   function paintPalette(found: readonly PaletteEntry[], hasQuery: boolean, preserveAction?: string, status?: string): void {
@@ -982,7 +915,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       // Fill the list while the palette is still display:none (no layout runs for it), then show it and
       // focus the field: the browser lays the palette out once, for the focus, not once per step.
       refreshEntries();
-      indexEntries();
+      paletteIndex?.replace(scopedEntries ?? entries);
       selected = 0;
       paletteInput.value = "";
       searchMore("");
@@ -999,7 +932,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       scopedEntries = undefined;
       palette.hidden = true;
       scrim.hidden = true;
-      closeIndex();
+      paletteIndex?.close();
       coverTopBar(false);
       paletteInput.removeAttribute("aria-activedescendant");
       searchMore("");
@@ -1122,9 +1055,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     if (event.isComposing) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       const delta = event.key === "ArrowDown" ? 1 : -1;
-      if (delta === 1 && indexedMore && !indexPending && selected === indexedRows.length - 1) {
-        loadIndexPage(paletteInput.value, visibleEntries[selected]?.action, true);
-      } else selectPaletteOption(selected + delta);
+      if (delta !== 1 || !paletteIndex?.advance()) selectPaletteOption(selected + delta);
       event.preventDefault();
     } else if (event.key === "Home") {
       selectPaletteOption(0);
@@ -1151,12 +1082,6 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       event.preventDefault();
     }
   });
-  paletteResults.addEventListener("scroll", () => {
-    if (palette.hidden || !indexedMore || indexPending) return;
-    if (paletteResults.scrollHeight - paletteResults.scrollTop - paletteResults.clientHeight <= 64) {
-      loadIndexPage(paletteInput.value, visibleEntries[selected]?.action);
-    }
-  }, { passive: true });
   // Hover selects the row under a moving pointer, so a font row previews on hover like it does
   // on arrow keys. Only real movement counts: arrowing scrolls rows under a resting pointer, and
   // that must not steal the selection back.
@@ -1869,20 +1794,27 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       searches.add(search);
       return () => { searches.delete(search); };
     },
-    usePaletteIndex(create) {
+    usePaletteIndex(mount) {
       if (!palette.hidden) setPalette(false);
-      createIndex = create;
+      paletteIndex?.dispose();
+      const current = mount({
+        results: paletteResults, paint: paintPalette, select: selectPaletteOption,
+        hidden: () => Boolean(palette.hidden), query: () => paletteInput.value,
+        selected: () => ({ index: selected, action: visibleEntries[selected]?.action }),
+      }, (entry) => titled(entry, false).label);
+      paletteIndex = current;
       return () => {
-        if (createIndex !== create) return;
+        if (paletteIndex !== current) return;
         if (!palette.hidden) setPalette(false);
-        createIndex = undefined;
+        current.dispose();
+        paletteIndex = undefined;
       };
     },
     refreshPalette() {
       if (palette.hidden || scopedEntries) return;
       const action = visibleEntries[selected]?.action;
       refreshEntries();
-      indexEntries();
+      paletteIndex?.replace(scopedEntries ?? entries);
       renderPalette(paletteInput.value, action);
     },
     showPalette(only) { setPalette(true, only); },
@@ -1987,7 +1919,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       keyblur.classList.remove("is-away");
     },
     dispose() {
-      closeIndex();
+      paletteIndex?.dispose();
       toast.dispose();
       overlayWatch.disconnect();
       cancelRecovery?.removeEventListener("click", cancelClick);

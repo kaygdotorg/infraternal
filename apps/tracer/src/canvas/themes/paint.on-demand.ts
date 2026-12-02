@@ -8,12 +8,15 @@
  */
 import type { CoreScreen } from "../../core-screen";
 import { glassTint, THEMES } from "../../../../../packages/ui/src/themes";
+import { createShaderBackdropHost } from "../../../../../packages/ui/src/shader-backdrop";
 import { backgroundCss } from "./gradients";
 import { gradientGlass } from "./gradient-glass";
-import { GLASS_ROLE_VARS } from "../../../../../packages/ui/src/glass-rules.on-demand";
-import { hexToRgb } from "../../../../../packages/ui/src/glass-contrast";
+import { GLASS_ROLE_VARS, hexToRgb } from "../../../../../packages/ui/src/glass-rules.on-demand";
 import { grainImage } from "./grain";
 import type { AppearanceTheme } from "./model";
+
+/** The shell upgrades a CSS gradient to a still shader through the same paint entry. */
+export const mountShaderLayer = (stage: HTMLElement) => createShaderBackdropHost(stage);
 
 /** Puts the background image and the grain tile of `theme` on the page. */
 export function paintLook(core: CoreScreen, theme: AppearanceTheme): void {

@@ -11,7 +11,7 @@
  * multiplexer-offer; and the lists behind Updates, Access, Connections, Published Services and the Devices window.
  */
 import type { SettingsSource } from "../views/settings-body.on-demand";
-import { appShellEnabled, setAppShellEnabled } from "../../shell/preferences";
+import { appShellEnabled } from "../../shell/preferences";
 import { onDemand } from "../../on-demand";
 import { createRowsSource } from "./source";
 import { appWindowsBacking, type FeatureLink } from "./server-features";
@@ -36,7 +36,7 @@ const keyLifetime: NonNullable<ReturnType<NonNullable<SettingsSource["backing"]>
 /** A device-local rollout preference with a full signed-in surface reload. */
 const appShell = {
   read: async () => appShellEnabled(),
-  write: async (value: unknown) => setAppShellEnabled(value === true),
+  write: async (value: unknown) => (await onDemand(() => import("../../shell/preferences.on-demand"))).setAppShellEnabled(value === true),
 };
 
 /** The licences are facts of the product itself, not of a server. */

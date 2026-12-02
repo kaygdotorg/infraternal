@@ -71,6 +71,29 @@ test("a guided local flow becomes its durable result at the same window ID", () 
   expect(windowOrder(layout.active())).toEqual([{ id: flow, target: terminal("joined"), share: 1 }]);
 });
 
+test("in-place review steps preserve the saved target until a durable handoff", () => {
+  const layout = createShellLayout();
+  const details = { section: "settings", kind: "rule", ref: "one" };
+  layout.open(details);
+  const id = layout.active().focus!;
+  const saved = layout.saved();
+  let commits = 0;
+  layout.onCommit(() => { commits++; });
+  for (const kind of ["review", "review-more"]) {
+    const step = { ...details, kind };
+    expect(layout.replaceTarget(id, step, false).changed).toBe(true);
+    expect(windowOrder(layout.active())).toEqual([{ id, target: step, share: 1 }]);
+    expect(layout.saved()).toBe(saved);
+    expect(commits).toBe(0);
+  }
+  const list = { ...details, kind: "list", ref: "" };
+  expect(layout.replaceTarget(id, list, true)).toEqual({ changed: true });
+  expect(windowOrder(arrangement(layout.saved()))).toEqual([{ id, target: list, share: 1 }]);
+  expect(commits).toBe(1);
+  expect(layout.replaceTarget(id, details, true)).toEqual({ changed: true });
+  expect(windowOrder(layout.active())).toEqual([{ id, target: details, share: 1 }]);
+});
+
 test("saving a layout copies widths and stack order and keeps phone focus stable", () => {
   const layout = createShellLayout();
   layout.open(terminal("first"));

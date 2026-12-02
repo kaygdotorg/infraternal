@@ -3,6 +3,7 @@ import { ServerCanvasStore, type LayoutTransport } from "./server-store";
 import type { SubscriptionHandle } from "../../connection";
 import { reduce, type Intent } from "./operations";
 import type { CanvasDocument } from "./schema";
+import type { CanvasController } from "../create";
 
 /** The test double for break-it specs: the store under test, the revisions on both sides, and two ways for a pretend second device to change the layout. */
 export interface LayoutReviewDouble {
@@ -12,6 +13,8 @@ export interface LayoutReviewDouble {
   removeConsole(): number;
   /** A pretend second device makes two edits but announces only the second, so the store sees a gap in revisions. Returns the new server revision. */
   skipRevision(): number;
+  /** Publishes the preview's live drawing probes after its canvas has mounted. */
+  expose(canvas: CanvasController | undefined): void;
 }
 
 /** A layout transport that keeps the document in memory, plays the server's part, and sends snapshot and operation events to the one subscriber. */
@@ -91,10 +94,20 @@ function initialDocument(host: string, sessionId: string, wide: boolean): Canvas
 export function createLayoutReviewDouble(account: string, host: string, sessionId: string, wide = false): LayoutReviewDouble {
   const transport = new ReviewTransport(initialDocument(host, sessionId, wide));
   const store = new ServerCanvasStore(transport, account, () => undefined);
-  return {
+  const review: LayoutReviewDouble = {
     store,
     revision: () => ({ server: transport.revision(), client: store.current().revision }),
     removeConsole: () => transport.peer({ type: "view.remove", view_id: "console" }),
     skipRevision: () => transport.skipRevision(),
+    expose(canvas) {
+      window.__tracerLayoutReviewDouble = {
+        revisions: review.revision,
+        currentView: () => canvas?.cx.state.currentView ?? "",
+        viewIds: () => [...(canvas?.cx.views.keys() ?? [])],
+        removeConsole: review.removeConsole,
+        skipRevision: review.skipRevision,
+      };
+    },
   };
+  return review;
 }

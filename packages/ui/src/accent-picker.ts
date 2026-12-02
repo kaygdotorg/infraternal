@@ -7,7 +7,7 @@
  * same control. It only draws and reports: the caller applies and stores the colour.
  */
 import { THEMES } from "./themes";
-import { cardSurface, contrast } from "./theme-audit";
+import { glassColours } from "./glass-rules.on-demand";
 
 /** The swatches offered besides the theme's own accent. */
 const SWATCHES = [
@@ -61,7 +61,7 @@ export function createAccentPicker(value: string, onChange: (colour: string) => 
     custom.value = chosen || THEMES.ink!.accent;
     const ratios = [THEMES.ink!, THEMES.paper!].map((theme) => ({
       name: theme.name,
-      ratio: Math.min(contrast(chosen || theme.accent, theme.bg), contrast(chosen || theme.accent, cardSurface(theme))),
+      ratio: Math.min(glassColours.contrast(chosen || theme.accent, theme.bg), glassColours.contrast(chosen || theme.accent, glassColours.cardSurface(theme))),
     }));
     const low = ratios.some(({ ratio }) => ratio < MIN_CONTRAST);
     status.toggleAttribute("data-low-contrast", low);
