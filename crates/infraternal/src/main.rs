@@ -175,6 +175,8 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The process entry point: initialize OpenSSL, then dispatch the invocation.
 fn main() -> ExitCode {
+    // The start-up timeline in the status output counts from here (#580).
+    infraternal_plugin_api::startup::begin();
     // OpenSSL's first initialization decides, once for the process, whether it registers
     // `OPENSSL_cleanup` with `atexit` (#578). Some `openssl` crate calls (X25519 key generation,
     // for one) initialize without opting out, so the mesh node's first key used to register

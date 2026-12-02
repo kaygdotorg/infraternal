@@ -227,6 +227,7 @@ case "$1" in
         printf '\n==> Repository artifact size gate\n'
         python3 "${script_dir}/verify.d/evidence-size.py"
         printf '\n==> Release deployment functional checks\n'
+        python3 "${script_dir}/test-gate.py"
         python3 "${script_dir}/release/deploy_test.py"
         python3 "${script_dir}/release/staging_artifacts_test.py"
         bun test "${script_dir}/release/deploy-review.test.ts"

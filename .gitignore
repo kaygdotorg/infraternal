@@ -22,3 +22,5 @@ captures/
 # Compiled Python is build output.
 __pycache__/
 *.pyc
+# The built website; its installer carries build configuration (#725).
+site-dist/

@@ -156,7 +156,7 @@ export async function enhanceInstallPage(
       if (state.mode === "join") {
         hintEl.hidden = false;
         hintEl.textContent = state.platform === "macos"
-          ? "Run in Terminal on the Mac, allow the mesh helper when asked, and approve the Mac with your passkey."
+          ? "Run in Terminal on the Mac, allow Local Network if asked, and open the link it prints to approve the Mac with your passkey."
           : "Run on the Linux machine, then open the link it prints to approve the host with your passkey.";
       } else {
         hintEl.hidden = true;

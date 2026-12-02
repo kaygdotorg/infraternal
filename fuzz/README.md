@@ -130,6 +130,14 @@ crash. Native/proxy TLS evidence and parser cost at 50 sessions are recorded in
 `docs/verification/tls-session.md`. Corpus seeds must be synthetic test values;
 never capture real browser cookies.
 
+## Secrets QR unlock
+
+`secrets_qr_parse` feeds the scanned text parser and the four relayed messages
+of QR unlock (#609) up to 4 KiB of arbitrary text. Its seed is the code in
+`contracts/vectors/secrets/qr-unlock-v1.json`.
+
+  cargo +nightly fuzz run secrets_qr_parse corpus/secrets_qr_parse
+
 ## Campaign targets of 2026-11-21 (#561)
 
 Six parsers of untrusted bytes had no target until #561. Each one now calls

@@ -1,4 +1,5 @@
 //! Declares Mesh coordinator actions and node CLI metadata, permissions, settings and defaults [16,187,198,201,202].
+//! [`needs_admin_window`] says which actions a browser may run only soon after a passkey tap.
 use infraternal_plugin_api::{
     ActionDef, Effect,
     Permission::{Any, One},
@@ -25,6 +26,29 @@ const DESTRUCTIVE: &[&str] = &[
     "Confirm with your passkey.",
     "Submit the action and read the resulting revision.",
 ];
+/// Steps for a write that creates or widens access; see [`needs_admin_window`].
+const ADDS_ACCESS: &[&str] = &[
+    "Sign in to the server.",
+    "Choose the hosts or tags covered by your Mesh management role.",
+    "Confirm with your passkey.",
+    "Submit the action and read the resulting revision.",
+];
+/// Writes that create or widen access, or change what an access rule is called. A tag member add
+/// counts because the machine gains every rule that names the tag. They are `Write` and not
+/// `Destructive` because nothing is lost, so the passkey rule has to name them here (#733).
+const WIDENS_ACCESS: [&str; 3] = [
+    "mesh.grant.create",
+    "mesh.grant.rename",
+    "mesh.tag.member.add",
+];
+
+/// Whether a browser may run this Mesh action only inside the 15-minute admin window its passkey
+/// tap started [D333]: every destructive action, and every write that creates or widens access
+/// [D209, D375 A4]. The socket checks it on admission and again inside the write transaction.
+#[must_use]
+pub fn needs_admin_window(action: &ActionDef) -> bool {
+    action.effect == Effect::Destructive || WIDENS_ACCESS.contains(&action.id)
+}
 /// The mesh coordinator's actions (Access, inventory, defaults, rotation and subnet routes) with their permissions and passkey rules.
 pub const ACTIONS: &[ActionDef] = &[
     ActionDef {
@@ -313,7 +337,7 @@ pub const ACTIONS: &[ActionDef] = &[
         fresh_passkey: false,
         id: "mesh.tag.member.add",
         summary: "Add a host to a tag",
-        instructions: WRITE,
+        instructions: ADDS_ACCESS,
         input: infraternal_plugin_api::SchemaRef("MembershipInput"),
         output: infraternal_plugin_api::SchemaRef("Revision"),
         permission: One("mesh.manage_tags"),
@@ -341,7 +365,7 @@ pub const ACTIONS: &[ActionDef] = &[
         fresh_passkey: false,
         id: "mesh.grant.create",
         summary: "Create a named grant",
-        instructions: WRITE,
+        instructions: ADDS_ACCESS,
         input: infraternal_plugin_api::SchemaRef("GrantCreate"),
         output: infraternal_plugin_api::SchemaRef("GrantCreated"),
         permission: One("mesh.manage_grants"),
@@ -383,7 +407,7 @@ pub const ACTIONS: &[ActionDef] = &[
         fresh_passkey: false,
         id: "mesh.grant.rename",
         summary: "Rename a grant",
-        instructions: WRITE,
+        instructions: ADDS_ACCESS,
         input: infraternal_plugin_api::SchemaRef("RenameInput"),
         output: infraternal_plugin_api::SchemaRef("Revision"),
         permission: One("mesh.manage_grants"),

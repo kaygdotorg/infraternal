@@ -1298,6 +1298,35 @@ mod hosted_tests {
             ActionTarget::Host
         );
     }
+    /// Creating or widening access belongs to the signed-in browser [D333, D375 A4] (#733). The
+    /// CLI lists the Mesh actions but has no key scope to run these with, and does not offer the
+    /// login access actions at all.
+    #[test]
+    fn cli_cannot_widen_access() {
+        let registry = registry().expect("valid combined registry");
+        for id in [
+            "mesh.grant.create",
+            "mesh.grant.rename",
+            "mesh.tag.member.add",
+        ] {
+            let path = id.split('.').collect::<Vec<_>>();
+            let hosted = registry
+                .find(&path)
+                .expect("hosted action is registered")
+                .action
+                .hosted
+                .expect("hosted descriptor");
+            assert_eq!(hosted.api_scope, None, "{id}");
+            assert!(!hosted.key_callable(), "{id}");
+        }
+        assert!(
+            registry.actions().all(|registered| registered
+                .action
+                .hosted
+                .is_none_or(|hosted| !hosted.id.starts_with("mesh-ssh."))),
+            "no command changes login access"
+        );
+    }
 }
 
 #[cfg(all(test, feature = "plugin-agent", feature = "plugin-mesh"))]

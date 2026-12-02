@@ -129,6 +129,9 @@ pub struct MeshNodePlugin {
     /// The relay role and relay paths (D402); enabled on Linux and macOS nodes built with relays.
     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
     relays: Option<relays::RelayManager>,
+    /// Shared host network-change bus handed in by the infraternal agent for
+    /// relay recovery and macOS power-event publication (J1552 P2-5, #580).
+    network_changes: Option<infraternal_plugin_api::network_change::NetworkChanges>,
     // The kernel dump behind the first `mesh.peers` page, reused by the pages that follow it (see `peer_page`).
     dump: Option<(std::time::Instant, Counters)>,
 }
@@ -210,6 +213,7 @@ impl MeshNodePlugin {
             server_link: infraternal_plugin_api::server_path::ServerLink::default(),
             configuration_observer: None,
             proxy_containment: None,
+            network_changes: None,
             dump: None,
         }
     }
@@ -231,6 +235,7 @@ impl MeshNodePlugin {
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays: None,
+            network_changes: None,
             dump: None,
         }
     }
@@ -272,8 +277,36 @@ impl MeshNodePlugin {
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays,
+            network_changes: None,
             dump: None,
         }
+    }
+
+    /// Attach the shared host [`infraternal_plugin_api::network_change::NetworkChanges`]
+    /// bus to this plugin, its relay manager, and the macOS power-event underlay
+    /// so Slice R and the server link share one event stream (J1552 P2-5, #580).
+    #[must_use]
+    pub fn with_network_changes(
+        mut self,
+        changes: infraternal_plugin_api::network_change::NetworkChanges,
+    ) -> Self {
+        #[cfg(target_os = "macos")]
+        crate::macos_node::underlay::set_network_changes(changes.clone());
+        #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
+        if let Some(relays) = self.relays.as_mut() {
+            relays.set_network_changes(changes.clone());
+        }
+        self.network_changes = Some(changes);
+        self
+    }
+
+    /// Return the attached host network-change bus, if one was provided
+    /// (J1552 P2-5, #580).
+    #[must_use]
+    pub fn network_changes(
+        &self,
+    ) -> Option<&infraternal_plugin_api::network_change::NetworkChanges> {
+        self.network_changes.as_ref()
     }
 
     /// Notify a sibling component only after Mesh has accepted a complete configuration.
@@ -325,9 +358,18 @@ impl Default for MeshNodePlugin {
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays: None,
+            network_changes: None,
             dump: None,
         }
     }
+}
+
+/// Install the shared [`infraternal_plugin_api::network_change::NetworkChanges`]
+/// bus for macOS power-event publication before restoring the Mac mesh node
+/// (J1552 P2-5, #580).
+#[cfg(target_os = "macos")]
+pub fn set_macos_network_changes(changes: infraternal_plugin_api::network_change::NetworkChanges) {
+    crate::macos_node::underlay::set_network_changes(changes);
 }
 /// A refusal reply the local CLI shows as a failed command with `message` (D303 error codes).
 fn refusal(code: &str, message: &str) -> serde_json::Value {
@@ -675,6 +717,16 @@ impl AgentPlugin for MeshNodePlugin {
                             }));
                         }
                         status["relay"] = relay;
+                    }
+                    // How long the first peer took to answer after a start, wake or change (#580).
+                    #[cfg(target_os = "macos")]
+                    if let Some(report) = node.recovery_report() {
+                        status["recovery"] = json!(report);
+                    }
+                    // Where this process's start spent its time (#580).
+                    #[cfg(target_os = "macos")]
+                    if let Some(report) = infraternal_plugin_api::startup::report() {
+                        status["startup"] = report;
                     }
                     // Public identity is useful for continuity checks; private key material never leaves the node.
                     if let Some(public_key) = node.interface_key() {

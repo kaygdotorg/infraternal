@@ -8,6 +8,7 @@ use crate::{
     model::{Destination, Event, Failure, InstallStep, MeshEvidence, Step, Target, identifier},
     previous_attempt::{self, PreviousAttempt},
     probe::Check,
+    release_check::HostTrust,
     transport::{
         ConfirmationAuthority, Credentials, Input, Operation, Secret, SshSession, SshTransport,
     },
@@ -557,6 +558,8 @@ impl Bootstrap {
         let Ok(_activity) = self.activity() else {
             return;
         };
+        // The signed list is a few small files; a failure here is reported per host later.
+        let _ = self.host_trust(crate::probe::Architecture::X86_64).await;
         for architecture in [
             crate::probe::Architecture::X86_64,
             crate::probe::Architecture::Aarch64,
@@ -1160,6 +1163,27 @@ impl Bootstrap {
         self.resolve_payload(architecture, early).await
     }
 
+    /// What a host must check before it runs a program from this server (#721). A server
+    /// without a payload source uses files beside its own development build, which carry no
+    /// signature [225]. Fetching the signed list is bounded like any other download, and a
+    /// failure is reported at the "get the binary" step of `architecture`.
+    async fn host_trust(
+        &self,
+        architecture: crate::probe::Architecture,
+    ) -> Result<HostTrust, Failure> {
+        let Some(source) = &self.payloads else {
+            return Ok(HostTrust::Unsigned);
+        };
+        let step = match architecture {
+            crate::probe::Architecture::Aarch64 => InstallStep::GetArm64Binary,
+            crate::probe::Architecture::X86_64 => InstallStep::GetX86_64Binary,
+        };
+        tokio::time::timeout(crate::transport::TRANSFER_IDLE, source.trust())
+            .await
+            .unwrap_or_else(|_| Err(Failure::install("the builds host did not respond in time.")))
+            .map_err(|failure| failure.at(step))
+    }
+
     /// Source admission is authoritative for both images: session absence may
     /// fall back only through that source's verified full-image acquisition.
     async fn resolve_payload(
@@ -1242,7 +1266,8 @@ impl Bootstrap {
             let (binary, _) = self
                 .payload(batch, target, attempt, started, architecture, false)
                 .await?;
-            Installation::prepare_recovery(session, target, &binary).await
+            let trust = self.host_trust(architecture).await?;
+            Installation::prepare_recovery(session, target, &binary, trust).await
         })
     }
 
@@ -1600,8 +1625,13 @@ impl Bootstrap {
                     .clone()
                     .unwrap_or_else(|| session_binary.clone());
                 let host = replacement_host.unwrap_or_else(uuid::Uuid::new_v4);
-                resources.installation =
-                    Some(Installation::new_pending(session.clone(), target, host)?);
+                let trust = self.host_trust(check.architecture).await?;
+                resources.installation = Some(Installation::new_pending(
+                    session.clone(),
+                    target,
+                    host,
+                    trust,
+                )?);
                 let transaction = resources
                     .installation
                     .as_ref()
@@ -1678,7 +1708,9 @@ impl Bootstrap {
                 }
             };
             if resources.installation.is_none() {
-                resources.installation = Some(Installation::new(session.clone(), target, &join)?);
+                let trust = self.host_trust(check.architecture).await?;
+                resources.installation =
+                    Some(Installation::new(session.clone(), target, &join, trust)?);
             }
             let transaction = resources
                 .installation

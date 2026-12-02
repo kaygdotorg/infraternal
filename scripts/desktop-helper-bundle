@@ -56,6 +56,15 @@ minos="$(/usr/bin/vtool -show-build "$native" | /usr/bin/awk '$1 == "minos" { pr
 rm -rf -- "$bundle"
 mkdir -p -- "$bundle/Contents/MacOS"
 install -m 0755 "$native" "$bundle/Contents/MacOS/InfraternalCaptureHelper"
+# The power events helper the agent starts (#580). It lies inside this bundle, which
+# the installer copies whole, and needs no entitlement or permission.
+(
+    unset DEVELOPER_DIR TOOLCHAINS SDKROOT
+    /usr/bin/xcrun --sdk macosx swiftc -O -swift-version 5 -target "arm64-apple-macos$minos" \
+        -file-prefix-map "$root=/infraternal" -module-name PowerEvents \
+        -o "$bundle/Contents/MacOS/infraternal-power-events" "$root/apps/macos/PowerEvents/main.swift"
+)
+/usr/bin/strip -Sx "$bundle/Contents/MacOS/infraternal-power-events"
 # LSUIElement: a background companion with no Dock icon or menu bar of its own;
 # its only UI is the nonactivating control indicator panel.
 cat >"$bundle/Contents/Info.plist" <<PLIST
@@ -81,8 +90,10 @@ PLIST
 /usr/bin/plutil -lint -s "$bundle/Contents/Info.plist"
 
 if [[ -n "$identity" ]]; then
-    # One executable and no nested code: sign the bundle once, hardened runtime,
-    # no entitlements (the companion needs no runtime exceptions).
+    # Nested code first, then the bundle: hardened runtime and no entitlements (neither
+    # executable needs a runtime exception).
+    /usr/bin/codesign --force --options runtime --timestamp=none \
+        --keychain "$keychain" -s "$identity" "$bundle/Contents/MacOS/infraternal-power-events"
     /usr/bin/codesign --force --options runtime --timestamp=none \
         --keychain "$keychain" -s "$identity" "$bundle"
     /usr/bin/codesign --verify --deep --strict "$bundle"

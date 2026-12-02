@@ -50,6 +50,8 @@ mod prompt;
 mod prompt_image;
 /// Root install steps over a root upgrade's relay instead of SSH (D376, #399).
 pub mod relay_session;
+/// The signed release check a new host runs before it uses a payload (#721).
+pub mod release_check;
 pub mod socket_connector;
 mod tasks;
 /// Authored remote consumption receipts for bootstrap payloads.

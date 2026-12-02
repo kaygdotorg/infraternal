@@ -383,8 +383,9 @@ fn a_marker_from_another_binary_is_dropped() {
     );
 }
 
-/// A commit points `current` at B, drops other installs, keeps `previous/`, removes
-/// the marker and unpauses B; a marker changed under it refuses the commit.
+/// A commit points `current` at B, retains recent releases and the undo target (#580),
+/// keeps `previous/`, removes the marker and unpauses B; a marker changed under it
+/// refuses the commit.
 #[test]
 fn commit_moves_the_boot_pointer_only_for_the_running_trial() {
     let data = Data::new();
@@ -415,7 +416,8 @@ fn commit_moves_the_boot_pointer_only_for_the_running_trial() {
         std::fs::read_link(data.updates().join("current")).unwrap(),
         Path::new("releases").join(B)
     );
-    assert!(!data.updates().join("releases").join(A).exists());
+    // A is both within the newest 3 releases and the D295 undo target, so it stays (#580).
+    assert!(data.updates().join("releases").join(A).exists());
     assert!(data.updates().join("previous").exists());
     assert!(!data.updates().join(PENDING).exists());
     let state = data.state();

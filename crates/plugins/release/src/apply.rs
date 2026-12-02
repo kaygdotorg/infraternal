@@ -554,10 +554,13 @@ pub fn in_flight(data: &Path) -> bool {
 }
 
 /// Make B the release that starts (its health check passed): point `current` at
-/// `releases/<B>`, drop other installed releases, remove the marker and record it.
+/// `releases/<B>`, remove the marker and record the outcome.
 ///
 /// `previous/` (A and the database copy) is kept until the next update (D295), for a
-/// manual roll back.
+/// manual roll back. Retention of older release folders runs after the trial opens to
+/// terminals, in its own blocking task under the updates lock
+/// ([`crate::retention::prune_server_locked`], #580, D414), so deleting old releases
+/// never delays terminal admission.
 /// # Errors
 /// The marker no longer describes this trial, or the pointer could not be saved.
 pub fn commit(data: &Path, trial: &Pending) -> Result<(), &'static str> {
@@ -573,14 +576,6 @@ pub fn commit(data: &Path, trial: &Pending) -> Result<(), &'static str> {
         .map_err(|_| saved)?;
     std::fs::rename(&temporary, updates.join("current")).map_err(|_| saved)?;
     lock.sync()?;
-    let releases = updates.join("releases");
-    if let Ok(entries) = std::fs::read_dir(&releases) {
-        for entry in entries.flatten() {
-            if entry.file_name() != trial.to_version.as_str() {
-                remove_entry(&lock, &entry.path())?;
-            }
-        }
-    }
     remove_pending(&lock)?;
     let mut state = status_of(&updates, &trial.to_version);
     state.applied = Some(record(&trial.to_version, APPLIED, None));
@@ -671,6 +666,11 @@ fn read_from(updates: &Path) -> Option<Previous> {
     file.take(MAX_PENDING + 1).read_to_end(&mut bytes).ok()?;
     let previous: Previous = serde_json::from_slice(&bytes).ok()?;
     infraternal_plugin_api::release_version::channel(&previous.version).map(|_| previous)
+}
+
+/// Read the D295 undo target version from `previous/from.json`, if present and valid.
+pub(crate) fn read_from_version(updates: &Path) -> Option<String> {
+    read_from(updates).map(|previous| previous.version)
 }
 
 /// What a manual roll back would restore: the previous version, and when its database copy was taken.
@@ -955,11 +955,14 @@ fn remove_entry(lock: &Locked, path: &Path) -> Result<(), &'static str> {
     lock.sync()
 }
 
+/// Flush the folder `path` so renames and unlinks inside it survive a crash (D16).
+pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
 /// Flush the folder `path` so renames inside it survive a crash.
 fn sync(path: &Path) -> Result<(), ()> {
-    File::open(path)
-        .and_then(|folder| folder.sync_all())
-        .map_err(|_| ())
+    sync_dir(path).map_err(|_| ())
 }
 
 /// Unit tests for install, the marker, resume, commit and undo.

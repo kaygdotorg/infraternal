@@ -147,18 +147,9 @@ pub fn guard(
     }
 }
 
-/// Order two versions of the same channel. Edge stamps are fixed-width UTC times, so
-/// they order as text. Stable versions order by their three numbers, compared as
-/// decimal strings so no number is too large and leading zeros do not matter.
+/// Order two versions of the same channel, delegating to [`crate::retention::compare_versions`].
 fn compare(a: &str, b: &str) -> Ordering {
-    if a.starts_with("edge-") {
-        return a.cmp(b);
-    }
-    let number = |part: &str| {
-        let digits = part.trim_start_matches('0');
-        (digits.len(), digits.to_owned())
-    };
-    a.split('.').map(number).cmp(b.split('.').map(number))
+    crate::retention::compare_versions(a, b)
 }
 
 /// The update state the server keeps and shows (S5's Updates row reads it).
@@ -696,11 +687,7 @@ impl Updater {
         if !lists(&signed_list(&download.path)?, &self.artifact) {
             return Err(Stop::Fault(NO_SERVER_IMAGE));
         }
-        if free_space(&self.directory)? < self.required_space {
-            return Err(Stop::Fault(
-                "there is not enough free disk space to stage the update",
-            ));
-        }
+        self.ensure_free_space().await?;
         self.engine
             .download(
                 &format!("{}/releases/{version}/{}", self.origin, self.artifact),
@@ -743,6 +730,30 @@ impl Updater {
         state.staged = Some(version.clone());
         state.removed = None;
         Ok(Outcome::Staged(version))
+    }
+
+    /// Check whether enough disk space is free to stage an update, pruning older
+    /// releases first if the disk is too full (#580, D414, P3-8).
+    ///
+    /// Runs pruning on the blocking pool so it never stalls the async runtime (P2).
+    /// Caller holds the `updates/` folder lock.
+    async fn ensure_free_space(&self) -> Result<(), Stop> {
+        if free_space(&self.directory)? >= self.required_space {
+            return Ok(());
+        }
+        if let Some(data) = self.directory.parent().map(Path::to_owned) {
+            let current = self.current.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::retention::prune_server(&data, &current, None);
+            })
+            .await;
+        }
+        if free_space(&self.directory)? < self.required_space {
+            return Err(Stop::Fault(
+                "there is not enough free disk space to stage the update",
+            ));
+        }
+        Ok(())
     }
 
     /// Re-check `staged/` before anything uses it (J725 P3-1) and return its verified
@@ -1037,7 +1048,7 @@ pub(crate) fn status_of(directory: &Path, current: &str) -> UpdateState {
 /// tests. Anything that acts on the staged release uses [`Updater::inspect_staged`].
 /// A `staged/` that is not a private directory of ours, or a VERSION that is not a
 /// private regular file, reads as `None`.
-fn staged_version(directory: &Path) -> Option<String> {
+pub(crate) fn staged_version(directory: &Path) -> Option<String> {
     use std::io::Read;
     let folder = directory.join("staged");
     if !std::fs::symlink_metadata(&folder).is_ok_and(|m| private_directory(&m)) {
@@ -1056,12 +1067,19 @@ fn staged_version(directory: &Path) -> Option<String> {
 
 /// Whether `metadata` (from `lstat`, so a symlink is never a directory) is a directory
 /// owned by this user with no group or other access.
-#[allow(clippy::verbose_bit_mask)]
 fn private_directory(metadata: &std::fs::Metadata) -> bool {
+    private_directory_owned_by(metadata, nix::unistd::geteuid().as_raw())
+}
+
+/// Whether `metadata` (from `lstat`, so a symlink is never a directory) is a directory
+/// owned by `expected_uid` with no group or other access.
+#[expect(
+    clippy::verbose_bit_mask,
+    reason = "explicit octal group/other permission mask 0o077 for auditability"
+)]
+pub(crate) fn private_directory_owned_by(metadata: &std::fs::Metadata, expected_uid: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
-    metadata.is_dir()
-        && metadata.uid() == nix::unistd::geteuid().as_raw()
-        && metadata.mode() & 0o077 == 0
+    metadata.is_dir() && metadata.uid() == expected_uid && metadata.mode() & 0o077 == 0
 }
 
 /// Remove `staged/` under `lock` and record what was removed and why in `state`.

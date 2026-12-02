@@ -11,10 +11,10 @@
 use std::{collections::VecDeque, time::Duration};
 use tokio::time::Instant;
 
-/// Probe cadence is independent of response allowance: idle work stays unchanged.
+/// Host-link probe cadence [D265, D300]: independent of response allowance.
 pub(crate) const TICK: Duration = Duration::from_millis(25);
-// One millisecond lets a ready client tick precede fallback.
-const SERIAL_GAP: Duration = Duration::from_millis(26);
+/// Idle gap between browser WebSocket probes after the last Pong or inbound frame [#727].
+pub(crate) const BROWSER_IDLE_GAP: Duration = Duration::from_secs(1);
 // The floor covers a 150ms local stall plus reply dispatch, without waiting for
 // transport timeouts. Slow routes instead follow their measured RTT and jitter.
 const RESPONSE_FLOOR: Duration = Duration::from_millis(250);
@@ -120,8 +120,9 @@ impl Liveness {
         }
     }
 
-    /// Startup pipelines samples; a sampled route waits for its actual answer.
-    pub(crate) fn next_probe_due(&self, fast: bool) -> Option<Instant> {
+    /// Startup pipelines samples until the first correlated Pong trains the path;
+    /// a sampled browser route waits [`BROWSER_IDLE_GAP`] after its last proof or inbound frame [#727].
+    pub(crate) fn next_probe_due(&self) -> Option<Instant> {
         if self.suspended {
             return None;
         }
@@ -134,8 +135,8 @@ impl Liveness {
         } else if self.issued.is_empty() {
             Some(
                 self.answered
-                    + if self.answer_paced && !fast {
-                        SERIAL_GAP
+                    + if self.answer_paced {
+                        BROWSER_IDLE_GAP
                     } else {
                         TICK
                     },
@@ -145,12 +146,13 @@ impl Liveness {
         }
     }
 
-    /// An already-ready reply may pull the next probe forward, never amplify it.
-    pub(crate) fn can_piggyback(&self) -> bool {
-        !self.suspended
-            && self.acked != 0
-            && self.issued.is_empty()
-            && self.origin.elapsed() >= Duration::from_micros(self.sent) + TICK
+    /// Records inbound browser traffic while no probe is in flight, deferring the next idle probe [#727].
+    ///
+    /// Never extends an outstanding probe's deadline and never replaces the initial RTT sample.
+    pub(crate) fn note_inbound(&mut self) {
+        if !self.suspended && self.answer_paced && self.acked != 0 && self.issued.is_empty() {
+            self.answered = Instant::now();
+        }
     }
 
     /// Wake independently of the next probe; preserve the strict expiry boundary.
@@ -294,7 +296,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(30)).await;
         assert!(!route.retired());
         assert!(route.response_deadline().is_none());
-        assert!(route.next_probe_due(false).is_none());
+        assert!(route.next_probe_due().is_none());
         route.set_suspended(false);
         assert!(!route.is_suspended());
         assert!(!route.pong(queued.0, queued.1));
@@ -321,6 +323,7 @@ mod tests {
         }
     }
 
+    /// A quiet dead browser retires within one idle gap plus two D300 floor allowances [#727, D300].
     #[tokio::test(start_paused = true)]
     async fn quiet_dead_browser_retires_within_two_floors_plus_one_interval() {
         let mut route = Liveness::answer_paced();
@@ -328,14 +331,17 @@ mod tests {
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(route.pong(nonce, stamp));
         let broken = Instant::now();
-        tokio::time::advance(SERIAL_GAP).await;
+        tokio::time::advance(BROWSER_IDLE_GAP).await;
         route.ping();
         let deadline = route.response_deadline().expect("issued probe deadline");
         assert_eq!(
             deadline - Instant::now(),
             Duration::from_millis(500) + Duration::from_nanos(1)
         );
-        assert!(deadline - broken <= Duration::from_millis(527));
+        assert!(
+            deadline - broken
+                <= Duration::from_millis(500) + BROWSER_IDLE_GAP + Duration::from_nanos(1)
+        );
         tokio::time::advance(deadline - Instant::now()).await;
         assert!(route.expired());
     }
@@ -461,32 +467,35 @@ mod tests {
         assert!(!route.retired());
     }
 
+    /// Across RTTs and failure phases, a silent browser retires within one idle gap plus two allowances [#727].
     #[tokio::test(start_paused = true)]
     async fn serial_probe_deadline_includes_only_one_gap_and_the_estimated_allowance() {
         for rtt in [1, 30, 150, 1200] {
-            for phase in [0, 7, 20, 24, 25] {
+            for phase in [0, 100, 500, 999, 1000] {
                 let mut route = Liveness::answer_paced();
                 let (nonce, stamp) = route.ping();
                 tokio::time::advance(Duration::from_millis(rtt)).await;
                 assert!(route.pong(nonce, stamp));
                 let answered = Instant::now();
-                assert_eq!(route.next_probe_due(false), Some(answered + SERIAL_GAP));
+                assert_eq!(route.next_probe_due(), Some(answered + BROWSER_IDLE_GAP));
                 tokio::time::advance(Duration::from_millis(phase)).await;
                 let broken = Instant::now();
-                let Some(until_probe) = SERIAL_GAP.checked_sub(Duration::from_millis(phase)) else {
-                    panic!("phase must remain inside the idle tick");
+                let Some(until_probe) = BROWSER_IDLE_GAP.checked_sub(Duration::from_millis(phase))
+                else {
+                    panic!("phase must remain inside the idle gap");
                 };
                 tokio::time::advance(until_probe).await;
                 route.ping();
                 assert!(
-                    route.next_probe_due(false).is_none(),
+                    route.next_probe_due().is_none(),
                     "one sampled probe in flight"
                 );
                 let Some(deadline) = route.response_deadline() else {
                     panic!("issued probe needs a deadline");
                 };
                 assert!(
-                    deadline - broken <= route.budget * 2 + SERIAL_GAP + Duration::from_nanos(1)
+                    deadline - broken
+                        <= route.budget * 2 + BROWSER_IDLE_GAP + Duration::from_nanos(1)
                 );
                 tokio::time::advance(deadline - Instant::now()).await;
                 assert!(route.expired());
@@ -494,26 +503,51 @@ mod tests {
         }
     }
 
+    /// Inbound browser frames defer the next idle probe, never extend an in-flight probe's
+    /// deadline, and never alter host-link or unproven startup probing [#727].
     #[tokio::test(start_paused = true)]
-    async fn ready_reply_only_pulls_forward_an_answered_probe_after_one_tick() {
+    async fn inbound_browser_traffic_defers_idle_probes_without_extending_inflight_deadlines() {
         let mut route = Liveness::answer_paced();
+        // Before the first correlated Pong, inbound traffic does not suppress the startup probe.
+        route.note_inbound();
+        assert_eq!(route.next_probe_due(), Some(Instant::now()));
         let (nonce, stamp) = route.ping();
         tokio::time::advance(Duration::from_millis(5)).await;
         assert!(route.pong(nonce, stamp));
-        tokio::time::advance(Duration::from_millis(19)).await;
-        assert!(!route.can_piggyback());
-        tokio::time::advance(Duration::from_millis(2)).await;
-        assert!(route.can_piggyback());
-        assert!(
-            route
-                .next_probe_due(false)
-                .is_some_and(|due| due > Instant::now())
+        let first_due = Instant::now() + BROWSER_IDLE_GAP;
+        assert_eq!(route.next_probe_due(), Some(first_due));
+
+        // Inbound browser traffic during the idle gap pushes the next probe out by one full gap.
+        tokio::time::advance(Duration::from_millis(400)).await;
+        route.note_inbound();
+        assert_eq!(
+            route.next_probe_due(),
+            Some(Instant::now() + BROWSER_IDLE_GAP)
         );
+        assert!(route.next_probe_due().unwrap() > first_due);
+
+        // Once a probe is actually in flight, inbound traffic cannot extend its reply deadline.
+        tokio::time::advance(BROWSER_IDLE_GAP).await;
         route.ping();
-        let deadline = route.response_deadline();
-        tokio::time::advance(TICK).await;
-        assert!(!route.can_piggyback(), "pending proof cannot be replaced");
-        assert_eq!(route.response_deadline(), deadline);
+        let deadline = route.response_deadline().expect("issued probe deadline");
+        tokio::time::advance(Duration::from_millis(200)).await;
+        route.note_inbound();
+        assert_eq!(route.response_deadline(), Some(deadline));
+        tokio::time::advance(deadline - Instant::now()).await;
+        assert!(
+            route.retired(),
+            "inbound traffic cannot hide an unanswered probe"
+        );
+
+        // Host links keep their 25 ms D265/D300 cadence regardless of note_inbound.
+        let mut host = Liveness::host_link();
+        let (nonce, stamp) = host.ping();
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(host.pong(nonce, stamp));
+        let host_due = host.next_probe_due();
+        tokio::time::advance(Duration::from_millis(10)).await;
+        host.note_inbound();
+        assert_eq!(host.next_probe_due(), host_due);
     }
 
     #[tokio::test(start_paused = true)]
@@ -594,16 +628,16 @@ mod tests {
         );
     }
 
+    /// A sampled browser route waits [`BROWSER_IDLE_GAP`] before its next probe [#727].
     #[tokio::test(start_paused = true)]
-    async fn recent_application_progress_preserves_the_first_tick_cadence() {
+    async fn sampled_browser_route_waits_full_idle_gap() {
         let mut route = Liveness::answer_paced();
         let (nonce, stamp) = route.ping();
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(route.pong(nonce, stamp));
-        assert_eq!(route.next_probe_due(true), Some(Instant::now() + TICK));
         assert_eq!(
-            route.next_probe_due(false),
-            Some(Instant::now() + SERIAL_GAP)
+            route.next_probe_due(),
+            Some(Instant::now() + BROWSER_IDLE_GAP)
         );
     }
 

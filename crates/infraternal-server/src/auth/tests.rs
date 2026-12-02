@@ -3940,6 +3940,11 @@ mod people_tests;
 #[path = "device_pending_tests.rs"]
 mod device_pending;
 
+/// QR unlock of a signed-in device over HTTP (#609).
+#[cfg(feature = "secrets")]
+#[path = "secrets_unlock_tests.rs"]
+mod secrets_unlock;
+
 /// The device-start and sign-in redeem replies keep their exact bytes (#580).
 #[path = "device_reply_golden_tests.rs"]
 mod device_reply_golden;

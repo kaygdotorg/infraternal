@@ -150,6 +150,9 @@ struct State {
     paths_generation: u64,
     /// A first start is running, so pairs failing at the same deadline start it only once.
     paths_starting: Option<u64>,
+    /// Deferred network-change watcher held until relays actually exist, so a node with
+    /// no relays never creates the two-thread relay runtime (D81, J1551 P3).
+    pending_network_watch: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
 }
 
 /// Clears [`State::paths_starting`] when a start ends, whichever way it ends.
@@ -176,6 +179,10 @@ pub(super) struct RelayManager {
     /// park when nothing is relayed, so an idle node pays no wakeups (D81); a node with no
     /// relays and no role never creates it.
     runtime: OnceLock<tokio::runtime::Runtime>,
+    /// Shared host network-change bus handed in by the infraternal agent for
+    /// Slice R relay recovery (J1552 P2-5, #580).
+    #[allow(dead_code)]
+    network_changes: Option<infraternal_plugin_api::network_change::NetworkChanges>,
 }
 
 impl Drop for RelayManager {
@@ -210,6 +217,11 @@ impl OwnerUpdater {
 }
 
 impl EndpointUpdater for OwnerUpdater {
+    fn starts_from_both_ends(&self) -> bool {
+        self.with_node(|node| Ok(node.relay_starts_from_both_ends()))
+            .unwrap_or(false)
+    }
+
     fn handshake_preparer(
         &self,
         peer: &Peer,
@@ -219,6 +231,10 @@ impl EndpointUpdater for OwnerUpdater {
 
     fn handshake_starter(&self, peer: &Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
         self.with_node(|node| node.relay_handshake_starter(peer))
+    }
+
+    fn rehandshake(&self, peer: &Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        self.with_node(|node| node.relay_rehandshake(peer))
     }
 
     fn route_mtu_updater(&self, peer: &Peer) -> RouteMtuUpdater {
@@ -238,6 +254,31 @@ impl EndpointUpdater for OwnerUpdater {
     }
 }
 
+/// Source of host wake and network-change notifications forwarded to [`RelayManager`].
+///
+/// Slice B's shared [`infraternal_plugin_api::network_change::NetworkChanges`] bus
+/// adapts into this trait: each recovery-triggering event yields `Some(true)` for a wake
+/// from sleep and `Some(false)` for a route, address, or link change, and `None` once the
+/// source stops.
+pub(crate) trait NetworkChangeSource: Send + 'static {
+    /// Wait for the next network-change event; returns `Some(woke)` or `None` when closed.
+    fn next_change(&mut self) -> impl std::future::Future<Output = Option<bool>> + Send;
+}
+
+impl NetworkChangeSource for infraternal_plugin_api::network_change::NetworkChangeReceiver {
+    async fn next_change(&mut self) -> Option<bool> {
+        while let Some(event) = self.recv().await {
+            if event.kind.is_recovery_trigger() {
+                return Some(matches!(
+                    event.kind,
+                    infraternal_plugin_api::network_change::NetworkChangeKind::Wake
+                ));
+            }
+        }
+        None
+    }
+}
+
 impl RelayManager {
     /// A manager for `owner`'s node that starts from the relay list saved last (D285).
     pub(super) fn new(owner: Arc<Mutex<Owner>>, saved: &RelayList) -> Self {
@@ -249,7 +290,29 @@ impl RelayManager {
             owner,
             state: Arc::new(Mutex::new(state)),
             runtime: OnceLock::new(),
+            network_changes: None,
         }
+    }
+
+    /// Attach the host network-change bus so relay recovery subscribes to kernel and wake
+    /// events (J1552 P2-5, #580).
+    ///
+    /// Subscription stays lazy via [`Self::watch_network_changes`] until relays exist.
+    pub(super) fn set_network_changes(
+        &mut self,
+        changes: infraternal_plugin_api::network_change::NetworkChanges,
+    ) {
+        self.watch_network_changes(changes.subscribe());
+        self.network_changes = Some(changes);
+    }
+
+    /// Return the attached host network-change bus, if the infraternal agent
+    /// provided one (J1552 P2-5, #580).
+    #[allow(dead_code)]
+    pub(super) fn network_changes(
+        &self,
+    ) -> Option<&infraternal_plugin_api::network_change::NetworkChanges> {
+        self.network_changes.as_ref()
     }
 
     /// The relay runtime's handle, creating the runtime on first use.
@@ -335,6 +398,49 @@ impl RelayManager {
         };
         if let Some(paths) = paths {
             self.spawn(async move { paths.shutdown(false).await });
+        }
+    }
+
+    /// Forward a host wake or network-change event to the active relay paths, if running.
+    #[allow(dead_code)] // Wired to Slice B's network-change bus once B lands on dev (#580).
+    pub(crate) fn network_changed(&self, woke: bool) {
+        let paths = lock(&self.state)
+            .paths
+            .as_ref()
+            .map(|paths| paths.running.clone());
+        if let Some(paths) = paths {
+            paths.network_changed(woke);
+        }
+    }
+
+    /// Forward every event from `source` into [`Self::network_changed`] until `source` closes.
+    ///
+    /// When no relays are listed or running yet, the watcher is deferred until `run_paths`
+    /// starts, so a node without relays never creates the relay runtime (D81, J1551 P3).
+    pub(crate) fn watch_network_changes<S: NetworkChangeSource>(&self, mut source: S) {
+        let state = self.state.clone();
+        let task = Box::pin(async move {
+            while let Some(woke) = source.next_change().await {
+                let paths = lock(&state)
+                    .paths
+                    .as_ref()
+                    .map(|paths| paths.running.clone());
+                if let Some(paths) = paths {
+                    paths.network_changed(woke);
+                }
+            }
+        });
+        let spawn_now = {
+            let mut guard = lock(&self.state);
+            if guard.paths.is_some() || !guard.relays.is_empty() {
+                true
+            } else {
+                guard.pending_network_watch = Some(task);
+                return;
+            }
+        };
+        if spawn_now {
+            self.spawn(task);
         }
     }
 
@@ -689,6 +795,9 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
     }
     if relays.is_empty() {
         return;
+    }
+    if let Some(watch_task) = lock(&state).pending_network_watch.take() {
+        spawn(watch_task);
     }
     let specs = resolve(&relays).await;
     if specs.is_empty() {
@@ -1304,5 +1413,209 @@ mod stale_relay_path_review_tests {
                 "relay-4.internal",
             ]
         );
+    }
+
+    /// A [`NetworkChangeSource`] wired to [`RelayManager::watch_network_changes`] forwards
+    /// wake events to the running [`RelayPaths`] and replaces its relay connection.
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn network_change_source_replaces_relay_on_wake() {
+        use infraternal_plugin_relay::{
+            relay::{Limits, Relay},
+            testing::{Authority, Purpose},
+            wire::HostId,
+        };
+
+        struct ChannelSource(tokio::sync::mpsc::Receiver<bool>);
+        impl NetworkChangeSource for ChannelSource {
+            async fn next_change(&mut self) -> Option<bool> {
+                self.0.recv().await
+            }
+        }
+
+        let mut authority = Authority::new();
+        let relay = Relay::start(
+            "127.0.0.1:0".parse().unwrap(),
+            authority.issue(Purpose::Relay("relay.example.org")),
+            Limits::default(),
+            Arc::new(|_| true),
+        )
+        .unwrap();
+        let (events_tx, mut events) = tokio::sync::mpsc::channel(32);
+        let paths = Arc::new(
+            RelayPaths::start(
+                relay_path::PairSecret::from_private(&[77; 32]).unwrap(),
+                9,
+                vec![RelaySpec {
+                    address: Some(relay.local_addr().unwrap()),
+                    websocket: false,
+                    name: "relay.example.org".into(),
+                }],
+                authority.issue(Purpose::Host(HostId([7; 16]))),
+                events_tx,
+            )
+            .unwrap(),
+        );
+        let owner = Arc::new(Mutex::new(Owner {
+            node: None,
+            path: None,
+            restore_failed: false,
+        }));
+        let manager = RelayManager::new(owner, &RelayList::default());
+        {
+            let mut state = lock(&manager.state);
+            state.paths = Some(Paths {
+                running: paths.clone(),
+                specs: Vec::new(),
+            });
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap(),
+            Some(Event::RelayUp { relay: 0 })
+        );
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        manager.watch_network_changes(ChannelSource(rx));
+        tx.send(true).await.unwrap();
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap(),
+            Some(Event::RelayDown { relay: 0 })
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap(),
+            Some(Event::RelayUp { relay: 0 })
+        );
+
+        drop(tx);
+        paths.shutdown(false).await;
+        relay.close().await;
+    }
+
+    /// Calling `watch_network_changes` when no relays are listed or running must not eagerly
+    /// create the two-thread relay Tokio runtime (D81, J1551 P3).
+    #[test]
+    fn watch_network_changes_stays_lazy_when_no_relays_exist() {
+        struct PendingSource;
+        impl NetworkChangeSource for PendingSource {
+            async fn next_change(&mut self) -> Option<bool> {
+                std::future::pending().await
+            }
+        }
+
+        let owner = Arc::new(Mutex::new(Owner {
+            node: None,
+            path: None,
+            restore_failed: false,
+        }));
+        let manager = RelayManager::new(owner, &RelayList::default());
+        manager.watch_network_changes(PendingSource);
+        assert!(
+            manager.runtime.get().is_none(),
+            "no relays exist, so watch_network_changes must not spawn the relay runtime"
+        );
+        assert!(lock(&manager.state).pending_network_watch.is_some());
+    }
+
+    /// Wiring Slice B's [`infraternal_plugin_api::network_change::NetworkChanges`] bus into
+    /// [`RelayManager::set_network_changes`] stays lazy without relays, ignores `Sleep`, and
+    /// replaces the relay connection on `Wake` (#580).
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_network_changes_bus_ignores_sleep_and_replaces_relay_on_wake() {
+        use infraternal_plugin_api::network_change::{NetworkChangeKind, NetworkChanges};
+        use infraternal_plugin_relay::{
+            relay::{Limits, Relay},
+            testing::{Authority, Purpose},
+            wire::HostId,
+        };
+
+        let changes = NetworkChanges::new();
+        let owner = Arc::new(Mutex::new(Owner {
+            node: None,
+            path: None,
+            restore_failed: false,
+        }));
+        let mut manager = RelayManager::new(owner, &RelayList::default());
+        manager.set_network_changes(changes.clone());
+        assert!(
+            manager.runtime.get().is_none(),
+            "set_network_changes must stay lazy when no relays exist"
+        );
+
+        let mut authority = Authority::new();
+        let relay = Relay::start(
+            "127.0.0.1:0".parse().unwrap(),
+            authority.issue(Purpose::Relay("relay.example.org")),
+            Limits::default(),
+            Arc::new(|_| true),
+        )
+        .unwrap();
+        let (events_tx, mut events) = tokio::sync::mpsc::channel(32);
+        let paths = Arc::new(
+            RelayPaths::start(
+                relay_path::PairSecret::from_private(&[79; 32]).unwrap(),
+                9,
+                vec![RelaySpec {
+                    address: Some(relay.local_addr().unwrap()),
+                    websocket: false,
+                    name: "relay.example.org".into(),
+                }],
+                authority.issue(Purpose::Host(HostId([8; 16]))),
+                events_tx,
+            )
+            .unwrap(),
+        );
+        let pending = {
+            let mut state = lock(&manager.state);
+            state.paths = Some(Paths {
+                running: paths.clone(),
+                specs: Vec::new(),
+            });
+            state.pending_network_watch.take()
+        };
+        if let Some(watcher) = pending {
+            manager.spawn(watcher);
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap(),
+            Some(Event::RelayUp { relay: 0 })
+        );
+
+        // Sleep is informational only and must not drop the relay connection.
+        changes.publish(NetworkChangeKind::Sleep);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), events.recv())
+                .await
+                .is_err(),
+            "Sleep must not trigger relay replacement"
+        );
+
+        // Wake must replace the relay connection immediately.
+        changes.publish(NetworkChangeKind::Wake);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap(),
+            Some(Event::RelayDown { relay: 0 })
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap(),
+            Some(Event::RelayUp { relay: 0 })
+        );
+
+        drop(changes);
+        paths.shutdown(false).await;
+        relay.close().await;
     }
 }

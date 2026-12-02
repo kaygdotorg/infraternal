@@ -41,6 +41,112 @@ const BACKUP_PROBE_MARGIN: Duration = Duration::from_millis(30);
 /// A switched path must answer within this much beyond two RTTs (a possible
 /// `WireGuard` handshake, then the server's reply) before it is used.
 const SWITCH_MARGIN: Duration = Duration::from_millis(200);
+/// Deadline for the single liveness ping sent on a live server link after a
+/// host network-change event (#580). If the server does not answer within this
+/// window, the old link is dropped at once and a fresh dial starts.
+const NETWORK_CHANGE_PING_DEADLINE: Duration = Duration::from_secs(1);
+
+/// Upper bound on the RTT-scaled QUIC liveness probe deadline for high-latency
+/// healthy links such as satellite links (J1552 P2-6, #580).
+const NETWORK_CHANGE_PING_MAX_DEADLINE: Duration = Duration::from_secs(3);
+
+/// Compute the QUIC liveness probe deadline for a link whose smoothed RTT is
+/// `rtt`: at least [`NETWORK_CHANGE_PING_DEADLINE`] (1 s) and up to
+/// [`NETWORK_CHANGE_PING_MAX_DEADLINE`] (3 s) so a 700 ms RTT link with jitter
+/// or one lost datagram is not dropped on a network change (J1552 P2-6, #580).
+fn quic_ping_deadline(rtt: Duration) -> Duration {
+    NETWORK_CHANGE_PING_DEADLINE
+        .max(rtt.saturating_mul(2) + Duration::from_millis(200))
+        .min(NETWORK_CHANGE_PING_MAX_DEADLINE)
+}
+
+/// Send an ack-eliciting QUIC liveness probe (with one retry halfway through
+/// `deadline` so a single lost datagram does not drop a live link) and return
+/// `true` if the server sends an authenticated frame within `deadline`. Causes
+/// no periodic idle wakeups: only called when a network-change event arrives (#580).
+async fn quic_ping_within(connection: &quinn::Connection, deadline: Duration) -> bool {
+    let mut freshness = remote_quic::PeerFreshness::new(connection);
+    let started = tokio::time::Instant::now();
+    let retry_at = deadline / 2;
+    let mut retried = false;
+    remote_quic::probe_liveness(connection);
+    tokio::time::timeout(deadline, async {
+        let mut check = tokio::time::interval(Duration::from_millis(20));
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            if freshness.observe_change(connection) {
+                return;
+            }
+            if !retried && started.elapsed() >= retry_at {
+                retried = true;
+                remote_quic::probe_liveness(connection);
+            }
+            check.tick().await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Discard any already-buffered network-change events so a fresh dial or a
+/// newly verified live link is not immediately interrupted by stale flaps
+/// (J1552 P1-3, #580).
+fn drain_network_changes(
+    net_rx: &mut infraternal_plugin_api::network_change::NetworkChangeReceiver,
+) {
+    while net_rx.try_recv().is_some() {}
+}
+
+/// Watch for host network-change events while a direct link is live (#580).
+///
+/// On each recovery-triggering event, QUIC sends a liveness probe (with one
+/// midpoint retry and an RTT-aware deadline) and drops only if unanswered.
+/// Direct TCP has no application-level Ping frame, so it drops immediately on
+/// wake or source-address changes and relies on `bound_silence` (`TCP_USER_TIMEOUT`)
+/// for unrelated route notices (J1552 P2-6).
+async fn watch_link_after_changes(
+    link: &Link,
+    net_rx: &mut infraternal_plugin_api::network_change::NetworkChangeReceiver,
+) {
+    loop {
+        let event = crate::network_watch::wait_recovery_event(net_rx).await;
+        match &link.connected {
+            Connected::Quic(connection) => {
+                let deadline = quic_ping_deadline(connection.rtt());
+                if !quic_ping_within(connection, deadline).await {
+                    return;
+                }
+                drain_network_changes(net_rx);
+            }
+            Connected::Tcp(_) => {
+                if event.kind.source_changed()
+                    || matches!(
+                        event.kind,
+                        infraternal_plugin_api::network_change::NetworkChangeKind::Wake
+                    )
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Watch for host network-change events while an HTTPS WebSocket link is live
+/// (#580). Sends one WebSocket Ping with [`NETWORK_CHANGE_PING_DEADLINE`] on
+/// each event and returns only when the server fails to answer.
+async fn watch_https_after_changes(
+    probe: &crate::remote_websocket::WebSocketProbe,
+    net_rx: &mut infraternal_plugin_api::network_change::NetworkChangeReceiver,
+) {
+    loop {
+        crate::network_watch::wait_recovery_change(net_rx).await;
+        if !probe.ping_within(NETWORK_CHANGE_PING_DEADLINE).await {
+            return;
+        }
+        drain_network_changes(net_rx);
+    }
+}
 
 /// The dial drivers belong to a single transport, including losing probes.
 struct Link {
@@ -440,6 +546,9 @@ async fn to_enrolled(
 enum Steered {
     /// The session or its transport ended; the caller reconnects.
     Ended,
+    /// A host network-change or wake event requires dropping the old link and
+    /// redialing immediately without waiting for transport timers (#580).
+    NetworkChanged,
     /// The server marked the installation permanently retired.
     Retired(io::Error),
     /// A TCP link was replaced by a separately proven QUIC link.
@@ -864,6 +973,7 @@ pub(super) async fn run(
     renewal: Option<&crate::remote_renewal::RenewalIdentity>,
     registry: crate::plugin_control::Registry,
     connected: tokio::sync::watch::Sender<bool>,
+    network_changes: infraternal_plugin_api::network_change::NetworkChanges,
 ) -> io::Result<()> {
     Box::pin(run_observed(
         identity,
@@ -871,6 +981,7 @@ pub(super) async fn run(
         renewal,
         registry,
         connected,
+        network_changes,
         #[cfg(any(test, feature = "native-streams"))]
         None,
     ))
@@ -894,10 +1005,19 @@ pub(super) async fn run_observed(
     renewal: Option<&crate::remote_renewal::RenewalIdentity>,
     registry: crate::plugin_control::Registry,
     connected: tokio::sync::watch::Sender<bool>,
+    network_changes: infraternal_plugin_api::network_change::NetworkChanges,
     #[cfg(any(test, feature = "native-streams"))] observer: Option<&super::FailureObserver<'_>>,
 ) -> io::Result<()> {
     if identity.endpoint.is_none() {
-        return run_https(identity, state, renewal, registry, connected).await;
+        return run_https(
+            identity,
+            state,
+            renewal,
+            registry,
+            connected,
+            network_changes,
+        )
+        .await;
     }
     // No preference is valid; an error means the local worker is unavailable.
     // The retry owner replaces only a terminated worker before reconnecting.
@@ -905,6 +1025,7 @@ pub(super) async fn run_observed(
         .initialize_paths()
         .await
         .map_err(|_| io::ErrorKind::Other)?;
+    let mut net_rx = network_changes.subscribe();
     let mut live = None;
     let mut force_fallback = false;
     let mut reason = ServerLinkReason::MeshUnavailable;
@@ -920,17 +1041,31 @@ pub(super) async fn run_observed(
         let mut link = if let Some(link) = live.take() {
             link
         } else {
+            let attempt_gen = network_changes.generation();
             // A direct dial that stays silent does not hold the HTTPS link back (#580).
             let direct = || available(identity, renewal, &registry, force_fallback);
             let https = identity.public_origin.is_some().then(|| {
-                https_once(
-                    identity,
-                    &state,
-                    renewal,
-                    &registry,
-                    &connected,
-                    &https_notes,
-                )
+                let state = &state;
+                let registry = &registry;
+                let connected = &connected;
+                let https_notes = &https_notes;
+                let network_changes = &network_changes;
+                async move {
+                    // Subscribe when HTTPS actually starts (after HEAD_START) so a
+                    // network-change event from before this dial never cancels it.
+                    let mut https_net_rx = network_changes.subscribe();
+                    https_once(
+                        identity,
+                        state,
+                        renewal,
+                        registry,
+                        connected,
+                        https_notes,
+                        &mut https_net_rx,
+                    )
+                    .await
+                    .map(|outcome| outcome != HttpsOutcome::Unreachable)
+                }
             });
             let mut proposals = registry.server_paths();
             proposals.borrow_and_update();
@@ -950,6 +1085,10 @@ pub(super) async fn run_observed(
                 https_race::Raced::Direct(dialed) => (dialed, false),
                 https_race::Raced::Https(error) => (Err(error), true),
             };
+            // Drain any network-change notices that fired during the race so a live
+            // link established after the change is not immediately probed for it.
+            let raced_across_change = network_changes.generation() != attempt_gen;
+            while net_rx.try_recv().is_some() {}
             match dialed {
                 Ok(link) => {
                     force_fallback = false;
@@ -974,24 +1113,38 @@ pub(super) async fn run_observed(
                     // public HTTPS origin. App windows need QUIC lanes: while HTTPS
                     // carries the link the direct dial is tried again, and it takes
                     // over when it answers (#146, #580).
-                    if !tried_https && identity.public_origin.is_some() {
-                        https_once(
+                    if !tried_https
+                        && identity.public_origin.is_some()
+                        && https_once(
                             identity,
                             &state,
                             renewal,
                             &registry,
                             &connected,
                             &https_notes,
+                            &mut net_rx,
                         )
-                        .await?;
+                        .await?
+                            == HttpsOutcome::NetworkChanged
+                    {
+                        backoff = Duration::from_millis(200);
+                        continue;
                     }
-                    // New proposed paths end the pause: they may be the ones that work.
+                    if raced_across_change {
+                        backoff = Duration::from_millis(200);
+                        continue;
+                    }
+                    // New proposed paths or host network changes end the pause at once.
                     let pause = retry_delay(backoff, attempt_started.elapsed());
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
                     tokio::select! {
                         // sleep: the pause before the next attempt at the server.
-                        () = tokio::time::sleep(pause) => {}
+                        () = tokio::time::sleep(pause) => {
+                            backoff = (backoff * 2).min(MAX_BACKOFF);
+                        }
                         Ok(()) = proposals.changed() => backoff = Duration::from_millis(200),
+                        () = crate::network_watch::wait_recovery_change(&mut net_rx) => {
+                            backoff = Duration::from_millis(200);
+                        }
                     }
                     continue;
                 }
@@ -1018,26 +1171,33 @@ pub(super) async fn run_observed(
                 proof,
             );
             tokio::pin!(active);
-            if link.path.is_some() {
-                steer(
-                    &link,
-                    identity,
-                    &registry,
-                    cooling,
-                    &mut reason,
-                    active.as_mut(),
-                )
-                .await
-            } else {
-                replace_tcp(
-                    &link,
-                    identity,
-                    renewal,
-                    &registry,
-                    cooling,
-                    active.as_mut(),
-                )
-                .await
+            let run_link = async {
+                if link.path.is_some() {
+                    steer(
+                        &link,
+                        identity,
+                        &registry,
+                        cooling,
+                        &mut reason,
+                        active.as_mut(),
+                    )
+                    .await
+                } else {
+                    replace_tcp(
+                        &link,
+                        identity,
+                        renewal,
+                        &registry,
+                        cooling,
+                        active.as_mut(),
+                    )
+                    .await
+                }
+            };
+            tokio::select! {
+                biased;
+                steered = run_link => steered,
+                () = watch_link_after_changes(&link, &mut net_rx) => Steered::NetworkChanged,
             }
         };
         connected.send_replace(false);
@@ -1049,6 +1209,22 @@ pub(super) async fn run_observed(
                 cooling = false;
             }
             Steered::Retired(error) => return Err(error),
+            Steered::NetworkChanged => {
+                let lasted = started.elapsed();
+                reason = interruption_reason(&registry, was, reason);
+                if let Some(line) = notes.note(tokio::time::Instant::now(), || {
+                    format!(
+                        "Infraternal agent server link reset after host network change (link {was:?}, path reason {reason:?}, lasted {} ms); reconnecting",
+                        lasted.as_millis()
+                    )
+                }) {
+                    eprintln!("{line}");
+                }
+                cooling = false;
+                force_fallback = false;
+                backoff = Duration::from_millis(200);
+                report(&registry, None, reason);
+            }
             Steered::Ended => {
                 // A transport close can race a component down; the current
                 // applied preference owns the reason.
@@ -1072,14 +1248,32 @@ pub(super) async fn run_observed(
                     } else {
                         attempt_started.elapsed()
                     };
-                    tokio::time::sleep(retry_delay(backoff, elapsed)).await;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    tokio::select! {
+                        // sleep: bounded retry backoff between fallback reconnects, woken on network change.
+                        () = tokio::time::sleep(retry_delay(backoff, elapsed)) => {
+                            backoff = (backoff * 2).min(MAX_BACKOFF);
+                        }
+                        () = crate::network_watch::wait_recovery_change(&mut net_rx) => {
+                            backoff = Duration::from_millis(200);
+                        }
+                    }
                 }
             }
         }
         registry.capabilities(0);
         drop(link);
     }
+}
+
+/// Outcome of one HTTPS link attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HttpsOutcome {
+    /// A session ran and ended on its own.
+    Ended,
+    /// The origin could not be reached.
+    Unreachable,
+    /// A network-change event interrupted the dial or timed out the liveness ping.
+    NetworkChanged,
 }
 
 /// Keep identities enrolled on the public app origin on the 443 fallback path [196,291].
@@ -1090,17 +1284,45 @@ async fn run_https(
     renewal: Option<&crate::remote_renewal::RenewalIdentity>,
     registry: crate::plugin_control::Registry,
     connected: tokio::sync::watch::Sender<bool>,
+    network_changes: infraternal_plugin_api::network_change::NetworkChanges,
 ) -> io::Result<()> {
+    let mut net_rx = network_changes.subscribe();
     let mut backoff = Duration::from_millis(200);
     let notes = https_link_notes();
     loop {
         let started = tokio::time::Instant::now();
-        let ran = https_once(identity, &state, renewal, &registry, &connected, &notes).await?;
-        if ran && started.elapsed() >= Duration::from_secs(10) {
-            backoff = Duration::from_millis(200);
+        match https_once(
+            identity,
+            &state,
+            renewal,
+            &registry,
+            &connected,
+            &notes,
+            &mut net_rx,
+        )
+        .await?
+        {
+            HttpsOutcome::NetworkChanged => {
+                registry.capabilities(0);
+                backoff = Duration::from_millis(200);
+                continue;
+            }
+            HttpsOutcome::Ended => {
+                if started.elapsed() >= Duration::from_secs(10) {
+                    backoff = Duration::from_millis(200);
+                }
+            }
+            HttpsOutcome::Unreachable => {}
         }
-        tokio::time::sleep(retry_delay(backoff, started.elapsed())).await;
-        backoff = (backoff * 2).min(MAX_BACKOFF);
+        tokio::select! {
+            // sleep: bounded retry backoff between HTTPS reconnects, woken on network change.
+            () = tokio::time::sleep(retry_delay(backoff, started.elapsed())) => {
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+            () = crate::network_watch::wait_recovery_change(&mut net_rx) => {
+                backoff = Duration::from_millis(200);
+            }
+        }
     }
 }
 
@@ -1130,8 +1352,6 @@ impl Drop for Carrying<'_> {
 
 /// One link over the public HTTPS origin, from dial to close.
 ///
-/// Returns `Ok(true)` when a session ran (however it ended) and `Ok(false)`
-/// when the origin could not be reached; the caller owns the retry delay.
 /// Expired or unusable credentials and authenticated retirement are errors.
 /// The link always ends reported as disconnected.
 async fn https_once(
@@ -1141,7 +1361,8 @@ async fn https_once(
     registry: &crate::plugin_control::Registry,
     connected: &tokio::sync::watch::Sender<bool>,
     notes: &LinkNotes,
-) -> io::Result<bool> {
+    net_rx: &mut infraternal_plugin_api::network_change::NetworkChangeReceiver,
+) -> io::Result<HttpsOutcome> {
     let public_origin = identity
         .public_origin
         .as_deref()
@@ -1168,16 +1389,26 @@ async fn https_once(
         server_name: &identity.server_name,
         floor: &identity.server_leaf,
     };
-    let channel = match crate::remote_websocket::connect(
-        public_origin,
-        credentials,
-        identity.https_root.as_ref(),
-        identity.https_system_roots,
-        &trust,
-    )
-    .await
-    {
-        Ok(channel) => channel,
+    // Drop any stale flaps queued before this dial attempt so they cannot
+    // immediately abort a fresh dial in a zero-delay spin (J1552 P1-3).
+    drain_network_changes(net_rx);
+    let dial = tokio::select! {
+        biased;
+        res = crate::remote_websocket::connect_probed(
+            public_origin,
+            credentials,
+            identity.https_root.as_ref(),
+            identity.https_system_roots,
+            &trust,
+        ) => Some(res),
+        () = crate::network_watch::wait_recovery_change(net_rx) => None,
+    };
+    let Some(dial_result) = dial else {
+        registry.set_server_link(disconnected);
+        return Ok(HttpsOutcome::NetworkChanged);
+    };
+    let (channel, probe) = match dial_result {
+        Ok(connected) => connected,
         Err(error) => {
             if let Some(line) = notes.note(started, || {
                 // Every message on this path is a fixed string with no
@@ -1191,7 +1422,7 @@ async fn https_once(
                 eprintln!("{line}");
             }
             registry.set_server_link(disconnected.clone());
-            return Ok(false);
+            return Ok(HttpsOutcome::Unreachable);
         }
     };
     // Reported as down again however this ends, also when a direct link that answered in
@@ -1209,17 +1440,31 @@ async fn https_once(
     });
     connected.send_replace(true);
     // The same channel type and adapter as the direct TCP fallback, so both
-    // share one compiled control loop.
-    let active = daemon::run_authenticated_with_plugins(
-        &super::ControlChannel::Tcp(&channel),
-        state.to_path_buf(),
-        identity.execution_uid,
-        renewal,
-        registry.clone(),
-    )
-    .await;
+    // share one compiled control loop. On network-change events, send one
+    // WebSocket ping with a short deadline and drop the link if unanswered (#580).
+    let control = super::ControlChannel::Tcp(&channel);
+    let active = tokio::select! {
+        biased;
+        res = daemon::run_authenticated_with_plugins(
+            &control,
+            state.to_path_buf(),
+            identity.execution_uid,
+            renewal,
+            registry.clone(),
+        ) => Some(res),
+        () = watch_https_after_changes(&probe, net_rx) => None,
+    };
     channel.retire();
     drop(carrying);
+    let Some(active) = active else {
+        if let Some(line) = notes.note(started, || {
+            "Infraternal agent HTTPS server link unanswered after host network change; reconnecting"
+                .to_owned()
+        }) {
+            eprintln!("{line}");
+        }
+        return Ok(HttpsOutcome::NetworkChanged);
+    };
     let retry_reason = match active {
         Err(error) if is_retired(&error) => return Err(error),
         result => result.err().map(|error| error.kind()),
@@ -1229,7 +1474,7 @@ async fn https_once(
     }) {
         eprintln!("{line}");
     }
-    Ok(true)
+    Ok(HttpsOutcome::Ended)
 }
 
 #[cfg(test)]

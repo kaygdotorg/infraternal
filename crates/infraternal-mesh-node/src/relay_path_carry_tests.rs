@@ -1,0 +1,844 @@
+//! Tests for relayed recovery after a network change (#580, #704, J1487-3, J1487-7):
+//! - a surviving QUIC relay that carries again starts fresh handshakes without a notice,
+//!   even when earlier notices fired while the link was still down, and across flaps;
+//! - a replaced relay connection starts fresh handshakes even over a live session (W1, J1487-3);
+//! - an arrival within 1 s of a start is rate-limited and not swallowed (J1487-7);
+//! - a TCP relay (`Session::Tcp`) counts arrivals and starts fresh handshakes (J1487-7).
+#![allow(clippy::unwrap_used)]
+
+use super::*;
+use infraternal_plugin_relay::{
+    relay::{Limits, Relay},
+    testing::{Authority, Purpose},
+};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use tokio::net::UdpSocket;
+
+/// Records `handshake_starter` calls separately from fresh `rehandshake` calls.
+#[derive(Clone, Default)]
+struct Recorder {
+    /// Regular link-start calls (which do not rehandshake over a live session).
+    starts: Arc<AtomicUsize>,
+    /// Fresh handshake calls (which send even over a live session or one in flight).
+    rehandshakes: Arc<AtomicUsize>,
+}
+
+impl Recorder {
+    /// Total regular link-start calls so far.
+    fn starts(&self) -> usize {
+        self.starts.load(Ordering::SeqCst)
+    }
+
+    /// Total fresh rehandshake calls so far.
+    fn rehandshakes(&self) -> usize {
+        self.rehandshakes.load(Ordering::SeqCst)
+    }
+}
+
+impl EndpointUpdater for Recorder {
+    fn starts_from_both_ends(&self) -> bool {
+        true
+    }
+
+    fn handshake_preparer(
+        &self,
+        _peer: &dataplane::Peer,
+    ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+        Ok(Arc::new(|| Ok(())))
+    }
+
+    fn handshake_starter(
+        &self,
+        _peer: &dataplane::Peer,
+    ) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        let starts = self.starts.clone();
+        Ok(Arc::new(move || {
+            starts.fetch_add(1, Ordering::SeqCst);
+        }))
+    }
+
+    fn rehandshake(&self, _peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        let rehandshakes = self.rehandshakes.clone();
+        Ok(Arc::new(move || {
+            rehandshakes.fetch_add(1, Ordering::SeqCst);
+        }))
+    }
+
+    fn route_mtu_updater(&self, _peer: &dataplane::Peer) -> RouteMtuUpdater {
+        Arc::new(|_| Ok(()))
+    }
+
+    fn restorer(
+        &self,
+        _peer: &dataplane::Peer,
+    ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
+        Ok(Arc::new(|| Ok(())))
+    }
+}
+
+/// A UDP hop in front of a relay that can stop carrying anything, both ways, as a link
+/// that is down while the QUIC relay connection stays open.
+struct Hop {
+    /// Where the ends send.
+    address: SocketAddr,
+    /// Whether datagrams are carried.
+    carries: Arc<AtomicBool>,
+}
+
+impl Hop {
+    /// Start a hop forwarding to `relay`; each sender gets its own upstream socket.
+    async fn start(relay: SocketAddr) -> Self {
+        let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let address = socket.local_addr().unwrap();
+        let carries = Arc::new(AtomicBool::new(true));
+        let open = carries.clone();
+        tokio::spawn(async move {
+            let mut upstream = HashMap::new();
+            let mut packet = [0_u8; 2048];
+            while let Ok((length, from)) = socket.recv_from(&mut packet).await {
+                let toward = if let Some(toward) = upstream.get(&from) {
+                    Arc::clone(toward)
+                } else {
+                    let toward = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                    toward.connect(relay).await.unwrap();
+                    let toward = Arc::new(toward);
+                    upstream.insert(from, toward.clone());
+                    let (back, replies, open) = (socket.clone(), toward.clone(), open.clone());
+                    tokio::spawn(async move {
+                        let mut packet = [0_u8; 2048];
+                        while let Ok(length) = replies.recv(&mut packet).await {
+                            if open.load(Ordering::SeqCst) {
+                                let _ = back.send_to(&packet[..length], from).await;
+                            }
+                        }
+                    });
+                    toward
+                };
+                if open.load(Ordering::SeqCst) {
+                    let _ = toward.send(&packet[..length]).await;
+                }
+            }
+        });
+        Self { address, carries }
+    }
+
+    /// Carry datagrams from now on, or drop everything in both directions.
+    fn carry(&self, carries: bool) {
+        self.carries.store(carries, Ordering::SeqCst);
+    }
+}
+
+/// One end of a relayed pair with a real engine UDP socket standing in for the engine.
+struct End {
+    paths: RelayPaths,
+    events: mpsc::Receiver<Event>,
+    recorder: Recorder,
+    engine: UdpSocket,
+    shim: SocketAddr,
+}
+
+/// Two relayed ends connected to a real `Relay`, optionally behind a [`Hop`].
+struct RelayedPair {
+    ends: Vec<End>,
+    relay: Relay,
+    hop: Option<Hop>,
+}
+
+/// A synthetic WireGuard-shaped data packet (type 4, 64 bytes) for streaming through shims.
+fn sample_packet() -> [u8; 64] {
+    let mut packet = [0_u8; 64];
+    packet[0] = 4;
+    packet
+}
+
+impl RelayedPair {
+    /// Start a QUIC relay and two relayed ends, optionally behind a [`Hop`].
+    async fn start_quic(hopped: bool) -> Self {
+        let mut authority = Authority::new();
+        let relay = Relay::start(
+            "127.0.0.1:0".parse().unwrap(),
+            authority.issue(Purpose::Relay("relay.example.org")),
+            Limits::default(),
+            Arc::new(|_| true),
+        )
+        .unwrap();
+        let hop = if hopped {
+            Some(Hop::start(relay.local_addr().unwrap()).await)
+        } else {
+            None
+        };
+        let reached = hop
+            .as_ref()
+            .map_or_else(|| relay.local_addr().unwrap(), |hop| hop.address);
+        let secrets = [[31_u8; 32], [32_u8; 32]];
+        let mut ends = Vec::new();
+        for index in 0..2 {
+            let engine = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let wg_port = engine.local_addr().unwrap().port();
+            let (events_tx, events) = mpsc::channel(64);
+            let label = u8::try_from(index + 1).unwrap();
+            let paths = RelayPaths::start(
+                PairSecret::from_private(&secrets[index]).unwrap(),
+                wg_port,
+                vec![RelaySpec {
+                    address: Some(reached),
+                    websocket: false,
+                    name: "relay.example.org".into(),
+                }],
+                authority.issue(Purpose::Host(HostId([label; 16]))),
+                events_tx,
+            )
+            .unwrap();
+            let mut recorder = Recorder::default();
+            let peer = dataplane::Peer {
+                key: PairSecret::from_private(&secrets[1 - index])
+                    .unwrap()
+                    .public(),
+                previous_key: None,
+                previous_active: false,
+                addresses: crate::policy::model::Addresses {
+                    ipv4: Ipv4Addr::new(10, 254, 0, label),
+                    ipv6: "fd01::2".parse().unwrap(),
+                },
+                endpoint: None,
+                candidates: Vec::new(),
+                ipv4_only: false,
+                side_port: false,
+            };
+            let shim = paths
+                .relay_with_endpoint(&mut recorder, HostId([3 - label; 16]), &peer)
+                .await
+                .unwrap();
+            ends.push(End {
+                paths,
+                events,
+                recorder,
+                engine,
+                shim,
+            });
+        }
+        let mut pair = Self { ends, relay, hop };
+        pair.wait_linked(Duration::from_secs(5)).await;
+        pair
+    }
+
+    /// Wait until both ends report an active relay link.
+    async fn wait_linked(&mut self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        let mut active = [false, false];
+        while Instant::now() < deadline && !active.iter().all(|linked| *linked) {
+            for (index, end) in self.ends.iter_mut().enumerate() {
+                while let Ok(event) = end.events.try_recv() {
+                    if let Event::Active { relay: Some(_), .. } = event {
+                        active[index] = true;
+                    }
+                }
+            }
+            // sleep: poll relay link events until both ends link.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(active.iter().all(|linked| *linked), "both ends must link");
+    }
+
+    /// Send data packets from both ends every 25 ms until `stop` returns true or `for_at_most`
+    /// elapses, draining any packets echoed back to the engine sockets.
+    async fn stream(&mut self, for_at_most: Duration, mut stop: impl FnMut(&[End]) -> bool) {
+        let deadline = Instant::now() + for_at_most;
+        let packet = sample_packet();
+        let mut incoming = [0_u8; 256];
+        while Instant::now() < deadline && !stop(&self.ends) {
+            for end in &mut self.ends {
+                let _ = end.engine.send_to(&packet, end.shim).await;
+                while end.engine.try_recv(&mut incoming).is_ok() {}
+                while end.events.try_recv().is_ok() {}
+            }
+            // sleep: pace synthetic traffic while waiting for relay recovery.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Snapshot each end's fresh `rehandshake` count.
+    fn rehandshakes(&self) -> Vec<usize> {
+        self.ends
+            .iter()
+            .map(|end| end.recorder.rehandshakes())
+            .collect()
+    }
+
+    /// Notify both ends of a network change.
+    fn notice(&self, woke: bool) {
+        for end in &self.ends {
+            end.paths.network_changed(woke);
+        }
+    }
+
+    /// Shut down both ends and the relay.
+    async fn close(self) {
+        for end in self.ends {
+            end.paths.shutdown(false).await;
+        }
+        self.relay.close().await;
+    }
+}
+
+/// A relayed pair whose hop stops carrying and carries again; `notices` runs while it is
+/// still down, as the notices of a link coming back before the relay carries.
+async fn handshakes_follow_each_reopening(flaps: u32, notices: &[Duration]) {
+    let mut pair = RelayedPair::start_quic(true).await;
+    pair.stream(Duration::from_millis(400), |_| false).await;
+    for flap in 1..=flaps {
+        pair.hop.as_ref().unwrap().carry(false);
+        pair.notice(false);
+        pair.stream(Duration::from_millis(1_500), |_| false).await;
+        for (index, after) in notices.iter().enumerate() {
+            if index > 0 {
+                pair.stream(*after, |_| false).await;
+            }
+            pair.notice(false);
+        }
+        pair.stream(Duration::from_millis(300), |_| false).await;
+        let before = pair.rehandshakes();
+
+        pair.hop.as_ref().unwrap().carry(true);
+
+        let started = Instant::now();
+        let asked = |ends: &[End]| {
+            ends.iter()
+                .zip(&before)
+                .all(|(end, before)| end.recorder.rehandshakes() > *before)
+        };
+        pair.stream(Duration::from_secs(8), asked).await;
+        assert!(
+            asked(&pair.ends),
+            "flap {flap}: no fresh handshake once the relay carried again, {:?} vs {before:?} after {:?}",
+            pair.rehandshakes(),
+            started.elapsed()
+        );
+    }
+    pair.close().await;
+}
+
+/// The question sent as the link returns is lost, and no notice follows: the relay
+/// carrying again starts the fresh handshake (#704).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_carries_again_starts_the_handshake_without_a_notice() {
+    handshakes_follow_each_reopening(1, &[]).await;
+}
+
+/// Notices come while the relay does not carry yet, the later one 134 ms after the
+/// first, as in the outage run that took 2.5 s: the fresh handshake still follows the relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notices_before_the_relay_carries_do_not_use_up_the_handshake() {
+    let between = [Duration::ZERO, Duration::from_millis(134)];
+    handshakes_follow_each_reopening(1, &between).await;
+}
+
+/// A relay link that flaps twice starts a fresh handshake each time it carries again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_return_of_a_flapping_relay_link_starts_a_handshake() {
+    handshakes_follow_each_reopening(2, &[Duration::ZERO]).await;
+}
+
+/// When a wake replaces the relay connection, the new link formed within 30 s must send
+/// a fresh `rehandshake` rather than only calling the link starter (which sends nothing
+/// over a live session) (J1487-3, W1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_relay_connection_starts_a_fresh_handshake_over_a_live_session() {
+    let mut pair = RelayedPair::start_quic(false).await;
+    pair.stream(Duration::from_millis(300), |_| false).await;
+    let before_rehandshakes = pair.rehandshakes();
+    let before_starts: Vec<usize> = pair.ends.iter().map(|end| end.recorder.starts()).collect();
+
+    pair.notice(true);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut rehandshook = false;
+    while Instant::now() < deadline {
+        if pair
+            .ends
+            .iter()
+            .zip(&before_rehandshakes)
+            .all(|(end, before)| end.recorder.rehandshakes() > *before)
+        {
+            rehandshook = true;
+            break;
+        }
+        // sleep: wait for the replaced connection to reconnect and re-link.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        rehandshook,
+        "replaced relay connection must send fresh rehandshakes: before={before_rehandshakes:?}, after={:?}, starts={before_starts:?}->{:?}",
+        pair.rehandshakes(),
+        pair.ends
+            .iter()
+            .map(|end| end.recorder.starts())
+            .collect::<Vec<_>>()
+    );
+    pair.close().await;
+}
+
+/// An arrival within 1 s of a previous start is rate-limited until `EVERY` elapses, and
+/// must not be swallowed: once the 1 s cooldown passes, it still triggers the start even
+/// with no further packets arriving (J1487-7, J1551 M3).
+///
+/// Runs over `Session::Tcp` (which has no background QUIC ACKs or keepalives) so that
+/// swallowing `known.seen` during the cooldown leaves `arrivals()` unchanged after 1 s
+/// and fails this test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_arrival_within_one_second_of_a_start_waits_then_starts() {
+    let (mut pair, _underlay_txs) = start_tcp_pair().await;
+    let packet = sample_packet();
+
+    // First change + arrival -> immediate start on both ends.
+    let before_first = pair.rehandshakes();
+    pair.notice(false);
+    pair.stream(Duration::from_secs(2), |ends| {
+        ends.iter()
+            .zip(&before_first)
+            .all(|(end, before)| end.recorder.rehandshakes() > *before)
+    })
+    .await;
+    let after_first = pair.rehandshakes();
+    assert!(
+        after_first
+            .iter()
+            .zip(&before_first)
+            .all(|(after, before)| after > before),
+        "first change must trigger a start"
+    );
+
+    // Second change immediately after (< 1 s) with ONE datagram per end, then total silence.
+    pair.notice(false);
+    // sleep: let carry::watch record each end's pre-arrival baseline before the single datagram arrives.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for end in &pair.ends {
+        let _ = end.engine.send_to(&packet, end.shim).await;
+    }
+    // sleep: within the 1 s rate-limit window, no second start may fire yet.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        pair.rehandshakes(),
+        after_first,
+        "rate limit must prevent a second start within 1 s"
+    );
+
+    // Wait past the 1 s cooldown WITHOUT sending any more packets: the earlier arrival
+    // must not have been swallowed.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if pair
+            .ends
+            .iter()
+            .zip(&after_first)
+            .all(|(end, before)| end.recorder.rehandshakes() > *before)
+        {
+            break;
+        }
+        // sleep: poll until the 1 s cooldown expires and the pending arrival fires.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        pair.ends
+            .iter()
+            .zip(&after_first)
+            .all(|(end, before)| end.recorder.rehandshakes() > *before),
+        "arrival during the 1 s cooldown must fire once the cooldown expires: {after_first:?} -> {:?}",
+        pair.rehandshakes()
+    );
+    pair.close().await;
+}
+
+/// Start two ends connected over a real `Session::Tcp` relay (with no background QUIC ACKs).
+async fn start_tcp_pair() -> (RelayedPair, Vec<watch::Sender<bool>>) {
+    let authority = Arc::new(Mutex::new(Authority::new()));
+    let relay = Relay::start(
+        "127.0.0.1:0".parse().unwrap(),
+        lock(&authority).issue(Purpose::Relay("relay.example.org")),
+        Limits::default(),
+        Arc::new(|_| true),
+    )
+    .unwrap();
+    let acceptor = relay.stream_acceptor();
+    let secrets = [[41_u8; 32], [42_u8; 32]];
+    let mut ends = Vec::new();
+    let mut underlay_txs = Vec::new();
+
+    for index in 0..2 {
+        let engine = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let wg_port = engine.local_addr().unwrap().port();
+        let (events_tx, events) = mpsc::channel(64);
+        let (underlay_tx, underlay_rx) = watch::channel(true);
+        underlay_txs.push(underlay_tx);
+        let label = u8::try_from(index + 1).unwrap();
+        let authority = authority.clone();
+        let acceptor = acceptor.clone();
+        let carrier = TcpFallback {
+            open: Arc::new(move || {
+                let acceptor = acceptor.clone();
+                Box::pin(async move {
+                    let (client_half, server_half) = tokio::io::duplex(64 * 1024);
+                    tokio::spawn(async move {
+                        acceptor
+                            .serve(server_half, Ipv4Addr::LOCALHOST.into())
+                            .await;
+                    });
+                    Ok(Box::new(client_half) as Box<dyn stream::Carrier>)
+                })
+            }),
+            credentials: Arc::new(move || {
+                lock(&authority)
+                    .issue(Purpose::Host(HostId([label; 16])))
+                    .try_into()
+            }),
+        };
+        let paths = RelayPaths::start_stream(
+            PairSecret::from_private(&secrets[index]).unwrap(),
+            wg_port,
+            "relay.example.org".into(),
+            carrier,
+            events_tx,
+            underlay_rx,
+        );
+        let mut recorder = Recorder::default();
+        let peer = dataplane::Peer {
+            key: PairSecret::from_private(&secrets[1 - index])
+                .unwrap()
+                .public(),
+            previous_key: None,
+            previous_active: false,
+            addresses: crate::policy::model::Addresses {
+                ipv4: Ipv4Addr::new(10, 254, 0, label),
+                ipv6: "fd01::2".parse().unwrap(),
+            },
+            endpoint: None,
+            candidates: Vec::new(),
+            ipv4_only: false,
+            side_port: false,
+        };
+        let shim = paths
+            .relay_with_endpoint(&mut recorder, HostId([3 - label; 16]), &peer)
+            .await
+            .unwrap();
+        ends.push(End {
+            paths,
+            events,
+            recorder,
+            engine,
+            shim,
+        });
+    }
+
+    let mut pair = RelayedPair {
+        ends,
+        relay,
+        hop: None,
+    };
+    pair.wait_linked(Duration::from_secs(5)).await;
+    // sleep: let initial link-start settle before testing carry-again.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    (pair, underlay_txs)
+}
+
+/// A TCP relay (`Session::Tcp`) counts incoming datagrams and notices on `Live::arrived`,
+/// so carrying again after a network change starts fresh handshakes there too (J1487-7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tcp_relay_that_carries_again_starts_the_handshake() {
+    let (mut pair, _underlay_txs) = start_tcp_pair().await;
+    let before = pair.rehandshakes();
+
+    // Report a network change on the surviving TCP relay, then send traffic across it.
+    pair.notice(false);
+    pair.stream(Duration::from_secs(3), |ends| {
+        ends.iter()
+            .zip(&before)
+            .all(|(end, before)| end.recorder.rehandshakes() > *before)
+    })
+    .await;
+    assert!(
+        pair.ends
+            .iter()
+            .zip(&before)
+            .all(|(end, before)| end.recorder.rehandshakes() > *before),
+        "TCP relay arrival after a network change must start fresh handshakes: {before:?} -> {:?}",
+        pair.rehandshakes()
+    );
+    pair.close().await;
+}
+
+/// Build a `Shared` with one real `Live` QUIC relay connection and `count` synthetic peers
+/// active on it (sharing one loopback `ShimSocket` so 4,096 peers stay well under `ulimit -n`).
+/// Returns `(shared, live, relay, endpoint, total_rehandshakes, per_peer_asked)`.
+async fn many_peers_fixture(
+    count: usize,
+) -> (
+    Arc<Shared>,
+    Arc<Live>,
+    Relay,
+    quinn::Endpoint,
+    Arc<AtomicUsize>,
+    Arc<Mutex<Vec<HostId>>>,
+) {
+    let mut authority = Authority::new();
+    let relay = Relay::start(
+        "127.0.0.1:0".parse().unwrap(),
+        authority.issue(Purpose::Relay("r.example.org")),
+        Limits::default(),
+        Arc::new(|_| true),
+    )
+    .unwrap();
+    let client_cfg = infraternal_plugin_relay::tls::client_config(
+        authority.issue(Purpose::Host(HostId([1; 16]))),
+    )
+    .unwrap();
+    let endpoint = quinn::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let (client, _notices) = infraternal_plugin_relay::client::Client::connect(
+        &endpoint,
+        client_cfg.clone(),
+        relay.local_addr().unwrap(),
+        "r.example.org",
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let live = Arc::new(Live {
+        index: 0,
+        client: Session::Quic(Box::new(client)),
+        links: RwLock::new(HashMap::new()),
+        arrived: AtomicU64::new(0),
+    });
+    let engine = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let shared_socket = Arc::new(ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap());
+    let total = Arc::new(AtomicUsize::new(0));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let secret = PairSecret::from_private(&[9; 32]).unwrap();
+    let mut peers = HashMap::with_capacity(count);
+    for i in 0..count {
+        let mut id = [0_u8; 16];
+        id[14..16].copy_from_slice(&u16::try_from(i).unwrap().to_be_bytes());
+        let host = HostId(id);
+        let total = total.clone();
+        let asked = asked.clone();
+        let mut state = PeerState::new(1);
+        state.active = Some((0, LinkId(u32::try_from(i + 1).unwrap())));
+        let peer = Arc::new(Peer {
+            host,
+            key: PairSecret::from_private(&[10; 32]).unwrap().public(),
+            both_start: true,
+            tokens: vec![],
+            prepare_handshake: Arc::new(|| Ok(())),
+            handshake_starter: Arc::new(|| {}),
+            rehandshake: Arc::new(move || {
+                total.fetch_add(1, Ordering::SeqCst);
+                lock(&asked).push(host);
+            }),
+            route_mtu_updater: Arc::new(|_| Ok(())),
+            use_direct: None,
+            restore: Arc::new(|| Ok(())),
+            socket: shared_socket.clone(),
+            starting: AtomicBool::new(false),
+            route_mtu_generation: Mutex::new(0),
+            state: Mutex::new(state),
+            active: RwLock::new(None),
+            refreshing_route_mtu: AtomicBool::new(false),
+            next_round_ms: AtomicU64::new(0),
+            received_us: Box::new([AtomicU64::new(0)]),
+            publishing: tokio::sync::Mutex::new(()),
+        });
+        peers.insert(host, peer);
+    }
+    let (events, _rx) = mpsc::channel(16);
+    let shared = Arc::new(Shared {
+        local: secret.public(),
+        secret,
+        by_token: RwLock::default(),
+        wg_port: 0,
+        quic: Some(QuicDial {
+            endpoint: endpoint.clone(),
+            config: Arc::new(move || Ok(client_cfg.clone())),
+        }),
+        underlay: None,
+        network: watch::channel(NetworkChange::default()).0,
+        carry: carry::Budget::new(1),
+        fallback: None,
+        standby_for: Arc::from([None]),
+        relays: vec![RelaySpec {
+            address: Some(relay.local_addr().unwrap()),
+            websocket: false,
+            name: "r.example.org".into(),
+        }],
+        live: vec![RwLock::new(Some(live.clone()))],
+        peers: RwLock::new(peers),
+        events,
+        counters: Counters::default(),
+        epoch: Instant::now(),
+        tokens: AtomicU64::new(1),
+        probes: OnceLock::new(),
+    });
+    (shared, live, relay, endpoint, total, asked)
+}
+
+/// With 4,096 peers linking after repeated network flaps within 30 s, `publish()` routes
+/// fresh rehandshakes through the shared per-slot carry budget (1/s, 128 pairs per turn)
+/// instead of firing 4,096 handshakes at once (J1551 P1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flapping_4096_peers_in_publish_stays_within_carry_budget() {
+    let (shared, _live, relay, endpoint, total, _asked) = many_peers_fixture(4_096).await;
+    let watcher = tokio::spawn(carry::watch(shared.clone()));
+
+    let started = Instant::now();
+    // Simulate three rapid network flaps within 30 s and every peer linking via publish().
+    for flap in 0..3 {
+        shared.network.send_modify(|n| {
+            n.changes += 1;
+            n.wakes += 1;
+            n.at = Some(Instant::now());
+        });
+        let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
+        for peer in &peers {
+            if flap > 0 {
+                // Force publish() to see a new link transition on each flap.
+                *write(&peer.active) = None;
+            }
+            publish(&shared, peer, true).await;
+        }
+    }
+
+    // sleep: allow publish() SETTLE (10 ms) + at least one carry turn.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let first_elapsed = started.elapsed();
+    let in_first_window = total.load(Ordering::SeqCst);
+    let first_secs = usize::try_from(first_elapsed.as_secs()).unwrap_or(usize::MAX);
+    let first_cap = first_secs.saturating_add(1).saturating_mul(carry::PAIRS);
+    assert!(
+        in_first_window > 0 && in_first_window <= first_cap && in_first_window < 4_096,
+        "4,096 flapping peers must stay within {first_cap} fresh handshakes in {first_elapsed:?}, got {in_first_window}"
+    );
+
+    // sleep: allow at least one more 1 s turn to fire and verify cumulative progress stays bounded.
+    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    let second_elapsed = started.elapsed();
+    let after_second_window = total.load(Ordering::SeqCst);
+    let second_secs = usize::try_from(second_elapsed.as_secs()).unwrap_or(usize::MAX);
+    let second_cap = second_secs.saturating_add(1).saturating_mul(carry::PAIRS);
+    assert!(
+        after_second_window > in_first_window
+            && after_second_window <= second_cap
+            && after_second_window < 4_096,
+        "cumulative handshakes must advance bounded by {second_cap} in {second_elapsed:?}: first={in_first_window}, second={after_second_window}"
+    );
+
+    watcher.abort();
+    endpoint.close(0_u32.into(), b"done");
+    relay.close().await;
+}
+
+/// First stale replacement reconnects immediately (0 ms); repeated rapid flaps back off
+/// exponentially up to 8 s (J1551 P1).
+#[test]
+fn stale_replacement_backoff_starts_immediate_then_bounds_flaps() {
+    assert_eq!(stale_backoff(0), Duration::ZERO);
+    assert_eq!(stale_backoff(1), Duration::ZERO);
+    assert_eq!(stale_backoff(2), Duration::from_millis(500));
+    assert_eq!(stale_backoff(3), Duration::from_secs(1));
+    assert_eq!(stale_backoff(4), Duration::from_secs(2));
+    assert_eq!(stale_backoff(5), Duration::from_secs(4));
+    assert_eq!(stale_backoff(6), Duration::from_secs(8));
+    assert_eq!(stale_backoff(20), Duration::from_secs(8));
+}
+
+/// With more than [`carry::PAIRS`] (128) active peers on a relay, each `carry::start` turn
+/// asks exactly 128 peers and rotates the cursor across turns so every peer is served
+/// without starvation (J1551 M2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn carry_start_caps_at_128_peers_and_rotates_cursor() {
+    let peer_count = 300;
+    let (shared, live, relay, endpoint, total, asked) = many_peers_fixture(peer_count).await;
+    for (i, peer) in read(&shared.peers).values().enumerate() {
+        *write(&peer.active) = Some((live.clone(), LinkId(u32::try_from(i + 1).unwrap())));
+    }
+
+    let (asked1, cursor1) = carry::start(&shared, &live, None, None);
+    assert_eq!(
+        asked1,
+        carry::PAIRS,
+        "first turn must cap at PAIRS ({})",
+        carry::PAIRS
+    );
+    let (asked2, cursor2) = carry::start(&shared, &live, cursor1, None);
+    assert_eq!(asked2, carry::PAIRS, "second turn must cap at PAIRS");
+    let (asked3, _cursor3) = carry::start(&shared, &live, cursor2, None);
+    assert_eq!(asked3, carry::PAIRS, "third turn must cap at PAIRS");
+
+    let expected_total = 3 * carry::PAIRS;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && total.load(Ordering::SeqCst) < expected_total {
+        // sleep: wait for spawned blocking rehandshake callbacks to finish.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(total.load(Ordering::SeqCst), expected_total);
+
+    let unique: std::collections::HashSet<HostId> = lock(&asked).iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        peer_count,
+        "three 128-peer turns (384 asks) must rotate across all {peer_count} peers"
+    );
+
+    endpoint.close(0_u32.into(), b"done");
+    relay.close().await;
+}
+
+/// When 10 peers settle staggered across ~100 ms after a relay reconnect, the per-slot
+/// token bucket (128/s) lets all 10 rehandshake within that same second instead of
+/// making peers 2..10 wait a full second behind the first peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ten_peers_settling_within_100ms_all_rehandshake_within_one_second() {
+    let peer_count = 10;
+    let (shared, _live, relay, endpoint, total, asked) = many_peers_fixture(peer_count).await;
+    let watcher = tokio::spawn(carry::watch(shared.clone()));
+
+    shared.network.send_modify(|n| {
+        n.changes += 1;
+        n.wakes += 1;
+        n.at = Some(Instant::now());
+    });
+
+    let started = Instant::now();
+    let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
+    for (idx, peer) in peers.iter().enumerate() {
+        if idx > 0 {
+            // sleep: stagger peer link settlement across 90 ms (within 100 ms).
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        publish(&shared, peer, true).await;
+    }
+
+    // Wait up to 650 ms from start (strictly under the 1 s EVERY window) for all 10 distinct peers.
+    let deadline = started + Duration::from_millis(650);
+    while Instant::now() < deadline {
+        let unique: std::collections::HashSet<HostId> = lock(&asked).iter().copied().collect();
+        if unique.len() >= peer_count {
+            break;
+        }
+        // sleep: poll until all 10 settled peers finish their rehandshake callbacks.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let elapsed = started.elapsed();
+    let fired = total.load(Ordering::SeqCst);
+    let unique: std::collections::HashSet<HostId> = lock(&asked).iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        peer_count,
+        "all {peer_count} distinct peers settling within 100 ms must rehandshake within 1 s, got {} ({fired} total) in {elapsed:?}",
+        unique.len()
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "all {peer_count} peers must finish inside the first second, took {elapsed:?}"
+    );
+
+    watcher.abort();
+    endpoint.close(0_u32.into(), b"done");
+    relay.close().await;
+}

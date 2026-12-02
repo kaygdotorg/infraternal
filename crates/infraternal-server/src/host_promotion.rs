@@ -796,7 +796,13 @@ impl Promotions {
             mode: InstallMode::Root,
             root_consent: true,
         };
-        let install = Installation::new_pending(session.clone(), &target, host)
+        // The host checks the release signature before it runs the root program (#721).
+        let trust = self
+            .payload
+            .trust()
+            .await
+            .map_err(|_| untouched("payload"))?;
+        let install = Installation::new_pending(session.clone(), &target, host, trust)
             .map_err(|_| untouched("install"))?;
         // R4: before any step, the relay learns how to put the host back.
         if let Err(failure) = session
@@ -1117,6 +1123,15 @@ mod tests {
         /// A payload source with nothing to give; the harness never installs.
         struct NoPayload;
         impl PayloadSource for NoPayload {
+            /// This stub's programs are fixtures with no release signature.
+            fn trust(
+                &self,
+            ) -> infraternal_plugin_ssh::transport::Operation<
+                '_,
+                infraternal_plugin_ssh::release_check::HostTrust,
+            > {
+                Box::pin(async { Ok(infraternal_plugin_ssh::release_check::HostTrust::Unsigned) })
+            }
             fn get(
                 &self,
                 _architecture: Architecture,

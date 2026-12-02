@@ -32,9 +32,6 @@ const INPUT_SLOTS: usize = MAX_ATTACHMENTS * 2;
 const CONTROL_SLOTS: usize = 128;
 // Ready replies plus one probe remain below the framing buffer and yield after a bounded turn.
 const PROOF_BATCH: usize = 64;
-// Application progress keeps the first-tick cadence briefly. Content-free
-// proofs bypass this window, and its expiry creates no separate timer.
-const FAST_PROBE_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
 /// How long a challenged socket has to send anything at all (#562): two ceiling allowances, what
 /// the slowest visible route gets before its lease retires it.
 const CHALLENGE_ALLOWANCE: std::time::Duration = RESPONSE_CEILING.saturating_mul(2);
@@ -108,24 +105,18 @@ enum Reply {
     Challenge,
 }
 
-/// Native WebSocket pongs are opaque to browser JavaScript, so carry the existing
-/// route correlation in the control-frame payload (well below RFC 6455's limit).
-fn encode_transport_probe(nonce: u64, sent_us: u64) -> Bytes {
-    let mut payload = [0; 16];
-    payload[..8].copy_from_slice(&nonce.to_le_bytes());
-    payload[8..].copy_from_slice(&sent_us.to_le_bytes());
-    Bytes::copy_from_slice(&payload)
+/// Native WebSocket pongs are opaque to browser JavaScript, so carry the route
+/// correlation nonce in an 8-byte control-frame payload (`sent_us` equals `nonce` in
+/// [`Liveness::ping`], well below RFC 6455's 125-byte limit) [#727].
+fn encode_transport_probe(nonce: u64) -> Bytes {
+    Bytes::copy_from_slice(&nonce.to_le_bytes())
 }
 
+/// Decodes an 8-byte native WebSocket Pong payload back into `(nonce, sent_us)` [#727].
 fn decode_transport_probe(payload: &[u8]) -> Option<(u64, u64)> {
-    if payload.len() != 16 {
-        return None;
-    }
-    let (nonce, sent_us) = payload.split_at(8);
-    Some((
-        u64::from_le_bytes(nonce.try_into().ok()?),
-        u64::from_le_bytes(sent_us.try_into().ok()?),
-    ))
+    let bytes: [u8; 8] = payload.try_into().ok()?;
+    let nonce = u64::from_le_bytes(bytes);
+    Some((nonce, nonce))
 }
 
 /// Admit a best-effort proof reply without parking the shared socket reader.
@@ -150,7 +141,6 @@ struct Context {
     /// Shared with the account's socket list: the visibility the page reports is recorded there, so a newer tab of
     /// the account can take over the longest-hidden one (#523, option B).
     viewer: Arc<crate::account_sockets::Viewer>,
-    fast_until: LeaseMutex<tokio::time::Instant>,
     // The first classified end wins so teardown cannot turn malformed input into an ordinary disconnect.
     ended: AtomicU8,
     socket_close: LeaseMutex<SocketClose>,
@@ -192,22 +182,17 @@ impl Context {
         }
     }
 
+    /// Restarts the browser liveness lease after an activation change and wakes the proof loop.
     fn reset(&self) -> Result<(), ()> {
         self.lease.lock().map_err(|_| ())?.restart();
-        self.note_activity()
-    }
-
-    fn note_activity(&self) -> Result<(), ()> {
-        *self.fast_until.lock().map_err(|_| ())? = tokio::time::Instant::now() + FAST_PROBE_WINDOW;
         self.proof_changed.notify_one();
         Ok(())
     }
 
-    fn fast_active(&self) -> Result<bool, ()> {
-        self.fast_until
-            .lock()
-            .map(|until| tokio::time::Instant::now() < *until)
-            .map_err(|_| ())
+    /// Notes inbound browser traffic so idle probes wait a full gap after activity [#727].
+    fn note_inbound(&self) -> Result<(), ()> {
+        self.lease.lock().map_err(|_| ())?.note_inbound();
+        Ok(())
     }
 
     /// Write the queued control replies, plus a route probe when one is due, as one batch.
@@ -247,10 +232,6 @@ impl Context {
             };
             messages.push(message);
         }
-        let Ok(fast) = self.fast_active() else {
-            self.retire(EndReason::ServerWriteFailed);
-            return Err(());
-        };
         let probe = {
             let Ok(mut lease) = self.lease.lock() else {
                 self.retire(EndReason::ServerWriteFailed);
@@ -261,13 +242,12 @@ impl Context {
                 return Err(());
             }
             let due = lease
-                .next_probe_due(fast)
+                .next_probe_due()
                 .is_some_and(|at| at <= tokio::time::Instant::now());
-            (active && (due || (!messages.is_empty() && lease.can_piggyback())))
-                .then(|| lease.ping())
+            (active && due).then(|| lease.ping())
         };
-        if let Some((nonce, sent_us)) = probe {
-            messages.push(Message::Ping(encode_transport_probe(nonce, sent_us)));
+        if let Some((nonce, _sent_us)) = probe {
+            messages.push(Message::Ping(encode_transport_probe(nonce)));
         }
         if messages.is_empty() {
             return Ok(());
@@ -319,7 +299,6 @@ impl Transport {
             lease: LeaseMutex::new(Liveness::answer_paced()),
             viewer_visibility,
             viewer,
-            fast_until: LeaseMutex::new(tokio::time::Instant::now() + FAST_PROBE_WINDOW),
             ended: AtomicU8::new(0),
             socket_close: LeaseMutex::new(SocketClose::default()),
             closed: Notify::new(),
@@ -354,13 +333,6 @@ impl Transport {
                             )));
                         }
                         writer.send(message).await?;
-                        if context.ended.load(Ordering::Acquire) == 0 {
-                            context.note_activity().map_err(|()| {
-                                axum::Error::new(std::io::Error::other(
-                                    "proof activity state unavailable",
-                                ))
-                            })?;
-                        }
                         Ok(())
                     }
                     .await;
@@ -556,7 +528,9 @@ async fn read(
                 break;
             }
             Inbound::TransportPing(payload) => {
-                if !queue_reply(&replies, Reply::Transport(payload)) {
+                if context.note_inbound().is_err()
+                    || !queue_reply(&replies, Reply::Transport(payload))
+                {
                     context.retire(EndReason::ServerWriteFailed);
                     break;
                 }
@@ -580,61 +554,66 @@ async fn read(
                 continue;
             }
             Inbound::Frame(wire) => {
-                if let Ok(decoded) = decode_muxed_frame(&wire)
-                    && decoded.stream_id == 0
-                {
-                    match decoded.frame {
-                        Frame::Event {
-                            sub_id: 0,
-                            event_json,
-                        } if context.viewer_visibility => {
-                            // The bounded lifecycle notice changes probe scheduling only;
-                            // socket authority, attachment caps and writer ownership stay strict.
-                            // A hidden page gets no probes at all, native ones included: even
-                            // a control frame the browser answers without page JavaScript
-                            // wakes its network stack and a phone's radio about 30 times a
-                            // second at the answer-paced cadence [#317].
-                            let hidden = visibility_notice(event_json);
-                            if let Some(hidden) = hidden {
-                                context.viewer.set_hidden(hidden);
+                if let Ok(decoded) = decode_muxed_frame(&wire) {
+                    if decoded.stream_id == 0 {
+                        match decoded.frame {
+                            Frame::Event {
+                                sub_id: 0,
+                                event_json,
+                            } if context.viewer_visibility => {
+                                // The bounded lifecycle notice changes probe scheduling only;
+                                // socket authority, attachment caps and writer ownership stay strict.
+                                // A hidden page gets no probes at all, native ones included: even
+                                // a control frame the browser answers without page JavaScript
+                                // wakes its network stack and a phone's radio [#317].
+                                let hidden = visibility_notice(event_json);
+                                if let Some(hidden) = hidden {
+                                    context.viewer.set_hidden(hidden);
+                                }
+                                let updated = hidden.and_then(|hidden| {
+                                    context
+                                        .lease
+                                        .lock()
+                                        .ok()
+                                        .map(|mut lease| lease.set_suspended(hidden))
+                                });
+                                if updated.is_none() {
+                                    context.retire(EndReason::ProtocolError);
+                                    break;
+                                }
+                                context.proof_changed.notify_one();
+                                continue;
                             }
-                            let updated = hidden.and_then(|hidden| {
-                                context
+                            Frame::Pong { nonce, sent_us } => {
+                                let updated = context
                                     .lease
                                     .lock()
-                                    .ok()
-                                    .map(|mut lease| lease.set_suspended(hidden))
-                            });
-                            if updated.is_none() {
-                                context.retire(EndReason::ProtocolError);
-                                break;
+                                    .map(|mut lease| lease.pong(nonce, sent_us));
+                                match updated {
+                                    Ok(true) => context.proof_changed.notify_one(),
+                                    Ok(false) => {}
+                                    Err(_) => {
+                                        context.retire(EndReason::ServerWriteFailed);
+                                        break;
+                                    }
+                                }
+                                continue;
                             }
-                            context.proof_changed.notify_one();
-                            continue;
-                        }
-                        Frame::Pong { nonce, sent_us } => {
-                            let updated = context
-                                .lease
-                                .lock()
-                                .map(|mut lease| lease.pong(nonce, sent_us));
-                            match updated {
-                                Ok(true) => context.proof_changed.notify_one(),
-                                Ok(false) => {}
-                                Err(_) => {
+                            Frame::Ping { nonce, sent_us } => {
+                                if context.note_inbound().is_err()
+                                    || !queue_reply(&replies, Reply::Wire { nonce, sent_us })
+                                {
                                     context.retire(EndReason::ServerWriteFailed);
                                     break;
                                 }
+                                continue;
                             }
-                            continue;
+                            _ => {}
                         }
-                        Frame::Ping { nonce, sent_us } => {
-                            if !queue_reply(&replies, Reply::Wire { nonce, sent_us }) {
-                                context.retire(EndReason::ServerWriteFailed);
-                                break;
-                            }
-                            continue;
-                        }
-                        _ => {}
+                    }
+                    if context.note_inbound().is_err() {
+                        context.retire(EndReason::ServerWriteFailed);
+                        break;
                     }
                 }
                 let size = u32::try_from(wire.len());
@@ -666,6 +645,7 @@ async fn read(
     }
 }
 
+/// Drives browser WebSocket control replies and idle liveness probes under session authority.
 async fn proofs(
     context: Arc<Context>,
     mut activity: watch::Receiver<bool>,
@@ -680,14 +660,10 @@ async fn proofs(
         if context.ended.load(Ordering::Acquire) != 0 {
             break;
         }
-        let Ok(fast) = context.fast_active() else {
-            context.retire(EndReason::ServerWriteFailed);
-            break;
-        };
         let Ok((next_probe, response_deadline)) = context
             .lease
             .lock()
-            .map(|lease| (lease.next_probe_due(fast), lease.response_deadline()))
+            .map(|lease| (lease.next_probe_due(), lease.response_deadline()))
         else {
             context.retire(EndReason::ServerWriteFailed);
             break;
@@ -718,15 +694,11 @@ async fn proofs(
         // A deactivation is honoured at once, before it is consumed.
         let active = activation_applied(active, &activity);
         if first.is_none() && replies.is_empty() {
-            let Ok(fast) = context.fast_active() else {
-                context.retire(EndReason::ServerWriteFailed);
-                break;
-            };
             let Ok(idle) = context.lease.lock().map(|lease| {
                 !active
                     || (!lease.retired()
                         && lease
-                            .next_probe_due(fast)
+                            .next_probe_due()
                             .is_none_or(|at| at > tokio::time::Instant::now()))
             }) else {
                 context.retire(EndReason::ServerWriteFailed);
@@ -888,13 +860,14 @@ mod tests {
     //! End conditions stay specific through socket teardown and structured logging.
     use super::*;
 
+    /// Compact 8-byte native transport probe payload preserves correlation and rejects other lengths [#727].
     #[test]
     fn native_transport_probe_payload_preserves_correlations_and_rejects_bad_lengths() {
-        let probe = (u64::MAX - 1, u64::MAX - 2);
-        let payload = encode_transport_probe(probe.0, probe.1);
-        assert_eq!(payload.len(), 16);
-        assert_eq!(decode_transport_probe(&payload), Some(probe));
-        for length in [0, 8, 15, 17, 125] {
+        let nonce = u64::MAX - 1;
+        let payload = encode_transport_probe(nonce);
+        assert_eq!(payload.len(), 8);
+        assert_eq!(decode_transport_probe(&payload), Some((nonce, nonce)));
+        for length in [0, 4, 7, 9, 16, 125] {
             assert_eq!(decode_transport_probe(&vec![0; length]), None);
         }
     }
