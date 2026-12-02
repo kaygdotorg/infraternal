@@ -353,7 +353,7 @@ fn maximum_deferred_frame_retries_without_growing_storage() {
         32 * capacity
     );
     decoder.feed_until(&[], |_| Ok(true)).unwrap();
-    assert_eq!(decoder.bytes, []);
+    assert!(decoder.bytes.is_empty());
 }
 
 #[test]
