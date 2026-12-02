@@ -64,24 +64,22 @@ for (const [width, pages] of Object.entries(MOCKUP)) {
   });
 }
 
-for (const theme of ["ink", "paper"]) {
-  test(`every page fits and every target is reachable at every width, ${theme}`, async ({ browser }) => {
-    test.setTimeout(600_000);
-    for (const width of WIDTHS) {
-      const phone = width < PHONE;
-      const context = await browser.newContext({ hasTouch: phone, isMobile: phone && browser.browserType().name() === "chromium" });
-      const page = await context.newPage();
-      for (const hash of PAGES) {
-        await open(page, width, hash, theme);
-        expect.soft(await audit(page, phone ? 44 : 0), `${hash} at ${width} in ${theme}`).toEqual([]);
-      }
-      if (phone) {
-        await page.getByRole("button", { name: "Show sidebar" }).click();
-        await expect(page.locator(".sh-root[data-phone-sidebar]")).toHaveCount(1);
-        expect.soft(await audit(page, 44), `the sidebar at ${width} in ${theme}`).toEqual([]);
-      }
-      await context.close();
+for (const theme of ["ink", "paper"]) for (const width of WIDTHS) {
+  test(`every page fits and every target is reachable at ${width}, ${theme}`, async ({ browser }) => {
+    test.setTimeout(180_000);
+    const phone = width < PHONE;
+    const context = await browser.newContext({ hasTouch: phone, isMobile: phone && browser.browserType().name() === "chromium" });
+    const page = await context.newPage();
+    for (const hash of PAGES) {
+      await open(page, width, hash, theme);
+      expect.soft(await audit(page, phone ? 44 : 0), hash).toEqual([]);
     }
+    if (phone) {
+      await page.getByRole("button", { name: "Show sidebar" }).click();
+      await expect(page.locator(".sh-root[data-phone-sidebar]")).toHaveCount(1);
+      expect.soft(await audit(page, 44), "the sidebar").toEqual([]);
+    }
+    await context.close();
   });
 }
 
