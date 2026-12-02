@@ -10,7 +10,7 @@ interface SwipeHost {
   readonly toggleSidebar: () => void;
   readonly back?: () => boolean;
   readonly canGoBack?: () => boolean;
-  readonly quickTerminal?: () => void;
+  readonly quickTerminal?: (() => void) | undefined;
 }
 
 /** Swift movement can complete a shorter edge drag. */
