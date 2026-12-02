@@ -26,8 +26,19 @@ const LONG: &str = match std::str::from_utf8(&BYTES) {
     Ok(text) => text,
     Err(_) => panic!("constant UTF8"),
 };
-struct Rejected(AtomicUsize, &'static str);
+/// Reject hosted SSH admission, or provide facts without a working terminal.
+/// The fourth field counts every preflight or registration request that reached the backend.
+struct Rejected(AtomicUsize, &'static str, bool, AtomicUsize);
 impl Backend for Rejected {
+    fn preflight_existing_host<'a>(
+        &'a self,
+        _: &'a Authority,
+        _: &'a Target,
+        _: Option<String>,
+    ) -> Operation<'a, ()> {
+        self.3.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
     fn resolve<'a>(
         &'a self,
         authority: &'a Authority,
@@ -52,16 +63,330 @@ impl Backend for Rejected {
     ) -> Operation<'a, JoinMaterial> {
         Box::pin(async { panic!("rejected admission must not enroll") })
     }
+    fn invitation_registered_with_key<'a>(
+        &'a self,
+        _: &'a Authority,
+        _: &'a Target,
+        _: &'a Check,
+        _: Option<String>,
+        binding: infraternal_plugin_ssh::bootstrap::PreparedHostKey,
+        register: &'a mut (dyn FnMut(uuid::Uuid) -> Result<(), Failure> + Send),
+    ) -> Operation<'a, JoinMaterial> {
+        Box::pin(async move {
+            self.3.fetch_add(1, Ordering::SeqCst);
+            assert!(self.2);
+            register(binding.host)?;
+            Ok(JoinMaterial {
+                host: binding.host,
+                url: ORIGIN.to_owned(),
+                stdin: infraternal_plugin_ssh::transport::Secret::new(b"fixture".to_vec()),
+            })
+        })
+    }
     fn connected_facts<'a>(&'a self, _: &'a Authority, _: uuid::Uuid) -> Operation<'a, ()> {
-        impossible()
+        if self.2 {
+            Box::pin(async { Ok(()) })
+        } else {
+            impossible()
+        }
     }
     fn terminal_canary<'a>(&'a self, _: &'a Authority, _: uuid::Uuid) -> Operation<'a, ()> {
-        impossible()
+        if self.2 {
+            Box::pin(async { Err(Failure::install("The fixture terminal could not start.")) })
+        } else {
+            impossible()
+        }
     }
     fn failed<'a>(&'a self, _: &'a Authority, _: uuid::Uuid) -> Operation<'a, ()> {
-        impossible()
+        if self.2 {
+            Box::pin(async { Ok(()) })
+        } else {
+            impossible()
+        }
     }
 }
+
+/// Authenticated facts alone must never let direct setup commit a service.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn direct_setup_refuses_facts_without_a_working_terminal() {
+    let (_, owner, _, _, address, server, pool, _) = fixture_with_direct(false, true).await;
+    let token = "fixture-direct-canary-key";
+    let at = now().unwrap();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'j1592-cli','[\"hosts:write\"]',?,?,0)")
+        .bind(crate::auth::hash(token)).bind(owner).bind(at).bind(at + 3600)
+        .execute(&pool).await.unwrap();
+    let path = infraternal_plugin_ssh::direct_setup::PATH;
+    let mut request = format!("ws://{address}{path}")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    socket
+        .send(ClientMessage::Text(
+            serde_json::json!({
+                "address":"user@fixture","root":false,
+                "check":"INFRATERNAL_CHECK_V1\nLinux\nx86_64\nsystemd\n1000\nno\nyes\nyes\nno\n",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert!(socket.next().await.unwrap().unwrap().is_text());
+    socket
+        .send(ClientMessage::Text(
+            serde_json::json!({"key_digest": vec![1_u8; 32]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    assert!(socket.next().await.unwrap().unwrap().is_binary());
+    socket
+        .send(ClientMessage::Text("started".into()))
+        .await
+        .unwrap();
+    let event = socket.next().await.unwrap().unwrap();
+    let event: serde_json::Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
+    assert_eq!(
+        event["failure"]["message"],
+        "The fixture terminal could not start."
+    );
+    server.abort();
+}
+
+/// A new socket can recover only the exact completion decision already in the ledger.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn direct_setup_recovers_durable_completion_by_exact_host_and_address() {
+    use infraternal_plugin_ssh::direct_setup::ResumeRequest;
+
+    let (_, owner, _, _, address, server, pool, _) = fixture(false).await;
+    let token = "fixture-direct-resume-key";
+    let at = now().unwrap();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'j1592-cli','[\"hosts:write\"]',?,?,0)")
+        .bind(crate::auth::hash(token)).bind(&owner).bind(at).bind(at + 3600)
+        .execute(&pool).await.unwrap();
+    let host = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,?,'rootless',1101,?)")
+        .bind(host.as_bytes().as_slice()).bind(&owner).bind(at).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO remote_host_bootstrap(host_id,address) VALUES(?,'user@fixture')")
+        .bind(host.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO remote_bootstrap_retirement_intents(host_id) VALUES(?)")
+        .bind(host.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let status = |token: &'static str, host_id, target: &'static str| {
+        let original_person = owner.clone();
+        async move {
+            let mut socket = direct_socket(address, token).await;
+            let query = ResumeRequest {
+                host_id,
+                person_id: original_person,
+                address: target.to_owned(),
+            };
+            socket
+                .send(ClientMessage::Text(
+                    serde_json::to_string(&query).unwrap().into(),
+                ))
+                .await
+                .unwrap();
+            let event = socket.next().await.unwrap().unwrap();
+            serde_json::from_str::<String>(event.to_text().unwrap()).unwrap()
+        }
+    };
+    assert_eq!(status(token, host, "user@fixture").await, "pending");
+    sqlx::query("DELETE FROM remote_bootstrap_retirement_intents WHERE host_id=?")
+        .bind(host.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status(token, host, "user@fixture").await, "complete");
+    assert_eq!(status(token, host, "user@different").await, "unmatched");
+    assert_eq!(
+        status(token, uuid::Uuid::new_v4(), "user@fixture").await,
+        "unregistered"
+    );
+    // Transfer the Owner seat while the original target still has a live join.
+    let mut change = pool.begin().await.unwrap();
+    sqlx::query("UPDATE users SET owner=0 WHERE id=?")
+        .bind(&owner)
+        .execute(&mut *change)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('next','next',1,'x','next','Next')")
+        .execute(&mut *change).await.unwrap();
+    let next_token = "fixture-direct-new-owner";
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,'next','j1592-cli','[\"hosts:write\"]',?,?,0)")
+        .bind(crate::auth::hash(next_token)).bind(at).bind(at + 3600)
+        .execute(&mut *change).await.unwrap();
+    change.commit().await.unwrap();
+    assert_eq!(status(next_token, host, "user@fixture").await, "unmatched");
+    assert_eq!(
+        status(next_token, uuid::Uuid::new_v4(), "user@fixture").await,
+        "unmatched"
+    );
+    // Move the seat back and prove the original decision is still complete.
+    let mut change = pool.begin().await.unwrap();
+    sqlx::query("UPDATE users SET owner=0 WHERE id='next'")
+        .execute(&mut *change)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET owner=1 WHERE id=?")
+        .bind(&owner)
+        .execute(&mut *change)
+        .await
+        .unwrap();
+    change.commit().await.unwrap();
+    assert_eq!(status(token, host, "user@fixture").await, "complete");
+    sqlx::query("UPDATE remote_hosts SET revoked_at=? WHERE id=?")
+        .bind(at)
+        .bind(host.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status(token, host, "user@fixture").await, "retired");
+    server.abort();
+}
+/// Revalidate an API key after the upgrade even when revocation happened during the wait.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn direct_setup_refuses_resume_after_key_revocation() {
+    use infraternal_plugin_ssh::direct_setup::ResumeRequest;
+    let (_, owner, _, _, address, server, pool, _) = fixture(false).await;
+    let token = "fixture-direct-stale-owner";
+    let at = now().unwrap();
+    let hash = crate::auth::hash(token);
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'j1592-cli','[\"hosts:write\"]',?,?,0)")
+        .bind(&hash).bind(&owner).bind(at).bind(at + 3600)
+        .execute(&pool).await.unwrap();
+    let mut socket = direct_socket(address, token).await;
+    direct_ping(&mut socket).await;
+    sqlx::query("UPDATE api_keys SET dead=1 WHERE token_hash=?")
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let resume = ResumeRequest {
+        host_id: uuid::Uuid::new_v4(),
+        person_id: owner,
+        address: "user@fixture".to_owned(),
+    };
+    socket
+        .send(ClientMessage::Text(
+            serde_json::to_string(&resume).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap();
+    assert!(matches!(
+        response,
+        None | Some(Err(_) | Ok(ClientMessage::Close(_)))
+    ));
+    server.abort();
+}
+
+/// Staging can outlive one window with advancing bytes. Control frames alone cannot hold the slot.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn direct_setup_staging_expires_after_saved_bytes_stop() {
+    use infraternal_plugin_ssh::direct_setup::{SetupTarget, StagingProgress};
+    let (_, owner, _, _, address, server, pool, _) = fixture_with_direct(false, true).await;
+    let token = "fixture-direct-progress";
+    let at = now().unwrap();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'j1592-cli','[\"hosts:write\"]',?,?,0)")
+        .bind(crate::auth::hash(token)).bind(owner).bind(at).bind(at + 3600)
+        .execute(&pool).await.unwrap();
+    let mut socket = direct_socket(address, token).await;
+    let request = SetupTarget {
+        address: "user@fixture".to_owned(),
+        root: false,
+        check: "INFRATERNAL_CHECK_V1\nLinux\nx86_64\nsystemd\n1000\nno\nyes\nyes\nno\n".to_owned(),
+    };
+    socket
+        .send(ClientMessage::Text(
+            serde_json::to_string(&request).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    assert!(socket.next().await.unwrap().unwrap().is_text());
+    direct_ping(&mut socket).await;
+    for saved_bytes in [1, 2] {
+        advance_staging_clock(Duration::from_secs(60)).await;
+        let receipt = StagingProgress { saved_bytes };
+        socket
+            .send(ClientMessage::Text(
+                serde_json::to_string(&receipt).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        // Wait for a pong so the prior progress has reached the server before advancing time.
+        direct_ping(&mut socket).await;
+    }
+    advance_staging_clock(Duration::from_secs(60)).await;
+    direct_ping(&mut socket).await;
+    advance_staging_clock(Duration::from_secs(31)).await;
+    let event = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let event: serde_json::Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
+    assert_eq!(
+        event["failure"]["message"],
+        "The target stopped reporting release download progress."
+    );
+    server.abort();
+}
+
+/// Advance timers only during this step. Paused I/O waits would auto-advance to the idle deadline.
+#[cfg(feature = "remote")]
+async fn advance_staging_clock(duration: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(duration).await;
+    tokio::time::resume();
+}
+
+/// Shared loopback socket type for tests of the authenticated direct setup route.
+#[cfg(feature = "remote")]
+type DirectSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Open the direct setup route with a scoped fixture key.
+#[cfg(feature = "remote")]
+async fn direct_socket(address: SocketAddr, token: &str) -> DirectSocket {
+    let path = infraternal_plugin_ssh::direct_setup::PATH;
+    let mut request = format!("ws://{address}{path}")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    connect_async(request).await.unwrap().0
+}
+
+/// Confirm the upgraded socket is already reading protocol frames.
+#[cfg(feature = "remote")]
+async fn direct_ping(socket: &mut DirectSocket) {
+    socket
+        .send(ClientMessage::Ping(bytes::Bytes::from_static(b"test")))
+        .await
+        .unwrap();
+    assert!(matches!(
+        socket.next().await.unwrap().unwrap(),
+        ClientMessage::Pong(_)
+    ));
+}
+
 fn impossible<'a>() -> Operation<'a, ()> {
     Box::pin(async { panic!("rejected admission has no remote identity") })
 }
@@ -143,6 +468,7 @@ async fn component_off_interrupts_a_stalled_host_key_confirmation_lookup() {
     confirmation_interrupt(true).await;
 }
 
+/// A scoped key can use the existing setup socket without browser authority.
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn scoped_api_key_can_open_the_bootstrap_action_stream_without_a_cookie_or_origin() {
@@ -174,6 +500,81 @@ async fn scoped_api_key_can_open_the_bootstrap_action_stream_without_a_cookie_or
     }
     server.abort();
     drop(auth);
+}
+
+#[cfg(feature = "remote")]
+/// The direct setup socket refuses credential fields and never starts server SSH.
+#[tokio::test]
+async fn direct_setup_rejects_ssh_credential_fields() {
+    use infraternal_plugin_ssh::direct_setup::{PATH, ReleaseReference};
+
+    let (_, owner, _, backend, address, server, pool, _) = fixture(false).await;
+    let token = "fixture-direct-setup-key";
+    let at = now().unwrap();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'j1592-cli','[\"hosts:write\"]',?,?,0)")
+        .bind(crate::auth::hash(token))
+        .bind(owner)
+        .bind(at)
+        .bind(at + 3600)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut request = format!("ws://{address}{PATH}")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    socket
+        .send(ClientMessage::Text(
+            serde_json::json!({
+                "address":"user@fixture",
+                "root":false,
+                "check":"INFRATERNAL_CHECK_V1\nLinux\nx86_64\nsystemd\n1000\nno\nyes\nyes\nno\n",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let release = tokio::time::timeout(Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let release: ReleaseReference = serde_json::from_str(release.to_text().unwrap()).unwrap();
+    assert_eq!(release.version, infraternal_plugin_api::VERSION);
+    socket
+        .send(ClientMessage::Text(
+            serde_json::json!({
+                "key_digest": vec![0_u8; 32],
+                "password": "fixture",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let refusal = tokio::time::timeout(Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let event: serde_json::Value = serde_json::from_str(refusal.to_text().unwrap()).unwrap();
+    assert_eq!(
+        event["failure"]["message"],
+        "The direct host join key is invalid."
+    );
+    assert_eq!(backend.0.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM remote_hosts")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    server.abort();
 }
 
 #[cfg(feature = "remote")]
@@ -353,6 +754,49 @@ async fn scoped_root_uses_the_same_action_challenge_on_api_and_cli() {
             "denied".to_owned(),
             "approval_needed".to_owned()
         ))
+    );
+    server.abort();
+}
+
+/// The CLI's direct route may not register a root host for a scoped key without the approval
+/// challenge that the hosted route requires (D339, D427). The refusal registers nothing and
+/// reaches no backend call.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn direct_setup_root_returns_the_approval_challenge_and_registers_nothing() {
+    use infraternal_plugin_ssh::direct_setup::SetupTarget;
+    let (_, owner, _, backend, address, server, pool, _) = fixture_with_direct(false, true).await;
+    let token = "fixture-direct-root-never-print";
+    let at = now().unwrap();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,?,'j1713-cli','[\"hosts:write\"]',?,?,0)")
+        .bind(crate::auth::hash(token)).bind(owner).bind(at).bind(at + 3600)
+        .execute(&pool).await.unwrap();
+    let mut socket = direct_socket(address, token).await;
+    let request = SetupTarget {
+        address: "root@fixture".to_owned(),
+        root: true,
+        check: "INFRATERNAL_CHECK_V1\nLinux\nx86_64\nsystemd\n0\nno\nyes\nyes\nno\n".to_owned(),
+    };
+    socket
+        .send(ClientMessage::Text(
+            serde_json::to_string(&request).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let event: serde_json::Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
+    assert_eq!(event["type"], "challenge");
+    assert_eq!(event["code"], "approval_needed");
+    assert_eq!(event["action_id"], "ssh.start");
+    assert_eq!(backend.0.load(Ordering::SeqCst), 0, "no backend call");
+    assert_eq!(
+        backend.3.load(Ordering::SeqCst),
+        0,
+        "no preflight and no registration reached the backend"
     );
     server.abort();
 }
@@ -715,9 +1159,28 @@ impl SshTransport for NoSsh {
         Box::pin(async { panic!("rejected backend must not open SSH") })
     }
 }
+/// Start loopback setup routes with the real auth store and a refusing SSH backend.
 #[allow(clippy::type_complexity)]
 async fn fixture(
     stalled: bool,
+) -> (
+    Auth,
+    String,
+    String,
+    Arc<Rejected>,
+    SocketAddr,
+    tokio::task::JoinHandle<()>,
+    sqlx::SqlitePool,
+    Arc<Api>,
+) {
+    fixture_with_direct(stalled, false).await
+}
+
+/// Configure the same real socket with a target that cannot open a canary.
+#[allow(clippy::type_complexity)]
+async fn fixture_with_direct(
+    stalled: bool,
+    direct: bool,
 ) -> (
     Auth,
     String,
@@ -756,6 +1219,8 @@ async fn fixture(
         } else {
             "Read-only admission fixture rejected the host."
         },
+        direct,
+        AtomicUsize::new(0),
     ));
     let runner = Bootstrap::new(
         Arc::new(NoSsh),
@@ -779,7 +1244,12 @@ async fn fixture(
     });
     let app = Router::new().route("/v1/bootstrap/ws", get(upgrade));
     #[cfg(feature = "remote")]
-    let app = app.route("/v1/bootstrap/setup/ws", get(setup_api::upgrade));
+    let app = app
+        .route("/v1/bootstrap/setup/ws", get(setup_api::upgrade))
+        .route(
+            infraternal_plugin_ssh::direct_setup::PATH,
+            get(direct_api::upgrade),
+        );
     let app = app.with_state(api.clone());
     let serving = tokio::spawn(async move {
         use axum::serve::ListenerExt;

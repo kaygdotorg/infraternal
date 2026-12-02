@@ -362,7 +362,11 @@ fn run_invocation() -> ExitCode {
             selected.path.first().map(String::as_str),
             Some("up" | "__up-system")
         );
-    if json_output && !scoped_up {
+    // `hosts add` prints its own interrupted envelope when the client-side SSH transport is
+    // built in. This gate must match the one on that transport (`api_actions.rs`), or a
+    // `--json` Ctrl-C prints two envelopes (D305).
+    let direct_setup = cfg!(feature = "ssh") && selected.path == ["hosts", "add"];
+    if json_output && !scoped_up && !direct_setup {
         // One envelope per command, also when Ctrl-C stops it (D303/D305).
         let command = if selected.path.is_empty() {
             "infraternal".to_owned()

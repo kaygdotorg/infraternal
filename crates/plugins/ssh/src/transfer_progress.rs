@@ -36,6 +36,11 @@ impl Progress {
         Ok(())
     }
 
+    /// Report only bytes already validated by this progress counter.
+    pub(crate) fn consumed(&self) -> u64 {
+        self.consumed
+    }
+
     /// Completion begins its own bounded exchange after the last remote byte.
     pub(crate) fn complete(&self) -> bool {
         self.consumed == self.total

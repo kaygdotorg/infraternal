@@ -4,13 +4,16 @@ use crate::process::{execute, execute_bounded};
 use crate::{
     config::PublicSshConfiguration,
     credentials::{CredentialConfig, CredentialSession},
-    master::Master,
+    master::{Master, PeerKey, TargetAdmission, target_mismatch},
     model::{Destination, Failure, FailureKind, MeshEvidence},
     transport::{
-        CommandOutput, Credentials, Input, Operation, SshSession, SshTransport, shell_quote,
+        CommandOutput, Credentials, DirectTarget, Input, Operation, SshSession, SshTransport,
+        shell_quote,
     },
 };
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    io::Write as _, os::unix::fs::OpenOptionsExt as _, path::PathBuf, sync::Arc, time::Duration,
+};
 use tokio::process::Command;
 
 /// Executable paths are server configuration, never request fields.
@@ -49,64 +52,133 @@ impl SshTransport for OpenSsh {
 }
 
 impl OpenSsh {
+    /// Connect using only the retained public configuration and credential policy.
     pub(crate) fn open_configuration(
         &self,
         configuration: PublicSshConfiguration,
         credentials: Credentials,
         mesh: MeshEvidence,
     ) -> Operation<'_, Arc<dyn SshSession>> {
-        Box::pin(async move {
-            async {
-                if !configuration.validate_trust_paths() {
-                    return Err(Failure::unsupported(
-                        "The SSH public trust paths are ambiguous or inaccessible.",
-                    ));
-                }
-                let credentials = CredentialSession::prepare(
-                    &CredentialConfig {
-                        ssh_agent: self.ssh_agent.clone(),
-                        ssh_add: self.ssh_add.clone(),
-                        askpass_binary: self.askpass_binary.clone(),
-                        scratch: self.scratch.clone(),
-                    },
-                    credentials,
-                )
-                .await?;
-                let mut session = Session {
-                    ssh: self.ssh.clone(),
-                    keyscan: self.ssh_keyscan.clone(),
-                    keygen: self.ssh_keygen.clone(),
-                    configuration,
-                    credentials,
-                    mesh,
-                    timeout: self.command_timeout,
-                    tcp_connector: self.tcp_connector.clone(),
-                    master: None,
-                };
-                let socket = session.credentials.control_socket()?;
-                match Master::start(
-                    session.command(&socket),
-                    socket,
-                    session.timeout,
-                    session.mesh,
-                    &session.credentials.prompt_parent,
-                )
-                .await
-                {
-                    Ok(master) => session.master = Some(master),
-                    Err(mut failure) => {
-                        if failure.kind == FailureKind::HostKey {
-                            failure.fingerprints = session.observed_fingerprints().await;
-                        }
-                        return Err(failure);
-                    }
-                }
-                session.credentials.authenticated().await?;
-                Ok(Arc::new(session) as Arc<dyn SshSession>)
+        Box::pin(self.open_session(configuration, credentials, mesh, None, false, None))
+    }
+
+    /// Require a public authenticated endpoint receipt on a direct CLI login.
+    pub(crate) async fn open_direct_configuration(
+        &self,
+        configuration: PublicSshConfiguration,
+        credentials: Credentials,
+        confirmation: Option<(&str, &str)>,
+        expected: Option<&DirectTarget>,
+    ) -> Result<Arc<dyn SshSession>, Failure> {
+        self.open_session(
+            configuration,
+            credentials,
+            MeshEvidence::default(),
+            confirmation,
+            true,
+            expected,
+        )
+        .await
+    }
+
+    /// Own the control socket and all optional key material for exactly this connection.
+    async fn open_session(
+        &self,
+        mut configuration: PublicSshConfiguration,
+        credentials: Credentials,
+        mesh: MeshEvidence,
+        confirmation: Option<(&str, &str)>,
+        direct: bool,
+        expected: Option<&DirectTarget>,
+    ) -> Result<Arc<dyn SshSession>, Failure> {
+        async {
+            if !configuration.validate_trust_paths() {
+                return Err(Failure::unsupported(
+                    "The SSH public trust paths are ambiguous or inaccessible.",
+                ));
             }
+            let mut admission = None;
+            let approval = if let Some(expected) = expected {
+                let effective = &configuration.destination;
+                if effective.user() != expected.user
+                    || effective.host() != expected.host
+                    || effective.port().unwrap_or(22) != expected.port
+                {
+                    return Err(target_mismatch());
+                }
+                let (approve, approval) = tokio::sync::oneshot::channel();
+                admission = Some(TargetAdmission {
+                    expected: PeerKey {
+                        peer: expected.peer,
+                        port: expected.port,
+                        fingerprint: expected.fingerprint.clone(),
+                    },
+                    approve,
+                });
+                Some(approval)
+            } else {
+                None
+            };
+            let credentials = CredentialSession::prepare_bound(
+                &CredentialConfig {
+                    ssh_agent: self.ssh_agent.clone(),
+                    ssh_add: self.ssh_add.clone(),
+                    askpass_binary: self.askpass_binary.clone(),
+                    scratch: self.scratch.clone(),
+                },
+                credentials,
+                approval,
+            )
+            .await?;
+            let socket = credentials.control_socket()?;
+            if let Some((record, algorithms)) = confirmation {
+                let pin = socket.with_file_name("confirmed-host");
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&pin)
+                    .and_then(|mut file| file.write_all(record.as_bytes()))
+                    .map_err(|_| {
+                        Failure::install("The private SSH host key could not be saved.")
+                    })?;
+                configuration.configure_pin(&pin, algorithms);
+            }
+            let mut session = Session {
+                ssh: self.ssh.clone(),
+                keyscan: self.ssh_keyscan.clone(),
+                keygen: self.ssh_keygen.clone(),
+                configuration,
+                credentials,
+                mesh,
+                timeout: self.command_timeout,
+                tcp_connector: self.tcp_connector.clone(),
+                master: None,
+            };
+            match Master::start(
+                session.command(&socket, direct, admission.is_some()),
+                socket,
+                session.timeout,
+                session.mesh,
+                &session.credentials.prompt_parent,
+                direct,
+                admission,
+            )
             .await
-            .map_err(|error: Failure| error.at_ssh_boundary(false))
-        })
+            {
+                Ok(master) => session.master = Some(master),
+                Err(mut failure) => {
+                    if expected.is_none() && failure.kind == FailureKind::HostKey {
+                        failure.fingerprints = session.observed_fingerprints().await;
+                    }
+                    return Err(failure);
+                }
+            }
+            session.credentials.authenticated().await?;
+            Ok(Arc::new(session) as Arc<dyn SshSession>)
+        }
+        .await
+        .map_err(|error: Failure| error.at_ssh_boundary(false))
     }
 }
 
@@ -162,7 +234,7 @@ impl Session {
             .collect()
     }
     /// Start the strictly checked master, enabling only scoped diagnostic receipts.
-    fn command(&self, socket: &std::path::Path) -> Command {
+    fn command(&self, socket: &std::path::Path, direct: bool, bound: bool) -> Command {
         let mut command = Command::new(&self.ssh);
         // Method-specific authentication precedes retained public preferences;
         // OpenSSH singleton command-line options keep their first value.
@@ -219,9 +291,18 @@ impl Session {
             "NumberOfPasswordPrompts=1",
             "-o",
             "LogLevel=ERROR",
-            "-o",
-            "LogVerbose=kex.c:kex_exchange_identification():*,sshconnect2.c:ssh_userauth2():*,sshconnect2.c:input_userauth_failure():*,sshconnect2.c:userauth():*",
         ]);
+        let locations = "LogVerbose=kex.c:kex_exchange_identification():*,sshconnect2.c:ssh_userauth2():*,sshconnect2.c:input_userauth_failure():*,sshconnect2.c:userauth():*";
+        command.arg("-o");
+        if bound {
+            command.arg(format!(
+                "{locations},sshconnect.c:verify_host_key():*,sshconnect.c:ssh_connect_direct():*"
+            ));
+        } else if direct {
+            command.arg(format!("{locations},sshconnect.c:verify_host_key():*"));
+        } else {
+            command.arg(locations);
+        }
         let destination = &self.configuration.destination;
         command.args(["-M", "-N", "-S"]).arg(socket);
         command.arg("-l").arg(destination.user());
@@ -256,6 +337,17 @@ pub(crate) async fn effective_destination(
     if !configuration.success {
         return Err(Failure::unsupported(
             "The saved SSH settings could not be used to add this host.",
+        ));
+    }
+    if std::str::from_utf8(&configuration.stdout).is_ok_and(|config| {
+        config.lines().any(|line| {
+            line.split_once(' ').is_some_and(|(name, value)| {
+                matches!(name, "proxyjump" | "proxycommand") && value.trim() != "none"
+            })
+        })
+    }) {
+        return Err(Failure::unsupported(
+            "This host uses an SSH ProxyJump or ProxyCommand. Direct host setup requires an address this device can reach without a proxy.",
         ));
     }
     PublicSshConfiguration::parse(destination, &configuration.stdout).ok_or_else(|| {
@@ -394,6 +486,17 @@ impl SshSession for Session {
                 method: crate::auth_order::AuthMethod::Network,
                 network: None,
             })
+    }
+    /// Return the exact target of this authenticated direct connection.
+    fn direct_target(&self) -> Option<DirectTarget> {
+        let peer = self.master.as_ref()?.peer_key()?;
+        Some(DirectTarget {
+            user: self.configuration.destination.user().to_owned(),
+            host: self.configuration.destination.host().to_owned(),
+            port: peer.port,
+            peer: peer.peer,
+            fingerprint: peer.fingerprint,
+        })
     }
     fn trust_lookup(&self) -> Option<String> {
         self.configuration

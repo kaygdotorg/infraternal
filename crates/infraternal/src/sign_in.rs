@@ -671,7 +671,8 @@ fn local_device_name() -> String {
     }
 }
 
-fn credential_directory() -> io::Result<PathBuf> {
+/// The private per-user configuration root shared by the CLI's device keys and host pins.
+pub(crate) fn credential_directory() -> io::Result<PathBuf> {
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
