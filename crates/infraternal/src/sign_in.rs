@@ -1107,7 +1107,7 @@ fn fail(json_output: bool, failure: Failure) -> ExitCode {
             "Remove any path, credentials, query or fragment from the server address.",
         ),
         Failure::InvalidScope => {
-            hint = scope_hint(infraternal_sign_in::ADDITIONAL_SCOPES);
+            hint = scope_hint(&infraternal_sign_in::ADDITIONAL_SCOPES);
             (
                 CommandState::Refused,
                 "That API-key scope is not supported.",
