@@ -12,6 +12,7 @@ test("the device-local rollout opens Console, adopts a new session, and supports
 
   await page.evaluate(() => localStorage.setItem("tracer.app-shell", "on"));
   await page.goto(`${fixture}#/console`);
+  await page.reload();
   const shell = page.locator(".sh-root");
   await expect(shell.locator("[data-window-id][aria-current]")).toHaveAttribute("aria-label", "Console");
   await shell.getByRole("option", { name: "New terminal", exact: true }).first().click();
