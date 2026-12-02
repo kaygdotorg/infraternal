@@ -31,6 +31,16 @@ test("closing a draft restores the original window without a session close", () 
   expect(layout.promote(draft, terminal("late"))).toEqual({ changed: false });
 });
 
+test("leaving Console does not create a pending terminal again on return", () => {
+  const layout = createShellLayout();
+  layout.open(terminal("first"));
+  const draft = layout.provisional(terminal("pending"), "beside")!;
+  layout.commit({ type: "open", place: { section: "settings" } });
+  expect(layout.promote(draft, terminal("late"))).toEqual({ changed: false });
+  layout.commit({ type: "open", place: { section: "console" } });
+  expect(windowOrder(layout.active()).map(({ target }) => target)).toEqual([terminal("first")]);
+});
+
 test("a live-only window never appears in any saved stack or commit", () => {
   const layout = createShellLayout();
   layout.open(terminal("source"));
