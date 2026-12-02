@@ -8,7 +8,7 @@ use infraternal_plugin_secrets::test_support::seal_vault_envelope;
 use infraternal_plugin_secrets::{
     envelope::{VaultId, VaultKey, account_key_binding},
     unlock::{
-        AccountDek, AccountWrapKind, DeviceBoundKey, UnlockError, VaultLockState,
+        AccountDek, AccountWrapKind, DeviceBoundKey, DeviceLocalSeal, UnlockError, VaultLockState,
         VaultUnlockSession, seal_account_dek_to_device, wrap_account_dek, wrap_vault_key,
     },
 };
@@ -183,6 +183,84 @@ fn cross_user_and_cross_vault_key_wrap_is_rejected() {
         ),
         Err(UnlockError::AuthenticationFailed)
     ));
+}
+
+/// Proves a device seal reopens the account key after a restart, opens the vault, and is refused
+/// for another account, another device, another device key and a damaged seal (D151).
+#[test]
+fn device_seal_reopens_after_restart_and_keeps_account_and_device_boundaries() {
+    let device_key = DeviceBoundKey::from_bytes([0x71u8; 32]);
+    let dek = AccountDek::from_bytes([0x72u8; 32]);
+    let vault_id = VaultId::generate();
+    let vault_key = VaultKey::from_bytes([0x73u8; 32]);
+    let binding = account_key_binding(&vault_key);
+    let vault_wrap = wrap_vault_key(&dek, USER_ID, &vault_id, &vault_key).unwrap();
+    let envelope =
+        seal_vault_envelope(&vault_id, 1, &vault_key, "req-seal", b"seal-reopen-bytes").unwrap();
+
+    // The seal is stored as JSON; a restart reads it back with a fresh session.
+    let stored = serde_json::to_string(
+        &seal_account_dek_to_device(&device_key, &dek, USER_ID, "iphone-seal").unwrap(),
+    )
+    .unwrap();
+    let seal: DeviceLocalSeal = serde_json::from_str(&stored).unwrap();
+
+    let mut restarted = VaultUnlockSession::new(USER_ID, "iphone-seal").unwrap();
+    assert_eq!(
+        restarted.lock_state(),
+        VaultLockState::LockedAwaitingPasskey
+    );
+    restarted
+        .unlock_with_device_seal(&device_key, &seal)
+        .unwrap();
+    assert_eq!(restarted.lock_state(), VaultLockState::Unlocked);
+    let (_key, plaintext) = restarted
+        .open_personal_vault(&vault_id, &vault_wrap, Some(&binding), &envelope, 1)
+        .unwrap();
+    assert_eq!(plaintext.as_slice(), b"seal-reopen-bytes");
+    // An unlocked session still shows no secret in its Debug output.
+    let shown = format!("{restarted:?}");
+    assert!(shown.contains("Unlocked"));
+    assert!(!shown.contains("114, 114"));
+
+    // Each boundary leaves a fresh session locked.
+    let refused = |user: &str, device: &str, key: &DeviceBoundKey, seal: &DeviceLocalSeal| {
+        let mut session = VaultUnlockSession::new(user, device).unwrap();
+        let result = session.unlock_with_device_seal(key, seal);
+        assert_ne!(session.lock_state(), VaultLockState::Unlocked);
+        result
+    };
+    assert_eq!(
+        refused(
+            "0195c0a0-2222-7000-8000-000000000002",
+            "iphone-seal",
+            &device_key,
+            &seal
+        ),
+        Err(UnlockError::RequestMismatch)
+    );
+    assert_eq!(
+        refused(USER_ID, "ipad-seal", &device_key, &seal),
+        Err(UnlockError::RequestMismatch)
+    );
+    assert_eq!(
+        refused(
+            USER_ID,
+            "iphone-seal",
+            &DeviceBoundKey::from_bytes([0x74u8; 32]),
+            &seal
+        ),
+        Err(UnlockError::AuthenticationFailed)
+    );
+    let mut damaged = seal.clone();
+    damaged.ciphertext = format!("A{}", &damaged.ciphertext[1..]);
+    if damaged.ciphertext == seal.ciphertext {
+        damaged.ciphertext = format!("B{}", &damaged.ciphertext[1..]);
+    }
+    assert_eq!(
+        refused(USER_ID, "iphone-seal", &device_key, &damaged),
+        Err(UnlockError::AuthenticationFailed)
+    );
 }
 
 /// Proves zero secret material appears in server payloads, Debug output, or error strings.
