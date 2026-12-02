@@ -4,11 +4,12 @@ import { el } from "../../canvas/dom";
 import type { CoreScreen } from "../../core-screen";
 import { safeAuthMessage } from "../../onboarding";
 import type { MountedView, ViewContext } from "../registry";
+import { sectionHeading } from "./section-heading";
 
 /** Start a roster read only when the window opens. The established panel owns its actions and cleanup. */
 export async function mountShellPeople(context: ViewContext, core: CoreScreen, invite = false): Promise<MountedView> {
   const { body, signal } = context;
-  context.setHeading("People");
+  sectionHeading(context, "People");
   const status = el("p", "", "Loading people…");
   status.setAttribute("role", "status");
   body.append(status);

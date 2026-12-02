@@ -7,6 +7,7 @@ import { createKeyValueList } from "../../../../../packages/ui/src/kv-list";
 import { el } from "../../canvas/dom";
 import type { MountedView, ViewContext, WindowRegistry, WindowTarget } from "../registry";
 import { suffixRoute } from "../route";
+import { sectionHeading } from "./section-heading";
 
 /** Key metadata returned to the person who approved it. The ID is a one-way handle. */
 interface ApiKey {
@@ -84,7 +85,7 @@ function expiry(key: ApiKey): string {
 /** Fetch only when the inventory window opens. */
 function mountKeys(context: ViewContext): MountedView {
   const { body, signal } = context;
-  context.setHeading("API keys");
+  sectionHeading(context, "API keys");
   const status = loading(body, "Loading API keys…");
   const open = (id: string): void => context.open(keyTarget("api-key", id));
   const list = createGroupedList({
@@ -111,7 +112,7 @@ function mountKeys(context: ViewContext): MountedView {
 /** Show the scopes and expiry for exactly the linked key. */
 function mountKey(context: ViewContext): MountedView {
   const { body, signal, target } = context;
-  context.setHeading("API key");
+  const heading = sectionHeading(context, "API key");
   const status = loading(body, "Loading this key…");
   const facts = createKeyValueList("API key details");
   body.append(facts.root);
@@ -121,7 +122,7 @@ function mountKey(context: ViewContext): MountedView {
     if (!key) { status.textContent = "This key is unavailable."; return; }
     status.hidden = true;
     context.setTitle(key.device, "API keys");
-    context.setHeading(key.device);
+    heading(key.device);
     facts.set([
       { key: "Expires", value: expiry(key) },
       { key: "Scopes", value: key.scopes.join(", ") },
@@ -134,7 +135,7 @@ function mountKey(context: ViewContext): MountedView {
 /** Preview the effect and use the reviewed label to confirm only this key. */
 function mountRevoke(context: ViewContext): MountedView {
   const { body, signal, target } = context;
-  context.setHeading("Revoke key");
+  const heading = sectionHeading(context, "Revoke key");
   const status = loading(body, "Checking this key…");
   let review: ImpactReview | undefined;
   void keyRequest<KeyReview>("api-revoke", { id: target.ref }, signal).then((key) => {
@@ -144,7 +145,7 @@ function mountRevoke(context: ViewContext): MountedView {
       return;
     }
     status.textContent = "";
-    context.setHeading(`Revoke ${key.device}?`);
+    heading(`Revoke ${key.device}?`);
     review = createImpactReview({
       sections: [{ title: "What changes", points: [{ text: key.effect }] }],
       actions: [

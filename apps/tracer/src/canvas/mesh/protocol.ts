@@ -72,6 +72,7 @@ export interface WireGrant {
   via: string | undefined;
 }
 export interface WireAccess { view: boolean; manageGrants: boolean }
+/** The validated permission-filtered Mesh inventory for the app. */
 export interface Snapshot {
   rev: number;
   /** The visible D425 starter, when the server includes it in the inventory. */

@@ -12,6 +12,7 @@ import { registerApiKeys } from "./api-keys";
 import { suffixRoute } from "../route";
 import { mountRuleDetails } from "./rule-details";
 import { registerStarterRule } from "./starter-rule";
+import { sectionHeading } from "./section-heading";
 
 /** The single list is shared between Mesh and Settings. Each retains its own deep links. */
 const RULE_ROUTES = [
@@ -66,7 +67,7 @@ function addRuleTarget(routes: { section: RuleRoutes["section"]; kind: string })
 /** Render real network grants with the same instant matcher as the palette. */
 function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, canEdit: () => boolean): MountedView {
   const { body, signal, target } = context;
-  context.setHeading(route.title);
+  sectionHeading(context, route.title);
   const filter = el("input", "ui-setting-input");
   filter.type = "search";
   filter.placeholder = "Filter rules";
