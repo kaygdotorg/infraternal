@@ -33,12 +33,15 @@ use infraternal_protocol::{
 use serde_json::Value;
 use std::{
     collections::VecDeque,
+    future::{Future, poll_fn},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc, oneshot, watch};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 /// One admitted relay lane. The slot stays held until its input is released.
@@ -125,7 +128,6 @@ struct Pending {
 /// One in-flight write plus an age-bounded [`Backlog`] bound storage: a
 /// stalled lane can hold at most about 100 ms of video, never an unbounded
 /// queue ahead of new damage.
-#[derive(Default)]
 struct Waiting {
     /// Frames the sender has not taken yet, oldest first.
     backlog: Mutex<Backlog<Video>>,
@@ -134,16 +136,97 @@ struct Waiting {
     ready: Notify,
     /// The pump has finished; the sender ends once the backlog is empty.
     closed: AtomicBool,
-    /// The lane accepted at least one complete picture.
-    delivered: AtomicBool,
+    /// The first IDR and grace expiry share one arbiter for this lane.
+    delivery: DeliveryBoundary,
+}
+
+/// The terminal decision for the first IDR on this attachment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FirstPicture {
+    /// Neither the source nor the timer has ended this race.
+    Pending,
+    /// The source finished the complete write at this instant.
+    Written(Instant),
+    /// The original grace expired before the source finished.
+    Expired,
+}
+
+/// Serializes the final source-write poll and the grace timer. Each lane has
+/// its own boundary, so a delayed sender cannot credit a replacement.
+struct DeliveryBoundary {
+    deadline: Option<Instant>,
+    first: Mutex<FirstPicture>,
+}
+
+impl DeliveryBoundary {
+    /// Arms the existing grace for a replacement lane.
+    fn new(deadline: Option<Instant>) -> Self {
+        Self {
+            deadline,
+            first: Mutex::new(FirstPicture::Pending),
+        }
+    }
+
+    /// Closes the pending key at the deadline. The write must finish strictly earlier.
+    fn expire_if_due(&self, first: &mut FirstPicture, now: Instant) {
+        if *first == FirstPicture::Pending && self.deadline.is_some_and(|deadline| now >= deadline)
+        {
+            *first = FirstPicture::Expired;
+        }
+    }
+
+    /// Reads the sender's decision even when its wakeup has not been received.
+    fn delivered(&self) -> bool {
+        self.first
+            .lock()
+            .is_ok_and(|first| matches!(*first, FirstPicture::Written(_)))
+    }
+
+    /// Resolves expiry with the same lock used by the final write poll.
+    fn expired(&self) -> bool {
+        self.first.lock().map_or(true, |mut first| {
+            self.expire_if_due(&mut first, Instant::now());
+            *first == FirstPicture::Expired
+        })
+    }
+
+    /// Polls the final write of the first IDR. A pending poll keeps no lock.
+    async fn finish_write(&self, write: impl Future<Output = Result<(), ()>>) -> Result<(), ()> {
+        let mut write = std::pin::pin!(write);
+        poll_fn(|cx| {
+            let Ok(mut first) = self.first.lock() else {
+                return Poll::Ready(Err(()));
+            };
+            self.expire_if_due(&mut first, Instant::now());
+            if *first == FirstPicture::Expired {
+                return Poll::Ready(Err(()));
+            }
+            let result = write.as_mut().poll(cx);
+            if result == Poll::Ready(Ok(())) {
+                let finished = Instant::now();
+                self.expire_if_due(&mut first, finished);
+                if *first == FirstPicture::Expired {
+                    return Poll::Ready(Err(()));
+                }
+                *first = FirstPicture::Written(finished);
+            }
+            result
+        })
+        .await
+    }
 }
 /// The producing end of [`Waiting`]. Dropping it lets the sender finish.
 struct PendingVideo {
     waiting: Arc<Waiting>,
 }
 /// Creates the frame queue: the publisher and the sender's end.
-fn pending_video() -> (PendingVideo, Arc<Waiting>) {
-    let waiting = Arc::new(Waiting::default());
+fn pending_video(grace: Option<Instant>) -> (PendingVideo, Arc<Waiting>) {
+    let waiting = Arc::new(Waiting {
+        backlog: Mutex::new(Backlog::default()),
+        ready: Notify::new(),
+        closed: AtomicBool::new(false),
+        delivery: DeliveryBoundary::new(grace),
+    });
     (
         PendingVideo {
             waiting: Arc::clone(&waiting),
@@ -493,7 +576,7 @@ async fn pump(
     pending: &mut VecDeque<Pending>,
     grace: Option<tokio::time::Instant>,
 ) -> Result<LaneEnd, PluginError> {
-    let (send, receive) = pending_video();
+    let (send, receive) = pending_video(grace);
     let lane = attachment.lane.clone();
     let repair = leg.repair.clone();
     let id = leg.id;
@@ -515,9 +598,9 @@ async fn pump(
                     return Err(PluginError::Rejected);
                 }
                 () = reply_deadline(pending) => return Err(PluginError::Rejected),
-                () = wait_for_deadline(grace), if !send.waiting.delivered.load(Ordering::Acquire) => {
-                    if !send.waiting.delivered.load(Ordering::Acquire) {
-                        return Ok(false);
+                () = wait_for_deadline(grace), if !send.waiting.delivery.delivered() => {
+                    if send.waiting.delivery.expired() {
+                        return Ok(true);
                     }
                 }
                 _ = &mut sender => return Ok(false),
@@ -560,7 +643,7 @@ async fn pump(
             LaneEnd::Stopped
         } else {
             LaneEnd::Lost {
-                delivered: send.waiting.delivered.load(Ordering::Acquire),
+                delivered: send.waiting.delivery.delivered(),
             }
         }
     })
@@ -777,7 +860,12 @@ async fn send_video(
                         &mut wire,
                     )
                     .map_err(|_| ())?;
-                    datagrams.send(&wire).await?;
+                    let write = datagrams.send(&wire);
+                    if previous == 0 && (offset as usize + chunk.len()) == video.bytes.len() {
+                        frames.delivery.finish_write(write).await?;
+                    } else {
+                        write.await?;
+                    }
                 }
                 Ok(())
             } else {
@@ -791,16 +879,18 @@ async fn send_video(
                     &mut wire,
                 )
                 .map_err(|_| ())?;
-                lane.send(&wire).await
+                let write = lane.send(&wire);
+                if previous == 0 {
+                    frames.delivery.finish_write(write).await
+                } else {
+                    write.await
+                }
             }
         };
         tokio::time::timeout(ASSEMBLY_TIMEOUT, send)
             .await
             .map_err(|_| PluginError::Rejected)?
             .map_err(|()| PluginError::Rejected)?;
-        if previous == 0 {
-            frames.delivered.store(true, Ordering::Release);
-        }
         crate::measurement::frame("source_send_end", &video);
         // Propagate leg-B backpressure to capture quality. This shares the
         // bounded repair queue, so slow links cannot create an unbounded task
@@ -949,6 +1039,38 @@ mod pacing_tests {
     use super::*;
     use infraternal_plugin_api::Operation;
 
+    /// An early complete write counts even if the owner only checks at expiry.
+    #[tokio::test(start_paused = true)]
+    async fn early_source_completion_survives_late_owner_check() {
+        let delay = std::time::Duration::from_millis(10);
+        let boundary = DeliveryBoundary::new(Some(Instant::now() + delay));
+        boundary
+            .finish_write(std::future::ready(Ok(())))
+            .await
+            .unwrap();
+        tokio::time::advance(delay).await;
+        assert!(!boundary.expired());
+        assert!(boundary.delivered());
+    }
+
+    /// A pending source write leaves expiry free to close the attachment.
+    #[tokio::test(start_paused = true)]
+    async fn first_picture_tied_with_grace_expiry_loses() {
+        let delay = std::time::Duration::from_millis(10);
+        let boundary = DeliveryBoundary::new(Some(Instant::now() + delay));
+        let write = boundary.finish_write(async {
+            tokio::time::sleep(delay).await;
+            Ok(())
+        });
+        let owner = async {
+            tokio::time::sleep(delay).await;
+            assert!(boundary.expired());
+        };
+        let (result, ()) = tokio::join!(write, owner);
+        assert_eq!(result, Err(()));
+        assert!(!boundary.delivered());
+    }
+
     // The admitted writer is paused after its first packet, so later frames
     // compete for exactly the production pending slot without scheduler sleeps.
     struct PausedLane {
@@ -997,7 +1119,7 @@ mod pacing_tests {
         });
         lane.release.notify_one();
         let (repair, _repairs) = mpsc::channel(1);
-        let (publisher, receive) = pending_video();
+        let (publisher, receive) = pending_video(None);
         let writing = tokio::spawn(send_video(
             lane,
             Delivery::Reliable,
@@ -1035,7 +1157,7 @@ mod pacing_tests {
             release: tokio::sync::Notify::new(),
         });
         let (repair, _repairs) = mpsc::channel(1);
-        let (publisher, receive) = pending_video();
+        let (publisher, receive) = pending_video(None);
         let writing = tokio::spawn(send_video(
             lane.clone(),
             Delivery::Reliable,
@@ -1065,7 +1187,7 @@ mod pacing_tests {
             release: tokio::sync::Notify::new(),
         });
         let (repair, mut repairs) = mpsc::channel(1);
-        let (publisher, receive) = pending_video();
+        let (publisher, receive) = pending_video(None);
         let writing = tokio::spawn(send_video(
             lane.clone(),
             Delivery::Reliable,
@@ -1104,7 +1226,7 @@ mod pacing_tests {
             release: tokio::sync::Notify::new(),
         });
         let (repair, _repairs) = mpsc::channel(1);
-        let (publisher, receive) = pending_video();
+        let (publisher, receive) = pending_video(None);
         let writing = tokio::spawn(send_video(
             lane.clone(),
             Delivery::Reliable,
