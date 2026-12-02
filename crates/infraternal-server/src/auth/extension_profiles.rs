@@ -558,7 +558,9 @@ mod tests {
             post(&app, "approve", &observer, &enrollment).await.status(),
             StatusCode::OK
         );
-        let login = send(&app, "/auth/login-start", &HeaderMap::new(), "{}", true).await;
+        let mut anonymous = web.clone();
+        anonymous.remove(header::COOKIE);
+        let login = send(&app, "/auth/login-start", &anonymous, "{}", true).await;
         assert_eq!(login.status(), StatusCode::OK);
         let start = send(
             &app,
