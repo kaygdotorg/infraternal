@@ -136,3 +136,78 @@ test("the phone's sidebar pushes the page aside and lists the section", async ({
   await expect.poll(() => page.locator(".sh-main").evaluate((el) => el.getBoundingClientRect().left)).toBe(0);
   await context.close();
 });
+
+for (const width of [390, 1440]) {
+  test(`the top band holds one row at ${width}: the heading collapses into the pill`, async ({ browser }) => {
+    const context = await browser.newContext({ hasTouch: width < PHONE });
+    const page = await context.newPage();
+    await open(page, width, "#/settings/themes");
+    const heading = page.locator(".sh-h1:visible").first();
+    const body = page.locator(".sh-content:visible").first();
+    const pill = width < PHONE ? page.locator(".sh-dock-name").first() : page.locator(".ui-window-host:visible").first();
+    const scrollTo = (top: number): Promise<void> => body.evaluate((el, y) => { el.scrollTop = y; }, top);
+    await expect(heading).toHaveCSS("opacity", "1");
+    await scrollTo(120);
+    // The large heading is gone before the pill names the page, so the words are never shown twice.
+    await expect(heading).toHaveCSS("opacity", "0");
+    await expect(pill).toContainText("Themes");
+    await scrollTo(400);
+    await expect(pill).toContainText("Colour");
+    await scrollTo(99_999);
+    await expect(pill).toContainText("Fonts");
+    await scrollTo(0);
+    await expect(heading).toHaveCSS("opacity", "1");
+    await expect(pill).toContainText("Themes");
+    await context.close();
+  });
+}
+
+test("a dragged window carries a live copy, says where it would land and moves there", async ({ page }) => {
+  await open(page, 1440, "#/mesh");
+  await page.locator(".ui-grouped-row").first().click();
+  const windows = page.locator(".sh-column > .ui-window:visible");
+  await expect(windows).toHaveCount(2);
+  const left = (await windows.nth(0).boundingBox())!;
+  const right = (await windows.nth(1).boundingBox())!;
+  const pill = windows.nth(0).locator(".ui-window-pill");
+  const at = (await pill.boundingBox())!;
+  const name = await pill.locator(".ui-window-host").textContent();
+  await page.mouse.move(at.x + 20, at.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(at.x + 60, at.y + 120, { steps: 4 });
+  await expect(page.locator(".sh-ghost-window .ui-window-host")).toHaveText(name!);
+  await expect(windows.nth(0)).toHaveAttribute("data-lifted", "");
+  await page.mouse.move(right.x + right.width / 2, right.y + right.height / 2, { steps: 4 });
+  await expect(page.locator(".sh-drop-label")).toHaveText(/^Swap with /);
+  await page.mouse.move(right.x + right.width / 2, right.y + right.height - 60, { steps: 4 });
+  await expect(page.locator(".sh-drop-label")).toHaveText(/^Put below /);
+  // Escape leaves everything as it was.
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".sh-ghost, .sh-drop, [data-lifted]")).toHaveCount(0);
+  await page.mouse.up();
+  expect((await windows.nth(0).boundingBox())!.width).toBeCloseTo(left.width, 0);
+  await page.mouse.move(at.x + 20, at.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(right.x + right.width - 20, right.y + 300, { steps: 5 });
+  await expect(page.locator(".sh-drop-label")).toHaveText("New column here");
+  await page.mouse.up();
+  await expect(page.locator(".sh-ghost, .sh-drop, [data-lifted]")).toHaveCount(0);
+  await expect.poll(async () => (await page.locator(".sh-column > .ui-window:visible", { has: page.locator(".ui-window-host", { hasText: name! }) }).last().boundingBox())!.x).toBeGreaterThan(left.width / 2);
+});
+
+test("a sideways swipe over any window moves the row and settles on a column", async ({ page }) => {
+  await open(page, 1024, "#/mesh");
+  await page.locator(".ui-grouped-row").first().click();
+  for (let i = 0; i < 2; i++) await page.locator(".sh-column > .ui-window:visible [data-action='split-right']").last().dispatchEvent("click", { altKey: true });
+  const row = page.locator(".sh-window-strip");
+  await expect.poll(() => row.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeGreaterThan(100);
+  await row.evaluate((el) => el.scrollTo({ left: 0, behavior: "instant" }));
+  await expect.poll(() => row.evaluate((el) => el.scrollLeft)).toBe(0);
+  await page.mouse.move(600, 500);
+  await page.mouse.wheel(60, 0);
+  // It goes on to a column's start, which is at the row's own left edge.
+  await expect.poll(() => row.evaluate((el) => {
+    const start = el.getBoundingClientRect().left;
+    return el.scrollLeft > 60 && ([...el.querySelectorAll(".sh-column")].some((c) => Math.abs(c.getBoundingClientRect().left - start) < 14) || el.scrollLeft >= el.scrollWidth - el.clientWidth - 1);
+  })).toBe(true);
+});

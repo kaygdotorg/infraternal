@@ -45,6 +45,8 @@ const sectionRank = (section: string): number => section === "settings" ? 2 : se
 export interface ShellStripHost {
   window(item: ShellWindow): HTMLElement | undefined;
   compact(): boolean;
+  workspaceAt(clientX: number, clientY: number): { id: string; rect: DOMRect; label: string } | undefined;
+  addToWorkspace(target: WindowTarget, id: string): void;
 }
 
 /** Hooks for the layout, sidebar and phone frame. */
@@ -67,6 +69,8 @@ export interface ShellOptions {
 export interface WorkspaceMenus {
   /** Puts one target into a workspace. */
   add(target: WindowTarget): RowAction[];
+  /** Puts one target into a workspace at once, or into a new one, and says so. */
+  put(target: WindowTarget, id?: string): void;
   /** Keeps the windows on screen as a new workspace. */
   save(): RowAction[];
   /** What a workspace's own row offers. */
@@ -569,6 +573,18 @@ export function mountShell(options: ShellOptions): Shell {
   const strip = options.createStrip({
     window: (item) => slots.get(item.id)?.frame.root,
     compact: () => narrow.matches,
+    workspaceAt(x, y) {
+      if (!options.workspaces) return undefined;
+      for (const row of sidebar.root.querySelectorAll<HTMLElement>('.sh-block-workspaces :is(.bm-leaf[data-id^="workspace:"], .bm-head)')) {
+        const rect = row.getBoundingClientRect();
+        if (x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom) continue;
+        const id = row.dataset.id?.slice("workspace:".length) ?? "";
+        const name = layout.saved().workspaces[id]?.name;
+        return { id, rect, label: name ? `Add to ${name}` : "New workspace" };
+      }
+      return undefined;
+    },
+    addToWorkspace: (target, id) => options.workspaces?.put(target, id || undefined),
   });
   const empty = createEmptyPage(() => {
     const place = layout.current().current;

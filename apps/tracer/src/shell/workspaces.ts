@@ -144,23 +144,24 @@ export interface WorkspaceMenuHost {
 }
 
 /** The workspace rows of the sidebar's and the windows' menus. They are absent while this account cannot save one. */
-export function createWorkspaceMenus(host: WorkspaceMenuHost): { add(target: ShellTarget): RowAction[]; save(): RowAction[]; menu(id: string): RowAction[] } {
+export function createWorkspaceMenus(host: WorkspaceMenuHost): { add(target: ShellTarget): RowAction[]; put(target: ShellTarget, id?: string): void; save(): RowAction[]; menu(id: string): RowAction[] } {
   const { commands, layout, stage } = host;
+
+  /** Adds the window to a workspace, or to a new one, then says where it went. */
+  function put(target: ShellTarget, id?: string): void {
+    const before = new Set(Object.keys(layout.saved().workspaces));
+    if (!commands.add(target, id)) return;
+    const made = Object.entries(layout.saved().workspaces).find(([key]) => id ? key === id : !before.has(key));
+    if (made) host.say(`Added to ${made[1].name}.`);
+  }
 
   /** The picker: the person's workspaces other than the one on screen, and a new one. */
   function pick(anchor: HTMLElement, target: ShellTarget): void {
     const view = layout.saved();
     const here = "workspace" in view.current ? view.current.workspace : "";
-    /** Adds the window, then says where it went. */
-    const add = (id?: string): void => {
-      const before = new Set(Object.keys(layout.saved().workspaces));
-      if (!commands.add(target, id)) return;
-      const made = Object.entries(layout.saved().workspaces).find(([key]) => id ? key === id : !before.has(key));
-      if (made) host.say(`Added to ${made[1].name}.`);
-    };
     const rows = [
-      ...Object.entries(view.workspaces).filter(([id]) => id !== here).map(([id, { name }]) => ({ id, label: name, icon: ICONS.views, run: () => add(id) })),
-      { id: "new", label: "New workspace", icon: ICONS.plus, run: () => add() },
+      ...Object.entries(view.workspaces).filter(([id]) => id !== here).map(([id, { name }]) => ({ id, label: name, icon: ICONS.views, run: () => put(target, id) })),
+      { id: "new", label: "New workspace", icon: ICONS.plus, run: () => put(target) },
     ];
     // The menu that asked closes first; the picker then opens from the same place.
     void import("../../../../packages/ui/src/window-menu.on-demand").then(({ openWindowMenu }) => {
@@ -169,6 +170,7 @@ export function createWorkspaceMenus(host: WorkspaceMenuHost): { add(target: She
   }
 
   return {
+    put,
     add: (target) => host.canSave() ? [{ id: "add-workspace", label: "Add to workspace…", icon: ICONS.views, run: (anchor) => pick(anchor, target) }] : [],
     save: () => host.canSave() ? [{ id: "save-workspace", label: "Save as workspace", icon: ICONS.plus, run() {
       const id = commands.saveCurrent();

@@ -1,9 +1,13 @@
 /** Draws desktop window columns and compact pages using the same stable frame elements. */
-import { EASE_OUT } from "../../../../packages/ui/src/motion";
 import { createSplitHandle, type SplitHandle } from "../../../../packages/ui/src/split-handle";
 import { createFlip } from "../canvas/layout/flip";
 import { samePlace, type LayoutOperation, type ShellArrangement, type ShellDivider, type ShellLayout, type ShellPlace, type ShellTarget, type ShellWindow } from "./layout";
-import { nearestColumn, previewStrip, projectStrip, stepColumn, type StripDrop, type StripFrame, type StripRect, type StripResize } from "./layout-geometry";
+import { nearestColumn, previewStrip, projectStrip, type StripDrop, type StripFrame, type StripRect, type StripResize } from "./layout-geometry";
+import { bindStripWheel } from "./strip-wheel";
+import { startWindowDrag } from "./window-drag";
+
+/** Near an edge of the row, in pixels, a drag scrolls it by this much each frame. */
+const EDGE_PX = 56, NUDGE_PX = 18;
 
 /** The composition root supplies its real frames and workspace targets. */
 export interface StripHost {
@@ -14,7 +18,12 @@ export interface StripHost {
   inset(): number;
   minWidth(item: ShellWindow): number;
   minHeight(): number;
-  workspaceAt?(clientX: number, clientY: number): { id: string; rect: DOMRect } | undefined;
+  /** The width of a list: a dragged window and the place of a new column are drawn at it. */
+  listWidth(): number;
+  /** Sideways wheel events over this element move the row. */
+  readonly stage: HTMLElement;
+  /** The workspace row of the sidebar under a point, with the words for a drop on it. */
+  workspaceAt?(clientX: number, clientY: number): { id: string; rect: DOMRect; label: string } | undefined;
   addToWorkspace?(target: ShellTarget, id: string): void;
   refuse?(message: string): void;
 }
@@ -153,8 +162,8 @@ export function mountShellStrip(host: StripHost): ShellStrip {
           update();
           flip.play(from, true);
         },
-        snaps: () => [read().total / 2],
-        snapRadius: () => 8,
+        snaps: () => [read().total / 3, read().total / 2, (read().total * 2) / 3],
+        snapRadius: () => 10,
       });
       handle.root.classList.add("sh-window-divider");
       drawn = { box, handle };
@@ -256,19 +265,9 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     if (animate) flip.play(animate, true, { visualDuration: 0.2 });
   }
 
-  /** Move to the nearest distinct stop. Native horizontal tracks keep their own wheel. */
-  function wheel(event: WheelEvent): void {
-    if (!frame?.overflow || (!event.shiftKey && !event.altKey) || !event.deltaY) return;
-    if (event.target instanceof Element && event.target.closest("[data-keyboard-capture], [data-input-lock]")) return;
-    const column = stepColumn(frame, root.scrollLeft, event.deltaY > 0);
-    if (!column) return;
-    event.preventDefault();
-    root.scrollTo({ left: column.snap, behavior: reduced.matches ? "instant" : "smooth" });
-  }
-
   /** Saving scroll once at a snap avoids a write or render for every native scroll event. */
   function settled(): void {
-    if (!frame?.overflow || sizing || cancelDrag) return;
+    if (!frame?.overflow || sizing || cancelDrag || wheeling()) return;
     const column = nearestColumn(frame, root.scrollLeft);
     if (!column) return;
     if (Math.abs(root.scrollLeft - column.snap) > 1) {
@@ -277,7 +276,10 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     }
     apply({ type: "scroll", id: column.id });
   }
-  root.addEventListener("wheel", wheel, { signal, passive: false });
+  const wheeling = bindStripWheel({
+    stage: host.stage, row: root, signal, settled, reduced: () => reduced.matches,
+    rests: () => !frame?.overflow || frame.covering || host.compact() ? [] : [...new Set(frame.columns.map(({ snap }) => snap))],
+  });
   if (Reflect.has(root, "onscrollend")) root.addEventListener("scrollend", settled, { signal });
   else root.addEventListener("scroll", () => {
     if (scrollTimer !== undefined) clearTimeout(scrollTimer);
@@ -286,106 +288,87 @@ export function mountShellStrip(host: StripHost): ShellStrip {
   const observed = new ResizeObserver(update);
   observed.observe(root);
 
+  /** The name on a window's pill, for the words of a drop. */
+  function named(id: string): string {
+    const item = host.layout.active().columns.flatMap(({ windows }) => windows).find((window) => window.id === id);
+    return (item && host.window(item)?.querySelector(".ui-window-host")?.textContent) || "this window";
+  }
+
+  /** Columns at and after `index` step aside, so the row shows where the window will go. */
+  function part(index?: number): void {
+    const first = index === undefined ? undefined : frame.columns[index];
+    for (const [at, { id }] of frame.columns.entries()) {
+      const column = columns.get(id);
+      if (column) column.style.translate = first && at >= index! ? `${insertWidth()}px 0` : "";
+    }
+    for (const { box, handle } of handles.values()) if (box.parent === track) {
+      handle.root.style.translate = first && box.x >= first.rect.x + host.gap() ? `${insertWidth()}px 0` : "";
+    }
+  }
+
+  /** How wide a new column's place is drawn. */
+  function insertWidth(): number { return Math.min(host.listWidth(), frame.inner.width / 4); }
+
   /** Perform a real drop after confirming it still has a usable destination. */
   function commitDrop(drop: StripDrop, place: ShellPlace, window?: ShellWindow, target?: ShellTarget): void {
     const item = window?.target ?? target;
     if (!item) return;
     if (drop.type === "workspace") { host.addToWorkspace?.(item, drop.id); return; }
     if (drop.type === "maximise") { if (window) apply({ type: "maximise", id: window.id }, place); return; }
-    const rects = flip.measure(track.querySelectorAll<HTMLElement>(".sh-column > .ui-window"));
     const column = crypto.randomUUID();
     const changed = window ? apply({ type: "move", id: window.id, column, to: drop.destination }, place)
       : apply({ type: "insert", id: crypto.randomUUID(), target: item, column, to: drop.destination }, place);
-    if (changed) { update(); flip.play(rects); }
+    if (changed) update();
     else host.refuse?.("This window cannot move there.");
+  }
+
+  /** The words for a place in the row. */
+  function words(drop: StripDrop, moving: boolean): string {
+    if (drop.type !== "layout") return "Maximise";
+    const { destination } = drop;
+    if (destination.type === "before" || destination.type === "end") return "New column here";
+    const name = named(destination.anchor);
+    if (destination.type === "centre") return `${moving ? "Swap with" : "Replace"} ${name}`;
+    return `Put ${destination.type} ${name}`;
   }
 
   /** Start a pointer-owned drag. The guard keeps all unrelated controls quiet until release. */
   function drag(first: PointerEvent, moving?: ShellWindow, target?: ShellTarget, label?: string): void {
     if (cancelDrag || host.compact() || !root.isConnected || !frame) return;
     const place = host.layout.current().current;
-    let bounds = root.getBoundingClientRect();
-    const guard = document.createElement("div");
-    const preview = document.createElement("div");
-    const ghost = document.createElement("div");
-    guard.className = "sh-window-drag-guard";
-    preview.className = "sh-window-preview";
-    ghost.className = "ui-pill sh-window-ghost";
-    ghost.textContent = label?.trim() || moving?.target.kind || target?.kind || "Window";
-    guard.setAttribute("aria-hidden", "true");
-    preview.setAttribute("aria-hidden", "true");
-    ghost.setAttribute("aria-hidden", "true");
-    document.body.append(guard, preview, ghost);
-    document.documentElement.dataset.shellDragging = "";
-    const dragEvents = new AbortController();
     let drop: StripDrop | undefined;
-    let last: StripRect | undefined;
-    let motion: Animation | undefined;
-    let pending: PointerEvent | undefined;
-    let scheduled = 0;
-    /** Hide or reposition the one preview surface as the pointer passes valid slots. */
-    function paintDrag(event: PointerEvent): void {
-      const { clientX, clientY } = event;
-      const workspace = host.workspaceAt?.(clientX, clientY);
-      const at = workspace ? undefined : previewStrip(frame, clientX - bounds.left, clientY - bounds.top, root.scrollLeft,
-        (id) => columns.get(id)?.scrollTop ?? 0, moving?.id);
-      drop = workspace ? { type: "workspace", id: workspace.id } : at?.drop;
-      const rect = workspace?.rect ?? (at ? { ...at.rect, x: bounds.left + at.rect.x, y: bounds.top + at.rect.y } : undefined);
-      preview.hidden = !rect;
-      ghost.style.transform = `translate3d(${clientX + 12}px,${clientY + 12}px,0)`;
-      if (!rect) { last = undefined; return; }
-      if (last && last.x === rect.x && last.y === rect.y && last.width === rect.width && last.height === rect.height) return;
-      position(preview, rect);
-      motion?.cancel();
-      if (last && !reduced.matches) motion = preview.animate([
-        { transformOrigin: "top left", transform: `translate(${last.x - rect.x}px,${last.y - rect.y}px) scale(${last.width / Math.max(1, rect.width)},${last.height / Math.max(1, rect.height)})` },
-        { transformOrigin: "top left", transform: "none" },
-      ], { duration: 150, easing: EASE_OUT });
-      last = rect;
-    }
-    /** Input can arrive faster than the display. Only the latest point wakes a paint. */
-    function move(event: PointerEvent): void {
-      if (event.pointerId !== first.pointerId) return;
-      event.preventDefault();
-      pending = event;
-      if (scheduled) return;
-      scheduled = requestAnimationFrame(() => {
-        scheduled = 0;
-        const point = pending;
-        pending = undefined;
-        if (point) paintDrag(point);
-      });
-    }
-    /** Release pointer capture and restore the controls on every final path. */
-    function stop(): void {
-      cancelDrag = undefined;
-      dragEvents.abort();
-      if (scheduled) cancelAnimationFrame(scheduled);
-      motion?.cancel();
-      guard.remove();
-      preview.remove();
-      ghost.remove();
-      delete document.documentElement.dataset.shellDragging;
-    }
-    cancelDrag = stop;
-    const opts = { signal: dragEvents.signal, capture: true };
-    window.addEventListener("pointermove", move, opts);
-    window.addEventListener("pointerup", (event) => {
-      if (event.pointerId !== first.pointerId) return;
-      paintDrag(event);
-      stop();
-      if (drop) commitDrop(drop, place, moving, target);
-    }, opts);
-    window.addEventListener("pointercancel", stop, opts);
-    window.addEventListener("blur", stop, opts);
-    window.addEventListener("resize", () => { bounds = root.getBoundingClientRect(); }, opts);
-    window.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      stop();
-    }, opts);
-    move(first);
+    const bounds = (): DOMRect => root.getBoundingClientRect();
+    const source = moving && host.window(moving);
+    cancelDrag = startWindowDrag({
+      stage: root.closest<HTMLElement>(".sh-root") ?? document.body,
+      ...(source ? { source } : {}),
+      label: label?.trim() || target?.kind || "Window",
+      copyWidth: host.listWidth,
+      aim(x, y) {
+        const workspace = host.workspaceAt?.(x, y);
+        if (workspace) { part(); drop = { type: "workspace", id: workspace.id }; return { rect: workspace.rect, label: workspace.label }; }
+        const area = bounds();
+        const at = previewStrip(frame, x - area.left, y - area.top, root.scrollLeft, (id) => columns.get(id)?.scrollTop ?? 0, moving?.id, insertWidth());
+        part(at?.part);
+        drop = at?.drop;
+        return at && { rect: { ...at.rect, x: area.left + at.rect.x, y: area.top + at.rect.y }, label: words(at.drop, Boolean(moving)) };
+      },
+      nudge(x) {
+        const area = bounds();
+        const before = root.scrollLeft;
+        const speed = x <= area.right && x > area.right - EDGE_PX ? NUDGE_PX : x >= area.left && x < area.left + EDGE_PX ? -NUDGE_PX : 0;
+        if (speed) root.scrollLeft = Math.max(0, Math.min(frame.overflow, before + speed));
+        return root.scrollLeft !== before;
+      },
+      end(commit) {
+        cancelDrag = undefined;
+        // The windows fly from where they stepped aside to their new places.
+        const rects = reduced.matches ? undefined : flip.measure(track.querySelectorAll<HTMLElement>(".sh-column > .ui-window"));
+        part();
+        if (commit && drop) commitDrop(drop, place, moving, target);
+        if (rects) flip.play(rects);
+      },
+    }, first);
   }
 
   /** Start a title drag only beyond the press slop, leaving ordinary menu clicks intact. */

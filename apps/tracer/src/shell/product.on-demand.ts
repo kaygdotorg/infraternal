@@ -130,11 +130,17 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     }),
     navigation: () => [...consoleNavigation(services.console), ...meshNavigation(mesh)],
     createStrip: (host) => mountShellStrip({
-      ...host, layout,
+      ...host, layout, stage: core.stage,
+      listWidth: () => cssPixels(core.stage, "--sh-min-list", 260),
       gap: () => windowEdges === "cards" ? cssPixels(core.stage, "--sh-window-gap", 12) : 0,
       inset: () => windowEdges === "cards" ? cssPixels(core.stage, "--sh-window-gap", 12) : 0,
-      minWidth: (item) => registry.get(item.target)?.interactive
-        ? cssPixels(core.stage, "--sh-min-terminal", 400) : cssPixels(core.stage, "--sh-min-details", 320),
+      minWidth: (item) => {
+        const definition = registry.get(item.target);
+        if (definition?.interactive) return cssPixels(core.stage, "--sh-min-terminal", 400);
+        // A list that another window's choice comes from is the narrowest; a page of settings needs room for its controls.
+        if (registry.inSection(item.target.section).some(({ list }) => list === item.target.kind)) return cssPixels(core.stage, "--sh-min-list", 260);
+        return item.target.section === "settings" ? cssPixels(core.stage, "--sh-min-form", 360) : cssPixels(core.stage, "--sh-min-details", 320);
+      },
       minHeight: () => cssPixels(core.stage, "--sh-min-window-height", 140),
       refuse: (message) => { core.toast.show({ message, tone: "error" }); },
     }),
