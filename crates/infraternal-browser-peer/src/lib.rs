@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: AGPL-3.0-only
 //! Browser mesh peer packet core built on the pinned `GotaTun` WireGuard engine (D163, #580).
 //!
 //! This crate drives `gotatun::noise::Tunn` with no native TUN device or socket runtime so the
@@ -565,6 +564,7 @@ fn wire_bytes(packet: WgKind) -> Vec<u8> {
     }
 }
 
+/// Unit tests covering WireGuard handshake, segmentation, and input validation.
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -604,6 +604,7 @@ mod tests {
         (browser, server)
     }
 
+    /// Verify small and multi-segment messages round-trip cleanly across a WireGuard tunnel.
     #[test]
     fn small_and_multi_segment_messages_round_trip_over_wireguard() {
         let (mut browser, mut server) = handshake_pair();
@@ -634,6 +635,7 @@ mod tests {
         assert_eq!(delivered, vec![PeerEvent::Message(large)]);
     }
 
+    /// Verify oversized messages, malformed WireGuard datagrams, and spoofed IPs are rejected.
     #[test]
     fn oversized_and_malformed_inputs_are_rejected() {
         let (mut browser, mut server) = handshake_pair();
@@ -663,6 +665,7 @@ mod tests {
         );
     }
 
+    /// Verify peer construction rejects invalid key and IPv4 address lengths.
     #[test]
     fn key_and_address_lengths_are_validated() {
         let key = LocalKey::generate_native();

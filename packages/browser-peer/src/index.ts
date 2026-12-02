@@ -16,8 +16,8 @@ import initWasm, {
   BrowserPeer,
   LocalKey,
   type InitOutput,
-} from "../pkg/infraternal_browser_peer";
-import wasmUrl from "../pkg/infraternal_browser_peer_bg.wasm" with { type: "file" };
+} from "../vendor/infraternal_browser_peer";
+import wasmUrl from "../vendor/infraternal_browser_peer_bg.wasm" with { type: "file" };
 
 /** Relay handshake tag: server -> browser 32-byte random challenge. */
 const HANDSHAKE_CHALLENGE = 0x01;
@@ -82,6 +82,7 @@ export interface MeshPeerMetrics {
   wsFramesRx: number;
 }
 
+/** Cached single-flight promise for loading and instantiating the browser peer WASM module. */
 let wasmModulePromise: Promise<InitOutput> | undefined;
 
 /**
@@ -181,10 +182,12 @@ export class MeshPeerSocket {
   onerror: ((event: Event) => void) | null = null;
 
   /** Callback invoked when the encrypted tunnel is open; fires immediately if attached after open. */
+  /** Attach or inspect the WebSocket-compatible `onopen` handler, firing once when already open. */
   get onopen(): ((event: Event) => void) | null {
     return this._onopen;
   }
 
+  /** Set the `onopen` handler, invoking it once asynchronously if the tunnel is already open. */
   set onopen(handler: ((event: Event) => void) | null) {
     this._onopen = handler;
     if (handler && !this.closed && !this.openFired && this.readyState === MeshPeerSocket.OPEN) {

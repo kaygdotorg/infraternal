@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: AGPL-3.0-only
 //! Browser mesh peer admission and single-terminal WireGuard bridge (D163, #580).
 //!
 //! Exposes two same-origin routes for authenticated browser sessions:
@@ -1027,6 +1026,7 @@ impl AsyncWrite for WsByteStream {
     }
 }
 
+/// Unit and route tests for browser mesh lease issuance and relay admission.
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1047,6 +1047,7 @@ mod tests {
     };
     use tower::ServiceExt;
 
+    /// Build an in-memory SQLite + Auth + `BrowserMeshState` fixture with one signed-in owner.
     async fn test_state() -> (Arc<BrowserMeshState>, String) {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
@@ -1089,6 +1090,7 @@ mod tests {
         (state, token.to_owned())
     }
 
+    /// Generate an ephemeral Ed25519 key pair and its raw 32-byte public key for tests.
     fn new_ed25519() -> (Ed25519KeyPair, [u8; 32]) {
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
@@ -1097,6 +1099,7 @@ mod tests {
         (pair, pub_key)
     }
 
+    /// Verify `POST /v1/mesh/browser-lease` rejects cross-origin and unauthenticated requests.
     #[tokio::test]
     async fn browser_lease_requires_same_origin_and_session() {
         let (state, token) = test_state().await;
@@ -1133,6 +1136,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
+    /// Verify the browser relay admits a valid signed lease once and refuses unsigned or replayed leases with 1008.
     #[tokio::test]
     async fn relay_admits_signed_lease_and_refuses_unsigned_and_replayed_with_1008() {
         let (state, token) = test_state().await;

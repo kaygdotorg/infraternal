@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: AGPL-3.0-only
 //! Short-lived Ed25519-signed relay admission leases for browser mesh peers (D163, #580).
 //!
 //! Native hosts authenticate to the relay with a deployment-CA mutual TLS leaf. Browsers cannot
@@ -451,11 +450,13 @@ fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Unit tests for Ed25519 browser relay lease issuance, verification, and replay refusal.
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
+    /// Generate an ephemeral browser Ed25519 signing key pair and its 32-byte public key.
     fn browser_signer() -> (Ed25519KeyPair, [u8; 32]) {
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
@@ -464,11 +465,13 @@ mod tests {
         (pair, pub_key)
     }
 
+    /// Sign a relay challenge bound to `lease_id` using `pair`.
     fn sign_challenge(pair: &Ed25519KeyPair, challenge: &[u8; 32], lease_id: &[u8; 16]) -> [u8; 64] {
         let msg = challenge_signing_input(challenge, lease_id);
         pair.sign(&msg).as_ref().try_into().unwrap()
     }
 
+    /// Verify a valid signed lease admits once and refuses replay with a fresh challenge.
     #[test]
     fn valid_lease_admits_once_and_refuses_replay() {
         let issuer = BrowserLeaseIssuer::generate([7; 16], "relay.test".to_owned()).unwrap();
@@ -489,6 +492,7 @@ mod tests {
         assert_eq!(verifier.verify(&signed, &c2, &s2), Err(LeaseError::Replayed));
     }
 
+    /// Verify unsigned, tampered, expired, and wrong-signer leases are refused.
     #[test]
     fn unsigned_tampered_expired_and_wrong_challenge_leases_are_refused() {
         let issuer = BrowserLeaseIssuer::generate([9; 16], "relay.test".to_owned()).unwrap();

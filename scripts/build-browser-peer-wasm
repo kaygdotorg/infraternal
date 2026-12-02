@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Build crates/infraternal-browser-peer to WebAssembly using the pinned GotaTun revision
 # and its minimal wasm32 clock/entropy patch, then write the web loader and optimized WASM
-# into packages/browser-peer/pkg/.
+# into packages/browser-peer/vendor/.
 set -euo pipefail
 umask 022
 
 repo_root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 gotatun_rev="e662387100ac49bced8561a4b283d5c40cb26bcf"
-out_dir="$repo_root/packages/browser-peer/pkg"
+out_dir="$repo_root/packages/browser-peer/vendor"
 
 : "${CARGO_TARGET_DIR:?set a private CARGO_TARGET_DIR before building}"
 

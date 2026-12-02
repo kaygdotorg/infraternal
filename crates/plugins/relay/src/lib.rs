@@ -6,6 +6,7 @@ pub mod cli;
 #[cfg(feature = "client-runtime")]
 pub use quinn;
 
+/// Short-lived Ed25519-signed relay admission leases for browser mesh peers (D163, #580).
 #[cfg(feature = "client-runtime")]
 pub mod browser_lease;
 #[cfg(feature = "client-runtime")]
