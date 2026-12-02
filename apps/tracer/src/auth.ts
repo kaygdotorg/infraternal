@@ -604,7 +604,7 @@ async function unlockWithPasskey(
     const transaction = requiredString(pending?.pending_transaction, "pending login transaction");
     let announced: SignedInAgain | undefined;
     try {
-      const session = await post<AuthSession>("unlock-session", {});
+      const session = await post<AuthSession>("unlock-session", { pending_transaction: transaction });
       userId = canonicalUuid(session?.user_id, "session user id");
       if (expectedUser && userId !== expectedUser) throw new AuthError("Choose a passkey for the account you are adding to.");
       // Told before the new session is switched on, so a reconnect that lands in between already belongs to it (#706).
@@ -627,12 +627,22 @@ async function unlockWithPasskey(
       unlockedKey = await unwrapDek(prf, envelope, userId, "passkey");
       if (unlockedKey.byteLength !== 32) throw new AuthError("Couldn't unlock your account key. Try your passkey again.");
       if (!useKey) { unlockedKey.fill(0); unlockedKey = undefined; }
-      await post("unlock-finish", { pending_transaction: transaction });
     } catch (error: unknown) {
-      // The session this sign-in created is rolled back below: no canvas may keep waiting for its lifetime.
+      // Local unwrap failed before activation, so this page can retract immediately.
       if (announced) retractSignedInAgain(announced);
       try { await post("logout", { pending_transaction: transaction }); }
       catch { throw new AuthError("Your account key was not unlocked. Sign in again; this incomplete session cannot access the terminal."); }
+      throw error;
+    }
+    try {
+      await finishUnlock(transaction);
+    } catch (error) {
+      // An unresolved reply can still be followed by a Welcome for this exact
+      // incarnation. Keep the label until the connection sees the actual session.
+      if (definiteUnlockRefusal(error)) {
+        if (announced) retractSignedInAgain(announced);
+        await post("logout", { pending_transaction: transaction }).catch(() => undefined);
+      }
       throw error;
     }
     if (useKey && unlockedKey) await useKey(unlockedKey);
@@ -641,6 +651,22 @@ async function unlockWithPasskey(
     prf?.fill(0);
     unlockedKey?.fill(0);
   }
+}
+
+/** Resolve a lost reply by completing the same cookie-bound transaction once more. */
+async function finishUnlock(transaction: string): Promise<void> {
+  const payload = { pending_transaction: transaction };
+  try {
+    await post("unlock-finish", payload);
+  } catch (error) {
+    if (definiteUnlockRefusal(error)) throw error;
+    await post("unlock-finish", payload);
+  }
+}
+
+/** A rejected request had an HTTP reply that rules out activation by that request. */
+function definiteUnlockRefusal(error: unknown): boolean {
+  return error instanceof AuthError && error.status !== undefined && error.status < 500 && error.status !== 429;
 }
 
 declare global {
