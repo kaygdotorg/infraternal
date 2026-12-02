@@ -271,7 +271,8 @@ export class MeshPeerSocket {
   sleep(): void {
     if (this.closed || this.sleeping) return;
     this.sleeping = true;
-    this.readyState = MeshPeerSocket.CLOSED;
+    // Keep readyState === OPEN while sleeping so MuxConnection does not race ahead to /v1/ws
+    // on visibilitychange before the fresh WireGuard lease finishes reconnecting.
     window.clearInterval(this.timerId);
     this.timerId = 0;
     this.rxBuf = new Uint8Array(0);

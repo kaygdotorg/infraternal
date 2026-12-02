@@ -122,7 +122,7 @@ export async function connectBrowserMeshMux(): Promise<{
     }
   };
 
-  document.addEventListener("visibilitychange", onVisibilityChange);
+  document.addEventListener("visibilitychange", onVisibilityChange, { capture: true });
   window.__infraternalBrowserMeshPeer = status;
 
   return {
@@ -130,7 +130,7 @@ export async function connectBrowserMeshMux(): Promise<{
     socket: currentSocket,
     dispose() {
       disposed = true;
-      document.removeEventListener("visibilitychange", onVisibilityChange);
+      document.removeEventListener("visibilitychange", onVisibilityChange, { capture: true });
       if (window.__infraternalBrowserMeshPeer === status) {
         delete window.__infraternalBrowserMeshPeer;
       }
