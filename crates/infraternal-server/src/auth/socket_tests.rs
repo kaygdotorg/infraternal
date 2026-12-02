@@ -588,6 +588,8 @@ async fn recovery_subscription_updates_every_signed_in_socket() {
 
 /// One socket subscribes to the Mesh, enrols a host's key and receives the scoped change.
 #[cfg(feature = "mesh")]
+/// A browser socket enrols a host, makes a tag and adds the host to it, and the watch on the Mesh
+/// sees each change. The tag member add runs inside a real admin window (#733).
 #[tokio::test(start_paused = true)]
 async fn mesh_calls_and_subscriptions_deliver_scoped_live_inventory() {
     let _guard = SERIAL.lock().await;
@@ -595,6 +597,12 @@ async fn mesh_calls_and_subscriptions_deliver_scoped_live_inventory() {
     // real I/O; dedicated expiry cases advance it and verify refusal (#118, #173).
     let clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
+    // Adding a tag member widens access, so it needs a tap inside the admin window (#733).
+    // The fixture's tap time is a fixed future instant, which no window accepts.
+    sqlx::query("UPDATE sessions SET fresh=unixepoch()")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     let cookie = format!("__Host-infraternal={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
@@ -777,6 +785,11 @@ async fn mesh_calls_and_subscriptions_deliver_scoped_live_inventory() {
 #[cfg(feature = "mesh")]
 #[path = "socket_tests/fresh_delete.rs"]
 mod fresh_delete;
+
+/// Creating or widening access needs the browser's 15-minute admin window [D333, D375 A4] (#733).
+#[cfg(feature = "mesh")]
+#[path = "socket_tests/access_window.rs"]
+mod access_window;
 
 #[cfg(feature = "mesh")]
 #[path = "socket_tests/scale.rs"]

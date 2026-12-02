@@ -7,17 +7,23 @@
  * tampered signature / untrusted key / wrong namespace refusal, and tampered `VERSION` / manifest refusal.
  */
 import { expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import {
+  buildInstallCommand,
   DEFAULT_SITE_ORIGIN,
   installCommandFor,
+  normalizeServerOrigin,
   parseAllowedSigners,
   parseChannelPointer,
+  parseInstallWizardQuery,
   RELEASE_SIGNER_NAMESPACE,
   RELEASE_SIGNER_PRINCIPAL,
   resolveChannelRelease,
   selectChannel,
+  shellQuoteArg,
   versionChannel,
 } from "./install-release";
 
@@ -316,4 +322,202 @@ test("refuses a signed VERSION mismatch or a manifest missing the server binary"
     fetchFn: mockFetch(missingServerFiles).fetchFn,
   });
   expect(missingServer.state).toBe("refused");
+});
+
+/** One printed install command case with its expected `curl` and `sh` argument invariants. */
+interface WizardCommandCase {
+  label: string;
+  command: string;
+  expectProtoRedir: boolean;
+  expectedUrl: string;
+  expectedShArgs: string[];
+}
+
+/** Runs `shell -n -c <command>` and asserts the shell accepts the command's syntax cleanly. */
+function assertShellSyntax(shell: "zsh" | "bash" | "sh", command: string): void {
+  const proc = Bun.spawnSync([shell, "-n", "-c", command], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect({
+    shell,
+    exitCode: proc.exitCode,
+    stderr: proc.stderr.toString("utf8"),
+  }).toEqual({
+    shell,
+    exitCode: 0,
+    stderr: "",
+  });
+}
+
+/**
+ * Executes `command` under `shell -c` with a stub `curl` first on `PATH`.
+ * The stub records its exact `argv` and feeds `sh` a one-line script that records `sh`'s `argv`,
+ * avoiding network access while verifying real word-splitting and quoting in zsh, bash, and sh.
+ */
+function runUnderShellWithCurlStub(
+  shell: "zsh" | "bash" | "sh",
+  command: string,
+): { exitCode: number; stderr: string; curlArgv: string[]; shArgv: string[] } {
+  const dir = mkdtempSync(join(tmpdir(), "infraternal-install-cmd-"));
+  try {
+    const curlArgvFile = join(dir, "curl-argv");
+    const shArgvFile = join(dir, "sh-argv");
+    const stubPath = join(dir, "curl");
+    writeFileSync(
+      stubPath,
+      [
+        "#!/usr/bin/env sh",
+        'printf \'%s\\n\' "$@" > "$CURL_ARGV_FILE"',
+        'printf \'printf "%%s\\\\n" "$@" > "$SH_ARGV_FILE"\\n\'',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(stubPath, 0o755);
+
+    const proc = Bun.spawnSync([shell, "-c", command], {
+      stdout: "pipe",
+      stderr: "pipe",
+      env: {
+        ...process.env,
+        PATH: `${dir}:${process.env.PATH ?? ""}`,
+        CURL_ARGV_FILE: curlArgvFile,
+        SH_ARGV_FILE: shArgvFile,
+      },
+    });
+
+    const readLines = (path: string): string[] => {
+      if (!existsSync(path)) return [];
+      const text = readFileSync(path, "utf8");
+      if (text === "" || text === "\n") return [];
+      return text.replace(/\n$/, "").split("\n");
+    };
+
+    return {
+      exitCode: proc.exitCode,
+      stderr: proc.stderr.toString("utf8"),
+      curlArgv: readLines(curlArgvFile),
+      shArgv: readLines(shArgvFile),
+    };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("web install wizard query parsing validates https origins and defaults safely", () => {
+  expect(normalizeServerOrigin("https://ssh.example.test/")).toBe("https://ssh.example.test");
+  expect(normalizeServerOrigin("http://ssh.example.test")).toBeUndefined();
+  expect(normalizeServerOrigin("https://ssh.example.test/path")).toBeUndefined();
+  expect(normalizeServerOrigin("javascript:alert(1)")).toBeUndefined();
+  expect(shellQuoteArg("kay's-mac")).toBe("'kay'\\''s-mac'");
+
+  expect(parseInstallWizardQuery("")).toEqual({
+    mode: "server",
+    platform: "linux",
+    channel: "stable",
+    server: "",
+    hostName: "",
+    root: false,
+  });
+  expect(parseInstallWizardQuery("?mode=join&platform=macos&channel=edge&server=https%3A%2F%2Fssh.example.test&name=studio-mac&root=1")).toEqual({
+    mode: "join",
+    platform: "macos",
+    channel: "edge",
+    server: "https://ssh.example.test",
+    hostName: "studio-mac",
+    root: true,
+  });
+  // Passing a valid https server without explicit mode defaults to join; root stays off by default.
+  expect(parseInstallWizardQuery("?server=https%3A%2F%2Fssh.example.test")).toEqual({
+    mode: "join",
+    platform: "linux",
+    channel: "stable",
+    server: "https://ssh.example.test",
+    hostName: "",
+    root: false,
+  });
+});
+
+/** Every install one-liner produced by the site or web install wizard, verified across zsh, bash, and sh. */
+const WIZARD_COMMANDS: readonly WizardCommandCase[] = [
+  {
+    label: "Wizard server (stable)",
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "stable", server: "", hostName: "", root: false }),
+    expectProtoRedir: true,
+    expectedUrl: "https://infraternal.com/install",
+    expectedShArgs: [],
+  },
+  {
+    label: "Wizard server (edge)",
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "edge", server: "", hostName: "", root: false }),
+    expectProtoRedir: true,
+    expectedUrl: "https://infraternal.com/install",
+    expectedShArgs: ["--channel", "edge"],
+  },
+  {
+    label: "Wizard join macOS (stable)",
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "stable", server: "https://ssh.example.test", hostName: "", root: false }),
+    expectProtoRedir: true,
+    expectedUrl: "https://infraternal.com/install",
+    expectedShArgs: ["--join", "https://ssh.example.test"],
+  },
+  {
+    label: "Wizard join Linux (edge, custom name with space and apostrophe, root)",
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "linux", channel: "edge", server: "https://kay's.example.test", hostName: "kay's build box", root: true }),
+    expectProtoRedir: true,
+    expectedUrl: "https://infraternal.com/install",
+    expectedShArgs: ["--channel", "edge", "--join", "https://kay's.example.test", "--name", "kay's build box", "--root"],
+  },
+  {
+    label: "Landing / static fallback (stable)",
+    command: installCommandFor(DEFAULT_SITE_ORIGIN, "stable"),
+    expectProtoRedir: false,
+    expectedUrl: "https://infraternal.com/install.sh",
+    expectedShArgs: [],
+  },
+  {
+    label: "Landing / static fallback (edge)",
+    command: installCommandFor(DEFAULT_SITE_ORIGIN, "edge"),
+    expectProtoRedir: false,
+    expectedUrl: "https://infraternal.com/install.sh",
+    expectedShArgs: ["--channel", "edge"],
+  },
+];
+
+test("every web install wizard command parses and runs cleanly under zsh, bash, and sh", () => {
+  for (const shell of ["zsh", "bash", "sh"] as const) {
+    for (const entry of WIZARD_COMMANDS) {
+      assertShellSyntax(shell, entry.command);
+      const result = runUnderShellWithCurlStub(shell, entry.command);
+      expect({ shell, label: entry.label, exitCode: result.exitCode, stderr: result.stderr }).toEqual({
+        shell,
+        label: entry.label,
+        exitCode: 0,
+        stderr: "",
+      });
+      expect(result.curlArgv).toContain(entry.expectedUrl);
+      expect(result.shArgv).toEqual(entry.expectedShArgs);
+      if (entry.expectProtoRedir) {
+        const flagIndex = result.curlArgv.indexOf("--proto-redir");
+        expect(flagIndex).toBeGreaterThanOrEqual(0);
+        expect(result.curlArgv[flagIndex + 1]).toBe("=https");
+      }
+    }
+  }
+});
+
+test("unquoted --proto-redir =https fails under zsh EQUALS expansion (J1499 regression guard)", () => {
+  const valid = buildInstallCommand(DEFAULT_SITE_ORIGIN, {
+    mode: "join",
+    platform: "macos",
+    channel: "stable",
+    server: "https://ssh.example.test",
+    hostName: "",
+    root: false,
+  });
+  const broken = valid.replace("'=" + "https'", "=https");
+  const result = runUnderShellWithCurlStub("zsh", broken);
+  expect(result.stderr).toContain("https not found");
+  expect(result.curlArgv).toEqual([]);
 });

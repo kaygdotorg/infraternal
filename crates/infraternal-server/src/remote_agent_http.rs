@@ -13,7 +13,10 @@
 //! separate authority ledger and link registry (#580).
 
 use crate::{
-    enrollment::EnrollmentStore, remote_guard::AuthorityGuard, remote_runtime::RemoteHosts,
+    enrollment::EnrollmentStore,
+    remote_guard::AuthorityGuard,
+    remote_link_refusals::{LinkRefusals, Refused},
+    remote_runtime::RemoteHosts,
 };
 use axum::{
     Router,
@@ -25,7 +28,7 @@ use axum::{
 };
 use hyper_util::rt::TokioIo;
 use infraternal_agent::{
-    remote_tls,
+    remote_tls::{self, PresentedCertificate},
     remote_websocket::{WebSocketCarrier, carrier_config},
 };
 use std::{
@@ -162,12 +165,38 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ProofBudget<S> {
     }
 }
 
+/// What the two agent-link routes share: the host registry, the enrollment ledger, the
+/// limits on unproved peers and the refusal log.
 #[derive(Clone)]
 struct Api {
     hosts: RemoteHosts,
     store: EnrollmentStore,
     admission: Arc<Semaphore>,
     sources: Arc<crate::remote_admission::SourceSlots>,
+    /// One described line a minute for each refused peer (#719).
+    refusals: Arc<LinkRefusals>,
+}
+
+/// Write the described refusal, if this peer's window allows one (#719).
+async fn log_refusal(
+    api: &Api,
+    address: IpAddr,
+    certificate: Option<&PresentedCertificate>,
+    refused: Refused,
+    error: io::ErrorKind,
+) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .unwrap_or(i64::MAX);
+    if let Some(line) = api
+        .refusals
+        .describe(&api.store, address, certificate, refused, error, now)
+        .await
+    {
+        api.refusals.write(line);
+    }
 }
 
 /// Record the refusing stage using only fixed text and the error kind. These
@@ -196,6 +225,7 @@ pub(crate) fn router(hosts: RemoteHosts, store: EnrollmentStore) -> Router {
             store,
             admission: Arc::new(Semaphore::new(64)),
             sources: Arc::new(crate::remote_admission::SourceSlots::new(4)),
+            refusals: Arc::default(),
         })
 }
 
@@ -314,13 +344,14 @@ fn require_acceptor<T>(acceptor: Option<T>) -> io::Result<T> {
     )
 }
 
-/// Bound the ledger lookup. Only a completed ledger refusal can indicate retirement.
+/// Bound the ledger lookup. Only a completed ledger refusal can indicate retirement; the
+/// caller describes such a refusal, so only the deadline is reported here.
 async fn ledger_lookup<T>(
     lookup: impl std::future::Future<Output = io::Result<T>>,
 ) -> io::Result<io::Result<T>> {
     const PHASE: &str = "enrolled certificate lookup";
     match tokio::time::timeout(HANDSHAKE, lookup).await {
-        Ok(result) => Ok(admission_phase(PHASE, result)),
+        Ok(result) => Ok(result),
         Err(_) => admission_phase(PHASE, Err(io::ErrorKind::TimedOut.into())),
     }
 }
@@ -342,10 +373,16 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     // applies from the next handshake (#559). Before the listeners start
     // there is no leaf to serve, so nothing can be admitted.
     let tls = require_acceptor(api.hosts.current_acceptor())?;
-    let connection = admission_phase(
-        "mutual TLS",
-        remote_tls::accept_over(WebSocketCarrier::new(socket).into_carrier(), &tls).await,
-    )?;
+    let carrier = WebSocketCarrier::new(socket).into_carrier();
+    let (connection, certificate) = match remote_tls::accept_over_explained(carrier, &tls).await {
+        Ok(accepted) => accepted,
+        Err((error, refusal)) => {
+            let refused = Refused::Handshake(refusal.reason);
+            let certificate = refusal.certificate.as_ref();
+            log_refusal(&api, address, certificate, refused, error.kind()).await;
+            return Err(error);
+        }
+    };
     if matches!(kind, AdmissionKind::Device) {
         let links = api
             .hosts
@@ -394,6 +431,8 @@ async fn admit<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
             if crate::remote_accept::retired(&api.store, &connection.peer_fingerprint).await {
                 return crate::remote_link::send_retirement(&connection.channel).await;
             }
+            let certificate = Some(&certificate);
+            log_refusal(&api, address, certificate, Refused::Ledger, error.kind()).await;
             return Err(error);
         }
     };
@@ -514,6 +553,7 @@ pub(crate) mod tests {
             store,
             admission,
             sources,
+            refusals: Arc::default(),
         };
         serve(api, leaf, root).await
     }
@@ -639,6 +679,53 @@ pub(crate) mod tests {
             sources.reserve(address).is_some(),
             "cleanup retained source handshake slot"
         );
+    }
+
+    /// #719: a certificate of another authority and one the ledger does not know are each
+    /// refused by the route, and each writes the line that names it.
+    #[tokio::test]
+    async fn both_kinds_of_refusal_write_the_described_line() {
+        let (leaf, node, root, _) = crate::remote_runtime::tests::identities();
+        let (_, stranger, _, _) = crate::remote_runtime::tests::identities();
+        let (store, _pool, _host) = crate::enrollment::authority::tests::enrolled().await;
+        let refusals = Arc::<LinkRefusals>::default();
+        let api = Api {
+            hosts: RemoteHosts::default(),
+            store,
+            admission: Arc::new(Semaphore::new(2)),
+            sources: Arc::new(crate::remote_admission::SourceSlots::new(2)),
+            refusals: refusals.clone(),
+        };
+        let route = serve(api, &leaf, &root).await;
+        for (identity, expected) in [
+            (
+                &stranger,
+                "during mutual TLS (PermissionDenied): unknown certificate authority;",
+            ),
+            (
+                &node,
+                "during enrolled certificate lookup (PermissionDenied): certificate not on record;",
+            ),
+        ] {
+            let before = refusals.1.lock().unwrap().len();
+            // TLS 1.3 lets the dialling side finish before the server has judged it.
+            let link = HostLink::dial(route.endpoint, identity, &root).await;
+            let written = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(line) = refusals.1.lock().unwrap().get(before) {
+                        return line.clone();
+                    }
+                    // sleep: polls the log, which the route writes after the dial ends.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the refusal is logged");
+            drop(link);
+            assert!(written.contains(expected), "{written}");
+            assert!(written.contains("peer 127.0.0.1;"), "{written}");
+            assert!(written.contains(" sha256 "), "{written}");
+        }
     }
 
     /// The budget hands out at most its size, refuses the next read, and
