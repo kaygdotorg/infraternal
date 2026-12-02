@@ -2677,7 +2677,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "infraternal-agent",
- "infraternal-browser-peer",
  "infraternal-db",
  "infraternal-link",
  "infraternal-plugin-api",

@@ -4,6 +4,7 @@
 //! release builds. The release exclusion check compiles a consumer against it.
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+pub mod browser_session;
 pub mod channel;
 pub mod cli;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
