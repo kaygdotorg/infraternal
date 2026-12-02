@@ -1,4 +1,4 @@
-//! Owner-only Mesh default preview and revision-checked fresh-passkey updates [28,211,216].
+//! Stored Mesh policy, reach preview and revision-checked fresh-passkey updates [28,211,216,429].
 use crate::{
     api::MeshApiError,
     dataplane::DefaultPolicy,

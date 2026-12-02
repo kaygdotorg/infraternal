@@ -57,6 +57,13 @@ verify_diff_docs() {
         python3 scripts/verify.d/diff-practices.py docs "${VERIFY_QUICK_BASE:-origin/dev}"
 }
 
+# The standalone mesh harnesses have their own workspaces and lockfiles (#748).
+verify_nightly_fuzz() {
+    cargo check --locked --manifest-path crates/plugins/mesh/fuzz/Cargo.toml &&
+        cargo check --locked --manifest-path crates/infraternal-mesh/fuzz/Cargo.toml &&
+        python3 scripts/test-nightly-fuzz.py
+}
+
 # Root-only paths complement browser/passkey coverage on the test server (D351).
 verify_privileged() {
     python3 scripts/test-verify-privileged.py || return
@@ -321,6 +328,7 @@ rust_check_macos_compile() {
         --features infraternal-plugin-mesh/agent --lib --tests -- -D warnings || failed=1
     "${clippy[@]}" --package infraternal-agent --features mesh,desktop --lib --tests -- -D warnings || failed=1
     "${clippy[@]}" --package infraternal-plugin-desktop --features desktop --lib --bins --tests -- -D warnings || failed=1
+    "${clippy[@]}" --package infraternal-plugin-vnc --lib --tests -- -D warnings || failed=1
     # Cargo defaults are a supported Mac build too. Keep this arm64 check here
     # because the shipping feature sets above do not compile that combination.
     default_check_started=$SECONDS
@@ -390,7 +398,9 @@ rust_check_windows_compile() {
         --package infraternal-protocol --features infraternal-protocol/desktop \
         --package infraternal-canvas-model \
         --package infraternal-sign-in \
-        --package infraternal-plugin-desktop
+        --package infraternal-plugin-desktop || return
+    cargo check --locked --target x86_64-pc-windows-msvc \
+        --package infraternal-plugin-vnc --lib --tests
 }
 
 # The "iOS dependency guard" row (#580, T3). `cargo tree` for aarch64-apple-ios
@@ -605,6 +615,8 @@ rust_verify_fast() {
     # The Mac signing script runs here against stand-ins for Apple's tools (D321, #580).
     rust_run_gate "staged Mac signing" python3 scripts/release/sign_staged_test.py
     rust_run_gate "test" rust_test_workspace
+    # This probe is opt-in and stays outside the release feature sets.
+    rust_run_gate "VNC Apple account probe" cargo test --locked --package infraternal-plugin-vnc --features apple-login
     rust_run_gate "tracer unit suite" ts_verify_units
     rust_run_gate "SSH inode reuse fixture" scripts/test-ssh-inode-reuse
     # The shared host (#205) patches the native engine and its allocator;
@@ -620,7 +632,7 @@ rust_verify_fast() {
     if [[ "$mode" == final ]]; then
         rust_run_gate_skippable "privileged integration" verify_privileged
         rust_run_gate "probe release exclusion" python3 scripts/test-runtime-probe-gating.py
-        rust_run_gate "nightly fuzz reporter" python3 scripts/test-nightly-fuzz.py
+        rust_run_gate "nightly fuzz reporter" verify_nightly_fuzz
         rust_run_gate "nightly browser suite reporter" python3 scripts/test-nightly-browser-suite.py
         # The nightly `up` join proof on compute01 (#580): its decisions and root-script invariants, no host.
         rust_run_gate "nightly up-approval run" python3 scripts/test-nightly-up-approval.py

@@ -2338,6 +2338,7 @@ dependencies = [
  "infraternal-plugin-remote",
  "infraternal-plugin-secrets",
  "infraternal-plugin-ssh",
+ "infraternal-plugin-vnc",
  "infraternal-protocol",
  "infraternal-server",
  "infraternal-shim",
@@ -2636,6 +2637,16 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "infraternal-plugin-vnc"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "nix 0.32.0",
+ "openssl",
  "zeroize",
 ]
 

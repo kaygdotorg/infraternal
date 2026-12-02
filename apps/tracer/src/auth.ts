@@ -354,18 +354,20 @@ export async function checkSession(): Promise<AuthSession | undefined> {
   }
 }
 
-/** Setup facts only. No verification timestamp exists yet, so none is inferred. */
+/** The account role and setup facts. The summary does not include recovery verification history. */
 export interface AccountSummary {
   user_id: string;
   session_incarnation: string;
+  role: import("./canvas/people/model").Role;
   passkeys: number;
   recovery_set_up: boolean;
 }
 
-/** Reads the signed-in account's passkey count and recovery setup state from the server. */
+/** Reads the signed-in account's role, passkey count and recovery setup state from the server. */
 export async function readAccountSummary(): Promise<AccountSummary> {
   const summary = await post<AccountSummary>("account-summary", {});
   if (typeof summary.user_id !== "string" || typeof summary.session_incarnation !== "string"
+    || (summary.role !== "owner" && summary.role !== "admin" && summary.role !== "member")
     || !Number.isSafeInteger(summary.passkeys) || summary.passkeys < 0 || typeof summary.recovery_set_up !== "boolean") {
     throw new AuthError("Couldn't load your account summary. Reload the page and try again.");
   }

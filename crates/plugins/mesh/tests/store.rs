@@ -46,14 +46,7 @@ async fn key_replacement_preserves_identity_and_addresses_after_restart() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(
-        default,
-        if cfg!(feature = "ee") {
-            "deny"
-        } else {
-            "allow"
-        }
-    );
+    assert_eq!(default, "allow");
     let (same, changed) = store
         .attach(
             "host",

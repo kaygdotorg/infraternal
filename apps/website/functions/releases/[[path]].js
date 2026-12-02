@@ -6,7 +6,7 @@
  */
 
 /** The published pointer and index keys can change after each release. */
-const MUTABLE = /^releases\/(?:index\.json|channels\/(?:stable|edge)\.json)$/;
+const MUTABLE = /^releases\/(?:index\.json|channels\/(?:stable|edge)\.json|browser-extension\/firefox\/updates\.json)$/;
 
 /** Versioned keys are write-once. Published filenames use portable ASCII path segments. */
 const VERSIONED = /^releases\/(?:[0-9]+\.[0-9]+\.[0-9]+|edge-[0-9]{8}T[0-9]{6}Z)(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$/;
@@ -17,6 +17,7 @@ function contentType(key) {
   if (key.endsWith(".tar.gz") || key.endsWith(".gz")) return "application/gzip";
   if (key.endsWith(".tar")) return "application/x-tar";
   if (key.endsWith(".zip")) return "application/zip";
+  if (key.endsWith(".xpi")) return "application/x-xpinstall";
   if (/(?:\/(?:VERSION|SHA256SUMS)(?:\.sig)?|\.(?:md|txt))$/.test(key)) return "text/plain; charset=utf-8";
   return "application/octet-stream";
 }

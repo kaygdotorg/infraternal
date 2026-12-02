@@ -99,7 +99,7 @@ export type MeshActionId =
   | "mesh.default.preview"
   | "mesh.default.set";
 
-/** Edition default or persisted owner choice for new Mesh connections [216]. */
+/** Stored Mesh policy for new connections. A new mesh starts with Allow [216,429]. */
 export type MeshDefaultPolicy = "Allow" | "Deny";
 
 /** One bounded page of directed pairs that would lose new-connection reach. */
