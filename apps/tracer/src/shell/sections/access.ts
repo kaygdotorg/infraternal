@@ -78,7 +78,13 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
   filter.setAttribute("aria-label", "Filter access rules");
   const add = el("button", "ui-btn ui-btn-primary sh-access-add-btn", "Add rule");
   add.type = "button";
-  add.addEventListener("click", () => context.open(addRuleTarget(route), matchMedia("(pointer: coarse)").matches ? "current" : "beside"), { signal });
+  const startRule = (): void => context.open(addRuleTarget(route), matchMedia("(pointer: coarse)").matches ? "current" : "beside");
+  add.addEventListener("click", startRule, { signal });
+  const phone = matchMedia("(max-width: 639px)");
+  let canAdd = false;
+  /** On a phone the floating bar holds the one Add rule button (shell.css hides the toolbar's). */
+  const placeAdd = (): void => context.setActions(phone.matches && canAdd ? [{ id: "add-rule", label: "Add rule", icon: ICONS.plus, run: startRule }] : []);
+  phone.addEventListener("change", placeAdd, { signal });
   const status = el("p");
   status.setAttribute("role", "status");
   const open = (ref: string, state?: string): void => {
@@ -122,6 +128,7 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
     const missingNode = Boolean(target.ref && !node);
     filter.hidden = !visible || missingNode;
     add.hidden = !visible || !canEdit() || data.starterOpen === undefined;
+    if (canAdd === add.hidden) { canAdd = !add.hidden; placeAdd(); }
     if (filter.hidden) {
       sourceVersion = undefined;
       filter.value = "";

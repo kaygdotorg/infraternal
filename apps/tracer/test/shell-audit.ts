@@ -199,7 +199,7 @@ async function sidebar(page: Page, way: -1 | 1): Promise<void> {
 }
 /** Opens a new rule and goes `steps` steps on, from build-01 to nix-cache. */
 async function addRule(page: Page, steps: number): Promise<void> {
-  await page.getByRole("button", { name: /Add( access)? rule/ }).first().click();
+  await page.getByRole("button", { name: /Add( access)? rule/ }).locator("visible=true").first().click();
   const form = page.locator('.ui-window:visible').last();
   await form.waitFor();
   for (let step = 0; step < steps; step++) {

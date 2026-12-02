@@ -185,7 +185,7 @@ export function mountRuleDetails(context: ViewContext, mesh: MeshSource, actions
         stamp.append(time);
         notes.append(note, stamp);
       } else notes.append(el("p", "sh-note-empty", "No notes yet."));
-      content.append(review.root, notes);
+      content.append(...sentenceCard(), review.root, notes);
       if (canEdit) {
         const foot = el("div", "sh-rule-detail-foot");
         foot.append(pageButton("Remove rule", "danger-quiet", () => open("remove")));
@@ -207,7 +207,7 @@ export function mountRuleDetails(context: ViewContext, mesh: MeshSource, actions
     canEdit = editAllowed;
     const version = ++generation;
     clear();
-    context.setTitle(state === "rule" ? name ?? "Access rule" : state === "notes" ? "Edit notes" : "Remove rule", state === "rule" ? "Access" : "Rule");
+    context.setTitle(state === "rule" ? "Rule" : state === "notes" ? "Edit notes" : "Remove rule", state === "rule" ? "Access" : "Rule");
     heading(name && state === "remove" ? `Remove ${name}?` : state === "notes" ? "Edit notes" : name ?? "Access rule");
     if (!name) status.textContent = mesh.status() === "loading" ? "Loading this rule…" : "This rule is unavailable.";
     else if (state !== "rule" && !editAllowed) status.textContent = "Your account cannot change this rule.";

@@ -35,7 +35,7 @@ export function registerAddRule(registry: WindowRegistry, mesh: MeshSource, acti
   /** Every draft step replaces the same window. */
   const target = (step: Step): WindowTarget => ({ section: location.section, kind, ref: step });
   registry.register({
-    section: location.section, kind, title: "Add rule", icon: ICONS.plus, persist: false,
+    section: location.section, kind, title: "Add rule", icon: ICONS.shield, persist: false,
     route: { format: path.format, parse: (parts) => STEPS.find((step) => step === path.parse(parts)) },
     mount(context) {
       const step = STEPS.find((part) => part === context.target.ref) ?? "who";

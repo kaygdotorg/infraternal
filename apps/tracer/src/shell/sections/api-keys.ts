@@ -59,6 +59,7 @@ async function keyRequest<T>(signal: AbortSignal, ...[action, input]: KeyRequest
   if (response.status === 401 || response.status === 403) throw new Error("Sign in again to manage your API keys.");
   if (response.status === 404) throw new Error("This key is unavailable.");
   if (response.status === 400 && action === "api-revoke") throw new Error("The key details changed. Review it again before revoking it.");
+  if (action === "api-list") throw new Error("Couldn’t load API keys.");
   throw new Error("The server couldn’t complete this key request. Try again.");
 }
 

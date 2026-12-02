@@ -393,10 +393,9 @@
 .sh-subnav { margin-bottom: var(--sh-space-8); }
 .sh-back { padding-left: var(--sh-space-4); }
 .sh-back svg { width: var(--sh-icon); height: var(--sh-icon); }
-.sh-access-toolbar > a { text-decoration: none; }
 .sh-access-toolbar > [hidden] { display: none; }
 /* Under the tools the first group is a group like the others: it keeps the gap above its heading. */
-.sh-root .sh-content > .sh-access-toolbar ~ .ui-grouped-list > :first-child > .ui-kv-group:first-child { margin-top: var(--sh-h2-above); }
+.sh-root .sh-content > .sh-access-toolbar ~ .ui-grouped-list > :first-child > .ui-kv-group:first-child { margin-top: calc(var(--sh-h2-above) - var(--sh-space-12)); } /* the toolbar adds the rest */
 
 /* API keys on Access: a row opens its facts below itself and asks before it revokes (api-keys.ts). */
 .sh-key-leaf {
@@ -462,7 +461,7 @@
   height: var(--sh-icon);
   color: var(--fg-3);
 }
-.sh-access-keys-group { margin-top: var(--sh-group-gap); }
+.sh-root .sh-content > .ui-grouped-list ~ .sh-access-keys-group.sh-group > .ui-kv-group:first-child { margin-top: var(--sh-h2-above); }
 .sh-keys-card { overflow: visible; }
 .sh-key-item + .sh-key-item { border-top: 1px solid var(--line); }
 .sh-key-row { position: relative; display: flex; align-items: center; gap: var(--sh-space-4); min-height: var(--sh-row-two); padding-right: var(--sh-space-8); transition: background-color var(--t-press) var(--ease-out); }
@@ -483,7 +482,7 @@
 .sh-key-quick-revoke { flex: none; }
 .sh-key-revoke-wrap { margin-top: var(--sh-space-12); }
 .sh-key-revoke-confirm[hidden] { display: none; }
-@media (pointer: coarse) { .sh-key-quick-revoke { display: none; } }
+@media (pointer: coarse) { .sh-root .sh-key-quick-revoke { display: none; } }
 @media (prefers-reduced-motion: reduce) { .sh-key-expand { animation: none; } }
 
 /* A rule's page, its notes and its removal review (rule-details.ts), and the steps of a new rule (add-rule.ts). */
@@ -553,5 +552,7 @@
 .sh-notes-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sh-space-8); margin-bottom: var(--sh-space-6); }
 .sh-picker-list > .sh-picker-row { box-sizing: border-box; background: var(--accent-soft); cursor: default; }
 .sh-step-pane > .ui-row-card[hidden], .sh-step-pane .ui-setting[hidden] { display: none; }
-.sh-step-pane > .sh-access-search { flex: none; }
+.sh-step-pane .sh-access-search { flex: none; }
+.sh-step-pane .ui-grouped-leaf { min-height: calc(var(--sh-lh-row) + 2 * var(--sh-space-8)); padding-block: var(--sh-space-8); }
+.sh-root[data-phone] .sh-access-add-btn { display: none; }
 @media (pointer: coarse) { .sh-step-pill { min-height: var(--sh-control); padding-inline: var(--sh-space-12); } }
