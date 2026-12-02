@@ -1140,7 +1140,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       const entry = visibleEntries[selected];
       if (entry) {
         if (entry.open) {
-          const placement = event.altKey ? "separate" : event.metaKey || event.ctrlKey ? "beside" : "current";
+          const placement = event.metaKey || event.ctrlKey ? "beside" : "current";
           setPalette(false);
           entry.open(placement);
         } else {

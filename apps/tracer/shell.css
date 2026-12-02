@@ -61,6 +61,10 @@
 .sh-sidebar[data-one-scroll] .ui-inbox-list { display: none; }
 .sh-sidebar[data-one-scroll] .ui-sidebar-card[data-listed] .ui-inbox-list { display: grid; }
 
+/* The tree: no outer trunk or margin, so top-level icons start on the sidebar's one left edge; 16 px per level. */
+.sh-tree.bm { margin-left: 0; padding-left: 0; }
+.sh-tree .bm-sec::before, .sh-tree > .bm-marker { left: calc(var(--sh-sidebar-pad) * -1 + var(--sh-space-2)); }
+.sh-tree .bm-list { --bm-x: calc(var(--sh-tree-indent) - var(--sh-space-4)); --bm-radius: var(--sh-space-4); --bm-stub: var(--sh-space-4); padding-left: var(--sh-tree-indent); }
 .sh-tree .bm-head { color: var(--fg-2); }
 .sh-tree .bm-sec.sh-current > .bm-head { color: var(--fg); }
 .sh-tree :is(.bm-head, .bm-subhead, .bm-leaf) { gap: var(--sh-mark-gap); padding-inline: var(--sh-space-8); font: 500 var(--text-body)/var(--sh-lh-row) var(--font-ui); }
@@ -85,6 +89,7 @@
 .sh-root :is(.sh-sidebar-close, .sh-sidebar-open) { width: var(--sh-control); height: var(--sh-control); border: 1px solid var(--overlay-line); border-radius: var(--r-pill); }
 .sh-sidebar-open { position: absolute; z-index: var(--z-chrome); display: none; top: max(var(--sh-head-top), env(safe-area-inset-top)); left: max(var(--sh-inset), env(safe-area-inset-left)); }
 .sh-root[data-sidebar-closed] .sh-sidebar-open { display: grid; }
+.sh-root[data-covered] .sh-sidebar-open { display: none; }
 /* The Inbox's count, on the toggle that opens the sidebar. */
 .sh-badge { position: absolute; top: calc(var(--sh-space-4) * -1); right: calc(var(--sh-space-4) * -1); display: grid; place-items: center; min-width: var(--sh-icon); height: var(--sh-icon); padding-inline: var(--sh-space-4); border-radius: var(--r-pill); background: var(--accent); color: var(--bg); font: 600 var(--text-caption)/1 var(--font-ui); font-variant-numeric: tabular-nums; pointer-events: none; }
 .sh-root:not([data-phone])[data-sidebar-closed] .sh-column[data-first] > .ui-window:first-child > .ui-window-head { padding-left: calc(var(--sh-inset) + var(--sh-icon-button) + var(--sh-space-8)); }
@@ -180,15 +185,18 @@
 .sh-root[data-phone] .sh-body:has(> .sh-h1[hidden]) { --sh-clear: max(var(--sh-space-16), env(safe-area-inset-top)); }
 .sh-root[data-phone] .sh-h1 { padding-top: max(var(--sh-space-16), env(safe-area-inset-top)); }
 .sh-root[data-phone] .sh-body > .sh-content { padding-bottom: calc(var(--sh-dock-height, 8rem) + var(--sh-space-8)); }
-.sh-root[data-phone] .sh-sidebar { position: absolute; z-index: var(--z-sidebar); inset: 0; transform: none; transition: transform var(--t-panel) var(--ease-drawer); }
-.sh-root[data-phone][data-sidebar-closed] .sh-sidebar { transform: translateX(-100%); }
-.sh-root[data-phone] .sh-sidebar-edge { display: none; }
-.sh-root[data-phone] .sh-sidebar-open { display: none; }
-@media (prefers-reduced-motion: reduce) { .sh-root[data-phone] .sh-sidebar { transition: none; } }
+.sh-root[data-phone] .sh-sidebar { position: absolute; z-index: var(--z-sidebar); inset: 0; visibility: hidden; transform: translateX(-100%); padding-top: max(var(--sh-sidebar-pad), env(safe-area-inset-top)); transition: transform var(--t-panel) var(--ease-drawer), visibility 0s linear var(--t-panel); }
+.sh-root[data-phone-sidebar] .sh-sidebar { visibility: visible; transform: none; transition: transform var(--t-panel) var(--ease-drawer); }
+/* The open sidebar pushes the page and the bar aside, so nothing is covered. */
+.sh-root[data-phone] :is(.sh-main, .sh-dock) { transition: transform var(--t-panel) var(--ease-drawer); }
+.sh-root[data-phone-sidebar] :is(.sh-main, .sh-dock) { transform: translateX(100%); }
+.sh-root[data-phone] .sh-sidebar-title { display: block; padding: var(--sh-title-gap) var(--sh-space-8) 0; }
+/* The title says the section, so its head is only for the tree's own structure. */
+.sh-root[data-phone] .sh-tree .bm-head { position: absolute; visibility: hidden; height: 0; overflow: hidden; }
+.sh-root[data-phone] :is(.sh-sidebar-edge, .sh-sidebar-open, .sh-tree .bm-marker) { display: none; }
+@media (prefers-reduced-motion: reduce) { .sh-root[data-phone] :is(.sh-sidebar, .sh-main, .sh-dock) { transition: none; } }
 
 .sh-main { position: relative; min-inline-size: 0; min-block-size: 0; }
-.sh-root[data-phone] .sh-sidebar { visibility: visible; }
-.sh-root[data-phone][data-sidebar-closed] .sh-sidebar { pointer-events: none; }
 .sh-root[data-phone] :is(.sh-content, .sh-live-body) { overscroll-behavior-x: none; }
 .sh-root .ui-window-mark > svg.is-line { fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
 
@@ -196,6 +204,29 @@
 .sh-main[data-style="cards"] .sh-column > .ui-window { border-radius: var(--sh-radius-window); }
 .sh-main[data-style="cards"] .ui-window[data-active] { border-color: color-mix(in oklab, var(--accent) 55%, transparent); }
 .sh-main[data-covering] .sh-column > .ui-window { background: var(--bg); backdrop-filter: none; }
+.sh-main[data-covering] .ui-split { visibility: hidden; }
+/* Maximised: the window covers the whole app; its button or Escape brings it back. */
+.sh-root:not([data-phone]) .sh-column > .ui-window[data-maximised] { position: fixed; z-index: calc(var(--z-sidebar) + 1); inset: 0 !important; width: auto !important; height: auto !important; border: 0; border-radius: 0; padding-top: env(safe-area-inset-top); }
+
+/* Where more columns wait, the row fades at that edge, inside the app area: no band, no counter. */
+.sh-main[data-fade]:not([data-covering]) > .sh-window-strip { --sh-fade-left: 0px; --sh-fade-right: 0px; --sh-fade-clear: 0px; -webkit-mask-image: linear-gradient(90deg, transparent var(--sh-fade-clear), #000 calc(var(--sh-fade-clear) + var(--sh-fade-left)), #000 calc(100% - var(--sh-fade-right)), transparent); mask-image: linear-gradient(90deg, transparent var(--sh-fade-clear), #000 calc(var(--sh-fade-clear) + var(--sh-fade-left)), #000 calc(100% - var(--sh-fade-right)), transparent); }
+.sh-main[data-fade~="left"]:not([data-covering]) > .sh-window-strip { --sh-fade-left: var(--sh-fade); }
+.sh-main[data-fade~="right"]:not([data-covering]) > .sh-window-strip { --sh-fade-right: var(--sh-fade); }
+/* With the sidebar closed its toggle floats over the row's left edge, so the row fades out under it first. */
+.sh-root[data-sidebar-closed] .sh-main[data-fade~="left"]:not([data-covering]) > .sh-window-strip { --sh-fade-clear: var(--sh-toggle-clear); }
+
+.sh-nothing { display: flex; height: 100%; flex-direction: column; align-items: center; justify-content: center; gap: var(--sh-space-16); color: var(--ui-text-secondary); }
+.sh-nothing[hidden] { display: none; }
+/* An empty page is marked by a quiet icon above its words. */
+.sh-nothing-mark { display: grid; place-items: center; width: var(--sh-space-48, 3rem); height: var(--sh-space-48, 3rem); border-radius: var(--r-pill); background: color-mix(in oklab, var(--fg) 6%, transparent); color: var(--fg-2); }
+.sh-nothing-mark svg { width: var(--sh-tab-icon); height: var(--sh-tab-icon); fill: none; stroke: currentColor; }
+.sh-nothing p { max-width: 36ch; margin: 0; padding-inline: var(--sh-inset); text-align: center; }
+.sh-nothing .ui-button[hidden] { display: none; }
+.sh-nothing .ui-button { min-height: var(--sh-control); padding-inline: var(--sh-space-16); border: 0; border-radius: var(--r-pill); }
+.sh-main:has(> .sh-nothing:not([hidden])) > .sh-window-strip { display: none; }
+.sh-root[data-phone][data-keyboard] .sh-dock { transform: translateY(100%); pointer-events: none; transition: transform var(--t-panel) var(--ease-drawer); }
+.sh-root[data-phone][data-keyboard] .sh-body > .sh-content { padding-bottom: var(--sh-space-16); }
+
 
 /* ---- lists, details and settings inside a window (J1524 sections 6, 7 and 9) ------------------------------------- */
 .sh-content > .ui-kv .ui-kv-section + .ui-kv-section, .sh-content > .ui-kv + .ui-kv, .sh-content > :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) { margin-top: var(--sh-group-gap); }

@@ -124,6 +124,12 @@ export interface ShellLayout {
   /** Commit the result of a local-only flow at its original stable anchor, with its existing window ID. */
   promote(id: string, target: ShellTarget): LayoutChange;
   cancelProvisional(id: string): void;
+  /** Shows a place, and a target in it, without saving it. Returns the window that shows the target. */
+  preview(place: ShellPlace, target?: ShellTarget): string | null;
+  /** True while a preview is on screen. */
+  previewing(): boolean;
+  /** Saves what a preview shows, with the same window, or drops it. */
+  endPreview(keep: boolean): void;
   step(forward: boolean): boolean;
 }
 
@@ -133,6 +139,8 @@ export function createShellLayout(): ShellLayout {
   let visible = saved;
   let draftFocus: string | undefined;
   const drafts = new Map<string, Draft>();
+  /** What the sidebar points at: edits shown over the saved view, and never sent to the store. */
+  let shownEdits: readonly LayoutEdit[] = [];
   const listeners = new Set<() => void>();
   const commits = new Set<(edits: readonly LayoutEdit[]) => void>();
 
@@ -153,11 +161,14 @@ export function createShellLayout(): ShellLayout {
         if (draftFocus === id) draftFocus = undefined;
       }
     }
+    for (const edit of shownEdits) visible = applyEdit(visible, edit)?.view ?? visible;
     for (const listener of listeners) listener();
   }
 
   /** Commit a group once so a named workspace and its first window arrive together. */
   function commitAll(edits: readonly LayoutEdit[]): LayoutChange {
+    // An edit made while something is only previewed keeps what is on screen: the person acted on it.
+    if (shownEdits.length) { edits = [...shownEdits, ...edits]; shownEdits = []; }
     const applied: LayoutEdit[] = [];
     let closed: ShellTarget | undefined;
     for (const edit of edits) {
@@ -177,6 +188,8 @@ export function createShellLayout(): ShellLayout {
   function commit(edit: LayoutEdit): LayoutChange {
     if (edit.type === "arrange") {
       const operation = edit.operation;
+      // The row may scroll to show a preview; that is not the person keeping it.
+      if (operation.type === "scroll" && shownEdits.length) return { changed: false };
       if (operation.type === "close") {
         const draft = drafts.get(operation.id);
         if (draft && samePlace(draft.place, edit.place)) {
@@ -260,6 +273,22 @@ export function createShellLayout(): ShellLayout {
     cancelProvisional(id) {
       if (!drafts.delete(id)) return;
       if (draftFocus === id) draftFocus = undefined;
+      paint();
+    },
+    preview(place, target) {
+      shownEdits = [{ type: "open", place }];
+      const there = arrangement(applyEdit(saved, shownEdits[0]!)?.view ?? saved, place);
+      const open = target && windowOrder(there).find((item) => sameTarget(item.target, target));
+      if (open) shownEdits = [...shownEdits, { type: "arrange", place, operation: { type: "focus", id: open.id } }];
+      else if (target) shownEdits = [...shownEdits, { type: "arrange", place, operation: insertion(there, target, "current") }];
+      paint();
+      return arrangement(visible).focus;
+    },
+    previewing: () => shownEdits.length > 0,
+    endPreview(keep) {
+      if (!shownEdits.length) return;
+      if (keep) { commitAll([]); return; }
+      shownEdits = [];
       paint();
     },
     step(forward) {

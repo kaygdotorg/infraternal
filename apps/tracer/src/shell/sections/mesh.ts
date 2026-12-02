@@ -6,6 +6,7 @@ import { ICONS } from "../../../../../packages/ui/src/icons";
 import { createKeyValueList, type KeyValueRow } from "../../../../../packages/ui/src/kv-list";
 import { el } from "../../canvas/dom";
 import type { MeshSource } from "../../canvas/mesh/source";
+import { ICON_OF } from "../../canvas/settings-rows/model";
 import { ICON } from "../../canvas/views/icons";
 import type { CoreScreen } from "../../core-screen";
 import type { MountedView, ViewContext, WindowRegistry, WindowTarget } from "../registry";
@@ -37,7 +38,7 @@ export function registerMesh(registry: WindowRegistry, services: MeshSectionServ
     mount: (context) => mountNode(context, mesh),
   });
   registry.register({
-    section: "settings", kind: "people", title: "People", icon: ICONS.gear, route: suffixRoute(["people"]),
+    section: "settings", kind: "people", title: "People", icon: ICON_OF.people, order: 30, route: suffixRoute(["people"]),
     navigation: () => peopleAdmin ? "" : undefined,
     mount: (context) => mountShellPeople(context, core),
   });

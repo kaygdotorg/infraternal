@@ -2,18 +2,21 @@
 /** Reconciles registered live views into the signed-in shell. */
 import type { CapsuleTab } from "../../../../packages/ui/src/capsule-tabs";
 import type { CapsuleAction } from "../../../../packages/ui/src/toolbar-capsule";
-import type { BranchSection } from "../../../../packages/ui/src/branched";
+import type { BranchLeaf, BranchSection } from "../../../../packages/ui/src/branched";
+import type { RowAction } from "../../../../packages/ui/src/row-menu";
 import { writeClipboard } from "../../../../packages/ui/src/copy-feedback";
 import { ICONS } from "../../../../packages/ui/src/icons";
 import { isKeyboardLocked } from "../../../../packages/ui/src/keyboard-lock";
+import { triggeredByKeyboard } from "../../../../packages/ui/src/input-source";
 import { bindCombo, platformCombo } from "../../../../packages/ui/src/shortcuts";
-import { lineIcon, viewIcon } from "../canvas/views/icons";
+import { ICON, lineIcon, viewIcon } from "../canvas/views/icons";
 import type { CoreScreen } from "../core-screen";
 import { createWindowFrame, type WindowFrame } from "./frame";
+import { followPaletteViewport, keyboardUp } from "./palette-viewport";
 import type { ShellLayout, ShellPlace, ShellWindow } from "./layout";
 import type { WindowPlacement, WindowRegistry, WindowTarget } from "./registry";
 import { formatAddress, parseAddress, type ShellAddress } from "./route";
-import { createShellSidebar } from "./sidebar";
+import { createShellSidebar, type RowSource } from "./sidebar";
 import type { ShellStrip } from "./window-strip";
 
 /** A registered entry displayed in navigation and Search. */
@@ -21,7 +24,22 @@ export interface NavigationTarget {
   readonly target: WindowTarget;
   readonly label: string;
   readonly icon?: string;
+  /** The row's own words in the sidebar, where its group already says the rest. */
+  readonly name?: string;
+  /** The caption the row belongs under: a host above its sessions. Rows of one group follow each other. */
+  readonly group?: { readonly id: string; readonly label: string };
+  /** A session's state and what happened in it since the person looked. */
+  readonly state?: "open" | "detached" | "exited";
+  readonly mark?: "output" | "ok" | "fail";
+  /** What the row's menu offers besides opening, adding to a workspace and copying its link. */
+  readonly actions?: () => readonly RowAction[];
 }
+
+/** The line mark of a section. Console shows the prompt itself, without a frame round it. */
+export const sectionIcon = (section: string): string => section === "console" ? ICON.terminal : viewIcon(section);
+
+/** Where a page of a section stands among its sections: Settings last. */
+const sectionRank = (section: string): number => section === "settings" ? 2 : section === "docs" ? 1 : 0;
 
 /** Callbacks the layout strip uses to place the shell's existing frames. */
 export interface ShellStripHost {
@@ -41,6 +59,18 @@ export interface ShellOptions {
   restored?: Promise<unknown>;
   windowEdges?(): "lines" | "cards";
   refreshInbox?(): void;
+  /** What the menus offer for named workspaces. Absent while this account cannot save one. */
+  workspaces?: WorkspaceMenus;
+}
+
+/** The workspace actions of the row menus and the window menus. */
+export interface WorkspaceMenus {
+  /** Puts one target into a workspace. */
+  add(target: WindowTarget): RowAction[];
+  /** Keeps the windows on screen as a new workspace. */
+  save(): RowAction[];
+  /** What a workspace's own row offers. */
+  menu(id: string): RowAction[];
 }
 
 /** The public entry points used by the palette and the phone dock. */
@@ -80,6 +110,29 @@ const sameTarget = (a: WindowTarget, b: WindowTarget): boolean => a.section === 
 /** Gives a section's stable route name its sidebar label. */
 export const sectionLabel = (section: string): string => section.replace(/(^|-)([a-z])/g, (_, boundary: string, letter: string) => `${boundary ? " " : ""}${letter.toUpperCase()}`);
 
+/** The words of a place without windows, and the way to open its first one. */
+function createEmptyPage(open: () => void): { root: HTMLElement; update(shown: boolean, workspace: boolean): void } {
+  const root = document.createElement("div");
+  root.className = "sh-nothing";
+  root.hidden = true;
+  const mark = document.createElement("span");
+  mark.className = "sh-nothing-mark";
+  mark.innerHTML = lineIcon(ICONS.views);
+  const words = document.createElement("p");
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "ui-button";
+  button.dataset.button = "primary";
+  button.textContent = "Open the default windows";
+  button.addEventListener("click", open);
+  root.append(mark, words, button);
+  return { root, update(shown, workspace) {
+    root.hidden = !shown;
+    words.textContent = workspace ? "This workspace is empty. Use a window's menu to add to it." : "No windows here.";
+    button.hidden = workspace;
+  } };
+}
+
 /** Mounts a single account-owned shell and releases its resources on sign-out or remount. */
 export function mountShell(options: ShellOptions): Shell {
   const { core, registry, layout } = options;
@@ -91,13 +144,14 @@ export function mountShell(options: ShellOptions): Shell {
   area.className = "sh-main";
   area.dataset.style = "lines";
   const narrow = matchMedia("(max-width: 639px)");
-  const short = matchMedia("(max-height: 559px)");
   let sidebarOpen = !narrow.matches;
   let capture: string | undefined;
   let launched = false;
   let overlayActive = false;
   let applyingRoute = false;
   let lastAddress = location.hash;
+  /** The row the arrow keys are on, while its place is only previewed. */
+  let previewed: string | undefined;
   const historyId = crypto.randomUUID();
 
   /** Returns the depth of this mount's page history, excluding the page that opened the app. */
@@ -106,6 +160,8 @@ export function mountShell(options: ShellOptions): Shell {
   const slots = new Map<string, Slot>();
   const listeners = new Set<() => void>();
   const destinations = new Map<string, ShellAddress>();
+  /** The product's own data for each sidebar row, by the same id. */
+  const navigationRows = new Map<string, NavigationTarget>();
 
   /** Writes on explicit change. History traversal updates the view without appending an entry. */
   const writeAddress = (replace = false): void => {
@@ -113,7 +169,7 @@ export function mountShell(options: ShellOptions): Shell {
     const place = layout.current().current;
     const arrangement = layout.active();
     const focused = arrangement.columns.flatMap((column) => column.windows).find((win) => win.id === arrangement.focus);
-    if (focused?.provisional) return;
+    if (focused?.provisional || layout.previewing()) return;
     const hash = formatAddress(registry, "section" in place && focused?.target.section === place.section
       ? { section: place.section, target: focused.target }
       : "workspace" in place && focused ? { workspace: place.workspace, slot: focused.id } : place);
@@ -141,7 +197,8 @@ export function mountShell(options: ShellOptions): Shell {
   /** Only sections with a live navigation entry appear in the sidebar or dock. */
   const sectionsForNavigation = (): CapsuleTab[] => registry.sections()
     .filter((section) => registry.inSection(section).some((definition) => definition.navigation?.() !== undefined))
-    .map((id) => ({ id, label: sectionLabel(id), icon: viewIcon(id) }));
+    .sort((a, b) => sectionRank(a) - sectionRank(b))
+    .map((id) => ({ id, label: sectionLabel(id), icon: sectionIcon(id) }));
 
   /** Opens what a window's split shows, next to that window. */
   const openNear = (id: string, where: WindowPlacement): void => {
@@ -151,44 +208,129 @@ export function mountShell(options: ShellOptions): Shell {
     open(registry.get(target)?.splitTarget?.(target.ref) ?? target, where);
   };
 
+  /** Sections the person folded while they are on screen, and those they opened while they are not. */
+  const folded = new Set<string>();
+  const expanded = new Set<string>();
+
+  /** The rows under one section: its pages in order, and the live things the product lists. */
+  const leavesOf = (section: string, supplied: readonly NavigationTarget[]): BranchLeaf[] => {
+    const pages = registry.inSection(section)
+      .filter((definition) => definition.route && (!definition.phoneOnly || narrow.matches))
+      .sort((a, b) => (a.order ?? 50) - (b.order ?? 50))
+      .flatMap((definition): NavigationTarget[] => {
+        const ref = definition.navigation?.();
+        return ref === undefined ? [] : [{ target: { section, kind: definition.kind, ref }, label: definition.title, icon: definition.icon }];
+      });
+    const leaves: BranchLeaf[] = [];
+    let group = "";
+    for (const row of [...pages, ...supplied.filter((item) => item.target.section === section)]) {
+      const hash = formatAddress(registry, { section, target: row.target });
+      // The section's own head is its root page.
+      if (!hash || hash === `#/${section}` || destinations.has(hash)) continue;
+      destinations.set(hash, { section, target: row.target });
+      navigationRows.set(hash, row);
+      if (row.group && row.group.id !== group) leaves.push({ id: `group:${row.group.id}`, label: row.group.label, heading: true, line: ICON.host });
+      group = row.group?.id ?? "";
+      leaves.push({
+        id: hash, label: row.name ?? row.label,
+        line: row.icon && !row.icon.startsWith("<svg") ? row.icon : sectionIcon(section),
+        ...(row.state ? { state: row.state } : {}), ...(row.mark ? { mark: row.mark } : {}),
+      });
+    }
+    return leaves;
+  };
+
   /** Builds the sidebar from available registrations. A hidden page contributes no row. */
   const refreshNavigation = (): void => {
     destinations.clear();
-    const active = layout.current().current;
+    navigationRows.clear();
+    const place = layout.current().current;
     const focus = layout.active().focus;
     const target = focus ? slots.get(focus)?.item.target : undefined;
-    const sections: BranchSection[] = [];
+    const current = "section" in place ? place.section : "workspaces";
     const named = Object.entries(layout.current().workspaces);
-    if (named.length) sections.push({
-      id: "workspaces", label: "Workspaces", line: ICONS.views, open: true,
-      leaves: named.map(([workspace, value]) => {
-        const id = `workspace:${workspace}`;
-        destinations.set(id, { workspace });
-        return { id, label: value.name };
-      }),
-    });
+    for (const [workspace] of named) destinations.set(`workspace:${workspace}`, { workspace });
+    const workspaces: BranchSection | undefined = named.length && (!narrow.matches || current === "workspaces") ? {
+      id: "workspaces", label: "Workspaces", line: ICONS.views, open: !folded.has("workspaces"), meta: String(named.length),
+      leaves: named.map(([workspace, value]) => ({ id: `workspace:${workspace}`, label: value.name, line: ICONS.views })),
+    } : undefined;
     const supplied = options.navigation?.() ?? [];
-    let activeRow = "workspace" in active ? `workspace:${active.workspace}` : `section:${active.section}`;
-    for (const { id: section } of sectionsForNavigation()) {
-      if (narrow.matches && "section" in active && active.section !== section) continue;
-      const candidates = [...supplied.filter((row) => row.target.section === section)];
-      for (const definition of registry.inSection(section)) {
-        const ref = definition.navigation?.();
-        if (ref !== undefined) candidates.push({ target: { section, kind: definition.kind, ref }, label: definition.title, icon: definition.icon });
+    let active = "workspace" in place ? `workspace:${place.workspace}` : place.section;
+    const sections: BranchSection[] = [];
+    for (const { id, label, icon } of sectionsForNavigation()) {
+      destinations.set(id, { section: id });
+      if (narrow.matches && current !== id) continue;
+      const leaves = leavesOf(id, supplied);
+      const listed = supplied.filter((row) => row.target.section === id && row.group).length;
+      sections.push({
+        id, label, line: icon ?? sectionIcon(id), leaves, goes: true,
+        open: narrow.matches || (current === id ? !folded.has(id) : expanded.has(id)),
+        ...(listed ? { meta: String(listed) } : {}),
+      });
+      if ("section" in place && place.section === id && target) {
+        const hash = formatAddress(registry, { section: id, target });
+        if (hash && navigationRows.has(hash)) active = hash;
+        else active = [...navigationRows].find(([, row]) => sameTarget(row.target, target))?.[0] ?? active;
       }
-      const key = `section:${section}`;
-      destinations.set(key, { section });
-      const leaves = [{ id: key, label: sectionLabel(section), line: viewIcon(section) }];
-      for (const candidate of candidates) {
-        const hash = formatAddress(registry, { section, target: candidate.target });
-        if (!hash || hash === `#/${section}` || destinations.has(hash)) continue;
-        destinations.set(hash, { section, target: candidate.target });
-        leaves.push({ id: hash, label: candidate.label, line: candidate.icon && !candidate.icon.startsWith("<svg") ? candidate.icon : viewIcon(section) });
-        if ("section" in active && active.section === section && target && sameTarget(target, candidate.target)) activeRow = hash;
-      }
-      sections.push({ id: section, label: sectionLabel(section), line: viewIcon(section), open: "section" in active && active.section === section, leaves });
     }
-    sidebar.render({ sections, active: activeRow });
+    sidebar.render({ workspaces, sections, active, current, title: current === "workspaces" ? "Workspaces" : sectionLabel(current) });
+    syncSidebar(false);
+  };
+
+  /** Lists or hides a section's rows. A section off screen remembers that the person opened it. */
+  const fold = (id: string, open: boolean): void => {
+    const place = layout.current().current;
+    if (id === "workspaces" || ("section" in place && place.section === id)) { if (open) folded.delete(id); else folded.add(id); }
+    else if (open) expanded.add(id);
+    else expanded.delete(id);
+    refreshNavigation();
+  };
+
+  /** What a row's menu offers. A section's head offers nothing that a row below does not. */
+  const rowActions = (id: string): RowAction[] => {
+    const address = destinations.get(id);
+    if (!address) return [];
+    if ("workspace" in address) return options.workspaces?.menu(address.workspace) ?? [];
+    const { target } = address;
+    if (!target) return [];
+    const url = link(target);
+    return [
+      { id: "new-window", label: "Open beside", icon: ICONS.newRight, swipe: "right", swipeKeeps: true, swipeLabel: "Beside", run: () => {
+        layout.commit({ type: "open", place: { section: target.section } });
+        open(target, "beside");
+        if (narrow.matches) { sidebarOpen = false; syncSidebar(); }
+      } },
+      ...(options.workspaces?.add(target) ?? []),
+      ...(url ? [{ id: "link", label: "Copy link", icon: ICONS.link, run: () => copyLink(url) }] : []),
+      ...(navigationRows.get(id)?.actions?.() ?? []),
+    ];
+  };
+
+  /** Puts a window's address on the clipboard and says so. */
+  const copyLink = (url: string): void => {
+    void writeClipboard(url).then((ok) => { core.toast.show({ message: ok ? "Link copied." : "Couldn't copy the link." }); });
+  };
+
+  /** Shows a row's place without saving it, for the arrow keys. */
+  const previewRow = (id: string): void => {
+    const address = destinations.get(id);
+    if (!address) return;
+    const place: ShellPlace = "workspace" in address ? { workspace: address.workspace } : { section: address.section };
+    const initial = "section" in address ? address.target ?? landing(address.section) : undefined;
+    const shown = layout.preview(place, "section" in address && (address.target || !hasWindows(place)) ? initial : undefined);
+    if (shown) strip.reveal(shown);
+  };
+
+  /** True when a place already has an arrangement, which its row shows as it was left. */
+  const hasWindows = (place: ShellPlace): boolean => "section" in place
+    ? Boolean(layout.saved().sections[place.section]?.columns.length) : true;
+
+  /** The page a section's own name opens: its landing page on a wide screen, else its root page. */
+  const landing = (section: string): WindowTarget | undefined => {
+    const chosen = narrow.matches ? undefined : registry.inSection(section).find((definition) => definition.landing && definition.navigation?.() !== undefined);
+    if (chosen) return { section, kind: chosen.kind, ref: "" };
+    const address = parseAddress(registry, `#/${encodeURIComponent(section)}`);
+    return address && "target" in address ? address.target : undefined;
   };
 
   /** Navigates to a section or workspace and selects its explicitly linked view. */
@@ -197,8 +339,7 @@ export function mountShell(options: ShellOptions): Shell {
     if ("section" in address && registry.inSection(address.section).length === 0) return false;
     layout.commit({ type: "open", place: "section" in address ? { section: address.section } : { workspace: address.workspace } });
     if ("section" in address) {
-      const initial = address.target ?? parseAddress(registry, formatAddress(registry, address) ?? "");
-      const target = initial && "target" in initial ? initial.target : address.target;
+      const target = address.target ?? landing(address.section);
       if (target && (address.target || !layout.active().columns.length)) open(target, "current");
     } else if (address.slot) {
       focus(address.slot);
@@ -210,11 +351,6 @@ export function mountShell(options: ShellOptions): Shell {
   const open = (target: WindowTarget, where: WindowPlacement = "current"): void => {
     const definition = registry.get(target);
     if (!definition) return;
-    if (where === "separate") {
-      const url = link(target);
-      if (url) window.open(url, "_blank", "popup,noopener");
-      return;
-    }
     const place = layout.current().current;
     if (where === "current" && "section" in place && target.section !== place.section) {
       layout.commit({ type: "open", place: { section: target.section } });
@@ -271,10 +407,10 @@ export function mountShell(options: ShellOptions): Shell {
       const current = slots.get(id)?.item.target;
       const url = current ? link(current) : undefined;
       return [
-        { id: "maximise", label: layout.active().maximised === id ? "Restore" : "Maximise", icon: ICONS.expand, run: () => maximise(id) },
-        ...(url ? [{ id: "copy-link", label: "Copy link", icon: ICONS.expandPage, run: () => {
-          void writeClipboard(url).then((ok) => { core.toast.show({ message: ok ? "Link copied." : "Couldn't copy the link." }); });
-        } }] : []),
+        ...(current ? options.workspaces?.add(current) ?? [] : []),
+        ...(options.workspaces?.save() ?? []),
+        ...(url ? [{ id: "copy-link", label: "Copy link", icon: ICONS.link, run: () => copyLink(url) }] : []),
+        { id: "maximise", label: layout.active().maximised === id ? "Restore" : "Maximise", icon: layout.active().maximised === id ? ICONS.restore : ICONS.expand, run: () => maximise(id) },
         { id: "close", label: "Close window", icon: ICONS.close, run: () => close(id) },
       ];
     },
@@ -329,20 +465,26 @@ export function mountShell(options: ShellOptions): Shell {
     focused?.frame.present(!document.hidden && !overlayActive, !document.hidden && (!covering || covering === arrangement.focus));
     for (const [id, slot] of slots) slot.frame.setMaximised(covering === id);
     area.toggleAttribute("data-covering", Boolean(covering));
+    empty.update(windows.length === 0, "workspace" in current);
     strip.update();
     refreshNavigation();
     for (const listener of listeners) listener();
   };
 
   /** Makes hidden sidebar controls inert and leaves the current frame intact. */
-  const syncSidebar = (): void => {
-    root.toggleAttribute("data-phone", narrow.matches);
-    root.toggleAttribute("data-sidebar-closed", !sidebarOpen);
-    sidebar.root.toggleAttribute("data-one-scroll", narrow.matches || short.matches);
-    sidebar.root.inert = !sidebarOpen;
+  const syncSidebar = (notify = true): void => {
+    const phone = narrow.matches;
+    const covered = !phone && Boolean(layout.active().maximised);
+    root.toggleAttribute("data-phone", phone);
+    root.toggleAttribute("data-phone-sidebar", phone && sidebarOpen);
+    root.toggleAttribute("data-sidebar-closed", !phone && !sidebarOpen);
+    root.toggleAttribute("data-covered", covered);
+    sidebar.root.inert = !sidebarOpen || covered;
+    // What a phone's open sidebar slid aside takes no keys.
+    area.inert = phone && sidebarOpen;
     sidebar.toggle.setAttribute("aria-expanded", String(sidebarOpen));
-    if (narrow.matches && sidebarOpen) setCapture();
-    for (const listener of listeners) listener();
+    if (phone && sidebarOpen) setCapture();
+    if (notify) for (const listener of listeners) listener();
   };
 
   /** Opening the sidebar can ask for fresh data without a background timer. */
@@ -350,15 +492,38 @@ export function mountShell(options: ShellOptions): Shell {
     sidebarOpen = !sidebarOpen;
     syncSidebar();
     if (sidebarOpen) options.refreshInbox?.();
+    if (sidebarOpen && triggeredByKeyboard()) sidebar.focus();
   };
 
   const sidebar = createShellSidebar({
     shell: root, core, ...(options.person ? { person: options.person } : {}),
-    select(id) {
+    phone: () => narrow.matches,
+    select(id, source: RowSource) {
       const address = destinations.get(id);
-      if (address) goAddress(address);
+      if (!address) return;
+      // What is already previewed keeps its window; anything else starts from where the preview began.
+      layout.endPreview(layout.previewing() && previewed === id);
+      previewed = undefined;
+      goAddress(address);
       if (narrow.matches) { sidebarOpen = false; syncSidebar(); }
       writeAddress();
+      // A section's head keeps the keys in the tree, so the arrows can go on from there.
+      const id2 = layout.active().focus;
+      if ("section" in address && !address.target && !narrow.matches) { if (source === "keyboard") sidebar.focus(); }
+      else if (id2) slots.get(id2)?.frame.focus();
+    },
+    preview(id) { previewed = id; previewRow(id); },
+    cancelPreview() {
+      const was = layout.previewing();
+      previewed = undefined;
+      layout.endPreview(false);
+      return was;
+    },
+    leave() { const id = layout.active().focus; if (id) slots.get(id)?.frame.focus(); },
+    fold, actions: rowActions,
+    dragOut(id, label, event) {
+      const address = destinations.get(id);
+      if (address && "section" in address && address.target) strip.dragTarget(event, address.target, label);
     },
     openSettings: () => { goAddress({ section: "settings" }); writeAddress(); },
     toggle: toggleSidebar,
@@ -367,7 +532,11 @@ export function mountShell(options: ShellOptions): Shell {
     window: (item) => slots.get(item.id)?.frame.root,
     compact: () => narrow.matches,
   });
-  area.append(strip.root);
+  const empty = createEmptyPage(() => {
+    const place = layout.current().current;
+    if ("section" in place) { goAddress(place); writeAddress(); }
+  });
+  area.append(strip.root, empty.root);
   root.append(sidebar.root, area, sidebar.toggle);
   core.stage.dataset.shell = "";
   document.documentElement.dataset.shellType = "";
@@ -390,10 +559,23 @@ export function mountShell(options: ShellOptions): Shell {
   window.addEventListener("hashchange", fromHistory, { signal });
   document.addEventListener("visibilitychange", render, { signal });
   narrow.addEventListener("change", () => { sidebarOpen = !narrow.matches; syncSidebar(); render(); }, { signal });
-  short.addEventListener("change", syncSidebar, { signal });
   core.stage.addEventListener("focusin", (event) => {
     if (capture && event.target instanceof Node && !slots.get(capture)?.frame.root.contains(event.target)) setCapture();
   }, { signal });
+
+  // With the keyboard up the floating bars step aside and the field in use scrolls into the part that is left.
+  const watchKeyboard = (): void => {
+    const up = narrow.matches && keyboardUp();
+    const was = root.hasAttribute("data-keyboard");
+    root.toggleAttribute("data-keyboard", up);
+    const field = document.activeElement;
+    if (up && !was && field instanceof HTMLElement && root.contains(field) && !field.closest(".terminal-host")) requestAnimationFrame(() => field.scrollIntoView({ block: "center", behavior: "instant" }));
+  };
+  window.visualViewport?.addEventListener("resize", watchKeyboard, { signal });
+  window.addEventListener("resize", watchKeyboard, { signal });
+  watchKeyboard();
+  const palette = core.stage.querySelector<HTMLElement>("#palette");
+  const stopPalette = palette ? followPaletteViewport(core.stage, palette, () => narrow.matches, () => root.querySelector<HTMLElement>(".sh-dock")?.offsetHeight ?? 0) : undefined;
 
   const offKeys = [
     bindCombo({ code: "KeyL", key: "l", mod: true, shift: true }, (event) => {
@@ -484,6 +666,7 @@ export function mountShell(options: ShellOptions): Shell {
       setCapture();
       offLayout();
       for (const off of offKeys) off();
+      stopPalette?.();
       strip.dispose();
       sidebar.dispose();
       for (const { frame, offTitle } of slots.values()) { offTitle(); frame.dispose(); }

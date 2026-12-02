@@ -49,6 +49,8 @@ export interface BranchSection {
   open?: boolean;
   disabled?: boolean;
   leaves: BranchLeaf[];
+  /** The head opens a place of its own, so it can be pressed with no leaf under it. */
+  goes?: boolean;
 }
 
 export interface BranchedOptions {
@@ -111,7 +113,7 @@ function makeSection(section: BranchSection): HTMLElement {
 
   const head = el("button", "bm-head");
   head.type = "button";
-  head.disabled = section.disabled || section.leaves.length === 0;
+  head.disabled = section.disabled || (section.leaves.length === 0 && !section.goes);
   head.setAttribute("aria-label", `${section.label}${section.meta ? `, ${section.meta}` : ""}`);
   if (section.live) {
     const dot = el("span", "dot live");

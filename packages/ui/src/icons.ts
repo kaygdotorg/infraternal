@@ -26,6 +26,14 @@ export const ICONS = {
   newRight: '<rect x="3.5" y="4.5" width="8" height="15" rx="2.5"/><path d="M17 9.5v5M14.5 12h5"/>',
   newBelow: '<rect x="4.5" y="3.5" width="15" height="8" rx="2.5"/><path d="M12 16.5v5M9.5 19h5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  /** A window of its own, beside the one it came from. */
+  window: '<rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M12 9v6M9 12h6"/>',
+  /** A copied address. */
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l2.8-2.8a4 4 0 0 0-5.7-5.7L11.5 6.8"/><path d="M14 10a4 4 0 0 0-5.7 0l-2.8 2.8a4 4 0 0 0 5.7 5.7l1.3-1.3"/>',
+  /** Who may reach what: the access rules. */
+  shield: '<path d="M12 3.5 5 6.2v5.1c0 4.4 2.9 7.8 7 9.2 4.1-1.4 7-4.8 7-9.2V6.2z"/><path d="m9 12 2.2 2.2L15.2 10"/>',
+  /** Settings for people who work on the app. */
+  code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14"/>',
   // A caution triangle: a failure or a lost connection (the shared toast shows it for its error tone).
   warning: '<path d="M10.3 4.6 2.9 17.5A2 2 0 0 0 4.6 20.5h14.8a2 2 0 0 0 1.7-3L13.7 4.6a2 2 0 0 0-3.4 0z"/><path d="M12 9.5v4M12 17h.01"/>',
   sidebar: '<rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M9.5 4.5v15"/>',

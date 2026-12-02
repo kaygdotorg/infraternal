@@ -30,19 +30,19 @@ export function registerAccess(registry: WindowRegistry, mesh: MeshSource, actio
   for (const route of RULE_ROUTES) {
     const { section, kind, prefix, title } = route;
     registry.register({
-      section, kind, title, icon: ICONS.lock, route: suffixRoute([prefix]),
+      section, kind, title, icon: ICONS.shield, order: 20, route: suffixRoute([prefix]),
       navigation: () => section === "settings" || mesh.canView() ? "" : undefined,
       mount: (context) => mountRules(context, mesh, route, canEdit),
     });
     registry.register({
-      section, kind: `${kind}-for-node`, title: "Access rules", icon: ICONS.lock, route: suffixRoute([prefix, "for"], "required"),
+      section, kind: `${kind}-for-node`, title: "Access rules", icon: ICONS.shield, route: suffixRoute([prefix, "for"], "required"),
       mount: (context) => mountRules(context, mesh, route, canEdit),
     });
     for (const state of ["rule", "notes", "remove"] as const) {
       const path = suffixRoute(state === "rule" ? [prefix] : [prefix, state], "required");
       registry.register({
         section, kind: `${kind}-${state}`, title: state === "rule" ? "Access rule" : state === "notes" ? "Edit notes" : "Remove rule",
-        icon: ICONS.lock, route: {
+        icon: ICONS.shield, route: {
           format: path.format,
           parse(parts) { const ref = path.parse(parts); return ref && /^g\d+$/.test(ref) ? ref : undefined; },
         },
@@ -139,11 +139,11 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
     const items: ListItem[] = mesh.grants()
       .filter((grant) => !node || endpointMatches(grant.from) || endpointMatches(grant.to))
       .map((grant) => ({
-        id: grant.id, title: grantLabel(grant), icon: ICONS.lock,
+        id: grant.id, title: grantLabel(grant), icon: ICONS.shield,
         detail: `${endName(grant.from)} can reach ${endName(grant.to)}${grant.both ? " in both directions" : ""}`,
       }));
     if (data.starterOpen !== undefined) items.unshift({
-      id: "starter", title: "Starter rule", detail: data.starterOpen ? "Mesh members can reach one another" : "Explicit rules grant access", icon: ICONS.lock,
+      id: "starter", title: "Starter rule", detail: data.starterOpen ? "Mesh members can reach one another" : "Explicit rules grant access", icon: ICONS.shield,
     });
     baseMessage = items.length ? "" : "No access rules yet.";
     if (!filter.value) showStatus(baseMessage);

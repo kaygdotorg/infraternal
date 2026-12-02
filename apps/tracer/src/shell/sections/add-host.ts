@@ -42,7 +42,7 @@ export function registerAddHosts(registry: WindowRegistry, services: AddHostServ
   registry.register({
     ...addHostTarget,
     title: "Add hosts",
-    icon: lineIcon(ICONS.plus),
+    icon: ICONS.plus, order: 90,
     route: suffixRoute(["add-host"]),
     navigation: () => "",
     interactive: true,

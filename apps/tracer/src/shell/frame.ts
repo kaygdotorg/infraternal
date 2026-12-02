@@ -3,6 +3,7 @@
 import type { AnchoredPopover } from "../../../../packages/ui/src/anchored-popover";
 import { attachEdge } from "../../../../packages/ui/src/edge";
 import { ICONS } from "../../../../packages/ui/src/icons";
+import type { RowAction } from "../../../../packages/ui/src/row-menu";
 import { createToolbarCapsule, type CapsuleAction } from "../../../../packages/ui/src/toolbar-capsule";
 import { createWindowCard } from "../../../../packages/ui/src/window-card";
 import type { WindowMenuItem } from "../../../../packages/ui/src/window-menu.on-demand";
@@ -12,7 +13,7 @@ import { createTitlePill } from "./title-pill";
 /** Events the frame hands back to its arrangement. */
 export interface FrameActions {
   activate(): void;
-  actionMenu(): WindowMenuItem[];
+  actionMenu(): RowAction[];
   maximise(): void;
   close(): void;
   split(direction: "right" | "down"): void;
@@ -124,7 +125,7 @@ export function createWindowFrame(
     menuLoading = true;
     void import("../../../../packages/ui/src/window-menu.on-demand").then(({ openWindowMenu }) => {
       if (signal.aborted || card.root.hidden) return;
-      const items = actions.actionMenu();
+      const items: WindowMenuItem[] = actions.actionMenu().map((action) => ({ ...action, run: () => action.run(card.pill) }));
       if (mounted?.setCapture) items.unshift({
         id: "capture",
         label: capture ? "Release keys" : context.target.section === "console" ? "Send all keys to the terminal" : "Send all keys to this window",

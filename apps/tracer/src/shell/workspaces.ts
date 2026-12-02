@@ -1,5 +1,7 @@
 /** Commands for real named workspaces and their encrypted control-link transport. */
 import { ActionRefused, type MuxConnection, type SubscriptionHandle } from "../connection";
+import type { RowAction } from "../../../../packages/ui/src/row-menu";
+import { ICONS } from "../../../../packages/ui/src/icons";
 import { arrangement, type LayoutEdit, type ShellArrangement, type ShellLayout, type ShellTarget, type ShellView } from "./layout";
 
 /** Commands are exposed only when the encrypted store has a usable head. */
@@ -128,6 +130,58 @@ export function createWorkspaceCommands(host: WorkspaceHost): WorkspaceCommands 
         return undefined;
       }
       return create(name, (id) => copyArrangement(layout, id, host.canPersist), false);
+    },
+  };
+}
+
+/** What the menus need besides the commands: where to float, and how to say what happened. */
+export interface WorkspaceMenuHost {
+  readonly commands: WorkspaceCommands;
+  readonly layout: ShellLayout;
+  readonly stage: HTMLElement;
+  canSave(): boolean;
+  say(message: string): void;
+}
+
+/** The workspace rows of the sidebar's and the windows' menus. They are absent while this account cannot save one. */
+export function createWorkspaceMenus(host: WorkspaceMenuHost): { add(target: ShellTarget): RowAction[]; save(): RowAction[]; menu(id: string): RowAction[] } {
+  const { commands, layout, stage } = host;
+
+  /** The picker: the person's workspaces other than the one on screen, and a new one. */
+  function pick(anchor: HTMLElement, target: ShellTarget): void {
+    const view = layout.saved();
+    const here = "workspace" in view.current ? view.current.workspace : "";
+    /** Adds the window, then says where it went. */
+    const add = (id?: string): void => {
+      const before = new Set(Object.keys(layout.saved().workspaces));
+      if (!commands.add(target, id)) return;
+      const made = Object.entries(layout.saved().workspaces).find(([key]) => id ? key === id : !before.has(key));
+      if (made) host.say(`Added to ${made[1].name}.`);
+    };
+    const rows = [
+      ...Object.entries(view.workspaces).filter(([id]) => id !== here).map(([id, { name }]) => ({ id, label: name, icon: ICONS.views, run: () => add(id) })),
+      { id: "new", label: "New workspace", icon: ICONS.plus, run: () => add() },
+    ];
+    // The menu that asked closes first; the picker then opens from the same place.
+    void import("../../../../packages/ui/src/window-menu.on-demand").then(({ openWindowMenu }) => {
+      openWindowMenu(stage, anchor, rows, "pointer", () => undefined, { label: "Add to workspace", align: "start", hug: true });
+    });
+  }
+
+  return {
+    add: (target) => host.canSave() ? [{ id: "add-workspace", label: "Add to workspace…", icon: ICONS.views, run: (anchor) => pick(anchor, target) }] : [],
+    save: () => host.canSave() ? [{ id: "save-workspace", label: "Save as workspace", icon: ICONS.plus, run() {
+      const id = commands.saveCurrent();
+      const name = id && layout.saved().workspaces[id]?.name;
+      if (name) host.say(`Saved as ${name}. It is under Workspaces.`);
+    } }] : [],
+    menu: (id) => {
+      const workspace = layout.saved().workspaces[id];
+      return workspace && host.canSave() ? [{
+        id: "delete", label: "Delete workspace…", swipeLabel: "Delete", swipe: "left", icon: ICONS.close, danger: true,
+        confirm: { title: `Delete ${workspace.name}?`, question: "Delete workspace?", shortQuestion: "Delete?", effect: "Its windows keep running. Only this arrangement goes.", confirmLabel: "Delete" },
+        run: () => { commands.remove(id); },
+      }] : [];
     },
   };
 }

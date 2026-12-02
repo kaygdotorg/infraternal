@@ -15,7 +15,7 @@ export interface WindowTarget {
 }
 
 /** Where to place a target opened from a view or palette. */
-export type WindowPlacement = "current" | "beside" | "below" | "split-right" | "split-down" | "separate";
+export type WindowPlacement = "current" | "beside" | "below" | "split-right" | "split-down";
 
 /** Maps a reference to the unescaped route suffix in its section. */
 export interface WindowRoute {
@@ -64,6 +64,12 @@ export interface WindowDefinition {
   readonly title: string;
   readonly icon: string;
   readonly route?: WindowRoute;
+  /** Places this page among the others of its section in the sidebar: lower first, 50 when left out. */
+  readonly order?: number;
+  /** The page a wide screen opens for the section's own name. Without one, the section's root page opens. */
+  readonly landing?: boolean;
+  /** A page that only a phone offers (its tab bar's own choices). */
+  readonly phoneOnly?: boolean;
   readonly persist?: boolean;
   /** A terminal or remote desktop fills the body and owns its own scroll surface. */
   readonly interactive?: boolean;

@@ -32,14 +32,14 @@ function targetOf(machine: HostEntry, entry: Entry): WindowTarget {
 /** Registers the capability-gated desktop inventory and the app and screen routes. */
 export function registerDesktopWindows(registry: WindowRegistry, sessions: SessionService, adapter: AppWindowsAdapter): void {
   registry.register({
-    section: "app-windows", kind: "inventory", title: "App windows", icon: lineIcon(SECTION_ICON.windows!),
+    section: "app-windows", kind: "inventory", title: "App windows", icon: SECTION_ICON.windows!,
     navigation: () => adapter.available() ? "" : undefined,
     route: suffixRoute([]),
     mount: (context) => mountDesktop(context, sessions, adapter),
   });
   for (const kind of ["app", "screen"]) {
     registry.register({
-      section: "app-windows", kind, title: kind === "app" ? "App window" : "Screen", icon: lineIcon(SECTION_ICON.windows!),
+      section: "app-windows", kind, title: kind === "app" ? "App window" : "Screen", icon: SECTION_ICON.windows!,
       interactive: true,
       persist: false,
       route: {
@@ -90,10 +90,6 @@ function mountInventory(context: ViewContext, machines: Machines, sessions: Sess
     onOpen: open,
     activateOnClick: true,
     onExit: (direction) => { if (direction === "right") open(list.selected); },
-    actions: (id) => {
-      const target = targets.get(id);
-      return target ? [{ id: "separate", label: "Open in separate window", icon: ICONS.expandPage, run: () => context.open(target, "separate") }] : [];
-    },
     wheelSwipe: false,
   });
   context.body.append(heading, refresh, notice, list.root);

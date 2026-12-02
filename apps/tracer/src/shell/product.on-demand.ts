@@ -15,7 +15,7 @@ import { registerDocs } from "./sections/docs";
 import { registerConnection, type ConnectionSource } from "./sections/connection";
 import type { ConsoleServices } from "./sections/console";
 import type { QuickTerminalController } from "./sections/quick-terminal";
-import { bindWorkspaceTransport, type EncryptedWorkspaceBinding } from "./workspaces";
+import { bindWorkspaceTransport, createWorkspaceCommands, createWorkspaceMenus, type EncryptedWorkspaceBinding } from "./workspaces";
 
 /** Account-owned product dependencies. Both surfaces use one socket and session inventory. */
 export interface ProductShellServices {
@@ -85,9 +85,11 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const tabListeners = new Set<() => void>();
   let windowEdges: "lines" | "cards" = readLocal("tracer.shell.edges") === "cards" ? "cards" : "lines";
   let settleWorkspace: (() => void) | undefined;
+  let canSave = false;
   const restored = services.workspace ? new Promise<void>((resolve) => { settleWorkspace = resolve; }) : undefined;
   const stopWorkspace = services.workspace ? bindWorkspaceTransport(layout, connection, services.workspace, (status, message) => {
     if (status !== "loading") settleWorkspace?.();
+    canSave = status === "ready";
     if (message) core.toast.show({ message, tone: "error" });
   }) : undefined;
   registerConsole(registry, services.console);
@@ -112,11 +114,20 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   });
   registerConnection(registry, services.connectionSource);
 
+  const commands = createWorkspaceCommands({
+    layout, canSave: () => canSave,
+    canPersist: (target) => { const definition = registry.get(target); return Boolean(definition?.route) && definition?.persist !== false; },
+    refuse: (message) => { core.toast.show({ message, tone: "error" }); },
+  });
   const mounted = mountShell({
     core, registry, layout, ...(services.person ? { person: services.person } : {}),
     ...(restored ? { restored } : {}),
     windowEdges: () => windowEdges,
     refreshInbox: services.refreshInbox,
+    workspaces: createWorkspaceMenus({
+      commands, layout, stage: core.stage, canSave: () => canSave,
+      say: (message) => { core.toast.show({ message, tone: "ok" }); },
+    }),
     navigation: () => consoleNavigation(services.console),
     createStrip: (host) => mountShellStrip({
       ...host, layout,
@@ -137,10 +148,17 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     search: () => core.showPalette(),
     sections: () => mounted.sections().filter((section) => section.id === "settings" || tabs.includes(section.id)),
     get quickTerminal() { return quick?.available() ? () => quick?.toggle("pointer") : undefined; },
-    resized: (px) => mounted.root.style.setProperty("--sh-dock-height", `${px}px`),
+    resized(px) {
+      mounted.root.style.setProperty("--sh-dock-height", `${px}px`);
+      // What stands over the content changed, so the windows' edges place themselves again.
+      core.stage.dispatchEvent(new Event("sh:edges"));
+    },
   });
   mounted.root.append(phone.root);
-  const drawPhone = (): void => phone.update();
+  const drawPhone = (): void => {
+    phone.update();
+    phone.root.inert = mounted.phone() && mounted.sidebarOpen();
+  };
   tabListeners.add(drawPhone);
   const stopPhone = mounted.onChange(drawPhone);
   /** The phone and palette read the latest navigation model only after a data event. */

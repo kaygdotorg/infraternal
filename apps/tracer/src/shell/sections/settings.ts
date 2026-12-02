@@ -8,6 +8,7 @@ import { heading as settingsHeading } from "../../../../../packages/ui/src/setti
 import { onRoutesSource } from "../../canvas/mesh/networks";
 import { SETTINGS_MAP } from "../../canvas/settings-rows/catalog";
 import { ICON_OF, spots, type Spot } from "../../canvas/settings-rows/model";
+import { ICON, SECTION_ICON } from "../../canvas/views/icons";
 import type { RowsSource } from "../../canvas/settings-rows/source";
 import { onUpdatesSource } from "../../canvas/updates/source";
 import type { SettingsPanelContext } from "../../canvas/views/settings-body.on-demand";
@@ -56,6 +57,13 @@ function pathFor({ comp, group }: Spot): readonly string[] {
   if (comp.id === "about" && group.id === "version") return ["about"];
   return [comp.id, group.id];
 }
+
+/** A page's own mark where its component's mark would repeat its neighbour's. */
+const iconFor = ({ comp, group }: Spot): string =>
+  group.id === "layout" ? ICON.views : group.id === "typing" ? SECTION_ICON.shortcuts! : group.id === "hosts" ? ICON.host : ICON_OF[comp.icon];
+
+/** Appearance first, then the pages in their catalog order, and what the app is at the end. */
+const orderFor = ({ comp }: Spot): number => comp.id === "appearance" ? 10 : comp.id === "about" ? 90 : 60;
 
 /** Opens a setting row at the end of its page address. */
 function targetFor(spot: Spot, row = ""): WindowTarget {
@@ -181,12 +189,12 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
           if (!supported(spot)) return [];
           const id = kindFor(spot);
           definitions.set(id, targetFor(spot));
-          return [{ id, title: titleFor(spot), icon: ICON_OF[comp.icon] }];
+          return [{ id, title: titleFor(spot), icon: iconFor(spot) }];
         });
         return items.length ? [{ id: comp.id, heading: comp.title, items }] : [];
       });
       definitions.set("developer", developer);
-      groups.push({ id: "developer", items: [{ id: "developer", title: "Developer", icon: ICONS.gear }] });
+      groups.push({ id: "developer", items: [{ id: "developer", title: "Developer", icon: ICONS.code }] });
       if (deps.phoneBar) {
         definitions.set("tab-bar", tabBarTarget);
         groups.push({ id: "tab-bar", items: [{ id: "tab-bar", title: "Tab bar", icon: ICONS.gear }] });
@@ -207,12 +215,12 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
 
   registry.register({
     section: "settings", kind: "overview", title: "Settings", icon: ICONS.gear,
-    route: suffixRoute([]), navigation: () => "", mount: overview,
+    route: suffixRoute([]), navigation: () => "", order: 0, mount: overview,
   });
   if (deps.phoneBar) {
     const bar = deps.phoneBar;
     registry.register({
-      section: tabBarTarget.section, kind: tabBarTarget.kind, title: "Tab bar", icon: ICONS.gear,
+      section: tabBarTarget.section, kind: tabBarTarget.kind, title: "Tab bar", icon: ICONS.gear, order: 95, phoneOnly: true,
       route: suffixRoute(["tab-bar"]), navigation: () => "",
       mount(context) {
         return { dispose: mountPhoneTabs(context.body, bar) };
@@ -220,7 +228,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
     });
   }
   registry.register({
-    section: "settings", kind: "developer", title: "Developer", icon: ICONS.gear,
+    section: "settings", kind: "developer", title: "Developer", icon: ICONS.code, order: 80,
     route: suffixRoute(["developer"]), navigation: () => "",
     mount(context) {
       const group = createInsetGroup("Meters");
@@ -274,7 +282,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
     /** Checks the current capability before allowing a route or its setting row. */
     const isAvailable = (): boolean => available().some((item) => kindFor(item) === kind);
     registry.register({
-      section: "settings", kind, title, icon: ICON_OF[comp.icon],
+      section: "settings", kind, title, icon: iconFor(spot), order: orderFor(spot), landing: group.themes === true,
       navigation: () => isAvailable() ? "" : undefined,
       route: {
         format: route.format,
@@ -333,7 +341,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
     const rows = deps.rows.outline?.entries() ?? [];
     return [
       ...live.flatMap((spot) => {
-        const icon = ICON_OF[spot.comp.icon];
+        const icon = iconFor(spot);
         const page = entry(titleFor(spot), icon, targetFor(spot), spot.comp.title);
         if (!spot.group.themes) return [page];
         return [page, ...Array.from(THEME_GROUPS, ([id, label]) => entry(label, icon, targetFor(spot, id), "Appearance"))];
@@ -344,7 +352,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         const spot = live.find((item) => item.comp.id === page && item.group.id === group);
         return spot ? [entry(row.label, row.icon, targetFor(spot, id), row.hint)] : [];
       }),
-      entry("Developer", ICONS.gear, { section: "settings", kind: "developer", ref: "" }, "Frame rate meter"),
+      entry("Developer", ICONS.code, { section: "settings", kind: "developer", ref: "" }, "Frame rate meter"),
       ...(deps.phoneBar ? [entry("Tab bar", ICONS.gear, tabBarTarget, "Phone navigation")] : []),
     ];
   });
