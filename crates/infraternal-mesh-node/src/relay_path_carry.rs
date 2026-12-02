@@ -330,6 +330,7 @@ fn report(index: usize, after: Duration, asked: usize) {
 /// Send a fresh handshake to the pairs whose packets go over `live` and whose sessions
 /// this end starts, at most [`PAIRS`] of them, starting after `cursor`; return how many
 /// and the updated cursor.
+#[cfg(test)]
 pub(super) fn start(
     shared: &Shared,
     live: &Arc<Live>,

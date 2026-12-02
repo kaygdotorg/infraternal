@@ -1569,7 +1569,6 @@ mod stale_relay_path_review_tests {
                 }],
                 authority.issue(Purpose::Host(HostId([8; 16]))),
                 events_tx,
-                tokio::sync::watch::channel(true).1,
             )
             .unwrap(),
         );
