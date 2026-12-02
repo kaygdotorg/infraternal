@@ -489,6 +489,8 @@ pub const MAX_ADVERTISED_NETWORKS: usize = 64;
 ///
 /// Linear in the page: the cursor seeks the ordered peer map and each row's encoded size is added up once, rather
 /// than re-encoding the whole page after every row (#236, review: 54 pages at 1000 peers were ~30 ms per listing).
+/// `active_relay` gives the selected relay name and carrier for a full row. Presence reports do
+/// not need the path and keep their compact shape.
 ///
 /// # Errors
 /// Reports a row that could not be encoded for sizing.
@@ -497,6 +499,7 @@ pub fn peer_page(
     counters: &CounterMap,
     cursor: Option<&Cursor>,
     presence: bool,
+    active_relay: impl Fn(crate::policy::model::NodeId) -> Option<(String, &'static str)>,
 ) -> Result<serde_json::Value, PluginError> {
     use std::ops::Bound::{Excluded, Unbounded};
     let mut peers = Vec::new();
@@ -527,7 +530,19 @@ pub fn peer_page(
                     ]),
                 }
             } else {
-                json!({"node":id,"peer":peer.peer,"inbound":policy_summary(&peer.inbound),"outbound":policy_summary(&peer.outbound),"counters":stats,"path":if stats.handshake_secs > 0 {"Direct"} else {"Unproven"}})
+                let relay = active_relay(*id);
+                let path = if relay.is_some() {
+                    "Relayed"
+                } else if stats.handshake_secs > 0 {
+                    "Direct"
+                } else {
+                    "Unproven"
+                };
+                let mut row = json!({"node":id,"peer":peer.peer,"inbound":policy_summary(&peer.inbound),"outbound":policy_summary(&peer.outbound),"counters":stats,"path":path});
+                if let Some((name, transport)) = relay {
+                    row["relay"] = json!({"name":name,"transport":transport});
+                }
+                row
             };
             // Fit resource-bound pages by encoded bytes, not an arbitrary peer-count cap [214].
             size += serde_json::to_vec(&value)
