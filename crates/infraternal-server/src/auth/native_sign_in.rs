@@ -130,6 +130,11 @@ impl Auth {
     /// When `host_id` is supplied, the session is bound to that active enrolled host or
     /// device owned by the same person so removing the device also ends this Console
     /// sign-in in one transaction (D427).
+    ///
+    /// Current contract limit (J1722 P2-1, awaiting owner decision on #580): `host_id`
+    /// is verified for active same-account ownership only and is not yet proved by a
+    /// cryptographic signature from the device's enrollment key. A client with no
+    /// enrollment may omit `host_id`.
     pub(super) async fn native_redeem(
         &self,
         request: Redeem,

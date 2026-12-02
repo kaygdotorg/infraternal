@@ -1842,3 +1842,173 @@ async fn removing_enrolled_mac_ends_linked_console_sign_ins_immediately() {
     // A host with a pending removal cannot mint a new linked Console sign-in.
     assert!(redeem_native_console(&mut f, Some(mac)).await.is_err());
 }
+
+/// P1-1: host self-uninstall (`commit_revocation_intent` via `EnrollmentStore`) ends linked
+/// Console sign-ins in the same transaction, audits them, and publishes revocations.
+#[tokio::test]
+async fn self_uninstall_ends_linked_console_sign_in() {
+    let mut f = fixture().await;
+    let host = owned_host(&f).await;
+    let console = redeem_native_console(&mut f, Some(host)).await.unwrap();
+    let unlinked = redeem_native_console(&mut f, None).await.unwrap();
+
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store.set_auth(f.auth.clone());
+    let mut revocations = f.auth.revocation_events(&f.user);
+
+    // Rollback atomicity (P3-4): a rolled-back transaction leaves the Console session alive.
+    {
+        let mut rolled = f.auth.pool.begin().await.unwrap();
+        let rows = Auth::revoke_host_console_sessions_tx(&mut rolled, host, NOW)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        rolled.rollback().await.unwrap();
+    }
+    assert!(f.auth.session(&console, NOW).await.is_ok());
+
+    // Self-uninstall commits via the common `commit_revocation_intent` sink.
+    let tx = f.auth.pool.begin().await.unwrap();
+    let pending = store.commit_revocation_intent(tx, host, NOW).await.unwrap();
+    assert!(pending);
+
+    assert!(f.auth.session(&console, NOW).await.is_err());
+    // Unlinked (NULL host_id) Console sign-in and browser session survive unrelated host removal.
+    assert!(f.auth.session(&unlinked, NOW).await.is_ok());
+    assert!(f.auth.session(&f.session, NOW).await.is_ok());
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), Some(hash(&console)));
+}
+
+/// P1-1: abandoned bootstrap retirement (`deny_abandoned_bootstrap`) and startup retirement
+/// (`retire_unfinished_bootstraps`) both end linked Console sign-ins in the same transaction.
+#[tokio::test]
+async fn bootstrap_retirement_ends_linked_console_sign_in() {
+    let mut f = fixture().await;
+    let abandoned = owned_host(&f).await;
+    let unfinished = owned_host(&f).await;
+    for host in [abandoned, unfinished] {
+        sqlx::query(
+            "INSERT INTO remote_bootstrap_retirement_intents(host_id,owner_id,created_at) VALUES(?,?,1)",
+        )
+        .bind(host.as_bytes().as_slice())
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    }
+    let tok_abandoned = redeem_native_console(&mut f, Some(abandoned)).await.unwrap();
+    let tok_unfinished = redeem_native_console(&mut f, Some(unfinished)).await.unwrap();
+
+    let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store.set_auth(f.auth.clone());
+
+    let mut revocations = f.auth.revocation_events(&f.user);
+    store
+        .deny_abandoned_bootstrap(&f.user, abandoned, NOW)
+        .await
+        .unwrap();
+    assert!(f.auth.session(&tok_abandoned, NOW).await.is_err());
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), Some(hash(&tok_abandoned)));
+
+    store.retire_unfinished_bootstraps().await.unwrap();
+    assert!(f.auth.session(&tok_unfinished, NOW).await.is_err());
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), Some(hash(&tok_unfinished)));
+}
+
+/// P3-4: `forget_publish` ends any remaining linked Console sign-in in the same transaction
+/// and publishes its revocation event.
+#[tokio::test]
+async fn forget_unreachable_host_ends_linked_console_sign_in() {
+    let mut f = fixture().await;
+    let host = owned_host(&f).await;
+    let console = redeem_native_console(&mut f, Some(host)).await.unwrap();
+    // Seed a pending unreachable removal directly so forget_publish is the path that ends Console.
+    sqlx::query(
+        "INSERT INTO remote_host_removals(host_id,owner_id,requested_at,uninstall,host_cleanup) \
+         VALUES(?,?,1,1,'unreachable')",
+    )
+    .bind(host.as_bytes().as_slice())
+    .bind(&f.user)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO remote_login_cleanup(host_id,person_id,confirmed) VALUES(?,?,0)")
+        .bind(host.as_bytes().as_slice())
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+
+    let mut revocations = f.auth.revocation_events(&f.user);
+    let service = removal(&f);
+    let start = service.start_forget(&f.session, host, NOW).await.unwrap();
+    let review = str_field(&start, "review");
+    let result = service
+        .finish_forget_host(&f.session, host, review, NOW)
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "forgotten");
+    assert!(f.auth.session(&console, NOW).await.is_err());
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), Some(hash(&console)));
+}
+
+/// P1-1: removing an account ends its linked Console sign-in in the same transaction
+/// and publishes an account-wide revocation wake.
+#[tokio::test]
+async fn removing_account_ends_linked_console_sign_in() {
+    let f = fixture().await;
+    let member = Uuid::new_v4();
+    let member_id = member.to_string();
+    sqlx::query(
+        "INSERT INTO users(id,name,owner,recovery_hash,username,display_name) \
+         VALUES(?,'Member',0,'unused','member','Member')",
+    )
+    .bind(&member_id)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    let host = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved) \
+         VALUES(?,?,'device',NULL,1,1)",
+    )
+    .bind(host.as_bytes().as_slice())
+    .bind(&member_id)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    let console = random();
+    sqlx::query(
+        "INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked,native_console,host_id,login_sequence) \
+         VALUES(?,?,'Native app',?,0,1,1,?,42)",
+    )
+    .bind(hash(&console))
+    .bind(&member_id)
+    .bind(NOW + 300)
+    .bind(host.as_bytes().as_slice())
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    assert!(f.auth.session(&console, NOW).await.is_ok());
+
+    let mut revocations = f.auth.revocation_events(&member_id);
+    let people = crate::auth::people::People::new(
+        f.auth.clone(),
+        crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
+        crate::remote_runtime::RemoteHosts::default(),
+    );
+    let start = people.remove_start(&f.session, member, NOW).await.unwrap();
+    let review = str_field(&start, "review");
+    people
+        .remove_finish(&f.session, member, review, NOW)
+        .await
+        .unwrap();
+
+    assert!(f.auth.session(&console, NOW).await.is_err());
+    assert!(revocations.has_changed().unwrap());
+    assert_eq!(*revocations.borrow_and_update(), None);
+}

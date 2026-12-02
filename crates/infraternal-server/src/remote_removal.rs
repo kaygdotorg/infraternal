@@ -67,6 +67,7 @@ impl Removal {
         hosts: RemoteHosts,
         trust: PathBuf,
     ) -> Self {
+        store.set_auth(auth.clone());
         Self {
             auth,
             pool,
@@ -637,13 +638,10 @@ impl Removal {
                 return Err(crate::auth::Error::Denied);
             }
         }
-        let revoked_consoles =
-            Auth::revoke_host_console_sessions_tx(&mut tx, entry.host, live).await?;
         self.store
-            .commit_device_retirement(tx, entry.host)
+            .commit_device_retirement(tx, entry.host, live)
             .await
             .map_err(|_| crate::auth::Error::Denied)?;
-        self.auth.publish_console_revocations(revoked_consoles);
         Ok(json!({
             "host_id": entry.host,
             "state": "removed",
@@ -866,14 +864,11 @@ impl Removal {
         }
         #[cfg(not(feature = "ssh"))]
         let _ = (&self.trust, lookup);
-        let revoked_consoles =
-            Auth::revoke_host_console_sessions_tx(&mut tx, entry.host, live).await?;
         let pending = self
             .store
             .commit_revocation_intent(tx, entry.host, live)
             .await
             .map_err(|_| crate::auth::Error::Denied)?;
-        self.auth.publish_console_revocations(revoked_consoles);
         // A connected host answers through the outbox within about a second of
         // the cut (#409). Wait for that, after the commit and so outside the
         // writer lock, so the result can say what happened and which kernel
