@@ -13,7 +13,11 @@ use infraternal_db::{
 use infraternal_plugin_secrets::workspace::{
     Checkpoint, Envelope, MAX_REVISION, MAX_WORKSPACE_FRAME, SaveResult,
 };
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use tokio::sync::RwLock;
 
 /// Hosts the store on the existing authenticated control link.
 mod socket;
@@ -40,6 +44,23 @@ END;";
 struct Store {
     db: Database,
     changes: Arc<AccountEvents>,
+    admission: Arc<Admission>,
+}
+
+/// A generation fences queued writes across disable and re-enable. The guard
+/// lets disable join a write already admitted inside the SQLite transaction.
+struct Admission {
+    /// Odd generations accept writes. The runtime serializes configuration changes.
+    generation: AtomicU64,
+    /// Held until every retained write has committed or refused admission.
+    writes: RwLock<()>,
+}
+
+impl Admission {
+    /// Compare with the worker's original enabled generation.
+    fn permits(&self, generation: u64) -> bool {
+        generation % 2 == 1 && self.generation.load(Ordering::Acquire) == generation
+    }
 }
 
 impl Store {
@@ -53,7 +74,28 @@ impl Store {
         Ok(Self {
             db,
             changes: Arc::default(),
+            admission: Arc::new(Admission {
+                generation: AtomicU64::new(1),
+                writes: RwLock::new(()),
+            }),
         })
+    }
+
+    /// Fence queued writes before the runtime aborts its socket workers.
+    fn configure(&self, enabled: bool) {
+        if self.generation() % 2 != u64::from(enabled) {
+            self.admission.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Capture the current generation before constructing a socket worker.
+    fn generation(&self) -> u64 {
+        self.admission.generation.load(Ordering::Acquire)
+    }
+
+    /// Wait for a save admitted before disable to finish publishing its commit.
+    async fn stopped(&self) {
+        let _writes = self.admission.writes.write().await;
     }
 
     /// Authenticate and read the latest account envelope without sliding the session.
@@ -86,6 +128,7 @@ impl Store {
         account: String,
         token_hash: String,
         envelope: Envelope,
+        generation: u64,
     ) -> Result<SaveResult, auth::Error> {
         let next = envelope.checkpoint().map_err(|_| auth::Error::Invalid)?;
         let parent = envelope.parent();
@@ -95,11 +138,20 @@ impl Store {
         }
         let db = self.db.clone();
         let changes = Arc::clone(&self.changes);
+        let admission = Arc::clone(&self.admission);
         let now = crate::runtime::unix_seconds().map_err(|_| auth::Error::Denied)?;
         DetachOnDrop::new(Box::pin(async move {
+            let _write = admission.writes.read().await;
+            if !admission.permits(generation) {
+                return Err(auth::Error::Denied);
+            }
             let user = account.clone();
+            let transaction_admission = admission.clone();
             let (result, changed) = db
                 .write(move |tx| {
+                    if !transaction_admission.permits(generation) {
+                        return Err(auth::Error::Denied);
+                    }
                     authorize(tx, &user, &token_hash, now)?;
                     compare_and_set(tx, &user, next, parent, &body)
                 })
@@ -172,6 +224,7 @@ fn compare_and_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
     use infraternal_plugin_secrets::{unlock::AccountDek, workspace::WorkspaceKey};
 
     /// Verify one account's concurrent writes cannot affect another account.
@@ -188,6 +241,7 @@ mod tests {
              INSERT INTO sessions VALUES('ta','a',1,unixepoch()+600),('tb','b',1,unixepoch()+600);"
         ).map_err(infraternal_db::Error::from)).await.unwrap();
         let store = Store::open(db.clone()).await.unwrap();
+        let generation = store.generation();
         let mut a = store.changes.subscribe("a");
         let b = store.changes.subscribe("b");
         let dek = AccountDek::generate();
@@ -195,8 +249,8 @@ mod tests {
         let one = key.seal(None, b"one").unwrap();
         let two = key.seal(None, b"two").unwrap();
         let (r1, r2) = tokio::join!(
-            store.save("a".into(), "ta".into(), one.clone()),
-            store.save("a".into(), "ta".into(), two.clone())
+            store.save("a".into(), "ta".into(), one.clone(), generation),
+            store.save("a".into(), "ta".into(), two.clone(), generation)
         );
         let (won, checkpoint, lost) = match (r1.unwrap(), r2.unwrap()) {
             (SaveResult::Saved { checkpoint }, SaveResult::Conflict { head }) => {
@@ -221,13 +275,13 @@ mod tests {
         assert!(store.load("a".into(), "tb".into()).await.is_err());
         assert!(
             store
-                .save("a".into(), "tb".into(), won.clone())
+                .save("a".into(), "tb".into(), won.clone(), generation)
                 .await
                 .is_err()
         );
         assert_eq!(
             store
-                .save("a".into(), "ta".into(), won.clone())
+                .save("a".into(), "ta".into(), won.clone(), generation)
                 .await
                 .unwrap(),
             SaveResult::Saved { checkpoint }
@@ -236,21 +290,61 @@ mod tests {
 
         let successor = key.seal(Some(checkpoint), b"successor").unwrap();
         store
-            .save("a".into(), "ta".into(), successor.clone())
+            .save("a".into(), "ta".into(), successor.clone(), generation)
             .await
             .unwrap();
         assert_eq!(
-            store.save("a".into(), "ta".into(), won).await.unwrap(),
+            store
+                .save("a".into(), "ta".into(), won, generation)
+                .await
+                .unwrap(),
             SaveResult::Conflict {
                 head: Some(successor.checkpoint().unwrap())
             }
         );
+        a.changed().await.unwrap();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (release, blocker) = std::sync::mpsc::channel();
+        let busy_database = db.clone();
+        let busy = tokio::spawn(async move {
+            busy_database
+                .write(move |_| {
+                    started.send(()).unwrap();
+                    blocker.recv().unwrap();
+                    Ok::<_, infraternal_db::Error>(())
+                })
+                .await
+                .unwrap();
+        });
+        waiting.await.unwrap();
+        let queued = key
+            .seal(Some(successor.checkpoint().unwrap()), b"disable")
+            .unwrap();
+        let mut save = Box::pin(store.save("a".into(), "ta".into(), queued, generation));
+        assert!(save.as_mut().now_or_never().is_none());
+        store.configure(false);
+        drop(save);
+        release.send(()).unwrap();
+        busy.await.unwrap();
+        store.stopped().await;
+        assert!(!a.has_changed().unwrap());
+        assert!(
+            store
+                .load("a".into(), "ta".into())
+                .await
+                .unwrap()
+                .is_some_and(|loaded| loaded == successor)
+        );
+        store.configure(true);
+        let generation = store.generation();
+
         let b_key = WorkspaceKey::new("b", &dek).unwrap();
         store
             .save(
                 "b".into(),
                 "tb".into(),
                 b_key.seal(None, b"independent").unwrap(),
+                generation,
             )
             .await
             .unwrap();
@@ -272,10 +366,35 @@ mod tests {
         assert!(store.load("a".into(), "ta".into()).await.is_err());
         assert!(
             store
-                .save("a".into(), "ta".into(), key.seal(None, b"no").unwrap())
+                .save(
+                    "a".into(),
+                    "ta".into(),
+                    key.seal(None, b"no").unwrap(),
+                    generation
+                )
                 .await
                 .is_err()
         );
+        db.write(|tx| tx.execute_batch(
+            "INSERT INTO users VALUES('c',NULL);
+             INSERT INTO sessions VALUES('expired','c',1,unixepoch()-1),('revoked','c',1,unixepoch()+600);
+             DELETE FROM sessions WHERE token_hash='revoked';",
+        ).map_err(infraternal_db::Error::from)).await.unwrap();
+        let key = WorkspaceKey::new("c", &dek).unwrap();
+        for credential in ["expired", "revoked"] {
+            assert!(store.load("c".into(), credential.into()).await.is_err());
+            assert!(
+                store
+                    .save(
+                        "c".into(),
+                        credential.into(),
+                        key.seal(None, b"no").unwrap(),
+                        generation
+                    )
+                    .await
+                    .is_err()
+            );
+        }
         db.close().await;
         std::fs::remove_file(path).unwrap();
     }

@@ -110,6 +110,16 @@ impl Subscription {
 }
 
 impl Plugin for WorkspacePlugin {
+    /// Withdraw queued save admission before aborting socket workers.
+    fn configure(&self, enabled: bool) {
+        self.0.configure(enabled);
+    }
+
+    /// Join any transaction allowed to finish before acknowledging disable.
+    fn stopped(&self) -> Operation<'_, ()> {
+        Box::pin(self.0.stopped())
+    }
+
     /// Expose the workspace action and topic to control-link clients.
     fn descriptor(&self) -> &'static PluginDescriptor {
         &DESCRIPTOR
@@ -124,6 +134,7 @@ impl Plugin for WorkspacePlugin {
         registry: SubscriptionRegistry,
     ) -> Operation<'static, ()> {
         let store = self.0.clone();
+        let generation = store.generation();
         Box::pin(async move {
             let mut subscriptions = Vec::<Subscription>::new();
             let mut changes: Option<crate::auth::AccountSubscription> = None;
@@ -138,7 +149,7 @@ impl Plugin for WorkspacePlugin {
                         let Ok(decoded) = decode_muxed_frame(&request) else { break };
                         match decoded.frame {
                             Frame::Call {call_id, action_id: SAVE_ACTION, input_json} =>
-                                host.authorized(Box::pin(save(&store, host.as_ref(), &replies, call_id, input_json))).await,
+                                host.authorized(Box::pin(save(&store, host.as_ref(), &replies, call_id, input_json, generation))).await,
                             Frame::Subscribe {sub_id, filter_json} => {
                                 let generation = decoded.stream_id >> 1;
                                 if !subscription_current(&registry, sub_id, generation) {
@@ -197,6 +208,7 @@ async fn save(
     replies: &ReplySender,
     call_id: u32,
     input: &[u8],
+    generation: u64,
 ) -> Result<(), ()> {
     let result = match serde_json::from_slice::<SaveRequest>(input) {
         Ok(request) if Some(request.session_incarnation.as_str()) == host.session_incarnation() => {
@@ -205,6 +217,7 @@ async fn save(
                     host.user_id().to_owned(),
                     host.token_hash().to_owned(),
                     request.envelope,
+                    generation,
                 )
                 .await
                 .ok()
@@ -224,7 +237,13 @@ async fn save(
         .await;
     };
     let ok = matches!(result, SaveResult::Saved { .. });
-    let json = serde_json::to_vec(&result).map_err(|_| ())?;
+    let json = match &result {
+        SaveResult::Saved { .. } => serde_json::to_vec(&result),
+        SaveResult::Conflict { head } => serde_json::to_vec(
+            &serde_json::json!({"status":"conflict", "reason":"conflict", "head":head}),
+        ),
+    }
+    .map_err(|_| ())?;
     send(
         replies,
         0,
