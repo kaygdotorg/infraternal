@@ -181,12 +181,12 @@ test("an oversized terminal sends bounded cells and grid pixels, and a reconnect
 
 /**
  * A window whose first fit is exactly the constructor's default grid (80x24) must still report real pixels. That fit
- * reports no resize event, and on a slow link it comes before the attach, so the attach used to send the cached
+ * reports no resize event, and after a page load it comes before the attach, so the attach used to send the cached
  * placeholder of 0x0 pixels (#580).
  */
 test("a first fit of 80x24 before the attach sends measured pixels, not the placeholder", async ({ browser }) => {
   test.setTimeout(120_000);
-  // The delay puts the attach well after the first fit of the second window.
+  // The delay puts the attach well after the first fit of the reloaded window.
   const server = await startRealServer({ latencyMs: 300 });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, ignoreHTTPSErrors: true });
   try {
@@ -200,14 +200,23 @@ test("a first fit of 80x24 before the attach sends measured pixels, not the plac
     const [cols, rows] = sizes(connections[0]!).at(-1)!.replace("resize:", "").split("x").map(Number) as [number, number];
     const [pxW, pxH] = connections[0]!.pixels.at(-1)!.split("x").map(Number) as [number, number];
     const cellW = pxW / cols, cellH = pxH / rows;
-    // Every terminal host from now on is half a cell larger than 80x24, so its first fit is the default grid.
-    await page.addStyleTag({ content: `.terminal-host { box-sizing: content-box !important; padding: 0 !important; flex: none !important; width: ${80 * cellW + cellW / 2}px !important; height: ${24 * cellH + cellH / 2}px !important; }` });
-    const seen = connections.flatMap((connection) => connection.pixels).length;
-    await page.locator(".tab-add").click();
-    await expect(live).toHaveCount(2, { timeout: 60_000 });
-    const all = connections.flatMap((connection) => sizes(connection).map((size, index) => ({ size, pixels: connection.pixels[index]! }))).slice(seen);
-    const fitted = all.filter((frame) => frame.size === "resize:80x24");
-    expect(fitted.length, "the second window reported its 80x24 grid").toBeGreaterThan(0);
+    // Every terminal host of the reloaded page is half a cell larger than 80x24, so its first fit is the default grid.
+    // A reload builds the renderer before the socket is open and attached, so that fit comes before the attach.
+    const css = `.terminal-host { box-sizing: content-box !important; padding: 0 !important; flex: none !important; width: ${80 * cellW + cellW / 2}px !important; height: ${24 * cellH + cellH / 2}px !important; }`;
+    await page.addInitScript((content) => {
+      document.addEventListener("DOMContentLoaded", () => { const style = document.createElement("style"); style.textContent = content; document.head.append(style); });
+    }, css);
+    const before = connections.length;
+    await page.reload();
+    await expect(page.locator('.cl[data-view="console"] .terminal-host textarea')).toHaveCount(1);
+    await expect(page.locator('.cl[data-view="console"] .terminal-host').first()).toHaveAttribute("data-cols", "80");
+    await expect.poll(() => connections.slice(before).some((connection) => connection.fenceAt !== undefined), { timeout: 60_000 }).toBe(true);
+    // sleep: a Resize sent after the replay fence would follow within a settle period.
+    await page.waitForTimeout(1_500);
+    const after = connections.slice(before);
+    const frames = after.flatMap((connection) => sizes(connection).map((size, index) => ({ size, pixels: connection.pixels[index]! })));
+    const fitted = frames.filter((frame) => frame.size === "resize:80x24");
+    expect(fitted.length, `the reloaded window reported its 80x24 grid (saw ${JSON.stringify(frames)})`).toBeGreaterThan(0);
     for (const frame of fitted) {
       expect(frame.pixels, "never the unmeasured placeholder").not.toBe("0x0");
       const [w, h] = frame.pixels.split("x").map(Number) as [number, number];
