@@ -40,6 +40,8 @@ const OPEN_WINDOWS = process.env.REAL_SCALE_OPEN === "window";
 /** Above the saved layout's 64-column limit, put two full-size windows in each column. */
 const STACK_WINDOWS = OPEN_WINDOWS && N > 64;
 const LABEL = process.env.REAL_SCALE_LABEL ?? "run";
+/** `REAL_SCALE_SIZES=1`: after the windows are live, check that each window's grid, the size the server was told, and the size the shell's program sees agree (#580). It records output, so it is off for the benchmark. */
+const SIZES = process.env.REAL_SCALE_SIZES === "1";
 test.skip(!ENABLED, "set REAL_SCALE=1 to run the many-session benchmark");
 test.describe.configure({ mode: "serial" });
 
@@ -54,7 +56,7 @@ test.beforeAll(async () => {
   if (!ENABLED) return;
   server = REMOTE
     ? { origin: REMOTE, backend: "", bridges: [], token: process.env.REAL_REMOTE_TOKEN ?? "", binary: "", dispose: async () => undefined }
-    : await startRealServer({ lean: true });
+    : await startRealServer({ lean: !SIZES, timedControls: true });
   const browser = await chromium.launch(GPU
     ? { channel: "chromium", args: ["--disable-renderer-backgrounding"] }
     : { args: ["--disable-renderer-backgrounding", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"] });
@@ -108,11 +110,28 @@ async function enrol(p: Page): Promise<void> {
 const windows = (p: Page) => p.locator('.cl[data-view="console"] .ui-window');
 const live = () => server.bridges.filter((b) => !b.closed);
 
-/** Measures binding mount to first confirmed attachment, with later reconnects excluded. */
-async function firstAttachmentTimes(page: Page): Promise<number[]> {
+/**
+ * Server-side open latency: the browser's `ssh.session.open` call to the server's answer on the same call id.
+ * It separates the host's time to start a shell from the page's own mount-to-attach time.
+ */
+function openLatencies(): number[] {
+  const out: number[] = [];
+  for (const bridge of server.bridges) {
+    const calls = new Map<number, number>();
+    for (const frame of bridge.control) {
+      if (frame.at === undefined || frame.callId === undefined) continue;
+      if (frame.type === "Call" && frame.detail === "ssh.session.open") calls.set(frame.callId, frame.at);
+      else if (frame.type === "Result" && calls.has(frame.callId)) out.push(frame.at - calls.get(frame.callId)!);
+    }
+  }
+  return out;
+}
+
+/** Measures binding mount to first confirmed attachment, with later reconnects excluded. Each sample also carries its binding number and mount time. */
+async function firstAttachmentSamples(page: Page): Promise<Array<{ n: number; ms: number; mountAt: number }>> {
   return page.evaluate(() => {
     const mounted = new Map<string, number>();
-    const attached: number[] = [];
+    const attached: Array<{ n: number; ms: number; mountAt: number }> = [];
     for (const { name, startTime } of performance.getEntriesByType("mark")) {
       const mark = /^sw:(\d+):(mount|attached)$/.exec(name);
       if (!mark) continue;
@@ -122,7 +141,7 @@ async function firstAttachmentTimes(page: Page): Promise<number[]> {
       } else {
         const start = mounted.get(id);
         if (start === undefined) continue;
-        attached.push(startTime - start);
+        attached.push({ n: Number(id), ms: startTime - start, mountAt: start });
         mounted.delete(id);
       }
     }
@@ -142,6 +161,43 @@ async function feed(cookie: string, sessionHex: string, command: string): Promis
     if (frame.type === "Ack" && !sent) { sent = true; send(1, { type: "Input", inSeq: frame.inSeqAcked, bytes: Buffer.from(command) }); setTimeout(() => socket.terminate(), 300); }
   }));
   await new Promise((r) => socket.once("close", r));
+}
+
+/** One entry per window: the grid the page drew, as `colsxrows`. */
+const gridsInPage = (p: Page): Promise<string[]> => p.evaluate(() => [...document.querySelectorAll('.cl[data-view="console"] .ui-window .terminal-host')].map((host) => `${(host as HTMLElement).dataset.cols}x${(host as HTMLElement).dataset.rows}`));
+
+/**
+ * The visible size, the size the server was told and the size the program sees must be one size (#580):
+ * 1. the page's grids equal the last Resize the server received on each stream (as sets, since windows and streams are not paired by id);
+ * 2. in the windows the keyboard walks through, `stty size` prints the grid of that window.
+ */
+async function checkSizesAgree(): Promise<void> {
+  await page.waitForTimeout(1500); // a resize sent just after the last attach must have arrived
+  const told = server.bridges.flatMap((bridge) => [...bridge.lastResize.values()].map((size) => `${size.cols}x${size.rows}`)).sort();
+  const drawn = (await gridsInPage(page)).sort();
+  console.log(`SCALE ${LABEL} n=${N} sizes ${JSON.stringify({ drawn: drawn.length, told: told.length, distinctDrawn: [...new Set(drawn)] })}`);
+  expect(told, "the server was told each window's drawn grid").toEqual(drawn);
+  const outputOf = (): Map<string, string> => new Map(server.bridges.flatMap((bridge) => [...bridge.output].map(([stream, text]) => [`${bridge.id}:${stream}`, text] as const)));
+  const probed: string[] = [];
+  for (let step = 0; step < Math.min(N, 8); step++) {
+    const before = outputOf();
+    const grid = await page.evaluate(() => { const host = document.querySelector('.cl[data-view="console"] .ui-window[data-active] .terminal-host') as HTMLElement | null; return host ? `${host.dataset.cols}x${host.dataset.rows}` : "none"; });
+    await page.keyboard.type("stty size\n", { delay: 2 });
+    let seen = "";
+    await expect.poll(() => {
+      for (const [key, text] of outputOf()) {
+        const fresh = text.slice((before.get(key) ?? "").length);
+        const match = /(?:^|\n)(\d+) (\d+)\r?\n/.exec(fresh);
+        if (match) { seen = `${match[2]}x${match[1]}`; return seen; }
+      }
+      return "";
+    }, { message: "the shell answers stty size", timeout: 15_000 }).not.toBe("");
+    probed.push(`${grid}=>${seen}`);
+    expect(seen, "the program sees the grid the window draws").toBe(grid);
+    await page.keyboard.press(WALK_BACK);
+    await page.waitForTimeout(260);
+  }
+  console.log(`SCALE ${LABEL} n=${N} stty ${JSON.stringify(probed)}`);
 }
 
 type Ev = { name: string; ph: string; dur?: number; tdur?: number; ts: number; pid: number; tid: number; args?: Record<string, any> };
@@ -285,9 +341,16 @@ test(`${N} real sessions: what scales with the session count`, async () => {
     return counts;
   });
   console.log(`SCALE ${LABEL} n=${N} sockets ${JSON.stringify({ opened: server.bridges.length, open: live().length, status, attachedPerSocket: server.bridges.map((b) => [...b.attached.keys()].length) })}`);
-  const attachmentMs = await firstAttachmentTimes(page);
-  console.log(`SCALE ${LABEL} n=${N} attach ${JSON.stringify({ samples: attachmentMs.length, p50Ms: pct(attachmentMs, 0.5), p99Ms: pct(attachmentMs, 0.99) })}`);
+  const samples = await firstAttachmentSamples(page);
+  const attachmentMs = samples.map((sample) => sample.ms);
+  console.log(`SCALE ${LABEL} n=${N} attach ${JSON.stringify({ samples: attachmentMs.length, p50Ms: pct(attachmentMs, 0.5), p99Ms: pct(attachmentMs, 0.99), maxMs: Math.max(0, ...attachmentMs) })}`);
+  const serverOpen = openLatencies();
+  console.log(`SCALE ${LABEL} n=${N} server-open ${JSON.stringify({ samples: serverOpen.length, p50Ms: pct(serverOpen, 0.5), p99Ms: pct(serverOpen, 0.99) })}`);
+  const t0 = Math.min(...samples.map((sample) => sample.mountAt));
+  const slowest = [...samples].sort((a, b) => b.ms - a.ms).slice(0, 5).map((sample) => ({ n: sample.n, ms: Math.round(sample.ms), mountedAfterMs: Math.round(sample.mountAt - t0) }));
+  console.log(`SCALE ${LABEL} n=${N} attach-slowest ${JSON.stringify(slowest)}`);
   expect(status.live ?? 0, "all Console windows have a live terminal at the same time").toBe(N);
+  if (SIZES) await checkSizesAgree();
   const info = await page.evaluate(() => ({ windows: document.querySelectorAll(".ui-window").length, canvases: document.querySelectorAll("canvas").length, nodes: document.querySelectorAll("*").length }));
   console.log(`SCALE ${LABEL} n=${N} setup ${JSON.stringify({ ...info, printers, load: (await import("node:os")).loadavg()[0] })}`);
 
