@@ -140,6 +140,8 @@ def main() -> None:
         "fantasque-sans-mono": ("fantasque/TTF", "FantasqueSansMono-{}", "IFR Web 14"),
         "hack": ("hack/ttf", "Hack-{}", "IFR Web 15"),
         "0xproto": ("oxproto/fonts", "0xProto-{}", "IFR Web 17"),
+        # OpenMono's licence declares no Reserved Font Name, so its names stay as upstream made them.
+        "openmono": ("openmono/OpenMono-1.001/ttf", "OpenMono-{}", None),
     }
     # The styles each static family has: 0xProto ships no bold italic, so its bold italic is the browser's slant of the bold.
     faces = {"roman-400": "Regular", "roman-700": "Bold", "italic-400": "Italic", "italic-700": "BoldItalic"}

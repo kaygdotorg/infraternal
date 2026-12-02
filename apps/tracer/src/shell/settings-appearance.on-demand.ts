@@ -12,7 +12,7 @@ import { ROLES } from "./appearance";
 
 /** The same monospace choices are offered for each role. */
 const FONT_IDS = [
-  "maple-mono-nf", "departure-mono", "victor-mono", "martian-mono", "geist-mono", "jetbrains-mono", "commit-mono",
+  "maple-mono-nf", "departure-mono", "openmono", "victor-mono", "martian-mono", "geist-mono", "jetbrains-mono", "commit-mono",
   "monaspace-neon", "ibm-plex-mono", "fira-code", "source-code-pro", "cascadia-code", "intel-one-mono", "iosevka",
 ];
 
