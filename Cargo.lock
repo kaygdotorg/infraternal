@@ -2294,6 +2294,7 @@ version = "0.1.0"
 dependencies = [
  "infraternal-mesh-node",
  "infraternal-protocol",
+ "infraternal-search",
  "infraternal-sign-in",
  "serde",
  "serde_json",
@@ -2339,6 +2340,7 @@ dependencies = [
  "infraternal-plugin-secrets",
  "infraternal-plugin-ssh",
  "infraternal-protocol",
+ "infraternal-search",
  "infraternal-server",
  "infraternal-shim",
  "libfuzzer-sys",
@@ -2658,6 +2660,16 @@ dependencies = [
  "serde_json",
  "wasm-bindgen",
  "zeroize",
+]
+
+[[package]]
+name = "infraternal-search"
+version = "0.1.0"
+dependencies = [
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]
