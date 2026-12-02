@@ -718,13 +718,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
       });
       if (generation !== sessionGeneration) { mounted.dispose(); return; }
       productCanvas = mounted;
-      if (layoutReview) window.__tracerLayoutReviewDouble = {
-        revisions: layoutReview.revision,
-        currentView: () => (productCanvas as unknown as { canvas?: { cx?: { state?: { currentView?: string }; views?: Map<string, unknown> } } } | undefined)?.canvas?.cx?.state?.currentView ?? "",
-        viewIds: () => [...((productCanvas as unknown as { canvas?: { cx?: { views?: Map<string, unknown> } } } | undefined)?.canvas?.cx?.views?.keys() ?? [])],
-        removeConsole: layoutReview.removeConsole,
-        skipRevision: layoutReview.skipRevision,
-      };
+      layoutReview?.expose(mounted.canvas);
     } catch (error: unknown) {
       if (generation !== sessionGeneration) return;
       console.error("canvas failed to start", error);
@@ -913,6 +907,7 @@ function endSession(message = ""): void {
 }
 registerSignOut(() => endSession(), () => activeUserId, (value) => { if (coreScreen) coreScreen.stage.inert = value; }, (account) => peerSessions.forget(account), () => sessionGeneration);
 
+/** Revalidates the visible account before retaining any signed-in surface. */
 async function checkForegroundSession(): Promise<void> {
   if (checkingResume || !activeUserId) return;
   checkingResume = true;
