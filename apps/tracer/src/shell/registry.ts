@@ -75,8 +75,6 @@ export interface WindowDefinition {
   readonly persist?: boolean;
   /** A terminal or remote desktop fills the body and owns its own scroll surface. */
   readonly interactive?: boolean;
-  /** A page that is worked in, not read (D432): the pill names it, so its H1 is for assistive technology alone. */
-  readonly quietHeading?: boolean;
   /** The view draws its own H1 (a document), so the frame shows none. */
   readonly ownHeading?: boolean;
   /** What a split of this window opens. Without this, the split shows the same target again. */
