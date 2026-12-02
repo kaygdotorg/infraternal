@@ -478,7 +478,7 @@ export function createFollowTerminal(host: FollowTerminalHost): FollowTerminal {
       }
       rect = moveRect(from, dx, dy, b, l);
       // Only a transform moves the card: no layout, no repaint of its content.
-      panel.style.transform = `translate(${Math.round(rect.x)}px, ${Math.round(rect.y)}px)`;
+      panel.style.transform = `translate3d(${Math.round(rect.x)}px, ${Math.round(rect.y)}px, 0)`;
     };
     const onEnd = (): void => {
       head.removeEventListener("pointermove", onMove);
@@ -486,7 +486,10 @@ export function createFollowTerminal(host: FollowTerminalHost): FollowTerminal {
       head.removeEventListener("pointercancel", onEnd);
       shield.hidden = true;
       delete panel.dataset.dragging;
-      if (moved) remember();
+      if (!moved) return;
+      // At rest the card is a whole-pixel 2D translate, so its text is sharp (a 3D layer rasterises it soft).
+      panel.style.transform = `translate(${Math.round(rect.x)}px, ${Math.round(rect.y)}px)`;
+      remember();
     };
     head.addEventListener("pointermove", onMove);
     head.addEventListener("pointerup", onEnd);
@@ -504,16 +507,27 @@ export function createFollowTerminal(host: FollowTerminalHost): FollowTerminal {
       shield.style.cursor = getComputedStyle(handle).cursor;
       shield.hidden = false;
       const startX = event.clientX, startY = event.clientY, from = { ...rect }, b = bounds(), l = limits();
-      const onMove = (move: PointerEvent): void => {
-        rect = resizeRect(edge, from, move.clientX - startX, move.clientY - startY, b, l);
+      // One size per animation frame, whatever the pointer's rate: each size lays the terminal out once (D427).
+      let frame = 0, last: PointerEvent | undefined;
+      const apply = (): void => {
+        cancelAnimationFrame(frame);
+        frame = 0;
+        if (!last) return;
+        rect = resizeRect(edge, from, last.clientX - startX, last.clientY - startY, b, l);
+        last = undefined;
         panel.style.width = `${Math.round(rect.w)}px`;
         panel.style.height = `${Math.round(rect.h)}px`;
         panel.style.transform = `translate(${Math.round(rect.x)}px, ${Math.round(rect.y)}px)`;
+      };
+      const onMove = (move: PointerEvent): void => {
+        last = move;
+        frame ||= requestAnimationFrame(apply);
       };
       const onEnd = (): void => {
         handle.removeEventListener("pointermove", onMove);
         handle.removeEventListener("pointerup", onEnd);
         handle.removeEventListener("pointercancel", onEnd);
+        apply();
         shield.hidden = true;
         remember();
         emit();
