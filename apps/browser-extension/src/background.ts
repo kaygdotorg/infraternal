@@ -12,8 +12,19 @@ const terminals = new Map<() => void, string>();
 /** Serialize profile writes from multiple tabs so pause and sign-out cannot be lost. */
 let profileChange: Promise<unknown> = Promise.resolve();
 
-/** One enrollment per installation, including time spent waiting for the tab to acknowledge. */
-let enrollment: AbortController | undefined;
+interface EnrollmentReceipt {
+  readonly id: string;
+  readonly publicKey: string;
+}
+
+interface Enrollment {
+  readonly controller: AbortController;
+  receipt?: EnrollmentReceipt;
+  committing: boolean;
+}
+
+/** Keep the enrollment generation through its serialized storage commit. */
+let enrollment: Enrollment | undefined;
 
 /** Bound admitted work across all product tabs. The isolated script validates before opening a port. */
 const limits = { terminal: 32, control: 8, stop: 8 };
@@ -54,7 +65,7 @@ function stopTerminals(id?: string): void {
 }
 
 /** Handle profile controls without handing the tab a reusable authentication credential. */
-async function control(message: Request): Promise<unknown> {
+async function control(message: Request, receipt?: EnrollmentReceipt): Promise<unknown> {
   let profile = await readProfile();
   switch (message.type) {
     case "status":
@@ -66,16 +77,23 @@ async function control(message: Request): Promise<unknown> {
       }
       return { publicKey: profile.publicKey };
     case "pause":
-      if (message.id !== profile?.id) throw new Error("Browser profile changed");
+    case "signed-out": {
+      // An ID-less stop can arrive after this enrollment committed but before
+      // the app received its ID. Match only the generation observed by the stop.
+      const matches = message.id === profile?.id ||
+        (receipt && profile?.id === receipt.id && profile.publicKey === receipt.publicKey);
+      if (message.type === "signed-out") {
+        if (matches) await saveProfile();
+        return {};
+      }
+      if (!matches) throw new Error("Browser profile changed");
       if (profile) await saveProfile({ ...profile, paused: true });
       return { paused: true };
+    }
     case "resume":
       if (!profile?.id || message.id !== profile.id) throw new Error("Browser profile changed");
       await saveProfile({ ...profile, paused: false });
       return { paused: false };
-    case "signed-out":
-      if (message.id === profile?.id) await saveProfile();
-      return {};
     default:
       throw new Error("Unknown browser profile action");
   }
@@ -206,21 +224,23 @@ function accept(port: Port): void {
 
     if (request.type === "redeem") {
       if (enrollment) { stop(); return; }
-      const operation = new AbortController();
+      const operation: Enrollment = { controller: new AbortController(), committing: false };
       enrollment = operation;
-      const signal = operation.signal;
+      const signal = operation.controller.signal;
       const deadline = setTimeout(stop, 2000);
       cancel = () => {
         clearTimeout(deadline);
-        operation.abort();
-        if (enrollment === operation) enrollment = undefined;
+        operation.controller.abort();
+        if (!operation.committing && enrollment === operation) enrollment = undefined;
       };
       signal.addEventListener("abort", stop, { once: true });
       void prepareEnrollment(request.ticket, signal).then((profile) => {
         signal.throwIfAborted();
+        operation.receipt = { id: profile.id, publicKey: profile.publicKey };
         confirm = (id) => {
           if (id !== profile.id) { stop(); return; }
           confirm = undefined;
+          operation.committing = true;
           void changeProfile(async () => {
             signal.throwIfAborted();
             const active = await readProfile();
@@ -230,19 +250,26 @@ function accept(port: Port): void {
           }).then(
             (result) => { if (!closed) port.postMessage({ type: "result", result }); },
             () => { if (!closed) port.postMessage({ type: "refused" }); },
-          ).catch(() => {}).finally(stop);
+          ).catch(() => {}).finally(() => {
+            if (enrollment === operation) enrollment = undefined;
+            stop();
+          });
         };
         port.postMessage({ type: "prepared", id: profile.id });
       }).catch(stop);
       return;
     }
 
+    let stoppedReceipt: EnrollmentReceipt | undefined;
     if (request.type === "pause" || request.type === "signed-out") {
-      if (request.id === undefined) enrollment?.abort();
-      else stopTerminals(request.id);
+      const pending = request.id === undefined ? enrollment : undefined;
+      stoppedReceipt = pending?.receipt;
+      pending?.controller.abort();
+      const id = request.id ?? stoppedReceipt?.id;
+      if (id !== undefined) stopTerminals(id);
     }
     holdLane = true;
-    const change = changeProfile(() => control(request));
+    const change = changeProfile(() => control(request, stoppedReceipt));
     void change.then(
       (result) => { if (!closed) port.postMessage({ type: "result", result }); },
       () => { if (!closed) port.postMessage({ type: "refused" }); },
@@ -260,7 +287,7 @@ extension.commands.onCommand.addListener((command) => {
 });
 extension.permissions.onRemoved.addListener(({ origins }) => {
   if (hostGrant && origins?.includes(hostGrant.origins[0]!)) {
-    enrollment?.abort();
+    enrollment?.controller.abort();
     stopTerminals();
   }
 });

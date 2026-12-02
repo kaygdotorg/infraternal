@@ -12,6 +12,7 @@ let stored: Profile | undefined;
 let accept: (port: Port) => void;
 let fetchReply: ReturnType<typeof Promise.withResolvers<Response>>;
 let fetchStarted: ReturnType<typeof Promise.withResolvers<AbortSignal | null | undefined>>;
+let finalWrite: { committed: ReturnType<typeof Promise.withResolvers<void>>; acknowledge: ReturnType<typeof Promise.withResolvers<void>> } | undefined;
 
 mock.module("./browser", () => ({
   origin,
@@ -25,7 +26,14 @@ mock.module("./browser", () => ({
 }));
 mock.module("./profile", () => ({
   async readProfile() { return stored; },
-  async saveProfile(value?: Profile, signal?: AbortSignal) { signal?.throwIfAborted(); stored = value; },
+  async saveProfile(value?: Profile, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    stored = value;
+    if (finalWrite && value?.id && !value.paused) {
+      finalWrite.committed.resolve();
+      await finalWrite.acknowledge.promise;
+    }
+  },
   async createProfile() { return key; },
   async sign() { return "proof"; },
 }));
@@ -37,6 +45,7 @@ await import("./background");
 const originalFetch = globalThis.fetch;
 beforeEach(() => {
   stored = key;
+  finalWrite = undefined;
   fetchReply = Promise.withResolvers<Response>();
   fetchStarted = Promise.withResolvers<AbortSignal | null | undefined>();
   globalThis.fetch = Object.assign((_input: RequestInfo | URL, init?: RequestInit) => {
@@ -65,6 +74,15 @@ const reply = () => new Response(JSON.stringify({ id: profileId }));
 /** Drain fulfilled continuations before looking at stored state. */
 const drain = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
+async function preparedEnrollment() {
+  const tab = port();
+  tab.send({ type: "redeem", ticket });
+  await fetchStarted.promise;
+  fetchReply.resolve(reply());
+  expect(await tab.response).toEqual({ type: "prepared", id: profileId });
+  return tab;
+}
+
 test("closing an enrollment port aborts the request and a late reply cannot enable it", async () => {
   const tab = port();
   tab.send({ type: "redeem", ticket });
@@ -88,6 +106,37 @@ test("sign-out completes while enrollment is waiting for the server", async () =
   await drain();
   expect(stored).toBeUndefined();
 }, 500);
+
+for (const type of ["pause", "signed-out"] as const) {
+  const stopped = type === "pause" ? key : undefined;
+  const result = { type: "result", result: type === "pause" ? { paused: true } : {} };
+
+  test(`${type} without an ID wins before confirmation commits`, async () => {
+    const tab = await preparedEnrollment();
+    const stop = port();
+    stop.send({ type });
+    tab.send({ type: "confirm", id: profileId });
+    expect(await stop.response).toEqual(result);
+    expect(stored).toEqual(stopped);
+  });
+
+  test(`${type} without an ID applies to a confirmation that committed before its acknowledgment`, async () => {
+    const tab = await preparedEnrollment();
+    const committed = Promise.withResolvers<void>();
+    const acknowledge = Promise.withResolvers<void>();
+    finalWrite = { committed, acknowledge };
+    tab.send({ type: "confirm", id: profileId });
+    await committed.promise;
+    const stop = port();
+    try {
+      stop.send({ type });
+    } finally {
+      acknowledge.resolve();
+    }
+    expect(await stop.response).toEqual(result);
+    expect(stored).toEqual(type === "pause" ? { ...key, id: profileId, paused: true } : undefined);
+  });
+}
 
 test("a lost committed reply keeps the identity for explicit recovery with a fresh approval", async () => {
   const first = port();
