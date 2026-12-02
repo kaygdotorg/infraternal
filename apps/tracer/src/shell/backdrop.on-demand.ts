@@ -1,41 +1,33 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-/** Mounts the product's still Mesh and Silk backgrounds beneath the shell. */
-import { THEMES } from "../../../../packages/ui/src/themes";
+/** Follows the account's background below the signed-in shell. */
 import { onDemand } from "../on-demand";
-import { isShaderBackground } from "../canvas/themes/backgrounds";
 import { themeStore } from "../canvas/themes/controller";
-import type { ShaderBackdropHost } from "../../../../packages/ui/src/shader-backdrop";
+import type { mountShaderLayer } from "../canvas/themes/paint.on-demand";
 
 /** Follows the selected theme until this shell is disposed. */
 export function mountShellBackdrop(stage: HTMLElement): () => void {
   const store = themeStore();
   if (!store) return () => undefined;
-  let layer: ShaderBackdropHost | undefined;
+  let layer: ReturnType<typeof mountShaderLayer> | undefined;
   let loading = false;
   let disposed = false;
-  let currentBackground = "";
-  let currentColors = "";
-  /** Keep the shared CSS paint visible until the still image has a host. */
-  const paint = (): void => {
-    if (!layer) return;
-    const kind = isShaderBackground(currentBackground) ? currentBackground : undefined;
-    layer.set(THEMES[currentColors] ?? THEMES.ink!, kind);
-    if (kind) stage.dataset.shaderBg = kind;
-    else delete stage.dataset.shaderBg;
-  };
-  /** Tint, blur and font changes alone do not redraw the background. */
+  let current = "";
+  /** Tint, blur and font changes do not redraw the background. */
   const update = (): void => {
-    const { colors, background } = store.selected();
-    if (colors === currentColors && background === currentBackground) return;
-    currentColors = colors;
-    currentBackground = background;
-    if (layer) paint();
-    else if (!loading && isShaderBackground(background)) {
+    const selected = store.selected();
+    const { colors, background, custom, customSolid } = selected;
+    const key = [colors, background, background === "custom" ? [custom.angle, ...custom.stops].join() : "",
+      background === "solid-custom" ? customSolid : ""].join("|");
+    if (key === current) return;
+    current = key;
+    if (layer) layer.set(selected);
+    else if (!loading && background !== "solid") {
       loading = true;
       void onDemand(() => import("../canvas/themes/paint.on-demand")).then(({ mountShaderLayer }) => {
-        if (disposed || !isShaderBackground(currentBackground)) return;
+        const next = store.selected();
+        if (disposed || next.background === "solid") return;
         layer = mountShaderLayer(stage);
-        paint();
+        layer.set(next);
       }, () => undefined).finally(() => { loading = false; });
     }
   };
@@ -45,6 +37,5 @@ export function mountShellBackdrop(stage: HTMLElement): () => void {
     disposed = true;
     off();
     layer?.dispose();
-    delete stage.dataset.shaderBg;
   };
 }

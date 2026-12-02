@@ -9,6 +9,8 @@
 import { hexToOklab, oklabToHex } from "../../../../../packages/ui/src/color";
 import { cssOklchBackdrop, sampleShaderBackdrop } from "../../../../../packages/ui/src/shader-backdrop";
 export { shaderBackdropBounds } from "../../../../../packages/ui/src/shader-backdrop";
+import { cssPaperBackdrop, isPaperPreset, PAPER_PRESETS, paperColours } from "../../../../../packages/ui/src/backdrop-presets";
+export { isPaperPreset, paperBackdropBounds } from "../../../../../packages/ui/src/backdrop-presets";
 import { mix, type Theme } from "../../../../../packages/ui/src/themes";
 import { CUSTOM_ID, DEFAULT_CUSTOM, DEFAULT_CUSTOM_SOLID, isShaderBackground, MIN_STOPS, SOLID_CUSTOM_ID, type CustomGradient } from "./backgrounds";
 
@@ -76,11 +78,13 @@ function meshOf(theme: Theme, recipe: Recipe): string {
   return [...layers, `linear-gradient(${base}, ${base})`].join(", ");
 }
 
-/** The eleven gradients of a scheme, in the order they are offered: Mesh and Silk (OKLab, J1574), eight radial meshes, and Horizon. */
+/** The gradients of a scheme, in the order they are offered: Mesh and Silk (OKLab, J1574), the Paper shader presets (J1636), eight radial meshes, and Horizon. */
 export function gradientsFor(theme: Theme): NamedGradient[] {
   const shader: NamedGradient[] = [
     { id: "mesh", name: "Mesh", css: cssOklchBackdrop(theme, "mesh") },
     { id: "silk", name: "Silk", css: cssOklchBackdrop(theme, "silk") },
+    // A Paper preset's css is its fallback picture; the shader itself is drawn over it by the backdrop host (`paper-shaders.on-demand.ts`).
+    ...PAPER_PRESETS.map((preset) => ({ id: preset.id, name: preset.name, css: cssPaperBackdrop(theme, preset.id as Parameters<typeof cssPaperBackdrop>[1]) })),
   ];
   const meshes = RECIPES.map((r) => ({ id: r.id, name: r.name, css: meshOf(theme, r) }));
   const end = toned(theme, theme.accent);
@@ -96,7 +100,12 @@ export function gradientsFor(theme: Theme): NamedGradient[] {
  * worst sampled point for each text role and gradient.
  */
 export function sampleGradientBackdrop(theme: Theme, gradientId: string, divisions = 100): GradientSample[] {
-  if (isShaderBackground(gradientId)) return sampleShaderBackdrop(theme, gradientId, divisions);
+  if (isPaperPreset(gradientId)) {
+    // A Paper shader mixes its palette only, so its audit samples are the palette colours (the browser check compares real renders with the same bounds).
+    const { back, colors } = paperColours(theme);
+    return [back, ...colors].map((colour, i) => ({ gradientId, xPercent: i * 25, yPercent: 50, colour }));
+  }
+  if (isShaderBackground(gradientId)) return sampleShaderBackdrop(theme, gradientId as "mesh" | "silk", divisions);
   const steps = Math.max(1, Math.floor(divisions));
   if (gradientId === "horizon") {
     const start = horizonBase(theme), end = toned(theme, theme.accent);

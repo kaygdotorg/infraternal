@@ -2,7 +2,7 @@
 /** Solves contrast for the translucent window and card materials over built-in gradients (D365, #694). */
 import { GLASS_CEILING, MAX_DRIFT, MAX_SHIFT, glassColours, glassFills, glassRoles, hexToRgb, solveGlass, type BackdropRange, type GlassSolution, type Rgb } from "../../../../../packages/ui/src/glass-rules.on-demand";
 import { glassTint, mix, type Ansi, type Theme } from "../../../../../packages/ui/src/themes";
-import { gradientsFor, isShaderBackground, shaderBackdropBounds } from "./gradients";
+import { gradientsFor, isPaperPreset, paperBackdropBounds, shaderBackdropBounds } from "./gradients";
 
 /** The two glass materials and the terminal palette repaired against the window. */
 export interface GradientGlass {
@@ -34,9 +34,9 @@ function rangeOf(theme: Theme, gradient: string): BackdropRange | undefined {
   if (previous) return previous;
   const image = gradientsFor(theme).find((row) => row.id === gradient)?.css;
   if (!image) return undefined;
-  const range = isShaderBackground(gradient)
-    ? shaderBackdropBounds(theme, gradient)
-    : bounds([theme.bg, ...(image.match(/#[a-f0-9]{6}(?![a-f0-9])/gi) ?? [])]);
+  const range = isPaperPreset(gradient) ? paperBackdropBounds(theme)
+    : gradient === "mesh" || gradient === "silk" ? shaderBackdropBounds(theme, gradient)
+      : bounds([theme.bg, ...(image.match(/#[a-f0-9]{6}(?![a-f0-9])/gi) ?? [])]);
   if (!cache) { cache = new Map(); ranges.set(theme, cache); }
   cache.set(gradient, range);
   return range;

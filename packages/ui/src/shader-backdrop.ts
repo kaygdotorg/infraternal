@@ -3,9 +3,11 @@
  * Perceptual OKLab still backgrounds (J1574, #691, D83):
  *
  * - **Mesh** (`mesh`): C-infinity Bernstein 3x3 Bezier surface in OKLab with 1-LSB Interleaved Gradient Noise (IGN)
- *   triangular dithering. Matches Apple's native SwiftUI `MeshGradient(.perceptual)` with one shared 9-point recipe.
- * - **Silk** (`silk`): C-infinity trigonometric domain-warped normalized Gaussian field in OKLab with 1-LSB IGN
- *   triangular dithering.
+ *   triangular dithering. The four palette colours sit in the four corners and the deep base in the middle, so it reads as
+ *   four glows around a calm centre.
+ * - **Silk** (`silk`): wavy diagonal ribbons. The colour runs along the diagonal from bottom-left to top-right through the
+ *   whole palette, and a trigonometric warp bends every ribbon the same way. Same dithering. Mesh and Silk share a palette
+ *   but not a composition (owner, 2026-12-02: "Mesh and Silk look the same").
  *
  * Battery and lifecycle rules (D83, D422):
  * - Drawn **once** into an offscreen WebGL2 canvas, copied once into a static 2D `<canvas>` (no slow PNG encode), and
@@ -17,21 +19,16 @@
  */
 import { hexToOklab, oklabToHex } from "./color";
 import { hexToRgb, type BackdropRange, type Rgb } from "./glass-rules.on-demand";
+import type { BackdropMotion } from "./backdrop-motion";
 import type { Theme } from "./themes";
 
 /** The two shader-backed background families offered in Settings -> Appearance. */
 export type ShaderBackgroundKind = "mesh" | "silk";
 
-/** Deterministic seed shared across themes and techniques so switching stays calm. */
-const SHARED_SEED = 42.0;
 
-/** Four anchor positions (in 0..1 top-left UV coordinates) shared across Mesh, Silk and the CSS OKLCH fallback. */
-const ANCHORS: ReadonlyArray<readonly [number, number]> = [
-  [0.15, 0.20],
-  [0.85, 0.16],
-  [0.58, 0.88],
-  [0.18, 0.82],
-];
+/** The ribbon warp of Silk: amplitude and spatial frequency of the two sine terms, and their phases. Shared by the evaluator and the GLSL. */
+const SILK_WARP = { a1: 0.11, f1: 1.0, p1: 1.3, a2: 0.045, f2: 2.3, p2: 0.4 } as const;
+
 
 /** OKLab triple `[L, a, b]`. */
 export type OklabTriple = readonly [number, number, number];
@@ -75,38 +72,44 @@ function toOklchCss([L, a, b]: OklabTriple, alpha = 1): string {
   return `oklch(${L.toFixed(4)} ${C.toFixed(4)} ${H.toFixed(1)} / ${alpha})`;
 }
 
+/** The mean of two OKLab triples. */
+const midpoint = (a: OklabTriple, b: OklabTriple): OklabTriple => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+
 /**
- * Pure CSS `oklch(...)` multi-layer fallback for `mesh` and `silk`.
+ * The nine control points of the Mesh surface, row by row from the top: the four palette colours in the four corners, the mean of two
+ * neighbours on each edge, and the deep base in the middle. The quadratic Bezier surface passes through the corners and bends toward the
+ * middle point, so the page shows four glows around a calm centre.
+ */
+export function meshGrid({ deepBase, derived }: ShaderPalette): readonly OklabTriple[] {
+  return [
+    derived[0], midpoint(derived[0], derived[1]), derived[1],
+    midpoint(derived[0], derived[3]), deepBase, midpoint(derived[1], derived[2]),
+    derived[3], midpoint(derived[3], derived[2]), derived[2],
+  ];
+}
+
+/** The six colours Silk's ribbons run through, from the bottom-left corner to the top-right: the deep base, the four colours, the deep base. */
+export function silkStops({ deepBase, derived }: ShaderPalette): readonly OklabTriple[] {
+  return [deepBase, derived[0], derived[1], derived[2], derived[3], deepBase];
+}
+
+/**
+ * Pure CSS `oklch(...)` fallback for `mesh` and `silk`.
  * Paints immediately before the one-shot WebGL2 render finishes, and stays active when WebGL2 is unavailable.
  * Also used to paint the Settings -> Appearance preview swatches without creating WebGL contexts.
+ * Mesh is a glow in each corner over the deep base; Silk is one diagonal ramp through the whole palette.
  */
 export function cssOklchBackdrop(theme: Theme, kind: ShaderBackgroundKind): string {
-  const { deepBase, derived } = modernPaletteOklab(theme);
+  const palette = modernPaletteOklab(theme);
+  const { deepBase, derived } = palette;
   if (kind === "silk") {
-    const endBase: OklabTriple = [
-      theme.dark ? Math.min(0.44, deepBase[0] + 0.04) : Math.max(0.90, deepBase[0] - 0.015),
-      deepBase[1] + derived[2][1] * 0.18,
-      deepBase[2] + derived[2][2] * 0.18,
-    ];
-    return [
-      `radial-gradient(125% 90% at 22% 28% in oklch, ${toOklchCss(derived[0], 0.82)} 0%, ${toOklchCss(derived[0], 0.34)} 52%, ${toOklchCss(derived[0], 0)} 92%)`,
-      `radial-gradient(115% 95% at 78% 24% in oklch, ${toOklchCss(derived[1], 0.78)} 0%, ${toOklchCss(derived[1], 0.28)} 48%, ${toOklchCss(derived[1], 0)} 88%)`,
-      `radial-gradient(120% 105% at 62% 82% in oklch, ${toOklchCss(derived[2], 0.84)} 0%, ${toOklchCss(derived[2], 0.32)} 50%, ${toOklchCss(derived[2], 0)} 90%)`,
-      `radial-gradient(108% 92% at 16% 78% in oklch, ${toOklchCss(derived[3], 0.70)} 0%, ${toOklchCss(derived[3], 0.24)} 46%, ${toOklchCss(derived[3], 0)} 86%)`,
-      `linear-gradient(132deg in oklch, ${toOklchCss(deepBase, 1)} 0%, ${toOklchCss(endBase, 1)} 100%)`,
-    ].join(", ");
+    const stops = silkStops(palette).map((stop, i) => `${toOklchCss(stop)} ${i * 20}%`);
+    return `linear-gradient(45deg in oklch, ${stops.join(", ")})`;
   }
-  const endBase: OklabTriple = [
-    theme.dark ? Math.min(0.44, deepBase[0] + 0.035) : Math.max(0.90, deepBase[0] - 0.015),
-    deepBase[1],
-    deepBase[2],
-  ];
+  const corners = [["0% 0%", derived[0]], ["100% 0%", derived[1]], ["100% 100%", derived[2]], ["0% 100%", derived[3]]] as const;
   return [
-    `radial-gradient(110% 105% at ${ANCHORS[0]![0] * 100}% ${ANCHORS[0]![1] * 100}% in oklch, ${toOklchCss(derived[0], 0.88)} 0%, ${toOklchCss(derived[0], 0.35)} 48%, ${toOklchCss(derived[0], 0)} 88%)`,
-    `radial-gradient(108% 102% at ${ANCHORS[1]![0] * 100}% ${ANCHORS[1]![1] * 100}% in oklch, ${toOklchCss(derived[1], 0.82)} 0%, ${toOklchCss(derived[1], 0.30)} 46%, ${toOklchCss(derived[1], 0)} 86%)`,
-    `radial-gradient(115% 110% at ${ANCHORS[2]![0] * 100}% ${ANCHORS[2]![1] * 100}% in oklch, ${toOklchCss(derived[2], 0.86)} 0%, ${toOklchCss(derived[2], 0.34)} 50%, ${toOklchCss(derived[2], 0)} 90%)`,
-    `radial-gradient(105% 100% at ${ANCHORS[3]![0] * 100}% ${ANCHORS[3]![1] * 100}% in oklch, ${toOklchCss(derived[3], 0.72)} 0%, ${toOklchCss(derived[3], 0.26)} 45%, ${toOklchCss(derived[3], 0)} 85%)`,
-    `linear-gradient(155deg in oklch, ${toOklchCss(deepBase, 1)} 0%, ${toOklchCss(endBase, 1)} 100%)`,
+    ...corners.map(([at, colour]) => `radial-gradient(85% 85% at ${at} in oklch, ${toOklchCss(colour, 0.95)} 0%, ${toOklchCss(colour, 0.4)} 45%, ${toOklchCss(colour, 0)} 100%)`),
+    `linear-gradient(${toOklchCss(deepBase)}, ${toOklchCss(deepBase)})`,
   ].join(", ");
 }
 
@@ -123,47 +126,31 @@ function bezier3(c0: OklabTriple, c1: OklabTriple, c2: OklabTriple, t: number): 
   ];
 }
 
-/** Evaluates the exact OKLab colour at normalized top-left coordinate `(px, py)` for `mesh` or `silk`. */
-export function evaluateShaderOklab(theme: Theme, kind: ShaderBackgroundKind, px: number, py: number, aspect = 16 / 10): [number, number, number] {
-  const { deepBase, derived } = modernPaletteOklab(theme);
+/** The ribbon coordinate of Silk at normalized top-left `(px, py)`: the diagonal position, bent by two sines along the ribbon. */
+function silkRibbon(px: number, py: number): number {
+  const { a1, f1, p1, a2, f2, p2 } = SILK_WARP;
+  const along = (px + py) / 2;
+  const across = (px - py + 1) / 2;
+  return across + a1 * Math.sin(2 * Math.PI * f1 * along + p1) + a2 * Math.sin(2 * Math.PI * f2 * along + p2);
+}
+
+/** Evaluates the exact OKLab colour at normalized top-left coordinate `(px, py)` for `mesh` or `silk` (the same maths as the GLSL below). */
+export function evaluateShaderOklab(theme: Theme, kind: ShaderBackgroundKind, px: number, py: number): [number, number, number] {
+  const palette = modernPaletteOklab(theme);
   if (kind === "mesh") {
-    const grid: readonly OklabTriple[] = [
-      derived[0], deepBase, derived[1],
-      deepBase, derived[0], derived[2],
-      derived[3], derived[2], deepBase,
-    ];
-    const bell = 4 * px * (1 - px) * py * (1 - py);
-    let qx = px - (0.58 - 0.5) * bell * 0.72 + 0.045 * Math.sin(py * Math.PI) * Math.cos(px * Math.PI + SHARED_SEED * 0.1);
-    let qy = py - (0.42 - 0.5) * bell * 0.72 + 0.038 * Math.sin(px * Math.PI) * Math.sin(py * Math.PI + SHARED_SEED * 0.07);
-    qx = Math.max(0, Math.min(1, qx));
-    qy = Math.max(0, Math.min(1, qy));
-    const r0 = bezier3(grid[0]!, grid[1]!, grid[2]!, qx);
-    const r1 = bezier3(grid[3]!, grid[4]!, grid[5]!, qx);
-    const r2 = bezier3(grid[6]!, grid[7]!, grid[8]!, qx);
-    return bezier3(r0, r1, r2, qy);
+    const grid = meshGrid(palette);
+    const r0 = bezier3(grid[0]!, grid[1]!, grid[2]!, px);
+    const r1 = bezier3(grid[3]!, grid[4]!, grid[5]!, px);
+    const r2 = bezier3(grid[6]!, grid[7]!, grid[8]!, px);
+    return bezier3(r0, r1, r2, py);
   }
-  const s = SHARED_SEED;
-  const qx = Math.sin(py * 2.1 + s * 0.13) + 0.55 * Math.cos(px * 1.7 - py * 1.3 + s * 0.07);
-  const qy = Math.cos(px * 2.0 - s * 0.11) + 0.55 * Math.sin(py * 1.6 + px * 1.2 - s * 0.05);
-  const rx = Math.sin((py + 0.28 * qy) * 2.4 + 0.9 + s * 0.09);
-  const ry = Math.cos((px + 0.28 * qx) * 2.3 - 0.7 + s * 0.06);
-  const wx = px + 0.16 * qx + 0.09 * rx;
-  const wy = py + 0.16 * qy + 0.09 * ry;
-  let wSum = 0.52;
-  let L = deepBase[0] * wSum;
-  let a = deepBase[1] * wSum;
-  let b = deepBase[2] * wSum;
-  const sigma2 = 0.44;
-  for (let i = 0; i < 4; i++) {
-    const dx = (wx - ANCHORS[i]![0]) * aspect * 0.75;
-    const dy = wy - ANCHORS[i]![1];
-    const g = Math.exp(-(dx * dx + dy * dy) / sigma2);
-    L += derived[i]![0] * g;
-    a += derived[i]![1] * g;
-    b += derived[i]![2] * g;
-    wSum += g;
-  }
-  return [L / wSum, a / wSum, b / wSum];
+  const stops = silkStops(palette);
+  const f = Math.min(1, Math.max(0, silkRibbon(px, py))) * (stops.length - 1);
+  const i = Math.min(stops.length - 2, Math.floor(f));
+  const k = f - i;
+  const e = k * k * (3 - 2 * k);
+  const a = stops[i]!, b = stops[i + 1]!;
+  return [a[0] + (b[0] - a[0]) * e, a[1] + (b[1] - a[1]) * e, a[2] + (b[2] - a[2]) * e];
 }
 
 /** One sampled point of a shader background, matching `GradientSample` for contrast audits. */
@@ -237,25 +224,18 @@ float triDither(vec2 p) {
 }
 `;
 
-/** C-infinity Bernstein 3x3 Bezier OKLab surface + 1-LSB IGN triangular dither (SwiftUI MeshGradient parity). */
+/** C-infinity Bernstein 3x3 Bezier OKLab surface + 1-LSB IGN triangular dither. */
 const FS_MESH = `#version 300 es
 precision highp float;
 in vec2 uv; out vec4 o;
 uniform vec3 grid[9];
-uniform vec2 centerPt;
-uniform float uSeed;
 ${COMMON_GLSL}
 vec3 bezier3(vec3 c0, vec3 c1, vec3 c2, float t) {
   float u = 1.0 - t;
   return u * u * c0 + 2.0 * u * t * c1 + t * t * c2;
 }
 void main() {
-  vec2 p = vec2(uv.x, 1.0 - uv.y);
-  float bell = 4.0 * p.x * (1.0 - p.x) * p.y * (1.0 - p.y);
-  vec2 q = p - (centerPt - vec2(0.5)) * bell * 0.72;
-  q.x += 0.045 * sin(p.y * 3.14159265) * cos(p.x * 3.14159265 + uSeed * 0.1);
-  q.y += 0.038 * sin(p.x * 3.14159265) * sin(p.y * 3.14159265 + uSeed * 0.07);
-  q = clamp(q, 0.0, 1.0);
+  vec2 q = vec2(uv.x, 1.0 - uv.y);
   vec3 r0 = bezier3(grid[0], grid[1], grid[2], q.x);
   vec3 r1 = bezier3(grid[3], grid[4], grid[5], q.x);
   vec3 r2 = bezier3(grid[6], grid[7], grid[8], q.x);
@@ -265,40 +245,24 @@ void main() {
   o = vec4(clamp(srgb, 0.0, 1.0), 1.0);
 }`;
 
-/** C-infinity trigonometric domain-warped normalized Gaussian OKLab field + 1-LSB IGN triangular dither. */
+/** Diagonal ribbons: a warped diagonal coordinate looks up a smooth six-stop ramp in OKLab, then 1-LSB IGN triangular dither. */
 const FS_SILK = `#version 300 es
 precision highp float;
 in vec2 uv; out vec4 o;
-uniform vec3 cBase;
-uniform vec3 cols[4];
-uniform vec2 anchors[4];
-uniform float aspect;
-uniform float uSeed;
+uniform vec3 stops[6];
+uniform vec3 warp1;
+uniform vec3 warp2;
 ${COMMON_GLSL}
-vec2 silkWarp(vec2 p, float s) {
-  vec2 q = vec2(
-    sin(p.y * 2.1 + s * 0.13) + 0.55 * cos(p.x * 1.7 - p.y * 1.3 + s * 0.07),
-    cos(p.x * 2.0 - s * 0.11) + 0.55 * sin(p.y * 1.6 + p.x * 1.2 - s * 0.05)
-  );
-  vec2 r = vec2(
-    sin((p.y + 0.28 * q.y) * 2.4 + 0.9 + s * 0.09),
-    cos((p.x + 0.28 * q.x) * 2.3 - 0.7 + s * 0.06)
-  );
-  return p + 0.16 * q + 0.09 * r;
-}
 void main() {
   vec2 p = vec2(uv.x, 1.0 - uv.y);
-  vec2 w = silkWarp(p, uSeed);
-  float wSum = 0.52;
-  vec3 lab = cBase * wSum;
-  float sigma2 = 0.44;
-  for (int i = 0; i < 4; i++) {
-    vec2 d = (w - anchors[i]) * vec2(aspect * 0.75, 1.0);
-    float g = exp(-dot(d, d) / sigma2);
-    lab += cols[i] * g;
-    wSum += g;
-  }
-  lab /= wSum;
+  float along = (p.x + p.y) * 0.5;
+  float across = (p.x - p.y + 1.0) * 0.5;
+  float t = across + warp1.x * sin(6.28318530718 * warp1.y * along + warp1.z) + warp2.x * sin(6.28318530718 * warp2.y * along + warp2.z);
+  float f = clamp(t, 0.0, 1.0) * 5.0;
+  int i = int(min(floor(f), 4.0));
+  float k = f - float(i);
+  k = k * k * (3.0 - 2.0 * k);
+  vec3 lab = mix(stops[i], stops[i + 1], k);
   vec3 srgb = linToSrgb(oklabToLin(lab));
   srgb += triDither(gl_FragCoord.xy) / 255.0;
   o = vec4(clamp(srgb, 0.0, 1.0), 1.0);
@@ -323,8 +287,9 @@ export function renderShaderToCanvas(
   glCanvas.height = h;
   const gl = glCanvas.getContext("webgl2", { preserveDrawingBuffer: true, antialias: false, powerPreference: "low-power" });
   if (!gl) return false;
-  // The fragment shaders and the contrast sampler both output sRGB.
-
+  if ("drawingBufferColorSpace" in gl) {
+    try { (gl as WebGL2RenderingContext & { drawingBufferColorSpace: string }).drawingBufferColorSpace = "display-p3"; } catch { /* sRGB default */ }
+  }
   const lose = (): void => {
     gl.getExtension("WEBGL_lose_context")?.loseContext();
     glCanvas.width = 0;
@@ -373,22 +338,14 @@ export function renderShaderToCanvas(
   gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
   gl.useProgram(program);
 
-  const { deepBase, derived } = modernPaletteOklab(theme);
+  const palette = modernPaletteOklab(theme);
   if (kind === "mesh") {
-    const grid = [
-      derived[0], deepBase, derived[1],
-      deepBase, derived[0], derived[2],
-      derived[3], derived[2], deepBase,
-    ].flat();
-    gl.uniform3fv(gl.getUniformLocation(program, "grid"), new Float32Array(grid));
-    gl.uniform2f(gl.getUniformLocation(program, "centerPt"), 0.58, 0.42);
-    gl.uniform1f(gl.getUniformLocation(program, "uSeed"), SHARED_SEED);
+    gl.uniform3fv(gl.getUniformLocation(program, "grid"), new Float32Array(meshGrid(palette).flat()));
   } else {
-    gl.uniform3fv(gl.getUniformLocation(program, "cBase"), new Float32Array(deepBase));
-    gl.uniform3fv(gl.getUniformLocation(program, "cols"), new Float32Array(derived.flat()));
-    gl.uniform2fv(gl.getUniformLocation(program, "anchors"), new Float32Array(ANCHORS.flat()));
-    gl.uniform1f(gl.getUniformLocation(program, "aspect"), w / h);
-    gl.uniform1f(gl.getUniformLocation(program, "uSeed"), SHARED_SEED);
+    const { a1, f1, p1, a2, f2, p2 } = SILK_WARP;
+    gl.uniform3fv(gl.getUniformLocation(program, "stops"), new Float32Array(silkStops(palette).flat()));
+    gl.uniform3f(gl.getUniformLocation(program, "warp1"), a1, f1, p1);
+    gl.uniform3f(gl.getUniformLocation(program, "warp2"), a2, f2, p2);
   }
   gl.viewport(0, 0, w, h);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -407,31 +364,86 @@ export function renderShaderToCanvas(
   return copied;
 }
 
+/** What a shader background host paints: the CSS picture (always) and, for a shader preset, which shader draws over it. */
+export interface BackdropSpec {
+  /** The page's CSS background image: a gradient, a flat colour, or the fallback picture of a shader preset. */
+  css: string;
+  /** The shader preset drawn over `css`: `mesh` or `silk` here, or the id of a Paper preset (drawn by the {@link PaperDriver}). */
+  kind?: string;
+}
+
+/** A Paper preset that is moving: it draws frames into the host's canvas until stopped. */
+export interface PaperAnimation {
+  /** Stops drawing and frees the WebGL context. The last frame stays in the canvas. */
+  stop(): void;
+  /** How many frames have been drawn so far. */
+  frames(): number;
+}
+
+/**
+ * The part of the Paper presets the host needs. It is implemented in the app (`paper-shaders.on-demand.ts`) because the shaders
+ * come from a third-party package that `packages/ui` does not depend on.
+ */
+export interface PaperDriver {
+  /**
+   * Draws one still frame of preset `id` into `target` and frees the WebGL context. The picture is laid out for a page of
+   * `cssWidth` by `cssHeight` and drawn with at most `maxPixels` pixels, so a small `target` shows the whole page in miniature.
+   * Resolves `false` when WebGL2 is not available or the page is hidden.
+   */
+  still(theme: Theme, id: string, target: HTMLCanvasElement, cssWidth: number, cssHeight: number, maxPixels: number): Promise<boolean>;
+  /** Starts moving preset `id` into `target` (same layout rules as `still`) at no more than {@link MAX_BACKDROP_FPS} frames a second; `undefined` when WebGL2 is not available. */
+  animate(theme: Theme, id: string, target: HTMLCanvasElement, cssWidth: number, cssHeight: number, maxPixels: number): PaperAnimation | undefined;
+}
+
+/** A page background is drawn with at most this many pixels, whatever the screen: it is soft, and the canvas is stretched to the page. */
+export const PAGE_BACKDROP_PIXELS = 1_000_000;
+
+/** A moving background never draws more than this many frames a second (owner, 2026-12-02: "at most 30 fps"). */
+export const MAX_BACKDROP_FPS = 30;
+
+/** What a host needs from the page beyond its parent element. */
+export interface ShaderBackdropOptions {
+  /** Loads the Paper driver; called the first time a Paper preset is shown. Leave out where Paper presets are not offered. */
+  paper?: () => Promise<PaperDriver>;
+  /** When the background may move. Leave out for stills only. */
+  motion?: BackdropMotion;
+}
+
 /** Diagnostic snapshot returned by {@link ShaderBackdropHost.state}. */
 export interface ShaderBackdropState {
-  kind: ShaderBackgroundKind | "none";
+  kind: string;
   renderedWithWebGL: boolean;
   glContextsReleased: number;
   width: number;
   height: number;
+  /** True while a Paper preset draws frames. */
+  moving: boolean;
+  /** How many moving frames have been drawn since the host was made. */
+  frames: number;
 }
 
 /** Handle returned by {@link createShaderBackdropHost}. */
 export interface ShaderBackdropHost {
   readonly root: HTMLElement;
-  /** Paints `kind` for `theme` once (or hides the backdrop when `kind` is `undefined`). */
-  set(theme: Theme, kind: ShaderBackgroundKind | undefined): void;
+  /** Paints `spec` for `theme` (or hides the backdrop when `spec` is `undefined`). Cheap when nothing changed. */
+  set(theme: Theme, spec: BackdropSpec | undefined): void;
   /** Current render state for checks and diagnostics. */
   state(): ShaderBackdropState;
+  /** Resolves when the shader of the last {@link set} has drawn (at once for a CSS-only background). */
+  settled(): Promise<void>;
   dispose(): void;
 }
 
 /**
- * Mounts a decorative, battery-free OKLab shader backdrop layer as the first child of `parent`.
- * Paints the pure CSS OKLCH fallback immediately, draws the WebGL2 still once into a 2D `<canvas>`
- * and releases the WebGL context at once. Re-renders only when theme, kind or settled viewport size changes.
+ * Mounts a decorative backdrop layer as the first child of `parent`. It paints `spec.css` at once (a gradient, a colour, or the
+ * fallback of a shader preset) and, for a shader preset, draws the shader over it into a static 2D `<canvas>` and releases the
+ * WebGL context. A Paper preset also moves when `options.motion` says so, at no more than {@link MAX_BACKDROP_FPS}, holding one
+ * WebGL context while it does. Re-renders only when theme, preset, colours or the settled viewport size change.
+ *
+ * What wakes this up: `set`, the window `resize` (settled 120 ms), and `options.motion`'s three events. While still, no timer,
+ * no animation frame and no WebGL context exists.
  */
-export function createShaderBackdropHost(parent: HTMLElement): ShaderBackdropHost {
+export function createShaderBackdropHost(parent: HTMLElement, options: ShaderBackdropOptions = {}): ShaderBackdropHost {
   const root = document.createElement("div");
   root.className = "ui-shader-backdrop";
   root.setAttribute("aria-hidden", "true");
@@ -440,80 +452,161 @@ export function createShaderBackdropHost(parent: HTMLElement): ShaderBackdropHos
   fallback.className = "ui-shader-backdrop-fallback";
   const canvas = document.createElement("canvas");
   canvas.className = "ui-shader-backdrop-canvas";
+  canvas.hidden = true;
   root.append(fallback, canvas);
   parent.prepend(root);
 
   let currentTheme: Theme | undefined;
-  let currentKind: ShaderBackgroundKind | undefined;
+  let currentSpec: BackdropSpec | undefined;
   let lastKey = "";
   let renderedWithWebGL = false;
   let glContextsReleased = 0;
   let resizeTimer = 0;
+  let animation: PaperAnimation | undefined;
+  /** Frames drawn by animations that have stopped. */
+  let frames = 0;
+  /** Counts draws, so a Paper still that finishes after a newer request is dropped. */
+  let generation = 0;
+  let pending: Promise<void> = Promise.resolve();
+  let driver: Promise<PaperDriver> | undefined;
 
-  /** Frees the static pixel buffer when there is no visible shader background. */
-  const clearPixels = (): void => {
-    clearTimeout(resizeTimer);
-    resizeTimer = 0;
-    canvas.width = 0;
-    canvas.height = 0;
-    canvas.hidden = true;
-    lastKey = "";
-    renderedWithWebGL = false;
+  const stopAnimation = (): void => {
+    if (animation) { frames += animation.frames(); animation.stop(); }
+    animation = undefined;
+    delete root.dataset.moving;
   };
 
-  /** Draws only when the rendered background key changes. */
+  /** The Paper preset whose still is on screen, once drawn: what {@link reconcile} may start moving. */
+  let ready: { paper: PaperDriver; theme: Theme; kind: string; cssW: number; cssH: number } | undefined;
+
+  /** Cancels stale renders and releases the backing store while no shader can show. */
+  const clearPixels = (): void => {
+    generation++;
+    ready = undefined;
+    stopAnimation();
+    clearTimeout(resizeTimer);
+    resizeTimer = 0;
+    canvas.width = canvas.height = 0;
+    canvas.hidden = true;
+    renderedWithWebGL = false;
+    delete root.dataset.webgl;
+    lastKey = "";
+    pending = Promise.resolve();
+  };
+
+  /** Starts or stops the movement so it matches what the motion state allows. Only reacts to a change; nothing runs in between. */
+  const reconcile = (): void => {
+    if (!ready) return;
+    const allowed = options.motion?.moving() ?? false;
+    if (allowed && !animation) {
+      animation = ready.paper.animate(ready.theme, ready.kind, canvas, ready.cssW, ready.cssH, PAGE_BACKDROP_PIXELS);
+      if (animation) root.dataset.moving = "";
+    } else if (!allowed && animation) stopAnimation();
+  };
+
   const draw = (): void => {
-    if (!currentTheme || !currentKind || document.hidden) {
+    if (!currentTheme || !currentSpec) {
       root.hidden = true;
       clearPixels();
       return;
     }
+    const theme = currentTheme;
+    const { css, kind } = currentSpec;
     root.hidden = false;
-    root.dataset.bgKind = currentKind;
-    fallback.style.backgroundImage = cssOklchBackdrop(currentTheme, currentKind);
+    root.dataset.bgKind = kind ?? "css";
+    fallback.style.backgroundImage = css;
+    if (!kind || document.hidden) {
+      clearPixels();
+      return;
+    }
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const rect = parent.getBoundingClientRect();
     const cssW = Math.max(1, Math.round(rect.width || window.innerWidth));
     const cssH = Math.max(1, Math.round(rect.height || window.innerHeight));
     const pxW = Math.round(cssW * dpr);
     const pxH = Math.round(cssH * dpr);
-    const key = `${cssOklchBackdrop(currentTheme, currentKind)}|${currentKind}|${pxW}x${pxH}`;
-    if (key === lastKey) return;
+    // The palette is part of the key: a custom theme edited in place keeps its name but not its colours.
+    const key = `${theme.name}|${theme.bg}|${theme.accent}|${theme.ansi[4]}|${theme.ansi[5]}|${theme.ansi[6]}|${kind}|${pxW}x${pxH}`;
+    if (key === lastKey) { reconcile(); return; }
     lastKey = key;
-    const ok = renderShaderToCanvas(currentTheme, currentKind, canvas, pxW, pxH);
-    renderedWithWebGL = ok;
-    if (ok) glContextsReleased += 1;
-    canvas.hidden = !ok;
-    root.dataset.webgl = ok ? "released" : "fallback";
-    root.dataset.glReleased = String(glContextsReleased);
+    ready = undefined;
+    stopAnimation();
+    canvas.hidden = true;
+    const mine = ++generation;
+    if (isOklab(kind)) {
+      const ok = renderShaderToCanvas(theme, kind, canvas, pxW, pxH);
+      renderedWithWebGL = ok;
+      if (ok) glContextsReleased += 1;
+      canvas.hidden = !ok;
+      root.dataset.webgl = ok ? "released" : "fallback";
+      root.dataset.glReleased = String(glContextsReleased);
+      pending = Promise.resolve();
+      return;
+    }
+    if (!options.paper) { canvas.hidden = true; return; }
+    driver ??= options.paper();
+    pending = driver.then(async (paper) => {
+      if (mine !== generation) return;
+      // A still may await texture load. Its pixels must not reach a newer preset or a closed page.
+      const image = document.createElement("canvas");
+      let ok = await paper.still(theme, kind, image, cssW, cssH, PAGE_BACKDROP_PIXELS);
+      if (mine !== generation) { image.width = image.height = 0; return; }
+      if (ok) {
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const target = canvas.getContext("2d");
+        if (target) target.drawImage(image, 0, 0);
+        else ok = false;
+      }
+      image.width = image.height = 0;
+      // A failed still (no WebGL2, or a hidden page) forgets its key, so the next motion event tries again.
+      if (!ok) lastKey = "";
+      renderedWithWebGL = ok;
+      if (ok) glContextsReleased += 1;
+      canvas.hidden = !ok;
+      root.dataset.webgl = ok ? "released" : "fallback";
+      root.dataset.glReleased = String(glContextsReleased);
+      if (ok) { ready = { paper, theme, kind, cssW, cssH }; reconcile(); }
+    }).catch(() => {
+      driver = undefined;
+      if (mine === generation) { clearPixels(); root.dataset.webgl = "fallback"; }
+    });
   };
 
-  /** Coalesces resize bursts into one render after the viewport settles. */
+  const isOklab = (kind: string): kind is ShaderBackgroundKind => kind === "mesh" || kind === "silk";
+
   const onResize = (): void => {
-    if (!currentKind || document.hidden) return;
+    if (!currentSpec?.kind || document.hidden) return;
     clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(() => { resizeTimer = 0; draw(); }, 120);
   };
   window.addEventListener("resize", onResize);
-  document.addEventListener("visibilitychange", draw);
+  /** Visibility controls pixel storage even on a browser with no Battery Status API. */
+  const visibility = (): void => { if (document.hidden) clearPixels(); else if (currentSpec?.kind) draw(); };
+  document.addEventListener("visibilitychange", visibility);
+  const offMotion = options.motion?.onChange(reconcile);
 
   return {
     root,
-    set(theme, kind) {
+    set(theme, spec) {
       currentTheme = theme;
-      currentKind = kind;
+      currentSpec = spec;
       draw();
     },
     state: () => ({
-      kind: currentKind ?? "none",
+      kind: currentSpec?.kind ?? "none",
       renderedWithWebGL,
       glContextsReleased,
       width: canvas.width,
       height: canvas.height,
+      moving: animation !== undefined,
+      frames: frames + (animation?.frames() ?? 0),
     }),
+    settled: () => pending,
     dispose() {
       window.removeEventListener("resize", onResize);
-      document.removeEventListener("visibilitychange", draw);
+      document.removeEventListener("visibilitychange", visibility);
+      offMotion?.();
       clearPixels();
       root.remove();
     },

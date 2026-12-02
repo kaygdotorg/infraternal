@@ -173,4 +173,12 @@ Attribution and complete licence texts ship with the production build.
 
 The Tracer title pill uses Torph 0.1.4 under the MIT license. The license
 ships with the Tracer web assets as `licenses/Torph-MIT.txt`.
+
+### Paper Shaders
+
+The Marble, Whirl, Dust, Lava, Ribbon, Smoke and Halo backgrounds use the
+fragment shaders from [Paper Shaders](https://github.com/paper-design/shaders)
+0.0.83 under Apache-2.0. The license ships as `licenses/Apache-2.0.txt`.
+
+> Paper Shaders. Copyright 2026 Paper. Powered by Paper Shaders: https://shaders.paper.design
 [Source](https://github.com/lochie/torph)
