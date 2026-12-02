@@ -40,6 +40,8 @@ pub(crate) struct Review {
     pub conditional: Vec<PathBuf>,
     /// The journal already records this removal, so it continues where it stopped.
     pub resuming: bool,
+    /// The journal reserves the removal for a local `--keep` request.
+    pub(super) keeping: bool,
 }
 
 /// Select a committed Linux join or an unfinished removal of that join.
@@ -89,6 +91,7 @@ pub(super) fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Revi
             paths,
             conditional,
             resuming: false,
+            keeping: false,
         });
     }
     let host = host(root, owner, &state)?;
@@ -110,11 +113,12 @@ pub(super) fn review_at(root: &Path, owner: u32, caller: u32) -> io::Result<Revi
         paths,
         conditional: Vec::new(),
         resuming: state.uninstalling.is_some(),
+        keeping: state.keeping,
     })
 }
 
 /// Read the still-owned enrollment or the host journaled before removal started.
-fn host(root: &Path, owner: u32, state: &Snapshot) -> io::Result<Uuid> {
+pub(super) fn host(root: &Path, owner: u32, state: &Snapshot) -> io::Result<Uuid> {
     if !state.committed {
         return Err(io::ErrorKind::NotFound.into());
     }
@@ -217,12 +221,6 @@ pub(super) fn remove_at(
     manager: impl Fn(&[&str]) -> io::Result<()>,
     retire: impl FnOnce(&Path, &Snapshot) -> io::Result<(Vec<String>, bool)>,
 ) -> io::Result<Vec<String>> {
-    // The unit a server's Remove set up deletes the data. With `--keep` it goes before
-    // this removal is recorded, so it can never finish a removal that stops partway. Its
-    // running helper also holds the journal, so this comes before the journal is opened.
-    if keep {
-        super::remote_uninstall::retire_unit(root, &manager)?;
-    }
     let (mut journal, state) = Journal::open_removal(root, owner)?;
     let current = fs::symlink_metadata(root.join(journal::NAME))?;
     if format!("{}:{}", current.dev(), current.ino()) != anchor
@@ -239,8 +237,12 @@ pub(super) fn remove_at(
     if keep {
         infraternal_plugin_api::uninstall_state::check_destination(&data, &backup, owner)?;
     }
-    if state.uninstalling.is_none() {
-        journal.start_removal(expected)?;
+    journal.ensure_removal(expected, &state, keep)?;
+    if keep {
+        // A helper that owns the lock makes the open above fail without
+        // stopping the unit. Once keep owns the lock, the helper cannot
+        // enter removal, and the synced choice fences it after a crash.
+        super::remote_uninstall::retire_unit(root, &manager)?;
     }
     if state.recorded_inode(&root.join(UNIT)) {
         manager(&["stop", SERVICE_NAME])?;

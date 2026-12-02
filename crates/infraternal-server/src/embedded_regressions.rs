@@ -1301,6 +1301,7 @@ async fn credited_output_queue_at_stream_capacity() {
     );
 }
 
+/// The embedded child gets its control socket and fresh stdin, with no extra handle.
 #[test]
 fn child_spawn_disposes_inherited_stdin() {
     use std::{
@@ -1314,7 +1315,7 @@ fn child_spawn_disposes_inherited_stdin() {
             .join(format!("stdin-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&directory).unwrap();
         let script = directory.join("child");
-        std::fs::write(&script, b"#!/bin/sh\nreadlink /proc/self/fd/0 >&3\n").unwrap();
+        std::fs::write(&script, b"#!/usr/bin/python3\nimport os, sys\nassert not os.path.exists('/proc/self/fd/50')\nos.write(int(sys.argv[3]), os.readlink('/proc/self/fd/0').encode())\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1338,7 +1339,9 @@ fn child_spawn_disposes_inherited_stdin() {
     }
     let (sender, receiver) = std::os::unix::net::UnixStream::pair().unwrap();
     drop(sender);
-    let output = Command::new(std::env::current_exe().unwrap())
+    let output = Command::new("/bin/bash")
+        .args(["-c", "exec 50</dev/null; exec \"$@\"", "embedded-fixture"])
+        .arg(std::env::current_exe().unwrap())
         .args(["--exact", NAME, "--nocapture"])
         .env("INFRATERNAL_STDIN_CHILD_TEST", "1")
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(receiver)))
@@ -1431,6 +1434,7 @@ fn runtime_shutdown_reaps_embedded_child_before_returning() {
     );
 }
 
+/// A server's blocked reload signal must never carry into the embedded child.
 #[test]
 fn server_reload_mask_is_not_inherited_by_embedded_children() {
     use std::{
@@ -1449,7 +1453,7 @@ fn server_reload_mask_is_not_inherited_by_embedded_children() {
             .join(format!("mask-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&directory).unwrap();
         let script = directory.join("child");
-        std::fs::write(&script, b"#!/usr/bin/python3\nimport os\nvalue=next(line.split()[1] for line in open('/proc/self/status') if line.startswith('SigBlk:'))\nos.write(3,(value+'\\n').encode())\n").unwrap();
+        std::fs::write(&script, b"#!/usr/bin/python3\nimport os, sys\nvalue=next(line.split()[1] for line in open('/proc/self/status') if line.startswith('SigBlk:'))\nos.write(int(sys.argv[3]),(value+'\\n').encode())\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let blocked = runtime.block_on(async {
@@ -1992,14 +1996,14 @@ async fn replacement_child_waits_for_the_retired_child_to_be_reaped() {
     // `kill -0` also succeeds for an unreaped zombie, so a predecessor counts as gone only once
     // the server has reaped it. Every child exits on its own after 6 s.
     let body = format!(
-        "#!/bin/sh\n\
+        "#!/bin/bash\n\
          cd '{}' || exit 2\n\
          trap '' TERM\n\
          if [ -s live ] && kill -0 \"$(cat live)\" 2>/dev/null; then echo \"$$ $(cat live)\" >> collisions; exit 1; fi\n\
          echo $$ > live\n\
          echo $$ >> started\n\
-         cat hello >&3\n\
-         if [ ! -e dropped ]; then : > dropped; cat close >&3; fi\n\
+         cat hello >&\"$3\"\n\
+         if [ ! -e dropped ]; then : > dropped; cat close >&\"$3\"; fi\n\
          exec sleep 6\n",
         directory.display()
     );

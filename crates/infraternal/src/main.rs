@@ -3686,7 +3686,6 @@ fn run_operator_action(action: &ActionDefinition, matches: &ArgMatches, json: bo
                     .map_or("", String::as_str),
                 host,
                 host_remove::Step::from_flags(matches.get_flag("finish")),
-                matches.get_flag("retain"),
                 json,
             );
         }

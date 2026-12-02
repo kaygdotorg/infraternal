@@ -87,11 +87,11 @@ pub fn session_locale_environment() -> Vec<(std::ffi::OsString, std::ffi::OsStri
     locale::environment()
 }
 
-/// Restore default child signal policy before exec, without changing the parent.
-/// Attach this before any caller-specific pre-exec setup.
+/// Restore default child signal policy and allow only standard handles at exec.
+/// Register any explicit descriptor handoffs afterwards. The parent retains its own handles.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn prepare_child(command: &mut std::process::Command) {
-    pty::prepare_child(command);
+    pty::prepare_helper_child(command);
 }
 
 /// Remember the transparent-huge-page (THP) policy this process was started
@@ -194,18 +194,28 @@ pub fn protect_login_process_at(path: &std::path::Path) -> std::io::Result<()> {
     pty::protect_login_process_at(path)
 }
 
-/// Admit the launch lifeline (the write end of a pipe) into the child by number, and return
-/// that number for `--lifeline-fd`. The parent keeps its own copy close-on-exec, so it never
-/// leaks to another child; drop the command after spawn, or this process holds the lifeline too.
-/// Register after `inherit_only_standard_descriptors`, which would otherwise close it.
+/// Admit one handle into the child and return its descriptor number for the child's arguments.
+/// The reserved copy stays close-on-exec in the parent. Drop the command after spawn to release it.
+/// Register after [`prepare_child`], which would otherwise close it at exec.
 /// # Errors
 /// Returns descriptor duplication failures.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn inherit_lifeline(
+pub fn inherit_child_descriptor(
     command: &mut std::process::Command,
-    write_end: &dyn std::os::fd::AsFd,
+    descriptor: &dyn std::os::fd::AsFd,
 ) -> std::io::Result<i32> {
-    pty::inherit_descriptor(command, write_end)
+    pty::inherit_descriptor(command, descriptor)
+}
+
+/// Keep an inherited private handle out of any programs started by the receiving process.
+/// # Errors
+/// Rejects standard handles and returns failures from setting close-on-exec.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn protect_inherited_child_descriptor(descriptor: i32) -> std::io::Result<()> {
+    if descriptor < 3 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    pty::set_cloexec(descriptor)
 }
 
 /// Hold the inherited lifeline for the life of this shim and mark it close-on-exec, so no program
@@ -217,19 +227,11 @@ pub fn hold_lifeline(descriptor: i32) -> std::io::Result<()> {
     pty::hold_lifeline(descriptor)
 }
 
-/// Let the child inherit only standard input, output and error: every other
-/// descriptor is marked close-on-exec after fork (an allowlist, #328 P1).
-/// Hooks the caller registers afterwards may still admit a named descriptor.
+/// Allow only standard handles for a caller that sets its own child signal policy.
+/// The post-fork hook can be followed by explicit descriptor handoffs.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn inherit_only_standard_descriptors(command: &mut std::process::Command) {
     pty::only_standard_descriptors(command);
-}
-
-/// Apply child signal policy and close the trusted fd3 before direct exec.
-/// This avoids an intermediate shell changing `/proc/self/exe` for anonymous images.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn prepare_child_without_control(command: &mut std::process::Command) {
-    pty::prepare_child_without_control(command);
 }
 
 /// Ensure a Linux child exits if its infraternal owner exits before the child.
@@ -259,6 +261,7 @@ pub fn reserve_proxy_descriptor(
 /// [`reserve_proxy_descriptor`] on Linux, so Command cannot allocate a private pipe there.
 /// Only standard input, output, error and the mapped descriptors survive exec. This hook
 /// marks all other descriptors CLOEXEC before mapping, preserving the private spawn-error pipe.
+/// It resets the signal policy before arming the signal that binds the child to its parent.
 /// Overlapping mappings are copied through temporary slots above every destination before
 /// credentials are dropped. Sources already at their targets have CLOEXEC cleared. The working
 /// directory is entered before remapping, while its pinned descriptor is intact and the parent
@@ -311,14 +314,6 @@ pub fn prepare_spawn(attributes: &mut nix::spawn::PosixSpawnAttr) -> nix::Result
             | nix::spawn::PosixSpawnFlags::POSIX_SPAWN_SETSIGMASK
             | nix::spawn::PosixSpawnFlags::POSIX_SPAWN_SETSIGDEF,
     )
-}
-
-/// Exclude the borrowed leg-B descriptor at exec and reset child signal state.
-/// Unlike closing fd3 before exec, CLOEXEC preserves a possible spawn-error
-/// pipe using that slot. The caller keeps ownership of its original descriptor.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn prepare_isolated_child(command: &mut std::process::Command) {
-    pty::prepare_isolated_child(command);
 }
 
 /// Establish a controller-owned child's independent session before fresh exec.
