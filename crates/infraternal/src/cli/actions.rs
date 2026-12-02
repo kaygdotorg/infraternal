@@ -822,6 +822,7 @@ fn up_system_action() -> ActionDefinition {
     .hidden()
 }
 
+/// Register skill discovery and the optional command path whose instructions it prints.
 fn skill_action() -> ActionDefinition {
     ActionDefinition::new(
         ["skill"],
