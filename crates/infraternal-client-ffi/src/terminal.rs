@@ -23,6 +23,16 @@ const INPUT_FLIGHT: usize = 4;
 const LAST_NATIVE_STREAM: u32 = 127;
 /// Bound admitted and filtered IDs together across an entire inventory walk.
 const MAX_HOST_INVENTORY: usize = 4096;
+/// Bound session snapshot JSON payloads on control subscription 1.
+const MAX_SESSIONS_EVENT_BYTES: usize = 64 * 1024;
+/// Bound the number of session IDs accepted in one session snapshot.
+const MAX_SESSION_IDS: usize = 512;
+/// Server-enforced resize bounds, validated before emitting a Resize frame.
+const MAX_RESIZE_COLS: u16 = 500;
+/// Maximum terminal rows accepted by the server's Resize handler.
+const MAX_RESIZE_ROWS: u16 = 300;
+/// Maximum pixel dimension accepted by the server's Resize handler.
+const MAX_RESIZE_PIXELS: u16 = 16_384;
 /// Requests a resumable connection on the next wire frame.
 const RESUME_NEXT: u64 = 1;
 /// Keep host inventory replies separate from open actions.
@@ -157,6 +167,10 @@ struct Attachment {
     head: usize,
     /// Whether the host confirmed replay and can now receive input.
     ready: bool,
+    /// Last cell grid `(cols, rows)` sent on this attachment, to suppress pixel-only bursts.
+    reported_grid: Option<(u16, u16)>,
+    /// True when a newer cell grid is waiting for in-flight input to drain before sending.
+    resize_pending: bool,
 }
 
 /// One session cursor and the state needed to rebuild its stream on reconnect.
@@ -343,6 +357,14 @@ impl TerminalClient {
     }
 
     /// Update both the stored fit and the attached terminal, when ready.
+    ///
+    /// Pixel-only changes with the same `(cols, rows)` are coalesced, and cell-grid
+    /// changes while input chunks are in flight wait until acknowledgements drain the
+    /// flight window so resize bursts cannot overflow the server's 8-slot input FIFO.
+    ///
+    /// # Errors
+    /// Returns [`TerminalError::InvalidFrame`] if dimensions are zero or exceed protocol
+    /// bounds, or [`TerminalError::Unavailable`] if the internal lock is poisoned.
     pub fn resize(
         &self,
         cols: u16,
@@ -350,7 +372,13 @@ impl TerminalClient {
         width: u16,
         height: u16,
     ) -> Result<TerminalUpdate, TerminalError> {
-        if cols == 0 || rows == 0 {
+        if cols == 0
+            || cols > MAX_RESIZE_COLS
+            || rows == 0
+            || rows > MAX_RESIZE_ROWS
+            || width > MAX_RESIZE_PIXELS
+            || height > MAX_RESIZE_PIXELS
+        {
             return Err(TerminalError::InvalidFrame);
         }
         let mut state = self.state()?;
@@ -362,8 +390,8 @@ impl TerminalClient {
         };
         state.grid = Some(grid);
         let mut output = TerminalUpdate::default();
-        if let Some(attachment) = state.attachment.as_ref().filter(|a| a.ready) {
-            grid.report(attachment.stream, &mut output)?;
+        if let Some(attachment) = state.attachment.as_mut().filter(|a| a.ready) {
+            attachment.maybe_report_resize(grid, &mut output)?;
         }
         Ok(output)
     }
@@ -412,6 +440,8 @@ impl State {
         self.host_ids.clear();
         if let Some(attachment) = &mut self.attachment {
             attachment.ready = false;
+            attachment.reported_grid = None;
+            attachment.resize_pending = false;
         }
     }
 
@@ -458,6 +488,8 @@ impl State {
             pending: Zeroizing::new(Vec::new()),
             head: 0,
             ready: false,
+            reported_grid: None,
+            resize_pending: false,
         });
         update
             .events
@@ -582,15 +614,18 @@ impl State {
             Frame::Event {
                 sub_id: 1,
                 event_json,
-            } => {
+            } if self.welcomed && event_json.len() <= MAX_SESSIONS_EVENT_BYTES => {
                 let result: Inventory = parse(event_json)?;
-                let mut ids = Vec::new();
                 if result.kind == "terminal.sessions.snapshot" {
+                    if result.session_ids.len() > MAX_SESSION_IDS {
+                        return Err(TerminalError::InvalidFrame);
+                    }
+                    let mut ids = Vec::with_capacity(result.session_ids.len());
                     for id in result.session_ids {
                         ids.push(uuid(&id)?.to_string());
                     }
+                    update.events.push(TerminalEvent::Sessions { ids });
                 }
-                update.events.push(TerminalEvent::Sessions { ids });
             }
             Frame::Close { .. } => {
                 self.disconnect();
@@ -695,6 +730,28 @@ impl Attachment {
         Ok(())
     }
 
+    /// Emit a Resize frame only when the cell grid changed and no input is in flight.
+    /// Otherwise mark a pending resize to flush once in-flight input drains.
+    fn maybe_report_resize(
+        &mut self,
+        grid: Grid,
+        update: &mut TerminalUpdate,
+    ) -> Result<(), TerminalError> {
+        let dims = (grid.cols, grid.rows);
+        if self.reported_grid == Some(dims) {
+            self.resize_pending = false;
+            return Ok(());
+        }
+        if !self.flight.is_empty() {
+            self.resize_pending = true;
+            return Ok(());
+        }
+        grid.report(self.stream, update)?;
+        self.reported_grid = Some(dims);
+        self.resize_pending = false;
+        Ok(())
+    }
+
     /// Deliver output, release confirmed input and handle the replay fence.
     fn receive(
         &mut self,
@@ -721,6 +778,11 @@ impl Attachment {
                 }
                 if self.ready {
                     self.flush_input(update)?;
+                    if self.resize_pending && self.flight.is_empty()
+                        && let Some(grid) = grid
+                    {
+                        self.maybe_report_resize(grid, update)?;
+                    }
                 }
             }
             Frame::Output { out_seq, bytes } if out_seq == self.output => {
@@ -783,7 +845,7 @@ impl Attachment {
                     self.flight.clear();
                     self.flush_input(update)?;
                     if let Some(grid) = grid {
-                        grid.report(self.stream, update)?;
+                        self.maybe_report_resize(grid, update)?;
                     }
                     self.ready = true;
                     update.events.push(TerminalEvent::Ready);
@@ -1145,5 +1207,139 @@ mod tests {
             [Some(1), Some(2), Some(4), Some(8), None]
         );
         assert!((0..5).all(|n| terminal_retry_delay(n, false).is_none()));
+    }
+
+    /// Control subscription 1 requires Welcome, ignores non-snapshot events without wiping
+    /// sessions, and bounds session_ids and payload size (J1709 P2 #5).
+    #[test]
+    fn session_events_require_welcome_preserve_list_and_enforce_limits() {
+        let client = TerminalClient::new();
+        client.connect().unwrap();
+        let snapshot = br#"{"kind":"terminal.sessions.snapshot","session_ids":["00000000-0000-0000-0000-000000000001"]}"#;
+        let mut raw = Vec::new();
+        encode_muxed_frame_into(
+            0,
+            &Frame::Event {
+                sub_id: 1,
+                event_json: snapshot,
+            },
+            &mut raw,
+        )
+        .unwrap();
+        assert!(client.receive(raw).is_err(), "Event before Welcome must fail");
+
+        welcome(&client, 1);
+        let first = receive(
+            &client,
+            0,
+            &Frame::Event {
+                sub_id: 1,
+                event_json: snapshot,
+            },
+        );
+        assert!(matches!(
+            first.events.as_slice(),
+            [TerminalEvent::Sessions { ids }] if ids.len() == 1
+        ));
+
+        let unavailable = receive(
+            &client,
+            0,
+            &Frame::Event {
+                sub_id: 1,
+                event_json: br#"{"kind":"terminal.sessions.unavailable","session_ids":[]}"#,
+            },
+        );
+        assert!(
+            unavailable.events.is_empty(),
+            "non-snapshot event must not wipe the session list"
+        );
+
+        let too_many: Vec<String> = (1..=MAX_SESSION_IDS + 1)
+            .map(|n| Uuid::from_u128(n as u128).to_string())
+            .collect();
+        let big = serde_json::json!({
+            "kind": "terminal.sessions.snapshot",
+            "session_ids": too_many,
+        })
+        .to_string();
+        let mut raw_big = Vec::new();
+        encode_muxed_frame_into(
+            0,
+            &Frame::Event {
+                sub_id: 1,
+                event_json: big.as_bytes(),
+            },
+            &mut raw_big,
+        )
+        .unwrap();
+        assert!(client.receive(raw_big).is_err());
+    }
+
+    /// Resize suppresses pixel-only changes and coalesces bursts while input is in flight
+    /// so rapid window drags during paste cannot overflow the server's 8-slot FIFO (J1709 P2 #6).
+    #[test]
+    fn resize_coalesces_pixel_changes_and_paces_around_in_flight_input() {
+        let client = TerminalClient::new();
+        let id = Uuid::from_u128(0x55);
+        client.connect().unwrap();
+        welcome(&client, 1);
+        client.select(id.to_string()).unwrap();
+        fence(&client, 0);
+
+        // Out-of-bounds dimensions are refused.
+        assert!(client.resize(0, 24, 800, 600).is_err());
+        assert!(client.resize(501, 24, 800, 600).is_err());
+        assert!(client.resize(80, 301, 800, 600).is_err());
+        assert!(client.resize(80, 24, 16_385, 600).is_err());
+
+        // First cell-grid resize emits one Frame::Resize.
+        let first = client.resize(80, 24, 800, 600).unwrap();
+        assert_eq!(first.messages.len(), 1);
+        // Pixel-only drag at the same (cols, rows) emits nothing.
+        let pixel_only = client.resize(80, 24, 804, 603).unwrap();
+        assert!(pixel_only.messages.is_empty());
+
+        // Start a paste that fills the input flight window.
+        let paste = client.input(vec![b'a'; MAX_INPUT_FRAME * 2]).unwrap();
+        assert_eq!(paste.messages.len(), 2);
+
+        // Rapid cell-grid drags while input is in flight emit zero Resize frames.
+        for cols in 81..=100 {
+            let drag = client.resize(cols, 25, cols * 10, 625).unwrap();
+            assert!(
+                drag.messages.is_empty(),
+                "resize during in-flight input must be coalesced"
+            );
+        }
+
+        // Partial Ack still has 1 frame in flight -> still no Resize frame.
+        let partial = receive(
+            &client,
+            1,
+            &Frame::Ack {
+                in_seq_acked: MAX_INPUT_FRAME as u64,
+            },
+        );
+        assert!(partial.messages.is_empty());
+
+        // Final Ack drains flight -> emits exactly one coalesced Resize for the final grid.
+        let drained = receive(
+            &client,
+            1,
+            &Frame::Ack {
+                in_seq_acked: (MAX_INPUT_FRAME * 2) as u64,
+            },
+        );
+        assert_eq!(drained.messages.len(), 1);
+        assert!(matches!(
+            decode_muxed_frame(&drained.messages[0]).unwrap().frame,
+            Frame::Resize {
+                cols: 100,
+                rows: 25,
+                px_w: 1000,
+                px_h: 625,
+            }
+        ));
     }
 }

@@ -202,8 +202,8 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
     private var drawing = false
     /// The engine or view changed since the last submission.
     private var dirty = true
-    /// The last backing size reported to the host.
-    private var geometry: SIMD2<UInt16> = .zero
+    /// The last cell grid reported to the host; pixel-only drags do not send resizes.
+    private var grid: SIMD2<UInt16> = .zero
 
     /// Compile the small glyph pipeline once and reserve one reusable instance buffer.
     init?(screen: NativeTerminalScreen, resize: @escaping (UInt16, UInt16, UInt16, UInt16) -> Void) {
@@ -256,7 +256,7 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
         if atlas == nil || abs(nextScale - scale) > 0.05 {
             atlas = TerminalAtlas(device: device, scale: nextScale)
             scale = nextScale
-            geometry = .zero
+            grid = .zero
         }
         guard let atlas else { return }
         let width = min(Int(view.drawableSize.width), Int(UInt16.max))
@@ -264,8 +264,9 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
         let fit = SIMD2(UInt16(width), UInt16(height))
         let cols = UInt16(max(1, min(240, width / Int(atlas.cell.x))))
         let rows = UInt16(max(1, min(160, height / Int(atlas.cell.y))))
-        if geometry != fit {
-            geometry = fit
+        let nextGrid = SIMD2(cols, rows)
+        if grid != nextGrid {
+            grid = nextGrid
             screen.fit(cols: cols, rows: rows, cell: atlas.cell)
             resize(cols, rows, fit.x, fit.y)
         }
