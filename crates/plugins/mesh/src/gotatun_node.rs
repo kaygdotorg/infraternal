@@ -1390,6 +1390,9 @@ impl RuntimeState {
         endpoint: SocketAddr,
         via_relay: bool,
     ) -> io::Result<()> {
+        // This write decides the peer's endpoint now; an earlier proof must not move it back.
+        #[cfg(feature = "relay")]
+        self.proofs.remove(&key);
         let device = self.device.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         // A late walk or relay callback must not recreate an identity removed by apply.
         if !self.installed_keys.contains(&key) {
@@ -1805,6 +1808,8 @@ impl RuntimeState {
     /// The device reported a fatal error: one of its packet tasks has ended. Stop the rest and
     /// schedule a rebuild; `mesh status` shows the engine stopped until then.
     async fn engine_stopped(&mut self) {
+        #[cfg(feature = "relay")]
+        self.proofs.clear();
         // Called only while no handshake task holds a clone, so this handle is the last one.
         if let Some(device) = self.device.take().and_then(Arc::into_inner) {
             device.stop().await;
@@ -1941,6 +1946,20 @@ impl RuntimeState {
             pre_admitted = true;
         }
         if !changed.is_empty() || !retired.is_empty() {
+            // Drop running direct proofs for retired or re-addressed peers before writing peers
+            // so an in-flight proof cannot overwrite the snapshot's endpoint (#580, J1707 P1).
+            #[cfg(feature = "relay")]
+            {
+                for key in &retired {
+                    self.proofs.remove(key);
+                }
+                for peer in &changed {
+                    let key = PublicKey(*peer.public_key.as_bytes());
+                    if !kept.contains(&key) {
+                        self.proofs.remove(&key);
+                    }
+                }
+            }
             // One device transaction: packet workers never see a half-applied snapshot.
             //
             // `add_or_update_peers` overwrites every field of a changed peer, including the
@@ -2047,6 +2066,8 @@ impl RuntimeState {
         self.restart_at = None;
         self.walks.clear();
         self.relayed.clear();
+        #[cfg(feature = "relay")]
+        self.proofs.clear();
     }
 }
 
@@ -4042,6 +4063,50 @@ mod tests {
                 .await
                 .expect("the proof ended at once")
                 .is_err()
+        );
+        // Moving the peer with `set_endpoint` while a proof runs must also abort the proof (#580, J1707 P1).
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        state
+            .prove_direct(peer_key, direct_addr, left, answered)
+            .await;
+        let other_addr = other.local_addr().expect("other address");
+        state
+            .set_endpoint(peer_key, other_addr, false)
+            .await
+            .expect("move peer to another endpoint");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), proof)
+                .await
+                .expect("set_endpoint must abort the running proof at once")
+                .is_err()
+        );
+        // If relayed data moves the endpoint back to the shim before `prove_direct` runs,
+        // `prove_direct` still re-points at `direct_addr` before its waited initiation (#580, J1707 P2).
+        state
+            .set_endpoint(peer_key, relay_addr, true)
+            .await
+            .expect("simulate relayed data moving endpoint back to shim");
+        let mut stale = [0_u8; 256];
+        while direct.try_recv_from(&mut stale).is_ok() {}
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        state
+            .prove_direct(peer_key, direct_addr, left, answered)
+            .await;
+        let (response, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            held_handshake_response(&direct, &mut peer),
+        )
+        .await
+        .expect("prove_direct must re-point at direct without stalling");
+        direct
+            .send_to(&response, initiator)
+            .await
+            .expect("deliver the direct reply");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), proof)
+                .await
+                .expect("direct reply finishes the proof")
+                .expect("proof channel stays open")
         );
         let (answered, proof) = tokio::sync::oneshot::channel();
         state

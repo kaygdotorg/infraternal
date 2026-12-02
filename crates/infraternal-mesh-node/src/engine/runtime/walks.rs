@@ -310,11 +310,14 @@ impl<H: HostNet> RuntimeState<H> {
     /// Reports an address inside the mesh, a peer the configuration does not install, or a
     /// device that rejected the update.
     pub(super) async fn set_endpoint(
-        &self,
+        &mut self,
         key: PublicKey,
         endpoint: SocketAddr,
         via_relay: bool,
     ) -> io::Result<()> {
+        // This write decides the peer's endpoint now; an earlier proof must not move it back.
+        #[cfg(feature = "relay")]
+        self.proofs.remove(&key);
         let address = endpoint.ip().to_canonical();
         if self.routes.contains(&address) {
             return Err(io::ErrorKind::InvalidInput.into());

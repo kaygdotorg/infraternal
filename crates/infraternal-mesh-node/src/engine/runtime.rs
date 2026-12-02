@@ -1219,6 +1219,7 @@ impl<H: HostNet> RuntimeState<H> {
         self.walks.clear();
         #[cfg(feature = "relay")]
         {
+            self.proofs.clear();
             self.relayed.clear();
             self.left_shims.clear();
             self.relay_mtus.clear();
@@ -1363,6 +1364,14 @@ impl<H: HostNet> RuntimeState<H> {
             admission.set_peers(previous_admitted.union(&admitted).copied());
             drop(admission);
             pre_admitted = true;
+        }
+        // Drop running direct proofs for retired or re-addressed peers before writing peers so
+        // an in-flight proof cannot overwrite the snapshot's endpoint (#580, J1707 P1).
+        #[cfg(feature = "relay")]
+        {
+            let readdressed = walks::readdressed(old_config.as_ref(), &config);
+            self.proofs
+                .retain(|key, _| admitted.contains(key) && !readdressed.contains(key));
         }
         // An authority replacement may have reached this path because the installed keys
         // disagreed with the snapshot. Rebuild from the complete list in that case.
@@ -1536,6 +1545,7 @@ impl<H: HostNet> RuntimeState<H> {
         self.route_mtus.clear();
         #[cfg(feature = "relay")]
         {
+            self.proofs.clear();
             self.relayed.clear();
             self.left_shims.clear();
             self.relay_mtus.clear();
@@ -3156,6 +3166,151 @@ mod relay_tests {
                 .await
                 .expect("a relay endpoint is refused at once")
                 .is_err()
+        );
+        let _ = paths.state.stop().await;
+    }
+
+    /// Moving a peer with `set_endpoint` aborts an in-flight direct proof so the proof cannot
+    /// overwrite the newer endpoint (#580, J1707 P1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_set_endpoint_aborts_running_direct_proof() {
+        use std::time::Duration;
+
+        let mut paths = two_paths().await;
+        let newer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let newer_addr = newer.local_addr().unwrap();
+
+        paths
+            .state
+            .force_handshake(paths.key, paths.relay_addr)
+            .await
+            .unwrap();
+        let _ = answer_initiation(&paths.relay, &mut paths.tunnel).await;
+        let left = paths
+            .state
+            .move_direct(paths.key, paths.direct_addr)
+            .await
+            .unwrap();
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        paths
+            .state
+            .prove_direct(paths.key, paths.direct_addr, left, answered)
+            .await;
+        let _ = answer_initiation(&paths.direct, &mut paths.tunnel).await;
+
+        paths
+            .state
+            .set_endpoint(paths.key, newer_addr, false)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), proof)
+                .await
+                .expect("set_endpoint must abort the running proof at once")
+                .is_err(),
+            "the aborted proof must not produce a result"
+        );
+        let endpoint = paths
+            .state
+            .counters()
+            .await
+            .unwrap()
+            .get(&paths.key)
+            .and_then(|c| c.endpoint);
+        assert_eq!(endpoint, Some(newer_addr));
+        let _ = paths.state.stop().await;
+    }
+
+    /// If relayed data moves the engine endpoint back to the relay shim before `prove_direct`
+    /// runs, the proof still points at the direct address before sending its waited initiation
+    /// instead of stalling for `ATTEMPT` (#580, J1707 P2).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_direct_proof_does_not_stall_when_relayed_data_moves_endpoint_before_prove() {
+        use std::time::Duration;
+
+        let mut paths = two_paths().await;
+        paths
+            .state
+            .force_handshake(paths.key, paths.relay_addr)
+            .await
+            .unwrap();
+        let _ = answer_initiation(&paths.relay, &mut paths.tunnel).await;
+        let left = paths
+            .state
+            .move_direct(paths.key, paths.direct_addr)
+            .await
+            .unwrap();
+        // Simulate relayed data moving the peer's endpoint back to the shim before prove starts.
+        paths
+            .state
+            .set_endpoint(paths.key, paths.relay_addr, true)
+            .await
+            .unwrap();
+
+        let (answered, proof) = tokio::sync::oneshot::channel();
+        paths
+            .state
+            .prove_direct(paths.key, paths.direct_addr, left, answered)
+            .await;
+        let (reply, engine) = tokio::time::timeout(
+            Duration::from_secs(1),
+            answer_initiation(&paths.direct, &mut paths.tunnel),
+        )
+        .await
+        .expect("direct proof must re-point at direct and send without a 6 s stall");
+        paths.direct.send_to(&reply, engine).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), proof)
+                .await
+                .expect("direct reply completes the proof")
+                .unwrap()
+        );
+        let _ = paths.state.stop().await;
+    }
+
+    /// A `recheck_direct` during an active `MoveDirect` proof is refused and leaves the
+    /// in-flight move proof running (#580, J1707 M7).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_recheck_direct_does_not_replace_active_move_proof() {
+        use std::time::Duration;
+
+        let mut paths = two_paths().await;
+        paths
+            .state
+            .force_handshake(paths.key, paths.relay_addr)
+            .await
+            .unwrap();
+        let _ = answer_initiation(&paths.relay, &mut paths.tunnel).await;
+        let left = paths
+            .state
+            .move_direct(paths.key, paths.direct_addr)
+            .await
+            .unwrap();
+        let (answered, move_proof) = tokio::sync::oneshot::channel();
+        paths
+            .state
+            .prove_direct(paths.key, paths.direct_addr, left, answered)
+            .await;
+        let _ = answer_initiation(&paths.direct, &mut paths.tunnel).await;
+        let (reply, engine) = answer_initiation(&paths.direct, &mut paths.tunnel).await;
+
+        let (recheck_tx, recheck_rx) = tokio::sync::oneshot::channel();
+        paths.state.recheck_direct(paths.key, recheck_tx).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), recheck_rx)
+                .await
+                .expect("recheck during an active move proof is refused at once")
+                .is_err()
+        );
+
+        paths.direct.send_to(&reply, engine).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), move_proof)
+                .await
+                .expect("the move proof stayed alive and completed")
+                .unwrap()
         );
         let _ = paths.state.stop().await;
     }
