@@ -209,7 +209,10 @@ mod dispatch_order {
     async fn a_refused_call_runs_nothing() {
         let host = Host {
             log: Log::default(),
-            admit: Some((Err(Refusal::ProofRequired), Ok(()))),
+            admit: Some((
+                Err(Refusal::Challenge(Challenge::RENEW_ADMIN_WINDOW)),
+                Ok(()),
+            )),
         };
         let (result, steps) = run(host, Effect::Write, Ok(1)).await;
         assert_eq!(result, Err("not permitted"));
@@ -251,4 +254,34 @@ mod dispatch_order {
             ["admit", "run", "recheck", "finish Err(\"not permitted\")"]
         );
     }
+}
+
+/// Both proof kinds use one event schema, with delivery fields only for an issued request.
+#[test]
+fn challenges_use_one_event_shape() {
+    use serde_json::json;
+
+    assert_eq!(
+        serde_json::to_value(ChallengeEvent::new("ssh.start", Challenge::APPROVE_ACTION)).unwrap(),
+        json!({
+            "type": "challenge", "code": "approval_needed", "error": "approval needed",
+            "action_id": "ssh.start", "challenge": {"kind": "passkey", "purpose": "approve_action"}
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(
+            ChallengeEvent::new("fixture.act", Challenge::Oidc).with_delivery(ChallengeDelivery {
+                request_id: "request".into(),
+                approval_url: "https://fixture.invalid/approve".into(),
+                user_code: "ABCD".into(),
+                expires: 1_800_000_000,
+            })
+        )
+        .unwrap(),
+        json!({
+            "type": "challenge", "code": "approval_needed", "error": "approval needed",
+            "action_id": "fixture.act", "challenge": {"kind": "oidc"},
+            "request_id": "request", "approval_url": "https://fixture.invalid/approve", "user_code": "ABCD", "expires": 1_800_000_000
+        })
+    );
 }

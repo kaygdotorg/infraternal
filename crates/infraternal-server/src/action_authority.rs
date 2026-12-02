@@ -32,7 +32,7 @@
 use crate::auth::Auth;
 use infraternal_plugin_api::{
     ADMIN_WINDOW_SECONDS, ActionDef, Operation,
-    authority::{ActionCall, Admission, Grant, Proof, Refusal, Surface},
+    authority::{ActionCall, Admission, Challenge, Grant, Proof, Refusal, Surface},
     fresh_session_tx,
     storage::begin_immediate,
 };
@@ -271,7 +271,7 @@ impl Gate {
                     return Err(Refusal::NotPermitted);
                 }
                 if action.proof() == Proof::EachTime {
-                    return Err(Refusal::ApprovalNeeded);
+                    return Err(Refusal::Challenge(Challenge::APPROVE_ACTION));
                 }
                 // D400: no grant and no tap for ordinary actions. Record the owner.
                 sqlx::query_scalar("SELECT id FROM users WHERE owner=1 ORDER BY id LIMIT 1")
@@ -306,11 +306,11 @@ impl Gate {
                         .await
                         .map_err(unavailable)?;
                         if !fresh {
-                            return Err(Refusal::ProofRequired);
+                            return Err(Refusal::Challenge(Challenge::RENEW_ADMIN_WINDOW));
                         }
                     }
                     // Spent only by that action's own bound ceremony (D336), never here.
-                    Proof::EachTime => return Err(Refusal::ApprovalNeeded),
+                    Proof::EachTime => return Err(Refusal::Challenge(Challenge::APPROVE_ACTION)),
                 }
                 Ok(Some(person.clone()))
             }
@@ -337,7 +337,7 @@ impl Gate {
                     return Err(Refusal::NotPermitted);
                 }
                 if approval {
-                    return Err(Refusal::ApprovalNeeded);
+                    return Err(Refusal::Challenge(Challenge::APPROVE_ACTION));
                 }
                 Ok(Some(person.clone()))
             }

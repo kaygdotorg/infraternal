@@ -100,16 +100,114 @@ impl ActionDef {
     }
 }
 
+/// The policy result that asks for a sign-in step before an action may continue (D427).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Challenge {
+    /// A recent browser tap or approval of these exact arguments.
+    Passkey {
+        /// What completing the tap proves.
+        purpose: PasskeyPurpose,
+    },
+    /// A step-up through the configured identity provider.
+    Oidc,
+}
+
+/// Why the route needs a passkey tap, separate from the adapter that displays it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasskeyPurpose {
+    /// Start a new browser admin window.
+    RenewAdminWindow,
+    /// Approve one action with the reviewed arguments.
+    ApproveAction,
+}
+
+impl Challenge {
+    /// The browser admin window has closed.
+    pub const RENEW_ADMIN_WINDOW: Self = Self::Passkey {
+        purpose: PasskeyPurpose::RenewAdminWindow,
+    };
+    /// The caller needs a tap bound to this exact action.
+    pub const APPROVE_ACTION: Self = Self::Passkey {
+        purpose: PasskeyPurpose::ApproveAction,
+    };
+
+    /// Stable code for this challenge on every surface and in the audit.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::RENEW_ADMIN_WINDOW => "proof_required",
+            Self::APPROVE_ACTION | Self::Oidc => "approval_needed",
+        }
+    }
+
+    /// Plain fallback for clients that render the server's error text.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::RENEW_ADMIN_WINDOW => crate::CONFIRM_AGAIN,
+            Self::APPROVE_ACTION | Self::Oidc => "approval needed",
+        }
+    }
+}
+
+/// The issued request a challenge can carry. The link and code must stay out of logs.
+#[derive(serde::Serialize)]
+pub struct ChallengeDelivery {
+    /// Stable request ID for resuming the same action.
+    pub request_id: String,
+    /// Opens the exact review. The adapter can render this as a QR code.
+    pub approval_url: String,
+    /// Short code that lets the person match the review to their request.
+    pub user_code: String,
+    /// Expiry of the request in Unix seconds.
+    pub expires: i64,
+}
+
+/// A typed event returned by the action route. Adapters render its contents (D427).
+#[derive(serde::Serialize)]
+pub struct ChallengeEvent<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    code: &'static str,
+    error: &'static str,
+    action_id: &'a str,
+    challenge: Challenge,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    delivery: Option<ChallengeDelivery>,
+}
+
+impl<'a> ChallengeEvent<'a> {
+    /// Create the event for the action ID the route resolved.
+    #[must_use]
+    pub const fn new(action_id: &'a str, challenge: Challenge) -> Self {
+        Self {
+            event_type: "challenge",
+            code: challenge.code(),
+            error: challenge.message(),
+            action_id,
+            challenge,
+            delivery: None,
+        }
+    }
+
+    /// Attach the bound request issued by the shared approval service.
+    #[must_use]
+    pub fn with_delivery(mut self, delivery: ChallengeDelivery) -> Self {
+        self.delivery = Some(delivery);
+        self
+    }
+}
+
 /// Why the check refused a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// The caller is unknown or no longer live, lacks the key scope, or holds no grant on the
     /// target.
     NotPermitted,
-    /// The caller may do this but must prove it again: the browser's admin window has closed.
-    ProofRequired,
-    /// This exact action needs its own bound passkey approval (D425).
-    ApprovalNeeded,
+    /// The caller has authority for the action and must complete this sign-in step.
+    Challenge(Challenge),
     /// The check could not be made, so nothing was allowed.
     Unavailable,
 }
@@ -120,8 +218,7 @@ impl Refusal {
     pub const fn message(self) -> &'static str {
         match self {
             Self::NotPermitted => "not permitted",
-            Self::ProofRequired => crate::CONFIRM_AGAIN,
-            Self::ApprovalNeeded => "approval needed",
+            Self::Challenge(challenge) => challenge.message(),
             Self::Unavailable => "action unavailable",
         }
     }
@@ -131,8 +228,7 @@ impl Refusal {
     pub const fn code(self) -> &'static str {
         match self {
             Self::NotPermitted => "not_permitted",
-            Self::ProofRequired => "proof_required",
-            Self::ApprovalNeeded => "approval_needed",
+            Self::Challenge(challenge) => challenge.code(),
             Self::Unavailable => "unavailable",
         }
     }
@@ -141,6 +237,60 @@ impl Refusal {
 impl From<Refusal> for &'static str {
     fn from(refusal: Refusal) -> Self {
         refusal.message()
+    }
+}
+
+/// A call failed with a known authority outcome or a fixed handler message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionError {
+    /// The governed route's refusal or challenge.
+    Refused(Refusal),
+    /// A fixed message from the handler.
+    Handler(&'static str),
+}
+
+impl ActionError {
+    /// The fallback message used by text-only callers.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Refused(refusal) => refusal.message(),
+            Self::Handler(message) => message,
+        }
+    }
+
+    /// Encode a challenge from this outcome for an adapter.
+    #[must_use]
+    pub const fn challenge_event(self, action_id: &str) -> Option<ChallengeEvent<'_>> {
+        match self {
+            Self::Refused(Refusal::Challenge(challenge)) => {
+                Some(ChallengeEvent::new(action_id, challenge))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl From<Refusal> for ActionError {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<&'static str> for ActionError {
+    /// Existing handlers use the shared admin-window message after their commit checks.
+    fn from(message: &'static str) -> Self {
+        if message == crate::CONFIRM_AGAIN {
+            Self::Refused(Refusal::Challenge(Challenge::RENEW_ADMIN_WINDOW))
+        } else {
+            Self::Handler(message)
+        }
+    }
+}
+
+impl AuditReason for ActionError {
+    fn reason(&self) -> &'static str {
+        self.message()
     }
 }
 

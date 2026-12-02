@@ -152,7 +152,7 @@ async fn only_the_local_operator_passes_without_a_grant_or_a_tap() {
     }
     assert_eq!(
         admit(&local(&pool, me), EACH_TIME).await.err(),
-        Some(Refusal::ApprovalNeeded)
+        Some(Refusal::Challenge(Challenge::APPROVE_ACTION))
     );
     let other = if me == 0 { 1000 } else { me + 1 };
     assert_eq!(
@@ -180,11 +180,11 @@ async fn a_browser_needs_the_grant_and_for_a_change_the_admin_window() {
     assert!(admit(&stale, READ).await.is_ok());
     assert_eq!(
         admit(&stale, CHANGE).await.err(),
-        Some(Refusal::ProofRequired)
+        Some(Refusal::Challenge(Challenge::RENEW_ADMIN_WINDOW))
     );
     assert_eq!(
         admit(&fresh, EACH_TIME).await.err(),
-        Some(Refusal::ApprovalNeeded)
+        Some(Refusal::Challenge(Challenge::APPROVE_ACTION))
     );
     for action in [READ, CHANGE, EACH_TIME] {
         assert_eq!(
@@ -334,7 +334,7 @@ async fn a_key_needs_its_scope_a_live_owner_and_never_starts_a_tap_each_time_act
     assert!(admit(&read, READ).await.is_ok());
     assert_eq!(
         admit(&write, EACH_TIME).await.err(),
-        Some(Refusal::ApprovalNeeded)
+        Some(Refusal::Challenge(Challenge::APPROVE_ACTION))
     );
     for (gate, action) in [
         (&read, CHANGE),

@@ -17,7 +17,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use infraternal_plugin_api::{
     ActionDef, DryRun, Effect, Operation, SocketHost,
-    authority::{ActionCall, Admission, Refusal, SURFACE_HEADER, Surface},
+    authority::{ActionCall, Admission, ChallengeEvent, Refusal, SURFACE_HEADER, Surface},
 };
 use infraternal_protocol::{Frame, decode_muxed_frame, encode_muxed_frame_into};
 use serde::Deserialize;
@@ -836,12 +836,11 @@ async fn governed_action(
     };
     let status = match (result.ok, refusal.get()) {
         (true, _) => StatusCode::OK,
-        (false, Some(Refusal::NotPermitted | Refusal::ProofRequired)) => StatusCode::FORBIDDEN,
-        (false, Some(Refusal::ApprovalNeeded)) => {
-            let refusal = Refusal::ApprovalNeeded;
+        (false, Some(Refusal::NotPermitted)) => StatusCode::FORBIDDEN,
+        (false, Some(Refusal::Challenge(challenge))) => {
             return (
                 StatusCode::PRECONDITION_REQUIRED,
-                Json(json!({"error": refusal.message(), "code": refusal.code()})),
+                Json(ChallengeEvent::new(action.id, *challenge)),
             )
                 .into_response();
         }
