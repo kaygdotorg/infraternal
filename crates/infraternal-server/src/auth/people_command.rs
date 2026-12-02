@@ -287,7 +287,7 @@ pub(super) struct PeopleCommands(Arc<Mutex<HashMap<String, Entry>>>);
 #[path = "root_install_approval.rs"]
 mod root_install;
 #[cfg(feature = "ssh")]
-pub(crate) use root_install::RootDecision;
+pub(crate) use root_install::{RootClaim, RootDecision};
 
 impl PeopleCommands {
     /// Start a request in a fixture with no network address.
@@ -672,7 +672,7 @@ impl PeopleCommands {
             "SELECT id,json_extract(detail_json,'$.action'),json_extract(detail_json,'$.target'),
                     action,json_extract(detail_json,'$.expires')
              FROM mesh_audit WHERE user_id=? AND resource=?
-             AND action IN ('approval.run','approval.refused','approval.asked','approval.expired')
+             AND action IN ('approval.run','approval.refused','approval.asked','approval.expired','approval.claimed')
              AND json_extract(detail_json,'$.key')=?
              AND (json_extract(detail_json,'$.action')=?)=?
              AND json_extract(detail_json,'$.expires')+?>MAX(?,unixepoch())
@@ -692,6 +692,7 @@ impl PeopleCommands {
             "approval.run" => ("done", "success"),
             "approval.refused" => ("refused", "refused"),
             "approval.expired" => ("expired", "expired"),
+            "approval.claimed" => ("checking", "outcome_not_recorded"),
             _ if expires <= now => {
                 audit_id = sqlx::query_scalar(
                     "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)

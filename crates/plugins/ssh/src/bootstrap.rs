@@ -653,6 +653,7 @@ impl Bootstrap {
             targets,
             credential,
             Vec::new(),
+            None,
         )
     }
 
@@ -681,18 +682,56 @@ impl Bootstrap {
             targets,
             credential,
             Vec::new(),
+            None,
         )
     }
 
     /// Start the same host-setup handler under a scope-checked API-key identity.
-    /// The bearer value never enters the SSH plugin; only its one-way id is retained.
     /// # Errors
-    /// Refuses malformed key ids and the ordinary bounded batch admission errors.
+    /// Refuses malformed key IDs and ordinary bounded batch admission errors.
     pub fn start_api_key(
         &self,
         owner: String,
         key_hash: String,
         targets: Vec<Target>,
+    ) -> Result<Batch, Failure> {
+        if targets
+            .iter()
+            .any(|target| target.mode == crate::model::InstallMode::Root)
+        {
+            return Err(Failure::unsupported("Root setup needs its exact approval."));
+        }
+        self.start_scoped_batch(owner, key_hash, uuid::Uuid::new_v4(), targets, None)
+    }
+
+    /// Run one previously claimed root setup with its already recorded attempt identity.
+    /// The producer calls the receipt hook even after the requesting stream closes.
+    /// # Errors
+    /// Refuses malformed identities and failures before the worker can start.
+    pub fn start_approved_root(
+        &self,
+        owner: String,
+        key_hash: String,
+        attempt: uuid::Uuid,
+        target: Target,
+        receipt: Box<dyn FnOnce(bool) + Send>,
+    ) -> Result<Batch, Failure> {
+        if target.mode != crate::model::InstallMode::Root {
+            return Err(Failure::unsupported(
+                "The approved request is for root setup.",
+            ));
+        }
+        self.start_scoped_batch(owner, key_hash, attempt, vec![target], Some(receipt))
+    }
+
+    /// Keep the scoped identity and attempt in the same runner entry point.
+    fn start_scoped_batch(
+        &self,
+        owner: String,
+        key_hash: String,
+        attempt: uuid::Uuid,
+        targets: Vec<Target>,
+        receipt: Option<Box<dyn FnOnce(bool) + Send>>,
     ) -> Result<Batch, Failure> {
         if !valid_api_key_hash(&key_hash) {
             return Err(Failure::unsupported("The access key is unavailable."));
@@ -700,13 +739,14 @@ impl Bootstrap {
         self.start_authority(
             Authority {
                 owner,
-                batch: uuid::Uuid::new_v4(),
+                batch: attempt,
                 session: None,
                 api_key_hash: Some(key_hash),
             },
             targets,
             None,
             Vec::new(),
+            receipt,
         )
     }
 
@@ -736,6 +776,7 @@ impl Bootstrap {
             targets,
             credential,
             auth_once,
+            None,
         )
     }
 
@@ -746,6 +787,7 @@ impl Bootstrap {
         targets: Vec<Target>,
         credential: Option<String>,
         auth_once: Vec<TargetAuth>,
+        receipt: Option<Box<dyn FnOnce(bool) + Send>>,
     ) -> Result<Batch, Failure> {
         if targets.is_empty()
             || targets.len() > 100
@@ -809,6 +851,7 @@ impl Bootstrap {
                 changed,
                 cancel,
                 socket_closed: watch::channel(false).0,
+                terminal_receipt: Mutex::new(receipt),
                 _permit: permit,
             }),
         };
@@ -2794,6 +2837,8 @@ pub(crate) struct BatchInner {
     changed: watch::Sender<u64>,
     pub(crate) cancel: watch::Sender<bool>,
     socket_closed: watch::Sender<bool>,
+    /// The approved single-target runner owns its independent completion action.
+    terminal_receipt: Mutex<Option<Box<dyn FnOnce(bool) + Send>>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -2900,6 +2945,12 @@ fn emit_with_leftovers(
         failure,
     });
     batch.changed.send_replace(sequence);
+    drop(history);
+    if matches!(step, Step::Done | Step::Failed)
+        && let Some(receipt) = lock(&batch.terminal_receipt).take()
+    {
+        receipt(step == Step::Done);
+    }
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

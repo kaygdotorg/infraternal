@@ -25,7 +25,7 @@ use infraternal_plugin_api::authority::{
     Surface,
 };
 #[cfg(feature = "remote")]
-use infraternal_plugin_ssh::model::{InstallMode, TargetAddress};
+use infraternal_plugin_ssh::model::TargetAddress;
 use infraternal_plugin_ssh::{
     auth_once::{OneUseAuth, TargetAuth},
     bootstrap::{Batch, Bootstrap},
@@ -511,6 +511,50 @@ async fn scoped_root_challenge(
     }
 }
 
+/// Attach an outcome writer to the claimed runner, independent of the socket lifetime.
+#[cfg(feature = "remote")]
+async fn start_approved_root(
+    api: &Api,
+    caller: &ApiKeyCaller,
+    owner: &str,
+    mut targets: Vec<Target>,
+    claim: crate::auth::RootClaim,
+) -> Result<Batch, infraternal_plugin_ssh::model::Failure> {
+    let target = targets
+        .pop()
+        .ok_or_else(|| infraternal_plugin_ssh::model::Failure::unsupported("Choose one target."))?;
+    let auth = api.auth.clone();
+    let request = claim.request.clone();
+    let receipt = Box::new(move |succeeded| {
+        tokio::spawn(async move {
+            if let Ok(time) = now()
+                && auth
+                    .finish_scoped_root_install(&request, succeeded, time)
+                    .await
+                    .is_err()
+            {
+                tracing::error!("Root setup receipt could not be recorded");
+            }
+        });
+    });
+    let result = api.runner.start_approved_root(
+        owner.to_owned(),
+        caller.identity.key_id.clone(),
+        claim.attempt,
+        target,
+        receipt,
+    );
+    if result.is_err()
+        && let Ok(time) = now()
+    {
+        let _ = api
+            .auth
+            .finish_scoped_root_install(&claim.request, false, time)
+            .await;
+    }
+    result
+}
+
 /// Keep the shared socket writer available in default builds without key support.
 async fn socket_authorized(
     api: &Api,
@@ -731,7 +775,8 @@ async fn run(
                             identity, &targets[0], caller.address, caller.surface, authorized_at,
                         ).await;
                         if let Ok(crate::auth::RootDecision::Needed(delivery)) = &decision {
-                            let mut approval = api.auth.action_approval_events(&delivery.request_id);
+                            let request_id = delivery.request_id.clone();
+                            let mut approval = api.auth.action_approval_events(&request_id);
                             let expires = delivery.expires;
                             let remain = expires.saturating_sub(authorized_at);
                             let deadline = tokio::time::sleep(Duration::from_secs(remain.clamp(0, 600).unsigned_abs()));
@@ -751,7 +796,7 @@ async fn run(
                                     send_live(socket, &api, &owner, token, &mut revocation, Some(r#"{"error":"Root install approval expired. Ask again."}"#.to_owned()), key_identity).await?;
                                     continue 'connection;
                                 }
-                                decision = api.auth.admit_scoped_root_install(identity, &targets[0], caller.address, caller.surface, time).await;
+                                decision = api.auth.resume_scoped_root_install(identity, &targets[0], &request_id, time).await;
                                 if !matches!(decision, Ok(crate::auth::RootDecision::Needed(_))) {
                                     break;
                                 }
@@ -841,11 +886,13 @@ async fn run(
                                         } else if !authorized_api_key(&api, &caller.identity, &owner).await {
                                             Err(infraternal_plugin_ssh::model::Failure::unsupported("The host action is no longer authorized."))
                                         } else {
-                                            api.runner.start_api_key(
-                                                owner.clone(),
-                                                caller.identity.key_id.clone(),
-                                                targets,
-                                            )
+                                            if let Some(claim) = root_approval.take() {
+                                                start_approved_root(&api, caller, &owner, targets, claim).await
+                                            } else {
+                                                api.runner.start_api_key(
+                                                    owner.clone(), caller.identity.key_id.clone(), targets,
+                                                )
+                                            }
                                         };
                                         let (state, result) = if outcome.is_ok() { ("complete", None) } else { ("failed", Some("handler_refused")) };
                                         let finished_at = now().unwrap_or(audit_time);
@@ -963,7 +1010,7 @@ async fn run(
                     #[cfg(feature = "remote")]
                     if batch.is_none() && let Some(request) = root_approval.take() {
                         let time = now().map_err(|()| SocketFailure::AuthorityUnavailable)?;
-                        api.auth.finish_scoped_root_install(&request, false, time).await
+                        api.auth.finish_scoped_root_install(&request.request, false, time).await
                             .map_err(|_| SocketFailure::AuthorityUnavailable)?;
                     }
                     send_live(socket, &api, &owner, token, &mut revocation, serde_json::to_string(&serde_json::json!({"error":error})).ok(), #[cfg(feature = "remote")] key_identity).await?;
@@ -991,20 +1038,6 @@ async fn run(
                 .await?;
             }
             for event in events {
-                #[cfg(feature = "remote")]
-                if matches!(
-                    event.step,
-                    infraternal_plugin_ssh::model::Step::Done
-                        | infraternal_plugin_ssh::model::Step::Failed
-                ) && let Some(request) = root_approval.take()
-                {
-                    let time = now().map_err(|()| SocketFailure::AuthorityUnavailable)?;
-                    let succeeded = event.step == infraternal_plugin_ssh::model::Step::Done;
-                    api.auth
-                        .finish_scoped_root_install(&request, succeeded, time)
-                        .await
-                        .map_err(|_| SocketFailure::AuthorityUnavailable)?;
-                }
                 // Revocation interrupts a stalled five-second send too. No remote
                 // mutation is admitted by a socket that has lost owner authority.
                 #[cfg(feature = "remote")]
