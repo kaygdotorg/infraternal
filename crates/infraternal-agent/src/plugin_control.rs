@@ -219,7 +219,7 @@ impl Registry {
                     mesh_state.as_deref(),
                     installation.as_ref(),
                     #[cfg(feature = "remote")]
-                    network_changes,
+                    network_changes.as_ref(),
                 )
             }))
         });

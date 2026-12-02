@@ -120,7 +120,7 @@ pub(crate) fn registry_at_with_mesh_state(
     mesh_state: Option<&std::path::Path>,
     installation: Option<&Installation>,
     #[cfg(feature = "remote")] network_changes: Option<
-        infraternal_plugin_api::network_change::NetworkChanges,
+        &infraternal_plugin_api::network_change::NetworkChanges,
     >,
 ) -> Result<PluginRegistry, PluginError> {
     #[cfg(any(
@@ -159,8 +159,8 @@ pub(crate) fn registry_at_with_mesh_state(
             infraternal_plugin_mesh::node_actions::MeshNodePlugin::new,
         );
         #[cfg(feature = "remote")]
-        let plugin = match network_changes.clone() {
-            Some(changes) => plugin.with_network_changes(changes),
+        let plugin = match network_changes {
+            Some(changes) => plugin.with_network_changes(changes.clone()),
             None => plugin,
         };
         plugin
@@ -284,7 +284,7 @@ pub(crate) fn registry_at_with_mesh_state(
             mesh_state.or(state),
             installation,
             #[cfg(feature = "remote")]
-            network_changes.clone(),
+            network_changes.cloned(),
         )?))?;
     } else {
         match infraternal_plugin_mesh::macos_helper::registration_for_current_user() {
@@ -300,7 +300,7 @@ pub(crate) fn registry_at_with_mesh_state(
                     mesh_state.or(state),
                     installation,
                     #[cfg(feature = "remote")]
-                    network_changes.clone(),
+                    network_changes.cloned(),
                 )?))?;
             }
             // A helper is installed but its registration cannot be checked: say so, instead
