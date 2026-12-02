@@ -6,6 +6,7 @@ import { expect, test } from "playwright/test";
 const fragment = `#action-approval=${"A".repeat(43)}`;
 
 test("an approval link hides its token and Cancel leaves the review untouched", async ({ page }) => {
+  await page.setViewportSize({ width: 393, height: 620 });
   await page.request.post("/__mock/reset");
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
   await page.route("**/auth/session", (route) => route.fulfill({ json: { user_id: "fixture-owner", hostname: "fixture", username: "owner" } }));
@@ -31,6 +32,6 @@ test("an approval link hides its token and Cancel leaves the review untouched", 
 
   await page.evaluate((hash) => { location.hash = hash; }, fragment);
   await page.getByRole("button", { name: "Refuse", exact: true }).click();
-  await expect(page.getByText("You refused this request.")).toBeVisible();
+  await expect(page.getByText("You refused this request.")).toBeInViewport({ ratio: 0.9 });
   expect(writes).toEqual(["/auth/action-approval-refuse"]);
 });
