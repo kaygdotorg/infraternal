@@ -68,3 +68,61 @@ pub(crate) async fn record_on_writer(
     };
     Ok(closed)
 }
+/// How long an open row may wait for its host to report the shell before the
+/// row counts as an abandoned reservation: longer than a permission lives (15
+/// minutes) plus the time a node needs to create the shell and report it.
+pub(crate) const RESERVATION_GRACE_SECONDS: i64 = 1_800;
+/// Most rows closed by one report, so a huge backlog yields between reports.
+const EXPIRE_BATCH: i64 = 500;
+
+/// Closes open rows of `host` that its census does not list and that are older
+/// than [`RESERVATION_GRACE_SECONDS`]: a direct permission records its row
+/// before the node creates the shell (so the server path can attach to it), and
+/// a permission nobody used would otherwise stay open forever, out of reach of
+/// the retention prune. `live` is the host's own authoritative census; a shell
+/// it lists is never touched, and a younger row may still be on its way. Returns
+/// how many rows were closed.
+///
+/// # Errors
+/// Reports a storage error; the next census tries again.
+pub(crate) async fn expire_unreported(
+    pool: &SqlitePool,
+    host: uuid::Uuid,
+    live: &[[u8; 16]],
+    now: i64,
+) -> Result<usize, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let candidates: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT id FROM terminal_sessions WHERE remote_host_id=? AND closed_at IS NULL \
+         AND created_at<=? ORDER BY created_at LIMIT ?",
+    )
+    .bind(host.as_bytes().as_slice())
+    .bind(now - RESERVATION_GRACE_SECONDS)
+    .bind(EXPIRE_BATCH)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut closed = 0;
+    for id in candidates {
+        if live.iter().any(|live| live.as_slice() == id.as_slice()) {
+            continue;
+        }
+        closed += usize::try_from(
+            sqlx::query(
+                "UPDATE terminal_sessions SET closed_at=? WHERE id=? AND closed_at IS NULL",
+            )
+            .bind(now)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected(),
+        )
+        .unwrap_or(0);
+    }
+    tx.commit().await?;
+    Ok(closed)
+}
+
+/// Tests of the abandoned-reservation expiry.
+#[cfg(test)]
+#[path = "terminal_remote_gone_tests.rs"]
+mod tests;

@@ -204,6 +204,17 @@ impl Inventory for Source {
                     }
                     snapshot
                 };
+                // A direct permission records its row before the node makes the
+                // shell; one nobody used would stay open forever. The host's own
+                // census says which rows have no shell.
+                if let crate::embedded::SessionInventoryState::Available(ids) = &snapshot
+                    && let Ok(now) = crate::runtime::unix_seconds()
+                    && crate::terminal_remote_gone::expire_unreported(&self.pool, id, ids, now)
+                        .await
+                        .is_ok_and(|closed| closed > 0)
+                {
+                    self.hosts.5.publish();
+                }
                 let current = matches!(
                     snapshot,
                     crate::embedded::SessionInventoryState::Available(_)
