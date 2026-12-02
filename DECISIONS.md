@@ -6166,3 +6166,56 @@ access (#341 B19).
      **Screen sharing**. Its three kinds are **Screen** (the whole screen),
      **App** (one app's window) and **Browser** (the server browser). They open
      in Console beside terminals. Older decisions keep their words.
+
+432. **Secrets import, screen sharing, the browser, two paths, shell answers
+     (owner, 2026-12-02, #609, #223, #580, #140, #686, #691, #643; amends D292,
+     D422, D426, D427, D428):** the owner agreed to the recommended option
+     unless a quote says otherwise.
+     - **Secrets import.** The ZIP reader is rawzip 0.5.3 with the decompressor
+       already in the product, plus our own checks (duplicate names, overlapping
+       entries, limits). A real import locks its memory and refuses when the
+       system refuses the lock.
+     - **VNC to a machine without our agent.** When the line drops after Secrets
+       locked, the person unlocks again before it reconnects ("agreed but how do
+       we associate one with the other?", still to be answered). An open session
+       stays open when Secrets locks. Text clipboard is automatic under its own
+       permission (amends the Send and Get of D292).
+     - **macOS first.** "please just target in-built macos screen sharing for
+       now". A dropped viewer: "we should make it extremely easy, with auto
+       reconnect".
+     - **Server browser.** Private Wayland with VP9 is the direction: "i think we
+       should measure a bit more though before fully deciding since a lot of
+       people would love to run browsers on vpses or headless machines".
+     - **Two paths.** "relay or direct should be the two paths and relays are
+       e2ee". The path through the server is deleted once every client we ship
+       works directly and nobody fell back for 14 days. While a machine cannot
+       be reached, sign-out ends its open connection when it is reachable again
+       or the pass runs out.
+     - **Approvals.** Deleting a published service needs only the admin window.
+       A release rollback is not a wipe (D410).
+     - **Workspaces.** After a restore (D295) the restored view opens and offers
+       this device's newer edits for recovery.
+     - **Floating terminal (amends D428).** No animation for keyboard actions:
+       "'keyboard picks open at once' is correct". The dock key is Ctrl+Shift+`,
+       rebindable. Its place is remembered per narrow and wide window.
+     - **Headings (clarifies D424, D427).** An information page shows its H1
+       under the pill at the top. While scrolling, "the pill should get replaced
+       by the header" (no text change inside the pill); "only scrolling all the
+       way to the top should restore the pill". The H1 at the top behaves
+       "exactly like the machine pill though: drag and drop, overflow menu,
+       etc".
+     - **Blur.** "the blur band is too long vertically, can we make the
+       progressive blur more like iOS 26 and less like iOS 27".
+     - **Backgrounds (amends D426).** Shaders get their own tab. "shaders should
+       be always moving and an info panel should appear that it results in
+       increased usage with a toggle that says 'Animate only on power'". "there
+       should also be an option to add/upload pictures."
+     - **Cheat sheet** (Cmd+/ or ?): it must not morph back to the top when it
+       closes.
+     - **Port.** "please make sure that the port is faithful to the mockup by
+       auditing as previously mentioned".
+     - **Docs-only changes** keep the full gate for now.
+     - **Editions (D430).** Approving a device by a tap is free; automatic
+       approval is paid. Sending events is paid. Personal keys are free;
+       organisation keys are paid (that concept does not exist yet). The device
+       health notice is free; rules on it are paid.
