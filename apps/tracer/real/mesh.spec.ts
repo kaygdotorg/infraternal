@@ -11,6 +11,7 @@
  * `INFRATERNAL_BIN` is the server binary, built from a scratch merge of mesh-api; the merge is never committed.
  */
 import { tracerEvidencePath } from "../test/evidence-path";
+import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { expect, test, type Page } from "playwright/test";
 import { WebSocket } from "ws";
@@ -46,6 +47,23 @@ test.beforeAll(async ({ browser }) => {
   await expect.poll(() => controls().some((c) => c.dir === "down" && c.type === "Result" && controls().some((u) => u.dir === "up" && u.detail === "mesh.list" && u.callId === c.callId)), { timeout: 20_000 }).toBe(true);
 });
 test.afterAll(async () => { await page?.context().close(); await server?.dispose(); });
+
+/** The made-up identity of the `n`th fixture host. */
+const hostId = (n: number): string => `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
+
+/** Registers `count` fixture hosts in the server's public host table: an enrolled mesh key always names a host (#722). */
+function addHosts(count: number): void {
+  const script = [
+    "import sqlite3,sys,uuid",
+    "db=sqlite3.connect(sys.argv[1],timeout=10)",
+    "owner=db.execute('SELECT id FROM users WHERE owner=1').fetchone()[0]",
+    "db.executemany(\"INSERT OR IGNORE INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(?,?,'rootful',0,1)\",[(uuid.UUID(int=0x00000000000040008000000000000000+n).bytes,owner) for n in range(int(sys.argv[2]))])",
+    "db.commit()",
+    "db.close()",
+  ].join("\n");
+  const result = spawnSync("python3", ["-c", script, resolve(server.dataDir, "infraternal.sqlite"), String(count)]);
+  expect(result.status).toBe(0);
+}
 
 /** True when the binary answers `mesh.list` for the signed-in owner (the Mesh API has landed in it). */
 const meshServed = (): boolean => {
@@ -100,8 +118,10 @@ test.describe("a server that serves the Mesh", () => {
     expect(controls().filter((c) => c.type === "Subscribe").map((c) => c.detail)).toContain("mesh");
     await page.keyboard.press("Control+Shift+Digit2");
     await expect(page.locator(".cl-meshstate")).toContainText("No hosts in the mesh yet");
+    // Fixture hosts 0..451: 450 and 451 for the two named here, 0..449 for the paging test below.
+    addHosts(452);
     for (const [i, name] of ["alpha", "bravo"].entries()) {
-      const r = await act("mesh.node.enroll", { name, public_key: Array.from({ length: 32 }, (_, k) => (k + i + 1) % 255 + 1) });
+      const r = await act("mesh.node.enroll", { name, host_id: hostId(450 + i), public_key: Array.from({ length: 32 }, (_, k) => (k + i + 1) % 255 + 1) });
       expect(r.ok).toBe(true);
     }
     await expect(page.locator('.cl[data-view="mesh"] .ui-window[data-window-id="n-alpha"]')).toBeVisible({ timeout: 15_000 });
@@ -130,7 +150,7 @@ test.describe("a server that serves the Mesh", () => {
     const decoder = new WebSocketFrameDecoder();
     const total = 450;
     let answered = 0, failed = 0;
-    const enrol = (i: number): void => socket.send(encodeMuxedFrame(0, { type: "Call", callId: i + 1, actionId: "mesh.node.enroll", inputJson: new TextEncoder().encode(JSON.stringify({ name: `bulk-${String(i).padStart(4, "0")}`, public_key: Array.from({ length: 32 }, (_, k) => (k === 0 ? (i % 250) + 1 : k === 1 ? Math.floor(i / 250) + 1 : k + 1)) })) }));
+    const enrol = (i: number): void => socket.send(encodeMuxedFrame(0, { type: "Call", callId: i + 1, actionId: "mesh.node.enroll", inputJson: new TextEncoder().encode(JSON.stringify({ name: `bulk-${String(i).padStart(4, "0")}`, host_id: hostId(i), public_key: Array.from({ length: 32 }, (_, k) => (k === 0 ? (i % 250) + 1 : k === 1 ? Math.floor(i / 250) + 1 : k + 1)) })) }));
     const finished = new Promise<void>((resolve, reject) => {
       socket.on("message", (data) => decoder.feed(new Uint8Array(Buffer.from(data as Buffer)), (_s: number, f: WireFrame) => {
         if (f.type === "Hello") socket.send(encodeMuxedFrame(0, { type: "Hello", version: 1, caps: 0n, clientInfo: "mesh-real-bulk" }));

@@ -136,3 +136,70 @@ Before decrypting or exposing any vault data, the client MUST verify all of the 
    - **Security argument:** Because the requester commits before seeing `app_pub` and reveals `req_pub` only after locking `app_pub`, a malicious server cannot learn `req_pub` before committing to `app_pub_M` and cannot change `req_pub_M` after seeing `app_pub`. Offline grinding is impossible in both directions: a malicious server has at most **one guess (`1 in 2^33`)** per user confirmation. Because the grant is encrypted and authenticated under the SAS-authenticated ECDH key, only the real approver can produce a valid `ApprovedUnlockGrant`.
    - **Enrolled device key & defense-in-depth:** When the approver's own trusted device record holds an enrolled P-256 public key for `pending.device_id` (never an unauthenticated server-supplied key), `pending.device_signature` over `infraternal/secrets/unlock-request-sig/v1|<user_id>|<request_id>|<device_id>|<device_name>|<req_pub_commitment>|<created_at>|<expires_at>` is **required** and its absence is refused; it complements and never replaces the commit-then-reveal SAS. On the requester, `complete_trusted_device_approval` requires explicit user word confirmation before decrypting `AccountDek`, sealing `DeviceLocalSeal` (`info = "infraternal/secrets/device-seal/v1|<user_id>|<device_id>"`), and entering `Unlocked`. Optional `VaultKeyWrap` confirmation with a locally pinned `account_key_binding` is defense-in-depth only: a brand-new account with no vault yet unlocks with `None`, and an unpinned server-supplied wrap is never treated as proof.
    - Cancelled, denied, expired, unconfirmed, mismatched, or tampered grants fail closed and leave the vault locked without writing a local seal.
+
+## 10. QR unlock of a signed-in device (D152, D153)
+
+A signed-in device that cannot unlock (the **new device**) shows a QR code. An unlocked device of the same account (the **phone**) scans it and seals the account key for it. The exchange is built in `crates/plugins/secrets/src/unlock/qr.rs`; the vector `contracts/vectors/secrets/qr-unlock-v1.json` fixes every derived value. The web app runs the same code as WebAssembly (`crates/plugins/secrets/wasm`, built by `scripts/build-secrets-wasm`; cost in `research/secrets-wasm/REPORT.md`). The server relay and its passkey tap are below. Signing a new device in by the same scan (the rest of D152) is a later part.
+
+**QR text** (never sent to the server; a browser does not send the part after `#`):
+
+`<origin>/unlock#v=1&r=<request_id>&h=<key_hash>&s=<qr_secret>`
+
+- `origin` is `https://`, a lowercase host and an optional port. The phone accepts only its own origin.
+- `request_id` and `qr_secret` are 32 random bytes each. `key_hash` is `SHA256("infraternal/secrets/qr/v1/new-device-key\0" || new_device_key)`.
+- The three values are canonical unpadded base64url, in this order, with nothing else.
+
+**Relayed messages** are JSON with no unknown fields; binary values are canonical unpadded base64url; public keys are 65-byte uncompressed P-256 points.
+
+| Message | From | Fields |
+| --- | --- | --- |
+| `QrStart` | new device | `purpose`, `request_id`, `device_name` (1 to 128 printable ASCII), `public_key` |
+| `QrRequest` | server | the `QrStart` fields, `account_id`, `device_id`, `source_address` (an IP address), `created_at`, `expires_at` (at most 60 s later) |
+| `QrApproval` | phone | `request_id`, `public_key`, `nonce` (12 bytes), `ciphertext` (48 bytes) |
+| `QrAnswer` | server | the `QrApproval` fields, `approver_device_id`, `expires_at` |
+
+The server takes accounts, devices, addresses and times from its own session and clock, never from a message body. `purpose` is `vault-unlock`.
+
+**Sealing.**
+
+- `info = "infraternal/secrets/qr/v1|<purpose>|<account_id>|<request_id>|<device_id>|<approver_device_id>"`
+- `key = HKDF-SHA256(ikm = shared_secret || qr_secret, salt = SHA256(new_device_key || approver_key), info)`, where `shared_secret` is the P-256 ECDH result of the two one-time keys.
+- `ciphertext = AES-256-GCM(key, nonce, account_key, aad = "<info>|<expires_at>")`.
+- The **approval digest**, which the passkey proof is bound to, is base64url of `SHA256("infraternal/secrets/qr/v1/approval\0" || request_id || "|" || public_key || "|" || nonce || "|" || ciphertext || "|")` over the `QrApproval` fields as written.
+
+**Rules.**
+
+1. The new device shows the code and takes exactly one `QrRequest` that echoes its `QrStart` and names its own account and device. It stops 60 s after the start by its own clock (10 s of skew allowed) and refuses a time before the start. One reply ends the request when it does not open or cannot be read. Cancelling ends only a waiting request.
+2. The phone checks, before it shows the confirmation: the request ID, the same account, another device, the key hash from the code, and that the request has not ended (10 s of skew) and does not end later than 70 s from now.
+3. The phone shows one confirmation with the device name and the source address, seals, and takes a passkey tap before it sends the approval. The device name is the new device's own claim. D153 also asks for an approximate location; until an offline location database is chosen, the address is shown.
+4. A phone approves a request ID at most once, remembering it for two minutes in memory; a reloaded page forgets, so the server rule below also holds.
+   Sealing checks again that the request is of the phone's own account and not the phone's own.
+5. The opened account key is held in memory only. A lock or a restart locks Secrets again.
+
+**Server rules** (table in `unlock/relay.rs`; routes in the server's auth adapter).
+
+1. Take the account and both devices from the authenticated sessions, never from a message.
+2. Keep a request in memory only and drop it when it ends, 60 s after it started.
+3. Accept one approval per request, only from another device of the same account.
+4. Accept an approval only with a fresh passkey proof for that request and that approval.
+
+**Routes** are `POST /auth/<name>` from a signed-in browser (session cookie and the app's origin; no API key). Bodies have no other fields.
+
+| Route | Body | Reply | Who |
+| --- | --- | --- | --- |
+| `secrets-unlock-start` | `QrStart` | `QrRequest` | new device |
+| `secrets-unlock-wait` | `{request_id}` | held until the end: `{"state":"approved","answer":QrAnswer}`, `{"state":"refused"}` or `{"state":"ended"}`; one wait per request | the asking session |
+| `secrets-unlock-read` | `{request_id}` | `QrRequest` | another session of the account |
+| `secrets-unlock-approve-start` | `{request_id, approval_digest}` | passkey request options with `ceremony` | the approving session |
+| `secrets-unlock-approve-finish` | `{ceremony, proof, approval}` | `{"ok":true}` | the same session |
+| `secrets-unlock-refuse` | `{request_id}` | `{"ok":true}` | phone (refuse) or asking session (cancel) |
+
+The phone seals first, starts the ceremony with the approval digest, takes the passkey tap and sends the approval with the proof. A ceremony serves one session, one request and one approval digest, once; a wrong session, request or approval leaves it in place; it makes no new sign-in. Errors: `400` malformed, `401` signed out or a refused proof, `404` `secrets_unlock_gone` (unknown, ended or another account's, alike), `409` `secrets_unlock_own`, `_answered`, `_reused` or `_waiting`, `429` over the limits: 3 open requests per account, 256 on the server, 30 started per account while their IDs are remembered (2 minutes). An answer and a refusal by the phone write one `mesh_audit` row (`secrets.unlock.approve` or `secrets.unlock.refuse`) naming both sessions, the device name and its address. The row is written, and committed, before the relay changes: a refusal or an approval that cannot be recorded changes nothing, and the waiting device learns of an answer only after its row exists. A refusal also drops the ceremony open for the request.
+
+Sealing marks the request ID used on the phone, before the tap. A user who cancels the tap cannot approve the same code again for two minutes; the web page must say so, or ask the new device for a new code.
+
+**What this protects against.** The server sees the messages and never the QR secret, a private key or the account key. Because the sealing key needs the QR secret, a server that changes a public key can neither read the account key nor forge an answer. In the web app the server also ships the code, so a server that ships bad code is outside this.
+
+**What it does not protect against.** The new device cannot authenticate the phone. Someone who **sees the code and also controls the relay** can give the new device a false account key, and can then read what that device wraps with it. They cannot read the real account key. A check of the received key against something the new device can trust is not designed yet.
+
+**In a browser.** The copies of keys and of the QR secret inside the WebAssembly module are wiped, and the module's exchange test searches its memory after lock. The one-time private key may remain in freed memory; without the QR secret it opens nothing. A script on the same page can read the module's memory while a session is unlocked. A page opened from a scanned code must remove the part after `#` from its history at once and never pass it into a sign-in redirect.

@@ -462,13 +462,11 @@ async fn exhausting_move_aside_names_does_not_make_a_reported_name_conflict() {
     occupied.extend([format!("mesh-{A}"), format!("mesh-{}-0", hidden.0)]);
     for (index, name) in occupied.iter().enumerate() {
         let key = [u8::try_from(index + 20).unwrap(); 32];
-        service
-            .execute(
-                "owner",
-                "mesh.node.enroll",
-                &serde_json::to_vec(&serde_json::json!({"name":name,"public_key":key})).unwrap(),
-                NOW,
-            )
+        // Rows no host owns, as an earlier release could enrol them (#722): they still hold names.
+        sqlx::query("INSERT INTO mesh_nodes(id,name,public_key) SELECT COALESCE(MAX(id),0)+1,?,? FROM mesh_nodes")
+            .bind(name)
+            .bind(key.as_slice())
+            .execute(&pool)
             .await
             .unwrap();
     }

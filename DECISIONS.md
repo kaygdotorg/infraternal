@@ -127,6 +127,20 @@ access (#341 B19).
       allows it ("i mean yes that's the entire point"). The AI agent never
       reads the key. A terminal reads a value only after a fresh human
       confirmation for that terminal session.
+    - *Release signing (owner, 2026-12-01):* the unattended release pipeline
+      may use the stored release signing credentials (Apple Developer ID
+      certificate, notarization key, release caller token). Stored SSH keys
+      stay owner-present only (D148). D224 unchanged: only the owner deploys
+      the signer Worker. The owner: "the rule that unattended work never uses
+      stored keys is stupid. releases would need it and it's faster!"
+      - Every credential the pipeline uses (listed 2026-12-01, #580, and
+        confirmed by the owner that day):
+        - the Apple Developer ID certificate and the notarization key;
+        - the release caller token;
+        - the R2 upload keys of the release bucket;
+        - the signer rollback token;
+        - the 1Password service token, read only, to fetch the certificate;
+        - the test admin passkey helper, on the test server only.
 
 ## Identity and access
 

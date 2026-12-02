@@ -1,13 +1,27 @@
 //! Resolves lockstep SSH and optional session payloads from signed releases, with a state-directory cache [220,224,225,255].
 use crate::release_verify::verify_release_file;
 use infraternal_plugin_ssh::{
-    install::PayloadSource, model::Failure, probe::Architecture, transport::Operation,
+    install::PayloadSource,
+    model::Failure,
+    probe::Architecture,
+    release_check::{HostTrust, SignedRelease},
+    transport::Operation,
 };
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::sync::Mutex;
+
+/// Cache folders of one version that hold its verified signed list: the list-only fetch first,
+/// then each place a download publishes a program with its metadata.
+const HELD_LISTS: [&str; 5] = [
+    "list",
+    "x86_64",
+    "aarch64",
+    "session/x86_64",
+    "session/aarch64",
+];
 
 /// Which release binary to fetch.
 #[derive(Clone, Copy)]
@@ -81,8 +95,80 @@ impl ReleasePayload {
             .await?
             .ok_or_else(|| Failure::install("the verified binary is unavailable."))
     }
+    /// The session-only image of `arch`, or `None` when the signed release does not list one.
     async fn resolve_session(&self, arch: Architecture) -> Result<Option<PathBuf>, Failure> {
         self.resolve_artifact(arch, Artifact::Session).await
+    }
+    /// The signed list a new host checks before it runs a program of this version (#721).
+    ///
+    /// A release build always has one: its own image and the add-host images are named in it.
+    /// Any download of this version already holds the list; otherwise the three small metadata
+    /// files are fetched once and kept in `releases/<version>/list`. A development build is not
+    /// published, so it has no list [225].
+    async fn host_trust(&self) -> Result<HostTrust, Failure> {
+        if self.development {
+            return Ok(HostTrust::Unsigned);
+        }
+        let fail = Failure::install;
+        private_directory(&self.cache).map_err(|_| fail("the release cache is unavailable."))?;
+        let version_dir = self.cache.join(&self.version);
+        private_directory(&version_dir).map_err(|_| fail("the release cache is unavailable."))?;
+        for held in HELD_LISTS {
+            let directory = version_dir.join(held);
+            if std::fs::symlink_metadata(&directory).is_ok() {
+                return self.signed_release(&directory).await;
+            }
+        }
+        // No wait on the download lock: a large program download must not delay a few small
+        // files. Concurrent first requests may each fetch them; one publishes.
+        let ready = version_dir.join(HELD_LISTS[0]);
+        let staging =
+            Staging::new(&version_dir).map_err(|_| fail("the release cache is unavailable."))?;
+        let base = format!("{}/releases/{}", self.origin, self.version);
+        for (file, limit) in [
+            ("SHA256SUMS", 65_536),
+            ("SHA256SUMS.sig", 1024),
+            ("VERSION", 128),
+        ] {
+            crate::release_http::download_progress(
+                &format!("{base}/{file}"),
+                &staging.path.join(file),
+                limit,
+                Some(&self.progress),
+            )
+            .await
+            .map_err(|error| fail(error.reason()))?;
+        }
+        // Only a verified list is published into the cache.
+        let trust = self.signed_release(&staging.path).await?;
+        std::fs::File::open(&staging.path)
+            .and_then(|file| file.sync_all())
+            .map_err(|_| fail("the release cache could not be saved."))?;
+        if std::fs::rename(&staging.path, &ready).is_err() {
+            // Another request published first; its verified copy stands.
+            return self.signed_release(&ready).await;
+        }
+        Ok(trust)
+    }
+    /// Verify the signed list and version in `directory`, then package the list for a host.
+    async fn signed_release(&self, directory: &Path) -> Result<HostTrust, Failure> {
+        // The name is in no list: this checks the signature and version, and no program file.
+        self.verify_cached(directory, "", Artifact::Session, true)
+            .await
+            .map_err(Failure::install)?;
+        let read = |name: &str| {
+            std::fs::read(directory.join(name))
+                .map_err(|_| Failure::install("the cached release could not be read."))
+        };
+        #[cfg(not(test))]
+        let signers = crate::release_verify::TRUST;
+        #[cfg(test)]
+        let signers = self
+            .trust
+            .as_deref()
+            .unwrap_or(crate::release_verify::TRUST);
+        SignedRelease::new(&read("SHA256SUMS")?, &read("SHA256SUMS.sig")?, signers)
+            .map(|release| HostTrust::Release(Arc::new(release)))
     }
     /// Acquire and authenticate one architecture image, reporting saved network bytes.
     async fn resolve_artifact(
@@ -216,6 +302,9 @@ impl PayloadSource for ReleasePayload {
     }
     fn session(&self, arch: Architecture) -> Operation<'_, Option<PathBuf>> {
         Box::pin(self.resolve_session(arch))
+    }
+    fn trust(&self) -> Operation<'_, HostTrust> {
+        Box::pin(self.host_trust())
     }
 }
 struct Staging {
