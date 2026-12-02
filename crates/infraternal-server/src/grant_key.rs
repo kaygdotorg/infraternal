@@ -45,7 +45,7 @@ pub(crate) struct Signed {
 
 impl GrantKeys {
     /// The nodes that hold a permission of each sign-in.
-    pub(crate) fn permits(&self) -> &crate::node_sign_in::NodePermits {
+    pub(crate) fn permits(&self) -> &Arc<crate::node_sign_in::NodePermits> {
         &self.1
     }
 

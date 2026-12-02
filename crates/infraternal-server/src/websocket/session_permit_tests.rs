@@ -361,24 +361,26 @@ async fn a_logout_takes_the_nodes_that_hold_a_permission_of_the_sign_in() {
     assert_eq!(fixture.checked(&reply).sign_in, Some(sign_in));
     // Another sign-in's permissions are remembered apart.
     let other = crate::node_sign_in::sign_in_id("another-hash");
-    fixture
-        .hosts
-        .grant_keys()
-        .permits()
-        .record(other, fixture.host, now() + 60, now());
+    let permits = fixture.hosts.grant_keys().permits();
+    permits.record(
+        other,
+        "someone",
+        "another-hash",
+        fixture.host,
+        &Default::default(),
+    );
+    // The record outlives the permission: it is kept for the sign-in's life.
+    assert_eq!(permits.held().len(), 2);
     fixture.state.auth.logout(TOKEN).await.unwrap();
-    assert!(
-        fixture
-            .hosts
-            .grant_keys()
-            .permits()
-            .take(sign_in)
-            .is_empty(),
-        "the logout took the node"
-    );
     assert_eq!(
-        fixture.hosts.grant_keys().permits().take(other),
-        vec![fixture.host],
-        "another sign-in is untouched"
+        permits.due(crate::node_sign_in::unix_now()),
+        vec![(sign_in, fixture.host)],
+        "the logout queued the end for the node"
     );
+    let held: Vec<_> = permits
+        .held()
+        .into_iter()
+        .map(|held| held.sign_in)
+        .collect();
+    assert_eq!(held, vec![other], "another sign-in is untouched");
 }

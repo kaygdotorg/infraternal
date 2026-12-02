@@ -135,7 +135,7 @@ pub(super) async fn permit(
         Grant::TerminalOpen {
             session: Uuid::new_v4(),
             account,
-            login,
+            login: login.clone(),
         }
     };
     let session = match &grant {
@@ -179,12 +179,15 @@ pub(super) async fn permit(
             .under_sign_in(sign_in),
         )
         .ok_or_else(unavailable)?;
-    // Remembered so a sign-out can tell this node (provisional).
-    state
-        .remote_hosts
-        .grant_keys()
-        .permits()
-        .record(sign_in, host, signed.expires_at, issued_at);
+    // Remembered for as long as the sign-in lives, so a sign-out, an expired
+    // session or a narrowed login rule can tell this node (provisional).
+    state.remote_hosts.grant_keys().permits().record(
+        sign_in,
+        user,
+        &crate::auth::hash(token),
+        host,
+        &login,
+    );
     let roots = signed
         .roots
         .iter()
