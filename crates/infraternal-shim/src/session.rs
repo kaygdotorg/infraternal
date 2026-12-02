@@ -1060,6 +1060,9 @@ fn run_configured(
         if exit.is_none()
             && let Some(status) = pty.child.try_wait()?
         {
+            if drained {
+                pty.program_status.records.prompt_or_exit();
+            }
             exit_deadline = Some(Instant::now() + retention.min(crate::ended::MAX_RETENTION));
             exit = Some(
                 status

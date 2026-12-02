@@ -248,6 +248,7 @@ impl Records {
         &self.records
     }
     /// Copies current records for the private shim response, resolving app inheritance.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn snapshot(&self) -> Vec<Record> {
         self.records()
             .iter()

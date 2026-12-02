@@ -485,6 +485,9 @@ impl Session {
                     .code()
                     .unwrap_or_else(|| -status.signal().unwrap_or(1)),
             );
+            if self.drained {
+                self.pty.program_status.records.prompt_or_exit();
+            }
             self.deadline = Some(Instant::now() + crate::ended::MAX_RETENTION);
         }
         Ok(())

@@ -1,8 +1,10 @@
 //! Exercises atomic validation, hierarchical records and lifecycle rules [#209].
 use super::*;
+/// Parse a report framed with the two-byte string terminator.
 fn report(body: &str) -> Report {
     parse(body.as_bytes(), body.len() + 9).unwrap()
 }
+/// Replacement drops old fields, while clear removes only the addressed subtree.
 #[test]
 fn replaces_and_inherits_then_clears_subtree() {
     let mut records = Records::default();
@@ -24,6 +26,7 @@ fn replaces_and_inherits_then_clears_subtree() {
     records.reset();
     assert_eq!(records.records(), []);
 }
+/// Malformed ids and invalid text cannot partially update records.
 #[test]
 fn validates_every_pair_before_mutation() {
     for body in [b"state=done:id=!".as_slice(), b"state=clear:id=\xff"] {
@@ -66,6 +69,7 @@ fn validates_every_pair_before_mutation() {
     assert!(parse(b"state=done:id=a/b/c/d/e/f/g/h/i", 100).is_none());
     assert!(parse(b"state=done:abcdefghijklmnopq=x", 100).is_none());
 }
+/// Whitespace and malformed optional fields leave the report usable.
 #[test]
 fn duplicates_whitespace_unknown_and_optional_values() {
     assert!(matches!(
@@ -84,6 +88,7 @@ fn duplicates_whitespace_unknown_and_optional_values() {
     assert!(parse(b"?:states=idle", 30).is_none());
 }
 
+/// An invalid duplicate must not hide the last valid value.
 #[test]
 fn malformed_duplicate_pairs_preserve_prior_valid_fields() {
     let cases = [
@@ -138,6 +143,7 @@ fn malformed_duplicate_pairs_preserve_prior_valid_fields() {
     );
 }
 
+/// Eviction drops the oldest update, and a prompt retires only active states.
 #[test]
 fn bounded_lru_and_prompt_lifetimes() {
     let mut records = Records::default();
