@@ -851,7 +851,12 @@ mod input_ack_order_tests {
                     Frame::Input(b"a".to_vec()),
                     Frame::ReadFrom(0),
                     Frame::SessionLabelRequest,
-                    Frame::Resize(80, 24),
+                    Frame::Resize {
+                        cols: 80,
+                        rows: 24,
+                        px_w: 0,
+                        px_h: 0,
+                    },
                 ],
             ),
             (
@@ -860,7 +865,12 @@ mod input_ack_order_tests {
                     Frame::Input(b"a".to_vec()),
                     Frame::ReadFrom(0),
                     Frame::ProgramStatusRequest,
-                    Frame::Resize(80, 24),
+                    Frame::Resize {
+                        cols: 80,
+                        rows: 24,
+                        px_w: 0,
+                        px_h: 0,
+                    },
                 ],
             ),
         ] {
@@ -899,7 +909,13 @@ mod input_ack_order_tests {
     /// keeping sticky done status on a subsequent `ProgramStatusRequest`.
     #[test]
     fn j1710_solo_shim_exit_drain_clears_transient_status() {
-        let state = crate::fixture_state::fixture_state();
+        let state = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("j1710-m11-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&state);
+        fs::create_dir_all(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
 
         let id = [0x42; 16];
         let mut config = Config::new(id, Uid::effective().as_raw());
@@ -924,26 +940,27 @@ mod input_ack_order_tests {
             std::thread::sleep(Duration::from_millis(2));
         }
 
-        let read_one = |stream: &mut UnixStream, decoder: &mut Decoder| -> Frame {
-            let mut buf = [0u8; 4096];
-            loop {
-                if let Some(frame) = decoder.next_frame().unwrap() {
-                    return frame;
+        let read_one =
+            |stream: &mut UnixStream, decoder: &mut Decoder, queue: &mut VecDeque<Frame>| -> Frame {
+                let mut buf = [0u8; 4096];
+                loop {
+                    if let Some(frame) = queue.pop_front() {
+                        return frame;
+                    }
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0, "unexpected EOF waiting for shim frame");
+                    queue.extend(decoder.feed(&buf[..n]).unwrap());
                 }
-                let n = stream.read(&mut buf).unwrap();
-                assert!(n > 0, "unexpected EOF waiting for shim frame");
-                decoder.push(&buf[..n]).unwrap();
-            }
-        };
+            };
 
         // Hold ownership so the shim stays alive after child exit until we query status.
         let mut owner = UnixStream::connect(&sock).unwrap();
         owner
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut owner_dec = Decoder::default();
+        let (mut owner_dec, mut owner_q) = (Decoder::default(), VecDeque::new());
         assert!(matches!(
-            read_one(&mut owner, &mut owner_dec),
+            read_one(&mut owner, &mut owner_dec, &mut owner_q),
             Frame::Hello { .. }
         ));
         owner
@@ -953,7 +970,7 @@ mod input_ack_order_tests {
             .write_all(&Frame::InputStateRequest.encode().unwrap())
             .unwrap();
         assert_eq!(
-            read_one(&mut owner, &mut owner_dec),
+            read_one(&mut owner, &mut owner_dec, &mut owner_q),
             Frame::InputState(0, 0)
         );
 
@@ -962,17 +979,22 @@ mod input_ack_order_tests {
         viewer
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut viewer_dec = Decoder::default();
+        let (mut viewer_dec, mut viewer_q) = (Decoder::default(), VecDeque::new());
         assert!(matches!(
-            read_one(&mut viewer, &mut viewer_dec),
+            read_one(&mut viewer, &mut viewer_dec, &mut viewer_q),
             Frame::Hello { .. }
         ));
-        viewer.write_all(&Frame::Attach(0).encode().unwrap()).unwrap();
+        viewer
+            .write_all(&Frame::Attach(0).encode().unwrap())
+            .unwrap();
         viewer
             .write_all(&Frame::ReadFrom(0).encode().unwrap())
             .unwrap();
         loop {
-            if matches!(read_one(&mut viewer, &mut viewer_dec), Frame::Exited(0, _)) {
+            if matches!(
+                read_one(&mut viewer, &mut viewer_dec, &mut viewer_q),
+                Frame::Exited(0, _)
+            ) {
                 break;
             }
         }
@@ -983,9 +1005,9 @@ mod input_ack_order_tests {
         status
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut status_dec = Decoder::default();
+        let (mut status_dec, mut status_q) = (Decoder::default(), VecDeque::new());
         assert!(matches!(
-            read_one(&mut status, &mut status_dec),
+            read_one(&mut status, &mut status_dec, &mut status_q),
             Frame::Hello { .. }
         ));
         status
@@ -994,7 +1016,8 @@ mod input_ack_order_tests {
         status
             .write_all(&Frame::ProgramStatusRequest.encode().unwrap())
             .unwrap();
-        let Frame::ProgramStatus(records) = read_one(&mut status, &mut status_dec) else {
+        let Frame::ProgramStatus(records) = read_one(&mut status, &mut status_dec, &mut status_q)
+        else {
             panic!("expected ProgramStatus frame");
         };
         assert_eq!(records.len(), 1, "transient working status survived exit");

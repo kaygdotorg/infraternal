@@ -285,14 +285,16 @@ mod tests {
     /// cancellation, C0-in-ESC handling, RIS resets, and over-limit OSC recovery.
     #[test]
     fn j1710_status_scanner_matches_limits_and_carry_boundaries() {
-        use crate::{
-            carry::Carry,
-            terminal_limits::{Action, Limits, STRING_BYTES},
-        };
+        use crate::carry::Carry;
+        #[cfg(feature = "process-per-user")]
+        use crate::terminal_limits::{Action, Limits, STRING_BYTES};
+
+        #[cfg(feature = "process-per-user")]
+        assert_eq!(STRING_BYTES, MAX_SEQUENCE);
 
         let over_limit = {
             let mut v = b"\x1b]7501;state=done:id=big:extra=".to_vec();
-            v.resize(STRING_BYTES + 64, b'x');
+            v.resize(MAX_SEQUENCE + 64, b'x');
             v.extend_from_slice(b"\x1b\\\x1b]7501;state=done:id=after\x07");
             v
         };
@@ -340,6 +342,7 @@ mod tests {
         for &(name, stream, expected_queries, expected_ids) in cases {
             for chunk_size in [1, 3, stream.len()] {
                 let mut scanner = StatusScanner::default();
+                #[cfg(feature = "process-per-user")]
                 let mut limits = Limits::default();
                 let mut carry = Carry::default();
                 let mut queries = 0;
@@ -347,6 +350,7 @@ mod tests {
                 for chunk in stream.chunks(chunk_size) {
                     scanner.process(chunk, || queries += 1);
                     for &byte in chunk {
+                        #[cfg(feature = "process-per-user")]
                         match limits.byte(byte) {
                             Action::Keep => {
                                 carry.advance(byte);
@@ -360,6 +364,10 @@ mod tests {
                                 carry.advance(introducer);
                             }
                             Action::Drop => {}
+                        }
+                        #[cfg(not(feature = "process-per-user"))]
+                        {
+                            carry.advance(byte);
                         }
                     }
                 }
@@ -376,6 +384,7 @@ mod tests {
                     carry.at_ground(),
                     "{name} chunk={chunk_size}: Carry not at ground"
                 );
+                #[cfg(feature = "process-per-user")]
                 assert!(
                     limits.carry_suffix().is_empty(),
                     "{name} chunk={chunk_size}: Limits has pending carry suffix"

@@ -1995,7 +1995,12 @@ mod tests {
         while !(session.exit.is_some() && session.drained) {
             assert!(Instant::now() < deadline, "shared-host PTY did not drain");
             session
-                .service(PollFlags::POLLIN | PollFlags::POLLHUP, &[], false)
+                .step_budget(
+                    PollFlags::empty(),
+                    PollFlags::POLLIN | PollFlags::POLLHUP,
+                    &[],
+                    BULK_READ_BYTES,
+                )
                 .unwrap();
             session.observe_exit().unwrap();
             if !(session.exit.is_some() && session.drained) {
