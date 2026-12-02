@@ -4,6 +4,7 @@ import { entityChip, type EntityRef } from "../../../../../packages/ui/src/entit
 import { createGroupedList, type GroupedList } from "../../../../../packages/ui/src/grouped-list";
 import { createImpactReview, type ImpactReview } from "../../../../../packages/ui/src/impact-review";
 import { ICONS } from "../../../../../packages/ui/src/icons";
+import { createSettingRow, type SettingRow } from "../../../../../packages/ui/src/setting-row";
 import { el } from "../../canvas/dom";
 import { derivedGrantName, type MeshSource } from "../../canvas/mesh/source";
 import { createSearchIndex } from "../../search";
@@ -15,6 +16,8 @@ import { sectionHeading } from "./section-heading";
 
 /** Steps are kept in the URL. A direct link without the earlier answers can restart the draft. */
 const STEPS = ["who", "action", "where", "conditions", "review"] as const;
+/** The name of each step, on the window's pill and in the step bar. */
+const STEP_TITLE: Readonly<Record<typeof STEPS[number], string>> = { who: "Who", action: "Action", where: "Where", conditions: "Conditions", review: "Review" };
 /** One addressable point in the guided flow. */
 type Step = typeof STEPS[number];
 /** Each endpoint carries the live label and its exact server identity. */
@@ -63,7 +66,7 @@ function choices(mesh: MeshSource): Choice[] {
 
 /** Buttons share the product's action styles and only do work on input. */
 function button(label: string, run: () => void, primary = false): HTMLButtonElement {
-  const control = el("button", primary ? "ui-btn ui-btn-primary" : "ui-btn ui-btn-quiet", label);
+  const control = el("button", primary ? "ui-btn ui-btn-primary" : "ui-btn ui-btn-secondary", label);
   control.type = "button";
   control.addEventListener("click", run);
   return control;
@@ -76,13 +79,26 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
   const heading = sectionHeading(context, "Add rule");
   const status = el("p");
   status.setAttribute("role", "status");
-  const content = el("div");
-  content.style.display = "grid";
-  content.style.gap = "var(--sh-space-8)";
-  body.append(content, status);
+  const content = el("div", "sh-step-pane");
+  const steps = el("ol", "sh-step-bar");
+  steps.setAttribute("aria-label", "Add rule steps");
+  const at = STEPS.indexOf(step);
+  for (const [index, name] of STEPS.entries()) {
+    const item = el("li", "sh-step-item");
+    item.dataset.state = index < at ? "done" : index === at ? "current" : "todo";
+    const pill = el("button", "sh-step-pill", STEP_TITLE[name]);
+    pill.type = "button";
+    pill.disabled = index > at;
+    if (index === at) pill.setAttribute("aria-current", "step");
+    else pill.addEventListener("click", () => go(name), { signal });
+    item.append(pill);
+    steps.append(item);
+  }
+  body.append(steps, content, status);
   let picker: GroupedList | undefined;
   let pickerSearch: ReturnType<typeof createListSearch> | undefined;
   let review: ImpactReview | undefined;
+  let settings: SettingRow[] = [];
   let rendered = false;
   const go = (next: Step): void => context.replaceTarget(stepTarget(next));
   const cancel = (): void => { forget(); context.replaceTarget(listTarget); };
@@ -92,6 +108,8 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
     pickerSearch?.dispose();
     picker?.dispose();
     review?.dispose();
+    for (const row of settings) row.dispose();
+    settings = [];
     pickerSearch = undefined;
     picker = undefined;
     review = undefined;
@@ -109,12 +127,17 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
 
   /** A shared list lets the user pick by mouse, touch or keyboard. */
   const choose = (items: Choice[], part: "from" | "to", next: Step): void => {
-    const filter = el("input", "ui-setting-input");
+    const filter = el("input", "sh-access-search");
     filter.type = "search";
-    filter.placeholder = "Filter machines, tags and networks";
+    filter.placeholder = part === "from" ? "Find a machine or tag" : "Find a machine, tag or network";
     filter.setAttribute("aria-label", filter.placeholder);
     content.append(filter);
-    const select = (id: string): void => { draft[part] = id; forward.disabled = false; };
+    const select = (id: string): void => {
+      if (draft[part] === id) return;
+      draft[part] = id;
+      forward.disabled = false;
+      show();
+    };
     const list = createGroupedList({
       label: "Mesh endpoints", stage: context.stage,
       onSelect: select, onOpen: (id) => { select(id); go(next); },
@@ -128,10 +151,12 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
       status.textContent = message || (items.length ? "" : "No choices are available here.");
     });
     pickerSearch = search;
-    search.set([{ id: "choices", items: items.map((item) => ({
-      id: item.id, title: item.chip.name,
-      detail: item.chip.kind === "tag" ? "Tag" : item.chip.kind === "route" ? "Network" : "Machine", icon: ICONS.lock,
+    /** Each choice is the chip it has everywhere else; the chosen one says so. */
+    const show = (): void => search.set([{ id: "choices", items: items.map((item) => ({
+      id: item.id, title: item.chip.name, content: () => entityChip(item.chip),
+      ...(draft[part] === item.id ? { trailing: "Selected" } : {}),
     })) }]);
+    show();
     if (!items.length) status.textContent = "No choices are available here.";
     filter.addEventListener("input", () => search.setQuery(filter.value), { signal });
 
@@ -140,41 +165,45 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
   /** Ask for the exact rule name and direction, preserving answers when going back. */
   const conditions = (from: Choice, to: Choice): void => {
     draft.name ||= derivedGrantName(from.chip.name, to.chip.name);
-    const name = el("label", "", "Rule name");
-    const input = el("input", "ui-setting-input");
+    const field = (label: string, help?: string): HTMLInputElement => {
+      const group = el("label", "sh-field-group");
+      const control = el("input", "sh-access-search");
+      group.append(el("span", "ui-kv-group", label), control);
+      if (help) group.append(el("span", "sh-field-help", help));
+      content.append(group);
+      return control;
+    };
+    const input = field("Rule name");
     input.value = draft.name;
     input.maxLength = 63;
     input.autocapitalize = "none";
     input.spellcheck = false;
-    name.append(input);
-    const direction = el("label");
-    const both = el("input");
-    both.type = "checkbox";
-    both.checked = draft.both && !("Network" in to.endpoint);
-    both.disabled = "Network" in to.endpoint;
-    direction.append(both, " Allow connections in both directions");
-    both.addEventListener("change", () => { draft.both = both.checked; }, { signal });
-    const portLabel = el("label", "", "Port (optional)");
-    const port = el("input", "ui-setting-input");
+    const port = field("Port (optional)", "Leave blank for all ports.");
     port.inputMode = "numeric";
     port.value = draft.port;
-    portLabel.append(port);
-    const protocolLabel = el("label", "", "Protocol");
-    const protocol = el("select", "ui-setting-input");
-    for (const value of ["Tcp", "Udp"] as const) {
-      const option = el("option", "", value.toUpperCase());
-      option.value = value;
-      protocol.add(option);
+    const card = el("div", "ui-row-card");
+    const protocol = createSettingRow({
+      id: "rule-protocol", title: "Protocol", explain: "", layout: "inline", value: draft.protocol,
+      spec: { kind: "choice", default: "Tcp", options: [{ id: "Tcp", label: "TCP" }, { id: "Udp", label: "UDP" }] },
+      onSave: (value) => { draft.protocol = value === "Udp" ? "Udp" : "Tcp"; },
+    });
+    settings.push(protocol);
+    card.append(protocol.root);
+    if (!("Network" in to.endpoint)) {
+      const both = createSettingRow({
+        id: "rule-both", title: "Both directions", explain: "", layout: "inline", value: draft.both,
+        spec: { kind: "switch", default: false }, onSave: (value) => { draft.both = value === true; },
+      });
+      settings.push(both);
+      card.append(both.root);
     }
-    protocol.value = draft.protocol;
-    protocolLabel.append(protocol);
-    protocol.addEventListener("change", () => { draft.protocol = protocol.value === "Udp" ? "Udp" : "Tcp"; }, { signal });
-    content.append(name, portLabel, protocolLabel, direction);
+    content.append(card);
     const forward = move("where", "review", "Review rule");
     const validate = (): void => {
       draft.name = input.value;
       draft.port = port.value.trim();
-      protocol.disabled = !draft.port;
+      protocol.root.hidden = !draft.port;
+      card.hidden = [...card.children].every((row) => (row as HTMLElement).hidden);
       const validName = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(draft.name);
       const validPort = !draft.port || (/^\d{1,5}$/.test(draft.port) && Number(draft.port) >= 1 && Number(draft.port) <= 65535);
       forward.disabled = !validName || !validPort;
@@ -245,23 +274,34 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
     const items = choices(mesh);
     const from = items.find((item) => item.id === draft.from);
     const to = items.find((item) => item.id === draft.to);
-    context.setTitle("Add rule", "Access");
+    context.setTitle(STEP_TITLE[step], "Add rule");
     if (step === "who") { heading("Who gets access?"); choose(items.filter((item) => !("Network" in item.endpoint)), "from", "action"); return; }
     if (!from) { status.textContent = "Choose who gets access first."; content.append(button("Choose a source", () => go("who"), true)); return; }
     if (step === "action") {
-      heading("What can they do?");
-      content.append(el("p", "", "Open mesh connections."));
+      heading(`What can ${from.chip.name} do?`);
+      // The server has one action for a rule that a person adds, so the step shows it chosen.
+      const card = el("div", "ui-row-card sh-picker-list");
+      const choice = el("div", "sh-picker-row sh-picker-row-two");
+      const words = el("span", "sh-picker-col");
+      words.append(el("span", "sh-picker-title", "Reach a service"), el("span", "sh-picker-hint", "Start mesh network connections on chosen ports"));
+      choice.append(words, el("span", "sh-picker-check", "Selected"));
+      card.append(choice);
+      content.append(card);
       move("who", "where");
       return;
     }
-    if (step === "where") { heading("Where can they connect?"); choose(items.filter(({ id }) => id !== from.id), "to", "conditions"); return; }
+    if (step === "where") { heading(`Which machine can ${from.chip.name} reach?`); choose(items.filter(({ id }) => id !== from.id), "to", "conditions"); return; }
     if (!to || to.id === from.id) { status.textContent = "Choose a different destination first."; content.append(button("Choose a destination", () => go("where"), true)); return; }
-    if (step === "conditions") { heading("Conditions"); conditions(from, to); return; }
+    if (step === "conditions") { heading(`When can ${from.chip.name} reach ${to.chip.name}?`); conditions(from, to); return; }
     heading("Review rule");
     if (!draft.name) { content.append(button("Set the rule name", () => go("conditions"), true)); return; }
-    const sentence = el("p");
     const both = draft.both && !("Network" in to.endpoint);
-    sentence.append(entityChip(from.chip), " can connect to ", entityChip(to.chip), both ? " in both directions." : ".");
+    const sentence = el("div", "ui-row-card sh-review-sentence");
+    const words = el("span", "sh-rule-sentence");
+    words.append(entityChip(from.chip), el("span", "sh-rule-verb", "can reach"), entityChip(to.chip));
+    const limits = [...(draft.port ? [`on ${draft.protocol.toUpperCase()} ${draft.port}`] : []), ...(both ? ["in both directions"] : [])];
+    if (limits.length) words.append(el("span", "sh-rule-qual", limits.join(" ")));
+    sentence.append(words);
     content.append(sentence);
     void check({ from: from.endpoint, to: to.endpoint, name: draft.name, both_ways: both,
       ...(draft.port ? { ports: { Ports: [{ protocol: draft.protocol, number: Number(draft.port) }] } } : {}),

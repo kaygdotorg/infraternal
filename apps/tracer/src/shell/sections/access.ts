@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** The live Access list and stable links to rules, notes and removal review. */
-import { entityChip } from "../../../../../packages/ui/src/entity-chip";
-import { meshEntity } from "../../canvas/mesh/entities";
-import type { Grant } from "../../canvas/model/types";
 import { createGroupedList, type ListItem } from "../../../../../packages/ui/src/grouped-list";
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import { el } from "../../canvas/dom";
@@ -15,6 +12,7 @@ import { registerAddRule } from "./add-rule";
 import { mountKeyGroup, registerApiKeys } from "./api-keys";
 import { suffixRoute } from "../route";
 import { mountRuleDetails } from "./rule-details";
+import { ruleSentence } from "./rule-sentence";
 import { registerStarterRule } from "./starter-rule";
 import { sectionHeading } from "./section-heading";
 
@@ -66,14 +64,6 @@ function ruleTarget(routes: { section: RuleRoutes["section"]; kind: string }, re
 /** Pick a stable ID for a new flow from either Access entry. */
 function addRuleTarget(routes: { section: RuleRoutes["section"]; kind: string }): WindowTarget {
   return { section: routes.section, kind: `${routes.kind}-add-rule`, ref: "who" };
-}
-
-/** A rule as a sentence: the two ends are the same chips as everywhere else, and the words between them are quiet. */
-function sentence(mesh: MeshSource, grant: Grant): HTMLElement {
-  const wrap = el("span", "sh-rule-sentence");
-  wrap.append(entityChip(meshEntity(mesh, grant.from)), el("span", "sh-rule-verb", "can reach"), entityChip(meshEntity(mesh, grant.to)));
-  if (grant.both) wrap.append(el("span", "sh-rule-qual", "in both directions"));
-  return wrap;
 }
 
 /** Render real network grants with the same instant matcher as the palette. */
@@ -150,7 +140,7 @@ function mountRules(context: ViewContext, mesh: MeshSource, route: RuleRoutes, c
       .filter((grant) => !node || endpointMatches(grant.from) || endpointMatches(grant.to))
       .map((grant) => ({
         id: grant.id, title: `${endName(grant.from)} can reach ${endName(grant.to)}${grant.both ? " in both directions" : ""}`,
-        content: () => sentence(mesh, grant), icon: ICONS.next,
+        content: () => ruleSentence(mesh, grant), icon: ICONS.next,
       }));
     if (data.starterOpen !== undefined) items.unshift({
       id: "starter", title: "Starter rule", detail: data.starterOpen ? "Mesh members can reach one another" : "Explicit rules grant access", icon: ICONS.next,

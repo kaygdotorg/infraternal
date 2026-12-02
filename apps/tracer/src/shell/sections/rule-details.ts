@@ -8,6 +8,7 @@ import { lineIcon } from "../../canvas/views/icons";
 import { grantLabel, type MeshSource } from "../../canvas/mesh/source";
 import type { MountedView, ViewContext } from "../registry";
 import { deleteRule, explainRule, previewRule, ruleRefusal, saveRuleNote, type AccessActions, type RuleCursor, type RuleExplanation } from "./access-api";
+import { ruleSentence } from "./rule-sentence";
 import { sectionHeading } from "./section-heading";
 
 /** A route family that contains the list and its three detail states. */
@@ -58,6 +59,23 @@ export function mountRuleDetails(context: ViewContext, mesh: MeshSource, actions
   /** Show a failed read or write in the same window, keeping the current draft or review. */
   const fail = (error: unknown, fallback: string): void => { status.textContent = ruleRefusal(error, fallback); };
 
+  /** The rule under review, in the same words and chips as its row. */
+  const sentenceCard = (): HTMLElement[] => {
+    const grant = mesh.grants().find((item) => item.id === target.ref);
+    if (!grant) return [];
+    const card = el("div", "ui-row-card sh-review-sentence");
+    card.append(ruleSentence(mesh, grant));
+    return [card];
+  };
+
+  /** A button of the rule's page. */
+  const pageButton = (label: string, tone: "quiet" | "danger-quiet", run: () => void): HTMLButtonElement => {
+    const control = el("button", `ui-btn ui-btn-${tone}`, label);
+    control.type = "button";
+    control.addEventListener("click", run, { signal });
+    return control;
+  };
+
   /** Load and display a complete page before any removal can be confirmed. */
   const removal = async (name: string, version: number, cursor?: RuleCursor): Promise<void> => {
     status.textContent = "Checking who loses access…";
@@ -98,7 +116,7 @@ export function mountRuleDetails(context: ViewContext, mesh: MeshSource, actions
             : { label: "Remove rule", tone: "danger", run: () => { void remove(); } },
         ],
       });
-      content.append(review.root);
+      content.append(...sentenceCard(), review.root);
     } catch (error) {
       if (!current(version)) return;
       fail(error, "Couldn’t check who loses access. The rule is still in place.");
@@ -140,7 +158,7 @@ export function mountRuleDetails(context: ViewContext, mesh: MeshSource, actions
         }).finally(() => { if (current(version)) content.removeAttribute("aria-busy"); });
       },
     });
-    content.append(editor.root);
+    content.append(...sentenceCard(), editor.root);
   };
 
   /** Read the explanation at open. Only the server's text and Markdown are rendered. */
@@ -151,20 +169,28 @@ export function mountRuleDetails(context: ViewContext, mesh: MeshSource, actions
       if (!current(version)) return;
       status.textContent = "";
       if (state === "notes") { edit(name, result, version); return; }
-      review = createImpactReview({
-        sections: [{ title: "What this means", points: result.points.map((text) => ({ text })) }],
-        ...(canEdit ? { actions: [
-          { label: result.note?.markdown ? "Edit notes" : "Add notes", tone: "secondary", run: () => open("notes") },
-          { label: "Remove rule…", tone: "danger", run: () => open("remove") },
-        ] } : {}),
-      });
+      review = createImpactReview({ sections: [{ title: "What this means", points: result.points.map((text) => ({ text })) }] });
+      const notes = el("section", "sh-notes-block");
+      const head = el("div", "sh-notes-head");
+      head.append(el("h3", "ui-impact-heading", "Notes"));
+      notes.append(head);
+      if (canEdit) head.append(pageButton(result.note?.markdown ? "Edit notes" : "Add notes", "quiet", () => open("notes")));
       if (result.note?.markdown) {
-        const note = el("section", "ui-impact-section");
-        note.append(el("h3", "ui-impact-heading", "Notes"), renderSafeMarkdown(result.note.markdown));
-        note.append(el("p", "", `Edited by ${result.note.author} on ${new Date(result.note.editedAt * 1000).toLocaleDateString()}`));
-        content.append(note);
+        const note = el("div", "ui-note-body");
+        note.append(renderSafeMarkdown(result.note.markdown));
+        const stamp = el("p", "sh-note-stamp", `Edited by ${result.note.author}, `);
+        const edited = new Date(result.note.editedAt * 1000);
+        const time = el("time", "", edited.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }));
+        time.dateTime = edited.toISOString();
+        stamp.append(time);
+        notes.append(note, stamp);
+      } else notes.append(el("p", "sh-note-empty", "No notes yet."));
+      content.append(review.root, notes);
+      if (canEdit) {
+        const foot = el("div", "sh-rule-detail-foot");
+        foot.append(pageButton("Remove rule", "danger-quiet", () => open("remove")));
+        content.append(foot);
       }
-      content.prepend(review.root);
     } catch (error) {
       if (current(version)) fail(error, "Couldn’t load this rule. Open the list and try again.");
     }

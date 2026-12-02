@@ -162,23 +162,23 @@ const ROWS: Row[] = [
   { name: "access-expanded", query: "state=access-expanded", hash: "#/settings/access/g1" },
   { name: "access-edit-notes", query: "state=access-edit-notes", hash: "#/settings/access/notes/g1" },
   { name: "access-remove", query: "state=access-remove", hash: "#/settings/access/remove/g1" },
-  { name: "access-add-who", query: "state=access-add-who", hash: "#/settings/access", port: addRule },
-  { name: "access-add-conditions", query: "state=access-add-conditions", missing: "a later step of the same form; its parts are measured at step 1" },
-  { name: "access-add-review", query: "state=access-add-review", missing: "a later step of the same form; its parts are measured at step 1" },
+  { name: "access-add-who", query: "state=access-add-who", hash: "#/settings/access", port: (page) => addRule(page, 0) },
+  { name: "access-add-conditions", query: "state=access-add-conditions", hash: "#/settings/access", port: (page) => addRule(page, 3) },
+  { name: "access-add-review", query: "state=access-add-review", hash: "#/settings/access", port: (page) => addRule(page, 4) },
   { name: "access-add-duplicate", query: "state=access-add-duplicate", missing: NO_SERVER },
   { name: "access-add-overlap", query: "state=access-add-overlap", missing: NO_SERVER },
   { name: "access-keys-expanded", query: "state=access-keys-expanded", hash: "#/settings/access", async port(page) { await page.locator(".sh-key-leaf").first().click(); } },
   { name: "access-keys-empty", query: "state=access-keys-empty", hash: "#/settings/access" },
   { name: "access-keys-error", query: "state=access-keys-error", hash: "#/settings/access" },
   { name: "people", query: "state=people", hash: "#/settings/people" },
-  ...["transfer-choose", "transfer-waiting", "transfer-recipient", "transfer-ca-prep"].map((name): Row => ({ name, query: `state=${name}`, missing: "the product transfers ownership outside the shell" })),
+  ...["transfer-choose", "transfer-waiting", "transfer-recipient", "transfer-ca-prep"].map((name): Row => ({ name, query: `state=${name}`, missing: "no Owner transfer in the product yet (#740)" })),
   { name: "phone-access-settings", query: "state=access-settings", hash: "#/settings/access", phone: true },
   { name: "phone-access-expanded", query: "state=access-expanded", hash: "#/settings/access/g1", phone: true },
   { name: "phone-access-edit-notes", query: "state=access-edit-notes", hash: "#/settings/access/notes/g1", phone: true },
   { name: "phone-access-remove", query: "state=access-remove", hash: "#/settings/access/remove/g1", phone: true },
-  { name: "phone-access-add-review", query: "state=access-add-review", missing: "a later step of the same form; its parts are measured at step 1", phone: true },
+  { name: "phone-access-add-review", query: "state=access-add-review", hash: "#/settings/access", port: (page) => addRule(page, 4), phone: true },
   { name: "phone-people", query: "state=people", hash: "#/settings/people", phone: true },
-  ...["phone-transfer-choose", "phone-transfer-recipient"].map((name): Row => ({ name, query: `state=${name.slice(6)}`, missing: "the product transfers ownership outside the shell", phone: true })),
+  ...["phone-transfer-choose", "phone-transfer-recipient"].map((name): Row => ({ name, query: `state=${name.slice(6)}`, missing: "no Owner transfer in the product yet (#740)", phone: true })),
 ];
 
 /** Puts the product's windows in flat cards. */
@@ -197,9 +197,17 @@ async function sidebar(page: Page, way: -1 | 1): Promise<void> {
   await page.mouse.move(edge.x + way * 400, 300, { steps: 4 });
   await page.mouse.up();
 }
-/** Opens the first step of a new rule. */
-async function addRule(page: Page): Promise<void> {
+/** Opens a new rule and goes `steps` steps on, from build-01 to nix-cache. */
+async function addRule(page: Page, steps: number): Promise<void> {
   await page.getByRole("button", { name: /Add( access)? rule/ }).first().click();
+  const form = page.locator('.ui-window:visible').last();
+  await form.waitFor();
+  for (let step = 0; step < steps; step++) {
+    if (step === 0 || step === 2) await form.locator(".ui-grouped-row").filter({ hasText: step ? "nix-cache" : "build-01" }).first().click();
+    await form.getByRole("button", { name: /Continue|Review rule/ }).click();
+    // sleep: wait out the step's replacement of the pane.
+    await page.waitForTimeout(300);
+  }
 }
 /** Goes to an address of the open shell. */
 async function go(page: Page, hash: string): Promise<void> {
@@ -222,9 +230,14 @@ async function openMock(page: Page, row: Row): Promise<void> {
 /** Opens the product on a row's page, with the Solid material that the mockup starts in. */
 async function openPort(page: Page, row: Row): Promise<void> {
   await page.request.post(`${PORT}/__mock/reset`);
-  await page.request.post(`${PORT}/__mock/mesh`, { data: { grants: [{ id: "g1", from: "build-01", to: "nix-cache" }] } });
+  await page.request.post(`${PORT}/__mock/mesh`, { data: { grants: [{ id: "g1", from: "build-01", to: "nix-cache" }], rules: true } });
   const key = { id: "key_8f12", device: "Build runner", scopes: ["mesh:read"], expires_at: 2_000_000_000, active: true };
   await page.route("**/auth/api-list", (route) => row.name.endsWith("keys-error") ? route.fulfill({ status: 500, json: {} }) : route.fulfill({ json: row.name.endsWith("keys-empty") ? [] : [key] }));
+  await page.route("**/auth/people-list", (route) => route.fulfill({ json: { caller: "u1", can_remove: true, max: 6, invites: [], people: [
+    { id: "u1", username: "owner", display_name: "Owner", owner: true, admin: true },
+    { id: "u2", username: "morgan", display_name: "Morgan", owner: false, admin: true },
+    { id: "u3", username: "sam", display_name: "Sam", owner: false, admin: false },
+  ] } }));
   await page.route("**/auth/action-approval-review", (route) => route.fulfill({ json: { user_id: "fixture-owner", requester: "owner", device: "Build runner", reported_surface: "CLI", observed_source: null, user_code: "AAAA-AAAA", expires: 2_000_000_000, action: { kind: "role", username: "operator", role: "admin", effect: "Can manage machines." } } }));
   await page.route("**/auth/action-approve-start", (route) => route.fulfill({ json: { ceremony: "fixture", user_id: "fixture-owner", options: { publicKey: {} } } }));
   await page.route(/\/auth\/action-approval-refuse$/, (route) => route.fulfill({ json: { state: "refused" } }));
