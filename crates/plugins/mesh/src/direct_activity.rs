@@ -15,7 +15,7 @@ use nix::{
     sys::socket::{NetlinkAddr, SockProtocol, recvfrom},
 };
 use std::{fmt::Write as _, io, os::fd::OwnedFd, path::PathBuf, sync::Arc};
-use tokio::io::unix::AsyncFd;
+use tokio::io::{Interest, unix::AsyncFd};
 
 /// The application-owned table is local to this network namespace.
 const TABLE: &str = "infraternal_direct_activity";
@@ -55,11 +55,17 @@ impl Activity {
         netlink::attribute(&mut header, CONFIG_MODE, &[0, 0, 0, 0, COPY_METADATA, 0])?;
         socket.request(NFLOG_CONFIG, NETLINK_ACK, &header)?;
         fcntl(&socket, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+        // SAFETY: This transfers an OwnedFd. Only this registration owns it,
+        // and the listener never replaces or closes the fd behind Tokio.
+        #[expect(
+            unsafe_code,
+            reason = "register the owned netlink descriptor with Tokio"
+        )]
+        let socket =
+            unsafe { AsyncFd::register_with_interest(socket.into_fd(), Interest::READABLE) }
+                .map_err(|error| error.into_parts().1)?;
         Ok(Self {
-            receiver: Arc::new(Listener {
-                socket: AsyncFd::new(socket.into_fd())?,
-                group,
-            }),
+            receiver: Arc::new(Listener { socket, group }),
             nft,
             rules: String::new(),
         })
