@@ -51,7 +51,7 @@ export async function connectBrowserMeshMux(): Promise<{
   let currentSocket: MeshPeerSocket = await openMeshPeerSocket();
   let nextMeshSocket: MeshPeerSocket | undefined = currentSocket;
   let disposed = false;
-  let waking = false;
+  let wakeAbort: AbortController | undefined;
   let lastReturnMs: number | undefined;
 
   const status: BrowserMeshPeerStatus = {
@@ -86,19 +86,24 @@ export async function connectBrowserMeshMux(): Promise<{
   const onVisibilityChange = (): void => {
     if (disposed) return;
     if (document.hidden) {
+      if (wakeAbort) {
+        wakeAbort.abort();
+        wakeAbort = undefined;
+      }
       if (status.path === "mesh") {
-        // Put the WireGuard peer to sleep: zero keepalive/rekey timers and zero WS frames while hidden.
+        // Put the WireGuard peer to sleep: zero timers and zero WS frames while hidden.
         status.active = false;
         status.path = "sleeping";
         currentSocket.sleep();
       }
-    } else if (status.path === "sleeping" && !waking) {
-      waking = true;
+    } else if (status.path === "sleeping" && !wakeAbort) {
+      const controller = new AbortController();
+      wakeAbort = controller;
       const returnStart = performance.now();
       const sleepingSocket = currentSocket;
-      void openMeshPeerSocket().then((fresh) => {
-        waking = false;
-        if (disposed || document.hidden) {
+      void openMeshPeerSocket({ signal: controller.signal }).then((fresh) => {
+        if (wakeAbort === controller) wakeAbort = undefined;
+        if (disposed || document.hidden || controller.signal.aborted) {
           fresh.close(1000, "tab hidden before wake completed");
           return;
         }
@@ -110,8 +115,8 @@ export async function connectBrowserMeshMux(): Promise<{
         sleepingSocket.notifyWakeClose();
         connection.connectNow();
       }, () => {
-        waking = false;
-        if (disposed || document.hidden) return;
+        if (wakeAbort === controller) wakeAbort = undefined;
+        if (disposed || document.hidden || controller.signal.aborted) return;
         // Mesh wake failed: fall back silently to `/v1/ws`.
         nextMeshSocket = undefined;
         status.active = false;
@@ -130,6 +135,8 @@ export async function connectBrowserMeshMux(): Promise<{
     socket: currentSocket,
     dispose() {
       disposed = true;
+      wakeAbort?.abort();
+      wakeAbort = undefined;
       document.removeEventListener("visibilitychange", onVisibilityChange, { capture: true });
       if (window.__infraternalBrowserMeshPeer === status) {
         delete window.__infraternalBrowserMeshPeer;

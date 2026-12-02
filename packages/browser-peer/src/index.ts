@@ -46,8 +46,14 @@ const WASM_TAG_MESSAGE = 1;
 /** Domain prefix signed by the browser's Ed25519 key on each relay connection challenge. */
 const CHALLENGE_DOMAIN = new TextEncoder().encode("infraternal.browser.relay.challenge.v1");
 
-/** WireGuard timer tick cadence while the tab is visible (10 s keeps idle wakeups minimal, D422). */
-const TIMER_INTERVAL_MS = 10_000;
+/**
+ * One-shot rekey check delay after outbound application traffic (matches WireGuard REKEY_AFTER_TIME).
+ * When the open peer is idle, no timer is armed at all so idle open tabs incur zero peer wakeups.
+ */
+const REKEY_CHECK_MS = 120_000;
+
+/** One-shot follow-up delay after `poll_timer()` emits a rekey/keepalive packet (WireGuard REKEY_TIMEOUT). */
+const REKEY_RETRY_MS = 5_000;
 
 /** Handshake timeout covering relay admission, link notice, and WireGuard Noise exchange. */
 const CONNECT_TIMEOUT_MS = 10_000;
@@ -100,6 +106,19 @@ export interface MeshPeerOptions {
   credentials?: RequestCredentials;
   /** Optional `fetch` implementation for extension or worker hosts. */
   fetchImpl?: typeof fetch;
+  /** Optional `AbortSignal` to cancel lease fetch, relay WebSocket admission, and Noise handshake immediately. */
+  signal?: AbortSignal;
+}
+
+/** Build an `AbortError` from `signal` for immediate handshake cancellation. */
+function abortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  return new DOMException("Browser mesh peer connection aborted", "AbortError");
+}
+
+/** Throw immediately if `signal` is already aborted. */
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError(signal);
 }
 
 /** Cached single-flight promise for loading and instantiating the browser peer WASM module. */
@@ -221,7 +240,7 @@ export class MeshPeerSocket {
     }
   }
 
-  private timerId: ReturnType<typeof setInterval> | undefined;
+  private timerId: ReturnType<typeof setTimeout> | undefined;
   private rxBuf: Uint8Array<ArrayBuffer> = new Uint8Array(0);
   private closed = false;
   private sleeping = false;
@@ -255,16 +274,8 @@ export class MeshPeerSocket {
       if (this.sleeping) return;
       this.onerror?.(event);
     };
-    this.timerId = globalThis.setInterval(() => {
-      if (this.closed || this.sleeping) return;
-      this.timerTicks += 1;
-      try {
-        const packet = this.peer.poll_timer();
-        if (packet.length > 0) this.sendWgDatagram(packet);
-      } catch {
-        this.close(1011, "wireguard timer failure");
-      }
-    }, TIMER_INTERVAL_MS);
+    // No fixed periodic interval: an idle open peer arms zero timers until outbound traffic
+    // or an explicit `pokeTimer()` event requires a WireGuard rekey check.
 
     if (initialPending.length > 0) {
       this.ingestRelayBytes(initialPending);
@@ -297,7 +308,7 @@ export class MeshPeerSocket {
     // Keep readyState === OPEN while sleeping so MuxConnection does not race ahead to /v1/ws
     // on visibilitychange before the fresh WireGuard lease finishes reconnecting.
     if (this.timerId !== undefined) {
-      globalThis.clearInterval(this.timerId);
+      globalThis.clearTimeout(this.timerId);
       this.timerId = undefined;
     }
     this.rxBuf = new Uint8Array(0);
@@ -326,6 +337,34 @@ export class MeshPeerSocket {
     this.onclose?.(new CloseEvent("close", { code: 1000, reason: "tab resumed" }));
   }
 
+  /**
+   * Poll WireGuard timers once on demand (event-driven hook for rekey or network resume).
+   * If GotaTun emits a control datagram, forwards it and arms a single follow-up retry check;
+   * otherwise leaves no timer armed so an idle peer incurs zero periodic wakeups.
+   */
+  pokeTimer(): void {
+    if (this.closed || this.sleeping) return;
+    this.timerTicks += 1;
+    try {
+      const packet = this.peer.poll_timer();
+      if (packet.length > 0) {
+        this.sendWgDatagram(packet);
+        this.armOneShotTimer(REKEY_RETRY_MS);
+      }
+    } catch {
+      this.close(1011, "wireguard timer failure");
+    }
+  }
+
+  /** Arm a single one-shot WireGuard timer check if none is already pending. */
+  private armOneShotTimer(delayMs: number): void {
+    if (this.closed || this.sleeping || this.timerId !== undefined) return;
+    this.timerId = globalThis.setTimeout(() => {
+      this.timerId = undefined;
+      this.pokeTimer();
+    }, delayMs);
+  }
+
   /** Encrypt one leg-A wire message via GotaTun and forward every WireGuard datagram over the relay. */
   send(data: ArrayBufferLike | ArrayBufferView | string): void {
     if (this.closed || this.sleeping) return;
@@ -346,6 +385,8 @@ export class MeshPeerSocket {
       this.sendWgDatagram(batch.subarray(offset, offset + len));
       offset += len;
     }
+    // Schedule a single rekey check only after outbound traffic; stays disarmed while idle.
+    this.armOneShotTimer(REKEY_CHECK_MS);
   }
 
   /** Close the relay WebSocket and free WASM peer and key memory. */
@@ -434,7 +475,7 @@ export class MeshPeerSocket {
     this.closed = true;
     this.readyState = MeshPeerSocket.CLOSED;
     if (this.timerId !== undefined) {
-      globalThis.clearInterval(this.timerId);
+      globalThis.clearTimeout(this.timerId);
       this.timerId = undefined;
     }
     try {
@@ -457,8 +498,11 @@ export class MeshPeerSocket {
  * or the WireGuard handshake fails so the caller can fall back to `/v1/ws`.
  */
 export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise<MeshPeerSocket> {
+  const { signal } = options;
+  throwIfAborted(signal);
   const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const wasm = await loadBrowserPeerWasm(options.wasmUrl, fetchFn);
+  throwIfAborted(signal);
   const origin = options.serverOrigin ?? (typeof location !== "undefined" ? location.origin : "");
   const leasePath = options.leasePath ?? "/v1/mesh/browser-lease";
   const leaseUrl = origin ? new URL(leasePath, origin).toString() : leasePath;
@@ -471,6 +515,7 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
     ["sign", "verify"],
   )) as CryptoKeyPair;
   const signPubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", signKeyPair.publicKey));
+  throwIfAborted(signal);
 
   // Generate the WireGuard X25519 key inside WASM (private key never leaves WASM).
   const localKey = new LocalKey();
@@ -489,11 +534,13 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
         wg_public_key: toBase64(wgPubRaw),
         sign_public_key: toBase64(signPubRaw),
       }),
+      ...(signal ? { signal } : {}),
     });
     if (!leaseResp.ok) {
       throw new Error(`Browser mesh lease refused (${leaseResp.status})`);
     }
     const leaseData = (await leaseResp.json()) as BrowserLeaseResponse;
+    throwIfAborted(signal);
     const leaseMs = performance.now() - leaseStart;
 
     const signedLease = fromBase64(leaseData.lease);
@@ -520,7 +567,9 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
       pairToken,
       signKeyPair.privateKey,
       relayStart,
+      signal,
     );
+    throwIfAborted(signal);
 
     return new MeshPeerSocket(
       ws,
@@ -564,6 +613,7 @@ function driveRelayAndWireGuardHandshake(
   pairToken: Uint8Array,
   signPrivateKey: CryptoKey,
   relayStart: number,
+  signal?: AbortSignal,
 ): Promise<{ linkId: number; relayConnectMs: number; handshakeMs: number; remainder: Uint8Array<ArrayBuffer> }> {
   return new Promise((resolve, reject) => {
     let phase: "challenge" | "admitted" | "linking" | "wg" = "challenge";
@@ -573,6 +623,20 @@ function driveRelayAndWireGuardHandshake(
     let wgStart = 0;
     let settled = false;
 
+    const onAbort = (): void => {
+      try {
+        ws.close(1000, "aborted");
+      } catch {
+        // Ignore close errors during abort.
+      }
+      fail(abortError(signal));
+    };
+
+    const cleanup = (): void => {
+      globalThis.clearTimeout(timeoutId);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
     const timeoutId = globalThis.setTimeout(() => {
       fail(new Error("Browser mesh handshake timed out"));
     }, CONNECT_TIMEOUT_MS);
@@ -580,14 +644,17 @@ function driveRelayAndWireGuardHandshake(
     const fail = (error: Error): void => {
       if (settled) return;
       settled = true;
-      globalThis.clearTimeout(timeoutId);
+      cleanup();
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.onerror = null;
       reject(error);
     };
 
     const succeed = (remainder: Uint8Array<ArrayBuffer>): void => {
       if (settled) return;
       settled = true;
-      globalThis.clearTimeout(timeoutId);
+      cleanup();
       resolve({
         linkId,
         relayConnectMs,
@@ -595,6 +662,12 @@ function driveRelayAndWireGuardHandshake(
         remainder,
       });
     };
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     ws.onerror = () => fail(new Error("Browser relay WebSocket error"));
     ws.onclose = (event) => fail(new Error(`Browser relay closed (${event.code})`));
@@ -621,6 +694,7 @@ function driveRelayAndWireGuardHandshake(
             const signature = new Uint8Array(
               await crypto.subtle.sign({ name: "Ed25519" }, signPrivateKey, toSign),
             );
+            if (settled) return;
             const response = new Uint8Array(3 + signedLease.length + 64);
             response[0] = HANDSHAKE_RESPONSE;
             response[1] = (signedLease.length >> 8) & 0xff;
