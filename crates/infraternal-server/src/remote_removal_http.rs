@@ -112,7 +112,7 @@ async fn body(
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     Ok((token.to_owned(), now, bytes.to_vec(), permit))
 }
-/// Issue a removal review, or ask a signed-in owner to renew expired admin authority.
+/// Let the signed-in owner review the removal before the exact action tap.
 async fn start(
     State(api): State<Api>,
     incoming: axum::extract::Request,

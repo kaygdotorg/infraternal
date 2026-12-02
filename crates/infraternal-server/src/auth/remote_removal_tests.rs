@@ -148,79 +148,41 @@ async fn reviewed_removal_revokes_offline_host_and_cannot_replay() {
     assert_eq!(recorded, (f.user.clone(), 1));
 }
 
-/// D339 (owner, 2026-11-04: "yes it should"): removing a host in the browser falls under the
-/// 15-minute admin window (D333), as removal through a key does. It asks for no passkey of its
-/// own, but it still needs a live dry run from the same session, inside the window.
+/// A managed removal review is short-lived and tied to the requesting browser session.
 #[tokio::test]
-async fn browser_removal_runs_inside_the_admin_window_without_its_own_passkey() {
-    let window = infraternal_plugin_api::ADMIN_WINDOW_SECONDS;
-    // Late in the window, with no new tap: the dry run and the removal both run.
+async fn browser_removal_rejects_expired_and_cross_session_reviews() {
+    use infraternal_plugin_api::authority::Surface;
+
     let f = fixture().await;
     let host = owned_host(&f).await;
     let service = removal(&f);
-    let start = service
-        .start(&f.session, host, true, NOW + window - 60)
-        .await
-        .unwrap();
-    service
-        .finish_host(
-            &f.session,
-            host,
-            str_field(&start, "review"),
-            NOW + window - 1,
-        )
-        .await
-        .expect("inside the admin window a reviewed removal needs no passkey");
-    assert!(live(&f, host).await);
-    let pending: bool =
-        sqlx::query_scalar("SELECT confirmed=0 FROM remote_login_cleanup WHERE host_id=?")
-            .bind(host.as_bytes().as_slice())
-            .fetch_one(&f.auth.pool)
-            .await
-            .unwrap();
-    assert!(pending);
-
-    // After the window, the dry run is refused.
-    let host = owned_host(&f).await;
+    let dry_run = service.start(&f.session, host, true, NOW).await.unwrap();
     assert!(
         service
-            .start(&f.session, host, true, NOW + window)
+            .request_browser_removal(
+                &f.session,
+                host,
+                Some(str_field(&dry_run, "review")),
+                Surface::Web,
+                None,
+                NOW + 120,
+            )
             .await
             .is_err()
     );
 
-    // The window closes between the dry run and the removal: refused, the host stays.
-    let start = service
-        .start(&f.session, host, true, NOW + window - 30)
-        .await
-        .unwrap();
-    assert!(
-        service
-            .finish_host(&f.session, host, str_field(&start, "review"), NOW + window)
-            .await
-            .is_err()
-    );
-    assert!(live(&f, host).await);
-
-    // A review expires 120 s after its dry run.
-    let f = fixture().await;
-    let host = owned_host(&f).await;
-    let service = removal(&f);
-    let start = service.start(&f.session, host, true, NOW).await.unwrap();
-    assert!(
-        service
-            .finish_host(&f.session, host, str_field(&start, "review"), NOW + 120)
-            .await
-            .is_err()
-    );
-    assert!(live(&f, host).await);
-
-    // Another session cannot finish this session's review.
-    let start = service.start(&f.session, host, true, NOW).await.unwrap();
+    let dry_run = service.start(&f.session, host, true, NOW).await.unwrap();
     let other = tapped_session(&f.auth, &f.user, json!({"kind":"passkey.add"}), NOW).await;
     assert!(
         service
-            .finish_host(&other, host, str_field(&start, "review"), NOW)
+            .request_browser_removal(
+                &other,
+                host,
+                Some(str_field(&dry_run, "review")),
+                Surface::Web,
+                None,
+                NOW,
+            )
             .await
             .is_err()
     );

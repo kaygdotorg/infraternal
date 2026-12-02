@@ -617,15 +617,15 @@ fn mesh_destructive_metadata_matches_frozen_confirmation_requirements() {
     );
 }
 
-/// A Mesh write either runs inside the admin window or is on this short list of writes that need
-/// no new tap, so a new action cannot slip past the passkey rule unnoticed (#733).
-/// `mesh.node.enroll` adds a machine, not a rule; keys without a host are tracked in #722.
+/// Keep the Mesh writes with neither an admin window nor an exact tap on a closed list (#733).
+/// Enrolling a machine needs no rule change. Keys without a host are tracked in #722.
 #[test]
-fn mesh_writes_without_the_admin_window_are_a_closed_list() {
+fn mesh_writes_without_passkey_policy_are_a_closed_list() {
     let mut open: Vec<_> = infraternal_plugin_mesh::descriptor::ACTIONS
         .iter()
         .filter(|action| {
             action.effect != infraternal_plugin_api::Effect::Read
+                && !action.fresh_passkey
                 && !infraternal_plugin_mesh::descriptor::needs_admin_window(action)
         })
         .map(|action| action.id)
