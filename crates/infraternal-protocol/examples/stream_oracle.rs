@@ -73,6 +73,7 @@ fn fields(frame: &Frame<'_>) -> Value {
                 }
                 Message::Fragment {
                     session_id,
+                    attachment_id: None,
                     sequence,
                     capture_ns,
                     keyframe,

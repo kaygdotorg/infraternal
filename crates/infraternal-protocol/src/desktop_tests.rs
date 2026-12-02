@@ -4,11 +4,51 @@ use crate::{
     desktop::{Delivery, Input, MAX_VIDEO_BYTES, Message},
     encode_frame_into, encode_muxed_frame_into,
 };
-/// Every desktop message, including `VideoPressure` (0x46), survives encoding and decoding at every
-/// stream split, and fixed-size bodies refuse trailing bytes.
+
+/// The native opening adds an attachment ID without changing the browser opening [D416].
+#[test]
+fn native_attachment_opening_preserves_the_browser_packet() {
+    let session = [7; 16];
+    let attachment = [8; 16];
+    let mut browser = Vec::new();
+    encode_frame_into(
+        &Frame::Desktop(Message::Attach {
+            session_id: &session,
+            delivery: Delivery::Reliable,
+        }),
+        &mut browser,
+    )
+    .unwrap();
+    assert_eq!(browser.len(), 19);
+    assert_eq!(browser[1], 0x40);
+
+    let mut native = browser;
+    native[0] += 16;
+    native.extend_from_slice(&attachment);
+    let decoded = decode_frame(&native).expect("the native opening must carry a fresh ID");
+    assert_eq!(
+        decoded.frame,
+        Frame::Desktop(Message::NativeAttach {
+            session_id: &session,
+            delivery: Delivery::Reliable,
+            attachment_id: &attachment,
+        })
+    );
+    let mut roundtrip = Vec::new();
+    encode_frame_into(&decoded.frame, &mut roundtrip).unwrap();
+    assert_eq!(roundtrip, native);
+
+    native[0] -= 1;
+    native.pop();
+    assert!(decode_frame(&native).is_err());
+}
+
+/// Desktop messages survive encoding and decoding at every stream split.
+/// Fixed-size bodies refuse trailing bytes.
 #[test]
 fn desktop_messages_roundtrip_at_every_split_and_reject_trailing_fixed_fields() {
     let id = [7; 16];
+    let attachment = [8; 16];
     let video = [0, 0, 0, 1, 0x65, 42];
     let cases = [
         Message::Input(Input::Release),
@@ -20,6 +60,14 @@ fn desktop_messages_roundtrip_at_every_split_and_reject_trailing_fixed_fields() 
         Message::Attach {
             session_id: &id,
             delivery: Delivery::Datagram,
+        },
+        Message::NativeAttach {
+            session_id: &id,
+            delivery: Delivery::Datagram,
+            attachment_id: &attachment,
+        },
+        Message::AttachAccepted {
+            attachment_id: &attachment,
         },
         Message::Video {
             sequence: u64::MAX,
@@ -60,6 +108,17 @@ fn desktop_messages_roundtrip_at_every_split_and_reject_trailing_fixed_fields() 
         },
         Message::Fragment {
             session_id: &id,
+            attachment_id: None,
+            sequence: 1,
+            capture_ns: 2,
+            keyframe: true,
+            total: 6,
+            offset: 0,
+            bytes: &video,
+        },
+        Message::Fragment {
+            session_id: &id,
+            attachment_id: Some(&attachment),
             sequence: 1,
             capture_ns: 2,
             keyframe: true,
@@ -172,6 +231,7 @@ fn desktop_maximum_access_unit_is_bounded_and_fragment_offset_cannot_overflow() 
     let id = [1; 16];
     let overflow = Message::Fragment {
         session_id: &id,
+        attachment_id: None,
         sequence: 1,
         capture_ns: 0,
         keyframe: true,

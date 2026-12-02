@@ -670,20 +670,30 @@ Neither delivery mode has a default: opening selects it explicitly for measureme
 
 | type | name | body (little endian) |
 | ---: | --- | --- |
-| 0x40 | AttachDesktop | 16-byte session UUID, u8 delivery (0 reliable, 1 datagram) |
+| 0x40 | AttachDesktop | 16-byte session UUID, u8 delivery (0 reliable, 1 datagram). Leg B appends a 16-byte attachment ID. |
 | 0x41 | Video | u64 sequence, u64 capture_ns, u8 keyframe (0/1), Annex-B access unit or tile update (desktop-helper.md) |
 | 0x42 | VideoSize | u16 width, u16 height, u16 density_milli |
 | 0x43 | VideoInput | u8 input kind, binary fields below |
 | 0x44 | VideoRepair | u64 last_sequence |
 | 0x45 | VideoFragment | 16-byte session UUID, u64 sequence, u64 capture_ns, u8 keyframe, u32 total, u32 offset, fragment bytes |
 | 0x46 | VideoPressure | u16 waited_ms, u32 kbit_s (leg B only, server to host; a 2-byte body from an older server decodes with kbit_s 0) |
+| 0x47 | AttachAccepted | 16-byte attachment ID (leg B, source to relay on the reliable lane) |
+| 0x48 | NativeVideoFragment | 16-byte session UUID, 16-byte attachment ID, remaining fields as in VideoFragment (leg B datagrams) |
+
+The relay chooses a fresh opaque ID for each leg B Attach. The node echoes it
+only after the matching private Start or Resume has made capture ready. The
+relay binds the ID when it validates that echo on the authenticated lane. It
+requests an IDR after binding because a datagram can arrive before the echo.
+Drop fragments from any other UUID or attachment before reassembly. The first
+complete keyframe for the binding opens media delivery. Leg A keeps its
+17-byte opening.
 
 Video sequence starts at 1 and never decreases within a session. `capture_ns`
 is the Mac host's monotonic capture-request clock, converted to nanoseconds;
 it is not the server clock. Cross-machine latency measurements must record
 clock-offset estimation and uncertainty; subtracting unrelated clocks is invalid.
 Keyframes include SPS/PPS and IDR. Access units are nonempty and at most
-4 MiB minus 42 bytes, reserving room for the fragment header inside §2.
+4 MiB minus 42 bytes. Per-datagram fragment payloads are at most 1024 bytes.
 Size is even, 2–4096 per side, at most 4 megapixels, density 1000–4000.
 
 Input coordinates are unsigned millionths of the current output frame (including letterbox bands),

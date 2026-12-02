@@ -283,6 +283,7 @@ impl Worker {
         &self,
         lane: Arc<dyn WireLane>,
         delivery: Delivery,
+        attachment_id: [u8; 16],
     ) -> Result<oneshot::Receiver<Result<(), ()>>, ()> {
         let slot = self.slot.clone().try_acquire_owned().map_err(|_| ())?;
         let (done, finished) = oneshot::channel();
@@ -290,7 +291,11 @@ impl Worker {
             .as_ref()
             .ok_or(())?
             .try_send(crate::source_worker::Attachment::new(
-                lane, delivery, done, slot,
+                lane,
+                delivery,
+                attachment_id,
+                done,
+                slot,
             ))
             .map_err(|_| ())?;
         Ok(finished)
@@ -849,9 +854,10 @@ impl SourceBridge {
             lane.retire();
             return Err(());
         }
-        let Frame::Desktop(Message::Attach {
+        let Frame::Desktop(Message::NativeAttach {
             session_id,
             delivery,
+            attachment_id,
         }) = decoded.frame
         else {
             lane.retire();
@@ -863,7 +869,7 @@ impl SourceBridge {
         }
         let id = Uuid::from_bytes(*session_id);
         self.retire_previous(id).await?;
-        self.attach_capture(id, lane, delivery)?
+        self.attach_capture(id, lane, delivery, *attachment_id)?
             .await
             .map_err(|_| ())?
     }
@@ -875,6 +881,7 @@ impl SourceBridge {
         id: Uuid,
         lane: Arc<dyn WireLane>,
         delivery: Delivery,
+        attachment_id: [u8; 16],
     ) -> Result<oneshot::Receiver<Result<(), ()>>, ()> {
         let mut state = self.0.state.lock().map_err(|_| ())?;
         if !state.enabled
@@ -891,7 +898,7 @@ impl SourceBridge {
         if let Some(worker) = &record.worker
             && !worker.finished()
         {
-            worker.attach(lane, delivery)
+            worker.attach(lane, delivery, attachment_id)
         } else {
             // Check the worker still in this record. A concurrent caller
             // may have joined it after our early check, with a failed cleanup.
@@ -923,7 +930,7 @@ impl SourceBridge {
                 .await
             });
             let worker = Worker::new(stop, Some(attachment), Some(commands), task);
-            let finished = worker.attach(lane, delivery);
+            let finished = worker.attach(lane, delivery, attachment_id);
             record.worker = Some(worker);
             finished
         }

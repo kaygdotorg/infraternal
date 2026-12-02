@@ -755,14 +755,8 @@ async fn capture(
 ) -> Result<(), Error> {
     let mut stopped = session.stopped();
     let mut opening = Vec::new();
-    encode_frame_into(
-        &Frame::Desktop(Message::Attach {
-            session_id: &session.id(),
-            delivery: mode,
-        }),
-        &mut opening,
-    )
-    .map_err(|_| Error::Invalid)?;
+    // One worker owns this UUID. Exhaustion ends it before any ID could repeat.
+    let mut last_attachment = 0_u128;
     let mut preparation: Value =
         serde_json::from_slice(&preparation).map_err(|_| Error::Invalid)?;
     let mut reconnect = false;
@@ -802,13 +796,34 @@ async fn capture(
             }
         }
         reconnect = true;
+        let Some(next_attachment) = last_attachment.checked_add(1) else {
+            break;
+        };
+        last_attachment = next_attachment;
+        let attachment_id = next_attachment.to_be_bytes();
+        encode_frame_into(
+            &Frame::Desktop(Message::NativeAttach {
+                session_id: &session.id(),
+                delivery: mode,
+                attachment_id: &attachment_id,
+            }),
+            &mut opening,
+        )
+        .map_err(|_| Error::Invalid)?;
         let lane = tokio::select! { biased;
             _ = stopped.changed() => break,
             lane = host.open(&WIRE, &opening) => lane,
         };
         if let Ok(lane) = lane {
-            let _ =
-                crate::relay::run(session.clone(), host.clone(), lane, mode, &mut commands).await;
+            let _ = crate::relay::run(
+                session.clone(),
+                host.clone(),
+                lane,
+                mode,
+                attachment_id,
+                &mut commands,
+            )
+            .await;
         }
         if *stopped.borrow() || !host.permits() {
             break;

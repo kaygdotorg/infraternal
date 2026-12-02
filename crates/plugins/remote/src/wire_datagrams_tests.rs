@@ -33,6 +33,7 @@ fn packet(id: &[u8; 16]) -> Vec<u8> {
     encode_frame_into(
         &Frame::Desktop(Message::Fragment {
             session_id: id,
+            attachment_id: None,
             sequence: 1,
             capture_ns: 1,
             keyframe: true,

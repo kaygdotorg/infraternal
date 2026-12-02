@@ -12,7 +12,8 @@ use infraternal_protocol::{
 fn only_complete_attach_packets_create_a_native_identity() {
     let mut packet = Vec::new();
     encode_frame_into(
-        &Frame::Desktop(Message::Attach {
+        &Frame::Desktop(Message::NativeAttach {
+            attachment_id: &[8; 16],
             session_id: &[7; 16],
             delivery: Delivery::Reliable,
         }),

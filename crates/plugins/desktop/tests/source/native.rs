@@ -246,7 +246,9 @@ impl Pair {
             )
             .unwrap(),
         );
-        let packet = packet(Message::Attach {
+        let attachment = Uuid::new_v4();
+        let packet = packet(Message::NativeAttach {
+            attachment_id: attachment.as_bytes(),
             session_id: id.as_bytes(),
             delivery: mode,
         });
@@ -261,10 +263,20 @@ fn packet(message: Message<'_>) -> Bytes {
     bytes.into()
 }
 async fn next_video(lane: &dyn WireLane) -> (u64, u64) {
-    let bytes = tokio::time::timeout(Duration::from_secs(3), lane.receive())
-        .await
-        .unwrap()
-        .unwrap();
+    let bytes = tokio::time::timeout(Duration::from_secs(3), async {
+        let first = lane.receive().await?;
+        if matches!(
+            decode_frame(&first).unwrap().frame,
+            Frame::Desktop(Message::AttachAccepted { .. })
+        ) {
+            lane.receive().await
+        } else {
+            Ok(first)
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
     let Frame::Desktop(Message::Video {
         sequence,
         capture_ns,
@@ -837,11 +849,27 @@ async fn explicit_datagram_source_delivers_fragments_and_unavailable_mode_starts
     );
     assert_eq!(fixture.events(), Vec::<Value>::new());
     let (requester, provider, opening) = pair.lanes(id, 44, Delivery::Datagram).await;
+    let Frame::Desktop(Message::NativeAttach { attachment_id, .. }) =
+        decode_frame(&opening).unwrap().frame
+    else {
+        panic!("expected native opening")
+    };
+    let attachment_id = *attachment_id;
     let provider_datagrams = provider.datagrams().unwrap();
     let bridge = fixture.bridge.clone();
     let worker = tokio::spawn(async move { bridge.serve(&WIRE, opening, provider).await });
     let datagrams = requester.datagrams().unwrap();
-    let mut assembly = infraternal_plugin_desktop::datagram::Reassembler::new(*id.as_bytes());
+    let accepted = requester.receive().await.unwrap();
+    assert_eq!(
+        decode_frame(&accepted).unwrap().frame,
+        Frame::Desktop(Message::AttachAccepted {
+            attachment_id: &attachment_id
+        })
+    );
+    let mut assembly = infraternal_plugin_desktop::datagram::Reassembler::for_attachment(
+        *id.as_bytes(),
+        attachment_id,
+    );
     let video = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let packet = datagrams.receive().await.unwrap();

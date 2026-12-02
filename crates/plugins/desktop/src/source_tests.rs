@@ -71,7 +71,7 @@ async fn attach_rechecks_cleanup_after_concurrent_join() {
 
     assert!(
         bridge
-            .attach_capture(id, Arc::new(UnusedLane), Delivery::Reliable)
+            .attach_capture(id, Arc::new(UnusedLane), Delivery::Reliable, [8; 16])
             .is_err(),
         "a later attach replaced a worker whose cleanup failed"
     );
@@ -113,7 +113,8 @@ async fn attach_refuses_each_closed_admission_gate() {
         close_gate(&mut bridge.0.state.lock().unwrap(), id);
         let mut opening = Vec::new();
         infraternal_protocol::encode_frame_into(
-            &Frame::Desktop(Message::Attach {
+            &Frame::Desktop(Message::NativeAttach {
+                attachment_id: &[8; 16],
                 session_id: id.as_bytes(),
                 delivery: Delivery::Reliable,
             }),

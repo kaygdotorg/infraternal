@@ -7,13 +7,15 @@
 //!
 //! | Tag | Message | Direction |
 //! |-----|---------|-----------|
-//! | `0x40` | [`Message::Attach`] | viewer to host, first message of a session |
+//! | `0x40` | [`Message::Attach`] or [`Message::NativeAttach`] | viewer to host, first message of a session |
 //! | `0x41` | [`Message::Video`] | host to viewer, over a reliable stream |
 //! | `0x42` | [`Message::Size`] | viewer to host |
 //! | `0x43` | [`Message::Input`] | viewer to host (`Control` is added by the server) |
 //! | `0x44` | [`Message::Repair`] | viewer to host |
 //! | `0x45` | [`Message::Fragment`] | host to viewer, over QUIC datagrams |
 //! | `0x46` | [`Message::Pressure`] | server to host, for a backed-up viewer connection |
+//! | `0x47` | [`Message::AttachAccepted`] | native source to relay after private readiness |
+//! | `0x48` | [`Message::Fragment`] with an attachment ID | native source to relay over QUIC datagrams |
 //!
 //! Relay streams and QUIC datagrams share this one encoding [D12, D104, D232].
 use crate::{
@@ -27,8 +29,8 @@ pub const CAPABILITY: u64 = 1 << 4;
 /// Capability bit for remote desktops on native connections (leg B). Bits 0–7 of leg B are
 /// reserved for transport control, so desktop takes the first lane bit, bit 8.
 pub const NATIVE_CAPABILITY: u64 = 1 << 8;
-/// Largest video payload (one encoded access unit) in bytes: the frame limit minus 42, the tag
-/// plus the largest desktop header (the 41-byte `Fragment` header).
+/// Largest video payload (one encoded access unit) in bytes. Keep the same limit
+/// on reliable video and reassembly. Individual fragments have their own 1024-byte limit.
 pub const MAX_VIDEO_BYTES: usize = MAX_FRAME_LEN - 42;
 
 /// Viewer Close code for an authoritative native window retirement.
@@ -169,6 +171,18 @@ pub enum Message<'a> {
         session_id: &'a [u8; 16],
         delivery: Delivery,
     },
+    /// Relay to native source, tag `0x40`, 33 bytes. Extends the browser
+    /// opening with a fresh opaque 16-byte attachment ID.
+    NativeAttach {
+        session_id: &'a [u8; 16],
+        delivery: Delivery,
+        attachment_id: &'a [u8; 16],
+    },
+    /// Native source to relay, tag `0x47`. Echoes the attachment ID on its
+    /// authenticated lane after the private capture is ready.
+    AttachAccepted {
+        attachment_id: &'a [u8; 16],
+    },
     /// Host to viewer, tag `0x41`: one encoded video access unit, sent whole over the reliable
     /// stream. Body: `sequence` (u64), `capture_ns` (u64, capture time in nanoseconds), a
     /// `keyframe` flag (0 or 1), then `bytes`. `sequence` starts at 1 and `bytes` is
@@ -193,13 +207,15 @@ pub enum Message<'a> {
     Repair {
         last_sequence: u64,
     },
-    /// Host to viewer, tag `0x45`: one piece of a video access unit sent as a datagram, with its
-    /// own header, so each datagram stands alone. `session_id`, `sequence`, `capture_ns` and
+    /// One piece of a video access unit sent as a datagram. The native form,
+    /// tag `0x48`, inserts the attachment ID after the session UUID. The
+    /// unbound form uses tag `0x45`. `session_id`, `sequence`, `capture_ns` and
     /// `keyframe` repeat the `Video` fields; `total` is the whole unit's length and `offset`
     /// where this piece starts. Pieces carry 1024 bytes each (the last may be shorter), and
     /// `offset` is a multiple of 1024 below `total`.
     Fragment {
         session_id: &'a [u8; 16],
+        attachment_id: Option<&'a [u8; 16]>,
         sequence: u64,
         capture_ns: u64,
         keyframe: bool,
@@ -224,17 +240,26 @@ impl Message<'_> {
     /// Stable additive frame tag; none overlaps the frozen upgrade range.
     ///
     /// The tag is the byte after the frame length: `0x40` Attach, `0x41` Video, `0x42` Size,
-    /// `0x43` Input, `0x44` Repair, `0x45` Fragment, `0x46` Pressure.
+    /// `0x43` Input, `0x44` Repair, `0x45` Fragment, `0x46` Pressure,
+    /// `0x47` AttachAccepted, `0x48` native Fragment.
     #[must_use]
     pub const fn tag(self) -> u8 {
         match self {
-            Self::Attach { .. } => 0x40,
+            Self::Attach { .. } | Self::NativeAttach { .. } => 0x40,
             Self::Video { .. } => 0x41,
             Self::Size { .. } => 0x42,
             Self::Input(_) => 0x43,
             Self::Repair { .. } => 0x44,
-            Self::Fragment { .. } => 0x45,
+            Self::Fragment {
+                attachment_id: None,
+                ..
+            } => 0x45,
             Self::Pressure { .. } => 0x46,
+            Self::AttachAccepted { .. } => 0x47,
+            Self::Fragment {
+                attachment_id: Some(_),
+                ..
+            } => 0x48,
         }
     }
     /// Length of the encoded body in bytes (without tag or frame length). Fails with
@@ -243,6 +268,8 @@ impl Message<'_> {
         self.validate().map_err(|_| EncodeError::LengthOverflow)?;
         Ok(match self {
             Self::Attach { .. } => 17,
+            Self::NativeAttach { .. } => 33,
+            Self::AttachAccepted { .. } => 16,
             Self::Video { bytes, .. } => 17 + bytes.len(),
             // Size is a u16 width, height and density; Pressure a u16 wait and a u32 rate.
             Self::Size { .. } | Self::Pressure { .. } => 6,
@@ -254,7 +281,11 @@ impl Message<'_> {
                 Input::Scroll { .. } => 18,
             },
             Self::Repair { .. } => 8,
-            Self::Fragment { bytes, .. } => 41 + bytes.len(),
+            Self::Fragment {
+                attachment_id,
+                bytes,
+                ..
+            } => 41 + if attachment_id.is_some() { 16 } else { 0 } + bytes.len(),
         })
     }
     /// Rejects invalid dimensions, coordinates, flags and fragment arithmetic before any
@@ -264,7 +295,11 @@ impl Message<'_> {
     /// Returns a fixed layout error; it contains no payload bytes.
     pub fn validate(self) -> Result<(), DecodeError> {
         let valid = match self {
-            Self::Attach { .. } | Self::Repair { .. } | Self::Pressure { .. } => true,
+            Self::Attach { .. }
+            | Self::NativeAttach { .. }
+            | Self::AttachAccepted { .. }
+            | Self::Repair { .. }
+            | Self::Pressure { .. } => true,
             Self::Video {
                 sequence, bytes, ..
             } => sequence > 0 && !bytes.is_empty() && bytes.len() <= MAX_VIDEO_BYTES,
@@ -338,6 +373,16 @@ impl Message<'_> {
                 output.extend_from_slice(session_id);
                 output.push(delivery as u8);
             }
+            Self::NativeAttach {
+                session_id,
+                delivery,
+                attachment_id,
+            } => {
+                output.extend_from_slice(session_id);
+                output.push(delivery as u8);
+                output.extend_from_slice(attachment_id);
+            }
+            Self::AttachAccepted { attachment_id } => output.extend_from_slice(attachment_id),
             Self::Video {
                 sequence,
                 capture_ns,
@@ -404,6 +449,7 @@ impl Message<'_> {
             }
             Self::Fragment {
                 session_id,
+                attachment_id,
                 sequence,
                 capture_ns,
                 keyframe,
@@ -412,6 +458,9 @@ impl Message<'_> {
                 bytes,
             } => {
                 output.extend_from_slice(session_id);
+                if let Some(id) = attachment_id {
+                    output.extend_from_slice(id);
+                }
                 output.extend_from_slice(&sequence.to_le_bytes());
                 output.extend_from_slice(&capture_ns.to_le_bytes());
                 output.push(u8::from(keyframe));
@@ -442,11 +491,16 @@ fn flag(tag: u8, body: &[u8], offset: usize) -> Result<bool, DecodeError> {
 }
 /// Decodes the body of a desktop frame with the given `tag`.
 ///
-/// Returns `UnknownType` for a tag outside `0x40..=0x46`, and an invalid-body error for a body
+/// Returns `UnknownType` for a tag outside `0x40..=0x48`, and an invalid-body error for a body
 /// that is too short or too long, has a bad flag or input kind, or fails validation. The result
 /// borrows its byte slices from `body`.
 pub(crate) fn decode(tag: u8, body: &[u8]) -> Result<Message<'_>, DecodeError> {
     let message = match tag {
+        0x40 if body.len() == 33 => Message::NativeAttach {
+            session_id: body_array(tag, body, 0)?,
+            delivery: byte(tag, body, 16)?.try_into()?,
+            attachment_id: body_array(tag, body, 17)?,
+        },
         0x40 => {
             ensure_end(tag, body, 17)?;
             Message::Attach {
@@ -523,17 +577,26 @@ pub(crate) fn decode(tag: u8, body: &[u8]) -> Result<Message<'_>, DecodeError> {
                 last_sequence: body_u64(tag, body, 0)?,
             }
         }
-        0x45 => Message::Fragment {
-            session_id: body_array(tag, body, 0)?,
-            sequence: body_u64(tag, body, 16)?,
-            capture_ns: body_u64(tag, body, 24)?,
-            keyframe: flag(tag, body, 32)?,
-            total: body_u32(tag, body, 33)?,
-            offset: body_u32(tag, body, 37)?,
-            bytes: body
-                .get(41..)
-                .ok_or_else(|| invalid_body(tag, "missing fragment"))?,
-        },
+        0x45 | 0x48 => {
+            let attachment_id = if tag == 0x48 {
+                Some(body_array(tag, body, 16)?)
+            } else {
+                None
+            };
+            let start = if attachment_id.is_some() { 32 } else { 16 };
+            Message::Fragment {
+                session_id: body_array(tag, body, 0)?,
+                attachment_id,
+                sequence: body_u64(tag, body, start)?,
+                capture_ns: body_u64(tag, body, start + 8)?,
+                keyframe: flag(tag, body, start + 16)?,
+                total: body_u32(tag, body, start + 17)?,
+                offset: body_u32(tag, body, start + 21)?,
+                bytes: body
+                    .get(start + 25..)
+                    .ok_or_else(|| invalid_body(tag, "missing fragment"))?,
+            }
+        }
         0x46 => {
             // The 2-byte form is what a server without the throughput field sends.
             let kbit_s = if body.len() == 2 {
@@ -545,6 +608,12 @@ pub(crate) fn decode(tag: u8, body: &[u8]) -> Result<Message<'_>, DecodeError> {
             Message::Pressure {
                 waited_ms: body_u16(tag, body, 0)?,
                 kbit_s,
+            }
+        }
+        0x47 => {
+            ensure_end(tag, body, 16)?;
+            Message::AttachAccepted {
+                attachment_id: body_array(tag, body, 0)?,
             }
         }
         _ => return Err(DecodeError::UnknownType(tag)),

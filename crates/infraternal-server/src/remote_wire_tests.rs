@@ -464,6 +464,7 @@ async fn retired_datagram_clone_releases_uuid_and_cannot_withdraw_replacement_ro
     encode_frame_into(
         &Frame::Desktop(Message::Fragment {
             session_id: Uuid::from_u128(1).as_bytes(),
+            attachment_id: None,
             sequence: 1,
             capture_ns: 2,
             keyframe: true,

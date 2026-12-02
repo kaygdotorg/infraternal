@@ -45,6 +45,8 @@ use uuid::Uuid;
 pub(super) struct Attachment {
     lane: Arc<dyn WireLane>,
     delivery: Delivery,
+    /// An opaque ID from the authenticated Attach. Every fragment echoes it.
+    id: [u8; 16],
     done: oneshot::Sender<Result<(), ()>>,
     slot: OwnedSemaphorePermit,
 }
@@ -53,15 +55,33 @@ impl Attachment {
     pub(super) fn new(
         lane: Arc<dyn WireLane>,
         delivery: Delivery,
+        id: [u8; 16],
         done: oneshot::Sender<Result<(), ()>>,
         slot: OwnedSemaphorePermit,
     ) -> Self {
         Self {
             lane,
             delivery,
+            id,
             done,
             slot,
         }
+    }
+    /// Echoes readiness on the reliable lane. The relay uses this to bind
+    /// incoming datagrams before any fragment can enter reassembly.
+    async fn accept(&self) -> Result<(), PluginError> {
+        let mut packet = Vec::new();
+        encode_frame_into(
+            &Frame::Desktop(Message::AttachAccepted {
+                attachment_id: &self.id,
+            }),
+            &mut packet,
+        )
+        .map_err(|_| PluginError::Rejected)?;
+        tokio::time::timeout(ASSEMBLY_TIMEOUT, self.lane.send(&packet))
+            .await
+            .map_err(|_| PluginError::Rejected)?
+            .map_err(|()| PluginError::Rejected)
     }
     /// Makes the slot available before waking the caller.
     fn finish(self, result: Result<(), ()>) {
@@ -268,6 +288,7 @@ async fn serve_attachments(
     let mut deadline = None;
     loop {
         let lane = attachment.as_ref().ok_or(PluginError::Rejected)?;
+        lane.accept().await?;
         let LaneEnd::Lost { delivered } = pump(helper, leg, lane, &mut pending, deadline).await?
         else {
             return Ok(());
@@ -317,6 +338,12 @@ async fn serve_attachments(
             None,
         )
         .await?;
+        if !matches!(
+            detached(helper, leg, &mut pending, expires, false).await?,
+            Detached::Ready
+        ) {
+            return Ok(());
+        }
         // No delta from the detached interval can be decoded on the replacement lane.
         forward(helper, &mut pending, Kind::Keyframe, b"{}", None).await?;
     }
@@ -470,8 +497,12 @@ async fn pump(
     let lane = attachment.lane.clone();
     let repair = leg.repair.clone();
     let id = leg.id;
+    let attachment_id = attachment.id;
     let mode = attachment.delivery;
-    let mut sender = tokio::spawn(async move { send_video(lane, mode, id, receive, repair).await });
+    let mut sender =
+        tokio::spawn(
+            async move { send_video(lane, mode, id, attachment_id, receive, repair).await },
+        );
     let mut repair_owed = false;
     let mut console = helper.console_watch();
     let result = async {
@@ -684,6 +715,7 @@ async fn send_video(
     lane: Arc<dyn WireLane>,
     mode: Delivery,
     id: Uuid,
+    attachment_id: [u8; 16],
     frames: Arc<Waiting>,
     repair: mpsc::Sender<Control>,
 ) -> Result<(), PluginError> {
@@ -734,6 +766,7 @@ async fn send_video(
                     encode_frame_into(
                         &Frame::Desktop(Message::Fragment {
                             session_id: id.as_bytes(),
+                            attachment_id: Some(&attachment_id),
                             sequence: video.sequence,
                             capture_ns: video.capture_ns,
                             keyframe: video.keyframe,
@@ -969,6 +1002,7 @@ mod pacing_tests {
             lane,
             Delivery::Reliable,
             Uuid::new_v4(),
+            [8; 16],
             receive,
             repair,
         ));
@@ -1006,6 +1040,7 @@ mod pacing_tests {
             lane.clone(),
             Delivery::Reliable,
             Uuid::new_v4(),
+            [8; 16],
             receive,
             repair,
         ));
@@ -1035,6 +1070,7 @@ mod pacing_tests {
             lane.clone(),
             Delivery::Reliable,
             Uuid::new_v4(),
+            [8; 16],
             receive,
             repair,
         ));
@@ -1073,6 +1109,7 @@ mod pacing_tests {
             lane.clone(),
             Delivery::Reliable,
             Uuid::new_v4(),
+            [8; 16],
             receive,
             repair,
         ));

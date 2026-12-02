@@ -13,7 +13,7 @@ use infraternal_plugin_desktop::{
 use infraternal_protocol::{
     Frame, decode_frame, decode_muxed_frame,
     desktop::{CONSOLE_USER_CHANGED, Delivery, Message, WINDOW_CLOSED},
-    encode_muxed_frame_into,
+    encode_frame_into, encode_muxed_frame_into,
 };
 use std::sync::{
     Arc, Mutex,
@@ -23,13 +23,21 @@ use tokio::sync::{Notify, mpsc};
 struct Lane {
     media: tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
     controls: mpsc::Sender<Bytes>,
+    /// Ready fixture sources echo the opening before returning video.
+    acceptance: Mutex<Option<Bytes>>,
 }
 impl WireLane for Lane {
     fn stream_id(&self) -> u32 {
         2
     }
     fn receive(&self) -> Operation<'_, Result<Bytes, ()>> {
-        Box::pin(async { self.media.lock().await.recv().await.ok_or(()) })
+        Box::pin(async {
+            let acceptance = self.acceptance.lock().unwrap().take();
+            if let Some(acceptance) = acceptance {
+                return Ok(acceptance);
+            }
+            self.media.lock().await.recv().await.ok_or(())
+        })
     }
     fn send<'a>(&'a self, frame: &'a [u8]) -> Operation<'a, Result<(), ()>> {
         Box::pin(async {
@@ -110,20 +118,30 @@ impl NodeHost for Node {
     fn open<'a>(
         &'a self,
         _: &'static WireStreamDef,
-        _: &'a [u8],
+        opening: &'a [u8],
     ) -> Operation<'a, Result<Arc<dyn WireLane>, ()>> {
         Box::pin(async move {
-            match self.opens.fetch_add(1, Ordering::Relaxed) {
-                0 => Ok(self.lane.clone() as Arc<dyn WireLane>),
-                1 => {
-                    if let Some(lane) = &self.second_lane {
-                        Ok(lane.clone() as Arc<dyn WireLane>)
-                    } else {
-                        std::future::pending().await
-                    }
-                }
-                _ => std::future::pending().await,
-            }
+            let lane = match self.opens.fetch_add(1, Ordering::Relaxed) {
+                0 => Some(&self.lane),
+                1 => self.second_lane.as_ref(),
+                _ => None,
+            };
+            let Some(lane) = lane else {
+                return std::future::pending().await;
+            };
+            let Frame::Desktop(Message::NativeAttach { attachment_id, .. }) =
+                decode_frame(opening).map_err(|_| ())?.frame
+            else {
+                return Err(());
+            };
+            let mut packet = Vec::new();
+            encode_frame_into(
+                &Frame::Desktop(Message::AttachAccepted { attachment_id }),
+                &mut packet,
+            )
+            .map_err(|_| ())?;
+            *lane.acceptance.lock().unwrap() = Some(packet.into());
+            Ok(lane.clone() as Arc<dyn WireLane>)
         })
     }
 }
@@ -173,6 +191,7 @@ async fn source_restart_reprepares_the_last_forwarded_size_instead_of_the_initia
     let node = Arc::new(Node {
         lane: Arc::new(Lane {
             media: tokio::sync::Mutex::new(rx),
+            acceptance: Mutex::new(None),
             controls,
         }),
         opens: AtomicUsize::new(0),
@@ -281,10 +300,12 @@ async fn source_restart_receives_the_server_video_floor_and_continues_live_media
     let node = Arc::new(Node {
         lane: Arc::new(Lane {
             media: tokio::sync::Mutex::new(rx),
+            acceptance: Mutex::new(None),
             controls: controls.clone(),
         }),
         second_lane: Some(Arc::new(Lane {
             media: tokio::sync::Mutex::new(second_rx),
+            acceptance: Mutex::new(None),
             controls,
         })),
         closed_during_disconnect: Reprepare::Open,
@@ -376,6 +397,7 @@ async fn ended_while_disconnected(reason_word: Option<&'static str>, expected: u
     let node = Arc::new(Node {
         lane: Arc::new(Lane {
             media: tokio::sync::Mutex::new(rx),
+            acceptance: Mutex::new(None),
             controls,
         }),
         second_lane: None,

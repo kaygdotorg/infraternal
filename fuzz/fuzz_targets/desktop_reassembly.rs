@@ -90,6 +90,7 @@ fuzz_target!(|data: &[u8]| {
         let session = if mode == 5 { &FOREIGN } else { &SESSION };
         let message = Message::Fragment {
             session_id: session,
+            attachment_id: None,
             sequence: video.sequence,
             capture_ns: video.capture_ns,
             keyframe: video.keyframe,
