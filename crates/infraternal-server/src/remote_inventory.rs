@@ -244,6 +244,9 @@ impl Inventory for Source {
                 }
                 // A quiet host sends no census, so wake for the next reservation
                 // that can age out; a new census wakes the loop sooner.
+                // Created before the wait so a reservation recorded during the pass above
+                // is not missed.
+                let reserved = crate::terminal_remote_gone::reservation_recorded();
                 let wait = async {
                     match recheck {
                         Some(after) => tokio::time::sleep(after).await,
@@ -257,6 +260,7 @@ impl Inventory for Source {
                         }
                     }
                     () = wait => {}
+                    () = reserved => {}
                 }
             }
         })

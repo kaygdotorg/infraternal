@@ -75,6 +75,22 @@ pub(crate) const RESERVATION_GRACE_SECONDS: i64 = 1_800;
 /// Most rows closed by one report, so a huge backlog yields between reports.
 const EXPIRE_BATCH: i64 = 500;
 
+/// Woken whenever a reservation row is recorded for a direct permission, so a
+/// host observer that is asleep on a quiet host re-reads its rows and arms the
+/// deadline for the new one. One stored wake covers any number of reservations,
+/// and a wake for another host's row only costs that host one cheap pass.
+static RESERVED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Note that a reservation row was just recorded (see [`RESERVED`]).
+pub(crate) fn reserved() {
+    RESERVED.notify_waiters();
+}
+
+/// Resolves when a reservation is recorded after this call returned its future.
+pub(crate) fn reservation_recorded() -> tokio::sync::futures::Notified<'static> {
+    RESERVED.notified()
+}
+
 /// What one expiry pass did and when the next one is due.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Expiry {

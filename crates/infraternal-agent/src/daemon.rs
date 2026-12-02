@@ -291,6 +291,13 @@ struct Open {
     /// the server's request, which has the infraternal agent choose.
     #[serde(skip)]
     session_id: Option<uuid::Uuid>,
+    /// Refuse the open when the named account is not found here instead of
+    /// falling back to root (a direct open: the coordinator recorded that account
+    /// and authorizes later attaches against it). Set only by this process, never
+    /// read from the server's request, so the account is resolved once and the
+    /// name that was recorded is the login that runs.
+    #[serde(skip)]
+    refuse_fallback: bool,
 }
 
 pub(crate) use crate::daemon_writer::hello_capabilities;
@@ -983,6 +990,7 @@ pub async fn open_mesh_ssh_shell(
         cols,
         rows,
         session_id: None,
+        refuse_fallback: false,
     };
     open_requested(&exe, state, manager, input, false)
         .await?
@@ -1026,6 +1034,7 @@ pub(crate) async fn open_direct_shell(
         cols,
         rows,
         session_id: Some(session_id),
+        refuse_fallback: true,
     };
     let opened = open_requested(exe, state, manager, input, false).await?;
     // The shim outlives this first connection; viewers attach by id.
@@ -1103,6 +1112,14 @@ async fn open_requested(
                 false,
             )
         };
+        // A direct open never falls back to root: the account that was recorded
+        // is the one that must run, and this is the only place it is resolved.
+        if fallback && input.refuse_fallback {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "this host has no such account",
+            ));
+        }
         // The account database here decides which account opens, including
         // D231's fallback to root, so the grant is checked against that
         // result, before any login unit exists for it.

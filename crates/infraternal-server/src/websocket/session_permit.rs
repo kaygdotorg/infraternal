@@ -265,6 +265,8 @@ pub(super) async fn permit(
             return Err(unavailable());
         }
         state.sessions_changed();
+        // A quiet host's observer is asleep: wake it to arm this row's deadline.
+        crate::terminal_remote_gone::reserved();
     }
     serde_json::to_vec(&json!({
         "session_id": session,

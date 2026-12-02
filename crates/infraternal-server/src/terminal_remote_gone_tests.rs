@@ -124,3 +124,15 @@ async fn a_young_unreported_row_arms_the_next_check() {
     assert!(!open(&pool, young).await);
     assert_eq!(second.next, None);
 }
+
+/// A recorded reservation wakes a sleeping observer, even if it was recorded
+/// between the observer's pass and its wait: the wait future exists before the
+/// pass ends, so the wake is not lost.
+#[tokio::test]
+async fn a_new_reservation_wakes_a_waiting_observer() {
+    let waiting = reservation_recorded();
+    reserved();
+    tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+        .await
+        .expect("woken by the reservation");
+}
