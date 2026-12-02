@@ -939,7 +939,7 @@ impl PeopleCommands {
             let wait = std::time::Duration::from_secs(
                 u64::try_from(expires.saturating_sub(clock)).unwrap_or_default(),
             );
-            let changed = tokio::select! {
+            let notified = tokio::select! {
                 result = changes.changed() => result.is_ok(),
                 result = revoked.changed() => result.is_ok(),
                 () = tokio::time::sleep(wait) => false,
@@ -948,7 +948,7 @@ impl PeopleCommands {
             receipt = self
                 .browser_host_result(auth, token, request, clock)
                 .await?;
-            if receipt["state"] != "pending" || !changed {
+            if receipt["state"] != "pending" || !notified {
                 return Ok(receipt);
             }
         }

@@ -288,10 +288,10 @@ async fn mesh_disable_preserves_an_accepted_deletion_commit() {
         let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut conn = f.auth.pool.acquire().await.unwrap();
         let mut handle = conn.lock_handle().await.unwrap();
-        let updated = changed.clone();
+        let touched = changed.clone();
         handle.set_update_hook(move |row| {
             if row.table == "mesh_nodes" {
-                updated.store(true, std::sync::atomic::Ordering::Release);
+                touched.store(true, std::sync::atomic::Ordering::Release);
             }
         });
         let mut committing = Some(committing);

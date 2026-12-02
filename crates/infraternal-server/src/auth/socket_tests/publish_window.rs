@@ -157,34 +157,34 @@ async fn exercise_publication_removal(expire_in_node_queue: bool) {
         };
         let body: serde_json::Value = serde_json::from_slice(json).unwrap();
         assert_eq!(body["code"], "proof_required");
-        let dispatch_rows: Vec<(Option<String>, String, String)> = sqlx::query_as(
+        let pending_rows: Vec<(Option<String>, String, String)> = sqlx::query_as(
             "SELECT target_id,state,result FROM action_audit WHERE action_id='proxy.unpublish' AND minute IS NULL",
         )
         .fetch_all(&f.auth.pool)
         .await
         .unwrap();
-        let admission_rows: Vec<(Option<String>, String, String)> = sqlx::query_as(
-            "SELECT target_id,state,result FROM action_audit WHERE action_id='proxy.unpublish' AND minute IS NOT NULL",
+        let refusal_rows: Vec<(Option<String>, String, String)> = sqlx::query_as(
+            "SELECT target_id,state,result FROM action_audit WHERE action_id='proxy.unpublish' AND minute IS NOT NULL ORDER BY target_id",
         )
         .fetch_all(&f.auth.pool)
         .await
         .unwrap();
         server.abort();
+        assert!(pending_rows.is_empty());
         assert_eq!(
-            admission_rows,
-            [(
-                Some("3000".to_owned()),
-                "denied".to_owned(),
-                "proof_required".to_owned()
-            )]
-        );
-        assert_eq!(
-            dispatch_rows,
-            [(
-                Some("3001".to_owned()),
-                "denied".to_owned(),
-                "proof_required".to_owned()
-            )]
+            refusal_rows,
+            [
+                (
+                    Some("3000".to_owned()),
+                    "denied".to_owned(),
+                    "proof_required".to_owned()
+                ),
+                (
+                    Some("3001".to_owned()),
+                    "denied".to_owned(),
+                    "proof_required".to_owned()
+                ),
+            ]
         );
         return;
     }
