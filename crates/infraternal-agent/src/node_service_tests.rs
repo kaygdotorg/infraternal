@@ -112,6 +112,7 @@ struct Fixture {
     state: PathBuf,
     asked: mpsc::UnboundedReceiver<Asked>,
     service: Arc<NodeService>,
+    terminals: Arc<Terminals>,
     _mesh: watch::Sender<Option<MeshView>>,
     _tasks: Vec<Owned>,
     _directory: infraternal_test_support::SocketTempDir,
@@ -163,6 +164,7 @@ impl Fixture {
         let ca = node_fixtures::root();
         let host = Uuid::new_v4();
         let leaf = node_fixtures::host(&ca, host);
+        let terminals = Arc::new(Terminals::new(state.clone(), PathBuf::from("/nonexistent")));
         let service = NodeService::new(
             Node {
                 host,
@@ -175,10 +177,7 @@ impl Fixture {
                 }),
                 state: state.clone(),
             },
-            vec![Arc::new(Terminals::new(
-                state.clone(),
-                PathBuf::from("/nonexistent"),
-            ))],
+            vec![Arc::clone(&terminals) as Arc<dyn Handler>],
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -197,6 +196,7 @@ impl Fixture {
             state,
             asked,
             service,
+            terminals,
             _mesh: mesh,
             _tasks: vec![shim, accept],
             _directory: directory,
@@ -851,4 +851,113 @@ async fn an_admitted_permission_resumes_after_it_expired_and_no_other_does() {
             .await
             .is_err()
     );
+}
+
+/// An open permission for `session` of the fixture's person.
+fn open_permission(fixture: &Fixture, session: Uuid, issued: u64, lifetime: u64) -> Permission {
+    Permission::new(
+        Subject::Person(fixture.person),
+        fixture.host,
+        Grant::TerminalOpen {
+            session,
+            account: None,
+            login: LoginGrant::default(),
+        },
+        vec![Scope::Read, Scope::Write],
+        fixture.client_key(),
+        issued,
+        issued + lifetime,
+    )
+}
+
+/// A permission is resumable only once the service accepted it: one for a shell
+/// that does not exist is refused by the service and must never be remembered
+/// (J1668 P1).
+#[tokio::test]
+async fn a_permission_the_service_refused_is_never_resumable() {
+    let fixture = Fixture::new().await;
+    let missing = Uuid::new_v4();
+    let permission = Permission::new(
+        Subject::Person(fixture.person),
+        fixture.host,
+        Grant::TerminalAttach { session: missing },
+        vec![Scope::Read, Scope::Write],
+        fixture.client_key(),
+        now(),
+        now() + 60,
+    );
+    let signed = fixture.sign(&permission);
+    assert!(
+        fixture
+            .admit(&signed, &fixture.client, missing)
+            .await
+            .is_err(),
+        "no such shell: refused at service admission"
+    );
+    assert!(!fixture.service.resumable.may_resume(&permission));
+    // One that was accepted is remembered.
+    let live = fixture.permit_between(now(), 60, None);
+    fixture
+        .admit(&fixture.sign(&live), &fixture.client, fixture.session)
+        .await
+        .unwrap();
+    assert!(fixture.service.resumable.may_resume(&live));
+}
+
+/// An open permission that expired never reaches shell creation: resuming it
+/// needs the shell to be alive already, and then no open is attempted. Both
+/// expiry points are covered: the permission's own time and the grant key's.
+#[tokio::test]
+async fn an_expired_open_permission_never_creates_a_shell() {
+    let fixture = Fixture::new().await;
+    let long_ago = now() - 3_000;
+    let expired_key = node_fixtures::leaf(
+        &fixture.ca,
+        node_permission::GRANT_KEY_USAGE_OID,
+        &[node_permission::GRANT_KEY_URI],
+        -7_200,
+        -3_600,
+    );
+    for (what, grant_key_expired) in [("permission time", false), ("grant key time", true)] {
+        let issued = if grant_key_expired {
+            now() - 4_000
+        } else {
+            long_ago
+        };
+        let signer = if grant_key_expired {
+            &expired_key
+        } else {
+            &fixture.grant
+        };
+        // The node admitted it while it was current, so it may be resumed.
+        let absent = Uuid::new_v4();
+        let permission = open_permission(&fixture, absent, issued, 600);
+        fixture.service.resumable.admitted(&permission);
+        let signed = node_permission::sign(&permission, &signer.certificate, &signer.key).unwrap();
+        assert!(
+            fixture
+                .admit(&signed, &fixture.client, absent)
+                .await
+                .is_err(),
+            "{what}: no shell, so the resume is refused"
+        );
+        assert_eq!(
+            fixture.terminals.attempted_opens(),
+            0,
+            "{what}: no shell was created"
+        );
+        // With the shell alive, the same kind of permission resumes it, still without an open.
+        let permission = open_permission(&fixture, fixture.session, issued, 600);
+        fixture.service.resumable.admitted(&permission);
+        let signed = node_permission::sign(&permission, &signer.certificate, &signer.key).unwrap();
+        fixture
+            .admit(&signed, &fixture.client, fixture.session)
+            .await
+            .unwrap_or_else(|error| panic!("{what}: live shell resume failed: {error}"));
+        assert_eq!(
+            fixture.terminals.attempted_opens(),
+            0,
+            "{what}: resume never opens"
+        );
+    }
 }

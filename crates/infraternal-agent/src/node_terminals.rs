@@ -54,6 +54,9 @@ pub struct Terminals {
     plugins: Option<crate::plugin_control::Registry>,
     /// Opens in progress or done, so a repeated admission gives the same shell.
     opening: Mutex<HashMap<Uuid, Opening>>,
+    /// Tests count the opens that reached shell creation.
+    #[cfg(test)]
+    attempted_opens: std::sync::atomic::AtomicUsize,
 }
 
 /// The shim writer identity of `client_key`'s attachment to `session`.
@@ -93,6 +96,8 @@ impl Terminals {
             executable,
             plugins: None,
             opening: Mutex::default(),
+            #[cfg(test)]
+            attempted_opens: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -135,6 +140,9 @@ impl Terminals {
         login: LoginGrant,
         size: Size,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        self.attempted_opens
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let socket = sessions::rendezvous(&self.state, session.into_bytes());
         let cell = self.opening(session, permission.expires_at, crate::node_service::now());
         cell.get_or_try_init(|| async {
@@ -246,6 +254,15 @@ impl Terminals {
             },
         )
         .await
+    }
+}
+
+#[cfg(test)]
+impl Terminals {
+    /// How many opens reached shell creation, for tests.
+    pub(crate) fn attempted_opens(&self) -> usize {
+        self.attempted_opens
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
