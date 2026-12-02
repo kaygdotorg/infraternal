@@ -80,8 +80,7 @@ pub enum Proof {
     /// An ordinary admin change: in the browser a passkey tap in the last 15 minutes; an approved
     /// key inside its scope needs no further tap.
     AdminWindow,
-    /// One of D333's tap-each-time changes: its own passkey ceremony every time. No API key can
-    /// start it.
+    /// One of D333's tap-each-time changes: its own passkey approval on every surface (D425).
     EachTime,
 }
 
@@ -109,6 +108,8 @@ pub enum Refusal {
     NotPermitted,
     /// The caller may do this but must prove it again: the browser's admin window has closed.
     ProofRequired,
+    /// This exact action needs its own bound passkey approval (D425).
+    ApprovalNeeded,
     /// The check could not be made, so nothing was allowed.
     Unavailable,
 }
@@ -120,6 +121,7 @@ impl Refusal {
         match self {
             Self::NotPermitted => "not permitted",
             Self::ProofRequired => crate::CONFIRM_AGAIN,
+            Self::ApprovalNeeded => "approval needed",
             Self::Unavailable => "action unavailable",
         }
     }
@@ -130,6 +132,7 @@ impl Refusal {
         match self {
             Self::NotPermitted => "not_permitted",
             Self::ProofRequired => "proof_required",
+            Self::ApprovalNeeded => "approval_needed",
             Self::Unavailable => "unavailable",
         }
     }

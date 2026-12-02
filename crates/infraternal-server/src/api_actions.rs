@@ -837,6 +837,14 @@ async fn governed_action(
     let status = match (result.ok, refusal.get()) {
         (true, _) => StatusCode::OK,
         (false, Some(Refusal::NotPermitted | Refusal::ProofRequired)) => StatusCode::FORBIDDEN,
+        (false, Some(Refusal::ApprovalNeeded)) => {
+            let refusal = Refusal::ApprovalNeeded;
+            return (
+                StatusCode::PRECONDITION_REQUIRED,
+                Json(json!({"error": refusal.message(), "code": refusal.code()})),
+            )
+                .into_response();
+        }
         (false, Some(Refusal::Unavailable)) => StatusCode::SERVICE_UNAVAILABLE,
         (false, None) => StatusCode::BAD_REQUEST,
     };
@@ -971,8 +979,13 @@ async fn action(
     // The key is admitted before the response depends on the catalogue: any bearer that is
     // not a live stored key gets the same 403 (or 429) for every id, so it cannot tell which
     // actions exist or are key-callable. The in-memory lookup only names the audit row.
-    let action = shared_action(&api.sessions, &action_id).filter(ActionDef::key_callable);
-    if let Some(action) = action.filter(|action| is_governed(action.id)) {
+    let action = shared_action(&api.sessions, &action_id);
+    if let Some(action) = action.filter(|action| {
+        is_governed(action.id)
+            && (action.key_callable()
+                || (action.api_scope.is_some()
+                    && action.proof() == infraternal_plugin_api::authority::Proof::EachTime))
+    }) {
         let surface = Surface::reported(
             headers
                 .get(SURFACE_HEADER)
@@ -980,6 +993,7 @@ async fn action(
         );
         return governed_action(api, action, token, surface, input).await;
     }
+    let action = action.filter(ActionDef::key_callable);
     let admitted = match api
         .guard
         .admit_token(token, action.map_or("unknown", |action| action.id))

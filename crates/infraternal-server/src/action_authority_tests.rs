@@ -143,13 +143,17 @@ async fn audit(pool: &SqlitePool) -> Vec<(String, String, String, String, i64)> 
 async fn only_the_local_operator_passes_without_a_grant_or_a_tap() {
     let (pool, _) = fixture().await;
     let me = nix::unistd::geteuid().as_raw();
-    for action in [CHANGE, READ, EACH_TIME, UNSCOPED] {
+    for action in [CHANGE, READ, UNSCOPED] {
         let admitted = admit(&local(&pool, me), action).await.unwrap();
         assert_eq!(admitted.person(), Some("owner"));
         assert_eq!(admitted.surface(), Surface::Local);
         // Finished, so that no abandoned read is written behind the refusal checked below.
         admitted.finish(Ok(())).await;
     }
+    assert_eq!(
+        admit(&local(&pool, me), EACH_TIME).await.err(),
+        Some(Refusal::ApprovalNeeded)
+    );
     let other = if me == 0 { 1000 } else { me + 1 };
     assert_eq!(
         admit(&local(&pool, other), READ).await.err(),
@@ -180,9 +184,9 @@ async fn a_browser_needs_the_grant_and_for_a_change_the_admin_window() {
     );
     assert_eq!(
         admit(&fresh, EACH_TIME).await.err(),
-        Some(Refusal::ProofRequired)
+        Some(Refusal::ApprovalNeeded)
     );
-    for action in [READ, CHANGE] {
+    for action in [READ, CHANGE, EACH_TIME] {
         assert_eq!(
             admit(&member, action).await.err(),
             Some(Refusal::NotPermitted)
@@ -328,10 +332,15 @@ async fn a_key_needs_its_scope_a_live_owner_and_never_starts_a_tap_each_time_act
     .await;
     assert!(admit(&write, CHANGE).await.is_ok());
     assert!(admit(&read, READ).await.is_ok());
+    assert_eq!(
+        admit(&write, EACH_TIME).await.err(),
+        Some(Refusal::ApprovalNeeded)
+    );
     for (gate, action) in [
         (&read, CHANGE),
         (&write, READ),
-        (&write, EACH_TIME),
+        (&read, EACH_TIME),
+        (&member, EACH_TIME),
         (&write, UNSCOPED),
         (&member, CHANGE),
         (&forged, CHANGE),

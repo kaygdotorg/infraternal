@@ -338,7 +338,9 @@ impl From<infraternal_plugin_api::authority::Refusal> for MeshApiError {
     fn from(refusal: infraternal_plugin_api::authority::Refusal) -> Self {
         use infraternal_plugin_api::authority::Refusal;
         match refusal {
-            Refusal::NotPermitted | Refusal::ProofRequired => Self::NotPermitted,
+            Refusal::NotPermitted | Refusal::ProofRequired | Refusal::ApprovalNeeded => {
+                Self::NotPermitted
+            }
             Refusal::Unavailable => Self::Storage,
         }
     }
