@@ -3,7 +3,9 @@
 use super::*;
 use infraternal_plugin_secrets::{
     unlock::AccountDek,
-    workspace::{SAVE_ACTION, SaveRequest, SaveResult, StateEvent, WorkspaceKey},
+    workspace::{
+        MAX_WORKSPACE_BYTES, SAVE_ACTION, SaveRequest, SaveResult, StateEvent, WorkspaceKey,
+    },
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -30,7 +32,7 @@ async fn workspace_fixture() -> (Fixture, std::path::PathBuf) {
 }
 
 /// Complete the normal control-link admission with the registered login.
-async fn connect(address: SocketAddr, session: &str) -> WorkspaceSocket {
+async fn connect(address: SocketAddr, session: &str) -> (WorkspaceSocket, String) {
     let cookie = format!("__Host-infraternal={session}");
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
@@ -41,13 +43,20 @@ async fn connect(address: SocketAddr, session: &str) -> WorkspaceSocket {
         0,
         &Frame::Hello {
             version: 1,
-            caps: 0,
+            caps: infraternal_protocol::LAYOUT_SESSION_INCARNATION_CAPABILITY,
             client_info: "workspace-test",
         },
     )
     .await;
-    read_welcome(&mut socket).await;
-    socket
+    let wire = read_client_frame(&mut socket).await;
+    let Frame::Welcome {
+        session_incarnation: Some(incarnation),
+        ..
+    } = decode_muxed_frame(&wire).unwrap().frame
+    else {
+        panic!("workspace client needs the Welcome incarnation");
+    };
+    (socket, incarnation.to_owned())
 }
 
 /// Subscribe on the normal control link and receive the latest head.
@@ -80,9 +89,18 @@ async fn workspace_real_socket_save_restore_and_push() {
     let _serial = SERIAL.lock().await;
     let (f, path) = workspace_fixture().await;
     let (f, address, server) = socket_fixture_from_fixture(f, Some(Duration::from_secs(10))).await;
-    let mut writer = connect(address, &f.session).await;
-    let mut viewer = connect(address, &f.session).await;
-    assert!(subscribe(&mut viewer, 9).await.0.envelope.is_none());
+    let (mut writer, incarnation) = connect(address, &f.session).await;
+    let (mut viewer, _) = connect(address, &f.session).await;
+    client_ws_send(
+        &mut viewer,
+        0,
+        &Frame::Subscribe {
+            sub_id: 9,
+            filter_json: br#"{"topic":"workspace.\u0073tate"}"#,
+        },
+    )
+    .await;
+    assert!(read_workspace(&mut viewer, 9).await.0.envelope.is_none());
     let dek = AccountDek::from_bytes(f.dek);
     let key = WorkspaceKey::new(&f.user, &dek).unwrap();
     let mut head = None;
@@ -104,7 +122,6 @@ async fn workspace_real_socket_save_restore_and_push() {
         .await
         .0
     );
-    let incarnation = crate::auth::session_incarnation(&f.session);
 
     for id in 1..=128 {
         let start = std::time::Instant::now();
@@ -135,13 +152,28 @@ async fn workspace_real_socket_save_restore_and_push() {
         bytes = (input.len(), size);
         head = Some(checkpoint);
     }
-    let mut restored = connect(address, &f.session).await;
+    let maximum = vec![7; MAX_WORKSPACE_BYTES];
+    let envelope = key.seal(head, &maximum).unwrap();
+    let largest_input = serde_json::to_vec(&SaveRequest {
+        session_incarnation: incarnation,
+        envelope,
+    })
+    .unwrap();
+    assert!(
+        plugin_lifecycle::exchange(&mut writer, 129, SAVE_ACTION, &largest_input)
+            .await
+            .0
+    );
+    let (event, largest_push) = read_workspace(&mut viewer, 9).await;
+    assert_eq!(*key.open(&event.envelope.unwrap()).unwrap().1, maximum);
+
+    let (mut restored, _) = connect(address, &f.session).await;
     assert_eq!(
         key.open(&subscribe(&mut restored, 9).await.0.envelope.unwrap())
             .unwrap()
             .0
             .revision,
-        128
+        129
     );
     // A signed-in idle subscriber receives no workspace frames as time advances.
     // sleep: observe a one-second idle window on the real socket.
@@ -151,15 +183,21 @@ async fn workspace_real_socket_save_restore_and_push() {
     restore_us.sort_unstable();
     let p99 = (save_us.len() * 99).div_ceil(100) - 1;
     eprintln!(
-        "WORKSPACE_SOCKET samples={} document_bytes={} save_and_push_p99_us={} restore_p99_us={} save_json_bytes={} push_wire_bytes={} idle_frames_1s=0",
+        "WORKSPACE_SOCKET samples={} document_bytes={} save_and_push_p99_us={} restore_p99_us={} save_json_bytes={} push_wire_bytes={} max_save_json_bytes={} max_push_wire_bytes={} idle_frames_1s=0",
         save_us.len(),
         document.len(),
         save_us[p99],
         restore_us[p99],
         bytes.0,
-        bytes.1
+        bytes.1,
+        largest_input.len(),
+        largest_push
     );
 
+    f.auth.logout(&f.session).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), assert_socket_closed(&mut restored))
+        .await
+        .unwrap();
     drop((writer, viewer, restored));
     server.abort();
     let _ = server.await;

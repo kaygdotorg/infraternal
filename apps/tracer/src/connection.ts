@@ -23,6 +23,7 @@ import { noteWsMessage } from "./perf-activity";
 import { CloseNotes, CONNECTION_LIMIT_REASON, plainCloseReason, TAKEN_OVER_REASON } from "./close-reasons";
 import {
   WebSocketFrameDecoder,
+  encodeMuxedFrame,
   encodeMuxedFrameInto,
   DESKTOP_VIDEO,
   type WireFrame,
@@ -102,6 +103,12 @@ const TERMINAL_QUERY_REPLIES = 8n;
 /** Hello caps bit 5: request the layout session-incarnation Welcome suffix (contracts/wire.md, D312). */
 export const LAYOUT_SESSION_INCARNATION = 1n << 5n;
 const SEND_BUFFER_SIZE = 32 * 1024;
+/** Workspace writes can exceed terminal scratch (contracts/wire.md). */
+const WORKSPACE_SAVE = "workspace.save";
+/** Bound allocations to the workspace plugin's wire limit. */
+const MAX_WORKSPACE_FRAME = 72 * 1024;
+/** Mux ID, three-byte body length, tag, call ID, action length and action name. */
+const WORKSPACE_CALL_HEADER = 1 + 3 + 1 + 4 + 1 + WORKSPACE_SAVE.length;
 const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 const RECOVERY_SUBSCRIPTION = 45;
 /** Ids for subscriptions that features open through `subscribe` (the recovery notice keeps its own). */
@@ -369,7 +376,12 @@ export class MuxConnection {
     const socket = this.socket;
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
     try {
-      const length = encodeMuxedFrameInto(streamId, frame, this.sendScratch);
+      const largeWorkspace = streamId === CONTROL_STREAM && frame.type === "Call" && frame.actionId === WORKSPACE_SAVE
+        && frame.inputJson.byteLength + WORKSPACE_CALL_HEADER > this.sendScratch.byteLength;
+      if (largeWorkspace && frame.inputJson.byteLength + WORKSPACE_CALL_HEADER > MAX_WORKSPACE_FRAME) return;
+      const wire = largeWorkspace
+        ? encodeMuxedFrame(streamId, frame)
+        : this.sendScratch.subarray(0, encodeMuxedFrameInto(streamId, frame, this.sendScratch));
       // Even an attachment closed before replay completes retains a server writer row.
       if (frame.type === "AttachTerm") this.writersUsed.add(streamId);
       if (frame.type === "Input" && frame.replyTo === undefined && this.streams.has(streamId)) {
@@ -379,7 +391,7 @@ export class MuxConnection {
         this.unacknowledgedInput.set(streamId, end > previous ? end : previous);
       }
       onEncoded?.(performance.now());
-      socket.send(this.sendScratch.subarray(0, length));
+      socket.send(wire);
       if (frame.type === "Input" && frame.replyTo === undefined) this.probeForActivity();
       // Terminal and desktop viewer attachments both need a Close to retire their server-side route.
       if (frame.type === "AttachTerm" || (frame.type === "Desktop" && frame.message.kind === "attach")) this.attachedOnSocket.add(streamId);
@@ -392,9 +404,14 @@ export class MuxConnection {
   /** Runs a control-stream action. Rejects when the server refuses or the socket drops first. */
   call(actionId: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
+      const inputJson = encoder.encode(JSON.stringify(input));
+      if (actionId === WORKSPACE_SAVE && inputJson.byteLength + WORKSPACE_CALL_HEADER > MAX_WORKSPACE_FRAME) {
+        reject(new ActionRefused("workspace data is too large", "workspace_too_large"));
+        return;
+      }
       const callId = this.nextCall++;
       this.calls.set(callId, { resolve, reject });
-      this.send(CONTROL_STREAM, { type: "Call", callId, actionId, inputJson: encoder.encode(JSON.stringify(input)) });
+      this.send(CONTROL_STREAM, { type: "Call", callId, actionId, inputJson });
     });
   }
 

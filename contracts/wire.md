@@ -1000,3 +1000,53 @@ such edits, loads the snapshot and says that a change may not have saved.
 
 Any other label, a sign-in from another tab, another account, or a tab that had no label
 still ends the screen as above.
+
+### Encrypted workspace state (D418, D424, #691)
+
+Clients use control stream 0. Send `Subscribe {"topic":"workspace.state"}`
+before the first save. An `Event` contains `{"envelope":null}` for an empty
+workspace or `{"envelope":ENVELOPE}` for the current head. The first event is a
+snapshot. A connected subscription gets a new snapshot after a commit for its
+account. Multiple commits may coalesce. Reuse the same subscription ID to read
+the latest snapshot after a conflict or connection change. There is no idle
+workspace timer.
+
+`workspace.save` takes `{"session_incarnation":STRING,"envelope":ENVELOPE}`.
+Use the incarnation received in `Welcome` on this connection. The coordinator
+uses the authenticated account and checks the session in the same transaction
+as the write. It does not receive the account key. The full muxed frame may
+use up to 72 KiB. Browser connections allocate extra send space only for
+large workspace calls. An oversized workspace call leaves other streams
+attached.
+
+An envelope contains `revision`, `parent` and `sealed`. A checkpoint contains
+`revision` and a 32-byte SHA-256 digest as a JSON byte array. The digest covers
+the revision, any parent revision and digest, and the decoded sealed bytes.
+The first revision is 1 and its parent is null. Later revisions add 1 to the
+parent revision. Revisions are at most 2^53 − 1.
+
+The client encrypts up to 48 KiB of plaintext, including the layout and recent
+writer receipts. It uses the existing account DEK with the Secrets
+HKDF-SHA256 and AES-256-GCM helper. The account, revision and parent are
+authenticated. The `sealed` field is unpadded base64url. It contains a
+32-byte salt, a 12-byte nonce, the ciphertext and the 16-byte authentication
+tag. The platform holds the encrypted journal and its independent checkpoint
+across reloads. The journal uses a separate encryption context.
+
+The server compares the expected parent with the exact current head. A
+successful `Result` contains `{"status":"saved","checkpoint":CHECKPOINT}`.
+An exact replay of the current head returns that result without a new event.
+A stale parent returns a failed `Result` with
+`{"status":"conflict","reason":"conflict","head":CHECKPOINT_OR_NULL}`.
+The result is a hint. Authenticate the next subscription snapshot before
+rebasing or clearing edits.
+
+Clients retain up to 128 recent writer receipts in each snapshot. A receipt
+confirms a contiguous sequence from one stable writer. An encrypted retirement
+revision prevents a delayed sender from replaying an edit whose receipt may
+have expired. A client that detects a retired receipt ambiguity, a missing
+known head, rollback or a conflicting known checkpoint pauses saves. Explicit
+recovery archives the previous encrypted journal and starts a new writer at
+the authenticated coordinator head. The provisional first view is the
+coordinator view. Opening the archived local view or recovering its edits is
+an explicit choice. Do not silently merge the archive or retry its old parent.
