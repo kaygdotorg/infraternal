@@ -1135,3 +1135,92 @@ async fn a_relay_size_check_follows_traffic_and_ends_with_its_connection() {
     .await
     .unwrap_or_else(|_| panic!("nothing may keep a closed connection alive"));
 }
+
+/// How often each end's carry watch woke so far.
+fn carry_wakes(pair: &RelayedPair) -> Vec<u64> {
+    pair.ends
+        .iter()
+        .map(|end| {
+            end.paths
+                .shared
+                .carry
+                .carry_timer_ticks
+                .load(Ordering::Relaxed)
+        })
+        .collect()
+}
+
+/// A silent TCP carrier costs nothing between a network change and its first arrival, and that
+/// arrival still starts the fresh handshakes (#580, D81).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_tcp_carrier_is_not_polled_after_a_change() {
+    let (mut pair, _underlay_txs) = start_tcp_pair().await;
+    let before = pair.rehandshakes();
+    pair.notice(false);
+    // sleep: let each watch take the notice.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let armed = carry_wakes(&pair);
+    // sleep: an idle span that the old 20 ms poll would show up in about 100 times.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(carry_wakes(&pair), armed, "a silent carrier woke the watch");
+    assert_eq!(pair.rehandshakes(), before);
+    pair.stream(Duration::from_secs(3), |ends| {
+        ends.iter()
+            .zip(&before)
+            .all(|(end, before)| end.recorder.rehandshakes() > *before)
+    })
+    .await;
+    assert!(
+        pair.rehandshakes()
+            .iter()
+            .zip(&before)
+            .all(|(after, before)| after > before),
+        "the first arrival must start fresh handshakes"
+    );
+    pair.close().await;
+}
+
+/// Measurement, run by hand: wakes of the carry watch and the size check on an idle relay link
+/// (`J1691_IDLE_S` seconds, 600 by default) and in the 31 s after one change without traffic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a ten-minute measurement; run it by name"]
+async fn measure_idle_relay_wakes() {
+    let idle = std::env::var("J1691_IDLE_S")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(600);
+    let measure = |pair: RelayedPair, name: &'static str, idle: u64| async move {
+        // sleep: let the links settle before counting.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let checks = |pair: &RelayedPair| -> Vec<u64> {
+            pair.ends
+                .iter()
+                .map(|end| &end.paths.shared.carry.mtu_timer_ticks)
+                .map(|ticks| ticks.load(Ordering::Relaxed))
+                .collect()
+        };
+        let (carry, size) = (carry_wakes(&pair), checks(&pair));
+        // sleep: the measured idle span.
+        tokio::time::sleep(Duration::from_secs(idle)).await;
+        let (carry_idle, size_idle) = (carry_wakes(&pair), checks(&pair));
+        if name == "quic-down" {
+            pair.hop.as_ref().unwrap().carry(false);
+        }
+        pair.notice(false);
+        // sleep: the whole watch window.
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        let after = carry_wakes(&pair);
+        eprintln!(
+            "RELAY_WAKES carrier={name} idle_s={idle} carry={carry:?}->{carry_idle:?} size={size:?}->{size_idle:?} after_change={carry_idle:?}->{after:?}"
+        );
+        pair.close().await;
+    };
+    let quic = RelayedPair::start_quic(false).await;
+    let down = RelayedPair::start_quic(true).await;
+    let (tcp, _underlay_txs) = start_tcp_pair().await;
+    tokio::join!(
+        measure(quic, "quic", idle),
+        measure(down, "quic-down", 0),
+        measure(tcp, "tcp", idle)
+    );
+}

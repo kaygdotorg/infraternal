@@ -471,6 +471,8 @@ struct Live {
     links: RwLock<HashMap<LinkId, HostId>>,
     /// Relayed datagrams and notices received, for a carrier with no transport counts.
     arrived: AtomicU64,
+    /// Whether [`carry::watch`] waits for the next arrival here.
+    awaited: AtomicBool,
     /// Milliseconds since [`Shared::epoch`] before which traffic starts no size check.
     next_mtu_check_ms: AtomicU64,
     /// Wakes [`watch_relay_mtu`] for a size check.
@@ -485,6 +487,7 @@ impl Live {
             client,
             links: RwLock::default(),
             arrived: AtomicU64::new(0),
+            awaited: AtomicBool::new(false),
             next_mtu_check_ms: AtomicU64::new(0),
             mtu_check: tokio::sync::Notify::new(),
         }
@@ -2391,7 +2394,7 @@ async fn inbound(shared: Arc<Shared>, live: Arc<Live>) {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         };
-        live.arrived.fetch_add(1, Ordering::Relaxed);
+        carry::note_arrival(&shared, &live);
         #[cfg(feature = "test-support")]
         shared
             .counters
@@ -3404,7 +3407,7 @@ async fn connect(
 async fn receive_notices(shared: &Arc<Shared>, live: &Live, mut notices: SessionNotices) {
     let index = live.index;
     while let Some(notice) = notices.next().await {
-        live.arrived.fetch_add(1, Ordering::Relaxed);
+        carry::note_arrival(shared, live);
         let (token, link) = match notice {
             Notice::Linked { token, id } => (token, Some(id)),
             Notice::Unlinked { token } => (token, None),
@@ -3484,6 +3487,7 @@ async fn serve(
     live.client.close();
     reader.abort();
     *write(&shared.live[index]) = None;
+    carry::connection_ended(shared);
     emit(shared, Event::RelayDown { relay: index });
     let peers: Vec<Arc<Peer>> = read(&shared.peers).values().cloned().collect();
     for peer in &peers {

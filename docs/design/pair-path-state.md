@@ -79,6 +79,11 @@ ends the proof.
 | Work | Woken by | Idle cost |
 |---|---|---|
 | Path-MTU check (`watch_relay_mtu`) | A relayed packet of a pair, at most once per second | none |
+| Carry watch, TCP | The first packet after a network change, or one deadline (next token, end of the 30 s window) | none |
+| Carry watch, QUIC | Every 20 ms after a network change until the first packet, at most 30 s | none outside that window |
+
+QUIC keeps the 20 ms poll because an acknowledgement alone shows that the relay carries again,
+and Quinn counts such packets but does not report them.
 
 ## Invariants
 

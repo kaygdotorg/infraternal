@@ -13,6 +13,11 @@
 //! rehandshakes per [`EVERY`], with a round-robin cursor), so peers that settle within
 //! the same second fire together while a flapping network with thousands of peers cannot
 //! trigger an unbounded rehandshake storm (J1551 P1).
+//!
+//! What wakes the watch: a change, a queued link, the first arrival on a TCP carrier, the end
+//! of a connection, and one deadline for the next token or the end of the window. Only a QUIC
+//! carrier that owes its first arrival is polled, every [`QUIC_POLL`]: its transport counts
+//! acknowledgement-only packets but reports none of them. Outside the window nothing runs.
 
 use super::{HostId, Live, Peer, Session, Shared, live, lock, read};
 use std::{
@@ -22,9 +27,10 @@ use std::{
 };
 use tokio::sync::Notify;
 
-/// How often a connection watched after a change (or with queued link handshakes) is
-/// polled.
-const POLL: Duration = Duration::from_millis(20);
+/// How often a QUIC connection that owes its first arrival after a change is looked at. Quinn
+/// has no signal for an acknowledgement-only packet, and that can be all a relay sends first.
+/// The cost is at most 50 wakes a second, until the first packet or the end of [`WATCH`].
+const QUIC_POLL: Duration = Duration::from_millis(20);
 /// How long after a change an arrival or a newly formed link still starts fresh
 /// handshakes (J1487-3).
 pub(super) const WATCH: Duration = Duration::from_secs(30);
@@ -79,6 +85,21 @@ impl SlotBudget {
         self.tokens
     }
 
+    /// When a surviving connection may start again: a token is left and its last start is at
+    /// least [`EVERY`] old. Call after [`Self::refill`].
+    fn carry_at(&self, now: Instant) -> Instant {
+        let cooled = self.last_carry.map_or(now, |last| last + EVERY);
+        cooled.max(self.token_at(now))
+    }
+
+    /// When the next token is there. Call after [`Self::refill`].
+    fn token_at(&self, now: Instant) -> Instant {
+        match self.window_start {
+            Some(start) if self.tokens == 0 => start + EVERY,
+            _ => now,
+        }
+    }
+
     /// Consume `used` tokens from the active window, starting the [`EVERY`] window on
     /// the first token spent.
     fn spend(&mut self, now: Instant, used: usize) {
@@ -96,6 +117,9 @@ impl SlotBudget {
 pub(super) struct Budget {
     slots: Mutex<Vec<SlotBudget>>,
     notify: Notify,
+    /// How often [`watch`] woke, for the idle-cost tests.
+    #[cfg(test)]
+    pub(super) carry_timer_ticks: std::sync::atomic::AtomicU64,
     /// How often the size watchers of these paths woke, for the idle-cost tests.
     #[cfg(test)]
     pub(super) mtu_timer_ticks: std::sync::atomic::AtomicU64,
@@ -108,16 +132,22 @@ impl Budget {
             slots: Mutex::new((0..relays).map(|_| SlotBudget::default()).collect()),
             notify: Notify::new(),
             #[cfg(test)]
+            carry_timer_ticks: 0.into(),
+            #[cfg(test)]
             mtu_timer_ticks: 0.into(),
         }
     }
 
-    /// Whether any relay slot currently holds peers waiting for a post-change link
-    /// rehandshake.
-    fn has_pending_links(&self) -> bool {
+    /// When the queued link handshakes can go on: the earliest token of a slot that has some.
+    fn next_link_turn(&self, now: Instant) -> Option<Instant> {
         lock(&self.slots)
-            .iter()
-            .any(|slot| !slot.pending_links.is_empty())
+            .iter_mut()
+            .filter(|slot| !slot.pending_links.is_empty())
+            .map(|slot| {
+                slot.refill(now);
+                slot.token_at(now)
+            })
+            .min()
     }
 }
 
@@ -130,6 +160,26 @@ struct Watched {
     noticed: Instant,
     /// When to stop waiting.
     until: Instant,
+}
+
+impl Watched {
+    /// Wait for the first arrival on `live` from now until [`WATCH`] after `noticed`.
+    fn start(live: Arc<Live>, noticed: Instant) -> Self {
+        live.awaited.store(true, Ordering::SeqCst);
+        Self {
+            seen: arrivals(&live),
+            live,
+            noticed,
+            until: noticed + WATCH,
+        }
+    }
+}
+
+impl Drop for Watched {
+    /// Stop arrivals from waking the watch.
+    fn drop(&mut self) {
+        self.live.awaited.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Whether `shared` heard of a network change within [`WATCH`].
@@ -170,8 +220,25 @@ pub(super) fn forget(shared: &Shared, host: HostId) {
 fn arrivals(live: &Live) -> u64 {
     match &live.client {
         Session::Quic(client) => client.connection().stats().udp_rx.datagrams,
-        Session::Tcp(_) => live.arrived.load(Ordering::Relaxed),
+        Session::Tcp(_) => live.arrived.load(Ordering::SeqCst),
     }
+}
+
+/// Count an arrival on `live` and wake [`watch`] if it waits for one. QUIC counts its own
+/// packets. Sequentially consistent with [`Watched::start`]: either the watch counts this
+/// arrival, or this sees that it is awaited.
+pub(super) fn note_arrival(shared: &Shared, live: &Live) {
+    if matches!(live.client, Session::Tcp(_)) {
+        live.arrived.fetch_add(1, Ordering::SeqCst);
+        if live.awaited.load(Ordering::SeqCst) {
+            shared.carry.notify.notify_one();
+        }
+    }
+}
+
+/// Let [`watch`] drop a connection that ended.
+pub(super) fn connection_ended(shared: &Shared) {
+    shared.carry.notify.notify_one();
 }
 
 /// Watch every relay connection after each network change, and drain newly formed
@@ -179,81 +246,103 @@ fn arrivals(live: &Live) -> u64 {
 pub(super) async fn watch(shared: Arc<Shared>) {
     let mut changes = shared.network.subscribe();
     let mut watched: Vec<Watched> = Vec::new();
+    let mut wake_at: Option<Instant> = None;
     loop {
-        let pending = shared.carry.has_pending_links();
         tokio::select! {
             news = changes.changed() => {
                 if news.is_err() {
                     return;
                 }
                 let noticed = Instant::now();
-                let until = noticed + WATCH;
                 for index in 0..shared.relays.len() {
                     let Some(live) = live(&shared, index) else {
                         continue;
                     };
                     let known = watched.iter_mut().find(|known| Arc::ptr_eq(&known.live, &live));
                     if let Some(known) = known {
-                        (known.noticed, known.until) = (noticed, until);
+                        (known.noticed, known.until) = (noticed, noticed + WATCH);
                     } else {
-                        let seen = arrivals(&live);
-                        watched.push(Watched { live, seen, noticed, until });
+                        watched.push(Watched::start(live, noticed));
                     }
                 }
             }
-            () = shared.carry.notify.notified() => {
-                flush_pending_links(&shared, Instant::now());
+            () = shared.carry.notify.notified() => {}
+            // sleep: the one deadline computed below; none while nothing is pending.
+            () = tokio::time::sleep_until(wake_at.unwrap_or_else(Instant::now).into()),
+                if wake_at.is_some() => {}
+        }
+        #[cfg(test)]
+        shared
+            .carry
+            .carry_timer_ticks
+            .fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let mut next: Option<Instant> = None;
+        let mut sooner = |at: Instant| next = Some(next.map_or(at, |next| next.min(at)));
+        watched.retain_mut(|known| {
+            let turn = known.turn(&shared, now);
+            if let Some(at) = turn {
+                sooner(at);
             }
-            // sleep: pace while a connection owes its first arrival or queued link handshakes.
-            () = tokio::time::sleep(POLL), if !watched.is_empty() || pending => {
-                let now = Instant::now();
-                watched.retain_mut(|known| {
-                    let index = known.live.index;
-                    let current = live(&shared, index)
-                        .is_some_and(|live| Arc::ptr_eq(&live, &known.live));
-                    // A connection that was replaced links its pairs again in `publish`,
-                    // which queues them in `Budget::pending_links`.
-                    if now >= known.until || !current {
-                        return false;
-                    }
-                    let seen = arrivals(&known.live);
-                    if seen == known.seen {
-                        return true;
-                    }
-                    let (limit, cursor) = {
-                        let mut slots = lock(&shared.carry.slots);
-                        let Some(slot) = slots.get_mut(index) else {
-                            return false;
-                        };
-                        let available = slot.refill(now);
-                        if slot
-                            .last_carry
-                            .is_some_and(|last| now.duration_since(last) < EVERY)
-                            || available == 0
-                        {
-                            // Keep `known.seen` unchanged while rate-limited so this arrival
-                            // still fires once `EVERY` has elapsed (J1487-7).
-                            return true;
-                        }
-                        slot.last_carry = Some(now);
-                        (available, slot.cursor)
-                    };
-                    known.seen = seen;
-                    let (asked, next_cursor, _) =
-                        select_and_fire(&shared, &known.live, cursor, None, limit);
-                    {
-                        let mut slots = lock(&shared.carry.slots);
-                        if let Some(slot) = slots.get_mut(index) {
-                            slot.spend(now, asked);
-                            slot.cursor = next_cursor;
-                        }
-                    }
-                    report(index, now.duration_since(known.noticed), asked);
-                    false
-                });
-                flush_pending_links(&shared, now);
+            turn.is_some()
+        });
+        flush_pending_links(&shared, now);
+        if let Some(at) = shared.carry.next_link_turn(now) {
+            // A queue that a flush leaves behind with tokens in hand only waits for its window.
+            let end = shared.network.borrow().at.map_or(now, |at| at + WATCH);
+            sooner(if at > now {
+                at.min(end)
+            } else {
+                end.max(now + QUIC_POLL)
+            });
+        }
+        wake_at = next;
+    }
+}
+
+impl Watched {
+    /// Start the fresh handshakes of this connection if it carried again and its slot has
+    /// budget. Returns when to look again, or `None` once it needs no more watching.
+    fn turn(&mut self, shared: &Shared, now: Instant) -> Option<Instant> {
+        let index = self.live.index;
+        let current = live(shared, index).is_some_and(|live| Arc::ptr_eq(&live, &self.live));
+        // A connection that was replaced links its pairs again in `publish`,
+        // which queues them in `Budget::pending_links`.
+        if now >= self.until || !current {
+            return None;
+        }
+        let seen = arrivals(&self.live);
+        if seen == self.seen {
+            return Some(match &self.live.client {
+                Session::Quic(_) => self.until.min(now + QUIC_POLL),
+                // `note_arrival` wakes the watch before this.
+                Session::Tcp(_) => self.until,
+            });
+        }
+        let (limit, cursor) = {
+            let mut slots = lock(&shared.carry.slots);
+            let slot = slots.get_mut(index)?;
+            let available = slot.refill(now);
+            let at = slot.carry_at(now);
+            if at > now {
+                // Keep `seen` unchanged while rate-limited so this arrival still fires once
+                // `EVERY` has elapsed (J1487-7), and let no further arrival wake the watch.
+                self.live.awaited.store(false, Ordering::SeqCst);
+                return Some(self.until.min(at));
+            }
+            slot.last_carry = Some(now);
+            (available, slot.cursor)
+        };
+        let (asked, next_cursor, _) = select_and_fire(shared, &self.live, cursor, None, limit);
+        {
+            let mut slots = lock(&shared.carry.slots);
+            if let Some(slot) = slots.get_mut(index) {
+                slot.spend(now, asked);
+                slot.cursor = next_cursor;
             }
         }
+        report(index, now.duration_since(self.noticed), asked);
+        None
     }
 }
 
