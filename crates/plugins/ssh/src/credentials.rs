@@ -95,6 +95,15 @@ impl CredentialSession {
         adapter: &CredentialConfig,
         credentials: Credentials,
     ) -> Result<Self, Failure> {
+        Self::prepare_bound(adapter, credentials, None).await
+    }
+
+    /// Optionally wait for the master to match the saved target before serving its password.
+    pub(crate) async fn prepare_bound(
+        adapter: &CredentialConfig,
+        credentials: Credentials,
+        approval: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<Self, Failure> {
         let (mode, key, prompt_secret) = match credentials {
             Credentials::Network => (CredentialMode::Network, None, None),
             Credentials::LocalAgent => (CredentialMode::LocalAgent, None, None),
@@ -171,7 +180,7 @@ impl CredentialSession {
         }
         // Missing passphrases must refuse through the private route rather than
         // allowing ssh-add to open the server operator's controlling terminal.
-        session.prepare_prompt(adapter, &directory, prompt_secret)?;
+        session.prepare_prompt(adapter, &directory, prompt_secret, approval)?;
         if let Some(key) = key {
             session.prepare_key(adapter, &directory, key).await?;
             // The key is now inside the scoped ssh-agent. Its passphrase is no
@@ -196,6 +205,7 @@ impl CredentialSession {
         adapter: &CredentialConfig,
         directory: &std::path::Path,
         secret: Option<Secret>,
+        approval: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<(), Failure> {
         if secret.as_ref().is_some_and(|secret| {
             secret.expose().is_empty()
@@ -249,12 +259,15 @@ impl CredentialSession {
         if let Some((listener, secret)) = prompt {
             let image =
                 image.ok_or_else(|| Failure::install("The SSH prompt image is unavailable."))?;
-            self.askpass = Some(crate::tasks::spawn(serve(
-                listener,
-                secret,
-                self.prompt_parent.clone(),
-                image,
-            )));
+            let parent = self.prompt_parent.clone();
+            self.askpass = Some(crate::tasks::spawn(async move {
+                if let Some(approval) = approval
+                    && approval.await.is_err()
+                {
+                    return;
+                }
+                serve(listener, secret, parent, image).await;
+            }));
         }
         Ok(())
     }

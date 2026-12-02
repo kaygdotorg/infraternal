@@ -26,7 +26,10 @@ use crate::{
     model::{Destination, Failure, FailureKind, MeshEvidence},
     openssh::OpenSsh,
     process::execute,
-    transport::{ConfirmationAuthority, Credentials, Input, Operation, SshSession, SshTransport},
+    transport::{
+        ConfirmationAuthority, Credentials, DirectTarget, Input, Operation, SshSession,
+        SshTransport,
+    },
 };
 use nix::fcntl::{Flock, FlockArg};
 use sha2::{Digest, Sha256};
@@ -548,6 +551,7 @@ impl TrustedOpenSsh {
                 configuration,
                 credentials,
                 Some((&confirmed.record, &algorithms)),
+                None,
             )
             .await
     }
@@ -560,9 +564,16 @@ impl TrustedOpenSsh {
         &self,
         destination: Destination,
         credentials: Credentials,
+        expected: Option<&DirectTarget>,
     ) -> Result<Arc<dyn SshSession>, Failure> {
-        self.open_trusted(destination, credentials, MeshEvidence::default(), true)
-            .await
+        self.open_trusted(
+            destination,
+            credentials,
+            MeshEvidence::default(),
+            true,
+            expected,
+        )
+        .await
     }
 
     /// Share strict SSH trust and challenge handling with the coordinator's SSH adapter.
@@ -572,6 +583,7 @@ impl TrustedOpenSsh {
         credentials: Credentials,
         mesh: MeshEvidence,
         direct: bool,
+        expected: Option<&DirectTarget>,
     ) -> Result<Arc<dyn SshSession>, Failure> {
         let mut configuration =
             crate::openssh::effective_destination(&self.ssh.ssh, &destination).await?;
@@ -590,7 +602,7 @@ impl TrustedOpenSsh {
         }
         let result = if direct {
             self.ssh
-                .open_direct_configuration(configuration, credentials, None)
+                .open_direct_configuration(configuration, credentials, None, expected)
                 .await
         } else {
             self.ssh
@@ -600,7 +612,8 @@ impl TrustedOpenSsh {
         match result {
             Ok(session) => Ok(session),
             Err(mut failure) => {
-                if failure.kind == FailureKind::HostKey
+                if expected.is_none()
+                    && failure.kind == FailureKind::HostKey
                     && let Some(policy) = policy
                 {
                     failure.set_host_key_challenge(self.observe(destination, policy).await?);
@@ -634,7 +647,7 @@ impl SshTransport for TrustedOpenSsh {
         credentials: Credentials,
         mesh: MeshEvidence,
     ) -> Operation<'_, Arc<dyn SshSession>> {
-        Box::pin(self.open_trusted(destination, credentials, mesh, false))
+        Box::pin(self.open_trusted(destination, credentials, mesh, false, None))
     }
     /// Pin the key observed for `challenge` if `fingerprint` matches it; see `confirm` for the checks.
     fn confirm_host_key<'a>(

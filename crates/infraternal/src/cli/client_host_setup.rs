@@ -21,7 +21,9 @@ use infraternal_plugin_ssh::{
     openssh::OpenSsh,
     probe::{CHECK_SCRIPT, Check},
     release_check::HostTrust,
-    transport::{ConfirmationAuthority, Credentials, Input, Operation, Secret, SshSession},
+    transport::{
+        ConfirmationAuthority, Credentials, DirectTarget, Input, Operation, Secret, SshSession,
+    },
     trust::TrustedOpenSsh,
 };
 use infraternal_shim::readiness::Registration;
@@ -117,26 +119,17 @@ async fn install(
     let config = sign_in::credential_directory().map_err(|_| receipt_failure())?;
     let file = AttemptFile::open(&config, &origin, address, root).map_err(|_| receipt_failure())?;
     let previous = file.read().map_err(|_| receipt_failure())?;
-    let prior_decision = if let Some(previous) = &previous {
-        let decision = completion(server, api_key, address, previous).await?;
-        match decision {
-            Completion::Pending => {
-                return Err(ActionFailure::new(
-                    Exit::Partial,
-                    "The server is still resolving this host setup. Retry the same command.",
-                ));
-            }
-            Completion::Unmatched => return Err(account_failure()),
-            Completion::Unregistered if previous.installed.is_some() => {
-                return Err(account_failure());
-            }
-            _ => Some(decision),
-        }
-    } else {
-        None
-    };
+    if let Some(previous) = &previous {
+        completion(server, api_key, address, previous).await?;
+    }
     let ssh = local_transport()?;
-    let session = open(&ssh, destination, json_output, previous.is_none()).await?;
+    let session = open(
+        &ssh,
+        destination,
+        json_output,
+        previous.as_ref().map(|prior| &prior.ssh_target),
+    )
+    .await?;
     let ssh_target = session.direct_target().ok_or_else(endpoint_failure)?;
     if previous
         .as_ref()
@@ -166,7 +159,10 @@ async fn install(
     };
     facts.authorize_mode(mode).map_err(ssh_failure)?;
     let report = String::from_utf8(check.stdout).map_err(|_| protocol_failure())?;
-    if let Some((previous, decision)) = previous.zip(prior_decision) {
+    if let Some(previous) = previous {
+        // An interactive login can take arbitrarily long. Re-read authority and
+        // the durable decision on the matched endpoint before touching the journal.
+        let decision = completion(server, api_key, address, &previous).await?;
         let host = previous.cleanup.host();
         let target = target_for(address, mode, host);
         let installation = Installation::resume_cleanup(session.clone(), &target, previous.cleanup)
@@ -373,7 +369,16 @@ async fn completion(
     let reply = tokio::time::timeout(REQUEST_TIMEOUT, event(&mut socket))
         .await
         .map_err(|_| protocol_failure())??;
-    serde_json::from_value(reply).map_err(|_| protocol_failure())
+    let decision = serde_json::from_value(reply).map_err(|_| protocol_failure())?;
+    match decision {
+        Completion::Pending => Err(ActionFailure::new(
+            Exit::Partial,
+            "The server is still resolving this host setup. Retry the same command.",
+        )),
+        Completion::Unmatched => Err(account_failure()),
+        Completion::Unregistered if previous.installed.is_some() => Err(account_failure()),
+        _ => Ok(decision),
+    }
 }
 
 /// Preserve the original user-visible policy and alias result on retry.
@@ -424,13 +429,13 @@ async fn open(
     ssh: &TrustedOpenSsh,
     destination: Destination,
     json_output: bool,
-    allow_confirmation: bool,
+    expected: Option<&DirectTarget>,
 ) -> Result<Arc<dyn SshSession>, ActionFailure> {
     let mut confirmed = None;
     let mut result = ssh
-        .open_direct(destination.clone(), Credentials::LocalAgent)
+        .open_direct(destination.clone(), Credentials::LocalAgent, expected)
         .await;
-    if allow_confirmation
+    if expected.is_none()
         && let Err(failure) = &result
         && !failure.host_key_changed
         && let Some(challenge) = failure.host_key_challenge()
@@ -478,7 +483,7 @@ async fn open(
         result = if let Some(key) = &confirmed {
             ssh.open_confirmed(destination, credential, key).await
         } else {
-            ssh.open_direct(destination, credential).await
+            ssh.open_direct(destination, credential, expected).await
         };
     }
     result.map_err(ssh_failure)

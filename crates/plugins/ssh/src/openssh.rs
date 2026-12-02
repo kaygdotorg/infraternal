@@ -4,7 +4,7 @@ use crate::process::{execute, execute_bounded};
 use crate::{
     config::PublicSshConfiguration,
     credentials::{CredentialConfig, CredentialSession},
-    master::Master,
+    master::{Master, PeerKey, TargetAdmission, target_mismatch},
     model::{Destination, Failure, FailureKind, MeshEvidence},
     transport::{
         CommandOutput, Credentials, DirectTarget, Input, Operation, SshSession, SshTransport,
@@ -59,7 +59,7 @@ impl OpenSsh {
         credentials: Credentials,
         mesh: MeshEvidence,
     ) -> Operation<'_, Arc<dyn SshSession>> {
-        Box::pin(self.open_session(configuration, credentials, mesh, None, false))
+        Box::pin(self.open_session(configuration, credentials, mesh, None, false, None))
     }
 
     /// Require a public authenticated endpoint receipt on a direct CLI login.
@@ -68,6 +68,7 @@ impl OpenSsh {
         configuration: PublicSshConfiguration,
         credentials: Credentials,
         confirmation: Option<(&str, &str)>,
+        expected: Option<&DirectTarget>,
     ) -> Result<Arc<dyn SshSession>, Failure> {
         self.open_session(
             configuration,
@@ -75,6 +76,7 @@ impl OpenSsh {
             MeshEvidence::default(),
             confirmation,
             true,
+            expected,
         )
         .await
     }
@@ -87,6 +89,7 @@ impl OpenSsh {
         mesh: MeshEvidence,
         confirmation: Option<(&str, &str)>,
         direct: bool,
+        expected: Option<&DirectTarget>,
     ) -> Result<Arc<dyn SshSession>, Failure> {
         async {
             if !configuration.validate_trust_paths() {
@@ -94,7 +97,29 @@ impl OpenSsh {
                     "The SSH public trust paths are ambiguous or inaccessible.",
                 ));
             }
-            let credentials = CredentialSession::prepare(
+            let mut admission = None;
+            let approval = if let Some(expected) = expected {
+                let effective = &configuration.destination;
+                if effective.user() != expected.user
+                    || effective.host() != expected.host
+                    || effective.port().unwrap_or(22) != expected.port
+                {
+                    return Err(target_mismatch());
+                }
+                let (approve, approval) = tokio::sync::oneshot::channel();
+                admission = Some(TargetAdmission {
+                    expected: PeerKey {
+                        peer: expected.peer,
+                        port: expected.port,
+                        fingerprint: expected.fingerprint.clone(),
+                    },
+                    approve,
+                });
+                Some(approval)
+            } else {
+                None
+            };
+            let credentials = CredentialSession::prepare_bound(
                 &CredentialConfig {
                     ssh_agent: self.ssh_agent.clone(),
                     ssh_add: self.ssh_add.clone(),
@@ -102,6 +127,7 @@ impl OpenSsh {
                     scratch: self.scratch.clone(),
                 },
                 credentials,
+                approval,
             )
             .await?;
             let socket = credentials.control_socket()?;
@@ -130,18 +156,19 @@ impl OpenSsh {
                 master: None,
             };
             match Master::start(
-                session.command(&socket, direct),
+                session.command(&socket, direct, admission.is_some()),
                 socket,
                 session.timeout,
                 session.mesh,
                 &session.credentials.prompt_parent,
                 direct,
+                admission,
             )
             .await
             {
                 Ok(master) => session.master = Some(master),
                 Err(mut failure) => {
-                    if failure.kind == FailureKind::HostKey {
+                    if expected.is_none() && failure.kind == FailureKind::HostKey {
                         failure.fingerprints = session.observed_fingerprints().await;
                     }
                     return Err(failure);
@@ -207,7 +234,7 @@ impl Session {
             .collect()
     }
     /// Start the strictly checked master, enabling only scoped diagnostic receipts.
-    fn command(&self, socket: &std::path::Path, direct: bool) -> Command {
+    fn command(&self, socket: &std::path::Path, direct: bool, bound: bool) -> Command {
         let mut command = Command::new(&self.ssh);
         // Method-specific authentication precedes retained public preferences;
         // OpenSSH singleton command-line options keep their first value.
@@ -267,7 +294,11 @@ impl Session {
         ]);
         let locations = "LogVerbose=kex.c:kex_exchange_identification():*,sshconnect2.c:ssh_userauth2():*,sshconnect2.c:input_userauth_failure():*,sshconnect2.c:userauth():*";
         command.arg("-o");
-        if direct {
+        if bound {
+            command.arg(format!(
+                "{locations},sshconnect.c:verify_host_key():*,sshconnect.c:ssh_connect_direct():*"
+            ));
+        } else if direct {
             command.arg(format!("{locations},sshconnect.c:verify_host_key():*"));
         } else {
             command.arg(locations);

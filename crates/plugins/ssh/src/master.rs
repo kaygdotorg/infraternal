@@ -32,6 +32,14 @@ struct Diagnostics {
     complete: bool,
 }
 
+/// Hold a retry's SSH key and TCP peer before releasing any password to this master.
+pub(crate) struct TargetAdmission {
+    /// Expected peer and key from the original authenticated connection.
+    pub(crate) expected: PeerKey,
+    /// The private askpass task cannot answer until the actual peer matches.
+    pub(crate) approve: tokio::sync::oneshot::Sender<()>,
+}
+
 /// The child is never reaped until its group has been retired. Healthy connections
 /// have one blocked diagnostic reader and no polling task or persistent reconnect.
 pub struct Master {
@@ -54,6 +62,7 @@ impl Master {
         mesh: MeshEvidence,
         parent: &PromptParent,
         direct: bool,
+        mut admission: Option<TargetAdmission>,
     ) -> Result<Self, Failure> {
         infraternal_shim::prepare_child(command.as_std_mut());
         command.as_std_mut().process_group(0);
@@ -97,6 +106,9 @@ impl Master {
             loop {
                 let (failed, complete) = {
                     let state = lock(&master.diagnostics);
+                    if !state.failed {
+                        approve_target(&mut admission, state.bytes.expose())?;
+                    }
                     (state.failed, state.complete)
                 };
                 if failed {
@@ -106,7 +118,11 @@ impl Master {
                 }
                 if complete {
                     let state = lock(&master.diagnostics);
-                    return Err(classify(state.bytes.expose(), true, mesh));
+                    let failure = classify(state.bytes.expose(), true, mesh);
+                    if admission.is_some() && failure.kind == FailureKind::Auth {
+                        return Err(target_mismatch());
+                    }
+                    return Err(failure);
                 }
                 if !master.alive()? {
                     // Keep the leader unreaped and allow its bounded stderr to
@@ -120,6 +136,9 @@ impl Master {
                         || metadata.permissions().mode() & 0o077 != 0
                     {
                         return Err(Failure::install("The SSH control socket is invalid."));
+                    }
+                    if admission.is_some() {
+                        return Err(target_mismatch());
                     }
                     let mut state = lock(&master.diagnostics);
                     if direct {
@@ -208,37 +227,86 @@ pub(crate) struct PeerKey {
     pub(crate) fingerprint: String,
 }
 
-/// Recognize only source-tagged OpenSSH diagnostics. The key receipt precedes
-/// user authentication and the final auth receipt records the actual TCP peer.
-/// The caller separately requires OpenSSH's authenticated control socket.
-fn peer_key(bytes: &[u8]) -> Option<PeerKey> {
-    let lines = || {
-        bytes
-            .split(|byte| *byte == b'\n')
-            .filter_map(|line| std::str::from_utf8(line).ok())
-            .map(|line| line.strip_suffix('\r').unwrap_or(line))
-    };
-    let fingerprint = lines()
-        .filter_map(|line| {
-            // Forced DEBUG1 logs can carry a severity prefix, unlike the auth result.
-            let line = line.strip_prefix("debug1: ").unwrap_or(line);
-            source_message(line, "sshconnect.c:verify_host_key():")
+/// Approve exactly once on the first complete key exchange receipt.
+fn approve_target(
+    admission: &mut Option<TargetAdmission>,
+    diagnostics: &[u8],
+) -> Result<(), Failure> {
+    if admission.is_some()
+        && let Some(actual) = connecting_key(diagnostics)
+        && let Some(binding) = admission.take()
+    {
+        if binding.expected != actual {
+            return Err(target_mismatch());
+        }
+        let _ = binding.approve.send(());
+    }
+    Ok(())
+}
+
+/// Refuse before showing a password prompt or disclosing a saved credential.
+pub(crate) fn target_mismatch() -> Failure {
+    Failure::new(
+        FailureKind::HostKey,
+        "The SSH target differs from the saved setup. Check the SSH address and host key before retrying.",
+    )
+}
+
+/// Source-tagged logs are CRLF on some builds. A partial pipe read is never a receipt.
+fn diagnostic_lines(bytes: &[u8]) -> impl DoubleEndedIterator<Item = &str> {
+    let complete = bytes.iter().rposition(|byte| *byte == b'\n').unwrap_or(0);
+    bytes[..complete]
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+}
+
+/// Read the fingerprint computed by OpenSSH before it accepts the host key.
+fn host_fingerprint(line: &str) -> Option<&str> {
+    let message = source_message(line, "sshconnect.c:verify_host_key():")?;
+    let key = message
+        .strip_prefix("Server host key: ")
+        .or_else(|| message.strip_prefix("Server host certificate: "))?;
+    let fingerprint = key.split_ascii_whitespace().nth(1)?;
+    fingerprint.get(7..).filter(|encoded| {
+        fingerprint.starts_with("SHA256:")
+            && encoded.len() == 43
+            && encoded
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    })?;
+    Some(fingerprint)
+}
+
+/// Get the selected TCP connection and KEX key before OpenSSH requests a password.
+/// The last direct dial before key exchange is the socket that reached KEX.
+fn connecting_key(bytes: &[u8]) -> Option<PeerKey> {
+    let mut connected = None;
+    diagnostic_lines(bytes).find_map(|line| {
+        if let Some(address) = source_message(line, "sshconnect.c:ssh_connect_direct():")
+            .and_then(|message| message.strip_prefix("Connecting to "))
+        {
+            connected = address.rsplit_once(" [").and_then(|(_, peer)| {
+                let (ip, port) = peer.strip_suffix('.')?.split_once("] port ")?;
+                Some((ip.parse::<IpAddr>().ok()?, port.parse::<u16>().ok()?))
+            });
+        }
+        let fingerprint = host_fingerprint(line)?;
+        let (peer, port) = connected?;
+        Some(PeerKey {
+            peer,
+            port,
+            fingerprint: fingerprint.to_owned(),
         })
-        .find_map(|line| {
-            let key = line
-                .strip_prefix("Server host key: ")
-                .or_else(|| line.strip_prefix("Server host certificate: "))?;
-            let fingerprint = key.split_ascii_whitespace().nth(1)?;
-            fingerprint.get(7..).filter(|encoded| {
-                fingerprint.starts_with("SHA256:")
-                    && encoded.len() == 43
-                    && encoded
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
-            })?;
-            Some(fingerprint.to_owned())
-        })?;
-    let (peer, port) = lines()
+    })
+}
+
+/// Fresh receipts use the authenticated connection rather than an attempted dial.
+fn peer_key(bytes: &[u8]) -> Option<PeerKey> {
+    let fingerprint = diagnostic_lines(bytes)
+        .find_map(host_fingerprint)?
+        .to_owned();
+    let (peer, port) = diagnostic_lines(bytes)
         .filter_map(|line| source_message(line, "sshconnect2.c:ssh_userauth2():"))
         .filter_map(|line| {
             let (address, method) = line
@@ -259,7 +327,8 @@ fn peer_key(bytes: &[u8]) -> Option<PeerKey> {
 
 /// Consume the fixed local source tag, line number and logging context.
 fn source_message<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
-    let (number, rest) = line.strip_prefix(tag)?.split_once(" (")?;
+    let forced = line.strip_prefix("debug1: ").unwrap_or(line);
+    let (number, rest) = forced.strip_prefix(tag)?.split_once(" (")?;
     if number.is_empty() || number.len() > 10 || !number.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -350,5 +419,47 @@ mod tests {
             .is_none()
         );
         assert!(peer_key(log.replace("verify_host_key", "check_host_key").as_bytes()).is_none());
+    }
+
+    /// A different trusted host must not qualify for the CLI password prompt or receive a password.
+    #[test]
+    fn changed_target_refuses_before_password() {
+        let dial = "debug1: sshconnect.c:ssh_connect_direct():522 (bin=ssh, pid=10): Connecting to fixture [127.0.0.1] port 22.\r\n";
+        let key = "debug1: sshconnect.c:verify_host_key():1514 (bin=ssh, pid=10): Server host key: ssh-ed25519 SHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n";
+        let original = PeerKey {
+            peer: std::net::Ipv4Addr::LOCALHOST.into(),
+            port: 22,
+            fingerprint: format!("SHA256:{}", "a".repeat(43)),
+        };
+        let (approve, mut reply) = tokio::sync::oneshot::channel();
+        let mut admission = Some(TargetAdmission {
+            expected: original.clone(),
+            approve,
+        });
+        assert!(approve_target(&mut admission, dial.as_bytes()).is_ok());
+        assert!(
+            reply.try_recv().is_err(),
+            "the connection alone grants no password"
+        );
+        let wrong = format!("{dial}{}", key.replace("SHA256:a", "SHA256:b"));
+        let refusal = approve_target(&mut admission, wrong.as_bytes()).unwrap_err();
+        assert_eq!(refusal.kind, FailureKind::HostKey);
+        assert!(
+            reply.try_recv().is_err(),
+            "a changed key cannot release the password"
+        );
+
+        let (approve, mut reply) = tokio::sync::oneshot::channel();
+        let mut admission = Some(TargetAdmission {
+            expected: original,
+            approve,
+        });
+        let actual = format!("{dial}{key}");
+        assert!(approve_target(&mut admission, actual.as_bytes()).is_ok());
+        assert_eq!(
+            reply.try_recv(),
+            Ok(()),
+            "the exact peer and key authorize the reply"
+        );
     }
 }
