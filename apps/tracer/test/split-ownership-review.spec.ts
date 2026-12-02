@@ -2,15 +2,18 @@
 import { expect, test, type Page } from "playwright/test";
 import { decodeMuxedFrame, encodeMuxedFrame, type WireFrame } from "../../../packages/protocol/src/codec";
 
+/** Decodes input bytes for destination and sequence assertions. */
 const decode = new TextDecoder();
+/** Encodes the control results and replay fences sent by the double. */
 const encode = new TextEncoder();
 
 /** Runs the signed-in test double. Hold open calls until the test releases them in a chosen order. */
-async function scenario(page: Page) {
-  const opens: Array<() => void> = [];
+async function scenario(page: Page, remote = false) {
+  const opens: Array<(result?: { account?: string; reason?: string }) => void> = [];
   const attachments: number[] = [];
   const input: Array<{ streamId: number; seq: bigint; text: string }> = [];
   let hold = false;
+  let holdReplay = false;
   let primaryStream: number | undefined;
   const issuedSessions = new Map<number, string>();
   const attachedSessions: string[] = [];
@@ -23,8 +26,8 @@ async function scenario(page: Page) {
         if (hold && frame.type === "Call" && frame.actionId === "ssh.session.open") {
           const attempt = opens.length + 1;
           const id = `a1234567-abcd-4abc-8abc-${String(attempt).padStart(12, "0")}`;
-          opens.push(() => reply(0, {
-            type: "Result", callId: frame.callId, ok: true, json: encode.encode(JSON.stringify({ session_id: id })),
+          opens.push(({ account, reason } = {}) => reply(0, {
+            type: "Result", callId: frame.callId, ok: !reason, json: encode.encode(JSON.stringify(reason ? { reason } : { session_id: id, account })),
           }));
           return;
         }
@@ -43,9 +46,12 @@ async function scenario(page: Page) {
         if (frame.type === "Input" && frame.replyTo === undefined) input.push({ streamId, seq: frame.inSeq, text: decode.decode(frame.bytes) });
         const id = issuedSessions.get(streamId);
         if (id !== undefined) {
-          if (frame.type === "Credit" && frame.bytes > 100_000) reply(streamId, {
-            type: "Event", subId: 0, eventJson: encode.encode(JSON.stringify({ type: "terminal.replay_complete", session_id: id, out_seq: "0" })),
-          });
+          if (frame.type === "Credit" && frame.bytes > 100_000) {
+            if (holdReplay) holdReplay = false;
+            else reply(streamId, {
+              type: "Event", subId: 0, eventJson: encode.encode(JSON.stringify({ type: "terminal.replay_complete", session_id: id, out_seq: "0" })),
+            });
+          }
           if (frame.type === "Input" && frame.replyTo === undefined) reply(streamId, { type: "Ack", inSeqAcked: frame.inSeq + BigInt(frame.bytes.length) });
           return;
         }
@@ -56,7 +62,7 @@ async function scenario(page: Page) {
   await page.request.post("/__mock/reset");
   await page.request.post("/__mock/open-terminal");
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto("/?theme=ink&bg=none");
+  await page.goto("/?theme=ink&bg=none" + (remote ? "&host=6f1d0a52-7c3e-4b8a-9d21-0a5e4c7b1f30" : ""));
   const windows = page.locator(".ui-window[data-kind='terminal']");
   await expect(windows).toHaveCount(1);
   await windows.first().locator(".terminal-host textarea").focus();
@@ -65,6 +71,8 @@ async function scenario(page: Page) {
   const old = attachments[0]!;
   return {
     old, input, opens, attachments, attachedSessions, windows,
+    /** Holds the next split stream before its first replay confirmation. */
+    holdNextReplay() { holdReplay = true; },
     /** Opens a split and waits for the visible window while leaving the shell pending. */
     async split() {
       hold = true;
@@ -130,6 +138,45 @@ test("Retry retires the prior open reply for the split", async ({ page }) => {
   expect({ sessions: shot.attachedSessions, text: received }).toEqual({
     sessions: ["a1234567-abcd-4abc-8abc-000000000002"], text: "after",
   });
+});
+
+test("Retry keeps typing when the same shell has not finished its first replay", async ({ page }) => {
+  const shot = await scenario(page);
+  const target = await shot.split();
+  await expect.poll(() => shot.opens.length).toBe(1);
+  shot.holdNextReplay();
+  shot.opens[0]!({ account: "original-login" });
+  await expect.poll(() => shot.attachedSessions.length).toBe(1);
+  await expect(target.locator(".terminal-host textarea").last()).toBeFocused();
+  await page.keyboard.type("before-replay");
+  expect(shot.input).toEqual([]);
+  await target.getByRole("button", { name: "Try again" }).click({ timeout: 18_000 });
+  await expect(target).toHaveAttribute("data-status", "live");
+  expect(shot.attachedSessions).toEqual([shot.attachedSessions[0], shot.attachedSessions[0]]);
+  expect(shot.opens).toHaveLength(1);
+  expect(shot.input).toEqual([{ streamId: shot.attachments[2], seq: 0n, text: "before-replay" }]);
+});
+
+test("Retry after an account refusal requires consent before sending old typing", async ({ page }) => {
+  const shot = await scenario(page, true);
+  const target = await shot.split();
+  await expect.poll(() => shot.opens.length).toBe(1);
+  await expect(target.locator(".terminal-host textarea").last()).toBeFocused();
+  await page.keyboard.type("before-refusal");
+  shot.opens[0]!({ reason: "no_login" });
+  await target.getByRole("button", { name: "Try again" }).click();
+  await expect.poll(() => shot.opens.length).toBe(2);
+  shot.opens[1]!({ account: "another-login" });
+  await expect(target).toHaveAttribute("data-status", "live");
+  expect(shot.input).toEqual([]);
+  const consent = target.getByRole("button", { name: "Send again" });
+  await expect(consent).toBeVisible();
+  await target.locator(".terminal-host textarea").last().focus();
+  await page.keyboard.type("x");
+  await expect.poll(() => shot.input.map(({ text }) => text).join("")).toBe("x");
+  await consent.click();
+  await expect.poll(() => shot.input.map(({ text }) => text).join("")).toBe("xbefore-refusal");
+  expect(shot.input.every(({ streamId }) => streamId === shot.attachments[1])).toBe(true);
 });
 
 test("closing a pending split drops its bytes despite a late open result", async ({ page }) => {

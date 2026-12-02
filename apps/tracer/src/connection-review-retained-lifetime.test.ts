@@ -16,7 +16,7 @@ interface Probe {
   /** A different session: empty screen, output and input both at zero. */
   restartCursors(): void;
   /** A fresh writer for the same session (#569): input at zero, unacknowledged typing kept for consent. */
-  restartWriter(retain: boolean): void;
+  restartWriter(retain: boolean, uncertainPrefix?: number): void;
   showInputResendNotice(): void;
   resendRetainedInput(): void;
   discardRetainedInput(): void;
@@ -34,6 +34,7 @@ function fixture() {
     get length() { return bytes.length; },
     get free() { return 1024 * 1024 - bytes.length; },
     clear() { bytes.fill(0); bytes.length = 0; },
+    consume(length: number) { bytes.splice(0, length); },
     push(value: Uint8Array) { bytes.push(...value); return true; },
     copyOut(offset: number, target: Uint8Array) {
       const value = Uint8Array.from(bytes).subarray(offset, offset + target.length);
@@ -87,6 +88,21 @@ test("review: saved typing can be declined without closing the live shell", () =
   f.client.handleInput("fresh\n");
   expect(f.sent).toHaveLength(1);
   expect(f.sent[0]?.type === "Input" ? f.sent[0].inSeq : undefined).toBe(0n);
+});
+
+test("Retry of the same shell sends its unsent suffix while the old writer's bytes wait for consent", () => {
+  const f = fixture();
+  f.client.attachmentConfirmed = true;
+  f.client.handleInput("possibly sent");
+  f.client.attachmentConfirmed = false;
+  f.client.handleInput("never sent");
+  f.client.restartWriter(true, "possibly sent".length);
+  f.client.attachmentConfirmed = true;
+  f.sent.length = 0;
+  f.client.resendUnacknowledgedInput();
+  expect(f.sent).toEqual([{ type: "Input", inSeq: 0n, bytes: new TextEncoder().encode("never sent") }]);
+  expect(new TextDecoder().decode(f.client.retainedInput)).toBe("possibly sent");
+  expect(f.client.inputNeedsResend).toBe(true);
 });
 
 test("review: new typing reaches the fresh shell while saved typing stays pending", () => {

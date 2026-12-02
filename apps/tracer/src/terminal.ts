@@ -25,7 +25,7 @@ import { installWrapAwareSelection, type SelectableTerminal } from "./terminal-w
 import { pulseActivity } from "./perf-activity";
 import { PredictiveEcho, type PredictionPosition, type PredictiveEchoState } from "./predictive-echo";
 import { CLOSE_SESSION_GONE, type WireFrame } from "../../../packages/protocol/src/codec";
-import { MuxConnection, reconnectDelay, STABLE_CONNECTION_MS, type StreamHandler } from "./connection";
+import { ActionRefused, MuxConnection, reconnectDelay, STABLE_CONNECTION_MS, type StreamHandler } from "./connection";
 import { onDemand } from "./on-demand";
 import { captureFocusIntent } from "../../../packages/ui/src/focus-intent";
 import type { TerminalLink, TerminalLinkController, TerminalLinkRow } from "./terminal-links.on-demand";
@@ -365,6 +365,8 @@ export class TerminalClient {
   private lastOutSeq = 0n;
   private nextInSeq = 0n;
   private ackedInSeq = 0n;
+  /** Exclusive end of input that may have reached this writer, even after the socket drops. */
+  private sentInSeq = 0n;
   private creditAvailable = 0;
   private attached = false;
   /** A sent AttachTerm is only a request; the ordered, painted replay fence proves recovery. */
@@ -372,6 +374,8 @@ export class TerminalClient {
   private attachRequested = false;
   /** Only this attempt may claim a shell or show a refusal after a retry or reconnect. */
   private openAttempt: symbol | undefined;
+  /** A refused login has no verified account to match against the account selected by the next open. */
+  private openNeedsInputConsent = false;
   private fitQueued = false;
   private hasAttached = false;
   /** Bumped when the cursors restart, so a write that was in flight does not account for bytes that are gone. */
@@ -628,6 +632,7 @@ export class TerminalClient {
       // A selected new desktop shell needs its input ready before the next key can
       // reach the preceding window (#420). Restores and background opens still
       // yield so a batch of renderers cannot hold queued socket replies (#245).
+      /** Automatic focus requires the current focus intent and a pointer that is not coarse. */
       const takesFocus = () => focusIntent.isCurrent() && !matchMedia("(pointer: coarse)").matches;
       if (config.attachSessionId || config.initialSessionId || !takesFocus() || !config.shouldFocusOnOpen?.()) {
         await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
@@ -1352,6 +1357,11 @@ export class TerminalClient {
       this.setStatus("That host address is not valid.");
       return;
     }
+    if (this.openNeedsInputConsent) {
+      // The next open may resolve a different login. Keep the previous attempt's typing behind Send again.
+      this.restartWriter(true);
+      this.openNeedsInputConsent = false;
+    }
     const attempt = Symbol();
     this.openAttempt = attempt;
     this.conn.call("ssh.session.open", hostId ? { host_id: hostId } : {}).then((result) => {
@@ -1369,6 +1379,7 @@ export class TerminalClient {
     }, (error: unknown) => {
       if (this.closed || this.openAttempt !== attempt) return;
       this.openAttempt = undefined;
+      this.openNeedsInputConsent = error instanceof ActionRefused && (error.reason === "permission" || error.reason === "no_login");
       if (this.conn.isOpen) {
         const refusal = terminalRefusal(error, this.config.hostName, Boolean(hostId));
         if (!this.config.hooks?.onOpenRefused?.(refusal.message, refusal.sessionList, refusal.action, refusal.calm === true)) this.setStatus(refusal.message);
@@ -1475,8 +1486,11 @@ export class TerminalClient {
 
   /** Moves this terminal to a fresh stream for `sessionId`, or for a new session when there is none. */
   private restartOn(sessionId: Uint8Array | undefined): void {
-    // With no shell to attach to, this window could never have sent the queued input.
-    const keepPendingInput = !sessionId && !this.sessionId;
+    const previous = this.sessionId;
+    const sameTarget = sessionId ? previous && sessionId.every((byte, index) => byte === previous[index]) : !previous;
+    // An identical session can take never-sent bytes at once. A new writer still needs consent for the earlier prefix.
+    const uncertainPrefix = sameTarget ? (this.sentInSeq > this.ackedInSeq ? Number(this.sentInSeq - this.ackedInSeq) : 0) : undefined;
+    if (!sameTarget) this.openNeedsInputConsent = false;
     this.cancelStreamRetry();
     this.streamRetryAttempt = 0;
     if (this.attachmentConfirmed) this.conn.streamAttached(false);
@@ -1493,7 +1507,7 @@ export class TerminalClient {
     this.snapshotWriteInFlight = false;
     this.outputWriteInFlight = false;
     this.sessionId = sessionId;
-    this.restartCursors(keepPendingInput);
+    this.restartCursors(uncertainPrefix);
     this.connectionIsResume = sessionId !== undefined;
     this.setStatus("");
     this.streamId = this.conn.openStream(this.streamHandler());
@@ -1529,15 +1543,15 @@ export class TerminalClient {
 
   /**
    * Starts this terminal over for a different session (or none): a fresh writer, and an empty screen whose output
-   * position is zero, so the next attach replays the new session from its start. Retrying a pending open keeps
-   * that window's input queue and its offsets at the start of the writer.
+   * position is zero, so the next attach replays the new session from its start. A same-target retry keeps input,
+   * with the prefix the old writer may have sent held aside for consent.
    */
-  private restartCursors(keepPendingInput = false): void {
+  private restartCursors(uncertainPrefix?: number): void {
     this.cursorEpoch += 1;
     this.receivedOutSeq = 0n;
     this.lastOutSeq = 0n;
     this.parsedOutputVersion += 1;
-    if (!keepPendingInput) this.restartWriter(false);
+    this.restartWriter(uncertainPrefix !== undefined, uncertainPrefix);
     this.outputQueue.clear();
     this.replayResponseFence = undefined;
     this.replayCapturedSize = undefined;
@@ -1557,18 +1571,18 @@ export class TerminalClient {
 
   /**
    * Starts a fresh input writer for the same session: its input sequence starts at zero, as the server's new writer
-   * does. With `retainInput`, keys the old writer never had acknowledged are kept aside; they need the person's
-   * consent before they are sent again, because the old writer may already have typed them.
+   * does. With `retainInput`, the uncertain prefix needs consent before it is sent again. Retry of the same shell
+   * can leave a known unsent suffix in the queue. A reconnect without a writer match keeps all of it for consent.
    *
    * Output is untouched. Output offsets belong to the session, not to the writer (contracts/wire.md §5), so the
    * screen, the scrollback and the output position all stay, and the next attach asks only for what was missed. A
    * fresh connection after a long drop used to blank the terminal and replay the whole session from zero (#569).
    */
-  private restartWriter(retainInput: boolean): void {
+  private restartWriter(retainInput: boolean, uncertainPrefix = this.inputQueue.length): void {
     // A fresh writer has its own sequence space. Keep uncertain earlier bytes aside, so keys typed after this reset
     // can start at sequence zero and flow to the live shell while the person decides what to do with the old bytes.
     const previousLength = retainInput ? this.retainedInput?.byteLength ?? 0 : 0;
-    const currentLength = retainInput ? this.inputQueue.length : 0;
+    const currentLength = retainInput ? uncertainPrefix : 0;
     const retainedLength = previousLength + currentLength;
     if (retainedLength > INPUT_QUEUE_LIMIT) {
       this.protocolFailure("input resume queue exceeded its bound");
@@ -1592,9 +1606,11 @@ export class TerminalClient {
     this.retainedInput?.fill(0);
     this.retainedInput = nextRetained;
     this.inputNeedsResend = nextRetained !== undefined;
-    this.inputQueue.clear();
-    this.nextInSeq = 0n;
+    if (!retainInput || currentLength === this.inputQueue.length) this.inputQueue.clear();
+    else this.inputQueue.consume(currentLength);
+    this.nextInSeq = BigInt(this.inputQueue.length);
     this.ackedInSeq = 0n;
+    this.sentInSeq = 0n;
     if (!this.inputNeedsResend) {
       this.inputResendNotice?.dismiss();
       this.inputResendNoticeVisible = false;
@@ -1618,9 +1634,11 @@ export class TerminalClient {
     this.inputAtCapacityMessageShown = false;
   }
 
+  /** Sends the queued input in sequence order after the writer confirms its attachment. */
   private resendUnacknowledgedInput(): void {
     let offset = 0;
     let sequence = this.ackedInSeq;
+    this.sentInSeq = this.nextInSeq;
     while (offset < this.inputQueue.length) {
       const length = this.inputQueue.copyOut(offset, this.inputScratch.subarray(0, INPUT_FRAME_LIMIT));
       if (length === 0) {
@@ -1637,6 +1655,7 @@ export class TerminalClient {
     }
   }
 
+  /** Keeps input in the window's bounded queue until its writer can receive it. */
   private handleInput(data: string): void {
     pulseActivity("typing", 400);
     if (this.closed || this.pendingExit || this.sessionGone || !data) return;
@@ -1674,6 +1693,7 @@ export class TerminalClient {
     // An Attach request is not a ready shim: per-key frames would fill its
     // bounded handshake queue. Retain them locally until replay confirms it.
     if (this.attachmentConfirmed) {
+      this.sentInSeq = this.nextInSeq;
       this.keyAck.sent(firstSequence, encoded.byteLength, performance.now());
       for (let offset = 0; offset < encoded.byteLength;) {
         const length = Math.min(INPUT_FRAME_LIMIT, encoded.byteLength - offset);
