@@ -580,6 +580,7 @@ async fn add_host_stream(
         .method("GET")
         .uri(websocket_url(server))
         .header(HOST, host_header(server))
+        .header(SURFACE_HEADER, Surface::Cli.label())
         .header(
             AUTHORIZATION,
             bearer_header(api_key).map_err(|()| {
@@ -717,6 +718,7 @@ fn bootstrap_event_failure(event: Value) -> ActionFailure {
             Exit::NotAllowed,
             "The saved server key is no longer authorized. Sign in again with hosts:write.",
         ),
+        "approval needed" => (Exit::NotAllowed, "Root host setup needs passkey approval."),
         _ => (Exit::Failed, "The server refused the host setup request."),
     };
     let details = event["error"]
