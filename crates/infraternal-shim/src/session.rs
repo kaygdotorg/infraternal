@@ -919,6 +919,7 @@ mod input_ack_order_tests {
                 .args([
                     "--exact",
                     "session::input_ack_order_tests::j1710_solo_shim_exit_drain_clears_transient_status",
+                    "--test-threads=1",
                     "--nocapture",
                 ])
                 .env(FIXTURE, "1")
