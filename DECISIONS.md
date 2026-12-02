@@ -5916,14 +5916,15 @@ access (#341 B19).
 423. **App shell headers and answers, admin window, browser peer (owner,
      2026-12-02, #691, #686, #580):** the owner agreed to the recommended
      option unless a quote says otherwise.
-     - **One title pill per window, no separate heading (amends the H1 of D417
-       and the blur part of D418).** "We should replace the title pill with
-       the current heading so we take up less vertical space and tapping the
-       heading should just behave like the machine pill does with the overflow
-       menu and its actions." While the content scrolls, the pill shows the
-       current heading and changes with the torph animation. Console windows
-       have no heading. Progressive blur starts at the lower end of the header,
-       never as a band, and nothing behind it takes a pointer.
+     - **The title pill shows the current heading (amends the blur part of
+       D418).** "We should replace the title pill with the current heading so
+       we take up less vertical space and tapping the heading should just
+       behave like the machine pill does with the overflow menu and its
+       actions." While the content scrolls, the pill shows the current heading
+       and changes with the torph animation. Progressive blur starts at the
+       lower end of the header, never as a band, and nothing behind it takes a
+       pointer. *Corrected by D424:* this entry first said that no window has
+       a separate heading; the owner did not mean that.
      - **Title pills have one format** (`web-api → Logs`). No middle dots in
        text.
      - **Drag.** While a window is dragged, no other element reacts (hover,
@@ -5954,3 +5955,32 @@ access (#341 B19).
      - **Browser tab as a mesh peer:** automatic once it measures faster and
        battery stays low; until then behind a Developer switch. "We need to
        discuss the ux of when and how it happens."
+
+424. **Headings, rule explanations, the joined tab, saved views, the server's
+     trust (owner, 2026-12-02, #691, #686, #580):** the owner agreed unless a
+     quote says otherwise.
+     - **Headings (corrects D423).** "I am not saying we shouldn't display
+       headings alongwith the pill. we should, in most cases, but in
+       consoles/terminal style things it doesn't make sense. it does make
+       sense when it's information, not when it's interactive things like
+       consoles (app-windows, containers, terminals, etc)."
+     - **A rule explains itself.** "Hovering over the access rule or maybe
+       expanding it (etiher a preview or a expansion) should explain point-wise
+       what it means in broader detail but still keep the wording very very
+       human readable and concise", and "we defniteiely also need to have a
+       markdown notes section".
+     - **Adding a rule** is step by step: "agreed but we need to carefully
+       design the UI around this too!" **Removing a rule** first shows who
+       loses access.
+     - **Browser tab on the mesh.** It joins when the first terminal opens. It
+       is shown under the account ("identity is the account!"). The path is
+       shown "just int the connections tab".
+     - **No handoff feature.** "Workspaces are exactly this and it doesn't make
+       sense to have both. besides everything should be automatically saved
+       (the view basically) so opening from another device should really just
+       get me back to where i was autoamtaically."
+     - **The server (direction; D8 holds for now).** "We are decoupling much of
+       the functionality from the server such taht the server won't see any
+       traffic. not that we consider server as compromised. it's more about
+       never caring if the server is compromised or not! it's trusted for now
+       and we are slowly moving to an untrusted design."
