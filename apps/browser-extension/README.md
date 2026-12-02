@@ -57,7 +57,11 @@ The two channel inputs use the same JavaScript and WASM as the previews.
 They add the existing product icon and release metadata. The Firefox
 input uses the proposed stable feed at
 `https://infraternal.com/releases/browser-extension/firefox/updates.json`.
-Confirm the feed and Firefox's data transmission declaration before
+The release website currently rejects that feed path and serves a
+versioned XPI as `application/octet-stream`. Allow the exact feed path
+as mutable, and serve `.xpi` as `application/x-xpinstall`. Use the
+existing versioned release paths for the signed XPI. Confirm both
+response headers and Firefox's data transmission declaration before
 signing. The Chrome ZIP is an input for the private listing. Each input
 still targets the test deployment. A signed install and automatic
 update still need a release test.
