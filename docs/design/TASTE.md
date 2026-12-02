@@ -312,3 +312,14 @@ Related documents: `segmented-selection.md` and `toast.md` in this folder.
 | **Overlays avoid the keyboard and the system bars.** The phone palette and sheets follow the visual viewport. | "can we make the search palette dynamic so it always stays non-colliding with the ios elements like the keyboard and the top bar?" | Open the palette, show the keyboard: the field and the last result stay visible. |
 | **Values line up.** In key-value rows every value ends at the same right edge. | "the 2 and 5 here should be right aligned" | Compare the right edge of every value in a card. |
 
+
+## Owner additions, 2026-12-02 (#691, shell preview fce9d6ae0)
+
+| Rule | Owner said | Check |
+|---|---|---|
+| **An information page has its H1 under the pill.** At the top the pill names the place ("Appearance → Themes") and the H1 ("Themes") stands below it, even when the words repeat. Interactive pages (console, app windows, containers, terminals) have no H1 (D424). | "themes heading is gone? it should be there" | Settings → Themes at scroll 0: pill and H1 are both visible. |
+| **Scrolling replaces the pill with the heading.** The H1 takes the pill's place; the words inside the pill do not change. Later headings replace it in turn. Only scroll 0 brings the pill back. The heading at the top drags, opens the overflow menu and does everything the pill does. | "the pill should get replaced by the header. only scrolling all the way to the top should restore the pill" | Scroll slowly down and up; drag the heading and open its menu. |
+| **The progressive blur is short and has no end line.** Blur and fade grow smoothly toward the edge; content under the lower end is nearly sharp. No tall band, no flat plate with a hard lower end. | "the blur band is too long vertically, can we make the progressive blur more like iOS 26 and less like iOS 27" | Scroll a busy page under the pill; no visible band edge, and the first row below the header is sharp. |
+| **Shaders have their own tab and move visibly.** An info panel says they use more power and holds "Animate only on power". Pictures can be added. | "I added the charger to my laptop and did not see the shader moving? maybe it is too slow?" | Pick each shader: movement is clear within 2 seconds. |
+| **No animation for keyboard actions.** A search pick with Enter opens at once; only a click or tap may morph. | "no, none for keyboard actions" | Enter on a result: full size in the first frame. |
+| **A panel closes toward where it came from.** The cheat sheet opened by a key just goes away; it never shrinks to the top of the page. | "it morphs / minimises back to the top which does not make sense?" | Open with Cmd+/ and close with Esc and a click outside. |

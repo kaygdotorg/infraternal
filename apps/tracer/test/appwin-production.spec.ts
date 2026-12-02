@@ -20,7 +20,8 @@ async function open(page: Page) {
 }
 /** Gives the machine back the way a person does: the window loses typing focus (the pill's mark is not a button). */
 const letGo = (page: Page) => page.locator(".aw-stage").evaluate((el) => (el as HTMLElement).blur());
-async function enable(page: Page) {
+/** Enables app windows and opens the fixture through the current device's window picker. */
+async function enable(page: Page, phone = false) {
   await requireFixtureH264(page);
   await page.keyboard.press(paletteShortcut);
   await page.getByRole("option", { name: /Terminal › Hosts/ }).click();
@@ -29,7 +30,17 @@ async function enable(page: Page) {
   await toggle.click();
   await expect(toggle).toBeChecked();
   expect(await page.evaluate(() => localStorage.getItem("infraternal.app-windows"))).toBe("1");
-  await page.getByRole("button", { name: "New window", exact: true }).click();
+  if (phone) {
+    const consoleTab = page.locator('[data-context-action="console"]');
+    const add = page.getByRole("button", { name: "Add window", exact: true });
+    await consoleTab.tap();
+    await expect(consoleTab).toHaveAttribute("aria-current", "page");
+    // Console can land on the focused terminal. Tap it again to show its Canvas controls.
+    if (!(await add.isVisible())) await consoleTab.tap();
+    await add.tap();
+  } else {
+    await page.getByRole("button", { name: "New window", exact: true }).click();
+  }
   await page.getByRole("option", { name: /Editor, stream\.ts/ }).click();
   await expect(page.locator(".aw-stage")).toHaveAttribute("data-picture", "live", { timeout: 20_000 });
 }
@@ -87,7 +98,7 @@ test.describe("phone production surface", () => {
   test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   test("the same setting and picker open a live window", async ({ page }) => {
     await open(page);
-    await enable(page);
+    await enable(page, true);
     await page.screenshot({ path: tracerEvidencePath("production-app-phone.png") });
   });
 });
