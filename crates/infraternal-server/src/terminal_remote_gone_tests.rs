@@ -73,7 +73,8 @@ async fn only_an_old_unreported_row_of_the_reporting_host_expires() {
     assert_eq!(
         expire_unreported(&pool, host, &[listed], now)
             .await
-            .unwrap(),
+            .unwrap()
+            .closed,
         1
     );
     assert!(!open(&pool, abandoned).await);
@@ -83,7 +84,43 @@ async fn only_an_old_unreported_row_of_the_reporting_host_expires() {
     assert_eq!(
         expire_unreported(&pool, host, &[listed], now)
             .await
-            .unwrap(),
+            .unwrap()
+            .closed,
         0
     );
+}
+
+/// Live old rows never use up the batch: an abandoned row newer than a full
+/// page of live ones still closes in the same pass.
+#[tokio::test]
+async fn live_old_rows_do_not_hide_newer_abandoned_ones() {
+    let (pool, host, _) = world().await;
+    let now = 100_000;
+    let old = now - RESERVATION_GRACE_SECONDS - 100;
+    let mut live = Vec::new();
+    for _ in 0..(EXPIRE_BATCH as usize + 20) {
+        live.push(row(&pool, host, old).await);
+    }
+    let abandoned = row(&pool, host, old + 50).await;
+    let expiry = expire_unreported(&pool, host, &live, now).await.unwrap();
+    assert_eq!(expiry.closed, 1);
+    assert!(!open(&pool, abandoned).await);
+    assert!(open(&pool, live[0]).await);
+}
+
+/// A row still inside its grace arms a deadline for a quiet host: the pass says
+/// when to look again, and that pass then closes the row.
+#[tokio::test]
+async fn a_young_unreported_row_arms_the_next_check() {
+    let (pool, host, _) = world().await;
+    let now = 100_000;
+    let young = row(&pool, host, now - 10).await;
+    let first = expire_unreported(&pool, host, &[], now).await.unwrap();
+    assert_eq!(first.closed, 0);
+    let at = first.next.expect("a deadline");
+    assert_eq!(at, now - 10 + RESERVATION_GRACE_SECONDS + 1);
+    let second = expire_unreported(&pool, host, &[], at).await.unwrap();
+    assert_eq!(second.closed, 1);
+    assert!(!open(&pool, young).await);
+    assert_eq!(second.next, None);
 }

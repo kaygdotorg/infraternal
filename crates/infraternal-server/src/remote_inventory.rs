@@ -207,13 +207,19 @@ impl Inventory for Source {
                 // A direct permission records its row before the node makes the
                 // shell; one nobody used would stay open forever. The host's own
                 // census says which rows have no shell.
+                let mut recheck = None;
                 if let crate::embedded::SessionInventoryState::Available(ids) = &snapshot
                     && let Ok(now) = crate::runtime::unix_seconds()
-                    && crate::terminal_remote_gone::expire_unreported(&self.pool, id, ids, now)
-                        .await
-                        .is_ok_and(|closed| closed > 0)
+                    && let Ok(expiry) =
+                        crate::terminal_remote_gone::expire_unreported(&self.pool, id, ids, now)
+                            .await
                 {
-                    self.hosts.5.publish();
+                    if expiry.closed > 0 {
+                        self.hosts.5.publish();
+                    }
+                    recheck = expiry.next.map(|at| {
+                        std::time::Duration::from_secs(u64::try_from(at - now).unwrap_or(1).max(1))
+                    });
                 }
                 let current = matches!(
                     snapshot,
@@ -236,8 +242,21 @@ impl Inventory for Source {
                         }
                     }
                 }
-                if inventory.changed().await.is_err() {
-                    break;
+                // A quiet host sends no census, so wake for the next reservation
+                // that can age out; a new census wakes the loop sooner.
+                let wait = async {
+                    match recheck {
+                        Some(after) => tokio::time::sleep(after).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    changed = inventory.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    () = wait => {}
                 }
             }
         })
