@@ -87,15 +87,21 @@
 .sh-root[data-sidebar-closed] .sh-sidebar-open { display: grid; }
 /* The Inbox's count, on the toggle that opens the sidebar. */
 .sh-badge { position: absolute; top: calc(var(--sh-space-4) * -1); right: calc(var(--sh-space-4) * -1); display: grid; place-items: center; min-width: var(--sh-icon); height: var(--sh-icon); padding-inline: var(--sh-space-4); border-radius: var(--r-pill); background: var(--accent); color: var(--bg); font: 600 var(--text-caption)/1 var(--font-ui); font-variant-numeric: tabular-nums; pointer-events: none; }
-.sh-root[data-sidebar-closed] .sh-window-column:first-child > .ui-window:first-child > .ui-window-head { padding-left: calc(var(--sh-inset) + var(--sh-icon-button) + var(--sh-space-8)); }
+.sh-root:not([data-phone])[data-sidebar-closed] .sh-column[data-first] > .ui-window:first-child > .ui-window-head { padding-left: calc(var(--sh-inset) + var(--sh-icon-button) + var(--sh-space-8)); }
 
 /* Window controls */
+.sh-root .ui-window-pill { max-width: 100%; font: 500 var(--ui-size-button)/normal var(--font-ui); cursor: grab; }
+/* With several item actions in the header, the window's own actions fold into one menu sooner, so the title keeps its room. */
+@container (max-width: 34rem) {
+  .sh-root .ui-capsule:not([hidden]):has(> :nth-child(2)) ~ .ui-window-actions[data-collapsible] > .ui-window-action:not(.ui-window-more) { display: none; }
+  .sh-root .ui-capsule:not([hidden]):has(> :nth-child(2)) ~ .ui-window-actions[data-collapsible] > .ui-window-action.ui-window-more { display: grid; }
+}
 .sh-root .ui-window-actions { gap: 0; padding-inline: var(--sh-space-2); }
 .sh-root .ui-window-action { width: var(--sh-icon-button); height: var(--sh-icon-button); }
 .sh-root :is(.ui-window-action, .ui-window-mark) svg.is-line, .sh-root .ui-window-action svg { width: var(--sh-icon); height: var(--sh-icon); stroke-width: var(--sh-stroke); }
 :root[data-shell-type] .ui-window-menu-item svg { stroke-width: var(--sh-stroke); }
 /* A breadcrumb's parent stays in narrow headers (the product hides only a terminal's user name there). */
-.sh-root .ui-window-user[data-parent] { display: inline; white-space: pre; }
+.sh-root .ui-window-user[data-parent] { display: inline; white-space: pre; min-width: 0; }
 :root[data-shell-type] :is(h1, h2, h3, .group-label, .ui-ts-title, .ui-kv-group, .ui-sidebar-card-header, .sh-block-workspaces .bm-head) { font-family: var(--sh-heading-font, var(--font-ui)); }
 /* Numbers (numbers.ts marks them) have their own font, with figures of one width. */
 :root[data-shell-type] [data-num], :root[data-shell-type] .perf-hud-fps { font-family: var(--sh-number-font, var(--font-ui)); font-variant-numeric: tabular-nums; }
@@ -106,18 +112,14 @@
 @media (pointer: coarse) { .sh-root .ui-row-card { --ui-row-separator-inset: var(--sh-row-pad); } }
 .terminal-screen[data-shell][data-shader-bg] { background: transparent; }
 .terminal-screen[data-shell][data-shader-bg] > .sh-root { z-index: var(--z-content); }
-.terminal-screen[data-shell][data-shader-bg] .sh-sidebar {
+.terminal-screen[data-shell][data-shader-bg] .sh-sidebar { background: color-mix(in oklab, var(--bg) calc(var(--gradient-window-tint, var(--look-tint, 0.5)) * 100%), transparent); isolation: isolate; }
+/* Glass on a layer under the lists, so their edges are not inside a backdrop root. */
+.terminal-screen[data-shell][data-shader-bg] .sh-sidebar::before { content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; -webkit-backdrop-filter: blur(var(--look-card-blur, 16px)); backdrop-filter: blur(var(--look-card-blur, 16px)); }
+.terminal-screen[data-shell][data-shader-bg] .sh-column > .ui-window {
   background: color-mix(in oklab, var(--bg) calc(var(--gradient-window-tint, var(--look-tint, 0.5)) * 100%), transparent);
-  -webkit-backdrop-filter: blur(var(--look-card-blur, 16px));
-  backdrop-filter: blur(var(--look-card-blur, 16px));
-}
-.terminal-screen[data-shell][data-shader-bg] .sh-window-column > .ui-window {
-  background: color-mix(in oklab, var(--bg) calc(var(--gradient-window-tint, var(--look-tint, 0.5)) * 100%), transparent);
-  -webkit-backdrop-filter: blur(var(--look-blur, 12px));
-  backdrop-filter: blur(var(--look-blur, 12px));
   color: var(--gradient-window-fg, var(--fg));
 }
-:root[data-look-gradient] .terminal-screen[data-shell][data-shader-bg] .sh-window-column > .ui-window {
+:root[data-look-gradient] .terminal-screen[data-shell][data-shader-bg] .sh-column > .ui-window {
   --fg: var(--gradient-window-fg);
   --fg-2: var(--gradient-window-fg2);
   --accent: var(--gradient-window-accent);
@@ -133,19 +135,33 @@
 .sh-root *::-webkit-scrollbar-thumb, [data-shell] .palette *::-webkit-scrollbar-thumb { background: transparent; border-radius: var(--r-xs); transition: background-color var(--t-panel) var(--ease-out); }
 .sh-root [data-scrolling]::-webkit-scrollbar-thumb, [data-shell] .palette [data-scrolling]::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--fg-2) 45%, transparent); }
 
-/* Keep fixed controls and the edge above the scroller's own stacking context. */
-.sh-root .ui-window { position: relative; min-inline-size: 0; min-block-size: 0; }
+/* A window's glass is a layer under its content, so the window is no backdrop root: the edge over the content, a sibling,
+   blurs the real picture over a gradient (a backdrop blur samples only up to the nearest ancestor with a filter). */
+.sh-root .ui-window { position: relative; min-inline-size: 0; min-block-size: 0; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; isolation: isolate; }
+:root[data-look][data-look-blur][data-scheme] .sh-root .ui-window[data-onscreen]::before,
+.terminal-screen[data-shell][data-shader-bg] .sh-column > .ui-window::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none;
+  -webkit-backdrop-filter: blur(var(--look-blur, 12px)); backdrop-filter: blur(var(--look-blur, 12px));
+}
+:root[data-shell-dragging] .sh-root .ui-window::before { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
 .sh-root .ui-window[hidden] { display: none; }
-.sh-root .ui-window-head { position: absolute; z-index: calc(var(--z-content) + 2); inset-block-start: 0; inset-inline: 0; padding: var(--sh-head-top) var(--sh-inset) 0; gap: var(--sh-space-8); }
+.sh-root .ui-window-head { position: absolute; z-index: calc(var(--z-content) + 2); top: 0; right: 0; left: 0; gap: var(--sh-space-8); padding: var(--sh-head-top) var(--sh-inset) 0; }
 .sh-root .ui-window-body { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
-.sh-root :is(.sh-content, .sh-live-body) { box-sizing: border-box; flex: 1; min-height: 0; min-width: 0; isolation: isolate; }
-.sh-root .sh-live-body { display: flex; flex-direction: column; padding-block-start: calc(var(--sh-head-block) + var(--sh-content-gap)); overflow: hidden; }
+/* A window's content fills it and scrolls under its header and its title. The first line at rest starts below the title. */
+.sh-body { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; outline: none; --sh-title-top: var(--sh-head-block); --sh-clear: calc(var(--sh-title-top) + var(--sh-title-gap) + var(--sh-lh-h1) + var(--sh-content-gap)); }
+.sh-body > .sh-h1 { position: absolute; z-index: calc(var(--z-content) + 2); top: var(--sh-title-top); right: 0; left: 0; pointer-events: auto; }
+.sh-body > .sh-h1[hidden] { display: none; }
+.sh-body:has(> .sh-h1[hidden]) { --sh-clear: calc(var(--sh-title-top) + var(--sh-content-gap)); }
+.sh-root .sh-body > .sh-content { box-sizing: border-box; flex: 1; min-width: 0; min-height: 0; padding: var(--sh-clear) var(--sh-inset) var(--sh-inset); overflow: hidden auto; overscroll-behavior-y: contain; isolation: isolate; outline: none; }
+/* A terminal: the first line sits one content gap under the header; its H1 is for a screen reader. */
+.sh-root .sh-body > .sh-live-body { box-sizing: border-box; display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; padding-block-start: calc(var(--sh-head-block) + var(--sh-content-gap)); overflow: hidden; isolation: isolate; }
+.sh-body[data-kind="live"] > .sh-h1 { width: 1px; height: 1px; padding-block: 0; clip-path: inset(50%); }
 .sh-root .sh-live-body .terminal-host { flex: 1; min-block-size: 0; }
-.sh-root .sh-content { padding: calc(var(--sh-head-block) + var(--sh-content-gap)) var(--sh-inset) var(--sh-inset); overflow: hidden auto; overscroll-behavior-y: contain; }
-.sh-root .sh-content > .sh-h1 { padding-inline: 0; margin: 0 0 var(--sh-content-gap); }
-.sh-root .sh-header-edge::after { content: none; }
-.sh-root .sh-header-edge { z-index: calc(var(--z-content) + 1); }
-.sh-root .ui-window-user[data-parent] { display: inline; }
+.sh-root .ui-edge { z-index: calc(var(--z-content) + 1); }
+.sh-root .ui-edge::after { content: none; }
+/* Plain words and buttons of a page take the row text, and a page's parts keep one distance. */
+.sh-root .sh-content > p { margin: 0 0 var(--sh-group-gap); color: var(--ui-text-secondary); font: var(--sh-type-row); }
+.sh-root .sh-content > p:empty, .sh-root .sh-content > p[hidden] { display: none; }
 .sh-root .ui-window-user[data-parent], .sh-root .ui-window-title { min-width: 0; }
 .sh-root .ui-window-host { overflow: hidden; text-overflow: ellipsis; }
 .sh-root .sh-block { scrollbar-width: thin; }
@@ -159,8 +175,11 @@
 .sh-root[data-phone] { grid-template-columns: minmax(0, 1fr); overflow: hidden; }
 .sh-root[data-phone] .sh-main { grid-row: 1; grid-column: 1; }
 .sh-root[data-phone] .ui-window-head { display: none; }
-.sh-root[data-phone] .sh-live-body { padding-block: env(safe-area-inset-top) var(--sh-dock-height, 6rem); }
-.sh-root[data-phone] .sh-content { padding-block: max(var(--sh-space-16), env(safe-area-inset-top)) var(--sh-dock-height, 6rem); }
+.sh-root[data-phone] .sh-body > .sh-live-body { padding-block: env(safe-area-inset-top) var(--sh-dock-height, 6rem); }
+.sh-root[data-phone] .sh-body { --sh-title-top: 0px; --sh-clear: calc(max(var(--sh-space-16), env(safe-area-inset-top)) + var(--sh-lh-h1) + var(--sh-content-gap)); }
+.sh-root[data-phone] .sh-body:has(> .sh-h1[hidden]) { --sh-clear: max(var(--sh-space-16), env(safe-area-inset-top)); }
+.sh-root[data-phone] .sh-h1 { padding-top: max(var(--sh-space-16), env(safe-area-inset-top)); }
+.sh-root[data-phone] .sh-body > .sh-content { padding-bottom: calc(var(--sh-dock-height, 8rem) + var(--sh-space-8)); }
 .sh-root[data-phone] .sh-sidebar { position: absolute; z-index: var(--z-sidebar); inset: 0; transform: none; transition: transform var(--t-panel) var(--ease-drawer); }
 .sh-root[data-phone][data-sidebar-closed] .sh-sidebar { transform: translateX(-100%); }
 .sh-root[data-phone] .sh-sidebar-edge { display: none; }
@@ -170,12 +189,64 @@
 .sh-main { position: relative; min-inline-size: 0; min-block-size: 0; }
 .sh-root[data-phone] .sh-sidebar { visibility: visible; }
 .sh-root[data-phone][data-sidebar-closed] .sh-sidebar { pointer-events: none; }
-.sh-root[data-phone] .sh-h1 { white-space: normal; overflow-wrap: anywhere; }
 .sh-root[data-phone] :is(.sh-content, .sh-live-body) { overscroll-behavior-x: none; }
 .sh-root .ui-window-mark > svg.is-line { fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
 
-.sh-main[data-style="lines"] .sh-window-column > .ui-window { border-radius: 0; }
-.sh-main[data-style="lines"] .ui-window[data-active] .ui-window-pill { border-color: var(--accent); background: var(--accent-soft); }
-.sh-main[data-style="cards"] .sh-window-column > .ui-window { border-radius: var(--sh-radius-window); }
+.sh-main[data-style="lines"] .sh-column > .ui-window { border-radius: 0; }
+.sh-main[data-style="cards"] .sh-column > .ui-window { border-radius: var(--sh-radius-window); }
 .sh-main[data-style="cards"] .ui-window[data-active] { border-color: color-mix(in oklab, var(--accent) 55%, transparent); }
-.sh-main[data-covering] .sh-window-column > .ui-window { background: var(--bg); backdrop-filter: none; }
+.sh-main[data-covering] .sh-column > .ui-window { background: var(--bg); backdrop-filter: none; }
+
+/* ---- lists, details and settings inside a window (J1524 sections 6, 7 and 9) ------------------------------------- */
+.sh-content > .ui-kv .ui-kv-section + .ui-kv-section, .sh-content > .ui-kv + .ui-kv, .sh-content > :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) { margin-top: var(--sh-group-gap); }
+.sh-content > .ui-kv .ui-kv-row { min-height: var(--sh-row-one); align-content: center; padding-block: 0; }
+.sh-root .ui-row-card > .ui-kv-row { padding-inline: var(--sh-row-pad); }
+.sh-root .ui-kv-key, .sh-root .ui-kv-value { font-size: var(--ui-size-label); line-height: var(--sh-lh-row); }
+/* A value that copies on a press is pressed anywhere in its row's height (28 with a pointer, 44 on touch). */
+.sh-root .ui-kv-cell { min-width: var(--sh-icon-button); }
+.sh-root .ui-kv-cell::after { content: ""; position: absolute; inset-inline: 0; inset-block: calc((var(--sh-lh-row) - var(--sh-row-one)) / 2); }
+@media (pointer: coarse) {
+  .sh-root .ui-kv-cell { min-width: var(--sh-dock-button); }
+  .sh-root .ui-kv-cell::after { inset-block: calc((var(--sh-lh-row) - var(--sh-row-two)) / 2); }
+}
+.sh-content > .ui-kv[hidden] { display: none; }
+.sh-root .ui-row-card > .ui-setting { min-height: var(--sh-row-one); align-content: center; padding-block: 0; padding-inline: var(--sh-row-pad); }
+.sh-root .ui-setting-title { min-height: var(--sh-row-one); font: var(--sh-type-row); }
+.sh-root .ui-setting-control { height: auto; }
+/* A segmented choice stays inside its row: a track of the control height holding smaller segments. */
+.sh-root .ui-setting .ui-tabs { padding: var(--sh-space-2); }
+.sh-root .ui-setting .ui-tab { position: relative; height: var(--sh-segment); }
+.sh-root .ui-setting .ui-tab::after { content: ""; position: absolute; inset-inline: 0; inset-block: calc((var(--sh-segment) - var(--sh-control)) / 2); }
+.sh-root .ui-setting .ui-tabs-capsule { top: var(--sh-space-2); bottom: var(--sh-space-2); }
+/* A changed switch shows its state; no undo button stands beside it, and no tick beside a chosen theme (owner, 2026-12-02). */
+.sh-root :is(.ui-setting-reset, .ui-theme-tick, .ui-sp-tick, .ui-theme-meta) { display: none; }
+.sh-root .ui-theme-strip { padding-top: var(--sh-space-4); }
+.sh-root .ui-setting[data-found] { animation-duration: 300ms; }
+@media (pointer: coarse) { .sh-root .ui-row-card > .ui-setting { min-height: var(--sh-row-two); } }
+/* The size of a touch label is the body size, whatever the control. */
+.sh-root[data-phone] :is(.ui-kv-key, .cl-colour-label, .ui-setting-title, .ui-select-label) { font-size: var(--text-body); }
+.sh-root[data-phone] :is(.ui-kv-value, .sh-dock-name, .sh-column .ui-tab, .ui-select) { font-size: var(--text-secondary); }
+.sh-root[data-phone] .sh-content:not(:has(.ui-theme-strip)) { touch-action: pan-y; }
+.sh-root[data-phone] .sh-content > * { min-width: 0; max-width: 100%; }
+:root[data-shell-type]:has(.sh-root[data-phone]), :root[data-shell-type]:has(.sh-root[data-phone]) body { overscroll-behavior-x: none; }
+:root[data-shell-type], :root[data-shell-type] body { background: var(--bg); }
+
+/* Line icons keep one width at every size. */
+.terminal-screen[data-shell] svg :is(path, circle, rect, line, polyline, polygon, ellipse) { vector-effect: non-scaling-stroke; stroke-width: calc(1.5px * var(--ui-scale, 1)) !important; }
+
+/* While something is dragged, nothing under the pointer reacts. */
+:root[data-shell-dragging] :is(.ui-window *, .sh-dock *), .sh-root:has(.ui-split[data-dragging]) :is(.ui-window *, .sh-dock *) { pointer-events: none !important; }
+.sh-root:has(.ui-split[data-dragging]) { cursor: col-resize; }
+.sh-root:has(.ui-split[data-axis="y"][data-dragging]) { cursor: row-resize; }
+.sh-root:has(.ui-split[data-dragging]) * { cursor: inherit !important; }
+
+/* Search: a much darker dim behind it, and on a phone it stays clear of the keyboard, the status bar and the bars. */
+.terminal-screen[data-shell] .palette-scrim { background: rgb(0 0 0 / 0.62); }
+@media (max-width: 720px) {
+  .terminal-screen[data-shell] .palette { --sh-palette-top: calc(max(var(--sh-space-12), env(safe-area-inset-top)) + var(--sh-space-8)); top: calc(var(--sh-vv-top, 0px) + var(--sh-palette-top)); max-height: calc(var(--sh-vv-height, 100dvh) - var(--sh-palette-top) - var(--sh-palette-bottom, var(--sh-space-24))); transition-property: opacity, transform, top, max-height; }
+  .terminal-screen[data-shell] .palette-results { overscroll-behavior: contain; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sh-icon-button, .sh-float, .sh-tab-search, .sh-badge, .sh-dock-pill, .sh-sidebar-open, .sh-sidebar-close { transition: none; }
+  .sh-icon-button:active, .sh-tab-search:active { transform: none; }
+}
