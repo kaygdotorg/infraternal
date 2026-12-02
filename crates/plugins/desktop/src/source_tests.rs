@@ -23,18 +23,22 @@ fn start() -> Start {
 struct UnusedLane;
 
 impl WireLane for UnusedLane {
+    /// Uses a fixed stream ID because this lane never sends a packet.
     fn stream_id(&self) -> u32 {
         1
     }
 
+    /// Stays pending if the bridge incorrectly starts reading this lane.
     fn receive(&self) -> Operation<'_, Result<Bytes, ()>> {
         Box::pin(std::future::pending())
     }
 
+    /// Stays pending if the bridge incorrectly starts writing this lane.
     fn send<'a>(&'a self, _: &'a [u8]) -> Operation<'a, Result<(), ()>> {
         Box::pin(std::future::pending())
     }
 
+    /// Has no external resource to retire.
     fn retire(&self) {}
 }
 
