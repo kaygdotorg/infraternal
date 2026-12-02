@@ -250,7 +250,10 @@ export function createShellLayout(): ShellLayout {
     drafts.delete(id);
     if (draftFocus === id) draftFocus = undefined;
     const result = commit({ type: "arrange", place, operation: insertion });
-    if (!result.changed && draft) paint();
+    if (!result.changed && draft) {
+      paint();
+      return { changed: true };
+    }
     return result;
   }
 
