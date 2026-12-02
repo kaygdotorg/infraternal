@@ -296,7 +296,8 @@ impl AgentPlugin for Removal {
         // either record its choice first or see the remote reply's lock.
         let (mut journal, state) =
             Journal::open_removal(&self.root, self.owner).map_err(|_| PluginError::Rejected)?;
-        if state.keeps_data() || uninstall::host(&self.root, self.owner, &state).ok() != Some(host) {
+        if state.keeps_data() || uninstall::host(&self.root, self.owner, &state).ok() != Some(host)
+        {
             return Err(PluginError::Rejected);
         }
         if let Err(error) = self.install_unit(&request.host) {
