@@ -6072,3 +6072,23 @@ access (#341 B19).
        "please make sure every animation is 120 fps (8.3 ms)". The port to the
        product is checked detail by detail by a Claude job with a UI audit at
        several widths.
+
+428. **The follow terminal and second windows (owner, 2026-12-02, #691):**
+     the owner agreed to the recommended option unless a quote says otherwise.
+     - **Shape:** "floating card, make it resizeable with min and max sizes,
+       automatically remembers last arrangement and opsition". One at a time,
+       with a switcher, and "we need to also figure out how to quickly dock it.
+       opening a floating / quick terminal from search pallette should morph it
+       into th eterminral". The palette's top and bottom use the shared edge.
+     - It works over other apps on Mac, opens with Ctrl+` (rebindable; the Mac
+       global key is off until chosen), sleeps 10 seconds after it is hidden,
+       opens on the iPhone with a right-edge swipe ("love it!"), and "Dock here"
+       makes it a normal window ("Open in Console" is in the menu).
+     - **Second windows on Mac:** a full window with the sidebar closed. Each
+       section and workspace opens in one window; one-off windows stay on the
+       device. Cmd+W on the last item closes the window unless it is the last
+       one. Opening comes first, dragging between windows next.
+     - **No such feature on the web:** "we already have windows inside
+       infraternal on the web? i don't see the point of having in built
+       functinoality to open a new tab or a windwo?" This drops the Option-click
+       new window on the web.
