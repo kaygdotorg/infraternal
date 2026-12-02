@@ -623,8 +623,8 @@ struct Shared {
     pre_auth: Arc<PreAuthLimiter>,
     limits: Limits,
     admission: Admission,
-    /// Current mutual TLS configuration for new stream handshakes.
-    stream_tls: RwLock<Arc<rustls::ServerConfig>>,
+    /// Current mutual TLS configuration for new stream handshakes, absent for browser-only relays.
+    stream_tls: RwLock<Option<Arc<rustls::ServerConfig>>>,
     /// Monotonic IDs for connections without a Quinn identity.
     stream_ids: AtomicU64,
     /// Once set, reject registrations that race relay shutdown.
@@ -882,7 +882,7 @@ impl Relay {
             pre_auth: PreAuthLimiter::new(limits.handshakes, limits.handshakes_per_ip),
             limits,
             admission,
-            stream_tls: RwLock::new(stream_tls),
+            stream_tls: RwLock::new(Some(stream_tls)),
             stream_ids: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
         });
@@ -940,7 +940,7 @@ impl Relay {
             .shared
             .stream_tls
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = stream_tls;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stream_tls);
         Ok(())
     }
 
@@ -1166,11 +1166,14 @@ impl StreamAcceptor {
         let Some(permit) = shared.pre_auth.try_acquire(source) else {
             return;
         };
-        let config = shared
+        let Some(config) = shared
             .stream_tls
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .clone()
+        else {
+            return;
+        };
         let handshake = async {
             let mut stream = tokio_rustls::TlsAcceptor::from(config)
                 .accept(carrier)
@@ -1246,6 +1249,262 @@ impl StreamAcceptor {
             _ = closing.changed() => {}
             () = expire(Some(expires)) => {}
         }
+    }
+
+    /// Construct an in-process relay acceptor backed by the same forwarding table, limits, and
+    /// pre-auth budgets as [`Relay`], without binding a UDP listener.
+    #[must_use]
+    pub fn in_process(limits: Limits, admission: Admission) -> Self {
+        Self(Arc::new(Shared {
+            table: RwLock::new(Table::default()),
+            probes: RwLock::new(HashMap::new()),
+            counters: Counters::default(),
+            datagrams: Arc::new(QueueBudget::new(GLOBAL_FORWARD_QUEUE_UNITS)),
+            pre_auth: PreAuthLimiter::new(limits.handshakes, limits.handshakes_per_ip),
+            limits,
+            admission,
+            stream_tls: RwLock::new(None),
+            stream_ids: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
+        }))
+    }
+
+    /// Snapshot live host, link, and datagram counters for this relay table.
+    #[must_use]
+    pub fn stats(&self) -> Stats {
+        let table = self.0.read();
+        Stats {
+            hosts: table.hosts.len(),
+            links: table.links.len(),
+            forwarded: self.0.counters.forwarded.load(Ordering::Relaxed),
+            dropped: self.0.counters.dropped.load(Ordering::Relaxed),
+            probes_answered: self.0.counters.probes_answered.load(Ordering::Relaxed),
+            probes_refused: self.0.counters.probes_refused.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Admit one browser mesh peer over a server-authenticated WebSocket carrier using a
+    /// coordinator-signed lease and a fresh connection-bound Ed25519 challenge (D163, #580).
+    ///
+    /// Calls `on_admitted` as soon as the peer is registered in the relay table so the HTTPS
+    /// entrance can lift its pre-auth read cap and release its source slot.
+    ///
+    /// # Errors
+    /// Returns [`crate::browser_lease::LeaseError`] when the lease is unsigned, malformed,
+    /// expired, replayed, or fails the challenge proof. Transport I/O and capacity refusals
+    /// return `Ok(())` after closing the carrier.
+    pub async fn serve_browser(
+        &self,
+        carrier: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        source: IpAddr,
+        verifier: &crate::browser_lease::BrowserLeaseVerifier,
+        on_admitted: impl FnOnce(),
+    ) -> Result<(), crate::browser_lease::LeaseError> {
+        use crate::browser_lease::{
+            HANDSHAKE_ADMITTED, HANDSHAKE_CHALLENGE, HANDSHAKE_RESPONSE, LeaseError,
+            MAX_SIGNED_LEASE_BYTES, random_challenge,
+        };
+
+        let shared = &self.0;
+        let Some(permit) = shared.pre_auth.try_acquire(source) else {
+            return Ok(());
+        };
+        let Ok(challenge) = random_challenge() else {
+            return Ok(());
+        };
+
+        let handshake = async {
+            let mut prompt = [0_u8; 33];
+            prompt[0] = HANDSHAKE_CHALLENGE;
+            prompt[1..].copy_from_slice(&challenge);
+            carrier
+                .write_all(&prompt)
+                .await
+                .map_err(|_| LeaseError::Malformed)?;
+            carrier.flush().await.map_err(|_| LeaseError::Malformed)?;
+
+            let mut header = [0_u8; 3];
+            carrier
+                .read_exact(&mut header)
+                .await
+                .map_err(|_| LeaseError::Malformed)?;
+            if header[0] != HANDSHAKE_RESPONSE {
+                return Err(LeaseError::Malformed);
+            }
+            let lease_len = usize::from(u16::from_be_bytes([header[1], header[2]]));
+            if lease_len == 0 || lease_len > MAX_SIGNED_LEASE_BYTES {
+                return Err(LeaseError::Malformed);
+            }
+            let mut lease_bytes = vec![0_u8; lease_len];
+            carrier
+                .read_exact(&mut lease_bytes)
+                .await
+                .map_err(|_| LeaseError::Malformed)?;
+            let mut challenge_sig = [0_u8; 64];
+            carrier
+                .read_exact(&mut challenge_sig)
+                .await
+                .map_err(|_| LeaseError::Malformed)?;
+            verifier.verify(&lease_bytes, &challenge, &challenge_sig)
+        };
+
+        let payload = match tokio::time::timeout(shared.limits.handshake, handshake).await {
+            Ok(Ok(payload)) => payload,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(LeaseError::Expired),
+        };
+        if !(shared.admission)(payload.peer_id) {
+            return Err(LeaseError::ScopeMismatch);
+        }
+
+        let (notices, queue) = mpsc::channel(stream::CONTROL_QUEUE);
+        let (datagrams, outgoing) = mpsc::channel(stream::DATAGRAM_QUEUE);
+        let (close, mut closing) = watch::channel(false);
+        let id = shared.stream_ids.fetch_add(1, Ordering::Relaxed);
+        let connection = Connection::Stream {
+            id,
+            datagrams,
+            close,
+        };
+        if !shared.register(payload.peer_id, &connection, notices) {
+            return Ok(());
+        }
+        drop(permit);
+        on_admitted();
+
+        let stable_id = connection.stable_id();
+        let _registration = StreamRegistration {
+            relay: shared,
+            host: payload.peer_id,
+            id: stable_id,
+        };
+
+        let io = async {
+            carrier.write_all(&[HANDSHAKE_ADMITTED]).await?;
+            carrier.flush().await?;
+            let (mut reader, writer) = tokio::io::split(carrier);
+            let read = async {
+                while let Ok(frame) = Frame::read(&mut reader).await {
+                    match frame {
+                        Frame::Control(bytes) => {
+                            let Some(request) = Request::decode(bytes[0], &bytes[1..]) else {
+                                break;
+                            };
+                            if !shared.request(payload.peer_id, stable_id, request) {
+                                break;
+                            }
+                        }
+                        Frame::Datagram(bytes) => shared.forward(stable_id, bytes),
+                    }
+                }
+            };
+            tokio::select! {
+                () = read => {},
+                () = write_stream(writer, queue, outgoing) => {},
+            }
+            io::Result::Ok(())
+        };
+        tokio::select! {
+            _ = io => {}
+            _ = closing.changed() => {}
+        }
+        Ok(())
+    }
+
+    /// Attach a local in-process peer (such as the server's browser-mesh bridge) directly to the
+    /// relay forwarding table. Dropping the returned [`LocalRelayPeer`] unregisters it cleanly.
+    #[must_use]
+    pub fn attach_local_peer(&self, host: HostId) -> Option<LocalRelayPeer> {
+        let shared = &self.0;
+        let (notices_tx, notices_rx) = mpsc::channel(stream::CONTROL_QUEUE);
+        let (datagrams_tx, datagrams_rx) = mpsc::channel(stream::DATAGRAM_QUEUE);
+        let (close, closing) = watch::channel(false);
+        let id = shared.stream_ids.fetch_add(1, Ordering::Relaxed);
+        let connection = Connection::Stream {
+            id,
+            datagrams: datagrams_tx,
+            close,
+        };
+        if !shared.register(host, &connection, notices_tx) {
+            return None;
+        }
+        let stable_id = connection.stable_id();
+        Some(LocalRelayPeer {
+            shared: shared.clone(),
+            host,
+            id: stable_id,
+            notices: notices_rx,
+            datagrams: datagrams_rx,
+            closing,
+        })
+    }
+}
+
+/// Next control notice or forwarded datagram delivered to a [`LocalRelayPeer`].
+#[derive(Debug)]
+pub enum LocalRelayEvent {
+    /// A link state notice (`Linked` or `Unlinked`).
+    Notice(Notice),
+    /// A forwarded datagram (`[4-byte link_id][ciphertext]`).
+    Datagram(bytes::Bytes),
+}
+
+/// An in-process peer registered in the relay forwarding table.
+pub struct LocalRelayPeer {
+    shared: Arc<Shared>,
+    host: HostId,
+    id: ConnectionId,
+    notices: mpsc::Receiver<Notice>,
+    datagrams: mpsc::Receiver<bytes::Bytes>,
+    closing: watch::Receiver<bool>,
+}
+
+impl LocalRelayPeer {
+    /// Request a relay link for opaque pair `token`.
+    #[must_use]
+    pub fn link(&self, token: Token) -> bool {
+        self.shared
+            .request(self.host, self.id, Request::Link(token))
+    }
+
+    /// Forward one WireGuard ciphertext datagram over an established `link_id`.
+    pub fn send_datagram(&self, link_id: LinkId, ciphertext: &[u8]) {
+        let mut frame = Vec::with_capacity(wire::HEADER + ciphertext.len());
+        frame.extend_from_slice(&link_id.0.to_be_bytes());
+        frame.extend_from_slice(ciphertext);
+        self.shared.forward(self.id, bytes::Bytes::from(frame));
+    }
+
+    /// Wait for the next control notice (`Linked` / `Unlinked`), or `None` if closed.
+    pub async fn recv_notice(&mut self) -> Option<Notice> {
+        tokio::select! {
+            notice = self.notices.recv() => notice,
+            _ = self.closing.changed() => None,
+        }
+    }
+
+    /// Wait for the next forwarded datagram (`[4-byte link_id][ciphertext]`), or `None` if closed.
+    pub async fn recv_datagram(&mut self) -> Option<bytes::Bytes> {
+        tokio::select! {
+            packet = self.datagrams.recv() => packet,
+            _ = self.closing.changed() => None,
+        }
+    }
+
+    /// Wait for either the next control notice or the next forwarded datagram, prioritizing notices.
+    pub async fn recv(&mut self) -> Option<LocalRelayEvent> {
+        tokio::select! {
+            biased;
+            notice = self.notices.recv() => notice.map(LocalRelayEvent::Notice),
+            packet = self.datagrams.recv() => packet.map(LocalRelayEvent::Datagram),
+            _ = self.closing.changed() => None,
+        }
+    }
+}
+
+impl Drop for LocalRelayPeer {
+    fn drop(&mut self) {
+        self.shared.unregister(self.host, self.id);
     }
 }
 

@@ -7,6 +7,8 @@ pub mod cli;
 pub use quinn;
 
 #[cfg(feature = "client-runtime")]
+pub mod browser_lease;
+#[cfg(feature = "client-runtime")]
 pub mod client;
 #[cfg(feature = "client-runtime")]
 pub mod probe;
