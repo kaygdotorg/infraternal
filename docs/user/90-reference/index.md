@@ -8,5 +8,7 @@ Tables to look things up in, rather than guides to read from top to bottom.
 
 The [Keys and how long they last](/docs/reference/keys/) page lists every key, code and certificate Infraternal uses, when each one expires, and what happens when something is offline.
 
+The [Updates and publish nodes from anywhere](/docs/reference/remote-actions/) page shows how to run those actions from another machine, a script or an AI tool.
+
 > [!WARNING] Planned
 > Pages for the command line, keyboard shortcuts, a glossary and licences are planned.

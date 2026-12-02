@@ -30,6 +30,27 @@ import {
 
 export const CONTROL_STREAM = 0;
 
+/** The server asks for a new passkey tap when the browser's admin window has closed. */
+export const CONFIRM_AGAIN = "confirm with your passkey again";
+
+/** The route's typed proof request, with delivery when it has issued a bound request. */
+export interface ActionChallenge {
+  /** Stable challenge code. */
+  code: "proof_required" | "approval_needed";
+  /** The governed action identified by the server. */
+  actionId: string;
+  /** Proof the route selected. */
+  proof: { kind: "passkey"; purpose: "renew_admin_window" | "approve_action" } | { kind: "oidc" };
+  /** Optional bound request details for a renderer. */
+  delivery?: { requestId: string; url: string; userCode: string; expires: number };
+}
+
+/** Whether the route asked to renew the current browser admin window. */
+export function isPasskeyRenewal(error: unknown): boolean {
+  const proof = error instanceof ActionRefused ? error.challenge?.proof : undefined;
+  return proof?.kind === "passkey" && proof.purpose === "renew_admin_window";
+}
+
 /**
  * The server answered an action with a refusal: it does not exist here, the person may not run it, or it could not
  * be done. `reason` is the server's short, generic word for it (`forbidden`, `conflict`, `not found`, ...) when it
@@ -37,7 +58,7 @@ export const CONTROL_STREAM = 0;
  */
 export class ActionRefused extends Error {
   /** Keep optional typed details alongside the fixed reason. */
-  constructor(message = "the server refused the action", readonly reason?: string, readonly memory?: { availableMiB: number; sessionCount: number }, readonly executionUid?: number) { super(message); this.name = "ActionRefused"; }
+  constructor(message = "the server refused the action", readonly reason?: string, readonly memory?: { availableMiB: number; sessionCount: number }, readonly executionUid?: number, readonly challenge?: ActionChallenge) { super(message); this.name = "ActionRefused"; }
 }
 /**
  * Terminals one socket carries under the D214 browser pooling policy. This
@@ -924,7 +945,7 @@ export class MuxConnection {
         const pending = this.calls.get(frame.callId);
         if (!pending) { this.fail("server returned an unexpected action result"); return; }
         this.calls.delete(frame.callId);
-        if (!frame.ok) { const refusal = refusalReason(frame.json); pending.reject(new ActionRefused(undefined, refusal.reason, refusal.memory, refusal.executionUid)); return; }
+        if (!frame.ok) { const refusal = refusalReason(frame.json); pending.reject(new ActionRefused(undefined, refusal.reason, refusal.memory, refusal.executionUid, refusal.challenge)); return; }
         try {
           pending.resolve(asRecord(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(frame.json)) as unknown));
         } catch { pending.reject(new Error("the server returned an unreadable result")); }
@@ -1039,8 +1060,25 @@ export class MuxConnection {
   }
 }
 
+/** Read a proof request without inferring it from a refusal sentence. */
+function actionChallenge(value: Record<string, unknown>): ActionChallenge | undefined {
+  if (value.type !== "challenge" || typeof value.action_id !== "string"
+    || (value.code !== "proof_required" && value.code !== "approval_needed")
+    || !value.challenge || typeof value.challenge !== "object") return undefined;
+  const { kind, purpose } = value.challenge as Record<string, unknown>;
+  const proof = kind === "oidc" ? { kind } as const
+    : kind === "passkey" && (purpose === "renew_admin_window" || purpose === "approve_action")
+      ? { kind, purpose } as const : undefined;
+  if (!proof) return undefined;
+  const { request_id, approval_url, user_code, expires } = value;
+  const delivery = typeof request_id === "string" && typeof approval_url === "string"
+    && typeof user_code === "string" && typeof expires === "number" && Number.isSafeInteger(expires)
+    ? { requestId: request_id, url: approval_url, userCode: user_code, expires } : undefined;
+  return { code: value.code, actionId: value.action_id, proof, ...(delivery ? { delivery } : {}) };
+}
+
 /** Fixed reason codes are additive to the legacy error word; only validated numbers reach product copy. */
-function refusalReason(body: Uint8Array): { reason?: string; memory?: { availableMiB: number; sessionCount: number }; executionUid?: number } {
+function refusalReason(body: Uint8Array): { reason?: string; memory?: { availableMiB: number; sessionCount: number }; executionUid?: number; challenge?: ActionChallenge } {
   if (body.byteLength > 32 * 1024) return {};
   try {
     const parsed = asRecord(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)) as unknown);
@@ -1055,7 +1093,8 @@ function refusalReason(body: Uint8Array): { reason?: string; memory?: { availabl
     if (reason === "no_login" && typeof uid === "number" && Number.isInteger(uid) && uid > 0 && uid <= 0xffffffff) {
       return { reason, executionUid: uid };
     }
-    return { reason };
+    const challenge = actionChallenge(parsed);
+    return challenge ? { reason, challenge } : { reason };
   } catch { return {}; }
 }
 

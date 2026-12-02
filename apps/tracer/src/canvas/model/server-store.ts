@@ -77,7 +77,10 @@ export class ServerCanvasStore implements CanvasStore {
     this.#offAccount = registerAccountWork(account, { pause: (value) => { this.#paused = value; if (!value) this.#pump(); }, dispose: () => this.dispose() });
     this.#incarnation = transport.sessionIncarnation;
     // A passkey confirmation this page makes for this account creates a new lifetime that the canvas continues on (#706).
-    this.#offSignedIn = onSignedInAgain((next) => { if (next.userId === account) this.#continueAs(next.incarnation); });
+    this.#offSignedIn = onSignedInAgain(
+      (next) => { if (next.userId === account) this.#continueAs(next.incarnation); },
+      (next) => { if (next.userId === account) this.#retract(next.incarnation); },
+    );
     this.#legacyKey = canvasKey(account);
     // Read only the shipped v1 import. Unconfirmed/unreadable journals remain untouched for explicit export/discard.
     const legacy = parseDocument(readStoredJson(this.#legacyKey));
@@ -114,6 +117,11 @@ export class ServerCanvasStore implements CanvasStore {
    * left the tab are then sent under it; edits already sent without a receipt are dropped and reported as uncertain. */
   #continueAs(incarnation: string): void {
     if (this.#incarnation !== undefined && !this.#revoked) this.#successor = incarnation;
+  }
+  /** The confirmation that announced `incarnation` failed and its session was rolled back (#706): the canvas stays on its own
+   * lifetime and a later welcome under the dead one still ends it. */
+  #retract(incarnation: string): void {
+    if (this.#successor === incarnation) this.#successor = undefined;
   }
   #revokedWork(): RevokedWork {
     const { pending, migration } = this.#journal;

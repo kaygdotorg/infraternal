@@ -21,7 +21,7 @@ Most of these keys you never see. They renew by themselves while a host is onlin
 | Recovery words | No expiry | New words after each use | Works |
 | First-owner setup code | 24 hours, one use | A new one at each server start, until an owner exists | Works |
 | CLI sign-in code | 10 minutes, one use | Not renewable | Works |
-| CLI sign-in API key | [Keys last](#keys-last) | Renewed silently when used | Issued and stored; no CLI command uses it yet |
+| CLI sign-in API key | [Keys last](#keys-last) | Renewed silently when used | Works |
 | Host join token | [Add link lasts](#add-link-lasts), one use | Not renewable | Works |
 | `up` join code | [Join code lasts](#join-code-lasts), one use | Not renewable | Works |
 | Host certificate | 7 days | At half-life, 3.5 days | Works. Renewal after expiry is planned |
@@ -109,8 +109,10 @@ The server renews a valid key silently when it is used, writing the renewal at m
 
 A key that expires needs `infraternal sign-in <server>` again. Revoking it in the app takes effect immediately; recovery removes all keys. Existing keys receive their first lifetime when the server is upgraded. Nothing renews while the CLI is offline or unused.
 
-> [!WARNING] Under review
-> No CLI command uses these stored sign-in keys yet. Sign-in issues and stores them; authenticated remote actions are planned. The Settings → Security control for the lifetime is planned too. Their expiry and renewal are enforced by the server whenever a caller uses a key.
+Commands that take `--server` and the [MCP server](/docs/reference/remote-actions/) use these keys. A key does only what its approved scopes allow, and only what your account may do. The server checks its expiry, renewal and revocation on every use.
+
+> [!WARNING] Planned
+> The Settings → Security control for the lifetime is planned.
 
 ### Keys last
 

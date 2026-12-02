@@ -1720,6 +1720,17 @@ fn set_private_file(_path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Governed actions through the whole server: one authority check and one audit entry (#686).
+#[cfg(all(
+    test,
+    feature = "remote",
+    feature = "release",
+    feature = "mesh",
+    feature = "ssh"
+))]
+#[path = "governed_actions_tests.rs"]
+mod governed_actions_tests;
+
 /// D379 slice 1: the rusqlite runner must accept what this module's sqlx path built.
 #[cfg(test)]
 #[path = "runtime_rusqlite_compat_tests.rs"]

@@ -674,6 +674,17 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
         "UPDATE remote_hosts SET revoked_at = ? WHERE id = ?",
         (T0 + 500, h_revoked),
     )
+    if "action_audit" in table_names(conn):
+        # One change by a key, one counted refusal by a browser and one open local change.
+        conn.executemany(
+            "INSERT INTO action_audit(id, surface, actor, actor_id, person_id, action_id, target_id, state, "
+            "result, occurred_at, completed_at, calls, minute) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, "mcp", "key", "apikey-owner-live", "u-owner", "mesh.publish.assignment.mark", "1", "complete", "", T0 + 90, T0 + 91, 1, None),
+                (2, "web", "session", "sess-alice-locked", "u-alice", "release.update.apply", None, "denied", "not_permitted", T0 + 95, T0 + 99, 3, T0 + 60),
+                (3, "local", "local", "uid:0", "u-owner", "release.update.check", None, "pending", "", T0 + 100, None, 1, None),
+            ],
+        )
     if "people_invites" in table_names(conn):
         conn.execute(
             "INSERT INTO people_invites(id, username, token_hash, inviter, admin, expires) "

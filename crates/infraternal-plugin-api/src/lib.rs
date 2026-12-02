@@ -15,6 +15,8 @@ pub use action::{
 };
 
 pub mod admission;
+/// The one authority check every caller of a governed action passes (D318, D333, #686).
+pub mod authority;
 pub mod channel;
 /// Plain-language explanations printed before interactive `sudo` prompts (#616).
 pub mod elevation_prompt;
@@ -224,6 +226,18 @@ pub trait SocketHost: Send + Sync {
     fn live(&self) -> Operation<'_, bool>;
     /// The host checks owner and fresh session authority at a feature switch.
     fn may_configure(&self) -> Operation<'_, bool>;
+    /// Admit one governed action for this caller: the single authority check (D318).
+    ///
+    /// Only the host knows how it authenticated its caller, so only the host can ask the
+    /// question. The default refuses: an adapter that does not implement admission reaches no
+    /// governed handler.
+    #[cfg(feature = "socket-host")]
+    fn admit<'a>(
+        &'a self,
+        _call: &'a authority::ActionCall<'_>,
+    ) -> Operation<'a, Result<Arc<dyn authority::Admission>, authority::Refusal>> {
+        Box::pin(async { Err(authority::Refusal::NotPermitted) })
+    }
 }
 /// Fixed slots include queued subscriptions; admission is bounded independently of workers.
 pub const MAX_SUBSCRIPTIONS: usize = 32;
