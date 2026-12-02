@@ -52,7 +52,7 @@ export interface QuickTerminalController {
   /** The sessions the palette can open in the card. */
   sessions(): readonly FollowSession[];
   /** Shows one session, growing out of a box when one is given. */
-  show(ref: string, source: "keyboard" | "pointer", from?: MorphAnchor): void;
+  show(ref: string, from?: MorphAnchor): void;
   isOpen(): boolean;
   /** Docks the open card as a window beside the one with the keys. */
   dock(): void;
@@ -215,7 +215,7 @@ export function mountQuickTerminal(host: QuickTerminalHost, services: TerminalSe
     available: () => entries.length > 0,
     toggle,
     sessions: () => entries,
-    show(ref, source, from) { if (selection(ref)) (card ??= make()).open(ref, source, from); },
+    show(ref, from) { if (selection(ref)) (card ??= make()).open(ref, "pointer", from); },
     isOpen: () => open,
     dock() { card?.dock(); },
     peek(progress) { if (entries.length) (card ??= make()).peek(progress); },
