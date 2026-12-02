@@ -5843,3 +5843,29 @@ access (#341 B19).
        sidebar top and bottom. Drive strength and height from tokens. Under
        Reduce Transparency, switch to a soft fade. The effect must keep
        120/60 fps or fall back to the fade.
+
+419. **QR unlock, the first slice (owner, 2026-12-01, #609; follows D152, D153
+     and D405):**
+     - **Split.** Unlock a signed-in device now. QR sign-in comes later, as its
+       own auth job.
+     - **Location.** The confirmation shows the network address now. An offline
+       location database comes later; the candidates come to the owner as a
+       foundation choice.
+     - **Key.** Memory only. A restart locks Secrets again.
+     - **Browser.** The browser runs the Rust core compiled to WebAssembly
+       (owner: "wasm").
+     - **Approval.** A passkey tap on the phone for each approval.
+     - **Binding.** `wasm-bindgen` is accepted as the browser binding (owner,
+       2026-12-01).
+
+420. **Small answers (owner, 2026-12-02, #580, #723):**
+     - **Very large displays.** Screens up to 4K are sent as H.264. 5K and 6K
+       are offered over HEVC only after we check that our viewer and the
+       browser can play it. Until then 5K and 6K are scaled down to 4K
+       (owner: "agreed").
+     - **A custom mesh domain** (D165, not built yet) asks for an explicit
+       confirmation when it is not the server's own domain (owner: "sure").
+     - **Mesh domain, re-confirmed.** D165 stands: names are under the domain
+       the server runs on, otherwise `.internal` (owner: "how many times will
+       we decide that this should be the domain the server is on? others
+       .internal").

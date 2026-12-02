@@ -1,4 +1,4 @@
-//! QR unlock between two signed-in browsers: the server's part (#609, D152, D418).
+//! QR unlock between two signed-in browsers: the server's part (#609, D152, D419).
 //!
 //! The new device starts a request and waits; a phone signed in to the same
 //! account reads it, then approves it with a passkey tap bound to that request
