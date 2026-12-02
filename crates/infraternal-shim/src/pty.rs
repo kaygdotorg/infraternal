@@ -689,6 +689,9 @@ impl Pty {
     ) -> io::Result<Self> {
         Self::spawn_with_command(uid, cols, rows, readiness, &[], child_thp)
     }
+    /// Start `program` (or the login shell when it is empty) on a new PTY for account `uid`.
+    ///
+    /// Every fallible step runs before the child is spawned, so an error means no child ran.
     pub fn spawn_with_command(
         uid: u32,
         cols: u16,
@@ -2148,7 +2151,7 @@ mod capability_fixture {
                     return Err(std::io::Error::last_os_error());
                 }
                 // PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE
-                if nix::libc::prctl(47, 2, BIT as nix::libc::c_ulong, 0, 0) == -1 {
+                if nix::libc::prctl(47, 2, nix::libc::c_ulong::from(BIT), 0, 0) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -2177,7 +2180,7 @@ mod capability_fixture {
             let written = nix::libc::write(fd, bytes.as_ptr().cast(), bytes.len());
             let error = std::io::Error::last_os_error();
             nix::libc::close(fd);
-            if written < 0 || written as usize != bytes.len() {
+            if usize::try_from(written).ok() != Some(bytes.len()) {
                 return Err(error);
             }
         }

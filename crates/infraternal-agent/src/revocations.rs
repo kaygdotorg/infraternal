@@ -426,6 +426,7 @@ pub(super) fn retained(root: &Path) -> usize {
         })
 }
 
+/// Checks the retry schedule and the real worker with an injected attempt and a paused clock.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,8 +523,10 @@ mod tests {
         assert!(first.is_err());
         assert!(denied(&root, stuck));
         // Five failures so far by t = 1.5 s: not yet unresolved. The sixth, at 3.1 s, reports it.
+        // sleep: the test clock is paused, so this advances virtual time only; nothing really waits.
         tokio::time::sleep(Duration::from_millis(2_000)).await;
         assert!(!reported(&root, stuck));
+        // sleep: the test clock is paused, so this advances virtual time only; nothing really waits.
         tokio::time::sleep(Duration::from_millis(1_200)).await;
         assert!(reported(&root, stuck));
         // The reporter panicked, yet denial and retry go on (the later attempts check retry).
@@ -542,6 +545,7 @@ mod tests {
                     .await
                     .is_err()
             );
+            // sleep: the test clock is paused, so this advances virtual time only; nothing really waits.
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(steps(&root), waiting, "duplicate requests woke the worker");
@@ -558,6 +562,7 @@ mod tests {
         assert!(steps(&root) > waiting, "a new person wakes the worker");
         assert!(!denied(&root, fresh));
         assert!(denied(&root, stuck), "the stuck person stays denied");
+        // sleep: the test clock is paused, so this advances virtual time only; nothing really waits.
         tokio::time::sleep(Duration::from_secs(120)).await;
         let times: Vec<Instant> = CALLS
             .lock()
@@ -653,6 +658,7 @@ mod tests {
         for _ in 0..2 {
             let _ = submit_with(&root, SCRIPTED, Manager::Detached, person, true, true).await;
             // Past the sixth failure and the success that ends this run.
+            // sleep: the test clock is paused, so this advances virtual time only; nothing really waits.
             tokio::time::sleep(Duration::from_secs(60)).await;
             assert!(!denied(&root, person), "the revocation completed");
         }
@@ -688,6 +694,7 @@ mod tests {
             let root = root.clone();
             async move { submit_with(&root, SCRIPTED, Manager::Detached, hurt, true, true).await }
         });
+        // sleep: the test clock is paused, so this advances virtual time only; nothing really waits.
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert!(denied(&root, hurt), "denial survives the panic");
         tokio::time::timeout(Duration::from_secs(5), hurt_run)
