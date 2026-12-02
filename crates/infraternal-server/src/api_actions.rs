@@ -32,6 +32,7 @@ use uuid::Uuid;
 fn shared_action(state: &WebSocketState, action_id: &str) -> Option<ActionDef> {
     infraternal_plugin_api::CORE_API_ACTIONS
         .iter()
+        // J1607: chain KEY_ACTIONS here when the key catalogue lands.
         .find(|action| action.id == action_id)
         .copied()
         .or_else(|| state.plugins.action(action_id))

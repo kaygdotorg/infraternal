@@ -928,3 +928,23 @@ async fn a_removed_account_holds_no_node_grant() {
             .unwrap()
     );
 }
+
+/// A Mesh watch loses view access when its account is removed, even with a retained role.
+#[tokio::test]
+async fn a_removed_account_cannot_rearm_a_mesh_watch() {
+    let (service, _, pool) = mesh().await;
+    sqlx::raw_sql("INSERT INTO mesh_roles(name,created_at) VALUES('watcher',1); INSERT INTO mesh_role_actions(role_name,action,scope_tag) VALUES('watcher','mesh.manage_nodes',NULL); INSERT INTO mesh_user_roles(user_id,role_name) VALUES('alice','watcher');")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let filter = crate::api::MeshFilter::default();
+    assert!(service.watch_deadline("alice", &filter, 1000).await.is_ok());
+    sqlx::query("UPDATE users SET removed_at=1 WHERE id='alice'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        service.watch_deadline("alice", &filter, 1000).await,
+        Err(MeshApiError::Denied)
+    );
+}

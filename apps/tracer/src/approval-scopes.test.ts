@@ -15,13 +15,26 @@ const CODE = "AbCdEfGhIjKlMnOp";
 const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
 
-/** The string literals of one scope array of the sign-in crate. */
+/** Read the scope literals and named string constants in a sign-in crate array. */
 function declared(source: string, name: string): string[] {
   const list = new RegExp(`pub const ${name}: \\[&str; (\\d+)\\] = \\[([^\\]]*)\\];`).exec(source);
-  const scopes = [...(list?.[2] ?? "").matchAll(/"([a-z:-]+)"/g)].map((found) => found[1]!);
+  const scopes = (list?.[2] ?? "").split(",").map((entry) => entry.trim()).filter(Boolean).map((entry) => {
+    if (entry.startsWith('"') && entry.endsWith('"')) return entry.slice(1, -1);
+    const constant = /^[A-Z][A-Z0-9_]*$/.test(entry)
+      ? new RegExp(`pub const ${entry}: &str = "([a-z:-]+)";`).exec(source)
+      : null;
+    if (!constant?.[1]) throw new Error(`Unknown scope in ${name}: ${entry}`);
+    return constant[1];
+  });
   expect(scopes.length, name).toBe(Number(list?.[1]));
   return scopes;
 }
+
+test("named scopes count toward the browser comparison", () => {
+  const source = 'pub const ADMIN_WINDOW_SCOPE: &str = "security:admin-window";\n'
+    + 'pub const ADDITIONAL_SCOPES: [&str; 2] = ["people:read", ADMIN_WINDOW_SCOPE,];';
+  expect(declared(source, "ADDITIONAL_SCOPES")).toEqual(["people:read", "security:admin-window"]);
+});
 
 /** The sign-in crate's source text. */
 const crate = (): string => readFileSync(new URL("../../../crates/infraternal-sign-in/src/lib.rs", import.meta.url), "utf8");

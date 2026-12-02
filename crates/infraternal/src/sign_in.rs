@@ -30,18 +30,12 @@ mod tests {
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
-    /// The hint for an unsupported scope names every scope the sign-in crate lists, and no other.
+    /// A changed list appears verbatim in the unsupported-scope hint.
     #[test]
-    fn the_scope_hint_names_exactly_the_listed_scopes() {
-        let hint = super::scope_hint();
-        for scope in infraternal_sign_in::ADDITIONAL_SCOPES {
-            assert!(hint.contains(scope), "{scope} is missing from: {hint}");
-        }
-        let named = hint.matches(':').count() - 1;
+    fn the_scope_hint_uses_the_supplied_scopes() {
         assert_eq!(
-            named,
-            infraternal_sign_in::ADDITIONAL_SCOPES.len(),
-            "{hint}"
+            super::scope_hint(&["fixture:read", "fixture:write"]),
+            "Choose a supported scope: fixture:read or fixture:write."
         );
     }
 
@@ -1095,12 +1089,12 @@ fn exit_for_failure(failure: Failure) -> Exit {
 
 /// The sentence that names every scope a sign-in can add, read from the one list the server and
 /// the browser's approval page also use, so it cannot fall behind them.
-fn scope_hint() -> String {
-    infraternal_sign_in::ADDITIONAL_SCOPES
-        .split_last()
-        .map_or_else(String::new, |(last, rest)| {
-            format!("Choose a supported scope: {} or {last}.", rest.join(", "))
-        })
+fn scope_hint(scopes: &[&str]) -> String {
+    match scopes {
+        [] => String::new(),
+        [scope] => format!("Choose a supported scope: {scope}."),
+        [rest @ .., last] => format!("Choose a supported scope: {} or {last}.", rest.join(", ")),
+    }
 }
 
 /// Give sign-in failures a recovery step and preserve the machine result.
@@ -1113,7 +1107,7 @@ fn fail(json_output: bool, failure: Failure) -> ExitCode {
             "Remove any path, credentials, query or fragment from the server address.",
         ),
         Failure::InvalidScope => {
-            hint = scope_hint();
+            hint = scope_hint(infraternal_sign_in::ADDITIONAL_SCOPES);
             (
                 CommandState::Refused,
                 "That API-key scope is not supported.",
