@@ -119,16 +119,38 @@ impl KeyActor {
     }
 }
 
-/// Sample both clocks once inside the transaction. Only key deadlines use the high-water mark.
-async fn snapshot_time(tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<KeyClock> {
-    let (wall, deadline) = sqlx::query_as(
-        "SELECT MAX(?1,unixepoch()),MAX(?1,unixepoch(),api_key_time_high_water)
-         FROM server_settings WHERE id=1",
+impl Auth {
+    /// Sample both clocks once inside the transaction. Only key deadlines use the high-water
+    /// mark. A read raises the in-memory floors but never writes: the next key write persists
+    /// the key floor, so a key seen as expired cannot look active to a later read.
+    async fn snapshot_time(&self, tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<KeyClock> {
+        let (wall, deadline): (i64, i64) = sqlx::query_as(
+            "SELECT MAX(?1,unixepoch()),MAX(?1,unixepoch(),api_key_time_high_water)
+             FROM server_settings WHERE id=1",
+        )
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await?;
+        let deadline = deadline.max(
+            self.key_clock_floor
+                .fetch_max(deadline, Ordering::Relaxed),
+        );
+        Ok(KeyClock {
+            wall: self.session_time(wall),
+            deadline,
+        })
+    }
+}
+
+/// Persist the key clock floor inside a write the caller already makes.
+async fn persist_key_floor(tx: &mut Transaction<'_, Sqlite>, deadline: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE server_settings SET api_key_time_high_water=MAX(api_key_time_high_water,?) WHERE id=1",
     )
-    .bind(now)
-    .fetch_one(&mut **tx)
+    .bind(deadline)
+    .execute(&mut **tx)
     .await?;
-    Ok(KeyClock { wall, deadline })
+    Ok(())
 }
 
 /// The key primary index finds at most one row. Resolve ownership before returning metadata
@@ -283,7 +305,7 @@ impl Auth {
             return Err(Error::Invalid);
         }
         let mut tx = self.pool.begin().await?;
-        let clock = snapshot_time(&mut tx, now).await?;
+        let clock = self.snapshot_time(&mut tx, now).await?;
         actor
             .require_live(
                 &mut tx,
@@ -295,7 +317,7 @@ impl Auth {
         let page = inventory_page(&mut tx, person, after, clock.deadline).await?;
         tx.commit().await?;
         if matches!(actor, KeyActor::Session(_)) {
-            self.audit_browser_inventory(person, clock.wall).await?;
+            self.audit_browser_inventory(person, clock.wall, clock.deadline).await?;
         } else if self.key_audit_due(clock.wall) {
             // Leave the full Activity scan off the common API action path.
             let tx = begin_immediate(&self.pool).await?;
@@ -316,7 +338,7 @@ impl Auth {
             return Err(Error::Invalid);
         }
         let mut tx = self.pool.begin().await?;
-        let clock = snapshot_time(&mut tx, now).await?;
+        let clock = self.snapshot_time(&mut tx, now).await?;
         actor
             .require_live(
                 &mut tx,
@@ -354,7 +376,8 @@ impl Auth {
         let id = id.to_owned();
         crate::completion::DetachOnDrop::new(Box::pin(async move {
             let mut tx = begin_immediate(&auth.pool).await?;
-            let clock = snapshot_time(&mut tx, now).await?;
+            let clock = auth.snapshot_time(&mut tx, now).await?;
+            persist_key_floor(&mut tx, clock.deadline).await?;
             actor.require_live(&mut tx, &person, KEYS_REVOKE.api_scope.unwrap_or_default(), &clock).await?;
             let Some(key) = lookup_target(&mut tx, &person, &id, clock.deadline).await? else {
                 return Ok(None);
@@ -399,8 +422,9 @@ impl Auth {
     }
 
     /// Keep at most one browser inventory receipt per person per minute.
-    async fn audit_browser_inventory(&self, person: &str, now: i64) -> Result<()> {
+    async fn audit_browser_inventory(&self, person: &str, now: i64, deadline: i64) -> Result<()> {
         let mut tx = begin_immediate(&self.pool).await?;
+        persist_key_floor(&mut tx, deadline).await?;
         sqlx::query(
             "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
              SELECT ?,'keys.list','',0,?,'{\"source\":\"web\",\"outcome\":\"allowed\"}'

@@ -27,6 +27,8 @@ struct Review {
 #[derive(Default)]
 pub(crate) struct Reviews {
     open: HashMap<String, Review>,
+    /// Latest time seen by `issue` or `spend`: a clock set back cannot reopen a receipt.
+    floor: i64,
 }
 
 /// Why a real call was refused; the code is the audit result and the JSON `error`.
@@ -40,6 +42,12 @@ pub(crate) enum ReviewRefusal {
 }
 
 impl Reviews {
+    /// Take the later of `now` and every time seen before.
+    fn advance(&mut self, now: i64) -> i64 {
+        self.floor = self.floor.max(now);
+        self.floor
+    }
+
     /// Check that a spent receipt leaves no pending state.
     #[cfg(all(test, feature = "remote"))]
     pub(crate) fn is_empty(&self) -> bool {
@@ -54,6 +62,7 @@ impl Reviews {
         binding: String,
         now: i64,
     ) -> Option<String> {
+        let now = self.advance(now);
         self.open.retain(|_, review| review.expires > now);
         if self.open.len() >= MAX_OPEN_REVIEWS {
             return None;
@@ -81,6 +90,7 @@ impl Reviews {
         binding: &str,
         now: i64,
     ) -> Result<(), ReviewRefusal> {
+        let now = self.advance(now);
         let review = self
             .open
             .remove(&super::hash(token))

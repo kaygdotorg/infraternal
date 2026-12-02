@@ -301,6 +301,7 @@ impl Auth {
     /// pending login and returns `Denied`. Runs on the D379 pool when `Auth`
     /// has one, else on sqlx (see the module docs, "Read first").
     async fn read_session(&self, token: &str, now: i64, pending: bool) -> Result<Session> {
+        let now = self.session_time(now);
         let token_hash = hash(token);
         let read = self.read_session_row(&token_hash).await?;
         let step = read.as_ref().map_or(NextStep::Refuse, |row| {
@@ -614,6 +615,17 @@ impl Auth {
     /// Wake live sockets on committed revocation without periodic idle database polling.
     pub(crate) fn revocation_events(&self, user: &str) -> super::AccountSubscription {
         self.revocations.subscribe(user)
+    }
+
+    /// The latest wall time this process has seen for browser sessions and review receipts.
+    ///
+    /// A host clock set back never extends a session or a receipt. The floor lives in memory
+    /// only. After a genuine wrong-future reading is corrected, sessions whose deadline lies
+    /// before the wrong time stay refused until the server restarts, and a passkey sign-in
+    /// still works when the wrong reading was under a session lifetime. This is deliberate:
+    /// a persisted floor would make the same mistake permanent. API keys use a separate clock.
+    pub(super) fn session_time(&self, now: i64) -> i64 {
+        now.max(self.session_clock_floor.fetch_max(now, std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Whether a live session read at `now` with this `expiry` is due for its

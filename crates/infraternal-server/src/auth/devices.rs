@@ -811,7 +811,7 @@ impl Auth {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query("DELETE FROM approvals WHERE token_hash=? AND expires>? AND user_id IS NOT NULL AND kind='sign_in' RETURNING user_id,device,scopes,lifetime")
             .bind(hash(token)).bind(now).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
-        let now = api_key_time(&mut tx, now).await?;
+        let now = api_key_time(&mut tx, now, &self.key_clock_floor).await?;
         let hard_expires_at = now.saturating_add(row.get::<i64, _>("lifetime"));
         let key = random();
         sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES (?,?,?,?,?,MIN(?,?+(SELECT api_key_lifetime_days*86400 FROM server_settings WHERE id=1)),?)")
@@ -961,7 +961,7 @@ impl Auth {
             Some(time) => time,
             None => super::http::current_time(self)?,
         };
-        let now = api_key_time(tx, wall_time).await?;
+        let now = api_key_time(tx, wall_time, &self.key_clock_floor).await?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -1009,7 +1009,10 @@ impl Auth {
 pub(super) async fn api_key_time(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     wall: i64,
+    floor: &std::sync::atomic::AtomicI64,
 ) -> Result<i64> {
+    // Include reads that raised the in-memory floor since the last write: this write persists it.
+    let wall = wall.max(floor.load(std::sync::atomic::Ordering::Relaxed));
     let recorded: i64 =
         sqlx::query_scalar("SELECT api_key_time_high_water FROM server_settings WHERE id=1")
             .fetch_one(&mut **tx)

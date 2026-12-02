@@ -271,6 +271,13 @@ pub struct Auth {
     key_reviews: Arc<Mutex<reviews::Reviews>>,
     /// Pace key audit pruning on session-only traffic without an idle worker.
     key_audit_pruned_at: Arc<std::sync::atomic::AtomicI64>,
+    /// Latest wall time this process saw for browser sessions. Only a time given to a session
+    /// check raises it, so a future API-key clock cannot expire a live session. It is not
+    /// persisted: a restart clears a wrong-future reading (see `Auth::session_time`).
+    session_clock_floor: Arc<std::sync::atomic::AtomicI64>,
+    /// Latest API-key deadline clock this process saw, including reads. Reads do not write it:
+    /// the next key write persists it to `api_key_time_high_water`.
+    key_clock_floor: Arc<std::sync::atomic::AtomicI64>,
     /// The CA router owns the authority. Auth clones must not keep that router alive.
     #[cfg(feature = "remote")]
     pub(crate) ca_administration:
@@ -379,6 +386,8 @@ impl Auth {
             revocations: Arc::default(),
             key_reviews: Arc::default(),
             key_audit_pruned_at: Arc::default(),
+            session_clock_floor: Arc::default(),
+            key_clock_floor: Arc::default(),
             #[cfg(feature = "remote")]
             ca_administration: Arc::default(),
             setup_consumed: Arc::new(setup_consumed),
