@@ -229,6 +229,8 @@ const BACKGROUND_IDS: &[&str] = &[
     "solid-cyan",
     "solid-blue",
     "solid-magenta",
+    "mesh",
+    "silk",
     "aurora",
     "dusk",
     "lagoon",
