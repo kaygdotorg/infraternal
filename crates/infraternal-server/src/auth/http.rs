@@ -1,6 +1,4 @@
 //! Same-origin HTTP adapter. Cookies are capabilities; mutation requests require the pinned Origin.
-#[cfg(feature = "remote")]
-use super::people_command::PeopleCommands;
 #[cfg(feature = "secrets")]
 use super::secrets_unlock::{self, SecretsUnlock};
 use super::{Auth, Error, Wrap, device_approval::ApprovalTarget};
@@ -44,7 +42,6 @@ pub(crate) fn router_with_invitation_issuer(
         auth,
         invitation_issuer,
         people_removal: None,
-        people_commands: PeopleCommands::default(),
         #[cfg(feature = "secrets")]
         unlock: SecretsUnlock::default(),
     })
@@ -65,7 +62,6 @@ pub(crate) fn runtime_router(
         people_removal: Some(super::people_removal::PeopleRemoval::new(
             store, agent, hosts,
         )),
-        people_commands: PeopleCommands::default(),
         #[cfg(feature = "secrets")]
         unlock: SecretsUnlock::default(),
     })
@@ -79,8 +75,6 @@ struct HttpState {
     invitation_issuer: Option<crate::remote_http::InvitationIssuer>,
     #[cfg(feature = "remote")]
     people_removal: Option<super::people_removal::PeopleRemoval>,
-    #[cfg(feature = "remote")]
-    people_commands: PeopleCommands,
     /// Open QR unlock requests (#609).
     #[cfg(feature = "secrets")]
     unlock: SecretsUnlock,
@@ -95,8 +89,6 @@ impl HttpState {
             invitation_issuer: None,
             #[cfg(feature = "remote")]
             people_removal: None,
-            #[cfg(feature = "remote")]
-            people_commands: PeopleCommands::default(),
             #[cfg(feature = "secrets")]
             unlock: SecretsUnlock::default(),
         }
@@ -199,6 +191,16 @@ struct UnlockApproval {
 #[serde(deny_unknown_fields)]
 struct Token {
     token: String,
+}
+
+/// Passkey proof for the shared ceremony started for one action request.
+#[cfg(feature = "remote")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FinishActionApproval {
+    token: String,
+    ceremony: String,
+    proof: Value,
 }
 
 /// Reserve one place. Missing role means Member.
@@ -638,8 +640,7 @@ async fn execute(
                 .as_ref()
                 .ok_or(Error::RemoteUnavailable)?;
             let key = people_command_bearer(headers)?;
-            state
-                .people_commands
+            auth.action_approvals
                 .start(auth, key, body(value)?, now)
                 .await?
         }
@@ -647,18 +648,43 @@ async fn execute(
         "people-command-result" => {
             let key = people_command_bearer(headers)?;
             let b: Token = body(value)?;
-            state
-                .people_commands
+            auth.action_approvals
                 .result(auth, key, &b.token, now)
                 .await?
         }
         #[cfg(feature = "remote")]
         "people-command-review" => {
             let b: Token = body(value)?;
-            state
-                .people_commands
+            auth.action_approvals
                 .review(auth, cookie(headers)?, &b.token, now)
                 .await?
+        }
+        #[cfg(feature = "remote")]
+        "action-approve-start" => {
+            let b: Token = body(value)?;
+            auth.action_approvals
+                .approval_start(auth, cookie(headers)?, &b.token, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "action-approve-finish" => {
+            let b: FinishActionApproval = body(value)?;
+            let removal = state
+                .people_removal
+                .as_ref()
+                .ok_or(Error::RemoteUnavailable)?;
+            auth.action_approvals
+                .approval_finish(
+                    auth,
+                    removal,
+                    cookie(headers)?,
+                    &b.token,
+                    &b.ceremony,
+                    b.proof,
+                    now,
+                )
+                .await?;
+            json!({"ok":true})
         }
         #[cfg(feature = "remote")]
         "people-command-approve" => {
@@ -667,8 +693,7 @@ async fn execute(
                 .people_removal
                 .as_ref()
                 .ok_or(Error::RemoteUnavailable)?;
-            state
-                .people_commands
+            auth.action_approvals
                 .approve(auth, removal, cookie(headers)?, &b.token, now)
                 .await?;
             json!({"ok":true})

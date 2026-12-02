@@ -191,6 +191,7 @@ impl Auth {
             now,
         )
         .await?;
+        finish_command_receipt(&mut tx, command, &id, now).await?;
         #[cfg(feature = "remote")]
         if let Some(retirement) = retirement {
             return super::committed::run(Box::pin(async move {
@@ -279,6 +280,7 @@ impl Auth {
             now,
         )
         .await?;
+        finish_command_receipt(&mut tx, command, &id, now).await?;
         let invite = self.people_invite_link(id, expires, &secret)?;
         tx.commit().await?;
         Ok(invite)
@@ -362,6 +364,7 @@ impl Auth {
             now,
         )
         .await?;
+        finish_command_receipt(&mut tx, command, &id, now).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -440,10 +443,53 @@ async fn places_used(tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<i64> 
 /// The identity and deadline authenticated by a browser tap for a CLI request.
 #[derive(Clone)]
 pub(super) struct CommandGrant {
+    /// Digest of the request identifier for the receipt lookup.
     pub(super) request: String,
+    /// Digest of the request and its canonical action for the passkey tap.
+    pub(super) binding: String,
+    /// Account holding the scope that requested the change.
     pub(super) person: String,
+    /// Digest of the exact requesting key.
     pub(super) key: String,
+    /// The command name in the action catalogue.
+    pub(super) action: &'static str,
+    /// The proof held by the shared approval ceremony's one claimed request.
+    pub(super) verified: Option<std::sync::Arc<super::VerifiedPasskey>>,
+    /// Last instant at which the request can authorize a write.
     pub(super) expires: i64,
+}
+
+/// How long an authenticated caller can recover a safe receipt after the request ends.
+pub(super) const APPROVAL_RETRY_SECONDS: i64 = 600;
+
+/// Save the safe receipt in the transaction that changes the account or invite.
+/// The audit stores only the request digest and caller's key digest.
+pub(super) async fn finish_command_receipt(
+    tx: &mut Transaction<'_, Sqlite>,
+    command: Option<&CommandGrant>,
+    target: &str,
+    now: i64,
+) -> Result<()> {
+    let Some(command) = command else {
+        return Ok(());
+    };
+    let detail = serde_json::json!({
+        "key": command.key,
+        "action": command.action,
+        "target": target,
+        "expires": command.expires.saturating_add(APPROVAL_RETRY_SECONDS),
+    });
+    sqlx::query(
+        "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
+         VALUES (?,'approval.run',?,0,MAX(?,unixepoch()),?)",
+    )
+    .bind(&command.person)
+    .bind(&command.request)
+    .bind(now)
+    .bind(detail.to_string())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Check the operative role in the transaction that spends the action's proof.
@@ -479,8 +525,25 @@ pub(super) async fn spend_admin_tap(
         {
             return Err(Error::Denied);
         }
+        if let Some(verified) = &command.verified {
+            super::require_live_session_tx(tx, session, &user, now).await?;
+            let holds_credential: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM passkeys WHERE id=? AND user_id=?)
+                 AND ?>MAX(?,unixepoch())",
+            )
+            .bind(verified.credential())
+            .bind(&user)
+            .bind(verified.expires())
+            .bind(now)
+            .fetch_one(&mut **tx)
+            .await?;
+            if verified.user() != user || !holds_credential {
+                return Err(Error::Denied);
+            }
+            return Ok(user);
+        }
         bound = TapAction::PeopleCommand {
-            request: command.request.clone(),
+            request: command.binding.clone(),
         };
         &bound
     } else {

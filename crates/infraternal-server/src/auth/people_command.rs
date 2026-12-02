@@ -91,7 +91,8 @@ impl Request {
 }
 
 /// Concrete parameters fixed for the lifetime of a request.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
 enum Command {
     Invite {
         username: String,
@@ -113,6 +114,16 @@ enum Command {
 }
 
 impl Command {
+    /// Identify the exact registered request behind the approval.
+    fn action(&self) -> &'static str {
+        match self {
+            Self::Invite { .. } => "people.invite.request",
+            Self::Role { .. } => "people.role.request",
+            Self::Cancel { .. } => "people.cancel.request",
+            Self::Remove { .. } => "people.remove.request",
+        }
+    }
+
     /// Return the trusted preview for the browser that will tap.
     fn review(&self) -> Value {
         match self {
@@ -160,10 +171,13 @@ impl Command {
     }
 }
 
-/// A result exists only in process memory. It is returned once to the exact key that asked.
+/// Request state while this process holds the immutable command.
 enum State {
+    /// No approver has claimed the request.
     Pending,
+    /// The one write is in progress.
     Running,
+    /// A specialized invite link or refusal reply can be delivered once.
     Finished(Zeroizing<String>),
 }
 
@@ -194,6 +208,11 @@ impl PeopleCommands {
         let command = request.resolve(auth, now).await?;
         let secret = random();
         let request = hash(&secret);
+        // Derive the ceremony binding from the typed, immutable command and a
+        // unique request. Neither a changed argument nor another identical
+        // request can spend this tap.
+        let canonical = serde_json::to_string(&command)?;
+        let binding = hash(&format!("infraternal/approval/v1|{request}|{canonical}"));
         let expires = now + CEREMONY;
         let mut pending = self.0.lock().await;
         pending.retain(|_, entry| entry.grant.expires > now);
@@ -206,13 +225,17 @@ impl PeopleCommands {
         {
             return Err(Error::Throttled);
         }
+        let code = &secret[..8];
         pending.insert(
             request.clone(),
             Entry {
                 grant: CommandGrant {
                     request,
+                    binding,
                     person,
                     key,
+                    action: command.action(),
+                    verified: None,
                     expires,
                 },
                 command,
@@ -220,9 +243,13 @@ impl PeopleCommands {
                 state: State::Pending,
             },
         );
-        Ok(
-            json!({"request":secret,"approval_url":format!("{}/#people-request={secret}",auth.origin()),"expires":expires}),
-        )
+        Ok(json!({
+            "code": "approval_needed",
+            "request": secret,
+            "approval_url": format!("{}/#people-request={secret}", auth.origin()),
+            "user_code": code,
+            "expires": expires,
+        }))
     }
 
     /// Show the exact request only to its original key's account.
@@ -245,18 +272,79 @@ impl PeopleCommands {
                     && matches!(entry.state, State::Pending)
             })
             .ok_or(Error::Denied)?;
-        Ok(
-            json!({"request":key,"user_id":session.user_id,"device":entry.device,"action":entry.command.review()}),
-        )
+        Ok(json!({
+            "request": entry.grant.binding,
+            "user_id": session.user_id,
+            "requester": session.username,
+            "device": entry.device,
+            "action": entry.command.review(),
+            "user_code": request.get(..8).ok_or(Error::Denied)?,
+            "expires": entry.grant.expires,
+        }))
     }
 
-    /// Claim one request once. The bound passkey and key are rechecked by the writer.
+    /// Start the device approval ceremony for a People command's typed binding.
+    pub(super) async fn approval_start(
+        &self,
+        auth: &Auth,
+        token: &str,
+        request: &str,
+        now: i64,
+    ) -> Result<Value> {
+        let review = self.review(auth, token, request, now).await?;
+        let person = review["user_id"].as_str().ok_or(Error::Denied)?;
+        let binding = review["request"].as_str().ok_or(Error::Denied)?;
+        auth.start_bound_approval(
+            token,
+            person,
+            "people.action".to_owned(),
+            binding.to_owned(),
+            "link",
+            now,
+        )
+        .await
+    }
+
+    /// Spend the shared ceremony and pass its proof into the existing People writer.
+    pub(super) async fn approval_finish(
+        &self,
+        auth: &Auth,
+        removal: &PeopleRemoval,
+        token: &str,
+        request: &str,
+        ceremony: &str,
+        proof: Value,
+        now: i64,
+    ) -> Result<()> {
+        let review = self.review(auth, token, request, now).await?;
+        let binding = review["request"].as_str().ok_or(Error::Denied)?;
+        let (_, verified) = auth
+            .finish_bound_approval(token, binding, Some("people.action"), ceremony, proof, now)
+            .await?;
+        self.apply(auth, removal, token, request, Some(verified), now)
+            .await
+    }
+
+    /// The existing browser page uses the same writer with an action-bound session tap.
     pub(super) async fn approve(
         &self,
         auth: &Auth,
         removal: &PeopleRemoval,
         token: &str,
         request: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.apply(auth, removal, token, request, None, now).await
+    }
+
+    /// Claim one immutable request. Both proof paths recheck authority in the writer.
+    async fn apply(
+        &self,
+        auth: &Auth,
+        removal: &PeopleRemoval,
+        token: &str,
+        request: &str,
+        verified: Option<super::VerifiedPasskey>,
         now: i64,
     ) -> Result<()> {
         let session = auth.session(token, now).await?;
@@ -273,7 +361,9 @@ impl PeopleCommands {
                 })
                 .ok_or(Error::Denied)?;
             entry.state = State::Running;
-            (entry.command.clone(), entry.grant.clone())
+            let mut grant = entry.grant.clone();
+            grant.verified = verified.map(Arc::new);
+            (entry.command.clone(), grant)
         };
         let service = self.clone();
         let auth = auth.clone();
@@ -296,7 +386,10 @@ impl PeopleCommands {
                     json!({"state":"refused","message":"The server refused the People change."})
                 }
             };
-            if let Some(entry) = service.0.lock().await.get_mut(&request) {
+            let mut pending = service.0.lock().await;
+            if result.is_ok() && grant.action != "people.invite.request" {
+                pending.remove(&request);
+            } else if let Some(entry) = pending.get_mut(&request) {
                 entry.state = State::Finished(Zeroizing::new(serde_json::to_string(&receipt)?));
             }
             result.map(drop)
@@ -305,7 +398,9 @@ impl PeopleCommands {
         .map_err(|_| Error::Denied)?
     }
 
-    /// Return the pending state, or consume the receipt with the same live scoped key.
+    /// Return a pending state or the former result, using the same live scoped key.
+    /// A successful mutation's safe receipt also survives a lost reply or restart.
+    /// Only the specialized invite link is consumed on its first read.
     pub(super) async fn result(
         &self,
         auth: &Auth,
@@ -318,20 +413,53 @@ impl PeopleCommands {
         let request = hash(request);
         let mut pending = self.0.lock().await;
         pending.retain(|_, entry| entry.grant.expires > now);
-        let entry = pending
-            .get(&request)
-            .filter(|entry| entry.grant.key == key && entry.grant.person == person)
-            .ok_or(Error::Denied)?;
-        if !matches!(entry.state, State::Finished(_)) {
-            return Ok(json!({"state":"pending"}));
-        }
-        let Some(Entry {
-            state: State::Finished(receipt),
-            ..
-        }) = pending.remove(&request)
-        else {
-            return Err(Error::Denied);
+        let Some(entry) = pending.get(&request) else {
+            drop(pending);
+            return Self::safe_receipt(auth, &person, &key, &request, now).await;
         };
-        Ok(serde_json::from_str(&receipt)?)
+        if entry.grant.key != key || entry.grant.person != person {
+            return Err(Error::Denied);
+        }
+        match &entry.state {
+            State::Pending | State::Running => Ok(json!({"state":"pending"})),
+            State::Finished(_) => {
+                let Some(Entry {
+                    state: State::Finished(receipt),
+                    ..
+                }) = pending.remove(&request)
+                else {
+                    return Err(Error::Denied);
+                };
+                Ok(serde_json::from_str(&receipt)?)
+            }
+        }
+    }
+
+    /// Recover a completed request from its committed audit row after a lost reply or restart.
+    async fn safe_receipt(
+        auth: &Auth,
+        person: &str,
+        key: &str,
+        request: &str,
+        now: i64,
+    ) -> Result<Value> {
+        let row: Option<(i64, String, String)> = sqlx::query_as(
+            "SELECT id,json_extract(detail_json,'$.action'),json_extract(detail_json,'$.target')
+             FROM mesh_audit WHERE user_id=? AND action='approval.run' AND resource=?
+             AND json_extract(detail_json,'$.key')=?
+             AND json_extract(detail_json,'$.expires')>MAX(?,unixepoch())
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(person)
+        .bind(request)
+        .bind(key)
+        .bind(now)
+        .fetch_optional(&auth.pool)
+        .await?;
+        let (audit_id, action, target) = row.ok_or(Error::Denied)?;
+        Ok(json!({
+            "id": request, "state": "done", "action": action, "target": target,
+            "outcome": "success", "audit_id": audit_id,
+        }))
     }
 }

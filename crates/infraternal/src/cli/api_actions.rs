@@ -337,7 +337,18 @@ async fn approve_people_command(
     let request = Zeroizing::new(request.to_owned());
     let mut link = server.clone();
     link.set_fragment(Some(&format!("people-request={}", request.as_str())));
-    eprintln!("Open this link and confirm with your passkey:\n{link}");
+    let code = start["user_code"]
+        .as_str()
+        .filter(|code| request.get(..8) == Some(*code))
+        .ok_or_else(invalid)?;
+    eprintln!(
+        "Approval needed. Open this link and confirm with your passkey:\n{link}\nCode {code}"
+    );
+    if std::io::IsTerminal::is_terminal(&std::io::stderr())
+        && let Some(qr) = sign_in::terminal_qr(link.as_str())
+    {
+        eprintln!("{qr}");
+    }
     let end = tokio::time::Instant::now() + Duration::from_secs(300);
     loop {
         let reply = post_json(
@@ -349,7 +360,18 @@ async fn approve_people_command(
         .await?;
         match reply["state"].as_str() {
             Some("pending") => {}
-            Some("done") => return people_receipt(server, &input, reply["value"].clone()),
+            Some("done") => {
+                if let Some(value) = reply.get("value") {
+                    return people_receipt(server, &input, value.clone());
+                }
+                if input["kind"] == "invite" {
+                    return Err(ActionFailure::new(
+                        Exit::Failed,
+                        "The invite was created. Read People to recover or replace its link.",
+                    ));
+                }
+                return Ok(reply);
+            }
             Some("refused") => {
                 let message = reply["message"].as_str().map_or_else(
                     || "The server refused the People change.".to_owned(),

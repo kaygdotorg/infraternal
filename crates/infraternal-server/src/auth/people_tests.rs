@@ -486,16 +486,63 @@ async fn people_cli_requires_a_request_bound_browser_tap() {
         .unwrap();
     let receipt = commands.result(&f.auth, &key, secret, NOW).await.unwrap();
     assert_eq!(receipt["state"], "done");
+    let safe = PeopleCommands::default()
+        .result(&f.auth, &key, secret, NOW)
+        .await
+        .expect("a new process can recover the completed request");
+    assert_eq!(safe["state"], "done");
+    assert_eq!(safe["action"], "people.invite.request");
+    assert!(safe["audit_id"].as_i64().is_some());
+    assert!(
+        safe.get("value").is_none(),
+        "no invite secret in the audit receipt"
+    );
     assert!(
         f.auth
             .people_invite_preview(invite_secret(&receipt["value"]), NOW)
             .await
             .is_ok()
     );
-    assert!(matches!(
-        commands.result(&f.auth, &key, secret, NOW).await,
-        Err(Error::Denied)
-    ));
+    assert_eq!(
+        commands.result(&f.auth, &key, secret, NOW).await.unwrap(),
+        safe,
+        "reading the safe receipt again must not mint another invite"
+    );
+
+    let second = commands
+        .start(
+            &f.auth,
+            &key,
+            Request::Invite {
+                username: "ravi".to_owned(),
+                role: Role::Member,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let request = str_field(&second, "request");
+    let ceremony = commands
+        .approval_start(&f.auth, &f.session, request, NOW)
+        .await
+        .unwrap();
+    let proof = f.software.login(&ceremony, ORIGIN, true);
+    commands
+        .approval_finish(
+            &f.auth,
+            &service,
+            &f.session,
+            request,
+            str_field(&ceremony, "ceremony"),
+            proof,
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        commands.result(&f.auth, &key, request, NOW).await.unwrap()["state"],
+        "done"
+    );
 }
 
 /// The browser and CLI write audit records for the same People operations.
@@ -1453,10 +1500,16 @@ async fn people_cli_browser_approval_reports_taken_name() {
         .create_people_invite(&f.session, "asha", Role::Member, NOW)
         .await
         .unwrap();
+    let review = send("/auth/people-command-review", json!({"token":token}))
+        .await
+        .unwrap();
+    assert_eq!(review.status(), 200);
+    let review: Value =
+        serde_json::from_slice(&review.into_body().collect().await.unwrap().to_bytes()).unwrap();
     bind_tap(
         &f.auth,
         &f.session,
-        json!({"kind":"people.command","request":hash(token)}),
+        json!({"kind":"people.command","request":review["request"]}),
         NOW,
     )
     .await;
