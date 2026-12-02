@@ -3,7 +3,7 @@ use infraternal_plugin_api::Operation;
 use infraternal_plugin_release::{
     ReleasePlugin,
     latest::{DownloadError, ReleaseEngine, VerifiedLookup},
-    service::ReleaseService,
+    service::{ReleaseLookup, ReleaseService},
 };
 use std::{
     path::{Path, PathBuf},
@@ -168,6 +168,26 @@ pub(crate) fn start_updates(
 /// Whether this binary is a pipeline release build (`INFRATERNAL_RELEASE_BUILD=1`).
 pub(crate) fn release_build() -> bool {
     env!("INFRATERNAL_RELEASE_BUILD") == "1"
+}
+
+/// Check the local operator's selected channel with the server's release verifier.
+///
+/// # Errors
+/// Returns the public reason when the release cannot be downloaded or verified.
+pub async fn local_release_latest(
+    state: &Path,
+    channel: &str,
+) -> Result<serde_json::Value, &'static str> {
+    VerifiedLookup::new(
+        state.to_owned(),
+        origin(),
+        Arc::new(Engine {
+            #[cfg(test)]
+            trust: None,
+        }),
+    )
+    .latest(channel)
+    .await
 }
 
 /// Bind declared release actions to an existing private state directory; never initialize a server.
