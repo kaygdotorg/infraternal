@@ -4,36 +4,46 @@ set -euo pipefail
 args=("$@")
 index=0
 # Static builds put their cross-target rustflags before the Cargo subcommand.
-while [[ ${args[index]:-} == --config ]]; do
-    index=$((index + 2))
+while :; do
+    case "${args[index]:-}" in
+        --config) index=$((index + 2)) ;;
+        --config=*) index=$((index + 1)) ;;
+        *) break ;;
+    esac
 done
 subcommand="${args[index]:-}"
+runtime_target=""
 case "$subcommand" in
     build|check|clippy|test|run|rustc)
         target="${CARGO_TARGET_DIR:-$VERIFY_TARGET_DIR}"
         options=()
+        explicit=0
+        runs_binary=0
+        case "$subcommand" in test|run) runs_binary=1 ;; esac
         # An explicit target from a nested caller takes precedence over the gate default.
         for ((i=index+1; i<${#args[@]}; i++)); do
             case "${args[i]}" in
                 --) break ;;
-                --target-dir) target="${args[i+1]}"; break ;;
-                --target-dir=*) target="${args[i]#*=}"; break ;;
-                *) continue ;;
+                --target-dir) i=$((i+1)); target="${args[i]}"; explicit=1 ;;
+                --target-dir=*) target="${args[i]#*=}"; explicit=1 ;;
+                --no-run) runs_binary=0 ;;
             esac
         done
-        if [[ ${args[i]:-} != --target-dir && ${args[i]:-} != --target-dir=* ]]; then
+        if ((explicit == 0)); then
             options+=(--target-dir "$target")
         fi
         [[ "$target" == /* ]] || target="$PWD/$target"
-        if [[ "$subcommand" == test || "$subcommand" == run ]]; then
-            # Existing native fixtures read CARGO_TARGET_DIR at runtime. The
-            # runner supplies it only to the executed binary, after compilation.
-            runner="$(python3 -c 'import json,sys; print(json.dumps(["env", "CARGO_TARGET_DIR=" + sys.argv[1]], ensure_ascii=False))' "$target")"
-            options+=(--config "target.$VERIFY_CARGO_HOST.runner=$runner")
+        if ((runs_binary)); then
+            # Preserve Cargo's configured runner and its environment. The workspace
+            # gate compiles with --no-run first, without this legacy fixture variable.
+            runtime_target="$target"
         fi
         export INFRATERNAL_BUILD_TARGET_DIR="$target"
         args=("${args[@]:0:index+1}" "${options[@]}" "${args[@]:index+1}")
         ;;
 esac
 unset CARGO_TARGET_DIR
+if [[ -n "$runtime_target" ]]; then
+    export CARGO_TARGET_DIR="$runtime_target"
+fi
 exec "$VERIFY_CARGO_BIN" "${args[@]}"

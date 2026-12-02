@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import os
+import shutil
 import subprocess
 import tempfile
 
@@ -10,35 +11,110 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def verify_resolves_cargo():
+    """Reject a failed Cargo command despite a stale adapter override in the parent."""
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        scripts = root / "scripts"
+        adapter = scripts / "verify.d/bin"
+        adapter.mkdir(parents=True)
+        shutil.copy2(ROOT / "scripts/verify", scripts)
+        shutil.copy2(ROOT / "scripts/verify.d/bin/cargo", adapter)
+        toolchain = root / "toolchain"
+        toolchain.mkdir()
+        fake = toolchain / "cargo"
+        fake.write_text("#!/bin/sh\nexit 37\n")
+        fake.chmod(0o700)
+        setup = scripts / "auth-toolchain"
+        setup.write_text("#!/bin/sh\nexit 0\n")
+        setup.chmod(0o700)
+        for file in ("rust.sh", "ts.sh"):
+            (adapter.parent / file).touch()
+        (adapter.parent / "quick.sh").write_text("verify_quick() { cargo fmt --check; }\n")
+        result = subprocess.run(
+            [str(scripts / "verify"), "quick"], cwd=root, capture_output=True, text=True,
+            env=dict(os.environ, PATH=f"{adapter}:{toolchain}:{os.environ['PATH']}", VERIFY_CARGO_BIN="/bin/true",
+                     CARGO_TARGET_DIR=str(root / "target")),
+        )
+        assert result.returncode == 37, (result.returncode, result.stdout, result.stderr)
+    print("verify resolves Cargo on PATH despite an inherited adapter override PASS")
+
+
 def cargo_target_dispatch():
-    """Cargo receives the CLI path. Only the native runner receives the legacy variable."""
+    """Use the explicit path, caller path and gate default in order of precedence."""
     cargo = ROOT / "scripts/verify.d/bin/cargo"
     with tempfile.TemporaryDirectory() as scratch:
-        target = str(Path(scratch) / "path with spaces")
-        env = dict(os.environ, VERIFY_CARGO_BIN="/bin/bash", VERIFY_TARGET_DIR=target,
-                   VERIFY_CARGO_HOST="x86_64-unknown-linux-gnu", CARGO_TARGET_DIR=target)
-        result = subprocess.run(
-            [str(cargo), "test", "--locked", "--", "--exact"],
-            env={**env, "VERIFY_CARGO_BIN": "/bin/echo"}, capture_output=True, text=True, check=True,
+        root = Path(scratch)
+        default, caller, explicit = (str(root / name) for name in ("default", "caller", "explicit path"))
+        recorder = root / "recorder"
+        recorder.write_text(
+            '#!/bin/sh\n[ "${CARGO_TARGET_DIR+x}" != x ] || exit 1\n'
+            'printf "%s\n" "$INFRATERNAL_BUILD_TARGET_DIR" "$@"\n'
         )
-        assert f"test --target-dir {target} " in result.stdout, result.stdout
-        assert f'"CARGO_TARGET_DIR={target}"' in result.stdout, result.stdout
-        assert result.stdout.rstrip().endswith("--locked -- --exact"), result.stdout
-        # A replacement executable records the environment passed to real Cargo.
-        recorder = Path(scratch) / "recorder"
-        recorder.write_text('#!/bin/sh\n[ "${CARGO_TARGET_DIR+x}" != x ] && printf "%s\\n" "$INFRATERNAL_BUILD_TARGET_DIR"\n')
         recorder.chmod(0o700)
+        env = dict(os.environ, VERIFY_CARGO_BIN=str(recorder), VERIFY_TARGET_DIR=default)
+        env.pop("CARGO_TARGET_DIR", None)
+        config = ["--config", "build.jobs=1", "build"]
+        for target, args, overrides in (
+            (default, [], {}),
+            (caller, [], {"CARGO_TARGET_DIR": caller}),
+            (explicit, ["--target-dir", explicit], {"CARGO_TARGET_DIR": caller}),
+        ):
+            result = subprocess.run(
+                [str(cargo), *config, *args], env={**env, **overrides}, capture_output=True,
+                text=True, check=True,
+            )
+            assert result.stdout.splitlines() == [target, *config, "--target-dir", target], result.stdout
+        no_run = ["test", "--target-dir", explicit, "--no-run"]
         result = subprocess.run(
-            [str(cargo), "--config", "build.jobs=1", "build", "--target-dir", target],
-            env={**env, "VERIFY_CARGO_BIN": str(recorder)}, capture_output=True, text=True, check=True,
+            [str(cargo), *no_run], env={**env, "CARGO_TARGET_DIR": caller},
+            capture_output=True, text=True, check=True,
         )
-        assert result.stdout.strip() == target, result.stdout
-    print("Cargo target path and compiler environment PASS")
+        assert result.stdout.splitlines() == [explicit, *no_run], result.stdout
+    print("Cargo target precedence and compiler environment PASS")
+
+
+def cargo_preserves_runner():
+    """Run a native test through Cargo's configured cfg runner with its artifact path."""
+    cargo = ROOT / "scripts/verify.d/bin/cargo"
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        (root / "src").mkdir()
+        (root / ".cargo").mkdir()
+        (root / ".cargo/config.toml").write_text("[target.'cfg(unix)']\nrunner = [\"./runner\"]\n")
+        (root / "Cargo.toml").write_text('[package]\nname = "verify-runner-fixture"\nversion = "0.0.0"\n')
+        (root / "src/lib.rs").write_text(
+            '#[test] fn runner_and_target() {\n'
+            '    assert_eq!(std::env::var("VERIFY_RUNNER_WITNESS").as_deref(), Ok("ran"));\n'
+            '    assert_eq!(std::env::var("CARGO_TARGET_DIR"), std::env::var("EXPECTED_TARGET"));\n'
+            '}\n'
+        )
+        runner = root / "runner"
+        runner.write_text('#!/bin/sh\nexport VERIFY_RUNNER_WITNESS=ran\nexec "$@"\n')
+        runner.chmod(0o700)
+        target = str(root / "actual target")
+        toolchain = os.environ.get("VERIFY_CARGO_BIN") or shutil.which("cargo")
+        host = subprocess.check_output(["rustc", "-vV"], text=True).split("host: ", 1)[1].splitlines()[0]
+        env = dict(os.environ, VERIFY_CARGO_BIN=toolchain, VERIFY_CARGO_HOST=host,
+                   VERIFY_TARGET_DIR=str(root / "default"), CARGO_TARGET_DIR=str(root / "caller"),
+                   EXPECTED_TARGET=target, CARGO_HOME=str(root / "cargo-home"))
+        env.pop("RUSTC_WRAPPER", None)
+        env.pop("RUSTC_WORKSPACE_WRAPPER", None)
+        env.pop("VERIFY_RUNNER_WITNESS", None)
+        env.pop(f"CARGO_TARGET_{host.upper().replace('-', '_')}_RUNNER", None)
+        result = subprocess.run(
+            [str(cargo), "test", "--offline", "--target-dir", target], cwd=root, env=env,
+            capture_output=True, text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+    print("Cargo uses its configured native runner and the explicit target path PASS")
 
 
 def main():
     """Exercise dispatch without compiling or executing foreign artifacts."""
+    verify_resolves_cargo()
     cargo_target_dispatch()
+    cargo_preserves_runner()
     for host in ("x86_64", "aarch64"):
         for mode in ("final", "iterate"):
             result = subprocess.run(
@@ -62,34 +138,43 @@ def main():
 
     # Exercise runtime selection without executing a foreign image. The real
     # key-memory dispatcher must call prlimit only for the host's shipping target.
+    static_probes()
+
+
+def static_probes():
+    """Require both linkage checks and propagate a failure from either binary."""
     for host, native in (("x86_64", "x86_64"), ("aarch64", "aarch64")):
-        result = subprocess.run(
-            ["bash", "-c",
-             'source "$1"; CARGO_TARGET_DIR=target; test_host=$2; uname() { echo "$test_host"; }; '
-             'scripts/auth-toolchain() { :; }; scripts/static-cargo() { printf "BUILD %s\\n" "$*"; }; '
-             'python3() { printf "PY %s\\n" "$*"; }; bun() { :; }; '
-             'rust_check_static_binary() { :; }; '
-             'prlimit() { printf "EXEC %s\\n" "$*"; }; '
-             'rust_check_cli_stub() { printf "CLI %s\\n" "$1"; }; '
-             'rust_check_cli_group() { printf "CLI %s\\n" "$1"; }; '
-             'rust_static_build_check',
-             "verify-native-runtime", str(ROOT / "scripts/verify.d/rust.sh"), host],
-            cwd=ROOT, capture_output=True, text=True, check=True,
-        )
-        binary = f"target/{native}-unknown-linux-musl/release/infraternal"
-        builds = [line for line in result.stdout.splitlines() if line.startswith("BUILD ")]
-        assert builds == [
-            "BUILD build --locked --release --package infraternal "
-            "--target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl"
-        ], result.stdout
-        assert result.stdout.count(f"CLI {binary}\n") == 2, result.stdout
-        assert result.stdout.count("EXEC ") == 1, result.stdout
-        assert f"-- {binary} __key-memory-check" in result.stdout, result.stdout
-        assert "SKIP key memory:" in result.stdout, result.stdout
-        runs_x86_vector = "PY scripts/test-openssl-avx512-gcm.py\n" in result.stdout
-        assert runs_x86_vector == (host == "x86_64"), result.stdout
-        if host == "aarch64":
-            assert "SKIP x86 AES-GCM runtime vector:" in result.stdout, result.stdout
+        for fail in ("", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"):
+            result = subprocess.run(
+                ["bash", "-c",
+                 'source "$1"; CARGO_TARGET_DIR=target; test_host=$2; fail=$3; uname() { echo "$test_host"; }; '
+                 'scripts/auth-toolchain() { :; }; scripts/static-cargo() { printf "BUILD %s\\n" "$*"; }; '
+                 'python3() { printf "PY %s\\n" "$*"; }; bun() { :; }; '
+                 'rust_check_static_binary() { printf "LINK %s\\n" "$1"; [[ "$1" != "$fail" ]]; }; '
+                 'prlimit() { printf "EXEC %s\\n" "$*"; }; '
+                 'rust_check_cli_stub() { printf "CLI %s\\n" "$1"; }; '
+                 'rust_check_cli_group() { printf "CLI %s\\n" "$1"; }; '
+                 'rust_static_build_check',
+                 "verify-native-runtime", str(ROOT / "scripts/verify.d/rust.sh"), host, fail],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            assert result.returncode == bool(fail), (result.returncode, result.stdout, result.stderr)
+            links = [line for line in result.stdout.splitlines() if line.startswith("LINK ")]
+            assert links == ["LINK x86_64-unknown-linux-musl", "LINK aarch64-unknown-linux-musl"], result.stdout
+            binary = f"target/{native}-unknown-linux-musl/release/infraternal"
+            builds = [line for line in result.stdout.splitlines() if line.startswith("BUILD ")]
+            assert builds == [
+                "BUILD build --locked --release --package infraternal "
+                "--target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl"
+            ], result.stdout
+            assert result.stdout.count(f"CLI {binary}\n") == 2, result.stdout
+            assert result.stdout.count("EXEC ") == 1, result.stdout
+            assert f"-- {binary} __key-memory-check" in result.stdout, result.stdout
+            assert "SKIP key memory:" in result.stdout, result.stdout
+            runs_x86_vector = "PY scripts/test-openssl-avx512-gcm.py\n" in result.stdout
+            assert runs_x86_vector == (host == "x86_64"), result.stdout
+            if host == "aarch64":
+                assert "SKIP x86 AES-GCM runtime vector:" in result.stdout, result.stdout
         print(f"{host}: native CLI/key-memory execution; foreign runtime skips PASS")
 
     # Size reporting must not turn an unsuccessful build into a successful row.

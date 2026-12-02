@@ -66,11 +66,21 @@ source "${script_dir}/verify.d/ts.sh"
 source "${script_dir}/verify.d/quick.sh"
 
 # Route nested Cargo calls too, including static-cargo and the Python fixture
-# builders. Retain the original tool when a verification script invokes verify.
+# builders. Resolve the toolchain again at each gate entry, even for nested gates.
 if [[ "$prebuilt_latency" == 0 ]]; then
-    export VERIFY_CARGO_BIN="${VERIFY_CARGO_BIN:-$(command -v cargo)}"
-    export VERIFY_CARGO_HOST="${VERIFY_CARGO_HOST:-$(rustc -vV | sed -n 's/^host: //p')}"
-    export PATH="$script_dir/verify.d/bin:$PATH"
+    cargo_adapter="$script_dir/verify.d/bin"
+    cargo_bin=""
+    while IFS= read -r candidate; do
+        [[ "$candidate" -ef "$cargo_adapter/cargo" || "$candidate" == */scripts/verify.d/bin/cargo ]] && continue
+        cargo_bin="$(cd -- "$(dirname -- "$candidate")" && pwd -P)/cargo"
+        break
+    done < <(type -aP cargo)
+    if [[ -z "$cargo_bin" ]]; then
+        printf 'verify requires Cargo on PATH\n' >&2
+        exit 1
+    fi
+    export VERIFY_CARGO_BIN="$cargo_bin"
+    export PATH="$cargo_adapter:$PATH"
 fi
 
 # The latency profile (D375): runs every producer of a D375 row, keeps the whole
