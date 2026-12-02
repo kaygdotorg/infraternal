@@ -76,8 +76,8 @@ is available through the optional browser shortcut. The extension already
 opens the chosen deployment. Resuming through the encrypted extension
 route needs the product terminal caller and profile admission described below.
 
-When the server browser is available, offer an explicit **Open in server
-browser** action for a link. On its first use for a site, ask which
+When the Screen sharing Browser is available, offer an explicit
+**Open in Browser** action for a link. On its first use for a site, ask which
 machine should open that link and remember the choice after the person
 confirms. Leave the local tab open. On later uses for the same site, send
 that link to the chosen machine after the usual access checks. If the
@@ -86,8 +86,11 @@ with the signed-in deployment. The proposed site key is the URL origin,
 including its effective port. This preference selects a destination and
 the server still checks authority on every open.
 
-The link action needs a server browser caller and machine chooser. They
-belong to the server browser integration. The toolbar path can ship
+Screen sharing offers three kinds in Console: Screen, App, and Browser.
+For example, **Add → studio-mac → Browser** opens the Browser on that
+machine. A title includes the machine and the item, such as
+**studio-mac → Figma** for an App. The link action needs the Browser
+integration and its machine chooser. The toolbar path can ship
 independently once the account and terminal calls work.
 [Browser grill, round 2](https://git.kayg.org/kayg/infraternal/src/branch/j1621-browser-grill/docs/design/browser-grill-2.md)
 
@@ -104,7 +107,7 @@ The product calls `src/tab.ts` from the account and terminal actions. A linked p
 
 The extension opens a peer on an approved terminal action. Closing or hiding the tab, removing host permission, pausing or signing out cancels admission and closes active sockets. MV3 background eviction also closes the path. The next approved action can wake a fresh context. The extension uses no idle timer. J1556's shared engine currently runs a 10-second WireGuard timer while a socket is open. If a stop happens during the shared relay handshake, the adapter closes a late socket when that handshake settles. An abort hook in the shared handshake is needed to cancel that interval immediately.
 
-D427 turns extension clipboard on for the focused live viewer when the person copies or pastes. The product must pass a user copy or paste intent from that viewer. Recheck viewer focus before applying an asynchronous result and drop it if the viewer closed or lost focus. Reuse the browser's trusted paste event and gesture-backed copy path from J1567. The packaged extension still needs the product's viewer intent handoff. See the [J1567 clipboard measurements](https://git.kayg.org/kayg/infraternal/src/branch/j1567-clipboard-probe/research/clipboard-probe/REPORT.md).
+D427 turns extension clipboard on for the focused Screen sharing viewer when the person copies or pastes. The product must pass a user copy or paste intent from that viewer. Recheck viewer focus before applying an asynchronous result and drop it if the viewer closed or lost focus. Reuse the browser's trusted paste event and gesture-backed copy path from J1567. The packaged extension still needs the product's viewer intent handoff. See the [J1567 clipboard measurements](https://git.kayg.org/kayg/infraternal/src/branch/j1567-clipboard-probe/research/clipboard-probe/REPORT.md).
 
 ## Ordinary mesh URLs
 
