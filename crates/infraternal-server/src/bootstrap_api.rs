@@ -520,9 +520,14 @@ async fn start_approved_root(
     mut targets: Vec<Target>,
     claim: crate::auth::RootClaim,
 ) -> Result<Batch, infraternal_plugin_ssh::model::Failure> {
-    let target = targets
-        .pop()
-        .ok_or_else(|| infraternal_plugin_ssh::model::Failure::unsupported("Choose one target."))?;
+    let Some(target) = targets.pop() else {
+        if let Ok(time) = now() {
+            fail_unstarted_root(&api.auth, claim, time).await;
+        }
+        return Err(infraternal_plugin_ssh::model::Failure::unsupported(
+            "Choose one target.",
+        ));
+    };
     let auth = api.auth.clone();
     let request = claim.request.clone();
     let receipt = Box::new(move |succeeded| {
@@ -547,12 +552,22 @@ async fn start_approved_root(
     if result.is_err()
         && let Ok(time) = now()
     {
-        let _ = api
-            .auth
-            .finish_scoped_root_install(&claim.request, false, time)
-            .await;
+        fail_unstarted_root(&api.auth, claim, time).await;
     }
     result
+}
+
+/// Release a durable claim when admission ends before any runner can report back.
+#[cfg(feature = "remote")]
+async fn fail_unstarted_root(auth: &Auth, claim: crate::auth::RootClaim, time: i64) {
+    let crate::auth::RootClaim { request, .. } = claim;
+    if auth
+        .finish_scoped_root_install(&request, false, time)
+        .await
+        .is_err()
+    {
+        tracing::error!("Unstarted root setup receipt could not be recorded");
+    }
 }
 
 /// Keep the shared socket writer available in default builds without key support.
@@ -849,6 +864,9 @@ async fn run(
                             for audit_id in audit_ids {
                                 let _ = api.action_guard.finish_audit(audit_id, "failed", Some("audit_unavailable"), authorized_at).await;
                             }
+                            if let Some(claim) = root_approval.take() {
+                                fail_unstarted_root(&api.auth, claim, now().unwrap_or(authorized_at)).await;
+                            }
                             let event = serde_json::to_string(&serde_json::json!({"error":"action_unavailable"})).ok();
                             send_live(socket, &api, &owner, token, &mut revocation, event, key_identity).await?;
                             break 'connection;
@@ -894,6 +912,9 @@ async fn run(
                                         };
                                         let (state, result) = if outcome.is_ok() { ("complete", None) } else { ("failed", Some("handler_refused")) };
                                         let finished_at = now().unwrap_or(audit_time);
+                                        if outcome.is_err() && let Some(claim) = root_approval.take() {
+                                            fail_unstarted_root(&api.auth, claim, finished_at).await;
+                                        }
                                         for audit_id in audit_ids {
                                             let _ = api.action_guard.finish_audit(audit_id, state, result, finished_at).await;
                                         }
