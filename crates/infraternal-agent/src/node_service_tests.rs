@@ -944,10 +944,10 @@ async fn an_expired_open_permission_never_creates_a_shell() {
         let absent = Uuid::new_v4();
         let permission = open_permission(&fixture, absent, issued, lifetime);
         fixture.service.resumable.admitted(&permission);
-        let signed = node_permission::sign(&permission, &signer.certificate, &signer.key).unwrap();
+        let bytes = node_permission::sign(&permission, &signer.certificate, &signer.key).unwrap();
         assert!(
             fixture
-                .admit(&signed, &fixture.client, absent)
+                .admit(&bytes, &fixture.client, absent)
                 .await
                 .is_err(),
             "{what}: no shell, so the resume is refused"
@@ -960,9 +960,9 @@ async fn an_expired_open_permission_never_creates_a_shell() {
         // With the shell alive, the same kind of permission resumes it, still without an open.
         let permission = open_permission(&fixture, fixture.session, issued, lifetime);
         fixture.service.resumable.admitted(&permission);
-        let signed = node_permission::sign(&permission, &signer.certificate, &signer.key).unwrap();
+        let resumed = node_permission::sign(&permission, &signer.certificate, &signer.key).unwrap();
         fixture
-            .admit(&signed, &fixture.client, fixture.session)
+            .admit(&resumed, &fixture.client, fixture.session)
             .await
             .unwrap_or_else(|error| panic!("{what}: live shell resume failed: {error}"));
         assert_eq!(

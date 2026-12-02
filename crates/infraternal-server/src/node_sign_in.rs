@@ -198,7 +198,8 @@ impl NodeEnds {
         let _ = self.pool.set(pool);
     }
 
-    /// An engine on `pool` (tests, and the server once it has its pool).
+    /// An engine on `pool`.
+    #[cfg(test)]
     pub(crate) fn on(pool: SqlitePool) -> Arc<Self> {
         let ends = Self::default();
         ends.bind(pool);

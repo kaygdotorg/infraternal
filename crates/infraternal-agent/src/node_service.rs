@@ -592,7 +592,7 @@ impl NodeService {
         if let Some(mut signed_out) = signed_out {
             tokio::select! {
                 _ = serve => {}
-                _ = signed_out.ended() => {}
+                () = signed_out.ended() => {}
             }
         } else {
             let _ = serve.await;
