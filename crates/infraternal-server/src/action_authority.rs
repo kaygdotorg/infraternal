@@ -71,6 +71,13 @@ pub fn caller_allowed(peer: u32, server: u32) -> bool {
 }
 
 /// Who an adapter authenticated. Each variant carries only what the check reads again.
+#[cfg_attr(
+    test,
+    allow(
+        clippy::large_enum_variant,
+        reason = "Auth's test-only clocks add size without affecting production callers"
+    )
+)]
 #[derive(Clone)]
 pub(crate) enum Caller {
     /// A process on the server machine, identified by the kernel's peer credentials.

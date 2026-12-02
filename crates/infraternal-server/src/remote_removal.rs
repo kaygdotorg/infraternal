@@ -45,7 +45,7 @@ enum RemovalAuthority {
 /// Only an exact claimed approval can reach the managed removal writer in production.
 enum RemovalProof {
     /// Proof created by the shared request service.
-    Approved(ApprovedHostRemoval),
+    Approved(Box<ApprovedHostRemoval>),
     /// Existing storage fixtures exercise outbox behavior after admission.
     #[cfg(test)]
     Fixture(RemovalAuthority),
@@ -458,7 +458,7 @@ impl Removal {
             uninstall,
             expires,
         };
-        self.publish(entry, RemovalProof::Approved(proof), now)
+        self.publish(entry, RemovalProof::Approved(Box::new(proof)), now)
             .await
     }
 

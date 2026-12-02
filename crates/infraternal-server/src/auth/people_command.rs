@@ -529,7 +529,7 @@ impl PeopleCommands {
             );
         tokio::spawn(async move {
             loop {
-                let expired = tokio::time::timeout_at(deadline, changes.changed())
+                let deadline_elapsed = tokio::time::timeout_at(deadline, changes.changed())
                     .await
                     .is_err();
                 let mut pending = store.0.lock().await;
@@ -539,7 +539,7 @@ impl PeopleCommands {
                 if matches!(entry.state, State::Running | State::Finished(_)) {
                     return;
                 }
-                if !expired {
+                if !deadline_elapsed {
                     continue;
                 }
                 let settled = async {

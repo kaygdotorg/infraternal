@@ -28,6 +28,12 @@ import { loadPhoneContext } from "./canvas/toolbar/phone-context-loader";
 import type { TerminalClient } from "./terminal";
 import { predictiveEchoEnabled } from "./host-echo-signal";
 
+/** Scoped action links open a complete review document, including from an already open tab. */
+const ACTION_APPROVAL_LINK = /^#(?:action-approval|people-request)=([A-Za-z0-9_-]{43})$/;
+window.addEventListener("hashchange", () => {
+  if (ACTION_APPROVAL_LINK.test(location.hash)) location.reload();
+});
+
 declare global {
   interface Window {
     /** Per-key paint stage timestamps, exposed only on the explicit `?probe=1` measurement page. */
@@ -203,7 +209,7 @@ async function start(): Promise<void> {
     }
     return;
   }
-  const actionLink = /^#(?:action-approval|people-request)=([A-Za-z0-9_-]{43})$/.exec(location.hash);
+  const actionLink = ACTION_APPROVAL_LINK.exec(location.hash);
   if (actionLink?.[1]) {
     const request = actionLink[1];
     history.replaceState(history.state, "", location.pathname + location.search);

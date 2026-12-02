@@ -4051,7 +4051,7 @@ impl SocketHost for PluginHost {
                 .plugins
                 .mesh_service()
                 .ok_or(Refusal::NotPermitted)?;
-            let now = unix_seconds().map_err(|_| Refusal::Unavailable)?;
+            let now = unix_seconds().map_err(|()| Refusal::Unavailable)?;
             self.state
                 .auth
                 .request_mesh_member_deletion(mesh, &self.token, node, self.source, now)

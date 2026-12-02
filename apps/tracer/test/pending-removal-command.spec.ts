@@ -90,6 +90,25 @@ async function removeOffline(
   return manual;
 }
 
+/** Pasting an approval fragment into an open product tab reaches the same review. */
+test("approval link opens the review in an existing tab", async ({ page }) => {
+  await page.request.post("/__mock/reset");
+  await page.route("**/auth/action-approval-review", route => route.fulfill({ json: {
+    request: "fixture-binding", user_id: "fixture-owner", requester: "Fixture owner", device: "Fixture CLI",
+    reported_surface: "cli", observed_source: null, user_code: "FIXTURE1", expires: 2_000_000_000,
+    action: { kind: "remote.host.remove", host: "fixture-worker", effect: "The host loses access." },
+  } }));
+  await page.route("**/auth/action-approve-start", route => route.fulfill({ json: {
+    ceremony: "fixture-ceremony", options: { publicKey: { challenge: "AQID", rpId: "localhost" } },
+  } }));
+  await page.goto("/?mock=1&proto=product&fresh=1&bg=none");
+  await expect(page.locator(".cl-viewport")).toBeVisible();
+  await page.evaluate(() => { location.hash = `action-approval=${"A".repeat(43)}`; });
+  await expect(page.getByRole("heading", { name: "Remove fixture-worker?" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Confirm with passkey" })).toBeVisible();
+  expect(await page.evaluate(() => location.hash)).toBe("");
+});
+
 for (const width of [1440, 393]) {
   test.describe(`pending command at ${width}`, () => {
     test.use({ viewport: { width, height: width < 500 ? 852 : 900 }, deviceScaleFactor: width < 500 ? 3 : 2, hasTouch: width < 500, isMobile: width < 500, permissions: ["clipboard-read", "clipboard-write"] });

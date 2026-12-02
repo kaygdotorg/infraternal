@@ -479,7 +479,7 @@ impl Auth {
             device_sources: Arc::default(),
             approval_ceremonies: Arc::default(),
             #[cfg(feature = "remote")]
-            action_approvals: Default::default(),
+            action_approvals: people_command::PeopleCommands::default(),
             join_approval_changes: Arc::default(),
             join_approval_waiters: Arc::new(tokio::sync::Semaphore::new(128)),
             recovery_changes: Arc::default(),

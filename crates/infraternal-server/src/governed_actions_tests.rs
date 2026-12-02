@@ -1175,12 +1175,12 @@ async fn an_administrator_runs_every_update_action_on_all_five_surfaces() {
 /// Fail when a declared governed action never reached this surface in the parity case.
 fn assert_catalogue_covered(
     surface: &str,
-    called: std::collections::BTreeSet<&str>,
+    called: &std::collections::BTreeSet<&str>,
     definitions: &[infraternal_plugin_api::ActionDef],
 ) {
     assert_eq!(
         called,
-        definitions
+        &definitions
             .iter()
             .map(|action| action.id)
             .collect::<std::collections::BTreeSet<_>>(),
@@ -1231,7 +1231,7 @@ async fn update_parity(person: &str) {
         .unwrap();
         assert_catalogue_covered(
             surface,
-            called,
+            &called,
             &infraternal_plugin_release::descriptor::UPDATE_ACTIONS,
         );
         seen.push(json!({
@@ -1367,7 +1367,7 @@ async fn publish_parity(person: &str) {
         }
         assert_catalogue_covered(
             surface,
-            called,
+            &called,
             &infraternal_plugin_mesh::descriptor::PUBLISH_ACTIONS,
         );
         let id = COVERED.to_string();
@@ -1907,7 +1907,7 @@ async fn a_revoked_key_cannot_commit_a_prepared_rollback() {
     let (result, ()) = tokio::join!(action, revoke);
 
     assert_eq!(result, Err("not permitted".to_owned()));
-    assert!(server.channel.applied.seen().is_empty());
+    assert_eq!(server.channel.applied.seen(), Vec::<String>::new());
     assert!(!updates.join("current").exists());
     assert!(
         !updates

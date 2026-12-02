@@ -1696,7 +1696,10 @@ async fn managed_host_removal_routes_cannot_start_a_writer_without_approval() {
         .await
         .unwrap();
 
-    assert!(service.review_with_key(&f.user, host).await.unwrap()["dry_run"] == true);
+    assert_eq!(
+        service.review_with_key(&f.user, host).await.unwrap()["dry_run"],
+        true
+    );
     let scoped = serde_json::to_value(
         service
             .request_key_removal(&key, host, audit_id, Surface::Mcp, None, NOW)

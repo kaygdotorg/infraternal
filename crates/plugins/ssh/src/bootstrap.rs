@@ -714,7 +714,7 @@ impl Bootstrap {
         key_hash: String,
         attempt: uuid::Uuid,
         target: Target,
-        receipt: Box<dyn FnOnce(bool) + Send>,
+        receipt: TerminalReceipt,
     ) -> Result<Batch, Failure> {
         if target.mode != crate::model::InstallMode::Root {
             return Err(Failure::unsupported(
@@ -731,7 +731,7 @@ impl Bootstrap {
         key_hash: String,
         attempt: uuid::Uuid,
         targets: Vec<Target>,
-        receipt: Option<Box<dyn FnOnce(bool) + Send>>,
+        receipt: Option<TerminalReceipt>,
     ) -> Result<Batch, Failure> {
         if !valid_api_key_hash(&key_hash) {
             return Err(Failure::unsupported("The access key is unavailable."));
@@ -787,7 +787,7 @@ impl Bootstrap {
         targets: Vec<Target>,
         credential: Option<String>,
         auth_once: Vec<TargetAuth>,
-        receipt: Option<Box<dyn FnOnce(bool) + Send>>,
+        receipt: Option<TerminalReceipt>,
     ) -> Result<Batch, Failure> {
         if targets.is_empty()
             || targets.len() > 100
@@ -2829,6 +2829,9 @@ struct History {
     events: VecDeque<Event>,
     metadata: HashMap<String, HostMetadata>,
 }
+/// Records the one terminal outcome for an approved single-target setup.
+pub type TerminalReceipt = Box<dyn FnOnce(bool) + Send>;
+
 /// Share the runner authority, progress, cancellation and optional terminal receipt.
 pub(crate) struct BatchInner {
     authority: Authority,
@@ -2839,7 +2842,7 @@ pub(crate) struct BatchInner {
     pub(crate) cancel: watch::Sender<bool>,
     socket_closed: watch::Sender<bool>,
     /// The approved single-target runner owns its independent completion action.
-    terminal_receipt: Mutex<Option<Box<dyn FnOnce(bool) + Send>>>,
+    terminal_receipt: Mutex<Option<TerminalReceipt>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 

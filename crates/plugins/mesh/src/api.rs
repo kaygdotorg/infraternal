@@ -307,8 +307,8 @@ async fn mesh_deletion_target(
         MeshDeletionTarget {
             node,
             name,
-            public_key,
             dependent_grants,
+            public_key,
         },
         scopes,
     ))
@@ -514,7 +514,7 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<MeshRequest, MeshApiEr
         _ => return Err(MeshApiError::InvalidInput),
     };
     match &request {
-        MeshRequest::Default(_) | MeshRequest::Route(_) => {}
+        MeshRequest::Default(_) | MeshRequest::Route(_) | MeshRequest::DeleteNode => {}
         MeshRequest::List(filter) => {
             if filter
                 .cursor
@@ -550,7 +550,6 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<MeshRequest, MeshApiEr
             node_id(input.node_id)?;
             validate_host(&input.name)?;
         }
-        MeshRequest::DeleteNode => {}
         MeshRequest::CreateTag(input)
         | MeshRequest::DeleteTag(input)
         | MeshRequest::DeleteGrant(input) => {

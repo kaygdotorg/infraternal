@@ -885,14 +885,12 @@ async fn run(
                                             Err(infraternal_plugin_ssh::model::Failure::unsupported("Host setup with an access key cannot accept sign-in details."))
                                         } else if !authorized_api_key(&api, &caller.identity, &owner).await {
                                             Err(infraternal_plugin_ssh::model::Failure::unsupported("The host action is no longer authorized."))
+                                        } else if let Some(claim) = root_approval.take() {
+                                            start_approved_root(&api, caller, &owner, targets, claim).await
                                         } else {
-                                            if let Some(claim) = root_approval.take() {
-                                                start_approved_root(&api, caller, &owner, targets, claim).await
-                                            } else {
-                                                api.runner.start_api_key(
-                                                    owner.clone(), caller.identity.key_id.clone(), targets,
-                                                )
-                                            }
+                                            api.runner.start_api_key(
+                                                owner.clone(), caller.identity.key_id.clone(), targets,
+                                            )
                                         };
                                         let (state, result) = if outcome.is_ok() { ("complete", None) } else { ("failed", Some("handler_refused")) };
                                         let finished_at = now().unwrap_or(audit_time);

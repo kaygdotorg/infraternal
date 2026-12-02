@@ -1068,16 +1068,14 @@ async fn action(
             }
             Err(_) => Err(crate::auth::Error::Invalid),
         };
-        return match result {
-            Ok(challenge) => (StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response(),
-            Err(_) => {
-                let _ = api
-                    .guard
-                    .finish_audit(audit_id, "denied", Some("approval_unavailable"), now)
-                    .await;
-                answer_status(StatusCode::FORBIDDEN)
-            }
-        };
+        if let Ok(challenge) = result {
+            return (StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response();
+        }
+        let _ = api
+            .guard
+            .finish_audit(audit_id, "denied", Some("approval_unavailable"), now)
+            .await;
+        return answer_status(StatusCode::FORBIDDEN);
     }
     let result = run_action(&api, action, identity.clone(), input, now, audit_id).await;
     match result {

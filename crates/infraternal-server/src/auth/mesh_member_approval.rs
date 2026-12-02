@@ -90,7 +90,7 @@ impl Auth {
                 person: session.user_id.clone(),
                 token_hash: key.clone(),
             },
-            refusal: Default::default(),
+            refusal: std::sync::Arc::default(),
         };
         let challenge = match gate
             .admit(&ActionCall {
