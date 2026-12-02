@@ -225,12 +225,16 @@ impl AccountDek {
         Some(Self(key))
     }
 
-    /// Generates a fresh random 32-byte account DEK.
-    #[must_use]
-    pub fn generate() -> Self {
+    /// Generates a fresh random 32-byte account DEK from the operating system.
+    ///
+    /// # Errors
+    ///
+    /// [`UnlockError::CryptoFailed`] if the operating system cannot supply
+    /// random bytes. There is no weaker fallback.
+    pub fn generate() -> Result<Self, UnlockError> {
         let mut key = SecretBytes::zeroed();
-        rand::rng().fill_bytes(key.as_mut_slice());
-        Self(key)
+        crate::os_random::fill(key.as_mut_slice()).map_err(|_| UnlockError::CryptoFailed)?;
+        Ok(Self(key))
     }
 
     /// Borrows the raw 32-byte DEK for local cryptographic operations.
@@ -267,12 +271,17 @@ impl DeviceBoundKey {
         Self(bytes)
     }
 
-    /// Generates a fresh random 32-byte device-bound key for local sealing.
-    #[must_use]
-    pub fn generate() -> Self {
-        let mut bytes = [0u8; KEY_BYTES];
-        rand::rng().fill_bytes(&mut bytes);
-        Self(bytes)
+    /// Generates a fresh random 32-byte device-bound key for local sealing,
+    /// from the operating system.
+    ///
+    /// # Errors
+    ///
+    /// [`UnlockError::CryptoFailed`] if the operating system cannot supply
+    /// random bytes. There is no weaker fallback.
+    pub fn generate() -> Result<Self, UnlockError> {
+        let bytes =
+            crate::os_random::array::<KEY_BYTES>().map_err(|_| UnlockError::CryptoFailed)?;
+        Ok(Self(bytes))
     }
 
     /// Borrows the raw 32-byte device-bound key.
@@ -312,10 +321,10 @@ pub fn wrap_account_dek(
     kind: AccountWrapKind,
 ) -> Result<AccountKeyWrap, UnlockError> {
     validate_id(user_id)?;
-    let mut salt = [0u8; WRAP_SALT_BYTES];
-    let mut nonce_bytes = [0u8; WRAP_NONCE_BYTES];
-    rand::rng().fill_bytes(&mut salt);
-    rand::rng().fill_bytes(&mut nonce_bytes);
+    let salt =
+        crate::os_random::array::<WRAP_SALT_BYTES>().map_err(|_| UnlockError::CryptoFailed)?;
+    let nonce_bytes =
+        crate::os_random::array::<WRAP_NONCE_BYTES>().map_err(|_| UnlockError::CryptoFailed)?;
 
     let info = format!("infraternal/keywrap/v1|{user_id}|{}", kind.as_str());
     let cipher = derived_cipher(&salt, ikm, info.as_bytes())?;
@@ -405,10 +414,10 @@ pub fn wrap_vault_key(
 ) -> Result<VaultKeyWrap, UnlockError> {
     validate_id(user_id)?;
     let binding = account_key_binding(vault_key);
-    let mut salt = [0u8; WRAP_SALT_BYTES];
-    let mut nonce_bytes = [0u8; WRAP_NONCE_BYTES];
-    rand::rng().fill_bytes(&mut salt);
-    rand::rng().fill_bytes(&mut nonce_bytes);
+    let salt =
+        crate::os_random::array::<WRAP_SALT_BYTES>().map_err(|_| UnlockError::CryptoFailed)?;
+    let nonce_bytes =
+        crate::os_random::array::<WRAP_NONCE_BYTES>().map_err(|_| UnlockError::CryptoFailed)?;
 
     let info = format!(
         "infraternal/secrets/vault-wrap/v1|{user_id}|{}",
@@ -772,9 +781,9 @@ impl PendingUnlockClient {
         let requester_public_key = B64.encode(requester_public_key_bytes);
 
         let mut req_id_bytes = [0u8; 32];
-        let mut commit_nonce = [0u8; COMMIT_NONCE_BYTES];
         rand::rng().fill_bytes(&mut req_id_bytes);
-        rand::rng().fill_bytes(&mut commit_nonce);
+        let commit_nonce = crate::os_random::array::<COMMIT_NONCE_BYTES>()
+            .map_err(|_| UnlockError::CryptoFailed)?;
         let request_id = B64.encode(req_id_bytes);
         let commit_bytes = compute_unlock_commitment(
             user_id,
@@ -1105,8 +1114,8 @@ impl PendingApprovalConfirmation {
             })
             .map_err(|_| UnlockError::InvalidPublicKey)??;
 
-        let mut nonce_bytes = [0u8; WRAP_NONCE_BYTES];
-        rand::rng().fill_bytes(&mut nonce_bytes);
+        let nonce_bytes =
+            crate::os_random::array::<WRAP_NONCE_BYTES>().map_err(|_| UnlockError::CryptoFailed)?;
         let aad = approval_aad(
             &self.pending.user_id,
             &self.pending.request_id,
@@ -1234,10 +1243,10 @@ pub fn seal_account_dek_to_device(
 ) -> Result<DeviceLocalSeal, UnlockError> {
     validate_id(user_id)?;
     validate_id(device_id)?;
-    let mut salt = [0u8; WRAP_SALT_BYTES];
-    let mut nonce_bytes = [0u8; WRAP_NONCE_BYTES];
-    rand::rng().fill_bytes(&mut salt);
-    rand::rng().fill_bytes(&mut nonce_bytes);
+    let salt =
+        crate::os_random::array::<WRAP_SALT_BYTES>().map_err(|_| UnlockError::CryptoFailed)?;
+    let nonce_bytes =
+        crate::os_random::array::<WRAP_NONCE_BYTES>().map_err(|_| UnlockError::CryptoFailed)?;
 
     let info = format!("infraternal/secrets/device-seal/v1|{user_id}|{device_id}");
     let cipher = derived_cipher(&salt, device_key.as_bytes(), info.as_bytes())?;

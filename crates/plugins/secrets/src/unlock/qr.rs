@@ -430,8 +430,7 @@ impl QrNewDevice {
         rand::rng().fill_bytes(&mut request_id);
         // Straight from the operating system: the seeded generator keeps what it
         // draws, and the state that can draw it again, in memory.
-        ring::rand::SecureRandom::fill(&SystemRandom::new(), secret.as_mut_slice())
-            .map_err(|_| UnlockError::CryptoFailed)?;
+        crate::os_random::fill(secret.as_mut_slice()).map_err(|_| UnlockError::CryptoFailed)?;
         Ok(Self {
             account_id: account_id.to_owned(),
             device_id: device_id.to_owned(),
@@ -805,8 +804,8 @@ impl QrApprover {
             )
         })
         .map_err(|_| UnlockError::InvalidPublicKey)??;
-        let mut nonce = [0u8; WRAP_NONCE_BYTES];
-        rand::rng().fill_bytes(&mut nonce);
+        let nonce =
+            crate::os_random::array::<WRAP_NONCE_BYTES>().map_err(|_| UnlockError::CryptoFailed)?;
         Ok(QrApproval {
             request_id: record.request_id.clone(),
             public_key: B64.encode(public_key),

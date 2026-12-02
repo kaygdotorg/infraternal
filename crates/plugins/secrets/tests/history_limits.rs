@@ -44,7 +44,7 @@ impl Node {
             authority,
             store,
             vault_id: VaultId::generate(),
-            vault_key: VaultKey::generate(),
+            vault_key: VaultKey::generate().expect("os random"),
         }
     }
 
@@ -414,7 +414,7 @@ fn refused_save_keeps_history_the_item_limit_would_drop() {
 /// is refused, and a sealed file changes nothing until it is adopted.
 #[test]
 fn sealing_for_a_remote_node_applies_the_same_checks() {
-    let key = VaultKey::generate();
+    let key = VaultKey::generate().expect("os random");
     let vault_id = VaultId::generate();
     let mut db = new_kdbx_database();
     keep_one_version(&mut db);
@@ -476,7 +476,7 @@ fn a_shortened_large_value_has_no_lasting_cost() {
 /// A sealed update says which items lose old versions, before anything changes.
 #[test]
 fn a_sealed_update_reports_the_versions_it_drops() {
-    let key = VaultKey::generate();
+    let key = VaultKey::generate().expect("os random");
     let mut db = new_kdbx_database();
     let many = login(&mut db, "many");
     for round in 0..300 {

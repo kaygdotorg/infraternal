@@ -176,12 +176,15 @@ impl VaultKey {
         Self(bytes)
     }
 
-    /// Generates a fresh random 32-byte vault key.
-    #[must_use]
-    pub fn generate() -> Self {
-        let mut bytes = [0u8; 32];
-        rand::rng().fill_bytes(&mut bytes);
-        Self(bytes)
+    /// Generates a fresh random 32-byte vault key from the operating system.
+    ///
+    /// # Errors
+    ///
+    /// [`EnvelopeError::CryptoFailed`] if the operating system cannot supply
+    /// random bytes. There is no weaker fallback.
+    pub fn generate() -> Result<Self, EnvelopeError> {
+        let bytes = crate::os_random::array::<32>().map_err(|_| EnvelopeError::CryptoFailed)?;
+        Ok(Self(bytes))
     }
 
     /// Borrows the raw 32-byte key material for local cryptographic operations.
@@ -333,8 +336,8 @@ pub(crate) fn seal_vault_envelope(
     let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(enc_key));
     enc_key.zeroize();
 
-    let mut nonce_bytes = [0u8; NONCE_BYTES];
-    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce_bytes =
+        crate::os_random::array::<NONCE_BYTES>().map_err(|_| EnvelopeError::CryptoFailed)?;
     let aad = build_aad(vault_id, generation, &binding);
 
     let ciphertext = cipher

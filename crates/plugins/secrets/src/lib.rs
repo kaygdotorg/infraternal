@@ -27,6 +27,8 @@ pub mod stream;
 /// Writers that skip the vault checks, for tests only.
 #[cfg(feature = "test-support")]
 pub mod test_support;
+/// Operating-system random bytes for keys, salts and nonces.
+pub(crate) mod os_random;
 /// Personal vault unlock via passkey PRF, recovery words, and trusted-device approval fallback.
 pub mod unlock;
 
