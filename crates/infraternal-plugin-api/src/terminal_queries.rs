@@ -155,43 +155,32 @@ impl Registry {
         })
     }
     /// Note a reply that another arbiter already admitted, such as the
-    /// coordinator's, and say whether it is the first one for this position.
-    /// A session this table does not watch has no other viewer to repeat it.
+    /// coordinator's, and say whether it may reach the shell: only the first
+    /// reply for a position does. A session this table does not watch yet is
+    /// still noted, so a direct viewer starting within the window cannot repeat it.
+    ///
+    /// The tables are bounded and a live claim is never evicted (that would let
+    /// a repeat through). When a reply cannot be recorded because every slot
+    /// holds a live claim, it is refused, the same as `claim` refuses a direct
+    /// reply: a lost answer under that load is better than a repeated one.
     pub fn claim_admitted(&mut self, session: [u8; 16], seq: u64, now: Instant) -> bool {
-        if !self.sessions.contains_key(&session) {
-            // No viewer here watches the session yet; the reply is still noted, so
-            // a direct viewer that starts within its window cannot repeat it. When
-            // the table is full of live state the reply passes unrecorded (it was
-            // already admitted by the other arbiter).
+        if !self.sessions.contains_key(&session) && self.sessions.len() == SESSIONS {
+            self.sessions.retain(|_, state| {
+                !state.output.is_empty() || state.claimed.iter().any(|claim| now < claim.expires)
+            });
             if self.sessions.len() == SESSIONS {
-                self.sessions.retain(|_, state| {
-                    !state.output.is_empty()
-                        || state.claimed.iter().any(|claim| now < claim.expires)
-                });
+                return false;
             }
-            if self.sessions.len() < SESSIONS {
-                let mut state = Session::default();
-                state.claimed.push_back(Claim {
-                    seq,
-                    expires: now + WINDOW,
-                });
-                self.sessions.insert(session, state);
-            }
-            return true;
         }
-        let Some(state) = self.sessions.get_mut(&session) else {
-            return true;
-        };
+        let state = self.sessions.entry(session).or_default();
         state.claimed.retain(|claim| now < claim.expires);
-        if state.claimed.iter().any(|claim| claim.seq == seq) {
+        if state.claimed.len() == POSITIONS || state.claimed.iter().any(|claim| claim.seq == seq) {
             return false;
         }
-        if state.claimed.len() < POSITIONS {
-            state.claimed.push_back(Claim {
-                seq,
-                expires: now + WINDOW,
-            });
-        }
+        state.claimed.push_back(Claim {
+            seq,
+            expires: now + WINDOW,
+        });
         true
     }
     /// Whether a reply to the query at `seq` is let through.

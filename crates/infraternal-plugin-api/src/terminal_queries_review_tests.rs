@@ -118,3 +118,30 @@ fn a_claim_outlives_a_change_of_direct_viewers_until_its_deadline() {
     registry.release(session, now + WINDOW + Duration::from_millis(1));
     assert!(registry.sessions.is_empty());
 }
+
+/// At capacity a coordinator reply is never let through unrecorded: a full table
+/// of live claims refuses it, and a later direct reply to the same position
+/// cannot repeat it once room exists (J1668 round 4).
+#[test]
+fn a_full_table_refuses_a_coordinator_reply_instead_of_passing_it_unrecorded() {
+    let mut registry = Registry::default();
+    let now = Instant::now();
+    for index in 0..SESSIONS {
+        let mut id = [0; 16];
+        id[..8].copy_from_slice(&(index as u64 + 1).to_le_bytes());
+        assert!(registry.claim_admitted(id, 1, now));
+    }
+    let late = [0xee; 16];
+    assert!(!registry.claim_admitted(late, 7, now), "no room: refused");
+    assert_eq!(registry.sessions.len(), SESSIONS, "the bound holds");
+    // One session's own claim table is bounded too.
+    let one = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for seq in 2..=POSITIONS as u64 {
+        assert!(registry.claim_admitted(one, seq, now));
+    }
+    assert!(!registry.claim_admitted(one, 9_999, now));
+    // Once the window passes there is room again, and the first reply passes once.
+    let later = now + Duration::from_secs(2);
+    assert!(registry.claim_admitted(late, 7, later));
+    assert!(!registry.claim_admitted(late, 7, later), "and not twice");
+}
