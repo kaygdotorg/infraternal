@@ -301,6 +301,114 @@ async fn future_api_key_clock_does_not_expire_a_live_browser_session() {
     assert_eq!(audit_time, NOW);
 }
 
+/// A caller clock that runs behind never revives an expired session or key.
+#[tokio::test]
+async fn a_clock_moved_back_never_extends_a_session_or_key() {
+    let f = fixture().await;
+    let lapsed = insert_key(
+        &f.auth.pool,
+        "lapsed-fixture",
+        &f.user,
+        "runner",
+        &["status:read"],
+        NOW,
+        NOW + 3600,
+    )
+    .await;
+    sqlx::query("UPDATE api_keys SET expires_at=? WHERE token_hash=?")
+        .bind(NOW - 10)
+        .bind(&lapsed)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE server_settings SET api_key_time_high_water=?")
+        .bind(NOW)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    // The caller's clock is a day behind: the persisted high-water mark still wins for keys.
+    assert_eq!(
+        f.auth.api_list(&f.session, NOW - 86_400).await.unwrap(),
+        json!([])
+    );
+    // A session whose expiry is already behind the real clock stays refused for an earlier `now`.
+    sqlx::query("UPDATE sessions SET expires=?")
+        .bind(1_000_000_000_i64)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(f.auth.api_list(&f.session, 999_999_999).await.is_err());
+    assert!(
+        f.auth
+            .api_revoke(&f.session, &lapsed, true, None, 999_999_999)
+            .await
+            .is_err()
+    );
+}
+
+/// Measurement, not a gate: key list and revoke with 100,000 accumulated Activity rows.
+/// Run with `--ignored --nocapture`; each line is the median of 15 calls in milliseconds.
+/// The Activity mix is the caller's other actions plus old and recent key receipts, so the
+/// retention delete has rows to remove and the one-minute list receipt has rows to find.
+#[tokio::test]
+#[ignore = "measurement: prints timings for #741"]
+async fn measure_key_actions_with_100k_activity_rows() {
+    let f = fixture().await;
+    sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100000) INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) SELECT ?, CASE WHEN i%10=0 THEN 'keys.list' WHEN i%10=1 THEN 'keys.revoke' ELSE 'terminal.open' END,'r',0,?-(i%200)*86400,'{}' FROM n")
+        .bind(&f.user)
+        .bind(NOW)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let mut list = Vec::new();
+    let mut revoke = Vec::new();
+    for i in 0..15_i64 {
+        // A later minute each time, so every list writes its receipt after looking for one.
+        let t = std::time::Instant::now();
+        f.auth.api_list(&f.session, NOW + i * 120).await.unwrap();
+        list.push(t.elapsed().as_secs_f64() * 1e3);
+        let id = insert_key(
+            &f.auth.pool,
+            &format!("measure-{i}"),
+            &f.user,
+            "runner",
+            &["status:read"],
+            NOW,
+            NOW + 7200,
+        )
+        .await;
+        // Make the hourly retention delete due, the worst case for the revoke.
+        f.auth.key_audit_pruned_at.store(0, std::sync::atomic::Ordering::Relaxed);
+        let review = f
+            .auth
+            .api_revoke(&f.session, &id, true, None, NOW + i * 120)
+            .await
+            .unwrap()
+            .unwrap();
+        let t = std::time::Instant::now();
+        f.auth
+            .api_revoke(
+                &f.session,
+                &id,
+                false,
+                review["review_token"].as_str(),
+                NOW + i * 120,
+            )
+            .await
+            .unwrap();
+        revoke.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    eprintln!(
+        "MEASURE activity_rows=100000 list_median_ms={:.3} revoke_commit_median_ms={:.3}",
+        median(list),
+        median(revoke)
+    );
+}
+
 /// List bounded pages after filtering retained and expired rows in SQLite.
 #[tokio::test]
 async fn key_inventory_pages_filter_retained_rows_and_prune_old_activity() {
