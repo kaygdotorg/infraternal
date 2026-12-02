@@ -159,7 +159,7 @@ export function mountQuickTerminal(host: QuickTerminalHost, services: TerminalSe
   const offKey = bindCombo(platformCombo({ code: "Backquote", key: "`", ctrl: true }, { code: "Backquote", key: "`", mod: true }),
     (event) => { if (!event.repeat) toggle("keyboard"); },
     (event) => !event.defaultPrevented && entries.length > 0 &&
-      (open || (!host.stage.hasAttribute("data-shell-capture") && !document.querySelector("[data-capturing]"))));
+      (open || (!host.stage.closest("[data-shell-capture]") && !document.querySelector("[data-capturing]"))));
   return {
     available: () => entries.length > 0,
     toggle,
